@@ -5222,6 +5222,129 @@ mod only_one_has {
         }
     }
 
+    /// The same account, which answers people too.
+    struct Answering(Arc<Mutex<Vec<String>>>);
+
+    impl SenseHandler for Answering {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.0.lock().unwrap().push(p.text);
+            Ok(DeliveryReceipt {
+                external_message_id: "sent".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+        fn addresses(&self) -> Vec<String> {
+            Account.addresses()
+        }
+    }
+
+    /// Connects `account` to `home` in its phone's place, until its address is known there.
+    fn reached_as(w: &World, home: &mut Copy, account: Arc<dyn SenseHandler>) {
+        let (_, token) = ensure_sense_token(&w.root(home.machine), "imessage").unwrap();
+        let mut config = ClientConfig::new("imessage", &token, Capabilities::default());
+        // The sense hangs up on a daemon quiet for four of these, which a busy runner can be.
+        // 1 s: Claude 12-25, the shortest that leaves it seconds; judgment, not measured.
+        config.heartbeat_override = Some(Duration::from_secs(1));
+        let wire = Arc::new(Wire(home.host.clone()));
+        let sense = SenseClient::start(config, wire, account, Arc::new(NullSink));
+        std::mem::replace(&mut home.sense, sense).shutdown();
+        let reached = || home.host.health("imessage").map(|h| h.addresses);
+        while !home.host.is_connected("imessage") || reached().is_none_or(|at| at.is_empty()) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The agent's own Mac never gets a text that its person's laptop has at once.
+    #[test]
+    fn a_text_only_the_other_machine_has_is_answered_once_and_starts_nothing_when_it_comes() {
+        let w = World::new();
+        let folder = w.home("studio").join(".ouro-cli/imsg");
+        std::fs::create_dir_all(&folder).unwrap();
+        let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
+        let clock = Arc::clone(&w.clock);
+        std::thread::spawn(move || {
+            for stream in imsg.incoming() {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if request["method"] == "chats.list" {
+                    let chats = json!([{"id": 3, "participants": ["+15550100"]}]);
+                    writeln!(stream, "{}", json!({"result": {"chats": chats}})).unwrap();
+                    continue;
+                }
+                let now = ouro_arc::format_iso8601_utc(clock.now_ms());
+                for (id, files) in [
+                    ("here", json!([])),
+                    ("photo", json!([{"filename": "skis.heic"}])),
+                    ("stuck", json!([])),
+                ] {
+                    let message = json!({"guid": id, "created_at": now, "is_from_me": true,
+                        "text": format!("question {id}"), "attachments": files,
+                        "participants": ["+15550100"], "destination_caller_id": "+15550199",
+                        "thread_originator_guid": "root"});
+                    let said = json!({"method": "message", "params": {"message": message}});
+                    writeln!(stream, "{said}").unwrap();
+                }
+            }
+        });
+        let (mut home, other) = (w.start("mini"), w.start("studio"));
+        let sent = Arc::<Mutex<Vec<String>>>::default();
+        reached_as(&w, &mut home, Arc::new(Answering(Arc::clone(&sent))));
+        // What their Messages bring there by itself, in the person's own chat.
+        let comes = |id: &str| {
+            let mut text = w.message(id);
+            text.transport_meta = json!({"message_id": id, "is_group": false});
+            assert!(home.sense.wait_connected(Duration::from_secs(30)));
+            let ack = home.sense.send_inbound(&text).unwrap();
+            assert!(home.host.wait_idle(Duration::from_secs(30)));
+            ack
+        };
+        assert!(!comes("here").duplicate);
+        let up = [&home, &other];
+        w.pass(MINUTE, &up);
+        // While the sense is away its machine says no addresses, and nothing is watched.
+        while other.copies.time_texts().is_ok() {
+            w.pass(15 * SECOND, &up);
+        }
+
+        // From here the clock runs as fast as time does, but for the wait before it asks.
+        let shown = w.clock.now_ms();
+        w.clock.advance(10 * SECOND);
+        let mut last = std::time::Instant::now();
+        while sent.lock().unwrap().len() < 2 {
+            home.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(100));
+            w.clock.advance(last.elapsed().as_millis() as u64);
+            last = std::time::Instant::now();
+            let waited = w.clock.now_ms() - shown;
+            // A daemon looks for calls every 10 s, and it takes two of them.
+            assert!(waited + 20 * SECOND < MINUTE, "no answer in a minute");
+        }
+        assert!(home.host.wait_idle(Duration::from_secs(30)));
+        assert!(turn_for(&home, "bb:msg:stuck").is_some());
+        // Nothing of it stays on the way.
+        let until = std::time::Instant::now() + Duration::from_secs(30);
+        while !left_of_calls(&w).is_empty() {
+            assert!(std::time::Instant::now() < until, "{}", left_of_calls(&w));
+            home.copies.make_calls();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // An hour later it comes by itself.
+        w.pass(60 * MINUTE, &up);
+        assert!(comes("stuck").duplicate);
+        assert_eq!(home.asked("question stuck"), 1);
+        assert_eq!(home.asked("question here"), 1);
+        // The photo waits for its own way: as its words alone, it would be lost.
+        assert!(!comes("photo").duplicate);
+        let answers = sent.lock().unwrap();
+        let to = |id: &str| answers.iter().filter(|a| a.contains(id)).count();
+        let each = ["here", "stuck", "photo"].map(|id| to(&format!("question {id}")));
+        assert_eq!(each, [1, 1, 1], "{answers:?}");
+    }
+
     #[test]
     fn a_text_to_the_agent_is_timed_on_the_other_machine_too_without_its_words() {
         let w = World::new();
@@ -5272,21 +5395,7 @@ mod only_one_has {
         let (mut home, other) = (w.start("mini"), w.start("studio"));
         // Nobody has said yet where the agent is reached.
         assert_eq!(other.copies.time_texts(), Ok(()));
-        let (_, token) = ensure_sense_token(&w.root("mini"), "imessage").unwrap();
-        let mut config = ClientConfig::new("imessage", &token, Capabilities::default());
-        // The sense hangs up on a daemon quiet for four of these, which a busy runner can be.
-        // 1 s: Claude 12-25, the shortest that leaves it seconds; judgment, not measured.
-        config.heartbeat_override = Some(Duration::from_secs(1));
-        let wire = Arc::new(Wire(home.host.clone()));
-        std::mem::replace(
-            &mut home.sense,
-            SenseClient::start(config, wire, Arc::new(Account), Arc::new(NullSink)),
-        )
-        .shutdown();
-        let reached = || home.host.health("imessage").map(|h| h.addresses);
-        while !home.host.is_connected("imessage") || reached().is_none_or(|at| at.is_empty()) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        reached_as(&w, &mut home, Arc::new(Account));
 
         let up = [&home, &other];
         w.pass(MINUTE, &up);
