@@ -126,49 +126,31 @@ impl<'a> Handed<'a> {
         self.headed("it has gone out since, so they have it. Don't send it again.")
     }
 
-    /// Whether `text` says it: its words in a row, as whole sentences, however they are set.
-    /// "I'll check whether the flight is on time" doesn't say "The flight is on time", and nor
-    /// does asking it. A sign or a mark inside a word or a number counts: "-5" isn't "5". One or
-    /// two words turn up in other answers ("yes"), so they must be all `text` says (Slugger,
-    /// 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong "said"
-    /// loses the message).
+    /// Whether `text`, from a turn that had read it, says it: its words in a row as whole
+    /// sentences, however they are set. "I'll check whether the flight is on time" doesn't say
+    /// "The flight is on time", and nor does asking it. One or two words turn up in other answers
+    /// ("yes"), so they must be all `text` says (Slugger, 2026-12-26, reviewing ouroboros#3830: a
+    /// wrong "not said" costs one turn, a wrong "said" loses the message).
     pub(crate) fn is_said_in(&self, text: &str) -> bool {
-        const AROUND: &[char] = &[
-            '*', '_', '`', '"', '\'', '(', ')', '[', ']', '\u{201c}', '\u{201d}',
-        ];
-        const AFTER: &[char] = &['.', ',', '!', '?', ';', ':', '\u{2026}'];
-        // Each word, and what ends a sentence there: `?`, any other end, or nothing.
-        let words = |text: &str| -> Vec<(String, Option<char>)> {
-            let text = text.replace(['\u{2018}', '\u{2019}'], "'").to_lowercase();
-            let mut all = Vec::new();
-            for line in text.lines() {
-                for raw in line.split_whitespace() {
-                    let raw = raw.trim_start_matches(AROUND);
-                    let word = raw.trim_end_matches(|c| AROUND.contains(&c) || AFTER.contains(&c));
-                    let after = &raw[word.len()..];
-                    let ends = after.contains(['.', '!', ':', '\u{2026}']).then_some('.');
-                    if !word.is_empty() {
-                        let asks = after.contains('?').then_some('?');
-                        all.push((word.to_string(), asks.or(ends)));
-                    }
-                }
-                if let Some((_, end)) = all.last_mut() {
-                    end.get_or_insert('.');
-                }
-            }
-            all
+        let (own, text) = (words(self.own()), words(text));
+        let sentences =
+            |(at, said): (usize, &[Word])| said == own && (at == 0 || text[at - 1].ends.is_some());
+        own == text || (own.len() > 2 && text.windows(own.len()).enumerate().any(sentences))
+    }
+
+    /// Whether `text` has its words in a row, even inside a sentence that says something else.
+    pub fn has_words_in(&self, text: &str) -> bool {
+        let (own, text) = (words(self.own()), words(text));
+        let same = |said: &[Word]| {
+            said.iter()
+                .zip(&own)
+                .all(|(said, own)| said.word == own.word)
         };
-        let own = self.text.split(crate::host::RAN_MARK).next();
-        let (own, text) = (words(own.unwrap_or_default()), words(text));
-        let Some((_, end)) = own.last() else {
-            return false;
-        };
-        let whole = |(at, said): (usize, &[(String, Option<char>)])| {
-            let starts = at == 0 || text[at - 1].1.is_some();
-            let words = said.iter().zip(&own).all(|(said, own)| said.0 == own.0);
-            words && starts && said.last().is_some_and(|last| last.1 == *end)
-        };
-        (own.len() > 2 || own.len() == text.len()) && text.windows(own.len()).enumerate().any(whole)
+        !own.is_empty() && text.windows(own.len()).any(same)
+    }
+
+    fn own(&self) -> &str {
+        own(self.text)
     }
 
     fn headed(&self, so: &str) -> String {
@@ -181,6 +163,53 @@ impl<'a> Handed<'a> {
             self.from, self.text
         )
     }
+}
+
+/// What the agent wrote of `text`, without the tools its harness says it ran.
+fn own(text: &str) -> &str {
+    text.split(crate::host::RAN_MARK)
+        .next()
+        .unwrap_or_default()
+        .trim()
+}
+
+/// A word of a message, and what a sentence `ends` with there: `?`, or `.` for any other end.
+#[derive(PartialEq)]
+struct Word {
+    word: String,
+    ends: Option<char>,
+}
+
+/// The words of `text`, however they are set. A sign or a mark inside a word or a number counts:
+/// "-5" isn't "5". A line ends a sentence unless it leads on to the next one ("Not confirmed:").
+fn words(text: &str) -> Vec<Word> {
+    const AROUND: &[char] = &[
+        '*', '_', '`', '"', '\'', '(', ')', '[', ']', '\u{201c}', '\u{201d}',
+    ];
+    const LEADS_ON: &[char] = &[',', ';', ':'];
+    const ENDS: &[char] = &['.', '!', '?', '\u{2026}'];
+    let text = text.replace(['\u{2018}', '\u{2019}'], "'").to_lowercase();
+    let mut all = Vec::new();
+    for line in text.lines() {
+        let mut leads_on = false;
+        for raw in line.split_whitespace() {
+            let raw = raw.trim_start_matches(AROUND);
+            let word = raw.trim_end_matches(|c| [AROUND, LEADS_ON, ENDS].concat().contains(&c));
+            let after = &raw[word.len()..];
+            leads_on = after.contains(LEADS_ON);
+            let ends = after.contains(ENDS).then_some('.');
+            if !word.is_empty() {
+                all.push(Word {
+                    word: word.to_string(),
+                    ends: after.contains('?').then_some('?').or(ends),
+                });
+            }
+        }
+        if let Some(last) = all.last_mut().filter(|_| !leads_on) {
+            last.ends.get_or_insert('.');
+        }
+    }
+    all
 }
 
 /// Whether `text` is a handed message as a turn reads it.
