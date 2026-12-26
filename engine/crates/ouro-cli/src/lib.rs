@@ -4925,7 +4925,7 @@ fn execute_for_bundle(
             }));
             declared.extend(
                 daemon
-                    .prompt_sections()
+                    .prompt_sections(Trust::Family)
                     .into_iter()
                     .map(|(name, _)| Surface {
                         kind: "prompt".into(),
