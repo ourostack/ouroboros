@@ -44,7 +44,7 @@ pub(super) fn session(ck: &str) -> String {
 #[derive(Default)]
 pub(super) struct Unheard {
     /// The messages nothing has reached the chat since, with when each came, oldest first.
-    waiting: Vec<(u64, Job)>,
+    pub(super) waiting: Vec<(u64, Job)>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -150,7 +150,7 @@ impl Conv {
 
     /// The person has had `sent`: a handed line with the same words that the turn hasn't read no
     /// longer says that they haven't.
-    fn already_went(&mut self, sent: &OutboundParams) {
+    pub(super) fn already_went(&mut self, sent: &OutboundParams) {
         let framed = |job: &mut Job| {
             let handed = Handed::of(&job.params).filter(|handed| {
                 handed.key != sent.idempotency_key
@@ -174,7 +174,7 @@ impl Conv {
 }
 
 impl Host {
-    fn on_conv<T>(&self, ck: &str, f: impl FnOnce(&mut Conv) -> T) -> Option<T> {
+    pub(super) fn on_conv<T>(&self, ck: &str, f: impl FnOnce(&mut Conv) -> T) -> Option<T> {
         lock(&self.inner.convs).get_mut(ck).map(f)
     }
 

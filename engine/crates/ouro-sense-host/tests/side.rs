@@ -402,3 +402,124 @@ fn words_already_showing_in_the_chat_stop_the_clock() {
     assert!(chat.side(1).contains("and where from?"));
     chat.end(&gate, 1);
 }
+
+/// The model stopped sending halfway through a reply, and she has written twice.
+#[test]
+fn a_reply_that_stopped_halfway_does_not_keep_her_waiting() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), false, move |_, on_delta| {
+        on_delta("The van comes at");
+        busy.pass();
+        TurnReply::Text("The van comes at two.".into())
+    });
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(20);
+    chat.nora("k2", "hello?");
+    chat.pass(55);
+    let asked = chat.side(1);
+    assert!(asked.contains("what time's the van?") && asked.contains("hello?"));
+    wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
+    chat.end(&gate, 1);
+}
+
+/// Whoever reads a message first does what it asks, so the same work never starts twice.
+#[test]
+fn the_side_strand_takes_only_what_the_busy_turn_has_not_read() {
+    let gate = Arc::new(Gate::default());
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (busy, reads) = (gate.clone(), read.clone());
+    let chat = Chat::new(typing(), false, move |req, _| {
+        busy.pass();
+        *reads.lock().unwrap() = req.cancel.take_steering();
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(45);
+    let asked = chat.side(1);
+    assert!(asked.contains("start nothing"), "{asked}");
+    wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
+
+    chat.nora("k2", "and turn the porch light on");
+    chat.pass(45);
+    let asked = chat.side(2);
+    assert!(!asked.contains("start nothing"), "{asked}");
+    assert!(asked.contains("was asked: \"make the album\""), "{asked}");
+    let both = ["side: 1", "side: 2"];
+    wait_for("the side's words", || chat.rec.texts() == both);
+    // The busy turn reads the message only now, and that it was taken.
+    gate.release();
+    gate.wait_reached(2);
+    let read = read.lock().unwrap().join("\n");
+    let at = |what: &str| read.find(what).unwrap_or_else(|| panic!("{what}: {read}"));
+    assert!(at("[Your side turn is on this one") < at("and turn the porch light on"));
+
+    chat.end(&gate, 1);
+}
+
+/// The busy turn had the message too and answered it first: a second answer would repeat it.
+#[test]
+fn a_side_answer_the_busy_turn_overtook_is_dropped() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(45);
+    chat.side(1);
+    chat.pass(2);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", "At two.", "w1").unwrap();
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["overtaken"]);
+    assert_eq!(chat.rec.texts(), ["At two."]);
+    chat.end(&gate, 1);
+}
+
+/// A side turn that fails hands back what it took.
+#[test]
+fn a_side_strand_that_fails_leaves_the_message_to_the_busy_turn() {
+    let gate = Arc::new(Gate::default());
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (busy, reads) = (gate.clone(), read.clone());
+    let runner = FnRunner::new(move |req, _| {
+        assert_ne!(req.session_id, SIDE, "it breaks");
+        busy.pass();
+        *reads.lock().unwrap() = req.cancel.take_steering();
+        TurnReply::Silent
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    for (key, text) in [("k1", "make the album"), ("k2", "what time's the van?")] {
+        let said = inbound("chat-dm", "c1", "alice-ext", key, text);
+        client.send_inbound(&said).unwrap();
+        gate.wait_reached(1);
+        clock.advance(46 * SEC);
+        wait_for("a side turn", || {
+            ended(&rig).len() == usize::from(key == "k2") + 1
+        });
+    }
+    assert_eq!(ended(&rig), ["panicked", "panicked"]);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let read = read.lock().unwrap().join("\n");
+    assert!(read.contains("so what it took is yours"), "{read}");
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+/// How each side turn that is over ended.
+fn ended(rig: &Rig) -> Vec<String> {
+    let events = rig.sink.events().into_iter();
+    let over = events.filter(|e| e.name == "side_turn");
+    over.map(|e| e.attrs["ended"].as_str().unwrap().into())
+        .collect()
+}
