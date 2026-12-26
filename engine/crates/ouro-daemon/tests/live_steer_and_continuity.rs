@@ -1383,6 +1383,25 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         assert!(woken.id.starts_with("left-out-"), "{woken:?}");
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
+        // They got its words inside something longer. Without being shown that, a wake-up told
+        // only that it was left out would send it again.
+        let held = Handed {
+            key: "held",
+            ..handed
+        };
+        let reply = format!("Hi Sam, {}", TRAIN.to_lowercase());
+        let told = (chat.runner).left_out("imessage", SAM_CHAT, &held, trust, &[reply], false);
+        assert_eq!(told, Ok(()));
+        let woken = chat.daemon.arc_store().unwrap().list_scheduled_tasks();
+        let mut woken = woken.unwrap().into_iter();
+        let said = if shown {
+            "Hi Sam"
+        } else {
+            "most likely have it"
+        };
+        let woken = woken.find(|task| task.prompt.contains(said)).expect(said);
+        assert_eq!(woken.prompt.contains("Hi Sam"), shown, "{woken:?}");
+        assert!(!woken.prompt.contains("something else"), "{woken:?}");
         // In a message that was lost, it may have arrived all the same.
         for (sense, rule) in [
             ("imessage", "Do not resend an unconfirmed iMessage"),
