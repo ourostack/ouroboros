@@ -5306,11 +5306,14 @@ mod only_one_has {
         assert!(!comes("here").duplicate);
         // A copy whose sense just connected first hears what the others do. Answered later, one
         // reply would cover this text and the next.
-        for _ in 0..20 {
-            if sent.lock().unwrap().is_empty() {
-                w.pass(15 * SECOND, &up);
+        let answered = |texts: usize| {
+            for _ in 0..20 {
+                if sent.lock().unwrap().len() < texts {
+                    w.pass(15 * SECOND, &up);
+                }
             }
-        }
+        };
+        answered(1);
         assert_eq!(sent.lock().unwrap().len(), 1);
         // While the sense is away its machine says no addresses, and nothing is watched.
         while other.copies.time_texts().is_ok() {
@@ -5356,6 +5359,7 @@ mod only_one_has {
         assert_eq!(home.asked("question here"), 1);
         // The photo waits for its own way: as its words alone, it would be lost.
         assert!(!comes("photo").duplicate);
+        answered(3);
         let answers = sent.lock().unwrap();
         let to = |id: &str| answers.iter().filter(|a| a.contains(id)).count();
         let each = ["here", "stuck", "photo"].map(|id| to(&format!("question {id}")));
