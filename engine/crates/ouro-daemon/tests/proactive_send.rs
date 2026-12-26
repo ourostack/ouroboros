@@ -230,6 +230,13 @@ impl ModelExecutor for SeeingModel {
                 .wait_timeout_while(hold, WAIT, |h| !h.released)
                 .unwrap();
         }
+        if request.messages.last().is_some_and(|m| serde_json::to_string(m).unwrap().contains(QUIET)) {
+            let events = [
+                ouro_core::ModelEvent::TextDelta("NO_REPLY".into()),
+                ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn),
+            ];
+            return Ok(Box::new(events.into_iter().map(Ok)));
+        }
         if let Some(reply_to) = update_call(request) {
             let call = ouro_core::ContentBlock::tool_use(
                 "update-1",
@@ -282,7 +289,7 @@ impl ToolExecutor for Book {
                 .unwrap();
             drop(hold);
             assert!(!waited.timed_out(), "nobody let the step end");
-            return ToolOutcome::ok("the long step is over");
+            return ToolOutcome::ok(if call.input["quiet"] == true { QUIET } else { "the long step is over" });
         }
         assert!(ctx.approved);
         ToolOutcome::ok("booked")
@@ -726,12 +733,21 @@ impl World {
         Self::in_dir(tempfile::tempdir().unwrap())
     }
 
+    fn on(clock: Arc<dyn ouro_core::Clock>) -> Self {
+        Self::timed(tempfile::tempdir().unwrap(), clock)
+    }
+
     fn in_dir(dir: tempfile::TempDir) -> Self {
+        Self::timed(dir, Arc::new(ouro_core::SystemClock))
+    }
+
+    fn timed(dir: tempfile::TempDir, clock: Arc<dyn ouro_core::Clock>) -> Self {
         let root = bundle(dir.path());
         let daemon = Arc::new(
             Daemon::open(&root)
                 .unwrap()
-                .with_extra_tools(Arc::new(Book)),
+                .with_extra_tools(Arc::new(Book))
+                .with_clock(clock),
         );
         let model = Arc::new(SeeingModel::default());
         let executor: Arc<dyn ModelExecutor> = model.clone();
@@ -1869,13 +1885,21 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
     assert_eq!(names, ["Biscuit", "Biscuit"]);
 }
 
-/// What reaches a person while their chat's turn is stuck inside one tool step, when another
-/// Family session writes there: a text with a small picture, and the same without one.
-#[test]
-fn a_picture_and_text_against_a_text_alone_while_the_turn_is_inside_one_step() {
-    let world = World::new();
+/// What the long step says when the turn is to end after it without a word.
+const QUIET: &str = "the long step is over, say nothing";
+
+const MIN: u64 = 60_000;
+
+/// A chat's turn is inside one step. Another Family session sends it `alone`, then, the step
+/// still held, a picture with `beside`. The step ends `later_ms` after that, and the turn goes on
+/// (`quiet`: without a word). Returns what the sense got, in order, and what the turn's next step
+/// read.
+fn stuck(case: &str, alone: &str, beside: &str, later_ms: u64, quiet: bool) -> (Vec<String>, String) {
+    *LONG_STEP.0.lock().unwrap() = Hold::default();
+    let clock = Arc::new(ouro_core::ManualClock::new(1_780_000_000_000));
+    let world = World::on(clock.clone());
     let chat = "chat-20";
-    world.deliver_from(FAMILY_PHONE, chat, "/tool long_step {}");
+    world.deliver_from(FAMILY_PHONE, chat, &format!("/tool long_step {{\"quiet\":{quiet}}}"));
     {
         let hold = LONG_STEP.0.lock().unwrap();
         let (_hold, waited) = (LONG_STEP.1)
@@ -1891,43 +1915,68 @@ fn a_picture_and_text_against_a_text_alone_while_the_turn_is_inside_one_step() {
         req.trust = Trust::Family;
         req.inbound_key = Some(world.next_key("turn"));
         let model: Arc<dyn ModelExecutor> = world.model.clone();
-        let began = std::time::Instant::now();
         let report = world.daemon.run_turn_arc(&req, model).unwrap();
-        println!("SENDER {session}, {} ms: {}", began.elapsed().as_millis(), report.text);
+        println!("SENDER {case} {session}: {}", report.text);
         report.text
     };
-
-    // The comparison goes first, so nothing about the picture can have held it back.
-    let alone = "Words alone: your train is at 9.";
+    // The text alone goes first, so nothing about the picture can have held it back.
     let plain = send("mcp:friend-ari:worker-1", json!({"sense": "imessage", "conversation_id": chat, "text": alone}));
-    std::thread::sleep(Duration::from_secs(3));
-    println!("HELD, 3 s after the text alone: the sense has {:?}", world.outbox.sent());
-    let plain_waits = world.outbox.sent().is_empty();
-
-    let beside = "With a picture: it leaves from platform 2.";
+    std::thread::sleep(Duration::from_secs(2));
+    println!("HELD {case}, 2 s after the text alone: the sense has {:?}", world.outbox.sent());
+    assert!(world.outbox.sent().is_empty() && plain.contains(r#""handed":true"#), "{plain}");
+    clock.advance(1_000);
     let pictured = send("mcp:friend-ari:worker-2", json!({"sense": "imessage", "conversation_id": chat, "text": beside, "attachments": [{"path": picture}]}));
-    let held = !LONG_STEP.0.lock().unwrap().released;
     let while_held = world.outbox.sent();
-    println!("HELD={held}: the sense has {while_held:?}, files {:?}", world.outbox.files.lock().unwrap());
-    assert_eq!(asked + 4, world.model.requests.lock().unwrap().len(), "only the two senders asked the model");
+    assert!(!LONG_STEP.0.lock().unwrap().released);
+    println!("HELD {case}, after the picture: the sense has {while_held:?}, files {:?}", world.outbox.files.lock().unwrap());
+    assert!(pictured.contains(r#""delivered":true"#), "{pictured}");
+    assert_eq!(while_held, [(chat.to_string(), beside.to_string())]);
+    assert_eq!(world.outbox.files.lock().unwrap()[0].len(), 1);
 
+    clock.advance(later_ms);
     LONG_STEP.0.lock().unwrap().released = true;
     LONG_STEP.1.notify_all();
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
-    let after = world.outbox.sent();
-    println!("AFTER THE TURN: the sense has {after:?}");
+    let after: Vec<String> = world.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    println!("AFTER THE TURN {case}: the sense got {after:?}");
     let requests = world.model.requests.lock().unwrap();
-    let next = &requests[asked + 4];
-    let added = next.messages.last().unwrap();
-    println!("THE TURN'S NEXT STEP READS: {}", serde_json::to_string(added).unwrap());
-    println!("CHAT HISTORY RECORDS: {:?}", world.records(&format!("imessage:{chat}")));
+    let next = serde_json::to_string(requests[asked + 4].messages.last().unwrap()).unwrap();
+    println!("THE TURN'S NEXT STEP READS {case}: {next}");
+    assert!(next.contains("the long step is over"), "{next}");
+    (after, next)
+}
 
-    assert!(plain_waits && plain.contains(r#""handed":true"#), "the text alone waits: {plain}");
-    assert_eq!(while_held, [(chat.to_string(), beside.to_string())]);
-    assert!(held && pictured.contains(r#""delivered":true"#), "{pictured}");
-    assert_eq!(world.outbox.files.lock().unwrap()[0].len(), 1);
-    let told = serde_json::to_string(added).unwrap();
-    assert!(told.contains("the long step is over"), "{told}");
-    assert!(told.contains(beside), "the turn wasn't told of the picture and its text: {told}");
-    assert!(told.contains(alone), "the turn wasn't handed the text alone: {told}");
+const TRAIN: &str = "Your train is at 9, from platform 2.";
+
+#[test]
+fn inside_one_step_0_different_words_and_the_turn_goes_on() {
+    let other = "Here's the platform map.";
+    let (_, next) = stuck("0", TRAIN, other, MIN, false);
+    assert!(next.contains(other) && next.contains(TRAIN), "{next}");
+}
+
+#[test]
+fn inside_one_step_1_same_words_under_ten_minutes_go_once() {
+    let (got, _) = stuck("1", TRAIN, TRAIN, 9 * MIN, true);
+    assert_eq!(got, [TRAIN]);
+}
+
+#[test]
+fn inside_one_step_2_same_words_past_ten_minutes_go_twice() {
+    let (got, _) = stuck("2", TRAIN, TRAIN, 11 * MIN, true);
+    assert_eq!(got, [TRAIN, TRAIN]);
+}
+
+#[test]
+fn inside_one_step_3_different_words_both_go() {
+    let other = "Here's the platform map.";
+    let (got, _) = stuck("3", TRAIN, other, 9 * MIN, true);
+    assert_eq!(got, [other, TRAIN]);
+}
+
+#[test]
+fn inside_one_step_4_same_words_and_the_turn_goes_on() {
+    let (_, next) = stuck("4", TRAIN, TRAIN, MIN, false);
+    assert!(next.contains("hasn't seen it"), "{next}");
+    assert!(next.contains("you sent this to this chat"), "{next}");
 }

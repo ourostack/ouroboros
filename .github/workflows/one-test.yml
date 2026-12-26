@@ -24,4 +24,4 @@ jobs:
             engine/target
           key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-ubuntu-latest-
-      - run: cargo test -p ouro-daemon --locked --test ouro-daemon inside_one_step -- --nocapture
+      - run: cargo test -p ouro-daemon --locked --test ouro-daemon inside_one_step -- --nocapture --test-threads=1
