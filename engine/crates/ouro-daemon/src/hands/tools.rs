@@ -1287,7 +1287,7 @@ impl DaemonTools {
             let note = match host.relay(sense, conversation_id, &handed, ctx.trust)? {
                 Relayed::NoRunningTurn => None,
                 Relayed::Handed => Some(
-                    "the turn running in this chat has it to say; if it writes nothing, this goes out as written, and if it leaves this out, you are woken with what it wrote. Don't resend it",
+                    "the turn running in this chat says it, or it goes out as written right after; don't resend it",
                 ),
                 Relayed::AlreadyHanded => Some(ALREADY_HANDED),
             };

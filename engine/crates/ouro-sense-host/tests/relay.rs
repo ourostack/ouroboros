@@ -127,15 +127,6 @@ struct Chat {
     rec: Arc<Recorder>,
     hold: Arc<Hold>,
     asked: Arc<Mutex<Vec<String>>>,
-    runner: Arc<FnRunner>,
-}
-
-/// The turn writes `text` to Alice with `send_message`.
-fn writes(rig: &Rig, text: &str) {
-    (rig.host
-        .send_proactive_with_receipt("chat", "c1", None, text, &[], text))
-    .unwrap();
-    rig.host.turn_wrote("chat-dm:c1");
 }
 
 impl Chat {
@@ -162,8 +153,7 @@ impl Chat {
             };
             then(&r.get().unwrap().upgrade().unwrap(), &read)
         };
-        let runner = FnRunner::new(run);
-        let rig = Arc::new(rig_on(clock, runner.clone(), |_| {}));
+        let rig = Arc::new(rig_on(clock, FnRunner::new(run), |_| {}));
         assert!(seen.set(Arc::downgrade(&rig)).is_ok());
         let (client, rec) = chat_with_alice(&rig);
         client.send_inbound(&dm("k2", "is it done?")).unwrap();
@@ -174,7 +164,6 @@ impl Chat {
             rec,
             hold,
             asked,
-            runner,
         }
     }
 
@@ -249,7 +238,7 @@ fn a_refusal_after_a_completed_hand_off_neither_reopens_nor_resends_it() {
         true,
         Box::new(|rig, read| {
             assert_eq!(read.len(), 1);
-            writes(rig, LINK);
+            rig.host.turn_wrote("chat-dm:c1");
             TurnReply::Refused {
                 reason: "safety".into(),
                 already_sent: true,
@@ -258,7 +247,7 @@ fn a_refusal_after_a_completed_hand_off_neither_reopens_nor_resends_it() {
     );
     assert_eq!(relay(&chat.rig, LINK, "sent"), Relayed::Handed);
     let rig = chat.rig.clone();
-    assert_eq!(chat.end(), [LINK]);
+    assert!(chat.end().is_empty());
     assert!(rig.store.turn_refused("chat:chat-dm:k2").unwrap());
     let handed = rig
         .store
@@ -276,59 +265,14 @@ fn a_hand_off_said_with_send_message_is_not_sent_again() {
         true,
         Box::new(|rig, read| {
             assert_eq!(read.len(), 1);
-            writes(rig, &format!("It works. {LINK}"));
+            rig.host.turn_wrote("chat-dm:c1");
             // This one comes after the turn's last word.
             assert_eq!(relay(rig, "and one more", "h5"), Relayed::Handed);
             TurnReply::Sent
         }),
     );
     assert_eq!(relay(&chat.rig, LINK, "h4"), Relayed::Handed);
-    let runner = chat.runner.clone();
-    assert_eq!(chat.end(), [&format!("It works. {LINK}"), "and one more"]);
-    assert!(runner.left_out.lock().unwrap().is_empty());
-}
-
-/// The turn read it and wrote something else. It may have had a reason, or have said it in its
-/// own words, so nothing more goes out and the agent is woken, once, with what the person got.
-#[test]
-fn a_hand_off_the_turn_leaves_out_wakes_the_agent() {
-    let failed = || TurnReply::Failed {
-        retryable: true,
-        outage: true,
-        detail: "provider unreachable".into(),
-    };
-    let cases: [(&str, Then); 3] = [
-        ("reply", Box::new(|_, _| TurnReply::Text("not yet".into()))),
-        (
-            "send_message",
-            Box::new(|rig, _| {
-                writes(rig, "not yet");
-                TurnReply::Sent
-            }),
-        ),
-        (
-            "failed after it",
-            Box::new(move |rig, _| {
-                writes(rig, "not yet");
-                failed()
-            }),
-        ),
-    ];
-    for (case, then) in cases {
-        let chat = Chat::running(true, then);
-        assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed, "{case}");
-        let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
-        let sent = chat.end();
-        assert!(!sent.iter().any(|t| t.contains(LINK)), "{case}: {sent:?}");
-        let woken = runner.left_out.lock().unwrap().clone();
-        assert_eq!(woken.len(), 1, "{case}: {woken:?}");
-        assert_eq!(woken[0].0, LINK, "{case}");
-        assert_eq!(woken[0].1[0], "not yet", "{case}");
-        let settled = rig.store.turn_attempt("chat:chat-dm:relay:h7").unwrap();
-        let settled = settled.map(|t| t.status);
-        assert_eq!(settled, Some(TurnStatus::Completed), "{case}");
-        assert_eq!(relay(&rig, LINK, "h7"), Relayed::AlreadyHanded, "{case}");
-    }
+    assert_eq!(chat.end(), ["and one more"]);
 }
 
 #[test]
@@ -533,14 +477,13 @@ fn a_hand_off_held_by_a_pause_goes_out_after_it() {
 }
 
 #[test]
-fn a_restart_sends_a_hand_off_no_turn_said_and_wakes_the_agent_about_one_left_out() {
+fn a_restart_sends_a_hand_off_no_turn_said_and_only_that() {
     let (runner, heard) = listening();
-    let rig = rig_with(runner.clone(), |_| {});
-    let gate = "the gate is B4";
-    for (key, text, said) in [("h12", LINK, false), ("h13", gate, true)] {
+    let rig = rig_with(runner, |_| {});
+    for (key, said) in [("h12", false), ("h13", true)] {
         let item = Handed {
             in_reply_to: Some("m7"),
-            ..handed(text, key)
+            ..handed(LINK, key)
         };
         let mut params = dm(&item.journal_key(), &item.framed());
         params.transport_meta = json!({"relay": item.meta()});
@@ -552,7 +495,7 @@ fn a_restart_sends_a_hand_off_no_turn_said_and_wakes_the_agent_about_one_left_ou
         };
         rig.store.record_inbound(&event, 1).unwrap();
         if said {
-            // The turn that read it answered, and what it said wasn't kept.
+            // The turn that read it answered.
             let store = &rig.store;
             store.join_turn("chat:chat-dm:k0", &journaled, 1).unwrap();
             let answer = SideEffectAttempt {
@@ -575,12 +518,6 @@ fn a_restart_sends_a_hand_off_no_turn_said_and_wakes_the_agent_about_one_left_ou
     assert!(rig.host.wait_idle(T));
     assert_eq!(rec.texts(), [LINK]);
     assert!(heard.lock().unwrap().is_empty(), "a model turn ran");
-    wait_for("the wake-up", || {
-        !runner.left_out.lock().unwrap().is_empty()
-    });
-    let woken = runner.left_out.lock().unwrap().clone();
-    assert_eq!(woken.len(), 1, "{woken:?}");
-    assert_eq!(woken[0].0, gate);
     client.shutdown();
 }
 

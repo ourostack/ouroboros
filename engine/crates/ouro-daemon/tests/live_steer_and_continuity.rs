@@ -317,6 +317,7 @@ impl SenseWorld {
             vec![],
         )
         .unwrap();
+        daemon.attach_sense_host(host.clone());
         let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
         let outbox = Arc::new(Outbox::default());
         let plugin = connect(&host, &token, Arc::clone(&outbox));
