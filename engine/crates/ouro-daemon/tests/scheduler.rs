@@ -1754,6 +1754,8 @@ fn saved_tasks_that_run_as_a_guests_are_shown_and_left_alone() {
         let task = serde_json::from_value(json!({
             "id": id, "title": "Tidy", "prompt": "Tidy up.", "schedule": "1h", "enabled": true,
             "one_shot": false, "status": status, "trust": trust,
+            // A guest is shown only what its own chat made.
+            "created_by_session": "owner",
         }));
         store.create_scheduled_task(&task.unwrap()).unwrap();
     }
