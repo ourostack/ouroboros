@@ -1,0 +1,29 @@
+name: one-test
+on:
+  push:
+    branches: ["scratch/busy-chat-answers"]
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: |
+          cargo test -p ouro-sense-host --locked --test main -- side:: called_unseen 2>&1 | tail -150; exit ${PIPESTATUS[0]}
