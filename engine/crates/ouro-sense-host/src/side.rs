@@ -1,0 +1,426 @@
+//! A person who writes while their chat's turn is busy or stuck hears something true within a
+//! minute.
+//!
+//! While a turn runs, the host keeps the messages nothing has answered yet ([`Unheard`]). When
+//! nothing has reached the chat [`ANSWER_AFTER_MS`] after the last of them, one ordinary turn
+//! runs beside the busy one, in the session `<chat>#side`. It is told what they wrote, what the
+//! busy turn was asked and how long that has run, and its words go straight out, into the chat's
+//! history and to the busy turn. There is one per chat, only where people type.
+//!
+//! Work is never started twice: whoever read a message first does what it asks. What the busy
+//! turn has read stays its own, and the side turn can only look things up and say how it stands.
+//! What it hasn't read is marked as taken before the side turn starts, and the side turn may do
+//! something small.
+
+use super::*;
+use crate::runner::{Beside, SILENT_REPLY};
+
+/// How long nothing may reach the chat after a message.
+// 45 s: Slugger 12-26, ouroboros#3756 wants a true word within a minute, and a turn takes some of it; guess, not measured
+const ANSWER_AFTER_MS: u64 = 45_000;
+
+/// How long after the first of several messages their sender may still be on one thought.
+// 2 min: Slugger 12-26, ouroboros#3756, the longest anyone who keeps writing waits; guess, not measured
+const ONE_THOUGHT_MS: u64 = 120_000;
+
+/// How much longer a turn gets that is writing its answer, or has only now got going.
+// 10 s: Slugger 12-26, ouroboros#3756, about what a last sentence takes; guess, not measured
+const A_MOMENT_MS: u64 = 10_000;
+
+/// How often a running turn's chat is looked at.
+// 1 s: this lane 12-26, small beside the 45 s it times, and nothing is read until someone waits; guess, not measured
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+/// Added to a message the busy turn hasn't read when a side turn takes it.
+const TAKEN: &str = "[Your side turn is on this one, because you were busy. What it says to them \
+     shows up here, so don't start the same work; if nothing shows up, it's yours.]";
+
+/// The session a chat's side turns run in.
+pub(super) fn session(ck: &str) -> String {
+    format!("{ck}#side")
+}
+
+/// What a chat's turn owes a word.
+#[derive(Default)]
+pub(super) struct Unheard {
+    /// The messages nothing has reached the chat since, with when each came, oldest first.
+    waiting: Vec<(u64, Job)>,
+    /// Whether the turn is writing something nobody sees yet.
+    writing: bool,
+    /// When the turn last started, or last waited for a model that is out.
+    held_ms: u64,
+}
+
+impl Unheard {
+    /// Something reached the chat at `at`.
+    fn heard(&mut self, at: u64) {
+        self.waiting.retain(|(came, _)| *came > at);
+    }
+
+    fn due(&self) -> Option<u64> {
+        let ((first, _), (last, _)) = (self.waiting.first()?, self.waiting.last()?);
+        let said_all = (last + ANSWER_AFTER_MS).min(first + ONE_THOUGHT_MS);
+        let more = if self.writing { A_MOMENT_MS } else { 0 };
+        Some((said_all + more).max(self.held_ms + A_MOMENT_MS))
+    }
+}
+
+/// What a side turn is started with.
+struct Errand {
+    /// The messages it answers, all from one person.
+    jobs: Vec<Job>,
+    /// When the first came.
+    since_ms: u64,
+    /// Whether the busy turn has read none of them, so what they ask is the side turn's to do.
+    takes: bool,
+    /// The busy turn's session, and what it runs on.
+    chat: String,
+    /// How long it has run, and how long since anything in it moved.
+    ran_ms: u64,
+    still_ms: u64,
+    /// The message it opened with, when that isn't one of `jobs`.
+    asked: Option<String>,
+}
+
+impl Job {
+    /// Marks it as taken by a side turn, for whichever turn reads it. Returns the words it steered
+    /// with, and those it does now.
+    fn take(&mut self) -> Option<(String, String)> {
+        let waited = self.waited.take();
+        self.waited = Some(waited.map_or(TAKEN.into(), |line| format!("{TAKEN}\n{line}")));
+        let was = self.steer.clone()?;
+        let now = format!("{TAKEN}\n{was}");
+        self.steer = Some(now.clone());
+        Some((was, now))
+    }
+}
+
+impl Mailbox {
+    /// The messages the turn hasn't read yet, and its control handle.
+    fn unread(&mut self) -> (impl Iterator<Item = &mut Job>, &CancelToken) {
+        let read = (self.steers.len()).saturating_sub(self.token.steering_len());
+        (self.steers.iter_mut().skip(read).flatten(), &self.token)
+    }
+}
+
+impl Conv {
+    /// Takes the message `key` for a side turn, unless the busy turn has read it.
+    fn take(&mut self, key: &str) -> bool {
+        if let Some(job) = self.queue.iter_mut().find(|job| job.key == key) {
+            job.take();
+            return true;
+        }
+        let Some(mailbox) = self.turn.open_mailbox() else {
+            return false;
+        };
+        let (mut unread, token) = mailbox.unread();
+        let words = unread.find(|job| job.key == key).and_then(Job::take);
+        words.is_some_and(|(was, now)| token.reword(&was, &now))
+    }
+
+    /// The errand the oldest unanswered message starts, with every other its sender left.
+    fn errand(&mut self, ck: &str, now_ms: u64) -> Option<Errand> {
+        let (since_ms, first) = self.unheard.waiting.first()?.clone();
+        let theirs = session_of(ck, &first.params);
+        let (jobs, others) = std::mem::take(&mut self.unheard.waiting)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(_, job)| {
+                job.sense_id == first.sense_id
+                    && job.params.sender_external_id == first.params.sender_external_id
+                    && session_of(ck, &job.params) == theirs
+            });
+        self.unheard.waiting = others;
+        let jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
+        let takes = jobs.iter().all(|job| self.take(&job.key));
+        let busy = self.snapshot(now_ms);
+        let opening = &self.turn.opening;
+        let asked = (jobs.iter().all(|job| job.key != opening.key))
+            .then(|| opening.said())
+            .flatten();
+        Some(Errand {
+            jobs,
+            since_ms,
+            takes,
+            chat: busy.session_id,
+            ran_ms: now_ms.saturating_sub(busy.started_ms),
+            still_ms: busy.still_ms,
+            asked: asked.map(|said| said.text),
+        })
+    }
+
+    /// The person has had `sent`: a handed line with the same words that the turn hasn't read no
+    /// longer says that they haven't.
+    fn already_went(&mut self, sent: &OutboundParams) {
+        let framed = |job: &mut Job| {
+            let handed = Handed::of(&job.params).filter(|handed| {
+                handed.key != sent.idempotency_key
+                    && handed.in_reply_to == sent.in_reply_to.as_deref()
+                    && handed.text.trim() == sent.text.trim()
+            })?;
+            let (was, now) = (job.steer.clone()?, handed.went());
+            job.steer = Some(now.clone());
+            Some((was, now))
+        };
+        self.queue.iter_mut().for_each(|job| {
+            framed(job);
+        });
+        if let Some(mailbox) = self.turn.open_mailbox() {
+            let (unread, token) = mailbox.unread();
+            for (was, now) in unread.filter_map(framed) {
+                token.reword(&was, &now);
+            }
+        }
+    }
+}
+
+impl Host {
+    fn on_conv<T>(&self, ck: &str, f: impl FnOnce(&mut Conv) -> T) -> Option<T> {
+        lock(&self.inner.convs).get_mut(ck).map(f)
+    }
+
+    /// Whether `job` is a person's message that the agent owes a word: not a control phrase, a
+    /// reaction, an answer to a card or group talk, and in a chat that a message sent unprompted
+    /// reaches.
+    pub(super) fn owes_a_word(&self, job: &Job, ck: &str) -> bool {
+        let p = &job.params;
+        let typed = (lock(&self.inner.links).get(&job.sense_id))
+            .is_some_and(|link| link.capabilities.typing);
+        let answers_card = job.steer.is_none()
+            && !(job.waited.is_some()
+                && matches!(job.bound_approval, IngressApprovalContext::NoneOpen));
+        typed
+            && (job.said().is_some() || !job.files.is_empty())
+            && !(answers_card || job.is_late_file() || job.is_control() || job.is_bare_reaction())
+            && self.reply_to(job, &session_of(ck, p)).is_some()
+            && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
+    }
+
+    /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
+    fn is_for_me(&self, p: &InboundParams) -> bool {
+        let me = &self.inner.config.agent_id;
+        let named = |text: &str| {
+            text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '\u{2019}'))
+                .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+                .any(|word| word.eq_ignore_ascii_case(me))
+        };
+        p.transport_meta["bot_mentioned"] == true
+            || (p.content_blocks.iter())
+                .any(|b| matches!(b, ContentBlock::Text { text } if named(text)))
+            || reply_target(p)
+                .and_then(|id| sense_quote(p).or_else(|| self.recall_quote(p, &id)))
+                .is_some_and(|quote| matches!(quote.author, QuoteAuthor::Agent))
+    }
+
+    /// Runs `work`, a turn in the chat `ck`, and answers beside it whoever hears nothing.
+    pub(super) fn beside<T>(&self, ck: &str, work: impl FnOnce() -> T) -> T {
+        let now = self.now();
+        self.on_conv(ck, |conv| conv.unheard.held_ms = now);
+        self.renewing(LOOK_EVERY, || self.look_beside(ck), work)
+    }
+
+    /// Notes that the turn answering `job` is `writing`, and whether what it wrote `shows`.
+    pub(super) fn note_writing(&self, job: &Job, writing: bool, shows: bool) {
+        let ck = conv_key(&job.params.transport, &job.params.conversation_id);
+        let now = self.now();
+        self.on_conv(&ck, |conv| {
+            conv.unheard.writing = writing;
+            if shows {
+                conv.unheard.heard(now);
+            }
+        });
+    }
+
+    /// A turn that rested because it is listening leaves everyone who wrote meanwhile to it.
+    pub(super) fn rested(&self, ck: &str, key: &str) {
+        let rest = self.inner.store.get_side_effect(&format!("rest:{key}"));
+        let receipt = rest.ok().flatten().and_then(|rest| rest.receipt);
+        let reason = receipt.as_ref().and_then(|r| r["reason"].as_str());
+        if reason.is_some_and(|reason| reason.to_lowercase().contains("listening")) {
+            self.on_conv(ck, |conv| conv.unheard.waiting.clear());
+        }
+    }
+
+    /// Tells the turn running in a chat what went there beside it.
+    pub(crate) fn pass_on(&self, sense: &str, conversation_id: &str, sent: &Handed<'_>) {
+        let words = format!(
+            "[sent to this chat from your session {}]\n{}",
+            sent.from, sent.text
+        );
+        let transport = self.unprompted_transport(sense);
+        // With no turn there, the chat's history has it for the next one.
+        let _ = self.steer_active_turn(&transport, conversation_id, &words);
+    }
+
+    /// Whether anything reached the chat of `p` since `since_ms`, and when it last did.
+    fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<u64> {
+        let sent = self.inner.store.last_sent(&p.conversation_id, since_ms);
+        sent.ok().flatten()
+    }
+
+    fn look_beside(&self, ck: &str) {
+        let (now, key) = (self.now(), session(ck));
+        if self.inner.closed.load(Ordering::SeqCst) || lock(&self.inner.active_keys).contains(&key)
+        {
+            return;
+        }
+        let due = self.on_conv(ck, |conv| {
+            let mailbox = conv.turn.mailbox.as_ref();
+            if mailbox.is_some_and(|m| m.token.waits()) {
+                conv.unheard.held_ms = now;
+            }
+            conv.unheard.due().filter(|due| *due <= now)?;
+            let (came, job) = conv.unheard.waiting.first()?;
+            Some((*came, job.params.clone()))
+        });
+        let Some((came, params)) = due.flatten() else {
+            return;
+        };
+        if let Some(at) = self.reached(&params, came) {
+            self.on_conv(ck, |conv| conv.unheard.heard(at));
+            return;
+        }
+        if !lock(&self.inner.active_keys).insert(key.clone()) {
+            return;
+        }
+        self.inner.queued.fetch_add(1, Ordering::SeqCst);
+        let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
+        let (host, ck) = (self.clone(), ck.to_string());
+        std::thread::spawn(move || {
+            if let Some(errand) = errand {
+                let ended = ouro_core::panics::catch(|| host.run_beside(&key, &errand));
+                host.end_beside(&ck, &errand, ended.unwrap_or("panicked"));
+            }
+            host.release(&key);
+        });
+    }
+
+    /// Runs `errand` in the session `side` and sends what it says. Returns how that went.
+    fn run_beside(&self, side: &str, errand: &Errand) -> &'static str {
+        let (first, began) = (&errand.jobs[0], self.now());
+        let p = &first.params;
+        let Some(binding) = self.inner.config.binding(&first.sense_id) else {
+            return "no sense";
+        };
+        let vouched = || self.sense_vouches(&first.sense_id, p).unwrap_or(false);
+        let friends = self.inner.friends.as_ref();
+        let sender = match identity::bind_inbound(binding, friends, p, vouched) {
+            Ok(sender) if sender.friend_trust > Trust::Stranger => sender,
+            _ => return "stranger",
+        };
+        let pictures = errand.jobs.iter().flat_map(Job::read);
+        let pictures = pictures.filter_map(|file| file.picture.as_ref());
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let last = errand.jobs.last().unwrap_or(first);
+        let to = self.reply_to(last, &session_of(&ck, p));
+        let request = TurnRequest {
+            session_id: side.to_string(),
+            text: self.side_brief(errand),
+            sender,
+            attempt: 1,
+            cancel: CancelToken::new(),
+            media: pictures.map(|(staged, _)| staged.clone()).collect(),
+            group: self.group_of(first),
+            reply_to: to.clone(),
+            clean_context: true,
+            inbound_key: None,
+        };
+        let beside = Beside {
+            chat: errand.chat.clone(),
+            takes: errand.takes,
+        };
+        let text = match self.inner.runner.run_beside(&request, &beside) {
+            TurnReply::Text(text) => text,
+            TurnReply::Sent => return "said",
+            TurnReply::Silent => return "said nothing",
+            _ => return "failed",
+        };
+        // The busy turn had these too, and has spoken: a second answer would only repeat it.
+        if !errand.takes && self.reached(p, began).is_some() {
+            return "overtaken";
+        }
+        let handed = Handed {
+            from: side,
+            text: &text,
+            in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
+            key: &format!("side:{}", first.key),
+        };
+        let runner = &self.inner.runner;
+        match runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed) {
+            Ok(()) => "said",
+            Err(_) => "not delivered",
+        }
+    }
+
+    /// Counts the side turn, and starts the clock again for what came while it ran: its words
+    /// answered none of that.
+    fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
+        let (now, p) = (self.now(), &errand.jobs[0].params);
+        self.on_conv(ck, |conv| {
+            for (came, _) in &mut conv.unheard.waiting {
+                *came = (*came).max(now + 1);
+            }
+        });
+        if errand.takes && ended != "said" {
+            let yours = "[Your side turn ended without a word to them, so what it took is yours.]";
+            let _ = self.steer_active_turn(&p.transport, &p.conversation_id, yours);
+        }
+        self.emit(
+            "side_turn",
+            Level::Info,
+            &[
+                ("sense_id", json!(errand.jobs[0].sense_id)),
+                ("conversation_id", json!(p.conversation_id)),
+                ("messages", json!(errand.jobs.len())),
+                ("took", json!(errand.takes)),
+                ("ended", json!(ended)),
+                ("waited_ms", json!(now.saturating_sub(errand.since_ms))),
+            ],
+        );
+    }
+
+    /// What the side turn is asked.
+    fn side_brief(&self, errand: &Errand) -> String {
+        let minutes = |ms: u64| match ms / 60_000 {
+            0 => "less than a minute".to_string(),
+            1 => "a minute".to_string(),
+            n => format!("{n} minutes"),
+        };
+        let may = if errand.takes {
+            "Answer what you know or can look up, and do something small if they ask for it. Leave \
+             anything long, and anything that spends, books, needs approval or writes to someone \
+             else, to that turn, and tell them it comes next."
+        } else {
+            "That turn has read these messages and may be doing what they ask, so start nothing: \
+             look something up if it helps, and tell them how it stands."
+        };
+        let mut brief = format!(
+            "[You are answering beside yourself. Your turn in this chat has been busy for {}, and \
+             last moved {} ago, so they have heard nothing since they wrote. Write one short \
+             message that is true now. Your final text goes straight to them, and that turn is \
+             told what you said. {may} If nothing true would help them, reply {SILENT_REPLY}.]\n",
+            minutes(errand.ran_ms),
+            minutes(errand.still_ms),
+        );
+        if let Some(asked) = &errand.asked {
+            brief += &format!(
+                "That turn was asked: \"{}\"\n",
+                clip(asked, RECOVERY_SEND_CHARS)
+            );
+        }
+        brief += "They wrote:";
+        for job in &errand.jobs {
+            let unread = job.files.iter().any(|file| file.get().is_none());
+            let lines = [
+                self.heading(&job.params, true),
+                job.waited.clone(),
+                job.said().map(|said| said.text),
+                unread.then(|| "[a file came with it, not opened yet]".into()),
+            ];
+            for line in lines.into_iter().flatten() {
+                brief.push('\n');
+                brief += &line;
+            }
+        }
+        brief
+    }
+}

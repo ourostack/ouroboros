@@ -15,6 +15,7 @@
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
+use crate::recent_exchange::{last_tool, recent_exchange};
 use crate::{Daemon, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
@@ -26,7 +27,7 @@ use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::Handed;
 use ouro_sense_host::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, ResumeReply, TurnReply,
+    ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, ReplyTo, ResumeReply, TurnReply,
     TurnRequest as SenseTurnRequest, TurnRunner,
 };
 use ouro_sense_host::transcribe::Whisper;
@@ -124,7 +125,10 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
 /// Allow the room observer to infer plain rest only if no command hook already received
 /// the decision. A tapback is a reaction, and an empty model completion proves nothing.
 fn observe_answer(req: &TurnRequest, report: &crate::TurnReport) -> bool {
+    // A side turn that says nothing decided nothing: the chat's own turn still has the message.
+    let beside = req.beside.is_some() && report.rest.is_some();
     report.status == "completed"
+        && !beside
         && (matches!(
             TurnReply::from_text(report.text.clone()),
             TurnReply::Text(_)
@@ -168,6 +172,77 @@ fn reply_from_error(err: crate::DaemonError) -> TurnReply {
 }
 
 impl DaemonTurnRunner {
+    /// The daemon's turn for the sense host's.
+    fn turn(&self, req: &SenseTurnRequest) -> TurnRequest {
+        let mut turn = TurnRequest::new(&req.session_id, &req.text);
+        turn.lane = self.lane;
+        turn.trust = req.sender.effective;
+        // bind_inbound also sets friend_trust to Acquaintance for admitted or vouched
+        // strangers. Even with a friend ID, we can't tell which source set that level.
+        if req
+            .sender
+            .friend_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && req.sender.friend_trust != Trust::Acquaintance
+        {
+            turn.trust_source = Some(if req.sender.effective < req.sender.friend_trust {
+                crate::TrustSource::TransportCapped(req.sender.friend_trust)
+            } else {
+                crate::TrustSource::KnownSender
+            });
+        }
+        turn.transport = Some(req.sender.transport.clone());
+        turn.sender_name = req.sender.display_name.clone();
+        turn.friend_id = req.sender.friend_id.clone();
+        turn.media = req.media.clone();
+        turn.group = req.group.clone();
+        turn.reply_to = req.reply_to.clone();
+        turn.clean_context = req.clean_context;
+        turn.inbound_key = req.inbound_key.clone();
+        turn
+    }
+
+    /// Runs `turn`, telling friends what it reads and answers.
+    fn answer(
+        &self,
+        turn: TurnRequest,
+        key: &str,
+        req: &SenseTurnRequest,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> TurnReply {
+        let turn = &turn;
+        // A side turn opens with the host's words. The messages it is about were told by theirs.
+        let opened = (turn.beside.is_none()).then(|| friends_living::opening(turn));
+        let (ran, so_far) = self.telling(turn, key, opened.into_iter().collect(), || {
+            self.daemon.run_turn_unjournaled_arc_streaming(
+                turn,
+                Arc::clone(&self.model),
+                req.cancel.clone(),
+                on_delta,
+            )
+        });
+        match ran {
+            Ok(report) => {
+                self.tell_answer(turn, &report, &so_far);
+                self.reply(report, turn)
+            }
+            Err(err) => {
+                let mut reply = reply_from_error(err);
+                if let TurnReply::Refused { already_sent, .. } = &mut reply
+                    && let Some(to) = &turn.reply_to
+                {
+                    *already_sent = self
+                        .daemon
+                        .saved_turn_deliveries(&turn.session, key)
+                        .iter()
+                        .any(|d| d.is_to(&to.sense, &to.conversation_id));
+                }
+                reply
+            }
+        }
+    }
+
     /// Runs the turn the host knows as `key`, telling friends each message it reads: those it
     /// opens with, or `opened` when the host keeps none for it, then each one that joins it, in
     /// order with what it writes in the room meanwhile, and all of them before its answer. Also
@@ -293,61 +368,19 @@ impl TurnRunner for DaemonTurnRunner {
         key: &str,
         on_delta: &mut dyn FnMut(&str),
     ) -> TurnReply {
-        let mut turn = TurnRequest::new(&req.session_id, &req.text);
-        turn.inbound_key = Some(key.into());
-        turn.lane = self.lane;
-        turn.trust = req.sender.effective;
-        // bind_inbound also sets friend_trust to Acquaintance for admitted or vouched
-        // strangers. Even with a friend ID, we can't tell which source set that level.
-        if req
-            .sender
-            .friend_id
-            .as_deref()
-            .is_some_and(|id| !id.trim().is_empty())
-            && req.sender.friend_trust != Trust::Acquaintance
-        {
-            turn.trust_source = Some(if req.sender.effective < req.sender.friend_trust {
-                crate::TrustSource::TransportCapped(req.sender.friend_trust)
-            } else {
-                crate::TrustSource::KnownSender
-            });
-        }
-        turn.transport = Some(req.sender.transport.clone());
-        turn.sender_name = req.sender.display_name.clone();
-        turn.friend_id = req.sender.friend_id.clone();
-        turn.media = req.media.clone();
-        turn.group = req.group.clone();
-        turn.reply_to = req.reply_to.clone();
-        turn.clean_context = req.clean_context;
-        turn.inbound_key = req.inbound_key.clone();
-        let turn = &turn;
-        let (ran, so_far) = self.telling(turn, key, vec![friends_living::opening(turn)], || {
-            self.daemon.run_turn_unjournaled_arc_streaming(
-                turn,
-                Arc::clone(&self.model),
-                req.cancel.clone(),
-                on_delta,
-            )
-        });
-        match ran {
-            Ok(report) => {
-                self.tell_answer(turn, &report, &so_far);
-                self.reply(report, turn)
-            }
-            Err(err) => {
-                let mut reply = reply_from_error(err);
-                if let TurnReply::Refused { already_sent, .. } = &mut reply
-                    && let Some(to) = &turn.reply_to
-                {
-                    *already_sent = self
-                        .daemon
-                        .saved_turn_deliveries(&turn.session, key)
-                        .iter()
-                        .any(|d| d.is_to(&to.sense, &to.conversation_id));
-                }
-                reply
-            }
-        }
+        self.answer(self.turn(req), key, req, on_delta)
+    }
+
+    fn run_beside(&self, req: &SenseTurnRequest, beside: &Beside) -> TurnReply {
+        let mut turn = self.turn(req);
+        let chat = self.daemon.canonical_session(&beside.chat);
+        let so_far = recent_exchange(&self.daemon, &chat, self.daemon.clock().now_ms());
+        let tool = last_tool(&self.daemon, &chat)
+            .map(|tool| format!("That turn's last tool call: {tool}.\n"));
+        turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());
+        turn.beside = Some(beside.takes);
+        let key = format!("sense:{}", random_hex(&OsRng, 12));
+        self.answer(turn, &key, req, &mut |_| {})
     }
 
     fn resume(
