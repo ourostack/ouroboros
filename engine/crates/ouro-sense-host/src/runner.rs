@@ -345,6 +345,23 @@ pub trait TurnRunner: Send + Sync {
         .map(|_| host.pass_on(sense, conversation_id, handed))
     }
 
+    /// Gives a handed message back to the agent to judge: the turn in its chat read it, and the
+    /// person has since got `got`, oldest first, which doesn't hold its words. When `unsure`, a
+    /// message that may not have arrived does, and won't be sent again. It was written by a
+    /// session of `trust`, so the turn it starts has that and no more, and only Family is shown
+    /// `got`. An error has the host try again later.
+    fn left_out(
+        &self,
+        _sense: &str,
+        _conversation_id: &str,
+        _handed: &Handed<'_>,
+        _trust: Trust,
+        _got: &[String],
+        _unsure: bool,
+    ) -> Result<(), String> {
+        Err("this runner has no agent to wake".into())
+    }
+
     /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction
     /// queue drops it.
     fn report_friction(&self, _note: &FrictionNote) {}
