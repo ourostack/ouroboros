@@ -26,4 +26,4 @@ jobs:
           key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-ubuntu-latest-
       - run: |
-          S=0; cargo clippy --locked -p ouro-sense-host -p ouro-daemon --all-targets -- -D warnings 2>&1 | tail -40 || S=1; cargo test -p ouro-sense-host --locked --test ouro-sense-host 2>&1 | grep -vE '\.\.\. ok$' | tail -70 || S=1; cargo test -p ouro-daemon --locked --test ouro-daemon -- hand steer side_turn relay left_out resume copies 2>&1 | grep -vE '\.\.\. ok$' | tail -70 || S=1; exit $S
+          S=0; cargo clippy --locked -p ouro-sense-host -p ouro-daemon --all-targets -- -D warnings 2>&1 | tail -40 || S=1; cargo test -p ouro-sense-host --locked --test ouro-sense-host 2>&1 | grep -vE '\.\.\. ok$' | tail -70 || S=1; cargo test -p ouro-daemon --locked --test ouro-daemon -- hand steer side_turn relay left_out resume proactive_send 2>&1 | grep -vE '\.\.\. ok$' | tail -70 || S=1; exit $S
