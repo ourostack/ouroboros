@@ -37,7 +37,8 @@ pub const OWED_ORIENT_AFTER_MS: u64 = 10 * 60 * 1000;
 const OWED_QUOTE_CHARS: usize = 1_000;
 const OWED_SHOWN: usize = 10;
 
-pub(super) const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
+/// What a turn is told before it says again what an unconfirmed iMessage may have said.
+pub const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
 
 pub(super) fn uncertain_imessage(m: &OwedMessage) -> bool {
     m.last_error.as_deref() == Some(REPLY_UNCONFIRMED)
@@ -228,14 +229,14 @@ impl Host {
             .map(|m| {
                 let p = &m.payload["params"];
                 self.recent_sends(
+                    super::LANDED,
                     p["transport"].as_str().unwrap_or_default(),
                     p["conversation_id"].as_str().unwrap_or_default(),
+                    since,
+                    super::RECENT_SENDS,
                 )
             })
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(at, _)| *at >= since)
-            .collect();
+            .unwrap_or_default();
         if !sent.is_empty() {
             brief.push_str(
                 "Since the oldest of them, you sent this chat (newest first); if that already \

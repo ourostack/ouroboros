@@ -12,6 +12,7 @@ use ouro_core::message::cut_off_call;
 use ouro_core::policy::ApprovalCheckpoint;
 use ouro_core::turn::GO_ON;
 use ouro_core::{ContentBlock, Message, Role};
+use ouro_sense_host::relay;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
@@ -259,15 +260,20 @@ pub(crate) fn find(
     if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
         return Ok(Found::Reply(reply));
     }
-    // Other turns ran in this conversation since: say which message this is about.
-    let ask = if history[end..].iter().any(|m| m.role == Role::User) {
-        format!(
-            "{GO_ON}\n\nThe message you were answering:\n{}",
-            req.message
-        )
-    } else {
-        GO_ON.into()
+    let mut ask = String::from(GO_ON);
+    let holds = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if relay::holds_handed(text));
+    let steps = &history[start..end];
+    let read = steps.iter().rposition(|m| m.content.iter().any(holds));
+    let here = |d: &Delivered| {
+        (req.reply_to.as_ref()).is_some_and(|to| d.is_to(&to.sense, &to.conversation_id))
     };
+    if read.is_some_and(|at| !deliveries(&steps[at..]).iter().any(here)) {
+        ask = format!("{ask}\n\n{}", relay::SEEN_TO);
+    }
+    // Other turns ran in this conversation since: say which message this is about.
+    if history[end..].iter().any(|m| m.role == Role::User) {
+        ask = format!("{ask}\n\nThe message you were answering:\n{}", req.message);
+    }
     Ok(Found::Steps { start, ask })
 }
 
