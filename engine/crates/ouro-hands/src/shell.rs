@@ -45,8 +45,8 @@ fn size(bytes: usize) -> String {
 fn if_blocked() -> Value {
     json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, less the agent's private folders such as `desk`, `friends` and `state`), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain; a guest's makes no symbolic links or named pipes",
-        "fix": "list a guest's workspace with glob; write to $TMPDIR or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain; a guest's makes no symbolic links or named pipes",
+        "fix": "write to $TMPDIR (in the agent's bundle, a guest's only place to write) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     })
 }
 
@@ -350,7 +350,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let shell_description = format!(
-            "Run a shell command. In a Family turn (the owner and family) it runs unsandboxed. In others a sandbox keeps it to the workspace and $TMPDIR, with no network, and hides private folders from guests; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
+            "Run a shell command. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace (for guests, of the bundle only `skills` and files from their chat) and $TMPDIR, with no network; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it there and wakes you when it exits or prints a match: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![

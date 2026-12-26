@@ -63,12 +63,10 @@ const OWNERS: [&str; 14] = [
     "vault",
 ];
 
-/// What in a bundle holds people's messages and the agent's notes about them. A guest's turn can't
-/// open, list or search it, except for the files sent in its own chat and its [`Place::temp`].
-const PRIVATE: [&str; 13] = [
-    ".git", "a2a", "arc", "awaiting", "desk", "diary", "facts", "friends", "journal", "state",
-    "tasks", "trips", "vault",
-];
+/// All that a guest's turn may open, list or search in a bundle, besides the files sent in its own
+/// chat and its [`Place::temp`]. An agent makes folders the engine has never heard of, so this names
+/// what is shared, never what is private.
+const SHARED: &str = "skills";
 
 /// Where a tool set works: `root`, the workspace, and the agent's `bundle`. They are one folder,
 /// except in an editor's session, whose workspace is the repository it has open. `store` says
@@ -96,18 +94,23 @@ impl Place {
         self.bundle.canonicalize().unwrap_or(self.bundle.clone())
     }
 
-    /// Whether `path`, an absolute one, is in one of the bundle's `folders`.
-    fn is_in(&self, folders: &[&str], path: &Path) -> bool {
-        let bundle = self.bundle();
-        // The file's real name when it exists. A new one is compared without case, since `Hooks.json`
-        // is `hooks.json` on most Macs.
+    /// What in the bundle's top folder `path`, an absolute one, is or is inside.
+    fn top(&self, path: &Path) -> Option<String> {
         let real = path.canonicalize().unwrap_or_else(|_| path.into());
-        let Ok(rel) = real.strip_prefix(&bundle) else {
-            return false;
-        };
-        let name = rel.iter().next().unwrap_or_default().to_string_lossy();
-        let name = name.to_uppercase().to_lowercase();
-        folders.contains(&name.as_str())
+        let rel = real.strip_prefix(self.bundle()).ok()?;
+        Some(rel.iter().next()?.to_string_lossy().into())
+    }
+
+    /// Whether `path` is one of the bundle's [`OWNERS`]. Names are compared without case, since a new
+    /// `Hooks.json` is `hooks.json` on most Macs.
+    fn is_owners(&self, path: &Path) -> bool {
+        let top = self.top(path).map(|t| t.to_uppercase().to_lowercase());
+        top.is_some_and(|t| OWNERS.contains(&t.as_str()))
+    }
+
+    /// Whether `path` is in the bundle and isn't [`SHARED`] with guests.
+    fn is_private(&self, path: &Path) -> bool {
+        self.top(path).is_some_and(|t| t != SHARED)
     }
 
     fn chat(&self, ctx: &ToolContext) -> String {
@@ -125,12 +128,12 @@ impl Place {
         temp.join(chat.iter().map(|b| format!("{b:02x}")).collect::<String>())
     }
 
-    /// The folders a walk leaves out of a turn at `trust`: for a guest, the [`PRIVATE`] ones.
+    /// What a walk leaves out of a turn at `trust`: for a guest, the bundle's private files.
     fn hidden(&self, trust: Trust) -> Vec<PathBuf> {
         let entries = trust.is_guest().then(|| std::fs::read_dir(self.bundle()));
         let entries = entries.into_iter().flatten().flatten().flatten();
         let paths = entries.map(|e| e.path());
-        paths.filter(|p| self.is_in(&PRIVATE, p)).collect()
+        paths.filter(|p| self.is_private(p)).collect()
     }
 
     /// The files people sent in the chat of `ctx`'s turn.
@@ -145,26 +148,25 @@ impl Place {
     }
 
     /// What a sandboxed command in `ctx`'s turn may read. A guest's command reads the workspace
-    /// less what is [`PRIVATE`], and the files sent in its chat.
+    /// less the bundle's private files, and the files sent in its chat.
     pub(crate) fn readable(&self, ctx: &ToolContext) -> Vec<PathBuf> {
         if !ctx.trust.is_guest() {
             return vec![self.root.clone()];
         }
-        let mut found = self.less(&PRIVATE);
+        let mut found = self.less(|p| self.is_private(p));
         found.extend(self.sent_here(ctx));
         found
     }
 
     /// What a sandboxed command in a turn at `trust` may write: the workspace, less the bundle's
-    /// [`OWNERS`]. What it may write it may also read, so a guest's is less what is [`PRIVATE`] too.
+    /// [`OWNERS`]. What it may write it may also read, so a guest's is less its private files too.
     pub(crate) fn writable(&self, trust: Trust) -> Vec<PathBuf> {
-        let private: &[&str] = if trust.is_guest() { &PRIVATE } else { &[] };
-        self.less(&[&OWNERS, private].concat())
+        self.less(|p| self.is_owners(p) || trust.is_guest() && self.is_private(p))
     }
 
-    /// The workspace less the bundle's `folders`. A sandbox only ever allows, so a folder that
-    /// holds any of them is granted entry by entry.
-    fn less(&self, folders: &[&str]) -> Vec<PathBuf> {
+    /// The workspace less what in the bundle is `held` out. A sandbox only ever allows, so a folder
+    /// that holds any of it is granted entry by entry.
+    fn less(&self, held: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
         let bundle = self.bundle();
         let mut found = Vec::new();
         let mut open = vec![self.root.canonicalize().unwrap_or(self.root.clone())];
@@ -174,7 +176,7 @@ impl Place {
                 // A link could lead back to what is held out.
                 let real = entries.filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()));
                 open.extend(real.map(|e| e.path()));
-            } else if !self.is_in(folders, &path) {
+            } else if !held(&path) {
                 found.push(path);
             }
         }
@@ -202,7 +204,7 @@ pub(crate) enum Access {
 
 /// The file `requested` names for `ctx`'s turn: anywhere on the machine for Family, whose turns act
 /// as the owner. Everyone else stays inside the workspace, and writes nothing in the bundle's
-/// [`OWNERS`], but for its [`Place::temp`]. A guest opens nothing [`PRIVATE`] but that and the files
+/// [`OWNERS`], but for its [`Place::temp`]. A guest opens nothing private but that and the files
 /// sent in its chat, and isn't told what is there. Nobody reaches the running database. A leading
 /// `~/` is the home folder.
 pub(crate) fn reach(
@@ -233,22 +235,24 @@ pub(crate) fn reach(
             "{e}, which is all a {trust:?}-trust turn can reach. Fix: use a path inside the workspace; the owner's own chats (Family trust) reach any file."
         )),
         _ if trust.is_guest()
-            && place.is_in(&PRIVATE, &at)
+            && place.is_private(&at)
             && !own_temp
             && (access == Access::Write || !is_sent_here(place, ctx, &at)) =>
         {
             Err(format!(
-                "`{requested}` is private: it is where the agent keeps people's messages and its notes, and this turn began with a guest ({trust:?} trust). Fix: use the files sent in this chat, by the path they came with, or work elsewhere in the workspace; the owner can ask in their own chat."
+                "`{requested}` is private: this turn began with a guest ({trust:?} trust), who can open only `{SHARED}` and the files sent in this chat, by the path they came with. Fix: write in this chat's own folder, `{}`; the owner can ask in their own chat for anything else.",
+                place.temp(ctx).display()
             ))
         }
         Ok(path)
             if trust < Trust::Family
                 && access == Access::Write
                 && !own_temp
-                && place.is_in(&OWNERS, &path) =>
+                && place.is_owners(&path) =>
         {
             Err(format!(
-                "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write elsewhere in the workspace, use `schedule_task` for work that repeats, or have the owner ask in their own chat."
+                "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
+                place.temp(ctx).display()
             ))
         }
         found => found,
@@ -386,8 +390,11 @@ fn walk(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
+        if skip.contains(&path) {
+            continue;
+        }
         if kind.is_dir() {
-            if entry.file_name() != ".git" && !skip.contains(&path) {
+            if entry.file_name() != ".git" {
                 walk(&path, skip, out);
             }
         } else if kind.is_file() {
@@ -402,6 +409,11 @@ fn walk(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
 /// Regular files under `dir` in sorted order, skipping `.git`, the privacy-guarded folders of the
 /// owner's home and what `place` hides from a turn at `trust`, and whether the walk stopped at its file limit before seeing them all.
 pub(crate) fn files_under(place: &Place, trust: Trust, dir: &Path) -> (Vec<PathBuf>, bool) {
+    // The workspace itself can be inside the bundle. A chat's own folder was let through by `reach`.
+    let temp = place.bundle().join("state/tmp");
+    if trust.is_guest() && place.is_private(dir) && !dir.starts_with(temp) {
+        return (Vec::new(), false);
+    }
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
     let mut skip = home.map_or_else(Vec::new, |h| ouro_sandbox::protected_folders(Path::new(&h)));
     skip.extend(place.hidden(trust));

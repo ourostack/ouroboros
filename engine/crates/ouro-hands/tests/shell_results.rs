@@ -25,7 +25,7 @@ fn ctx() -> ToolContext {
     ToolContext {
         bundle_id: "b".into(),
         session_id: "s".into(),
-        trust: Trust::Friend,
+        trust: Trust::Own,
         approved: false,
         subagent_depth: 0,
         action_key: None,
