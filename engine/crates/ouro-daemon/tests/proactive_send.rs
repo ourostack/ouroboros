@@ -326,6 +326,7 @@ fn connect(host: &Host, sense: &str, token: &str, outbox: Arc<impl SenseHandler>
             token,
             Capabilities {
                 reactions: true,
+                media_upload: true,
                 ..Default::default()
             },
         ),
