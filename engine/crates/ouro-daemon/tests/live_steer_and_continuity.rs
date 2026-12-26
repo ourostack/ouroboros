@@ -1294,7 +1294,7 @@ fn a_handed_line_the_reply_says_wakes_nobody() {
 fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
     let table = "There's a table at 8.";
     let send = json!({"sense": "imessage", "conversation_id": SAM_CHAT, "text": table});
-    for (tool, input, wakes) in [("send_message", send, 1), ("lookup", json!({}), 0)] {
+    for (tool, input, wakes) in [("send_message", send, 1), ("book", json!({}), 0)] {
         let model = ScriptedModel::new(Box::new(move |request, call| {
             let retried = asked(request).contains("You were cut off");
             let (id, name, input) = match call {
