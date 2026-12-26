@@ -14,12 +14,24 @@ pub mod scheduler;
 pub mod sign_ins;
 pub mod upkeep;
 
+use ouro_core::exec::Trust;
 use ouro_core::{OsRng, random_hex};
 
 impl crate::Daemon {
     /// Wakes the agent once, now, with `prompt`: a one-shot scheduled task of its own, so it
     /// waits for no chat. Answers the task's id.
     pub(crate) fn wake_agent(&self, title: String, prompt: String) -> crate::Result<String> {
+        self.wake_agent_as(Trust::Family, title, prompt)
+    }
+
+    /// [`wake_agent`](Self::wake_agent) for something a session of `trust` began: its turn runs
+    /// with that trust, never more.
+    pub(crate) fn wake_agent_as(
+        &self,
+        trust: Trust,
+        title: String,
+        prompt: String,
+    ) -> crate::Result<String> {
         let now_ms = self.clock().now_ms();
         let id = format!("task-{now_ms}-{}", random_hex(&OsRng, 4));
         let store = self.arc_store()?;
@@ -27,7 +39,7 @@ impl crate::Daemon {
             id.clone(),
             title,
             prompt,
-            "family",
+            trust.as_str(),
             now_ms,
         ))?;
         self.mark_snapshots_dirty();
