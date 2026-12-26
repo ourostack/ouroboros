@@ -3477,6 +3477,9 @@ def scenario_l(ctx: Context) -> ScenarioResult:
     m1, a1 = "Which platform does the 7:40 to the coast leave from?", "Platform 2, on time."
     m2, a2 = "And the 9:10 back?", "Platform 5 for the 9:10 back."
     with World("L", ctx) as w:
+        # A Desk that downloads slowly joins between the two turns, and brings its skills into a
+        # prompt that should differ only by the edit.
+        w.set_agent_setting("desk", False)
         w.model.add_rule("out", when_user_ends_with(m1), Reply(text=a1))
         w.model.add_rule("back", when_user_ends_with(m2), Reply(text=a2))
         w.start()
