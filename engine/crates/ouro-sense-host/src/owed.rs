@@ -230,12 +230,11 @@ impl Host {
                 self.recent_sends(
                     p["transport"].as_str().unwrap_or_default(),
                     p["conversation_id"].as_str().unwrap_or_default(),
+                    since,
+                    super::RECENT_SENDS,
                 )
             })
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(at, _)| *at >= since)
-            .collect();
+            .unwrap_or_default();
         if !sent.is_empty() {
             brief.push_str(
                 "Since the oldest of them, you sent this chat (newest first); if that already \

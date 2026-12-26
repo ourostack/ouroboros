@@ -20,6 +20,8 @@ pub const T: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Recorder {
+    /// Runs once, while the next message is being delivered.
+    pub during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub outbound: Mutex<Vec<OutboundParams>>,
     pub refusal: Mutex<Option<RpcError>>,
     pub typing: Mutex<Vec<TypingState>>,
@@ -36,6 +38,10 @@ pub struct Recorder {
 
 impl SenseHandler for Recorder {
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let during = self.during.lock().unwrap().take();
+        if let Some(during) = during {
+            during();
+        }
         self.outbound.lock().unwrap().push(p);
         if let Some(error) = self.refusal.lock().unwrap().clone() {
             return Err(error);
@@ -320,6 +326,8 @@ pub struct FnRunner {
     pub resume: Box<ResumeFn>,
     /// What the host recorded as friction.
     pub friction: Mutex<Vec<FrictionNote>>,
+    /// The handed messages the agent was woken about, each with what the person got instead.
+    pub left_out: Mutex<Vec<(String, Vec<String>)>>,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
 }
@@ -332,6 +340,7 @@ impl FnRunner {
             run: Box::new(run),
             resume: Box::new(|_| TurnReply::Silent),
             friction: Mutex::default(),
+            left_out: Mutex::default(),
             wrote: false.into(),
         })
     }
@@ -351,6 +360,18 @@ impl TurnRunner for FnRunner {
     }
     fn resume(&self, _s: &str, d: &ApprovalDecision, _c: &CancelToken) -> TurnReply {
         (self.resume)(d)
+    }
+    fn left_out(
+        &self,
+        _: &str,
+        _: &str,
+        handed: &ouro_sense_host::relay::Handed<'_>,
+        _: Trust,
+        got: &[String],
+    ) -> Result<(), String> {
+        let told = (handed.text.to_string(), got.to_vec());
+        self.left_out.lock().unwrap().push(told);
+        Ok(())
     }
     fn report_friction(&self, note: &FrictionNote) {
         self.friction.lock().unwrap().push(note.clone());
