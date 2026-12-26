@@ -21,7 +21,8 @@ use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
 use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::BoundSender;
-use ouro_sense_host::runner::{TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
+use ouro_sense_host::relay::{Handed, Relayed};
+use ouro_sense_host::runner::{Beside, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
 use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
@@ -300,12 +301,15 @@ struct SenseWorld {
 
 impl SenseWorld {
     fn new() -> Self {
+        Self::with(trip_model())
+    }
+
+    fn with(model: Arc<ScriptedModel>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
         let gate = Arc::new(Gate::default());
         let tools = TripTools::new(&gate);
         let daemon = Arc::new(Daemon::open(&root).unwrap().with_extra_tools(tools.clone()));
-        let model = trip_model();
         let host = build_sense_host(
             Arc::clone(&daemon),
             model.clone(),
@@ -777,6 +781,30 @@ fn guidance_a_daemon_turn_never_saw_is_counted_in_its_report() {
     assert!(!saved.contains("outdoor seating"), "{saved}");
 }
 
+/// `text` in `session` from Sam's handle, as the friend `friend_id` or as no friend.
+fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequest {
+    SenseTurnRequest {
+        session_id: session.into(),
+        text: text.into(),
+        sender: BoundSender {
+            transport: "imessage".into(),
+            external_id: SAM_PHONE.into(),
+            friend_id: friend_id.map(Into::into),
+            display_name: Some("Sam Rivera".into()),
+            friend_trust: Trust::Family,
+            ceiling: Trust::Family,
+            effective: Trust::Family,
+        },
+        attempt: 1,
+        cancel: CancelToken::new(),
+        media: Vec::new(),
+        group: None,
+        reply_to: None,
+        clean_context: false,
+        inbound_key: None,
+    }
+}
+
 /// Sam's iMessage conversation run through `DaemonTurnRunner` on a manual clock, with a model
 /// that answers each turn with the next scripted reply.
 struct Conversation {
@@ -828,29 +856,9 @@ impl Conversation {
     /// `friend_id` or as no friend; returns the agent's reply.
     fn says(&self, session: &str, friend_id: Option<&str>, text: &str) -> String {
         self.clock.advance(60_000);
-        let reply = self.runner.run(
-            &SenseTurnRequest {
-                session_id: session.into(),
-                text: text.into(),
-                sender: BoundSender {
-                    transport: "imessage".into(),
-                    external_id: SAM_PHONE.into(),
-                    friend_id: friend_id.map(Into::into),
-                    display_name: Some("Sam Rivera".into()),
-                    friend_trust: Trust::Family,
-                    ceiling: Trust::Family,
-                    effective: Trust::Family,
-                },
-                attempt: 1,
-                cancel: CancelToken::new(),
-                media: Vec::new(),
-                group: None,
-                reply_to: None,
-                clean_context: false,
-                inbound_key: None,
-            },
-            &mut |_| {},
-        );
+        let reply = self
+            .runner
+            .run(&from_sam(session, friend_id, text), &mut |_| {});
         let TurnReply::Text(reply) = reply else {
             panic!("Sam got no reply to {text:?}");
         };
@@ -1033,4 +1041,163 @@ fn a_tracked_promise_is_the_only_one_and_shows_until_it_is_closed() {
     let done = c.track(json!({"action": "close", "outcome": "kept", "id": tracked}));
     assert_eq!(done["was"], Value::Null, "{done}");
     assert!(c.open_for_sam().is_empty());
+}
+
+/// A side turn runs while the chat's own is at a tool: it reads that tool and the chat so far, and
+/// it holds what changes things only when what they ask is its to do.
+#[test]
+fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Arc::new(Gate::default());
+    let model = Arc::new(ScriptedModel::new(Box::new(|req, _| {
+        let heard = req.messages.last().map(own_words).unwrap_or_default();
+        Ok(
+            if heard.contains("copy the photos") && !heard.contains("the van?") {
+                let look =
+                    ouro_core::ContentBlock::tool_use("t1", "lookup", json!({"disk": "photos"}));
+                vec![
+                    ModelEvent::Block(look),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![
+                    ModelEvent::TextDelta("At 15:40.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            },
+        )
+    })));
+    let trip = TripTools {
+        gate: Arc::clone(&gate),
+        ran: Mutex::default(),
+    };
+    let daemon = Daemon::open(bundle(dir.path()))
+        .unwrap()
+        .with_tools(Box::new(trip));
+    let runner = DaemonTurnRunner::new(Arc::new(daemon), model.clone(), LaneName::Outward);
+    std::thread::scope(|scope| {
+        let busy = scope.spawn(|| {
+            let ask = from_sam(SAM_SESSION, Some("friend-sam"), "copy the photos over");
+            runner.run(&ask, &mut |_| {})
+        });
+        gate.wait_reached(1);
+        for (takes, tools) in [(false, vec!["lookup"]), (true, vec!["book", "lookup"])] {
+            let side = format!("{SAM_SESSION}#side");
+            let mut ask = from_sam(&side, Some("friend-sam"), "what time's the van?");
+            ask.clean_context = true;
+            let beside = Beside {
+                chat: SAM_SESSION.into(),
+                takes,
+            };
+            let reply = runner.run_beside(&ask, &beside);
+            assert!(matches!(reply, TurnReply::Text(text) if text == "At 15:40."));
+            let asked = model.requests().pop().unwrap();
+            let heard = asked.messages.last().map(own_words).unwrap_or_default();
+            assert!(
+                heard.contains(r#"last tool call: lookup {"disk":"photos"}"#),
+                "{heard}"
+            );
+            assert!(heard.contains("copy the photos over"), "{heard}");
+            let mut held: Vec<_> = asked.tools.iter().map(|t| t.name.as_str()).collect();
+            held.retain(|name| ["book", "lookup"].contains(name));
+            held.sort_unstable();
+            assert_eq!(held, tools);
+        }
+        gate.release();
+        assert!(matches!(busy.join().unwrap(), TurnReply::Text(_)));
+    });
+}
+
+const TRAIN: &str = "Your train is at 9, from platform 2.";
+
+/// Sam's chat, busy with a lookup when another session gives it the train line to say. The turn
+/// reads the line, then takes `steps`. Returns what Sam got and what the agent is woken with.
+fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<String>) {
+    let w = SenseWorld::with(Arc::new(ScriptedModel::new(Box::new(move |_, call| {
+        Ok(match call.checked_sub(1) {
+            None => vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            Some(step) => steps[step as usize].clone(),
+        })
+    }))));
+    w.sam_writes("k1", "find a table for tonight");
+    w.gate.wait_reached(1);
+    let handed = Handed {
+        from: "cli",
+        text: TRAIN,
+        in_reply_to: None,
+        key: "train",
+    };
+    let relayed = w.host.relay("imessage", SAM_CHAT, &handed, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let asked = w.model.requests().pop().unwrap();
+    assert!(
+        serde_json::to_string(&asked).unwrap().contains(TRAIN),
+        "the turn read it"
+    );
+    let got = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    let store = w.daemon.arc_store().unwrap();
+    let woken = store.list_scheduled_tasks().unwrap().into_iter();
+    (got, woken.map(|task| task.prompt).collect())
+}
+
+fn says(text: &str) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta(text.into()),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ]
+}
+
+/// The turn that read another session's words answers without them: nobody would know.
+#[test]
+fn a_handed_line_an_ordinary_reply_leaves_out_wakes_the_agent() {
+    let (got, woken) = after_a_handed_train_line(vec![says("There's a table at 8.")]);
+    assert_eq!(got, ["There's a table at 8."]);
+    let [woken] = &woken[..] else {
+        panic!("one wake-up expected, got {woken:?}");
+    };
+    for part in [TRAIN, "There's a table at 8.", "`cli`", SAM_CHAT] {
+        assert!(woken.contains(part), "{part}: {woken}");
+    }
+}
+
+/// The same, for a turn that writes with `send_message` and then rests.
+#[test]
+fn a_handed_line_a_send_message_leaves_out_wakes_the_agent() {
+    let input = json!({
+        "sense": "imessage",
+        "conversation_id": SAM_CHAT,
+        "text": "There's a table at 8.",
+    });
+    let (got, woken) = after_a_handed_train_line(vec![
+        vec![
+            ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                "t2",
+                "send_message",
+                input,
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        says("NO_REPLY"),
+    ]);
+    assert_eq!(got, ["There's a table at 8."]);
+    let [woken] = &woken[..] else {
+        panic!("one wake-up expected, got {woken:?}");
+    };
+    for part in [TRAIN, "There's a table at 8.", "`cli`", SAM_CHAT] {
+        assert!(woken.contains(part), "{part}: {woken}");
+    }
+}
+
+/// Said as written, however it is punctuated: nothing more goes out and nobody is woken.
+#[test]
+fn a_handed_line_the_reply_says_wakes_nobody() {
+    let reply = "There's a table at 8. **Your train is at 9, from platform 2!**";
+    let (got, woken) = after_a_handed_train_line(vec![says(reply)]);
+    assert_eq!(got, [reply]);
+    assert!(woken.is_empty(), "{woken:?}");
 }
