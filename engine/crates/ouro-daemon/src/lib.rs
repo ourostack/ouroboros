@@ -58,17 +58,16 @@ use ouro_core::hooks::Hooks;
 use ouro_core::message::media_note;
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
     ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock, ToolContext,
-    ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
-    estimate_tokens, random_hex, sort_tool_descriptors,
+    CancelToken, Clock, ContentBlock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock, ToolContext, ToolExecutor,
+    Trust, Usage, apply_conversation_cache_checkpoint, estimate_tokens, random_hex,
+    sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
@@ -192,12 +191,10 @@ const SEEN_AS_WRITTEN: &str = "They see what you write here as you write it. It 
 
 /// The chat a turn answers. One person on a chat in [`MID_TURN_CHATS`] who may be written to
 /// mid-turn is shown to the model as how long they have waited, since `since_ms`.
-/// A side turn's own words are seen only once it ends, so it is told of nobody waiting.
 fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiting> {
     let to = req.reply_to.as_ref()?;
     let chat = MID_TURN_CHATS.iter().find(|(s, ..)| *s == to.sense);
-    let waits =
-        chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend && req.beside.is_none();
+    let waits = chat.is_some() && req.group.is_none() && req.trust >= Trust::Friend;
     let who = req
         .sender_name
         .as_deref()
@@ -212,18 +209,6 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
     })
-}
-
-/// The `tools` a turn for `req` holds: a side turn has none that asks for an approval, and only
-/// those that read when what it was asked is the busy turn's to do.
-fn beside_tools(req: &TurnRequest, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
-    let Some(takes) = req.beside else {
-        return tools;
-    };
-    let may = |d: &ToolDescriptor| d.effect == Effect::Read || (takes && !d.confirm);
-    let allowed = tools.descriptors().into_iter().filter(may);
-    let allowed = allowed.map(|d| d.name).collect();
-    Arc::new(NarrowedTools::new(tools, allowed))
 }
 
 /// Whether one person who may be written to mid-turn sees the turn's text as it is written.
@@ -381,11 +366,6 @@ pub struct TurnRequest {
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
-    /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
-    /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
-    /// read, and never one that needs an approval.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beside: Option<bool>,
 }
 
 impl TurnRequest {
@@ -411,7 +391,6 @@ impl TurnRequest {
             group: None,
             reply_to: None,
             clean_context: false,
-            beside: None,
         }
     }
 }
@@ -6303,7 +6282,6 @@ impl Daemon {
             saved
         };
         let hooks = Arc::new(self.hooks()?);
-        let child_model = child_model.filter(|_| req.beside.is_none());
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -6313,14 +6291,11 @@ impl Daemon {
                 &req.session,
                 Arc::new(CompositeTools::new(vec![
                     rest.clone(),
-                    rest.watch(beside_tools(
-                        req,
-                        self.tools_with_subagents(
-                            shared,
-                            &hooks,
-                            self.subagent_turn_config(req, model_name, &evidence),
-                            child_model,
-                        ),
+                    rest.watch(self.tools_with_subagents(
+                        shared,
+                        &hooks,
+                        self.subagent_turn_config(req, model_name, &evidence),
+                        child_model,
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
                 ])),

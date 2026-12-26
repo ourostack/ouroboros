@@ -54,7 +54,6 @@ use ouro_sense_sdk::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -75,9 +74,6 @@ mod decisions;
 mod owed;
 
 pub use owed::{OWED_ORIENT_AFTER_MS, OWED_WINDOW_MS, STALE_OWED_MS, owed_orientation};
-
-#[path = "side.rs"]
-mod side;
 
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
@@ -306,7 +302,6 @@ impl Job {
 struct Conv {
     turn: Turn,
     queue: VecDeque<Job>,
-    unheard: side::Unheard,
 }
 
 /// The turn a conversation's worker is on, from taking up its job until it is finished.
@@ -457,7 +452,6 @@ impl Conv {
         Self {
             turn: Turn::new(job, ck, now_ms),
             queue: VecDeque::new(),
-            unheard: Default::default(),
         }
     }
 
@@ -1239,7 +1233,7 @@ impl Host {
 
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
     /// [`relay`]). The session it comes from is trusted at `trust`. With no turn there, or from
-    /// the chat's own session or its side turn, answers [`Relayed::NoRunningTurn`] having journaled nothing, and
+    /// the chat's own session, answers [`Relayed::NoRunningTurn`] having journaled nothing, and
     /// the caller sends it. Refused while outbound messaging is paused.
     pub fn relay(
         &self,
@@ -1336,7 +1330,6 @@ impl Host {
         let Some(conv) = convs
             .get_mut(&ck)
             .filter(|conv| handed.from != ck && handed.from != conv.turn.session_id)
-            .filter(|_| handed.from != side::session(&ck))
         else {
             return Ok(Relayed::NoRunningTurn);
         };
@@ -2126,17 +2119,14 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
-        let owed = self.owes_a_word(&job, &ck).then(|| (now, job.clone()));
         let (start, joined) = {
             let mut convs = lock(&self.inner.convs);
-            let (conv, first) = match convs.entry(ck.clone()) {
-                Entry::Occupied(conv) => (conv.into_mut(), false),
-                Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
-            };
-            conv.unheard.waiting.extend(owed);
-            match first {
-                true => (Some(job), 0),
-                false => (None, conv.admit(job, &ck)),
+            match convs.get_mut(&ck) {
+                Some(conv) => (None, conv.admit(job, &ck)),
+                None => {
+                    convs.insert(ck.clone(), Conv::new(&job, &ck, now));
+                    (Some(job), 0)
+                }
             }
         };
         self.emit_steered(&transport, joined);
@@ -2314,14 +2304,6 @@ impl Host {
             let unseen = conv.close();
             let absorbed = std::mem::take(&mut conv.turn.absorbed);
             let following = conv.queue.pop_front();
-            // It answered, or chose not to answer, everything else.
-            let still = |job: &Job| {
-                following
-                    .iter()
-                    .chain(&conv.queue)
-                    .any(|q| q.key == job.key)
-            };
-            conv.unheard.waiting.retain(|(_, job)| still(job));
             match &following {
                 Some(job) => conv.turn = Turn::new(job, ck, now),
                 None => {
@@ -2474,18 +2456,15 @@ impl Host {
         // A hangup refusal already completed the turn alongside its journal entry,
         // even when an approval had to return false to keep its card undelivered.
         let finished = self.renewing(
-            self.typing_renewal(),
             || {
                 let _ = store.note_turn_alive(&job.key, self.now());
             },
             || {
-                self.beside(ck, || {
-                    self.run_job(
-                        &mut ctx,
-                        #[cfg(windows)]
-                        decided,
-                    )
-                })
+                self.run_job(
+                    &mut ctx,
+                    #[cfg(windows)]
+                    decided,
+                )
             },
         );
         ctx.refusal_settled
@@ -2803,7 +2782,6 @@ impl Host {
         // start, and a turn of many tool calls can run far longer than that.
         let link = ctx.link;
         let reply = self.renewing(
-            self.typing_renewal(),
             || {
                 if !cancel.waits() {
                     self.typing(link, &job.params, TypingState::Start);
@@ -2819,7 +2797,6 @@ impl Host {
             },
         );
         self.close_mailbox(ck, &reply, &cancel, None);
-        self.note_writing(job, false, false);
         self.typing(ctx.link, &job.params, TypingState::Stop);
         let reply = if cancel.is_cancelled()
             && !matches!(reply, TurnReply::Refused { .. } | TurnReply::Deferred)
@@ -2833,12 +2810,9 @@ impl Host {
         self.finish_reply(ctx, ck, reply, Some(stream))
     }
 
-    fn typing_renewal(&self) -> Duration {
-        Duration::from_millis(self.inner.config.typing_renew_ms.max(1))
-    }
-
-    /// Does `work`, and `renew` as often as `every` until it is done.
-    fn renewing<T>(&self, every: Duration, renew: impl Fn() + Send, work: impl FnOnce() -> T) -> T {
+    /// Does `work`, and `renew` every `typing_renew_ms` until it is done.
+    fn renewing<T>(&self, renew: impl Fn() + Send, work: impl FnOnce() -> T) -> T {
+        let every = Duration::from_millis(self.inner.config.typing_renew_ms.max(1));
         let (working, done) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -2898,11 +2872,7 @@ impl Host {
         } else {
             delta
         };
-        let starts = stream.buffer.is_empty() && !delta.is_empty();
         stream.buffer.push_str(delta);
-        if starts {
-            self.note_writing(ctx.job, true, false);
-        }
         // Hold back what may yet be the silence sentinel, so it is never shown as it is typed.
         if !ctx.link.capabilities.streaming_edits
             || (stream.id.is_none() && crate::runner::may_become_silent(&stream.buffer))
@@ -2916,17 +2886,13 @@ impl Host {
             OutboundKind::StreamUpdate
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
-        let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
-        if sent.is_ok() {
-            self.note_writing(ctx.job, true, true);
-        }
+        let _ = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
     }
 
     /// What the agent wrote before calling tools is a finished message in a chat: it is closed
     /// now, and the next words open a new one below anything the person sent meanwhile. Where
     /// the turn itself is on show (the app draws no typing), it stays one reply.
     fn end_step(&self, ctx: &mut Ctx<'_>, stream: &mut StreamState) {
-        self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
             return;
@@ -3070,7 +3036,6 @@ impl Host {
                     ctx.wrote = true;
                     return true;
                 }
-                self.rested(ck, &ctx.job.key);
                 if owed::is_owed_replay(&ctx.job.key) {
                     self.settle_judged(&ctx.job.params, &ctx.job.key);
                 }
@@ -5508,8 +5473,6 @@ impl Host {
                         ("message_id", json!(msg_id)),
                     ],
                 );
-                let ck = conv_key(&params.transport, conversation_id);
-                self.on_conv(&ck, |conv| conv.already_went(params));
                 Ok((msg_id, false))
             }
             Err(e) => {
