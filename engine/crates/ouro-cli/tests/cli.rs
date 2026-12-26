@@ -1824,3 +1824,66 @@ fn down_unloads_the_agents_launchd_job_and_up_loads_it_again() {
     assert_eq!(down["data"]["launch_agent"], label);
     assert!(!home.join("loaded").exists() && !running());
 }
+
+/// The red to turn green in ourostack/ouroboros#3802: a throwaway daemon stopped with SIGSTOP
+/// stayed frozen for ever. Its minder now brings it back on the third look.
+#[cfg(unix)]
+#[test]
+fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let b = root.to_str().unwrap();
+    let exe = env!("CARGO_BIN_EXE_ouro-v2");
+    let ouro = |args: &[&str]| {
+        let out = Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    /// Ends whatever the test leaves running: the frozen daemon, and the one after it.
+    struct Cleanup(String, &'static str, String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("kill").args(["-KILL", &self.0]).status();
+            let _ = Command::new(self.1)
+                .args(["down", "--bundle", &self.2])
+                .stdin(Stdio::null())
+                .output();
+        }
+    }
+    assert_eq!(call(&["migrate-arc", "--bundle", b]).exit, EXIT_DONE);
+    let up: Value = serde_json::from_str(&ouro(&["up", "--bundle", b, "--json"])).unwrap();
+    assert_eq!(up["ok"], true, "{up}");
+    let frozen = ouro_daemon::read_descriptor(&root).unwrap();
+    let pid = frozen.pid.to_string();
+    let _cleanup = Cleanup(pid.clone(), exe, b.to_string());
+    let mind = || ouro(&["mind", "--bundle", b, "--wait", "1"]);
+    assert_eq!(mind(), "", "a daemon that answers is left alone");
+
+    assert!(
+        Command::new("kill")
+            .args(["-STOP", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(mind().contains("frozen at look 1 of 3"));
+    assert!(mind().contains("frozen at look 2 of 3"));
+    let third = mind();
+    assert!(third.contains("a new daemon answers"), "{third}");
+    let back = ouro_daemon::read_descriptor(&root).unwrap();
+    assert_ne!(back.pid, frozen.pid);
+    assert!(
+        ouro_daemon::ControlClient::from_descriptor(&back)
+            .health()
+            .is_ok()
+    );
+    assert_eq!(mind(), "", "the new daemon answers");
+
+    assert_eq!(call(&["down", "--bundle", b]).exit, EXIT_DONE);
+    assert_eq!(mind(), "", "a daemon stopped on purpose stays stopped");
+    assert!(ouro_daemon::read_descriptor(&root).is_none_or(|d| d.pid == back.pid));
+    assert!(!ouro(&["status", "--bundle", b, "--json"]).contains("\"daemon_running\":true"));
+}

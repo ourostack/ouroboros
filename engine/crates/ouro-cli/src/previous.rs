@@ -189,7 +189,7 @@ fn undo(dir: &Path, replaced: Option<&Record>) -> String {
     }
 }
 
-fn go_back(dir: &Path, now_ms: u64) -> (OutcomeBuilder, String) {
+pub(crate) fn go_back(dir: &Path, now_ms: u64) -> (OutcomeBuilder, String) {
     let installed = Record::read(&dir.join(main_binary()));
     let Some(earlier) = kept(dir) else {
         let why = format!("no earlier build is kept in {}", dir.display());
