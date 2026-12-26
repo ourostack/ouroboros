@@ -441,6 +441,7 @@ export function usage(): string {
     "  ouro backup verify <file or name> [--agent <name>] [--json]",
     "  ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
     "  ouro restart [--agent <name>] [--json]",
+    "  ouro mind [--agent <name>] [--wait <seconds>] [--json]",
     "  ouro cancel --session <id> [--agent <name>] [--json]",
     "  ouro approvals [--agent <name>] [--json]",
     "  ouro approvals decide --checkpoint <id> --digest <digest> --why <reason> [--deny] [--session <id>] [--lane <outward|inner>] [--trust <stranger|acquaintance|friend|family>] [--agent <name>] [--dry-run] [--json]",
@@ -3150,6 +3151,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     return parseV2Command("backup", args)
   }
   if (head === "restart") return parseV2Command("restart", args)
+  if (head === "mind") return parseV2Command("mind", args)
   if (head === "cancel") return parseV2Command("cancel", args)
   if (head === "models") return parseV2Command("models", args)
   if (head === "senses") return parseV2Command("senses", args)
