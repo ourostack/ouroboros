@@ -1,0 +1,91 @@
+name: Batch v2 releases
+
+on:
+  schedule:
+    # 15 min: Copilot 2026-12-25, leave room for a missed tick and the Mac queue (#3778); derived.
+    - cron: "7,22,37,52 * * * *"
+  pull_request:
+    paths:
+      - ".github/scripts/v2-batch*"
+      - ".github/workflows/rust-v2-batches.yml"
+      - ".github/workflows/rust-v2-release.yml"
+      - ".github/workflows/see-it-working.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: >-
+          node --test --experimental-test-coverage
+          --test-coverage-include='.github/scripts/v2-batch.cjs'
+          --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100
+          .github/scripts/v2-batch.node-test.cjs
+
+  batch:
+    if: github.event_name == 'schedule' && github.repository == 'ourostack/ouroboros' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # 15 min: Copilot 2026-12-25, a stuck reconciler should yield to the next tick; derived.
+    timeout-minutes: 15
+    concurrency:
+      group: rust-v2-batch
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+      pull-requests: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Reconcile publication and prepare an exact reservation
+        id: prepare
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const coordinator = require('./.github/scripts/v2-batch.cjs')
+            const plan = await coordinator.batch({
+              github, context, core, deadline: message => core.setOutput('deadline', message),
+            })
+            if (plan) {
+              const name = coordinator.reservation(plan.tag, context.sha, plan.object)
+              require('node:fs').writeFileSync(`${process.env.RUNNER_TEMP}/reservation`, name)
+              core.setOutput('reservation', name)
+              core.setOutput('plan', JSON.stringify(plan))
+            }
+
+      - name: Bind the tag object to this scheduling run
+        if: steps.prepare.outputs.reservation != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.prepare.outputs.reservation }}
+          path: ${{ runner.temp }}/reservation
+          if-no-files-found: error
+
+      - name: Reserve and dispatch only a recorded tag
+        if: ${{ !cancelled() && steps.prepare.outputs.plan != '' }}
+        uses: actions/github-script@v8
+        env:
+          PLAN: ${{ steps.prepare.outputs.plan }}
+        with:
+          script: |
+            const plan = JSON.parse(process.env.PLAN)
+            await require('./.github/scripts/v2-batch.cjs').reserve({ github, context, core, plan })
+
+      - name: Two-hour publication deadline
+        if: ${{ !cancelled() && steps.prepare.outputs.deadline != '' }}
+        env:
+          MISSED: ${{ steps.prepare.outputs.deadline }}
+        run: |
+          printf '%s\n' "$MISSED"
+          exit 1

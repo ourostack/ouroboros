@@ -1,0 +1,1 @@
+Merged v2 engine fixes are grouped into automatic releases instead of waiting for someone to push a tag. A blocked release names its failed check and affected fixes on one open issue. Installed agents still respect update holds.

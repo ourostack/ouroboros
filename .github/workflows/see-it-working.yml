@@ -9,8 +9,36 @@ on:
   workflow_dispatch:
 permissions: {}
 jobs:
+  published:
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.name == 'rust-v2-release' &&
+      github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v2-') &&
+      (github.event.workflow_run.event == 'push' ||
+       (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.actor.login == 'github-actions[bot]'))
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    outputs:
+      verified: ${{ steps.proof.outputs.result }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/github-script@v8
+        id: proof
+        with:
+          script: |
+            return require('./.github/scripts/v2-batch.cjs').observedPublication({ github, context })
+
   list:
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    needs: published
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.name == 'coverage-gate' && github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push') || needs.published.outputs.verified == 'true')
     permissions:
       contents: read
       issues: write

@@ -1,7 +1,12 @@
 name: rust-v2-release
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' &&
+      startsWith(github.ref, 'refs/tags/v2-alpha.') && inputs.version == github.ref_name && inputs.batch_object != '' &&
+      format('Publish {0} ({1})', github.ref_name, inputs.batch_object) || '' }}
 
 # Cross-platform release packaging for Ouroboros v2 (ouro-v2):
-# - Tag pushes (`v2-*`): builds stripped binaries across macOS (arm64 + x86_64),
+# - Tag pushes (`v2-*`) and verified scheduled batches dispatched on their tag:
+#   builds stripped binaries across macOS (arm64 + x86_64),
 #   Linux (x86_64 + native arm64), and Windows (x86_64), signs the macOS ones, runs the lived-in release gate
 #   (engine/tools/lived-in, strict) on the macOS arm64 and Linux x86_64 binaries before
 #   they are packaged, verifies engine/Dockerfile.v2 on native linux/amd64 and linux/arm64,
@@ -24,9 +29,15 @@ on:
         required: false
         default: ""
         type: string
+      batch_object:
+        description: "Reserved for the scheduling workflow. Manual runs never publish."
+        required: false
+        default: ""
+        type: string
   pull_request:
     paths:
       - ".github/workflows/rust-v2-release.yml"
+      - ".github/scripts/v2-batch.cjs"
       - "engine/Dockerfile.v2"
       - "engine/build-commit.rs"
       - "engine/crates/ouro-core/release-binaries.txt"
@@ -190,18 +201,39 @@ jobs:
   resolve-version:
     name: resolve release version
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       is_tag: ${{ steps.resolve.outputs.is_tag }}
     steps:
+      - name: Load the batch verifier from main
+        if: &batch_dispatch github.event_name == 'workflow_dispatch' && github.actor == 'github-actions[bot]' && startsWith(github.ref, 'refs/tags/v2-alpha.') && inputs.version == github.ref_name && inputs.batch_object != ''
+        uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - &verify_batch
+        name: Verify scheduled run, protected main and exact tag commit
+        id: batch
+        if: *batch_dispatch
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await require('./.github/scripts/v2-batch.cjs').authorize({ github, context })
+
       - name: Resolve version and release mode
         id: resolve
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          VERIFIED_BATCH: ${{ steps.batch.outcome == 'success' }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "push" ] || [ "$VERIFIED_BATCH" = true ]; then
             VERSION="$GITHUB_REF_NAME"
             IS_TAG="true"
           else
@@ -265,12 +297,13 @@ jobs:
         uses: actions/checkout@v6
         with:
           # A release tag may point behind main. Fetch the graph, not historical file contents.
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          fetch-depth: ${{ needs.resolve-version.outputs.is_tag == 'true' && '0' || '1' }}
           filter: blob:none
 
       - name: Verify the release tag points to a commit on main
-        if: github.event_name == 'push'
+        if: needs.resolve-version.outputs.is_tag == 'true'
         run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$(git rev-parse --verify "${GITHUB_REF}^{commit}")"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
 
@@ -344,11 +377,12 @@ jobs:
         working-directory: engine
         env:
           TARGET: ${{ matrix.target }}
+          IS_TAG: ${{ needs.resolve-version.outputs.is_tag }}
         run: |
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
           # Only the Intel Mac binary built on Apple Silicon is non-native.
-          if [[ "$GITHUB_EVENT_NAME" == push && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
+          if [[ "$IS_TAG" == true && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
             "./$BIN" --version --json | jq -e \
               --arg tag "$GITHUB_REF_NAME" --arg commit "$(git rev-parse HEAD)" \
               --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \
@@ -436,6 +470,7 @@ jobs:
       - name: Build and verify distroless engine/Dockerfile.v2
         run: |
           VERSION="${{ needs.resolve-version.outputs.version }}"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           docker build \
             --build-arg "VERSION=$VERSION" \
             --build-arg "COMMIT=$(git rev-parse HEAD)" \
@@ -460,6 +495,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: read
       id-token: write
       attestations: write
     steps:
@@ -499,6 +535,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # A queued Mac build or a rerun of failed jobs may outlive a competing release.
+      - *verify_batch
+
       - name: Attest build provenance (tag releases)
         if: needs.resolve-version.outputs.is_tag == 'true'
         uses: actions/attest-build-provenance@v2
@@ -513,18 +552,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.resolve-version.outputs.version }}
+          BATCH_OBJECT: ${{ inputs.batch_object }}
         run: |
+          git fetch --no-tags origin "$GITHUB_REF"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$GITHUB_SHA"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            test "$(git rev-parse FETCH_HEAD)" = "$BATCH_OBJECT"
+          fi
           DIST="${{ runner.temp }}/release-dist"
           EXTRA_FLAGS=()
           if [[ "$VERSION" == *-alpha* || "$VERSION" == *-beta* || "$VERSION" == *-rc* ]]; then
             EXTRA_FLAGS+=(--prerelease)
           fi
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" --clobber
-          else
-            gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
-              --title "Ouroboros v2 $VERSION" \
-              --generate-notes \
-              --verify-tag \
-              "${EXTRA_FLAGS[@]}"
-          fi
+          gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
+            --title "Ouroboros v2 $VERSION" \
+            --generate-notes \
+            --verify-tag \
+            "${EXTRA_FLAGS[@]}"
