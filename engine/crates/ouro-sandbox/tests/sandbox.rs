@@ -747,14 +747,18 @@ fn macos_sandboxed_commands_signal_only_their_own() {
 #[test]
 fn scratch_what_a_timeout_prints() {
     let mut odd = 0;
+    let busy = std::sync::atomic::AtomicBool::new(true);
     std::thread::scope(|scope| {
-        let all: Vec<_> = (0..12)
+        for _ in 0..8 {
+            scope.spawn(|| while busy.load(std::sync::atomic::Ordering::Relaxed) {});
+        }
+        let all: Vec<_> = (0..32)
             .map(|_| {
                 scope.spawn(|| {
                     let mut odd = 0;
-                    for _ in 0..80 {
+                    for i in 0..150u64 {
                         let work = tempfile::tempdir().unwrap();
-                        let spec = SandboxSpec::locked_down("real").writes(work.path()).timeout_ms(500);
+                        let spec = SandboxSpec::locked_down("real").writes(work.path()).timeout_ms(100 + (i % 5) * 100);
                         let sb = real(&spec).unwrap();
                         let turn = CancelToken::default();
                         let cmd = CommandSpec::new("sh", &["-c", "sleep 30 & sleep 30"], work.path());
@@ -771,6 +775,7 @@ fn scratch_what_a_timeout_prints() {
         for t in all {
             odd += t.join().unwrap();
         }
+        busy.store(false, std::sync::atomic::Ordering::Relaxed);
     });
-    println!("ODD TOTAL {odd} of 960");
+    println!("ODD TOTAL {odd} of 4800");
 }

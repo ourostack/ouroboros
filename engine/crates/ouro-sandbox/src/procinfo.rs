@@ -252,6 +252,9 @@ pub fn kill_group(pid: u32) {
     // group, and pid <= 1 is excluded above so this can never signal every process.
     #[allow(unsafe_code)]
     unsafe {
+        if std::env::var_os("SHELL_FIRST").is_some() {
+            libc::kill(pid, libc::SIGKILL);
+        }
         libc::kill(-pid, libc::SIGKILL);
         libc::kill(pid, libc::SIGKILL);
     }
