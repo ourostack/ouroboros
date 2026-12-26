@@ -15,7 +15,7 @@
 use super::{Ctx, Host, conv_key, lock, sense_pause_flag};
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    ReplayTurn, TurnStatus,
+    ReplayTurn,
 };
 use ouro_core::telemetry::Level;
 use ouro_sense_sdk::InboundParams;
@@ -228,7 +228,6 @@ impl Host {
             .map(|m| {
                 let p = &m.payload["params"];
                 self.recent_sends(
-                    super::LANDED,
                     p["transport"].as_str().unwrap_or_default(),
                     p["conversation_id"].as_str().unwrap_or_default(),
                     since,
@@ -302,26 +301,6 @@ impl Host {
             .set_flag(&self.failed_here_flag(inbound_key), true, self.now());
     }
 
-    /// The key of this build's turn for a chat whose newest owed message is `newest`.
-    fn owed_replay_key(&self, newest: &OwedMessage) -> String {
-        let build = &self.inner.config.build;
-        format!("{OWED_REPLAY_PREFIX}{build}:{}", newest.inbound_key)
-    }
-
-    /// Whether a turn for what its chat owes is still to end before the handed message `job` is
-    /// judged. A job tried again was preceded by [`Self::replay_owed`], so by then a chat
-    /// without such a turn gets none.
-    pub(super) fn owed_turn_comes(&self, job: &super::Job) -> bool {
-        let owed = self.owed_here(&job.params, &job.key);
-        let Some(newest) = owed.last() else {
-            return false;
-        };
-        match self.inner.store.turn_attempt(&self.owed_replay_key(newest)) {
-            Ok(Some(turn)) => matches!(turn.status, TurnStatus::Pending | TurnStatus::Running),
-            _ => job.burst.is_none(),
-        }
-    }
-
     /// Runs one turn per chat that owes messages and came through `sense_id`, on its newest
     /// owed message with the earlier ones as context, unless this build already tried that
     /// chat. Returns how many it queued. Held while the agent or the sense is paused; a resume
@@ -377,7 +356,10 @@ impl Host {
             {
                 continue;
             }
-            let key = self.owed_replay_key(newest);
+            let key = format!(
+                "{OWED_REPLAY_PREFIX}{}:{}",
+                self.inner.config.build, newest.inbound_key
+            );
             let mut payload = newest.payload.clone();
             payload["key"] = json!(key);
             payload["came_from"] = json!(newest.machine);
