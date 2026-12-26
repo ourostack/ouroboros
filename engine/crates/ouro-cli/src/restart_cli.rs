@@ -268,7 +268,7 @@ fn up(bundle: &Path, more: &[&str]) -> Result<(), String> {
 
 /// Whether `command` is what a plain `up` starts in the background: started again the same way,
 /// nothing its starter chose is lost.
-fn plain_up(command: &str) -> bool {
+pub(crate) fn plain_up(command: &str) -> bool {
     let Some((_, rest)) = command.split_once(" up --foreground --bundle ") else {
         return false;
     };
