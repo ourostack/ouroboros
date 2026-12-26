@@ -625,10 +625,11 @@ fn a_side_answer_that_may_have_arrived_is_not_called_unsaid() {
 fn a_restart_answers_what_a_side_turn_had_taken_once() {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let heard = asked.clone();
-    let rig = rig(FnRunner::new(move |req, _| {
+    let runner = FnRunner::new(move |req, _| {
         heard.lock().unwrap().push(req.text.clone());
         TurnReply::Text("At two.".into())
-    }));
+    });
+    let rig = rig_with(runner, |_| {});
     let said = inbound("chat-dm", "c1", "alice-ext", "k2", "what time's the van?");
     let own = "chat:chat-dm:k2";
     for (key, side_turn) in [
