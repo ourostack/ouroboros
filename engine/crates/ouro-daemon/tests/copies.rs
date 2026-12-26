@@ -5320,7 +5320,16 @@ mod only_one_has {
             last = std::time::Instant::now();
             let waited = w.clock.now_ms() - shown;
             // A daemon looks for calls every 10 s, and it takes two of them.
-            assert!(waited + 20 * SECOND < MINUTE, "no answer in a minute");
+            assert!(
+                waited + 20 * SECOND < MINUTE,
+                "no answer in a minute, only {:?}. On the way: {:?}. {:?}",
+                sent.lock().unwrap(),
+                left_of_calls(&w),
+                (other.daemon.telemetry().iter())
+                    .filter(|e| e.name == "text_not_handed_over")
+                    .map(|e| &e.attrs)
+                    .collect::<Vec<_>>()
+            );
         }
         assert!(home.host.wait_idle(Duration::from_secs(30)));
         assert!(turn_for(&home, "bb:msg:stuck").is_some());
