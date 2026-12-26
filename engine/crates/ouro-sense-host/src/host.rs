@@ -1477,8 +1477,7 @@ impl Host {
     /// Settles a handed message once its chat's turn is over. If its words went out since it was
     /// handed over, it is said. If the turn wrote something else after reading it, the agent is
     /// woken to judge: it may have been left out for a reason, or be there in other words.
-    /// Otherwise it goes out here, as written and once; if that may not have arrived, the agent is
-    /// woken about it too.
+    /// Otherwise it goes out here, as written and once.
     fn send_handed(&self, ctx: &Ctx<'_>, handed: &Handed<'_>) -> bool {
         let (job, store) = (ctx.job, &self.inner.store);
         let conversation_id = &job.params.conversation_id;
@@ -1505,28 +1504,28 @@ impl Host {
         }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
-        let mut unsure = says(&sent("j.status = 'unknown'"));
-        if !unsure && !turn.is_some_and(|turn| !landed.is_empty() || self.answered(&turn)) {
-            let runner = &self.inner.runner;
-            let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
-            let Err(error) = sent else {
-                return true;
-            };
-            if matches!(store.get_side_effect(handed.key), Ok(None)) {
-                // It certainly didn't go out (a pause, a sense that left), so it can go later.
-                let _ = store.fail_turn(&job.key, &error, self.inner.config.max_turn_attempts);
-                self.book_replay(job, ctx.attempt);
-                return false;
-            }
-            unsure = true;
-        }
+        let unsure = says(&sent("j.status = 'unknown'"));
         if unsure && handed.in_doubt() {
             let why = "a second message with these words in it may not have arrived";
             self.alert("handed_message_unconfirmed", &job.key, why);
             return true;
         }
-        let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
-        self.tell_left_out(ctx, handed, &got, unsure)
+        if unsure || turn.is_some_and(|turn| !landed.is_empty() || self.answered(&turn)) {
+            let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
+            return self.tell_left_out(ctx, handed, &got, unsure);
+        }
+        let sent = (self.inner.runner).send_handed(self, &job.sense_id, conversation_id, handed);
+        let Err(error) = sent else {
+            return true;
+        };
+        if matches!(store.get_side_effect(handed.key), Ok(None)) {
+            // It certainly didn't go out (a pause, a sense that left), so it can go later.
+            let _ = store.fail_turn(&job.key, &error, self.inner.config.max_turn_attempts);
+            self.book_replay(job, ctx.attempt);
+            return false;
+        }
+        self.alert("handed_message_unconfirmed", &job.key, &error);
+        true
     }
 
     /// Wakes the agent about a handed message ([`crate::runner::TurnRunner::left_out`]).
