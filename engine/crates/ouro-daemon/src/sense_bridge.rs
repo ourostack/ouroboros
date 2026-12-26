@@ -15,7 +15,7 @@
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
-use crate::recent_exchange::{last_tool, recent_exchange};
+use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
 use crate::{Daemon, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
@@ -381,6 +381,10 @@ impl TurnRunner for DaemonTurnRunner {
         turn.beside = Some(beside.takes);
         let key = format!("sense:{}", random_hex(&OsRng, 12));
         self.answer(turn, &key, req, &mut |_| {})
+    }
+
+    fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {
+        calls_of(&self.daemon, &self.daemon.canonical_session(session), key)
     }
 
     fn resume(

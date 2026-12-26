@@ -9,8 +9,9 @@ use ouro_arc::{KIND_EPISODES, KIND_OBLIGATIONS, lifecycle_open};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
-    CancelToken, Clock, Effect, ManualClock, Message, ModelEvent, ModelExecutor, StopReason,
-    ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+    CancelToken, Clock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
+    StopReason, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
+    Trust,
 };
 use ouro_daemon::{
     ControlConfig, ControlServer, Daemon, DaemonTurnRunner, MemoryTools, TurnRequest,
@@ -276,7 +277,14 @@ fn connect(host: &Host, token: &str, outbox: Arc<Outbox>) -> SenseClient {
         Ok(plugin_end)
     };
     let plugin = SenseClient::start(
-        ClientConfig::new("imessage", token, Capabilities::default()),
+        ClientConfig::new(
+            "imessage",
+            token,
+            Capabilities {
+                typing: true,
+                ..Capabilities::default()
+            },
+        ),
         Arc::new(connector),
         outbox,
         Arc::new(NullSink),
@@ -300,12 +308,16 @@ struct SenseWorld {
 
 impl SenseWorld {
     fn new() -> Self {
+        Self::with(trip_model(), Arc::new(SystemClock))
+    }
+
+    fn with(model: Arc<ScriptedModel>, clock: Arc<dyn Clock>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = bundle(dir.path());
         let gate = Arc::new(Gate::default());
         let tools = TripTools::new(&gate);
-        let daemon = Arc::new(Daemon::open(&root).unwrap().with_extra_tools(tools.clone()));
-        let model = trip_model();
+        let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+        let daemon = Arc::new(daemon.with_extra_tools(tools.clone()));
         let host = build_sense_host(
             Arc::clone(&daemon),
             model.clone(),
@@ -1102,4 +1114,55 @@ fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_o
         gate.release();
         assert!(matches!(busy.join().unwrap(), TurnReply::Text(_)));
     });
+}
+
+/// A side turn books something and then its model fails. The busy turn takes the message back, and
+/// knows of the booking before it could book again.
+#[test]
+fn a_busy_turn_is_told_what_its_failed_side_turn_already_did() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let calls = |name: &str| {
+        vec![
+            ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                name,
+                name,
+                json!({"table": "for two"}),
+            )),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ]
+    };
+    let model = ScriptedModel::new(Box::new(move |req, call| {
+        let beside = |m: &Message| own_words(m).contains("answering beside yourself");
+        match req.messages.iter().any(beside) {
+            true if req.messages.last().is_some_and(beside) => Ok(calls("book")),
+            true => Err(ModelError::Refused("it breaks here".into())),
+            false if call == 0 => Ok(calls("lookup")),
+            false => Ok(vec![
+                ModelEvent::TextDelta("Booked for two.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]),
+        }
+    }));
+    let w = SenseWorld::with(Arc::new(model), clock.clone());
+    w.sam_writes("k1", "find somewhere to eat");
+    w.gate.wait_reached(1);
+    clock.advance(1_000);
+    w.host
+        .send_proactive("imessage", SAM_CHAT, "Looking now.", "w1")
+        .unwrap();
+    clock.advance(1_000);
+    w.sam_writes("k2", "and book it for two");
+    clock.advance(46_000);
+    wait_for("the side turn's booking", || w.tools.ran() == ["book"]);
+    wait_for("the side turn's end", || {
+        events(&w.daemon, "sense_host", "side_turn").len() == 1
+    });
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let asked = w.model.requests().pop().unwrap();
+    let read: Vec<String> = asked.messages.iter().map(own_words).collect();
+    let read = read.join("\n");
+    assert!(read.contains("and book it for two"), "{read}");
+    assert!(read.contains(r#"book {"table":"for two"}"#), "{read}");
+    assert_eq!(w.tools.ran(), ["book", "lookup"]);
 }

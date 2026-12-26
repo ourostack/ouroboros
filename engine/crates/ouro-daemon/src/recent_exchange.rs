@@ -60,8 +60,26 @@ pub(crate) fn last_tool(daemon: &Daemon, session: &str) -> Option<String> {
     let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
     let turn = &history[crate::resume::opened(&history)..];
     let (_, tool, input) = turn.iter().rev().find_map(|m| m.tool_uses().pop())?;
+    Some(shown(daemon, tool, input))
+}
+
+/// The tools turn `key` called in `session`, in order and redacted. `None` when its steps can't be
+/// read.
+pub(crate) fn calls_of(daemon: &Daemon, session: &str, key: &str) -> Option<Vec<String>> {
+    let arc = daemon.arc_store().ok()?;
+    let history = chat_history(&arc, daemon.bundle().root(), session).ok()?;
+    let (start, _, end) = crate::resume::span(&history, key)?;
+    let calls = history[start..end].iter().flat_map(Message::tool_uses);
+    Some(
+        calls
+            .map(|(_, tool, input)| shown(daemon, tool, input))
+            .collect(),
+    )
+}
+
+fn shown(daemon: &Daemon, tool: &str, input: &serde_json::Value) -> String {
     let input: String = input.to_string().chars().take(RECENT_TEXT_CHARS).collect();
-    Some(daemon.redactor().redact(&format!("{tool} {input}")))
+    daemon.redactor().redact(&format!("{tool} {input}"))
 }
 
 /// The chat's stored history, read without changing anything: the SQLite copy when there is
