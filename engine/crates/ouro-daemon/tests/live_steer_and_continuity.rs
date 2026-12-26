@@ -1299,7 +1299,9 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
             let retried = asked(request).contains("You were cut off");
             let (id, name, input) = match call {
                 // A turn that wrote with `send_message` ends with `rest`.
-                _ if retried && tool == "send_message" => ("t3", "rest", json!({})),
+                _ if retried && tool == "send_message" => {
+                    ("t3", "rest", json!({"reason": "already answered"}))
+                }
                 _ if retried => return Ok(says("Anything else?")),
                 0 => ("t1", "lookup", json!({})),
                 1 => ("t2", tool, input.clone()),
