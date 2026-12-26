@@ -6058,7 +6058,7 @@ impl Host {
             );
             return false;
         }
-        // One a side turn took goes on under the key it comes in again with, if it has to.
+        // One a side turn took goes on under the key it comes in again with.
         if let Ok(Some(_)) = self.inner.store.turn_attempt(&side::back_key(&job.key)) {
             let _ = self.inner.store.complete_turn(&job.key);
             return false;

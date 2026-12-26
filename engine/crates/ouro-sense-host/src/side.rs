@@ -12,9 +12,10 @@
 //! What it hasn't read is marked as taken before the side turn starts, and the side turn may do
 //! something small.
 //!
-//! What a side turn took and didn't finish comes in again as a message of its own ([`BACK`]), with
-//! what that turn wrote and did: the running turn reads it, or it starts one. It is journaled
-//! before the side turn starts, so a restart brings it in too.
+//! What a side turn took comes in again once it ends, as a message of its own ([`BACK`]), with what
+//! that turn wrote and did: it may have failed, or only promised. The running turn reads it, or it
+//! starts one, and that turn does what is left. It is journaled before the side turn starts, so a
+//! restart brings it in too.
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
@@ -37,13 +38,13 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 
 /// Added to a message the busy turn hasn't read when a side turn takes it.
 const TAKEN: &str = "[Your side turn is on this one, because you were busy. What it says to them \
-     shows up here, so leave it be: if that turn doesn't finish, this comes to you again with what \
-     it did.]";
+     shows up here, so leave it be for now: when that turn ends, this comes to you again with what \
+     it said and did, for you to do what is left.]";
 
 /// Starts the journal key of a message a side turn took, followed by the message's own.
 const BACK: &str = "back:";
 
-/// The journal key a message comes in again under when the side turn that took it doesn't finish.
+/// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
 }
@@ -214,7 +215,7 @@ impl Host {
         typed
             && (job.said().is_some() || !job.files.is_empty())
             && !(answers_card || job.is_handed() || owed::is_owed_replay(&job.key))
-            // A side turn has tried it: the turn that has it now sees it through.
+            // A side turn has had it: the turn that has it now sees it through.
             && !job.key.starts_with(BACK)
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
             && self.reply_to(job, &session_of(ck, p)).is_some()
@@ -380,8 +381,8 @@ impl Host {
         }
     }
 
-    /// Journals what `errand` took, to come in again unless its side turn finishes. Active until
-    /// then, so a sense that reconnects leaves it alone.
+    /// Journals what `errand` took, to come in again once its side turn ends. Active until then,
+    /// so a sense that reconnects leaves it alone.
     fn keep_back(&self, errand: &Errand) {
         for job in &errand.jobs[..errand.taken] {
             let key = back_key(&job.key);
@@ -404,8 +405,8 @@ impl Host {
         }
     }
 
-    /// Brings `job`, which a side turn took and didn't finish, in again: the running turn reads
-    /// it, or it starts one.
+    /// Brings `job`, which a side turn took, in again: the running turn reads it, or it starts
+    /// one.
     fn give_again(&self, job: &Job, side_turn: &str) {
         let key = back_key(&job.key);
         let turn = ReplayTurn {
@@ -449,8 +450,7 @@ impl Host {
         })
     }
 
-    /// What a turn is told of a message of `p`'s chat that the side turn `key` took and didn't
-    /// finish.
+    /// What a turn is told of a message of `p`'s chat that the side turn `key` took.
     pub(super) fn handed_back(&self, p: &InboundParams, key: &str) -> String {
         let side = session(&conv_key(&p.transport, &p.conversation_id));
         let did = match self.inner.runner.did_beside(&side, key) {
@@ -460,18 +460,20 @@ impl Host {
                  it again: {}.",
                 calls.join("; ")
             ),
-            None => "What it did can't be known, so check before you do what this asks.".into(),
+            None => "What it did can't be known, so check before you do what they ask.".into(),
         };
         let wrote = self.side_wrote(key).map(|wrote| format!(" {wrote}"));
         format!(
-            "[Your side turn took this one while you were busy, and didn't finish it, so it's \
-             yours now.{} {did}]",
+            "[Your side turn took this one while you were busy. That turn is over, so what is \
+             left of it is yours now.{} {did} Do what they ask that isn't done, such as something \
+             they were told comes next. If they have their answer and nothing is left to do, \
+             don't write to them about it again: with nothing else to say, reply {SILENT_REPLY}.]",
             wrote.unwrap_or_default()
         )
     }
 
-    /// Counts the side turn, gives back what it took and didn't finish, and starts the clock again
-    /// for what came while it ran: its words answered none of that.
+    /// Counts the side turn, gives back what it took, and starts the clock again for what came
+    /// while it ran: its words answered none of that.
     fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
         let (now, p) = (self.now(), &errand.jobs[0].params);
         self.on_conv(ck, |conv| {
@@ -479,15 +481,9 @@ impl Host {
                 *came = (*came).max(now + 1);
             }
         });
-        let (side, finished) = (errand.key(), errand.takes() && ended == "said");
+        let side = errand.key();
         for job in &errand.jobs[..errand.taken] {
-            if finished {
-                let key = back_key(&job.key);
-                let _ = self.inner.store.complete_turn(&key);
-                lock(&self.inner.active_keys).remove(&key);
-            } else {
-                self.give_again(job, &side);
-            }
+            self.give_again(job, &side);
         }
         // It was the busy turn's all along, which may be about to say the same.
         if errand.taken == 0
