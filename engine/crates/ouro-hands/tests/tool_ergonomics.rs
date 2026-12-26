@@ -43,7 +43,7 @@ fn ok(tools: &dyn ToolExecutor, name: &str, input: Value) -> String {
 
 /// The message of a call that has to fail, in a turn that stays inside the workspace.
 fn err(tools: &dyn ToolExecutor, name: &str, input: Value) -> String {
-    let out = call_at(Trust::Friend, tools, name, input.clone());
+    let out = call_at(Trust::Own, tools, name, input.clone());
     assert!(out.is_error, "{name} {input} succeeded: {}", out.content);
     out.content
 }

@@ -19,7 +19,7 @@ fn ctx() -> ToolContext {
     ToolContext {
         bundle_id: "b".into(),
         session_id: "s".into(),
-        trust: Trust::Friend,
+        trust: Trust::Own,
         approved: false,
         subagent_depth: 0,
         action_key: None,
@@ -575,7 +575,10 @@ fn subagent_spawner_wires_around_the_base_tools_without_a_cycle() {
         clock: Arc::new(SystemClock),
         rng: Arc::new(OsRng),
         telemetry: Arc::new(NullSink),
-        base: TurnConfig::new("b", "s", "outward", "m"),
+        base: TurnConfig {
+            trust: Trust::Own,
+            ..TurnConfig::new("b", "s", "outward", "m")
+        },
         max_depth: 1,
     }));
     let tools = with_subagents(base, spawner.clone());

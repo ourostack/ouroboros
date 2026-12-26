@@ -1254,7 +1254,7 @@ diff --git a/src/old.rs b/src/old.rs
 -pub const OLD: i32 = 0;
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, diff, Trust::Friend);
+        let out = exec_patch(&tools, diff, Trust::Own);
         assert!(!out.is_error, "{}", out.content);
         assert!(
             out.content
@@ -1347,7 +1347,7 @@ diff --git a/src/old.rs b/src/old.rs
  6
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, diff, Trust::Friend);
+        let out = exec_patch(&tools, diff, Trust::Own);
         assert!(out.is_error, "expected hunk #3 failure");
         assert!(
             out.content.contains("second.txt") && out.content.contains("hunk #3"),
@@ -1383,7 +1383,7 @@ diff --git a/src/old.rs b/src/old.rs
 *** End Patch
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, escape_patch, Trust::Friend);
+        let out = exec_patch(&tools, escape_patch, Trust::Own);
         assert!(out.is_error);
         assert!(out.content.contains("outside"), "{}", out.content);
         assert_eq!(
@@ -1403,7 +1403,7 @@ diff --git a/src/old.rs b/src/old.rs
 +hacked
 *** End Patch
 ";
-            let sym_out = exec_patch(&tools, sym_patch, Trust::Friend);
+            let sym_out = exec_patch(&tools, sym_patch, Trust::Own);
             assert!(sym_out.is_error);
             assert!(sym_out.content.contains("outside"), "{}", sym_out.content);
             assert_eq!(
@@ -1446,7 +1446,7 @@ diff --git a/src/old.rs b/src/old.rs
 \\ No newline at end of file
 ";
         let tools = PatchTools::new(dir.path());
-        let out = exec_patch(&tools, diff, Trust::Friend);
+        let out = exec_patch(&tools, diff, Trust::Own);
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(
             std::fs::read_to_string(dir.path().join("doc.md")).unwrap(),

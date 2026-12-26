@@ -160,7 +160,7 @@ Key runtime guarantees:
 
 ## Trust Tiers, Approvals & Anti-Spoofing
 
-Every inbound turn and tool call is governed by a host-owned 4-tier trust lattice (`Family` > `Friend` > `Acquaintance` > `Stranger`):
+Every inbound turn and tool call is governed by a host-owned trust lattice for people (`Family` > `Friend` > `Acquaintance` > `Stranger`). The agent's own work (its habits, tasks and local sessions) runs at `Own`, between `Family` and `Friend`, unless it is set otherwise. A turn begun by someone below `Own` is a guest's:
 
 1. **Host-owned identity & transport ceilings (`ouro-sense-host`):** Sense plugins authenticate over `sense.sock` with per-sense tokens and can only emit frames for transports registered to them (`code::FORBIDDEN` on cross-transport spoofing). Effective trust is computed exclusively by the host as `min(friend_trust, transport_ceiling)`, with tenant-scoped AAD matching (`tenant_id`/`tenantId`) failing closed to `Stranger` on mismatch or omission. Untrusted `transport_meta` claims are ignored.
    - **A stranger starts no turn.** Every channel is open: a sender whose friend record doesn't raise them above `Stranger` is journaled and noted for the agent's Family turns and `peek_session`, and no model, control phrase or approval sees the message. A sense closes a channel by saying who was let in: `transport_meta.admitted: true` on a message, or `person.vouch`, which the host asks only about someone who would otherwise stay a stranger. That makes them an `Acquaintance`, never more, and never anyone whose record is `admissionState: revoked`. `identity::bind_inbound` holds the rule.
@@ -168,9 +168,9 @@ Every inbound turn and tool call is governed by a host-owned 4-tier trust lattic
 
 | Tool Category | Examples | `Family` | `Friend` | `Acquaintance` | `Stranger` |
 |---|---|---|---|---|---|
-| **Public Read / Introspection** | `desk_search`, `sense_status`, `list_skills` | Allow | Allow | Allow | Allow |
-| **Sensitive DB Read** | `arc_query` (`SQLITE_OPEN_READ_ONLY` + `query_only`) | Allow (redacted) | Allow (redacted) | **Deny** | **Deny** |
-| **Local Write / Outreach / Web** | `desk_record_write`, `friend_note_write`, `track_promise`, `report_friction`, `resolve_friction`, `chat_history`, `send_message`, `fetch_url` (SSRF-hardened; a private address the call names opens for Family only), `mcp__*` | Allow | Allow | **Deny** | **Deny** |
+| **Public Read / Introspection** | `sense_status`, `list_skills` | Allow | Allow | Allow | Allow |
+| **The agent's notes and other chats** (`ToolContext::needs_own`) | `desk_search`, `recall_memory`, `arc_query` (`SQLITE_OPEN_READ_ONLY` + `query_only`), `track_promise`, `schedule_task` with `on_event`, `mcp__*` | Allow (redacted) | **Deny** | **Deny** | **Deny** |
+| **Local Write / Outreach / Web** | `desk_record_write`, `friend_note_write`, `report_friction`, `resolve_friction`, `chat_history`, `send_message`, `fetch_url` (SSRF-hardened; a private address the call names opens for Family only) | Allow | Allow | **Deny** | **Deny** |
 | **Consequential (No Confirm)** | `shell` (OS-sandboxed below Family), unconfirmed `destructiveHint` MCP tools | Allow | Allow | **Deny** | **Deny** |
 | **Consequential (Confirm)** | Tools with `Effect::Consequential, confirm: true` (or `requireApproval: true` MCP) | **Digest-bound approval** (or standing grant) | **Digest-bound approval** (or standing grant) | **Deny** | **Deny** |
 
@@ -182,9 +182,12 @@ Every inbound turn and tool call is governed by a host-owned 4-tier trust lattic
 | Turn | Shell | File tools and attachments |
 |---|---|---|
 | `Family` (the owner and their family) | Runs unsandboxed, like the owner's own terminal: every file, the keychain, the network | Any file; paths may start with `~/` |
-| `Friend` | OS sandbox: the workspace and `<bundle>/state/tmp` (`TMPDIR`), less writes to what is the owner's, no network | The workspace, less writes to what is the owner's |
+| `Own` (the agent's own work) | OS sandbox: the workspace and `<bundle>/state/tmp` (`TMPDIR`), less writes to what is the owner's, no network | The workspace, less writes to what is the owner's |
+| `Friend` | OS sandbox: what the file tools reach, no network, and no making links or named pipes | In the bundle, read `skills` and the files sent in that chat, and write the chat's own `TMPDIR` (`<bundle>/state/tmp/<chat>`); outside it, the workspace |
 
-What is the owner's is whatever in the bundle decides trust, runs as code, or is loaded as instructions into a Family turn: `.git`, `a2a`, `agent.json`, `arc`, `friends`, `habits`, `hooks.json`, `plugins`, `psyche`, `senses`, `skills`, `state` (except `state/tmp`), `tools` and `vault`. Below Family it can be read but not written, or a friend could write a habit or a hook that then runs as the owner. A friend's recurring work goes through `schedule_task`, which runs at the trust of the turn that made it. The sandbox only ever allows, so a friend's shell also can't create a new entry at the top of the bundle; the file tools can. In an editor's session (`serve-acp`) the repository's own folders by those names are ordinary folders.
+What is the owner's is whatever in the bundle decides trust, runs as code, or is loaded as instructions into a Family turn: `.git`, `a2a`, `agent.json`, `arc`, `friends`, `habits`, `hooks.json`, `plugins`, `psyche`, `senses`, `skills`, `state` (except `state/tmp`), `tools` and `vault`. Below Family it can't be written, or a friend could write a habit or a hook that then runs as the owner.
+
+A guest's list names what is shared (`SHARED` in `ouro-hands/src/fs.rs`), never what is private: an agent makes folders the engine has never heard of, so a new one starts hidden. A friend's recurring work goes through `schedule_task`, which runs at the trust of the turn that made it. The sandbox only ever allows, so the shell of the agent's own work also can't create a new entry at the top of the bundle; its file tools can. In an editor's session (`serve-acp`) the repository's own folders by those names are ordinary folders.
 
 Trust below Friend has no shell. There is nothing to configure: trust decides. Apple's bash puts heredocs in `/var/tmp` whatever `TMPDIR` says, so on macOS the sandbox also opens its `sh-thd-<number>` files there. macOS ships no `timeout`, so every command there finds a small GNU-like one last on its `PATH`; a real one wins. Each shell result's `sandbox` field says which mode ran. A sandboxed command that failed also gets `if_blocked`: what limits it (`by`, `why`) and the `fix`, since a refusal reads differently in every program. An unsandboxed command gets the daemon's own environment, so give the daemon's LaunchAgent or service a `PATH` with the tools it should find. A `shell` block left in `agent.json` from an older version does nothing, and `ouro-v2 doctor` says to remove it (`agent_json_key_unread`).
 

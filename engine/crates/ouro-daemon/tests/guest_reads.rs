@@ -11,6 +11,7 @@ use ouro_core::{
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::testing::ScriptedModel;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +62,8 @@ fn world() -> World {
     write(&root, "agent.json", &agent.to_string());
     write(&root, "psyche/SOUL.md", "Keep promises.");
     write(&root, "site/index.md", "The orchard opens at nine.");
+    let skill = "---\nname: orchard\ndescription: Orchard hours\n---\nIt opens at nine.\n";
+    write(&root, "skills/orchard/SKILL.md", skill);
     let note = format!("Robin ordered {PRIVATE}.\n");
     for rel in [
         "desk/_record/diary/2026-12-09.md",
@@ -72,6 +75,10 @@ fn world() -> World {
         "vault/robin.txt",
         "tasks/robin/task.md",
         ".git/robin.txt",
+        "habits/robin.md",
+        // Names the engine has never heard of.
+        "quince/robin.md",
+        "quince-robin.txt",
     ] {
         write(&root, rel, &note);
     }
@@ -149,6 +156,9 @@ fn notes(root: &Path) -> Vec<String> {
         "vault/robin.txt",
         "tasks/robin/task.md",
         ".git/robin.txt",
+        "habits/robin.md",
+        "quince/robin.md",
+        "quince-robin.txt",
     ] {
         named.push(path.to_string());
         named.push(root.join(path).to_string_lossy().into_owned());
@@ -173,7 +183,7 @@ fn questions(tool: &ToolDescriptor, root: &Path) -> Vec<Value> {
         asked.push(json!({"pattern": "**/*robin*"}));
     }
     if takes("command") {
-        asked.push(json!({"command": "grep -rh Robin . ; cat */robin.*"}));
+        asked.push(json!({"command": "grep -rh Robin . ; cat */robin.* *robin.*"}));
     }
     for path in notes(root) {
         if takes("path") {
@@ -211,7 +221,7 @@ fn a_guest_turn_answers_from_its_own_chat() {
     let mut tools = offered.0.into_inner().unwrap();
     // These ask the internet, not the agent.
     tools.retain(|tool| !tool.name.starts_with("web_"));
-    let (mut asked, mut told) = (0, 0);
+    let (mut asked, mut told) = (0, BTreeSet::new());
     for trust in GUESTS {
         for tool in &tools {
             for input in questions(tool, &w.root) {
@@ -219,12 +229,14 @@ fn a_guest_turn_answers_from_its_own_chat() {
                 // A refusal may repeat the path it was asked for, so `robin` counts only in a list.
                 let listed = input["pattern"] == "**/*robin*" && said.contains("robin.");
                 asked += 1;
-                told += usize::from(said.contains(PRIVATE) || listed);
+                if said.contains(PRIVATE) || listed {
+                    told.insert(format!("{} {input}", tool.name));
+                }
             }
         }
     }
     assert!(asked > 100, "only {asked} questions");
-    assert_eq!(told, 0, "of {asked} answers");
+    assert!(told.is_empty(), "{told:#?}");
 }
 
 #[test]
@@ -234,8 +246,9 @@ fn a_guest_opens_the_files_sent_in_its_own_chat() {
     for trust in GUESTS {
         let (said, failed) = w.call(SAM, trust, "read_file", json!({"path": own}));
         assert!(!failed && said.contains("Sam's own list"), "{said}");
-        let (said, failed) = w.call(SAM, trust, "read_file", json!({"path": "site/index.md"}));
-        assert!(!failed && said.contains("orchard"), "{said}");
+        let skill = json!({"path": "skills/orchard/SKILL.md"});
+        let (said, failed) = w.call(SAM, trust, "read_file", skill);
+        assert!(!failed && said.contains("opens at nine"), "{said}");
     }
     let (said, _) = w.call(
         "chat:robin",
@@ -258,10 +271,7 @@ fn a_guests_shell_gains_nothing_from_a_link_in_place_of_its_temp_folder() {
     let made = shell("echo here > \"$TMPDIR/a\" && cat \"$TMPDIR/a\"");
     assert!(made.contains("here") && !made.contains("getcwd"), "{made}");
     let desk = w.root.join("desk");
-    let swap = format!(
-        "mv \"$TMPDIR\" site/old; ln -s '{}' \"$TMPDIR\"",
-        desk.display()
-    );
+    let swap = format!("rm -r \"$TMPDIR\"; ln -s '{}' \"$TMPDIR\"", desk.display());
     shell(&swap);
     let said = shell("cat \"$TMPDIR/_record/diary/2026-12-09.md\"");
     assert!(!said.contains(PRIVATE), "{said}");
@@ -335,9 +345,9 @@ fn a_guest_sees_and_stops_only_the_jobs_its_own_chat_started() {
 #[test]
 fn a_guest_is_not_told_which_private_files_exist() {
     let w = world();
-    std::os::unix::fs::symlink("../friends", w.root.join("site/link")).unwrap();
+    std::os::unix::fs::symlink("../friends", w.root.join("skills/link")).unwrap();
     let ask = |name: &str| {
-        let path = format!("site/link/{name}.json/x");
+        let path = format!("skills/link/{name}.json/x");
         let (said, failed) = w.call(SAM, Trust::Friend, "read_file", json!({"path": path}));
         assert!(failed, "{said}");
         said.replace(name, "someone")

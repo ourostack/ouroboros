@@ -1244,7 +1244,7 @@ impl ToolContext {
             return Ok(());
         }
         Err(format!(
-            "`{tool}` can show other people's messages or your private notes, so a guest's turn can't use it. Fix: answer from this chat, its files and the workspace, or have the owner ask in their own chat."
+            "`{tool}` can show other people's messages or your private notes, so a guest's turn can't use it. Fix: answer from this chat and its files, or have the owner ask in their own chat."
         ))
     }
 }
