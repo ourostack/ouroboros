@@ -743,3 +743,34 @@ fn macos_sandboxed_commands_signal_only_their_own() {
         let _ = other.child.wait();
     }
 }
+
+#[test]
+fn scratch_what_a_timeout_prints() {
+    let mut odd = 0;
+    std::thread::scope(|scope| {
+        let all: Vec<_> = (0..12)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut odd = 0;
+                    for _ in 0..80 {
+                        let work = tempfile::tempdir().unwrap();
+                        let spec = SandboxSpec::locked_down("real").writes(work.path()).timeout_ms(500);
+                        let sb = real(&spec).unwrap();
+                        let turn = CancelToken::default();
+                        let cmd = CommandSpec::new("sh", &["-c", "sleep 30 & sleep 30"], work.path());
+                        let out = sb.run(&spec, &cmd, &turn, None).unwrap();
+                        if turn.beats() != 1 {
+                            odd += 1;
+                            println!("ODD beats {} {out:?}", turn.beats());
+                        }
+                    }
+                    odd
+                })
+            })
+            .collect();
+        for t in all {
+            odd += t.join().unwrap();
+        }
+    });
+    println!("ODD TOTAL {odd} of 960");
+}

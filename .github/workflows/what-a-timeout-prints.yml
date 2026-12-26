@@ -1,0 +1,19 @@
+name: what-a-timeout-prints
+on:
+  push:
+    branches: ["scratch/what-a-timeout-prints"]
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test -p ouro-sandbox --locked --test ouro-sandbox scratch_what -- --nocapture || echo "THE TEST FAILED"
