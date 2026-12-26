@@ -449,6 +449,12 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     usage: "ouro restart [--agent <name>] [--json]",
     example: "ouro restart",
   },
+  mind: {
+    category: "Lifecycle",
+    description: "Restart an ouro-v2 agent whose daemon has frozen, as its every-minute minder does",
+    usage: "ouro mind [--agent <name>] [--wait <seconds>] [--json]",
+    example: "ouro mind",
+  },
   cancel: {
     category: "Lifecycle",
     description: "Stop the turn an ouro-v2 agent is running in one session",
