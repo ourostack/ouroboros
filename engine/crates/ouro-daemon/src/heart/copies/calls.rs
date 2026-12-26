@@ -1,5 +1,6 @@
 //! Calls one of the agent's machines makes on another: a message or a phone call for a sense only
-//! that one has, or an end to a watch whose job runs there.
+//! that one has, an end to a watch whose job runs there, or a text to the agent that hasn't come
+//! there.
 //!
 //! The sending copy names the machine that has the sense and leaves the call for it on the
 //! bundle's git remote, sealed like the notes. That machine makes the call as its own daemon
@@ -80,6 +81,8 @@ pub enum For {
     Whereabouts,
     ReadChat,
     ListScheduledTasks,
+    /// No tool: [`texts`] answers it.
+    TakeText,
 }
 
 impl For {
@@ -93,6 +96,7 @@ impl For {
             Self::Whereabouts => "whereabouts",
             Self::ReadChat => "read_chat",
             Self::ListScheduledTasks => "list_scheduled_tasks",
+            Self::TakeText => "take_text",
         }
     }
 
@@ -269,6 +273,11 @@ impl Calls {
 
     pub(super) fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    /// The daemon this copy is of, which a thread of its own keeps.
+    pub(super) fn daemon(&self) -> Option<Arc<Daemon>> {
+        self.makes.get()?.upgrade()
     }
 }
 
@@ -1038,7 +1047,7 @@ impl Copies {
 
     /// Makes each call left for this machine, and leaves its answer.
     pub fn make_calls(&self) {
-        let Some(daemon) = self.calls.makes.get().and_then(std::sync::Weak::upgrade) else {
+        let Some(daemon) = self.calls.daemon() else {
             return;
         };
         let Some(calls) = self.fetch::<Call>(&format!("{CALLS}{}/", self.place.machine)) else {
@@ -1113,6 +1122,8 @@ impl Copies {
             Err(format!("{} didn't get to this in time", self.place.name))
         } else if let Some(said) = made_before.clone() {
             said
+        } else if call.tool == For::TakeText {
+            self.take_text(host.as_ref(), &call.from, &call.input)
         } else if again || connected {
             let said = daemon.call_for_another(&call);
             match wants_files(call.tool, &call.input) {

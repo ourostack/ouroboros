@@ -5421,7 +5421,7 @@ mod only_one_has {
             kept
         };
         let first = timed("text-1", &[]);
-        let only_that_chat = json!(["watch.subscribe", {"chat_id": 3}]);
+        let only_that_chat = json!(["watch.subscribe", {"chat_id": 3, "attachments": true}]);
         assert_eq!(*watched.lock().unwrap(), [only_that_chat]);
 
         // They outlast the day doctor looks back, and go after two weeks.
