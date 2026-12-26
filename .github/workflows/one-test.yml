@@ -26,4 +26,4 @@ jobs:
           key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-ubuntu-latest-
       - run: |
-          cargo test -p ouro-sense-host --locked --test main -- side:: called_unseen 2>&1 | tail -150; exit ${PIPESTATUS[0]}
+          cargo test -p ouro-sense-host --locked --test ouro-sense-host -- side:: called_unseen 2>&1 | tail -250; exit ${PIPESTATUS[0]}
