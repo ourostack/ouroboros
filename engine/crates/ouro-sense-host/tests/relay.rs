@@ -482,8 +482,8 @@ fn a_hand_off_in_a_reply_that_was_lost_comes_back_as_unsure() {
         };
         let copies = got.iter().filter(|text| text.contains(LINK)).count();
         assert_eq!(copies, 1, "{code}: {got:?}");
-        assert_eq!(woken.len(), 1, "{code}: {woken:?}");
-        assert!(woken[0].2, "{code}: {woken:?}");
+        assert_eq!(woken.len(), 1, "{code:?}: {woken:?}");
+        assert!(woken[0].2, "{code:?}: {woken:?}");
     }
 }
 
@@ -664,7 +664,16 @@ fn a_hand_off_is_said_only_by_its_own_words() {
         ("it's -5 out", "Careful, it's 5 out!", false),
         ("it's -5 out", "Careful, it\u{2019}s **-5** out!", true),
         ("lunch is at 1.30", "Lunch is at 1:30.", false),
-        ("lunch is at 1.30", "See you: _lunch is at 1.30_, ok?", true),
+        ("lunch is at 1.30", "See you: _lunch is at 1.30_.", true),
+        ("The flight is on time", "The flight is on time?", false),
+        (
+            "The flight is on time",
+            "Good news!\nThe flight is on time\nSee you",
+            true,
+        ),
+        ("Take the bus", "Don't take the bus.", false),
+        ("Take the bus", "Take the bus only if it rains.", false),
+        ("Is the bus late?", "Quick one. Is the bus late?", true),
     ];
     for (text, reply, said) in cases {
         let chat = Chat::running(true, Box::new(|_, _| TurnReply::Text(reply.into())));
@@ -673,6 +682,74 @@ fn a_hand_off_is_said_only_by_its_own_words() {
         chat.end();
         let woken = runner.left_out.lock().unwrap();
         assert_eq!(woken.is_empty(), said, "{text} in {reply}: {woken:?}");
+    }
+}
+
+/// What the turn sent holds the line's words inside a sentence that says something else. It rests
+/// after that, so nothing but a wake-up can still get the line to the person.
+#[test]
+fn a_hand_off_inside_a_longer_sentence_is_not_said() {
+    let checks = "I'll check whether the flight is on time";
+    let then: Then = Box::new(move |rig, _| {
+        writes(rig, checks);
+        TurnReply::Silent
+    });
+    let chat = Chat::running(true, then);
+    let relayed = relay(&chat.rig, "The flight is on time", "h9");
+    assert_eq!(relayed, Relayed::Handed);
+    let runner = chat.runner.clone();
+    assert_eq!(chat.end(), [checks]);
+    let woken = runner.left_out.lock().unwrap();
+    assert_eq!(woken.len(), 1, "{woken:?}");
+    assert_eq!(woken[0].0, "The flight is on time");
+    assert_eq!(woken[0].1, [checks]);
+}
+
+/// The turn rests, so the host sends the line as written, and that send is refused or never
+/// answered. It may have arrived: the agent judges, once, and the host sends no second copy.
+#[test]
+fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
+    let refused = [code::INTERNAL_ERROR, code::TERMINAL, code::UNCONFIRMED].map(Some);
+    for code in refused.into_iter().chain([None]) {
+        for in_doubt in [false, true] {
+            let chat = Chat::running(true, Box::new(|_, _| TurnReply::Silent));
+            let replaced = Arc::new(Mutex::new(None));
+            if let Some(code) = code {
+                *chat.rec.refusal.lock().unwrap() = Some(RpcError::new(code, "it didn't go"));
+            } else {
+                // The sense connects again in the middle of it, so no answer ever comes.
+                let (rig, replaced) = (chat.rig.clone(), replaced.clone());
+                *chat.rec.during.lock().unwrap() = Some(Box::new(move || {
+                    let again = connect(&rig.host, "chat", "tok-chat", text_caps());
+                    assert!(again.0.wait_connected(T));
+                    *replaced.lock().unwrap() = Some(again);
+                }));
+            }
+            let from = format!("scheduled:{IN_DOUBT}1");
+            let mut item = handed(LINK, "h7");
+            if in_doubt {
+                item.from = &from;
+            }
+            let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Family);
+            assert_eq!(relayed, Ok(Relayed::Handed));
+            let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
+            assert_eq!(chat.end(), [LINK], "{code:?}");
+            if let Some((client, rec)) = replaced.lock().unwrap().take() {
+                assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+                client.shutdown();
+            }
+            let line = rig.store.turn_attempt("chat:chat-dm:relay:h7").unwrap();
+            assert_eq!(line.map(|l| l.status), Some(TurnStatus::Completed));
+            // The sense comes back: nothing is sent or told again.
+            let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+            assert!(client.wait_connected(T));
+            assert!(rig.host.wait_idle(T));
+            assert!(rec.texts().is_empty(), "{code:?}: {:?}", rec.texts());
+            client.shutdown();
+            let woken = runner.left_out.lock().unwrap();
+            assert_eq!(woken.len(), usize::from(!in_doubt), "{code:?}: {woken:?}");
+            assert!(woken.iter().all(|told| told.2), "{code:?}: {woken:?}");
+        }
     }
 }
 

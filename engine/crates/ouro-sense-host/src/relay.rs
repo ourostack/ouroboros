@@ -126,31 +126,49 @@ impl<'a> Handed<'a> {
         self.headed("it has gone out since, so they have it. Don't send it again.")
     }
 
-    /// Whether `text` holds its words, in a row, however they are set or their sentences end. A
-    /// sign or a mark inside a word or a number counts: "-5" isn't "5". One or two words turn up
-    /// in other sentences ("yes" in "yes, still looking"), so they must be all `text` says
-    /// (Slugger, 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong
-    /// "said" loses the message).
+    /// Whether `text` says it: its words in a row, as whole sentences, however they are set.
+    /// "I'll check whether the flight is on time" doesn't say "The flight is on time", and nor
+    /// does asking it. A sign or a mark inside a word or a number counts: "-5" isn't "5". One or
+    /// two words turn up in other answers ("yes"), so they must be all `text` says (Slugger,
+    /// 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong "said"
+    /// loses the message).
     pub(crate) fn is_said_in(&self, text: &str) -> bool {
         const AROUND: &[char] = &[
             '*', '_', '`', '"', '\'', '(', ')', '[', ']', '\u{201c}', '\u{201d}',
         ];
         const AFTER: &[char] = &['.', ',', '!', '?', ';', ':', '\u{2026}'];
-        let words = |text: &str| -> Vec<String> {
+        // Each word, and what ends a sentence there: `?`, any other end, or nothing.
+        let words = |text: &str| -> Vec<(String, Option<char>)> {
             let text = text.replace(['\u{2018}', '\u{2019}'], "'").to_lowercase();
-            let words = text.split_whitespace().map(|word| {
-                word.trim_start_matches(AROUND)
-                    .trim_end_matches(|c| AROUND.contains(&c) || AFTER.contains(&c))
-                    .to_string()
-            });
-            words.filter(|word| !word.is_empty()).collect()
+            let mut all = Vec::new();
+            for line in text.lines() {
+                for raw in line.split_whitespace() {
+                    let raw = raw.trim_start_matches(AROUND);
+                    let word = raw.trim_end_matches(|c| AROUND.contains(&c) || AFTER.contains(&c));
+                    let after = &raw[word.len()..];
+                    let ends = after.contains(['.', '!', ':', '\u{2026}']).then_some('.');
+                    if !word.is_empty() {
+                        let asks = after.contains('?').then_some('?');
+                        all.push((word.to_string(), asks.or(ends)));
+                    }
+                }
+                if let Some((_, end)) = all.last_mut() {
+                    end.get_or_insert('.');
+                }
+            }
+            all
         };
         let own = self.text.split(crate::host::RAN_MARK).next();
         let (own, text) = (words(own.unwrap_or_default()), words(text));
-        match own.len() {
-            0..=2 => own == text,
-            len => text.windows(len).any(|said| said == own),
-        }
+        let Some((_, end)) = own.last() else {
+            return false;
+        };
+        let whole = |(at, said): (usize, &[(String, Option<char>)])| {
+            let starts = at == 0 || text[at - 1].1.is_some();
+            let words = said.iter().zip(&own).all(|(said, own)| said.0 == own.0);
+            words && starts && said.last().is_some_and(|last| last.1 == *end)
+        };
+        (own.len() > 2 || own.len() == text.len()) && text.windows(own.len()).enumerate().any(whole)
     }
 
     fn headed(&self, so: &str) -> String {
