@@ -530,7 +530,7 @@ fn a_line_lost_twice_wakes_the_agent_once() {
         };
         let relayed = rig.host.relay("chat", "c1", &item, Trust::Family);
         assert_eq!(relayed, Ok(Relayed::Handed));
-        TurnReply::Text(format!("Once more: {LINK}"))
+        TurnReply::Text(format!("Once more. {LINK}"))
     };
     for restart in [false, true] {
         let first = Mutex::new(true);
@@ -575,7 +575,7 @@ fn a_line_lost_twice_wakes_the_agent_once() {
         let texts = rec.texts();
         let copies: Vec<_> = texts.iter().filter(|text| text.contains(LINK)).collect();
         assert_eq!(copies.len(), 2 - usize::from(restart), "{texts:?}");
-        assert_eq!(**copies.last().unwrap(), format!("Once more: {LINK}"));
+        assert_eq!(**copies.last().unwrap(), format!("Once more. {LINK}"));
         let woken = runner.left_out.lock().unwrap().len();
         assert_eq!(woken, usize::from(!restart), "restarted: {restart}");
         client.shutdown();
@@ -664,7 +664,7 @@ fn a_hand_off_is_said_only_by_its_own_words() {
         ("it's -5 out", "Careful! It's 5 out!", false),
         ("it's -5 out", "Careful! It\u{2019}s **-5** out!", true),
         ("lunch is at 1.30", "Lunch is at 1:30.", false),
-        ("lunch is at 1.30", "See you: _lunch is at 1.30_.", true),
+        ("lunch is at 1.30", "See you. _Lunch is at 1.30_.", true),
         ("The flight is on time", "The flight is on time?", false),
         (
             "The flight is on time",
@@ -690,11 +690,18 @@ fn a_hand_off_is_said_only_by_its_own_words() {
 /// it, so the line follows.
 #[test]
 fn a_hand_off_inside_a_longer_sentence_is_not_said() {
-    let line = "The flight is on time";
-    let checks = "I'll check whether the flight is on time";
-    for read in [true, false] {
+    let on_time = "The flight is on time";
+    let two = "The flight is on time. Leave at six.";
+    let cases = [
+        (on_time, "I'll check whether the flight is on time"),
+        (on_time, "Still unconfirmed: the flight is on time."),
+        (on_time, "Still unconfirmed:\n- The flight is on time."),
+        (on_time, "The flight is on time: not confirmed."),
+        (two, "The flight is on time? Leave at six."),
+    ];
+    for ((line, reply), read) in cases.into_iter().flat_map(|c| [(c, true), (c, false)]) {
         let then: Then = Box::new(move |rig, _| {
-            writes(rig, checks);
+            writes(rig, reply);
             match read {
                 true => TurnReply::Silent,
                 false => TurnReply::Text("done".into()),
@@ -706,12 +713,46 @@ fn a_hand_off_inside_a_longer_sentence_is_not_said() {
         let got = chat.end();
         let woken = runner.left_out.lock().unwrap().clone();
         if read {
-            assert_eq!(got, [checks]);
-            assert_eq!(woken, [(line.into(), vec![checks.into()], false)]);
+            assert_eq!(got, [reply]);
+            assert_eq!(woken, [(line.into(), vec![reply.into()], false)]);
         } else {
-            assert_eq!(got, [checks, "done", line]);
-            assert!(woken.is_empty(), "{woken:?}");
+            assert_eq!(got, [reply, "done", line]);
+            assert!(woken.is_empty(), "{reply}: {woken:?}");
         }
+    }
+}
+
+/// A list can hold the line under words that take it back, and "yes" to one question isn't "yes"
+/// to another. A turn that hadn't read the line can't have meant to say it, so only the same
+/// message counts.
+#[test]
+fn a_hand_off_the_turn_never_read_is_said_only_by_the_same_message() {
+    let listed = "Not confirmed yet:\n- The gate\n- The flight is on time";
+    let line = "The flight is on time";
+    for (reply, answers, line_answers, said) in [
+        (listed, None, None, false),
+        (line, Some("m1"), None, false),
+        (line, None, Some("m1"), false),
+        (line, None, None, true),
+        (line, Some("m1"), Some("m1"), true),
+    ] {
+        let then: Then = Box::new(move |rig, _| {
+            (rig.host
+                .send_proactive_with_receipt("chat", "c1", answers, reply, &[], "s1"))
+            .unwrap();
+            rig.host.turn_wrote("chat-dm:c1");
+            TurnReply::Text("done".into())
+        });
+        let chat = Chat::running(false, then);
+        let handed = Handed {
+            in_reply_to: line_answers,
+            ..handed(line, "h9")
+        };
+        let relayed = chat.rig.host.relay("chat", "c1", &handed, Trust::Family);
+        assert_eq!(relayed, Ok(Relayed::Handed));
+        let mut got = vec![reply, "done"];
+        got.extend((!said).then_some(line));
+        assert_eq!(chat.end(), got, "{answers:?}, {line_answers:?}");
     }
 }
 
