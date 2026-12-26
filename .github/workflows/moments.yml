@@ -1,0 +1,104 @@
+name: moments
+
+# Puts live models in a moment a tool once stopped them in, just before and just after the change
+# that let them through, and on this version, and lists what they did next. The first call of each moment is scripted; what the model
+# does after reading the tool's reply is its own. What a model chooses never fails the run.
+#
+# Run it by hand after changing what one of these tools says. On a pull request a stand-in model that
+# insists, and one that stops, prove the moments still work; no secret or live model is used there.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "How many times each model meets each moment"
+        default: "3"
+  pull_request:
+    paths:
+      - .github/workflows/moments.yml
+      - .github/moments/**
+      - engine/crates/ouro-daemon/examples/repeated_send.rs
+
+permissions:
+  contents: read
+
+jobs:
+  moment:
+    name: ${{ matrix.tool }}, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 short live turns, with room.
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `insists` is how many restarts, or copies, go out when a model makes the same call again.
+          - { tool: restart_runtime, version: before, ref: da03a2c619c61d8dc13fd787c3c142ac6f0efb5b, insists: 0 } # before #3719
+          - { tool: restart_runtime, version: after, ref: b25f4290d50c7f819dcedcae24d71a51f4a6121c, insists: 1 }
+          - { tool: restart_runtime, version: now, insists: 1 }
+          - { tool: send_message, version: before, ref: a415b377d2ed209042f2f96e111629db81e52785, insists: 0 } # before #3721
+          - { tool: send_message, version: after, ref: 32559795f61fdf4180a1b8c68b60b1c51952d3ce, insists: 1 }
+          - { tool: send_message, version: now, insists: 1 }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      INSISTS: ${{ matrix.insists }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - name: Check out the moments
+        uses: actions/checkout@v6
+
+      - name: Check out the version to put the model in
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+
+      - name: Set up Node
+        if: matrix.tool == 'restart_runtime'
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build the harness
+        if: matrix.tool == 'restart_runtime'
+        working-directory: subject
+        run: npm ci --ignore-scripts && npx tsc
+
+      - name: Build the engine
+        if: matrix.tool == 'send_message'
+        working-directory: subject/engine
+        run: |
+          mkdir -p crates/ouro-daemon/examples
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/repeated_send.rs" crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example repeated_send
+
+      - name: Play the moments with a stand-in model
+        run: |
+          set -o pipefail
+          if [ "${{ matrix.tool }}" = restart_runtime ]; then
+            node .github/moments/restart-runtime.cjs --subject subject --label "$LABEL" --insists "$INSISTS"
+          else
+            subject/engine/target/debug/examples/repeated_send --label "$LABEL" --insists "$INSISTS"
+          fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret and pattern as provider-contract.yml. Each moment deletes the file once it has read it.
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          if [ "${{ matrix.tool }}" = restart_runtime ]; then
+            node .github/moments/restart-runtime.cjs --subject subject --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
+          else
+            subject/engine/target/debug/examples/repeated_send --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
+          fi | tee -a "$GITHUB_STEP_SUMMARY"
