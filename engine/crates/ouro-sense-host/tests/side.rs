@@ -522,10 +522,7 @@ fn a_side_strand_that_fails_leaves_the_message_to_the_busy_turn() {
     gate.release();
     assert!(rig.host.wait_idle(T));
     let read = read.lock().unwrap().join("\n");
-    assert!(
-        read.contains("didn't finish it, so it's yours now"),
-        "{read}"
-    );
+    assert!(read.contains("what is left of it is yours now"), "{read}");
     assert!(rec.texts().is_empty());
     client.shutdown();
 }
