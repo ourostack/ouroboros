@@ -80,6 +80,7 @@ pub use owed::{
 
 #[path = "side.rs"]
 mod side;
+pub use side::{BRIEF, HANDED_BACK};
 
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
@@ -6853,6 +6854,13 @@ fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
     }
 }
 
+/// How every [`carry_on_note`] starts.
+pub const CARRY_ON: [&str; 3] = [
+    "[approved earlier: ",
+    "[denied earlier: ",
+    "[approval expired earlier: ",
+];
+
 /// The turn text that carries a session on after its approval was spent: what was decided,
 /// its truthful execution disposition, and that the reply to it was cut off.
 fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> String {
@@ -6866,37 +6874,37 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
     });
     match effective {
         ResumedDisposition::Executed => format!(
-            "[approved earlier: {}. It ran, as above, but you were cut off before you finished \
+            "{}{}. It ran, as above, but you were cut off before you finished \
              replying: finish now, without running it again.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::Denied => format!(
-            "[denied earlier: {}. It did not run, and you were cut off before you finished \
+            "{}{}. It did not run, and you were cut off before you finished \
              replying: finish now.]",
-            a.summary
+            CARRY_ON[1], a.summary
         ),
         ResumedDisposition::Cancelled => format!(
-            "[approved earlier: {}. It was cancelled before running, so it did not execute, and \
+            "{}{}. It was cancelled before running, so it did not execute, and \
              you were cut off before you finished replying: inform the user or ask before \
              trying again, and finish now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::InterruptedUnknown => format!(
-            "[approved earlier: {}. Execution was interrupted mid-flight or could not be \
+            "{}{}. Execution was interrupted mid-flight or could not be \
              confirmed, so its real-world outcome is unknown (see any interrupted tool result \
              above). Do not assume it succeeded and do not blindly re-run it without checking \
              state or confirming with the user; finish replying now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::Expired => format!(
-            "[approval expired earlier: {}. It timed out before running, and you were cut off \
+            "{}{}. It timed out before running, and you were cut off \
              before you finished replying: inform the user and finish now.]",
-            a.summary
+            CARRY_ON[2], a.summary
         ),
         ResumedDisposition::Failed => format!(
-            "[approved earlier: {}. It ran and failed (see the error tool result above). Do not \
+            "{}{}. It ran and failed (see the error tool result above). Do not \
              assume it succeeded; explain the failure and finish replying now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
     }
 }

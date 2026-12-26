@@ -4,6 +4,7 @@
 
 use crate::{diagnose, grep, text};
 use ouro_arc::{ArcStore, not_live_db};
+use ouro_core::waiting::BESIDE;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -190,6 +191,7 @@ pub fn chat_of(store: Option<&ArcStore>, ctx: &ToolContext) -> String {
         .session_id
         .rsplitn(ctx.subagent_depth as usize + 1, "/sub-");
     let started = started.last().unwrap_or_default();
+    let started = started.strip_suffix(BESIDE).unwrap_or(started);
     let task = started.strip_prefix("scheduled:").zip(store);
     let task = task.and_then(|(id, store)| store.get_scheduled_task(id).ok()?);
     let made_in = task.and_then(|task| task.body.created_by_session);
@@ -1006,6 +1008,7 @@ mod tests {
         assert_eq!(opens("mail:robin", 0), ["state/r/plan.pdf"]);
         assert_eq!(opens("mail:sam#7", 0), ["state/t/plan.pdf"]);
         assert_eq!(opens("mail:sam/sub-1/sub-2", 2), ["state/s/plan.pdf"]);
+        assert_eq!(opens("mail:sam#side", 0), ["state/s/plan.pdf"]);
         // A chat that only looks like a child of another opens nothing.
         assert!(opens("mail:sam/sub-1", 0).is_empty());
         // A reminder opens what the chat that asked for it does.
