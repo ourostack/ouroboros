@@ -1,0 +1,540 @@
+//! `ouro-v2 mind`: one look at an agent's daemon from outside it, which the job [`keep`] writes
+//! runs every minute. launchd and systemd only start a daemon again once it exits, so one that
+//! runs and doesn't answer, or answers while its timers stand still, stays that way. Three
+//! minutes of that and the minder stops it and starts it again; when one build freezes twice in
+//! ten minutes it goes back to the build before ([`previous`]) first. A daemon that isn't running
+//! is left alone: someone stopped it, or what runs it starts it again.
+
+use crate::ax::{OutcomeBuilder, Postcondition};
+use crate::{ExecResult, TOOL_NAME, previous, read_descriptor, restart_cli};
+use ouro_core::{Clock, SystemClock};
+use ouro_daemon::ControlClient;
+use ouro_daemon::heart::launchd::{self, Runner, Service};
+use ouro_daemon::installation::Record;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+// 3 looks a minute apart: ourostack/ouroboros#3802 ("Three bad answers"), Ari 12-26; a guess.
+const LOOKS: u32 = 3;
+// 3 min: this lane for #3802 12-26, so looks more than two missed minutes apart (a Mac asleep)
+// start the count again; a guess.
+const GAP_MS: u64 = 3 * 60_000;
+// 5 min: this lane for #3802 12-26, ten of the scheduler's 30-second rounds
+// (DEFAULT_SCHEDULER_TICK), so a slow round is never a stop; a guess, not measured.
+const STUCK_MS: u64 = 5 * 60_000;
+// 10 min: ourostack/ouroboros#3802 ("freezes twice in ten minutes"), Ari 12-26.
+const AGAIN_MS: u64 = 10 * 60_000;
+/// How long each look waits for an answer, unless `--wait` says.
+// 30 s: this lane for #3802 12-26, ControlClient::DEFAULT_READ_TIMEOUT, which a Mac with load
+// averages over 100 needed (#3529); a guess.
+pub(crate) const WAIT: Duration = Duration::from_secs(30);
+
+/// What the minder remembers between looks, in `state/minder.json`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct State {
+    /// When the daemon found frozen last started; 0 when it was well.
+    pub daemon: u64,
+    /// Frozen looks in a row.
+    pub silent: u32,
+    pub looked_ms: u64,
+    /// The build the daemon last said it runs.
+    pub commit: String,
+    /// When it was found frozen, and on which build, for ten minutes.
+    pub froze: Vec<(u64, String)>,
+}
+
+/// One look at the daemon. `started` is 0 when none runs.
+#[derive(Default)]
+pub(crate) struct Look {
+    pub started: u64,
+    pub commit: Option<String>,
+    pub ticked_ago: Option<u64>,
+    /// Why it didn't answer.
+    pub silent: Option<String>,
+}
+
+pub(crate) trait Host {
+    fn now_ms(&self) -> u64;
+    fn look(&self) -> Look;
+    fn state(&self) -> State;
+    fn save(&self, state: &State);
+    /// Puts back the build before `commit`, when `commit` is the one installed.
+    fn go_back(&self, commit: &str) -> Result<String, String>;
+    /// Stops the daemon that started at `started` and starts it again.
+    fn restart(&self, started: u64) -> Result<String, String>;
+}
+
+/// One look: what the minder did, or `None` when the daemon is well or not running.
+pub(crate) fn pass(host: &dyn Host) -> Option<String> {
+    let (now, mut state, look) = (host.now_ms(), host.state(), host.look());
+    state.commit = look.commit.unwrap_or(state.commit);
+    let stuck = look.ticked_ago.filter(|ago| *ago > STUCK_MS);
+    let stuck = stuck.map(|ago| format!("its timers last moved {} s ago", ago / 1000));
+    let why = look.silent.or(stuck).filter(|_| look.started > 0);
+    let started = why.as_ref().map_or(0, |_| look.started);
+    if started != state.daemon || now.saturating_sub(state.looked_ms) > GAP_MS {
+        state.silent = 0;
+    }
+    (state.daemon, state.looked_ms) = (started, now);
+    let Some(why) = why else {
+        host.save(&state);
+        return None;
+    };
+    state.silent += 1;
+    if state.silent < LOOKS {
+        host.save(&state);
+        return Some(format!("frozen at look {} of {LOOKS}: {why}", state.silent));
+    }
+    state.silent = 0;
+    state
+        .froze
+        .retain(|(at, _)| now.saturating_sub(*at) < AGAIN_MS);
+    let commit = state.commit.clone();
+    let again = !commit.is_empty() && state.froze.iter().any(|(_, c)| *c == commit);
+    state.froze.push((now, commit.clone()));
+    host.save(&state);
+    let mut said = format!("frozen for {LOOKS} looks ({why})");
+    if again {
+        said += &match host.go_back(&commit) {
+            Ok(done) => format!("; it froze twice in ten minutes on this build, so {done}"),
+            Err(why) => format!("; it froze twice in ten minutes, and stays on it: {why}"),
+        };
+    }
+    said += &match host.restart(started) {
+        Ok(done) => format!("; {done}"),
+        Err(why) => format!("; it could not be restarted: {why}"),
+    };
+    Some(said)
+}
+
+/// `ouro-v2 mind --bundle <b>`. The job's log gets a line only when there is something to say.
+pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
+    let here = Here {
+        bundle: bundle.to_path_buf(),
+        exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from(TOOL_NAME)),
+        wait: wait
+            .and_then(|w| w.parse().ok())
+            .map_or(WAIT, Duration::from_secs),
+    };
+    let did = pass(&here);
+    let mut out = OutcomeBuilder::done("mind", did.as_deref().unwrap_or("Nothing to do."));
+    out.postcondition = Postcondition {
+        checked: true,
+        holds: Some(true),
+        how: "looked at GET /v1/health and the daemon's process".into(),
+    };
+    out.data = Some(json!({"did": did}));
+    let when = ouro_arc::format_iso8601_utc(here.now_ms());
+    let text = did.map_or(String::new(), |did| format!("{when} {did}\n"));
+    ExecResult::Exact {
+        outcome: Box::new(out),
+        text,
+    }
+}
+
+struct Here {
+    bundle: PathBuf,
+    exe: PathBuf,
+    wait: Duration,
+}
+
+impl Host for Here {
+    fn now_ms(&self) -> u64 {
+        SystemClock.now_ms()
+    }
+
+    fn look(&self) -> Look {
+        let Some(desc) = read_descriptor(&self.bundle) else {
+            return Look::default();
+        };
+        let started = desc.started_at_ms;
+        match ControlClient::from_descriptor(&desc)
+            .with_read_timeout(self.wait)
+            .health()
+        {
+            Ok(health) => Look {
+                started,
+                commit: health["engine"]["commit"].as_str().map(str::to_string),
+                ticked_ago: health["scheduler_tick_ms_ago"].as_u64(),
+                silent: None,
+            },
+            Err(_) if !crate::still_runs(&desc) => Look::default(),
+            Err(why) => Look {
+                started,
+                silent: Some(why),
+                ..Look::default()
+            },
+        }
+    }
+
+    fn state(&self) -> State {
+        let text = std::fs::read_to_string(self.bundle.join("state/minder.json"));
+        serde_json::from_str(&text.unwrap_or_default()).unwrap_or_default()
+    }
+
+    fn save(&self, state: &State) {
+        let _ = std::fs::write(
+            self.bundle.join("state/minder.json"),
+            json!(state).to_string(),
+        );
+    }
+
+    fn go_back(&self, commit: &str) -> Result<String, String> {
+        if Record::read(&self.exe).is_none_or(|build| build.commit != commit) {
+            return Err(format!("it isn't the build at {}", self.exe.display()));
+        }
+        let dir = self.exe.parent().unwrap_or(Path::new("."));
+        let (out, text) = previous::go_back(dir, self.now_ms());
+        out.error.map_or(Ok(text.clone()), |_| Err(text))
+    }
+
+    fn restart(&self, started: u64) -> Result<String, String> {
+        let (run, pause): (Runner<'_>, _) = (&launchd::system, Duration::from_millis(250));
+        let desc = read_descriptor(&self.bundle).filter(|d| d.started_at_ms == started);
+        let Some(desc) = desc else {
+            return Ok("another daemon has taken its place".into());
+        };
+        let pid = desc.pid.to_string();
+        let ours = launchd::daemons(run, &self.bundle, Some(desc.pid));
+        let Some((_, command)) = ours.into_iter().find(|(p, _)| *p == pid) else {
+            return Err(format!(
+                "process {pid} isn't its `{TOOL_NAME} up`; nothing was stopped"
+            ));
+        };
+        // Frozen, it can't stop itself; turns go on from their last saved step.
+        run("kill", &["-KILL", &pid])?;
+        let gone = || crate::nobody_listens(&desc.addr);
+        restart_cli::wait(Duration::from_secs(10), pause, gone);
+        let back = || restart_cli::answering_since(&self.bundle) > started;
+        let agents = launchd::agents_dir();
+        let by_launchd = launchd::start(run, &agents, &desc.agent, &self.bundle, pause);
+        if !matches!(by_launchd, Ok(Some(_))) && restart_cli::plain_up(&command) {
+            let bundle = self.bundle.to_string_lossy();
+            run(&self.exe.to_string_lossy(), &["up", "--bundle", &bundle])?;
+        }
+        // Otherwise launchd, or a service manager such as systemd, starts it again.
+        if restart_cli::wait(restart_cli::COMES_BACK, pause, back) {
+            return Ok(format!("stopped process {pid} and a new daemon answers"));
+        }
+        let up = format!("`{TOOL_NAME} up --bundle {}`", self.bundle.display());
+        Err(format!(
+            "stopped process {pid}; nothing started `{command}` again, and {up} does"
+        ))
+    }
+}
+
+/// What `up` says of the minder of the agent at `bundle`, after writing its job when it is missing.
+/// `up` asks only for an agent kept where agents live, never a throwaway or synthetic one.
+pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
+    let (Some(home), Ok(exe)) = (crate::user_home_dir(), std::env::current_exe()) else {
+        return String::new();
+    };
+    let mac = cfg!(target_os = "macos");
+    let kept = (mac || cfg!(target_os = "linux"))
+        .then(|| keep(&launchd::system, &home, agent, bundle, &exe, mac));
+    match kept {
+        Some(Ok(Some(said))) => format!(" {said}."),
+        Some(Err(why)) => format!(" Nothing will restart it if it freezes: {why}."),
+        _ => String::new(),
+    }
+}
+
+/// Writes and loads the job that runs `mind` for `bundle` every minute: a LaunchAgent on a Mac,
+/// a systemd user timer elsewhere. `Ok(None)` when it was in place already.
+pub(crate) fn keep(
+    run: Runner<'_>,
+    home: &Path,
+    agent: &str,
+    bundle: &Path,
+    exe: &Path,
+    mac: bool,
+) -> Result<Option<String>, String> {
+    let io = |path: &Path, e: std::io::Error| format!("can't write {}: {e}", path.display());
+    let said = "a minder looks at it every minute and restarts it if it freezes";
+    if mac {
+        let label = format!("{}.minder", launchd::label_for(agent));
+        let plist = home.join(format!("Library/LaunchAgents/{label}.plist"));
+        let (path, log) = (plist.to_string_lossy(), bundle.join("state/minder.log"));
+        let args = json!([exe, "mind", "--bundle", bundle]);
+        let service = Service::new(run, &label, plist.clone())?;
+        let now = run("plutil", &["-convert", "json", "-o", "-", &path]).ok();
+        let same = now.and_then(|text| launchd::plist_arguments(&text));
+        if same.is_some_and(|same| json!(same) == args) && service.loaded(run) {
+            return Ok(None);
+        }
+        let job = json!({"Label": label, "ProgramArguments": args, "StartInterval": 60,
+            "RunAtLoad": true, "StandardOutPath": log, "StandardErrorPath": log});
+        let source = bundle.join("state/minder-job.json");
+        std::fs::create_dir_all(plist.parent().unwrap_or(home)).map_err(|e| io(&plist, e))?;
+        std::fs::write(&source, job.to_string()).map_err(|e| io(&source, e))?;
+        let converted = run(
+            "plutil",
+            &["-convert", "xml1", "-o", &path, &source.to_string_lossy()],
+        );
+        let _ = std::fs::remove_file(&source);
+        converted?;
+        service.reload(run, Duration::from_millis(200))?;
+        return Ok(Some(format!("{said} ({label})")));
+    }
+    let name = format!("ouro-v2-minder-{agent}");
+    let units = home.join(".config/systemd/user");
+    let service = format!(
+        "[Unit]\nDescription=Restarts {agent}'s ouro-v2 daemon when it freezes\n\n[Service]\nType=oneshot\nExecStart=\"{}\" mind --bundle \"{}\"\n",
+        exe.display(),
+        bundle.display()
+    );
+    let timer = format!(
+        "[Unit]\nDescription=Looks at {agent}'s ouro-v2 daemon every minute\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=1min\n\n[Install]\nWantedBy=timers.target\n"
+    );
+    let files = [
+        (format!("{name}.service"), service),
+        (format!("{name}.timer"), timer),
+    ];
+    let written = |(file, text): &(String, String)| {
+        std::fs::read_to_string(units.join(file)).is_ok_and(|now| now == *text)
+    };
+    let timer = format!("{name}.timer");
+    if files.iter().all(written) && run("systemctl", &["--user", "is-enabled", &timer]).is_ok() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&units).map_err(|e| io(&units, e))?;
+    for (file, text) in &files {
+        let path = units.join(file);
+        std::fs::write(&path, text).map_err(|e| io(&path, e))?;
+    }
+    run("systemctl", &["--user", "daemon-reload"])?;
+    run("systemctl", &["--user", "enable", "--now", &timer])?;
+    Ok(Some(format!("{said} ({timer})")))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// A daemon that answers as told, a minute between looks, and what was done to it.
+    #[derive(Default)]
+    struct World {
+        now: Cell<u64>,
+        looks: RefCell<Vec<Look>>,
+        state: RefCell<State>,
+        did: RefCell<Vec<String>>,
+    }
+
+    impl World {
+        fn see(&self, looks: Vec<Look>) -> Vec<Option<String>> {
+            *self.looks.borrow_mut() = looks.into_iter().rev().collect();
+            let mut said = Vec::new();
+            while !self.looks.borrow().is_empty() {
+                self.now.set(self.now.get() + 60_000);
+                said.push(pass(self));
+            }
+            said
+        }
+    }
+
+    impl Host for World {
+        fn now_ms(&self) -> u64 {
+            self.now.get()
+        }
+        fn look(&self) -> Look {
+            self.looks.borrow_mut().pop().unwrap()
+        }
+        fn state(&self) -> State {
+            self.state.borrow().clone()
+        }
+        fn save(&self, state: &State) {
+            *self.state.borrow_mut() = state.clone();
+        }
+        fn go_back(&self, commit: &str) -> Result<String, String> {
+            self.did.borrow_mut().push(format!("go back from {commit}"));
+            Ok("went back".into())
+        }
+        fn restart(&self, started: u64) -> Result<String, String> {
+            self.did.borrow_mut().push(format!("restart {started}"));
+            Ok("restarted".into())
+        }
+    }
+
+    fn silent(started: u64) -> Look {
+        let silent = Some("timed out".into());
+        Look {
+            started,
+            silent,
+            ..Look::default()
+        }
+    }
+
+    fn answers(started: u64, ticked_ago: Option<u64>) -> Look {
+        Look {
+            started,
+            commit: Some("abc".into()),
+            ticked_ago,
+            silent: None,
+        }
+    }
+
+    #[test]
+    fn three_silent_minutes_restart_the_daemon_once() {
+        let world = World::default();
+        let said = world.see(vec![silent(7), silent(7), silent(7), silent(7)]);
+        assert_eq!(*world.did.borrow(), ["restart 7"]);
+        assert_eq!(said[0].as_deref(), Some("frozen at look 1 of 3: timed out"));
+        let restart = said[2].as_deref().unwrap();
+        assert_eq!(restart, "frozen for 3 looks (timed out); restarted");
+        assert_eq!(said[3].as_deref(), Some("frozen at look 1 of 3: timed out"));
+    }
+
+    #[test]
+    fn a_daemon_whose_timers_stopped_counts_as_frozen() {
+        let world = World::default();
+        let stuck = || answers(7, Some(STUCK_MS + 1));
+        let said = world.see(vec![stuck(), stuck(), stuck()]);
+        assert_eq!(*world.did.borrow(), ["restart 7"]);
+        assert!(
+            said[0]
+                .as_deref()
+                .unwrap()
+                .contains("its timers last moved 300 s ago")
+        );
+    }
+
+    #[test]
+    fn a_busy_daemon_is_left_alone() {
+        let world = World::default();
+        // Slow enough to miss a look now and then, and timers late but moving: a long build.
+        let busy = answers(7, Some(STUCK_MS));
+        let said = world.see(vec![silent(7), silent(7), busy, silent(7), silent(7)]);
+        assert!(world.did.borrow().is_empty(), "{said:?}");
+        // Looks far apart, as on a Mac asleep, are not one silent stretch.
+        let world = World::default();
+        world.see(vec![silent(7), silent(7)]);
+        world.now.set(world.now.get() + GAP_MS);
+        world.see(vec![silent(7)]);
+        assert!(world.did.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_version_that_freezes_twice_in_ten_minutes_is_put_back() {
+        let world = World::default();
+        let frozen = |started| {
+            vec![
+                answers(started, Some(0)),
+                silent(started),
+                silent(started),
+                silent(started),
+            ]
+        };
+        world.see(frozen(1));
+        world.see(frozen(2));
+        assert_eq!(
+            *world.did.borrow(),
+            ["restart 1", "go back from abc", "restart 2"]
+        );
+        // Ten minutes on, the same build freezing again is only restarted.
+        world.now.set(world.now.get() + AGAIN_MS);
+        world.see(frozen(3));
+        assert_eq!(world.did.borrow().last().unwrap(), "restart 3");
+        assert_eq!(world.did.borrow().len(), 4);
+    }
+
+    #[test]
+    fn a_daemon_stopped_on_purpose_stays_stopped() {
+        let world = World::default();
+        let said = world.see(vec![
+            silent(7),
+            silent(7),
+            Look::default(),
+            Look::default(),
+            silent(9),
+            Look::default(),
+        ]);
+        assert!(world.did.borrow().is_empty());
+        assert_eq!(said[2], None);
+        assert_eq!(world.state().silent, 0);
+    }
+
+    /// launchd, which loads a job once it is bootstrapped.
+    fn mac(home: &Path) -> impl Fn(&str, &[&str]) -> Result<String, String> {
+        let plist = home.join("Library/LaunchAgents/bot.ouro.v2.me.minder.plist");
+        move |program: &str, args: &[&str]| -> Result<String, String> {
+            match (program, args) {
+                ("id", _) => Ok("501".into()),
+                ("plutil", ["-convert", "json", ..]) => {
+                    let text = std::fs::read_to_string(&plist).map_err(|e| e.to_string())?;
+                    let job: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    Ok(job.to_string())
+                }
+                ("plutil", ["-convert", "xml1", "-o", to, from]) => std::fs::copy(from, to)
+                    .map(|_| String::new())
+                    .map_err(|e| e.to_string()),
+                ("launchctl", ["print", target]) if target.ends_with(".minder") => {
+                    std::fs::metadata(home_marker(&plist))
+                        .map(|_| String::new())
+                        .map_err(|e| e.to_string())
+                }
+                ("launchctl", ["bootstrap", ..]) => std::fs::write(home_marker(&plist), "")
+                    .map(|_| String::new())
+                    .map_err(|e| e.to_string()),
+                ("launchctl", ["bootout", ..]) => Err("not loaded".into()),
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    fn home_marker(plist: &Path) -> PathBuf {
+        plist.with_extension("loaded")
+    }
+
+    #[test]
+    fn up_writes_the_minders_job_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, bundle) = (dir.path().join("home"), dir.path().join("me.ouro"));
+        std::fs::create_dir_all(bundle.join("state")).unwrap();
+        let exe = Path::new("/opt/ouro/ouro-v2");
+        let run = mac(&home);
+        let first = keep(&run, &home, "me", &bundle, exe, true).unwrap();
+        assert!(first.unwrap().ends_with("(bot.ouro.v2.me.minder)"));
+        let plist = home.join("Library/LaunchAgents/bot.ouro.v2.me.minder.plist");
+        let job: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&plist).unwrap()).unwrap();
+        assert_eq!(job["StartInterval"], 60);
+        assert_eq!(
+            job["ProgramArguments"],
+            json!([exe, "mind", "--bundle", bundle])
+        );
+        assert_eq!(keep(&run, &home, "me", &bundle, exe, true), Ok(None));
+
+        let systemd = RefCell::new(Vec::new());
+        let run = |program: &str, args: &[&str]| {
+            systemd
+                .borrow_mut()
+                .push(format!("{program} {}", args.join(" ")));
+            let enabled = systemd.borrow().iter().any(|c| c.contains("enable --now"));
+            match args {
+                [_, "is-enabled", _] if !enabled => Err("disabled".into()),
+                _ => Ok(String::new()),
+            }
+        };
+        let first = keep(&run, &home, "me", &bundle, exe, false).unwrap();
+        assert!(first.unwrap().ends_with("(ouro-v2-minder-me.timer)"));
+        let units = home.join(".config/systemd/user");
+        let service = std::fs::read_to_string(units.join("ouro-v2-minder-me.service")).unwrap();
+        assert!(
+            service.contains("ExecStart=\"/opt/ouro/ouro-v2\" mind --bundle"),
+            "{service}"
+        );
+        let timer = std::fs::read_to_string(units.join("ouro-v2-minder-me.timer")).unwrap();
+        assert!(timer.contains("OnUnitActiveSec=1min"), "{timer}");
+        assert_eq!(keep(&run, &home, "me", &bundle, exe, false), Ok(None));
+        let calls = systemd
+            .borrow()
+            .iter()
+            .filter(|c| c.contains("enable --now"))
+            .count();
+        assert_eq!(calls, 1);
+    }
+}
