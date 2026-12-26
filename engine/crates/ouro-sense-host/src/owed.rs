@@ -230,6 +230,8 @@ impl Host {
                 self.recent_sends(
                     p["transport"].as_str().unwrap_or_default(),
                     p["conversation_id"].as_str().unwrap_or_default(),
+                    0,
+                    super::RECENT_SENDS,
                 )
             })
             .unwrap_or_default()
