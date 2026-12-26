@@ -124,7 +124,7 @@ pub(crate) fn mark(message: Message, key: &str) -> Message {
 
 /// Where turn `key`'s messages start in `history`, where its latest attempt starts, and where
 /// they end.
-fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
+pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usize)> {
     let marked = |m: &Message| Some(turn_key(m)? == key);
     let start = history.iter().position(|m| marked(m) == Some(true))?;
     let latest = history.iter().rposition(|m| marked(m) == Some(true))?;

@@ -4,9 +4,10 @@
 //! agent. There is one per chat, and the busy turn is told what it said.
 
 use crate::common::*;
+use ouro_arc::InboundEvent;
 use ouro_core::exec::ManualClock;
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
-use ouro_sense_sdk::{Capabilities, InboundParams, SenseClient};
+use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -521,8 +522,139 @@ fn a_side_strand_that_fails_leaves_the_message_to_the_busy_turn() {
     gate.release();
     assert!(rig.host.wait_idle(T));
     let read = read.lock().unwrap().join("\n");
-    assert!(read.contains("so what it took is yours"), "{read}");
+    assert!(
+        read.contains("didn't finish it, so it's yours now"),
+        "{read}"
+    );
     assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+/// The busy turn ends while its side turn still runs, whether or not it read the message. When the
+/// side turn then fails, a turn starts by itself and answers.
+#[test]
+fn a_message_whose_side_turn_fails_after_the_busy_one_ended_is_still_answered() {
+    for reads in [true, false] {
+        let (gate, beside) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+        let (busy, held) = (gate.clone(), beside.clone());
+        let runner = FnRunner::new(move |req, _| {
+            if req.session_id == SIDE {
+                held.pass();
+                panic!("it breaks");
+            }
+            if req.text.contains("make the album") {
+                busy.pass();
+                if reads {
+                    let read = req.cancel.take_steering().join("\n");
+                    assert!(read.contains("what time's the van?"), "{read}");
+                }
+                return TurnReply::Silent;
+            }
+            // Its own turn leaves the message to a side turn that is on it.
+            match req.text.contains("Your side turn is on this one") {
+                true => TurnReply::Silent,
+                false => TurnReply::Text("At two.".into()),
+            }
+        });
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+        assert!(client.wait_connected(T));
+        let nora = |key: &str, text: &str| {
+            let said = inbound("chat-dm", "c1", "alice-ext", key, text);
+            client.send_inbound(&said).unwrap();
+        };
+        nora("k1", "make the album");
+        gate.wait_reached(1);
+        clock.advance(SEC);
+        let host = &rig.host;
+        host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+        clock.advance(SEC);
+        nora("k2", "what time's the van?");
+        clock.advance(46 * SEC);
+        beside.wait_reached(1);
+        gate.release();
+        wait_for("the busy turn's end", || {
+            host.active_turns_snapshot().is_empty()
+        });
+        beside.release();
+        wait_for("an answer", || rec.texts() == ["On it.", "At two."]);
+        assert!(host.wait_idle(T));
+        assert_eq!(rec.texts(), ["On it.", "At two."], "read: {reads}");
+        client.shutdown();
+    }
+}
+
+/// Nobody knows whether the side turn's words arrived, so the busy turn hears what they were, and
+/// not that nothing was said.
+#[test]
+fn a_side_answer_that_may_have_arrived_is_not_called_unsaid() {
+    let gate = Arc::new(Gate::default());
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let (busy, reads) = (gate.clone(), read.clone());
+    let chat = Chat::new(typing(), false, move |req, _| {
+        busy.pass();
+        *reads.lock().unwrap() = req.cancel.take_steering();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    chat.pass(1);
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    chat.nora("k2", "what time's the van?");
+    chat.pass(46);
+    wait_for("the side turn's end", || {
+        ended(&chat.rig) == ["not delivered"]
+    });
+    chat.end(&gate);
+    let read = read.lock().unwrap().join("\n");
+    assert!(!read.contains("without a word"), "{read}");
+    assert!(
+        read.contains("\"side: 1\", which may have arrived"),
+        "{read}"
+    );
+}
+
+/// The daemon stops while a side turn is on a message: the next start answers it once, and that
+/// turn knows it can't tell what the side turn did.
+#[test]
+fn a_restart_answers_what_a_side_turn_had_taken_once() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    let runner = FnRunner::new(move |req, _| {
+        heard.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("At two.".into())
+    });
+    let rig = rig_with(runner, |_| {});
+    let said = inbound("chat-dm", "c1", "alice-ext", "k2", "what time's the van?");
+    let own = "chat:chat-dm:k2";
+    for (key, side_turn) in [
+        (own.to_string(), Value::Null),
+        (format!("back:{own}"), json!(format!("side:{own}"))),
+    ] {
+        let payload = json!({
+            "sense_id": "chat", "key": key, "params": said, "bound_approval": null,
+            "side_turn": side_turn,
+        });
+        let event = InboundEvent {
+            transport: "chat-dm",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        rig.store.record_inbound(&event, 1).unwrap();
+    }
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    wait_for("an answer", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["At two."]);
+    let asked = asked.lock().unwrap().join("\n");
+    assert!(asked.contains("What it did can't be known"), "{asked}");
+    assert_eq!(asked.matches("what time's the van?").count(), 1, "{asked}");
     client.shutdown();
 }
 

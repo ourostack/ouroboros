@@ -290,6 +290,11 @@ pub trait TurnRunner: Send + Sync {
     fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
         self.run(req, &mut |_| {})
     }
+    /// The tool calls the side turn `key` made in `session`, for whoever takes over what it left.
+    /// `None` when that can't be known.
+    fn did_beside(&self, _session: &str, _key: &str) -> Option<Vec<String>> {
+        None
+    }
     fn resume(
         &self,
         session_id: &str,
