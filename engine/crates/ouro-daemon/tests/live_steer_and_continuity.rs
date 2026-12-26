@@ -1298,6 +1298,8 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
         let model = ScriptedModel::new(Box::new(move |request, call| {
             let retried = asked(request).contains("You were cut off");
             let (id, name, input) = match call {
+                // A turn that wrote with `send_message` ends with `rest`.
+                _ if retried && tool == "send_message" => ("t3", "rest", json!({})),
                 _ if retried => return Ok(says("Anything else?")),
                 0 => ("t1", "lookup", json!({})),
                 1 => ("t2", tool, input.clone()),
@@ -1326,13 +1328,8 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
         let woken = || store.list_scheduled_tasks().unwrap().len();
         assert_eq!(woken(), 0, "{tool}");
         let began = Instant::now();
-        while w.outbox.sent().len() < 2 || woken() < wakes {
-            assert!(
-                began.elapsed() < WAIT,
-                "{tool}: no retry: {:?}\n{:#?}",
-                w.outbox.sent(),
-                w.model.requests().last().map(|r| r.messages.clone())
-            );
+        while w.outbox.sent().len() + woken() < 2 {
+            assert!(began.elapsed() < WAIT, "{tool}: no retry");
             clock.advance(60_000);
             w.host.poll_outage_replays();
             assert!(w.host.wait_idle(WAIT));
@@ -1342,9 +1339,9 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
         assert!(read.contains(TRAIN), "{tool}: {read}");
         let ask = asked(&retry);
         assert_eq!(ask.contains("Leave it out"), wakes == 0, "{tool}: {ask}");
-        let first = if wakes == 1 { table } else { TRAIN };
         let got: Vec<String> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
-        assert_eq!(got, [first, "Anything else?"], "{tool}");
+        let said = [vec![TRAIN, "Anything else?"], vec![table]];
+        assert_eq!(got, said[wakes], "{tool}");
     }
 }
 
