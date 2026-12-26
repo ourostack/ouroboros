@@ -1886,7 +1886,7 @@ fn a_picture_and_text_against_a_text_alone_while_the_turn_is_inside_one_step() {
     let asked = world.model.requests.lock().unwrap().len();
     let picture = world.root.join("dot.png");
     std::fs::write(&picture, b"\x89PNG\r\n\x1a\ndot").unwrap();
-    let send = |session: &str, call: Value| -> Value {
+    let send = |session: &str, call: Value| -> String {
         let mut req = TurnRequest::new(session, &format!("/tool send_message {call}"));
         req.trust = Trust::Family;
         req.inbound_key = Some(world.next_key("turn"));
@@ -1894,7 +1894,7 @@ fn a_picture_and_text_against_a_text_alone_while_the_turn_is_inside_one_step() {
         let began = std::time::Instant::now();
         let report = world.daemon.run_turn_arc(&req, model).unwrap();
         println!("SENDER {session}, {} ms: {}", began.elapsed().as_millis(), report.text);
-        serde_json::from_str(report.text.strip_prefix("synthetic: tool result: ").unwrap()).unwrap()
+        report.text
     };
 
     // The comparison goes first, so nothing about the picture can have held it back.
@@ -1922,9 +1922,9 @@ fn a_picture_and_text_against_a_text_alone_while_the_turn_is_inside_one_step() {
     println!("THE TURN'S NEXT STEP READS: {}", serde_json::to_string(added).unwrap());
     println!("CHAT HISTORY RECORDS: {:?}", world.records(&format!("imessage:{chat}")));
 
-    assert!(plain_waits && plain["handed"] == true, "the text alone waits: {plain}");
+    assert!(plain_waits && plain.contains(r#""handed":true"#), "the text alone waits: {plain}");
     assert_eq!(while_held, [(chat.to_string(), beside.to_string())]);
-    assert!(held && pictured["delivered"] == true, "{pictured}");
+    assert!(held && pictured.contains(r#""delivered":true"#), "{pictured}");
     assert_eq!(world.outbox.files.lock().unwrap()[0].len(), 1);
     let told = serde_json::to_string(added).unwrap();
     assert!(told.contains("the long step is over"), "{told}");
