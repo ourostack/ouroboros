@@ -1327,7 +1327,12 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
         assert_eq!(woken(), 0, "{tool}");
         let began = Instant::now();
         while w.outbox.sent().len() < 2 || woken() < wakes {
-            assert!(began.elapsed() < WAIT, "{tool}: no retry");
+            assert!(
+                began.elapsed() < WAIT,
+                "{tool}: no retry: {:?}\n{:#?}",
+                w.outbox.sent(),
+                w.model.requests().last().map(|r| r.messages.clone())
+            );
             clock.advance(60_000);
             w.host.poll_outage_replays();
             assert!(w.host.wait_idle(WAIT));
