@@ -1107,3 +1107,24 @@ fn the_same_text_goes_again_and_the_host_knows_it_went_before() {
     assert_eq!(rec.texts(), vec!["Thanks, that did it."; 3]);
     client.shutdown();
 }
+
+#[test]
+fn a_hand_off_inside_a_longer_sentence_on_the_old_code() {
+    let checks = "I'll check whether the flight is on time";
+    for read in [true, false] {
+        let then: Then = Box::new(move |rig, _| {
+            (rig.host
+                .send_proactive_with_receipt("chat", "c1", None, checks, &[], checks))
+            .unwrap();
+            rig.host.turn_wrote("chat-dm:c1");
+            match read {
+                true => TurnReply::Silent,
+                false => TurnReply::Text("done".into()),
+            }
+        });
+        let chat = Chat::running(read, then);
+        let relayed = relay(&chat.rig, "The flight is on time", "h9");
+        assert_eq!(relayed, Relayed::Handed);
+        println!("MAIN, read first: {read}, sent: {:?}", chat.end());
+    }
+}
