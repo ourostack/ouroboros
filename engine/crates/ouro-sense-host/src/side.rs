@@ -465,9 +465,11 @@ impl Host {
         let wrote = self.side_wrote(key).map(|wrote| format!(" {wrote}"));
         format!(
             "[Your side turn took this one while you were busy. That turn is over, so what is \
-             left of it is yours now.{} {did} Do what they ask that isn't done, such as something \
-             they were told comes next. If they have their answer and nothing is left to do, \
-             don't write to them about it again: with nothing else to say, reply {SILENT_REPLY}.]",
+             left of it is yours now.{} {did} They may have written since. If anything newer \
+             changes or cancels this, go by that. Otherwise do what they ask that isn't done, such \
+             as something they were told comes next. If they have their answer and nothing is left \
+             to do, don't write to them about it again: with nothing else to say, reply \
+             {SILENT_REPLY}.]",
             wrote.unwrap_or_default()
         )
     }

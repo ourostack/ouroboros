@@ -638,6 +638,86 @@ fn what_a_side_turn_only_promised_gets_a_turn_by_itself() {
     client.shutdown();
 }
 
+/// She cancels a booking while a side turn has it. The booking comes back after the cancelling, to
+/// the busy turn or to one of its own, which is told that newer words win.
+fn comes_back_after_a_cancelling(still_busy: bool) {
+    const BOOK: &str = "book a table for two";
+    const CANCEL: &str = "actually don't, we're eating in";
+    let (gate, beside) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (busy, held) = (gate.clone(), beside.clone());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let hears = heard.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == SIDE {
+            held.pass();
+            return TurnReply::Text("I'll book that next.".into());
+        }
+        let mut read = req.text.clone();
+        if read.contains("make the album") {
+            busy.pass();
+            read = req.cancel.take_steering().join("\n");
+        }
+        hears.lock().unwrap().push(read);
+        TurnReply::Silent
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let (client, _rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let nora = |key: &str, text: &str| {
+        let said = inbound("chat-dm", "c1", "alice-ext", key, text);
+        client.send_inbound(&said).unwrap();
+    };
+    nora("k1", "make the album");
+    gate.wait_reached(1);
+    clock.advance(SEC);
+    let host = &rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    clock.advance(SEC);
+    nora("k2", BOOK);
+    clock.advance(46 * SEC);
+    beside.wait_reached(1);
+    if !still_busy {
+        gate.release();
+        wait_for("the busy turn's end", || {
+            host.active_turns_snapshot().is_empty()
+        });
+    }
+    nora("k3", CANCEL);
+    if !still_busy {
+        wait_for("a turn on the cancelling", || {
+            heard
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|read| read.contains(CANCEL))
+        });
+    }
+    beside.release();
+    wait_for("the side turn's end", || ended(&rig).len() == 1);
+    gate.release();
+    assert!(host.wait_idle(T));
+    let read = heard.lock().unwrap().join("\n");
+    let (cancelled, back) = (read.find(CANCEL).unwrap(), read.rfind(BOOK).unwrap());
+    assert!(cancelled < back, "{read}");
+    let newer_wins = "If anything newer changes or cancels this, go by that.";
+    assert!(
+        read[cancelled..].contains(newer_wins),
+        "still busy: {still_busy}\n{read}"
+    );
+    client.shutdown();
+}
+
+#[test]
+fn a_busy_turn_is_told_newer_words_win_over_what_comes_back() {
+    comes_back_after_a_cancelling(true);
+}
+
+#[test]
+fn a_new_turn_is_told_newer_words_win_over_what_comes_back() {
+    comes_back_after_a_cancelling(false);
+}
+
 /// Nobody knows whether the side turn's words arrived, so the busy turn hears what they were, and
 /// not that nothing was said.
 #[test]
