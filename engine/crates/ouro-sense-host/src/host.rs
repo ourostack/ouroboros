@@ -1487,30 +1487,11 @@ impl Host {
             self.recent_sends(which, &job.params.transport, conversation_id, since, all)
         };
         let says = |sends: &[(u64, String)]| sends.iter().any(|(_, t)| handed.is_said_in(t));
-        // The turn that wrote something after reading it.
-        let turn = store.joined_turn(&job.key).ok().flatten();
         let landed = sent(LANDED);
-        // Whoever hadn't read it can't have meant to say it, so only the same message counts,
-        // answering the same one. A lost send is matched on its words all the same: that can't
-        // settle it as said, only keep the host from sending a second copy.
-        let said = match turn {
-            Some(_) => says(&landed),
-            None => (self.sent_since(
-                &format!(
-                    "(SELECT received_at_ms FROM inbound_journal WHERE idempotency_key = {})",
-                    sql_text(&job.key)
-                ),
-                &job.params.transport,
-                conversation_id,
-                handed.in_reply_to,
-                handed.text,
-                handed.key,
-            ))
-            .is_some(),
-        };
-        if said {
+        if says(&landed) {
             return true;
         }
+        let turn = store.joined_turn(&job.key).ok().flatten();
         let tries_again = |turn: &String| {
             let turn = store.turn_attempt(turn).ok().flatten();
             turn.is_some_and(|turn| turn.status == TurnStatus::Pending)
@@ -1525,8 +1506,7 @@ impl Host {
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
         let mut unsure = says(&sent("j.status = 'unknown'"));
-        let wrote = |turn: &String| !landed.is_empty() || self.answered(turn);
-        if !unsure && !turn.as_ref().is_some_and(wrote) {
+        if !unsure && !turn.is_some_and(|turn| !landed.is_empty() || self.answered(&turn)) {
             let runner = &self.inner.runner;
             let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
             let Err(error) = sent else {
@@ -5347,35 +5327,17 @@ impl Host {
         idempotency_key: &str,
     ) -> Option<(String, u64)> {
         let transport = self.unprompted_transport(sense_id);
-        self.sent_since(
-            &self.now().saturating_sub(REPEAT_WINDOW_MS).to_string(),
-            &transport,
-            &self.address_now(&transport, conversation_id),
-            in_reply_to,
-            text,
-            idempotency_key,
-        )
-    }
-
-    /// As [`Self::sent_already`], from the time the SQL expression `since` gives.
-    fn sent_since(
-        &self,
-        since: &str,
-        transport: &str,
-        conversation_id: &str,
-        in_reply_to: Option<&str>,
-        text: &str,
-        idempotency_key: &str,
-    ) -> Option<(String, u64)> {
+        let conversation_id = &self.address_now(&transport, conversation_id);
         let text = text.split(RAN_MARK).next().unwrap_or_default().trim();
         let answers = in_reply_to.unwrap_or_default();
-        if [transport, conversation_id, answers, text, idempotency_key]
+        if [&transport, conversation_id, answers, text, idempotency_key]
             .iter()
             .any(|v| v.contains('\0'))
         {
             return None;
         }
         let now = self.now();
+        let since = now.saturating_sub(REPEAT_WINDOW_MS);
         let mut conversations = vec![sql_text(conversation_id)];
         if transport == "a2a" {
             // The same chat, from before the peer changed its key.
@@ -5396,7 +5358,7 @@ impl Host {
              ORDER BY j.attempted_at_ms DESC LIMIT 1",
             action = sql_text(method::OUTBOUND),
             key = sql_text(idempotency_key),
-            transport = sql_text(transport),
+            transport = sql_text(&transport),
             conversations = conversations.join(", "),
             answers = sql_text(answers),
             text = sql_text(text),
