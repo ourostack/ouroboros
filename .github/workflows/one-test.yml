@@ -26,4 +26,4 @@ jobs:
           key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
           restore-keys: rust-v2-ubuntu-latest-
       - run: |
-          cd .. && export RUSTFLAGS="-C debuginfo=0" && $(python3 -c 'import sys; sys.path.insert(0,"engine/tools/lived-in"); import run_lived_in as l; print(l.BUILD_COMMAND)') 2>&1 | tail -3 && python3 engine/tools/lived-in/run_lived_in.py --mode strict --scenario N --bin-dir engine/target/debug --output /tmp/card.json 2>&1 | tail -30; S=${PIPESTATUS[0]}; python3 -c 'import json; d=json.load(open("/tmp/card.json")); print(json.dumps([(s.get("metrics"), s.get("checks"), s.get("error")) for s in d["scenarios"]], indent=1))' | head -c 9000; exit $S
+          S=0; cargo test --locked -p ouro-sense-host --test ouro-sense-host side:: 2>&1 | tail -80 || S=1; cargo test --locked -p ouro-daemon --test ouro-daemon side_turn 2>&1 | tail -60 || S=1; exit $S
