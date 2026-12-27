@@ -164,7 +164,7 @@ pub(crate) fn info(install_dir: &Path, now_ms: u64) -> (Value, Value) {
 /// `ouro-v2 rollback`.
 pub(crate) fn command() -> ExecResult {
     let (out, text) = match updater::default_install_dir() {
-        Ok(dir) => go_back(&dir, SystemClock.now_ms()),
+        Ok(dir) => go_back(&dir, SystemClock.now_ms(), None),
         Err(why) => refused("rollback_failed", why),
     };
     crate::backup_cli::reply(out, text)
@@ -206,7 +206,8 @@ pub(crate) fn kept_is_older(dir: &Path) -> Result<(), String> {
     }
 }
 
-pub(crate) fn go_back(dir: &Path, now_ms: u64) -> (OutcomeBuilder, String) {
+/// `but` is an agent the caller restarts itself.
+pub(crate) fn go_back(dir: &Path, now_ms: u64, but: Option<&Path>) -> (OutcomeBuilder, String) {
     let installed = Record::read(&dir.join(main_binary()));
     let Some(earlier) = kept(dir) else {
         let why = format!("no earlier build is kept in {}", dir.display());
@@ -258,7 +259,7 @@ pub(crate) fn go_back(dir: &Path, now_ms: u64) -> (OutcomeBuilder, String) {
         "install_dir": dir,
         "hold": info(dir, now_ms).1,
     }));
-    crate::restart_onto(dir, &mut out, &mut text);
+    crate::restart_onto(dir, but, &mut out, &mut text);
     (out, text)
 }
 
@@ -338,7 +339,7 @@ mod tests {
         install(dir, "v2-alpha.47");
         install(dir, "v2-alpha.48");
 
-        let (out, text) = go_back(dir, NOW);
+        let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
         assert_eq!(out.postcondition.holds, Some(true));
         assert!(
@@ -358,7 +359,7 @@ mod tests {
         assert_eq!(info(dir, NOW).1["from"], "v2-alpha.48");
 
         // Back to the newer one: nothing is held.
-        let (out, text) = go_back(dir, NOW);
+        let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
         assert_eq!(installed(dir), ("v2-alpha.48".into(), "v2-alpha.48".into()));
         assert_eq!(hold(dir, NOW), None);
@@ -371,7 +372,7 @@ mod tests {
         let dir = dir.path();
         install(dir, "v2-alpha.47");
         install(dir, "v2-alpha.48");
-        go_back(dir, NOW);
+        go_back(dir, NOW, None);
         // The same build again changes nothing, and what is kept stays.
         install(dir, "v2-alpha.47");
         assert!(hold(dir, NOW).is_some());
@@ -387,7 +388,7 @@ mod tests {
         let dir = dir.path();
         install(dir, "v2-alpha.47");
         let refused = |says: &str| {
-            let (out, text) = go_back(dir, NOW);
+            let (out, text) = go_back(dir, NOW, None);
             let error = out.error.unwrap();
             assert_eq!(error.code, "no_previous_build");
             assert!(text.contains(says), "{text}");
@@ -414,7 +415,7 @@ mod tests {
         let old = build("v2-alpha.47");
         std::fs::write(dir.join(main_binary()), &old[..old.len() - WAITS.len()]).unwrap();
         install(dir, "v2-alpha.48");
-        let (out, text) = go_back(dir, NOW);
+        let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
         assert_eq!(hold(dir, NOW), None);
         // That build has no `rollback` either.
@@ -436,7 +437,7 @@ mod tests {
         install(dir, "v2-alpha.47");
         install(dir, "");
         assert_eq!(kept(dir).unwrap().tag.as_deref(), Some("v2-alpha.47"));
-        let (out, text) = go_back(dir, NOW);
+        let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
         assert!(hold(dir, NOW).is_some(), "{text}");
     }
