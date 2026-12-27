@@ -3,7 +3,7 @@
 import * as fs from "fs"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { getAgentBundlesRoot } from "../identity"
+import { getAgentBundlesRoot, type AgentProvider } from "../identity"
 import { v2Missing } from "./cli-exec"
 import type { OuroCliDeps } from "./cli-types"
 import type { DoctorCategory, DoctorCheck } from "./doctor-types"
@@ -67,6 +67,20 @@ export function v2Runner(deps: OuroCliDeps): NonNullable<OuroCliDeps["captureV2C
   // The switch keeps a test that gives no stand-in away from a real agent on the machine that runs it.
   const real = (globalThis as Record<symbol, unknown>)[Symbol.for("ouro.test.noRealOuroV2")] ? async () => null : (args: string[], patience?: V2Patience) => captureV2Command(args, patience)
   return deps.captureV2Command ?? real
+}
+
+/** Refuses to make an agent on a Linux machine where ouro-v2 says it couldn't keep the agent's key. */
+export async function refuseIfV2CannotKeepAKey(provider: AgentProvider, deps: OuroCliDeps): Promise<void> {
+  if ((deps.platform ?? process.platform) !== "linux") return
+  const answer = await v2Runner(deps)(["auth", "--provider", provider, "--can-keep", "--json"])
+  let error: { code?: string; problem?: string } | undefined
+  try {
+    error = (JSON.parse(answer?.stderr || answer?.stdout || "{}") as { error?: typeof error }).error
+  } catch {
+    // An ouro-v2 from before --can-keep says so in words; saving the key then tells how it went.
+  }
+  if (error?.code !== "credential_error") return
+  throw codedError("key-not-kept", `An agent made here couldn't start: ${error.problem}. Nothing was changed. Once that is fixed, run ouro hatch again.`)
 }
 
 function printed(answer: V2Answer, agent: V2Agent): string {

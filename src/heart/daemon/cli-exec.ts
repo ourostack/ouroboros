@@ -1761,7 +1761,8 @@ function writeConnectorIntro(
 }
 
 function formatLocalUnlockStoreLine(store: { kind: string; secure: boolean }): string {
-  return `local unlock store: ${store.kind}${store.secure ? "" : " (explicit plaintext fallback)"}`
+  const how = store.kind === "sealed-file" ? " (encrypted to this machine and user)" : store.secure ? "" : " (explicit plaintext fallback)"
+  return `local unlock store: ${store.kind}${how}`
 }
 
 function writeCommandOutcome(
@@ -2787,6 +2788,11 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
 async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<string> {
   const input = await resolveHatchOnV2(command, deps)
   const { agentName, provider } = input
+  // Copilot's key can be read from the agent's vault instead.
+  if (!input.vaultUnlockSecret || provider !== "github-copilot") {
+    const { refuseIfV2CannotKeepAKey } = await import("./v2-lifecycle")
+    await refuseIfV2CannotKeepAKey(provider, deps)
+  }
   const { vaultLocked } = await deps.runHatchFlow!(input)
   await performSystemSetup(deps)
   if (vaultLocked) {
@@ -2805,6 +2811,11 @@ async function hatchWithGuide(deps: OuroCliDeps): Promise<string> {
   const onV2 = await hatchesOnV2(deps)
   if (onV2 && !canAskPerson(deps)) {
     throw needsTerminal(`Hatching an agent asks questions, and there is no terminal to ask them in. Nothing was changed. Run ${ouroCommand(deps)} hatch in a terminal, or answer in a file: ${hatchAnswersHelp(deps)}`)
+  }
+  // Where the person chose a plaintext unlock, Copilot's key can come from the vault though no other key can be kept.
+  if (onV2 && process.env.OURO_VAULT_UNLOCK_STORE?.trim() !== "plaintext-file") {
+    const { refuseIfV2CannotKeepAKey } = await import("./v2-lifecycle")
+    await refuseIfV2CannotKeepAKey("anthropic", deps)
   }
   // System setup first — ouro command, subagents, UTI — before the interactive specialist
   await performSystemSetup(deps)
@@ -3571,7 +3582,7 @@ async function executeVaultStatus(
     `agent: ${command.agent}`,
     `vault: ${vault.email} at ${vault.serverUrl}`,
     "vault locator: agent.json",
-    `local unlock store: ${status.store ? `${status.store.kind}${status.store.secure ? "" : " (explicit plaintext fallback)"}` : "unavailable"}`,
+    status.store ? formatLocalUnlockStoreLine(status.store) : "local unlock store: unavailable",
     `local unlock: ${status.stored ? "available" : "missing"}`,
   ]
 

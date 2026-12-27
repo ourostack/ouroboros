@@ -4112,6 +4112,10 @@ describe("provider CLI command execution", () => {
     }))
     expect(secureResult).toContain("local unlock store: macos-keychain")
     expect(secureResult).not.toContain("explicit plaintext fallback")
+
+    mockVaultDeps.storeVaultUnlockSecret.mockReturnValueOnce({ kind: "sealed-file", secure: false, location: "sealed" })
+    const sealedResult = await runOuroCli(["vault", "unlock", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot, { promptSecret: async () => "unlock-material" }))
+    expect(sealedResult).toContain("local unlock store: sealed-file (encrypted to this machine and user)")
   })
 
   it("vault unlock does not overwrite local unlock material when the candidate secret fails validation", async () => {

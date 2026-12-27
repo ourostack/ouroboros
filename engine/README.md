@@ -334,7 +334,7 @@ Get-ScheduledTaskInfo -TaskName 'Ouro-v2-keeper.ouro'
 
 ### Where a provider credential lives (`ouro-v2`)
 
-`ouro-v2` takes a credential given at `up` with `--credential-stdin` or `--credential-file`, or reads the lane's stored credential. It checks the OS keychain first (on Windows, a file only that Windows account can open) and restores a missing copy from the agent's vault when possible ([how](../docs/auth-and-providers.md#provider-credentials-on-v2-when-the-keychain-loses-them)). It runs no `ouro` for this.
+`ouro-v2` takes a credential given at `up` with `--credential-stdin` or `--credential-file`, or reads the lane's stored credential. It checks the OS keychain first (on Windows, a file only that Windows account can open; on Linux where no keyring takes it, [a file sealed to this machine and user](../docs/auth-and-providers.md#an-ouro-v2-key-on-linux-without-a-keyring)) and restores a missing copy from the agent's vault when possible ([how](../docs/auth-and-providers.md#provider-credentials-on-v2-when-the-keychain-loses-them)). It runs no `ouro` for this.
 
 `ouro-v2 auth` replaces a credential and tells the running daemon, so the next turn uses it without a restart; `--from-vault` takes the provider's current vault copy without writing it again ([how](../docs/auth-and-providers.md#replacing-a-v2-agents-credential-while-it-runs)). `ouro-v2 doctor --probe` reports missing or unreadable backups under `custody` without showing any value. It opens the agent's vault only for the bundle at `~/AgentBundles/<agent>.ouro`. A readable copy proves storage, not acceptance by the provider.
 
