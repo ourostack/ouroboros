@@ -6595,8 +6595,14 @@ mod tests {
             let mut warnings = Vec::new();
             let start = Instant::now() - NODE_AT_START;
             finish_desk(node, fetched, start, DESK_AT_START, |why| {
+                // Sent only once Desk is being waited for: Node's limit, Desk's too before
+                // #3787, is over by then.
                 if warnings.is_empty() {
-                    done.send(result.clone()).unwrap();
+                    let (done, result) = (done.clone(), result.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(200));
+                        done.send(result).unwrap();
+                    });
                 }
                 warnings.push(why);
             });

@@ -38,7 +38,7 @@ Each scenario gets a fresh world, torn down afterwards:
   and loopback-only endpoints, and `sense-a2a` keeps its key only in the world's own store, so a
   run cannot touch this machine's real agents or its real keychain.
 
-Before the first scenario, a warm-up starts the daemon and the three senses once in a throwaway world, giving each 120s, and records how long each first start took. A fresh machine can make a first start slow: on a macOS CI runner the first world once took 35s to come up, and every later one about a second. The warm-up keeps that cost out of the first scenario's 30-second start limits and still shows it in the scorecard and on the summary page. A start that fails in the warm-up is recorded, and the scenarios report what it breaks.
+Before the first scenario, a warm-up starts the daemon and the three senses once in a throwaway world, giving each 120s, and records how long each first start took. A fresh machine can make a first start slow: on a macOS CI runner the first world once took 35s to come up, and every later one about a second. The warm-up keeps that cost out of the first scenario's 60-second start limits and still shows it in the scorecard and on the summary page. A start that fails in the warm-up is recorded, and the scenarios report what it breaks.
 
 Then `ouro-v2` downloads Desk from GitHub once, in up to three tries of 60s, and every world starts with that copy. If it never comes, no scenario runs: the gate exits 2, says it couldn't download Desk, and says whether plain git can get the pinned commit there, which tells a lost connection from a broken pin.
 
