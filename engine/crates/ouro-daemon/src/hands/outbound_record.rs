@@ -551,7 +551,9 @@ impl PendingRecord {
         }
         if let Some(index) = refused {
             let next = (index + 1..history.len())
-                .find(|&i| crate::resume::turn_key(&history[i]).is_some())
+                .find(|&i| {
+                    history[i].proactive_outbound || crate::resume::turn_key(&history[i]).is_some()
+                })
                 .unwrap_or(history.len());
             return Ok(Settlement::Refused(next));
         }
@@ -583,10 +585,11 @@ impl PendingRecord {
 enum Settlement {
     Missing,
     Recorded,
-    /// Restore a refused turn's send before any later turn that could have heard
-    /// another delivery while the host was committing the refusal.
+    /// Restore a refused turn's send before any later turn or send that reached the
+    /// history while the host was committing the refusal.
     Refused(usize),
-    /// A turn took the guidance, but the host can still hide it on refusal.
+    /// A turn took the guidance, but the host can still hide it on refusal. Only this
+    /// send waits: the chat hears the later ones meanwhile.
     AwaitingDecision,
 }
 
@@ -784,8 +787,8 @@ pub(crate) fn waiting_guidance(
                 .settlement(arc, history, None)
                 .map_err(|e| e.to_string())?
             {
-                Settlement::Recorded => continue,
-                Settlement::AwaitingDecision => break,
+                // Either way the history already holds it.
+                Settlement::Recorded | Settlement::AwaitingDecision => continue,
                 Settlement::Missing | Settlement::Refused(_) => {}
             }
             let id = record.history_id();
@@ -814,8 +817,8 @@ pub(crate) fn waiting_guidance(
 
 /// Appends every record waiting for `session` to its authoritative SQLite history, oldest first,
 /// and returns their delivery ids. A record whose guidance the history already holds (a running
-/// turn took it) is done without a second copy. The caller must hold the session's lock. While the history
-/// ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
+/// turn took it) is done without a second copy, once that turn can no longer be refused.
+/// The caller must hold the session's lock. While the history ends in a tool call still waiting for its result OR ANY unresolved approval checkpoint exists
 /// in SQLite for `session`, the records keep waiting untouched, because resuming that approval
 /// needs the turn boundary and history generation to stay intact.
 pub(crate) fn drain_pending_with_store(
@@ -841,7 +844,9 @@ pub(crate) fn drain_at_boundary(
     let history_path = session_history_path(bundle_root, session);
     const MAX_CAS_RETRIES: usize = 8;
     let mut committed = false;
+    let mut undecided = Vec::new();
     for _ in 0..MAX_CAS_RETRIES {
+        undecided.clear();
         // Even a guidance-only drain (no history CAS) must respect live approvals.
         if !arc
             .list_session_approvals(session)
@@ -866,14 +871,13 @@ pub(crate) fn drain_at_boundary(
         }
         let before = history.len();
         let mut restored = Vec::new();
-        for (_, record) in &pending {
+        for (path, record) in &pending {
             match record
                 .settlement(arc, &history[..before], finished)
                 .map_err(|e| e.to_string())?
             {
                 Settlement::Recorded => continue,
-                // Leave the batch in send order for the settlement callback.
-                Settlement::AwaitingDecision => return Ok(Vec::new()),
+                Settlement::AwaitingDecision => undecided.push(path.clone()),
                 Settlement::Refused(at) if at < before => restored.push((at, record.message())),
                 Settlement::Missing | Settlement::Refused(_) => history.push(record.message()),
             }
@@ -910,12 +914,14 @@ pub(crate) fn drain_at_boundary(
              concurrent history updates exceeded CAS retries"
         ));
     }
-    for (path, _) in &pending {
-        let _ = std::fs::remove_file(path);
-    }
-    Ok(pending
+    let settled = pending
         .into_iter()
-        .map(|(_, record)| record.delivery_id)
+        .filter(|(path, _)| !undecided.contains(path));
+    Ok(settled
+        .map(|(path, record)| {
+            let _ = std::fs::remove_file(path);
+            record.delivery_id
+        })
         .collect())
 }
 
@@ -1285,16 +1291,22 @@ mod tests {
         second.guidance = Some(live_guidance("send_message", None, 1_500, "another send"));
         second.tracks_note_id = true;
         write_pending(root, &second).unwrap();
-        drain_pending_with_store(root, &store, session).unwrap();
-        assert!(
-            load_pending(root, session)
-                .unwrap()
-                .iter()
-                .any(|(_, p)| p == &pending)
+        let waiting = || -> Vec<_> {
+            let records = load_pending(root, session).unwrap();
+            records.into_iter().map(|(_, p)| p).collect()
+        };
+        assert_eq!(
+            drain_pending_with_store(root, &store, session).unwrap(),
+            ["later"]
         );
+        assert_eq!(waiting(), [pending.clone()]);
         store.fail_turn("refused", "offline", 2).unwrap();
-        drain_pending_with_store(root, &store, session).unwrap();
-        assert_eq!(load_pending(root, session).unwrap().len(), 2);
+        assert!(
+            drain_pending_with_store(root, &store, session)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(waiting(), [pending.clone()]);
         store.begin_turn("refused", 2, 1_900).unwrap();
         store
             .refuse_turn("refused", "safety", None, &[], &Default::default(), 2_000)
@@ -1315,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn a_competing_turn_does_not_take_later_guidance_ahead_of_an_unsettled_send() {
+    fn an_undecided_send_does_not_hide_a_later_one_from_a_retry_or_another_turn() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let store = ArcStore::open_bundle(root).unwrap();
@@ -1342,17 +1354,13 @@ mod tests {
             }
             write_pending(root, &pending).unwrap();
         }
-        let cancel = CancelToken::new();
-        let mut news = waiting_guidance(root, &store, session, Trust::Family, &cancel);
-        assert!(
-            news(&[
-                opening,
-                Message::user_text("competing").with_id("turn:other")
-            ])
-            .unwrap()
-            .is_empty()
-        );
-        assert!(cancel.steer_notes().read.is_empty());
+        let two = live_guidance("send_message", None, 3, "two");
+        let other = Message::user_text("competing").with_id("turn:other");
+        for history in [vec![opening.clone()], vec![opening, other]] {
+            let cancel = CancelToken::new();
+            let mut news = waiting_guidance(root, &store, session, Trust::Family, &cancel);
+            assert_eq!(news(&history).unwrap(), [two.clone()]);
+        }
     }
 
     #[test]
