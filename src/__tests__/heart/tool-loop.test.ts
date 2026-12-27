@@ -162,19 +162,24 @@ describe("tool loop guard", () => {
     expect(recordToolOutcome(state, "look_up", { step: "new" }, "new", false)).toBe(false)
   })
 
-  it.each([
-    ["new lookups that find the same thing", (n: number) => [{ step: String(n) }, "nothing found"] as const],
-    ["one call that answers something new each time", (n: number) => [{ step: "next page" }, `page ${n}`] as const],
-  ])("counts %s as progress, until a long run of them", async (_name, call) => {
-    const { HALF_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("counts new lookups that find the same thing as progress, until a long run of them", async () => {
+    const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    const lookUp = (n: number) => recordToolOutcome(state, "look_up", call(n)[0], call(n)[1], true, false)
-    for (let n = 0; n <= HALF_NEW_LIMIT; n++) expect(lookUp(n)).toBe(true)
-    expect(lookUp(HALF_NEW_LIMIT + 1)).toBe(false)
-    // Anything wholly new starts the count again.
-    expect(recordToolOutcome(state, "look_up", { step: "other" }, "found it", true, false)).toBe(true)
-    expect(lookUp(HALF_NEW_LIMIT + 2)).toBe(true)
+    const lookUp = (n: number, answer = "nothing found") => recordToolOutcome(state, "look_up", { step: String(n) }, answer, true, false)
+    for (let n = 0; n <= NOTHING_NEW_LIMIT; n++) expect(lookUp(n)).toBe(true)
+    expect(lookUp(NOTHING_NEW_LIMIT + 1)).toBe(false)
+    // Anything new starts the count again.
+    expect(lookUp(NOTHING_NEW_LIMIT + 2, "found it")).toBe(true)
+    expect(lookUp(NOTHING_NEW_LIMIT + 3)).toBe(true)
+  })
+
+  it("counts one call that answers something new each time as progress, for as long as it does", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+
+    const state = createToolLoopState()
+    for (let page = 0; page < 200; page++) expect(recordToolOutcome(state, "next_page", { list: "guests" }, `page ${page}`, true, false)).toBe(true)
+    expect(recordToolOutcome(state, "next_page", { list: "guests" }, "page 199", true, false)).toBe(false)
   })
 
   it("counts a change that answers the same each time as progress, however many there are", async () => {
@@ -190,7 +195,12 @@ describe("tool loop guard", () => {
     const state = createToolLoopState()
     const send = (friendId: string, content: string) => recordToolOutcome(state, "send_message", { friendId, channel: "teams", content }, `sent ${content}`, true)
     expect([send("sam", "hi"), send("alex", "hi"), send("sam", "still waiting"), send("alex", "still waiting 2")]).toEqual([true, true, false, false])
-    expect([recordToolOutcome(state, "surface", { content: "a" }, "ok", true), recordToolOutcome(state, "surface", { content: "b" }, "ok 2", true)]).toEqual([true, false])
+    for (const [name, to, words] of [["surface", "friendId", "content"], ["teams_send_message", "user_id", "message"]] as const) {
+      const tell = (who: string, what: string) => recordToolOutcome(state, name, { [to]: who, [words]: what }, `told ${who} ${what}`, true)
+      for (let guest = 0; guest < 20; guest++) expect(tell(`guest-${guest}`, "dinner at 7")).toBe(true)
+      expect(tell("guest-3", "still at 7")).toBe(false)
+    }
+    expect(["first", "second"].map((summary) => recordToolOutcome(state, "report_failure", { summary }, `filed ${summary}`, true))).toEqual([true, false])
   })
 
   it("does not flag known polls when the observed result changes", async () => {

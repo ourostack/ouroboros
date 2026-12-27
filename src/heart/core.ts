@@ -9,7 +9,8 @@ import { briefStyleRequested, briefStyleViolation, savedCommunicationPreference 
 import { FIND_TOOLS_NAME, buildToolCatalog, formatFindToolsReply, formatLoadedDoors, namesLoadedInHistory, partitionCatalog, recordFindTools, searchCatalog } from "../repertoire/tool-catalog";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
-import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, shellRiskProfile } from "../repertoire/tools";
+import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition } from "../repertoire/tools";
+import { shellCommandOnlyReads } from "../repertoire/guardrails";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
@@ -2066,6 +2067,8 @@ async function runCountedTurn(
   let deliverySteps = 0;
   // The one tool a turn may call after its step budget is used up: settle for conversations, rest for private turns.
   let stepReportTool: "settle" | "rest" = "settle";
+  // That last call may first file a failure report, once: a turn that got stuck often has one to file.
+  let filedInWrapUp = false;
   // A pre-dispatch contract check may reject the same call twice in a turn; after that it is advisory, so a check no call can satisfy never traps the turn.
   const requiredDispatchRejectionCounts = new Map<string, number>();
   const budgetExhausted = (): boolean => {
@@ -2371,7 +2374,7 @@ async function runCountedTurn(
     )
     const forcingHistoricalEffect = forcedHistoricalToolNames.size > 0
     const activeTools = stepReportIteration !== null
-      ? candidateActiveTools.filter((tool) => tool.function.name === stepReportTool)
+      ? candidateActiveTools.filter((tool) => tool.function.name === stepReportTool || (tool.function.name === "report_failure" && !filedInWrapUp))
       : forcingHistoricalEffect
       ? candidateActiveTools.filter((tool) => forcedHistoricalToolNames.has(tool.function.name))
       : candidateActiveTools
@@ -2585,7 +2588,12 @@ async function runCountedTurn(
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
       if (stepReportIteration !== null) {
         // The progress-report call is the last one: it must settle (or rest), or the turn errors.
-        const settledReport = result.toolCalls.length === 1 && result.toolCalls[0].name === stepReportTool
+        const onlyCall = result.toolCalls.length === 1 ? result.toolCalls[0].name : null
+        if (onlyCall === "report_failure" && !filedInWrapUp) {
+          filedInWrapUp = true
+          stepReportIteration = providerIterations + 1
+        }
+        const settledReport = onlyCall === stepReportTool || onlyCall === "report_failure"
         if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport)) {
           throw new Error(`provider iteration limit exhausted at response ${providerIterations} before the progress report settled`)
         }
@@ -2687,7 +2695,7 @@ async function runCountedTurn(
         stepReportTool = wrapUpTool
         rejectAttempt(msg, [
           ...result.toolCalls.map((tc) => ({ role: "tool" as const, tool_call_id: tc.id, content: "not executed: the step budget for this turn is used up." })),
-          { role: "user", content: wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION },
+          { role: "user", content: `${wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION}${candidateToolNames.has("report_failure") ? " if something is broken and you have not reported it, call report_failure first, alone; it still goes through." : ""}` },
         ])
         callbacks.onClearText?.()
         turnTally.stepBudgetExhausted()
@@ -3813,8 +3821,8 @@ async function runCountedTurn(
           // A low-risk profile can still change state; the card's effect says whether it does.
           const changesState = toolRiskProfile?.mutates !== "none" || (dispatchedDefinition?.ax !== undefined && dispatchedDefinition.ax.effect !== "read")
           const fittedResult = shieldDelegatedBanner(fitToolOutputForModel(tc.name, rewriteToolResultForModel(tc.name, toolResult, toolFrictionLedger)));
-          // The card calls every shell command a change; its risk profile knows a command that only reads.
-          const bringsChange = tc.name === "shell" ? shellRiskProfile(args).mutates !== "none" : changesState
+          // The card calls every shell command a change; one that plainly only reads is a lookup.
+          const bringsChange = changesState && !(tc.name === "shell" && shellCommandOnlyReads(String(args.command)))
           if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange)) lastProgressIteration = providerIterations
           const modelResult = withBudgetNote(fittedResult, isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });

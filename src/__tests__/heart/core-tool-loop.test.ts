@@ -2354,7 +2354,27 @@ describe("runAgent tool loop guard", () => {
       mockCreate.mockReset()
       const speaks = Array.from({ length: 6 }, (_, i) => makeStream([makeChunk(undefined, [{ index: 0, id: `s${i}`, function: { name: "speak", arguments: JSON.stringify({ message: `still stuck ${i}` }) } }])]))
       await stuckThen([...speaks.slice(0, 5), settleCall("stopping")], execTool)
+      expect((mockCreate.mock.calls.at(-1)![0].tools ?? []).map((tool: any) => tool.function?.name ?? tool.name).sort()).toEqual(["report_failure", "settle"])
+    })
+
+    it("lets the wrap-up step file one report before it settles", async () => {
+      const execTool = vi.fn(async () => "ok")
+      const filed = await stuckThen([probeCall("over", "same"), reportCall("r1", { summary: "stuck" }), settleCall("filed it")], execTool)
+      expect(filed.completion?.answer).toBe("filed it")
+      expect(reportsIn(execTool)).toHaveLength(1)
+      expect(JSON.stringify(mockCreate.mock.calls.at(-2)![0].messages)).toContain("call report_failure first")
       expect((mockCreate.mock.calls.at(-1)![0].tools ?? []).map((tool: any) => tool.function?.name ?? tool.name)).toEqual(["settle"])
+    })
+
+    it("does not take a run of real shell changes that all answer the same for a loop", async () => {
+      const { runAgent } = await import("../../heart/core")
+      const shell = { type: "function", function: { name: "shell", description: "shell", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } }
+      for (let n = 1; n <= 70; n++) mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{ index: 0, id: `c${n}`, function: { name: "shell", arguments: JSON.stringify({ command: `books library remove ${n}` }) } }])]))
+      mockCreate.mockReturnValueOnce(settleCall("70 removed"))
+      const execTool = vi.fn(async () => "removed")
+      const result = await runAgent([{ role: "user", content: "go" }], makeCallbacks(), "cli", undefined, { tools: [shell] as any, execTool, toolContext: { signin: async () => undefined } })
+      expect(result.completion?.answer).toBe("70 removed")
+      expect(execTool).toHaveBeenCalledTimes(70)
     })
 
     it("stops a turn that keeps making the same tool search, or keeps looking at the same shell answer", async () => {
