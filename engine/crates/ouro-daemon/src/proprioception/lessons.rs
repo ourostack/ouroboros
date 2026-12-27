@@ -112,11 +112,13 @@ fn written<'a>(name: &str, input: &'a Value, bundle_root: &Path) -> Written<'a> 
 }
 
 /// What an edit wrote as lines of their own. A changed part of a line is no new lesson, and
-/// neither is a line the edit left as it was.
+/// neither is a line the edit left as it was. An editor's session can name a file in a workspace
+/// this can't see; there every line counts.
 fn edited<'a>(old: &'a str, new: &'a str, path: &str, bundle_root: &Path) -> Written<'a> {
     let path = expand_tilde(path, user_home_dir().as_deref()).unwrap_or_default();
     let file = std::fs::read_to_string(bundle_root.join(path)).unwrap_or_default();
-    let whole = |line: &str| file.lines().any(|l| l.trim() == line);
+    let found = file.replace('\r', "").contains(&new.replace('\r', ""));
+    let whole = |line: &str| !found || file.lines().any(|l| l.trim() == line);
     let mut old: Vec<&str> = lines(old).collect();
     let mut added = Vec::new();
     for line in lines(new).filter(|l| whole(l)) {
@@ -147,10 +149,19 @@ pub(super) fn again(desk: &Desk, history: &[Message], redactor: &SecretRedactor)
         return None;
     }
     let mut mine = String::new();
-    for (_, input) in history.iter().flat_map(uses) {
-        for text in input.as_object().into_iter().flat_map(|o| o.values()) {
-            mine.push_str(text.as_str().unwrap_or_default());
-            mine.push('\n');
+    for (name, input) in history.iter().flat_map(uses) {
+        // A line an edit found there and kept is not this chat's writing.
+        let old = input["old"].as_str().filter(|_| name == "edit_file");
+        let kept: HashSet<&str> = old.into_iter().flat_map(str::lines).collect();
+        for (field, text) in input.as_object().into_iter().flatten() {
+            let text = text.as_str().unwrap_or_default();
+            if name == "edit_file" && field == "old" {
+                continue;
+            }
+            for line in text.lines().filter(|l| !kept.contains(l)) {
+                mine.push_str(line);
+                mine.push('\n');
+            }
         }
     }
     let record = record(&desk.bundle_root, &desk.taught);
