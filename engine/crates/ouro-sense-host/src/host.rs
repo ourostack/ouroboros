@@ -1715,12 +1715,26 @@ impl Host {
         if job.is_late_file() {
             return None;
         }
-        // Once per file, however often the message it came with is run again.
-        let key = format!("heard:{}", att.handle);
+        let row = |key: &str| format!("{}:{}:{key}", job.sense_id, job.params.transport);
+        let mut key = format!("heard:{}", att.handle);
+        if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
+            // AHP reuses the handle for identical bytes. An older file-only row belongs to
+            // the chat and item that sent it, even if the delivery sequence changed.
+            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 \
+                 AND json_extract(payload, '$.params.conversation_id') = ?2 \
+                 AND json_extract(payload, '$.params.transport_meta.ahp.item_id') = ?3";
+            let item = job.params.transport_meta["ahp"]["item_id"].as_str();
+            let legacy = item.is_some_and(|id| {
+                self.recall_payload(sql, &[&row(&key), &job.params.conversation_id, id])
+                    .is_some()
+            });
+            if !legacy {
+                key = format!("heard:{}:{}", job.params.idempotency_key, att.handle);
+            }
+        }
         let follows = || {
-            let row = format!("{}:{}:{key}", job.sense_id, job.params.transport);
             let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
-            self.recall_payload(sql, &[&row]).is_some()
+            self.recall_payload(sql, &[&row(&key)]).is_some()
         };
         if !self.no_ffmpeg_yet(m) && !self.no_ear_yet(m) && !follows() {
             return None;
