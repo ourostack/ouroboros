@@ -61,8 +61,7 @@ fn names(text: &str, name: &str) -> bool {
 /// Who `text` is for, as far as its words and its thread show.
 fn meant_for<'a>(text: &'a str, who: &str, group: &'a GroupChat, agent: &str) -> Option<&'a str> {
     let words = split_headings(text).1;
-    let asks =
-        |name: &str| (words.lines()).any(|line| recent_exchange::addressed(&one_line(line), name));
+    let asks = |name: &str| recent_exchange::addressed(&words, name);
     if asks(agent) {
         return Some("you");
     }
@@ -97,6 +96,7 @@ pub(crate) fn facts(
             // "Kit, ask Pip …" is Kit's, and may still want something from Pip.
             Some(name) if named => one_line(name),
             Some(name) => format!("{}, not you", one_line(name)),
+            None if named => "you or about you, unclear which".into(),
             None => match said.last() {
                 Some(before) if before.from_agent => {
                     "nobody by name, right after your message".into()
@@ -395,7 +395,7 @@ mod tests {
             ("thanks Pip", "you", "is"),
             (
                 "Pip told me he comes at 10",
-                "nobody by name, right after Nora Field's message",
+                "you or about you, unclear which",
                 "is",
             ),
             (

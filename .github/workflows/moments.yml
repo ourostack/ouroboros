@@ -117,9 +117,9 @@ jobs:
     name: room, ${{ matrix.version }}
     if: inputs.only != 'repeated calls'
     runs-on: ubuntu-latest
-    # Chosen 2026-12-27 by slugger-mini-ouroboros-4120: a cold engine build plus 67 short live turns
+    # Chosen 2026-12-27 by slugger-mini-ouroboros-4120: a cold engine build plus 99 short live turns
     # for each model, with room for waits on a rate limit; a guess, not measured.
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       # One at a time, so neither version meets a rate limit the other one caused.
