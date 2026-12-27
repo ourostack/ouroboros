@@ -1,0 +1,1 @@
+`query_active_work` now shows who is still waiting, even across channels or after days of silence. Answered chats, including fresh release checks, drop out unless a return is still owed or work is running.

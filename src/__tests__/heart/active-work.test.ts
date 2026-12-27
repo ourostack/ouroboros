@@ -1276,7 +1276,7 @@ describe("active work frame", () => {
     expect(rendered).toContain("- Ari/bluebubbles/chat: [investigating] this live thread; artifact no artifact yet; next continue the active loop and bring the result back there")
   })
 
-  it("keeps same-friend cross-channel sessions visible for family status even when they are older than the generic freshness window", async () => {
+  it("keeps unanswered cross-channel sessions visible for family status even after hours", async () => {
     const { buildActiveWorkFrame, formatActiveWorkFrame } = await import("../../heart/active-work")
 
     const frame = buildActiveWorkFrame({
@@ -1299,6 +1299,7 @@ describe("active work frame", () => {
           lastActivityAt: "2026-03-21T17:36:03.760Z",
           lastActivityMs: Date.parse("2026-03-21T17:36:03.760Z"),
           activitySource: "friend-facing",
+          unansweredInboundCount: 1,
         },
         {
           friendId: "friend-1",
@@ -1309,6 +1310,7 @@ describe("active work frame", () => {
           lastActivityAt: "2026-03-21T17:35:03.760Z",
           lastActivityMs: Date.parse("2026-03-21T17:35:03.760Z"),
           activitySource: "friend-facing",
+          unansweredInboundCount: 0,
         },
       ],
       pendingObligations: [],

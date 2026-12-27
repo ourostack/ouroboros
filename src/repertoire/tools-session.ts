@@ -338,6 +338,8 @@ async function buildToolActiveWorkFrame(ctx?: ToolContext): Promise<ActiveWorkFr
       friendsDir: `${agentRoot}/friends`,
       agentName: getAgentName(),
       currentSession,
+      // An unanswered message can outlive both the file and contact recency windows.
+      activeThresholdMs: Number.POSITIVE_INFINITY,
     })
   } catch {
     friendActivity = []

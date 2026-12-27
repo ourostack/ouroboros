@@ -353,6 +353,7 @@ describe("centerOfGravitySteeringSection", () => {
             lastActivityAt: recent,
             lastActivityMs: Date.parse(recent),
             activitySource: "friend-facing",
+            unansweredInboundCount: 1,
           },
         ],
       } as any,
@@ -929,6 +930,7 @@ describe("obligation steering helpers", () => {
             lastActivityAt: "2026-03-21T10:12:00.000Z",
             lastActivityMs: Date.parse("2026-03-21T10:12:00.000Z"),
             activitySource: "friend-facing",
+            unansweredInboundCount: 1,
           },
           {
             friendId: "casey",

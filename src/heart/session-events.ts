@@ -1384,7 +1384,9 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     if (event.role === "user") {
       lastInboundAt = at
     }
-    if (event.role === "assistant") {
+    // A tool step or an out-of-turn notice is not an answer to the waiting sender.
+    if (event.role === "assistant" && event.toolCalls.length === 0 && !event.provenance.outbound
+      && (contentText(event.content).trim() || event.attachments.length > 0)) {
       lastOutboundAt = at
       lastAssistantSequence = event.sequence
     }
