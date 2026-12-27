@@ -354,12 +354,14 @@ impl IMessageHandler {
             }
             let data = staged_bytes(att).ok_or_else(|| {
                 self.emit("attachment_unreadable", Level::Warn, &name);
-                RpcError::new(
+                let mut error = RpcError::new(
                     code::TERMINAL,
                     format!(
                         "attachment `{name}` can't be read where it was staged; nothing was sent"
                     ),
-                )
+                );
+                error.data = Some(json!({"nothing_sent": true}));
+                error
             })?;
             files.push(Part::File {
                 index,
@@ -426,13 +428,24 @@ impl IMessageHandler {
                     (mode != SendMode::Check).then_some(post),
                 )
                 .map_err(|mut error| {
-                    if slot > 0 {
+                    if slot == 0 && error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
+                        error.data = Some(json!({"not_sent": true, "nothing_sent": true}));
+                    } else if slot > 0 {
                         let accepted = parts[..slot]
                             .iter()
                             .map(Part::label)
                             .collect::<Vec<_>>()
                             .join(", ");
-                        error.message = format!("Accepted: {accepted}. {}", error.message);
+                        let status = if error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
+                            "Not sent"
+                        } else {
+                            "Unconfirmed"
+                        };
+                        error.message = format!(
+                            "Accepted: {accepted}. {status}: {}. {}",
+                            part.label(),
+                            error.message
+                        );
                         // A refusal here applies to this part, not the whole message.
                         error.data = Some(json!({"partial": true}));
                     }
@@ -571,7 +584,7 @@ impl IMessageHandler {
         self.emit("message_undelivered", Level::Warn, &why);
         let mut error = RpcError::new(code::RETRYABLE, why);
         error.data = Some(if failed.len() == sent {
-            json!({"not_sent": true})
+            json!({"nothing_sent": true})
         } else {
             json!({"partial": true})
         });
@@ -670,7 +683,7 @@ impl IMessageHandler {
             let mut books = lock(&self.deliveries);
             let book = self.delivery_book(&mut books)?;
             let delivery = book.lookup(&self.api, p, false)?;
-            self.post_parts(p, &delivery, &parts, Instant::now())?
+            self.post_parts(p, &delivery, &parts, Instant::now(), SendMode::New)?
         };
         let mut s = lock(&stream);
         s.files = files;

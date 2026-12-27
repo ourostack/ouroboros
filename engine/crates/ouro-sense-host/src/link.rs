@@ -30,9 +30,17 @@ pub enum LinkError {
 
 impl LinkError {
     pub(crate) fn imessage_refused(&self) -> bool {
-        matches!(self, Self::Rejected(r)
-            if r.data.as_ref().is_some_and(|d| d["not_sent"] == true)
-                || (r.code == code::TERMINAL && !r.data.as_ref().is_some_and(|d| d["partial"] == true)))
+        // `not_sent` on older senses describes just the last post, not the batch.
+        matches!(self, Self::Rejected(r) if r.data.as_ref().is_some_and(|d| d["nothing_sent"] == true))
+    }
+
+    pub(crate) fn partial(&self) -> Option<&str> {
+        match self {
+            Self::Rejected(r) if r.data.as_ref().is_some_and(|d| d["partial"] == true) => {
+                Some(&r.message)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -42,10 +50,11 @@ struct Writer {
 }
 
 type OnOkHook = Box<dyn FnOnce(&Value) + Send>;
+type Reply = Result<Value, RpcError>;
 
 /// The first text (or file) is primary. There can be more text bubbles,
 /// but never fewer permanent message IDs than files plus a caption.
-pub(crate) fn checked_receipt(params: &OutboundParams, value: Value) -> Result<Value, LinkError> {
+fn checked_receipt(params: &OutboundParams, value: Value) -> Result<Value, LinkError> {
     let invalid = || {
         LinkError::Rejected(RpcError::new(
             code::UNCONFIRMED,
@@ -66,7 +75,7 @@ pub(crate) fn checked_receipt(params: &OutboundParams, value: Value) -> Result<V
 }
 
 struct PendingRequest {
-    tx: Sender<Result<Value, RpcError>>,
+    tx: Sender<Reply>,
     on_ok: Option<OnOkHook>,
 }
 
@@ -181,7 +190,16 @@ impl SenseLink {
         params: &impl Serialize,
         timeout: Duration,
     ) -> Result<Value, LinkError> {
-        self.request_inner(method, params, timeout, None, None)
+        self.request_inner(method, params, timeout, None)
+    }
+
+    pub(crate) fn imessage_receipt(
+        &self,
+        params: &OutboundParams,
+        timeout: Duration,
+    ) -> Result<Value, LinkError> {
+        self.request(method::OUTBOUND_RECEIPT, params, timeout)
+            .and_then(|v| checked_receipt(params, v))
     }
 
     /// Keep the original response address live while checking the receipt. The
@@ -191,7 +209,36 @@ impl SenseLink {
         params: &OutboundParams,
         timeout: Duration,
     ) -> Result<Value, LinkError> {
-        self.request_inner(method::OUTBOUND, params, timeout, None, Some(params))
+        let (id, rx) = self.begin_request(method::OUTBOUND, params, None)?;
+        let receipt = |reply: Reply| {
+            reply
+                .map_err(LinkError::Rejected)
+                .and_then(|v| checked_receipt(params, v))
+        };
+        let mut original = match rx.recv_timeout(timeout) {
+            Ok(reply) => receipt(reply),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(LinkError::Disconnected),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(LinkError::Timeout),
+        };
+        if original.is_ok() || original.as_ref().is_err_and(|e| e.imessage_refused()) {
+            return original;
+        }
+        let checked = self.imessage_receipt(params, timeout);
+        lock(&self.pending).remove(&id);
+        if let Ok(late) = rx.try_recv() {
+            original = receipt(late);
+        }
+        match (original, checked) {
+            (Ok(a), Ok(b)) if a != b => Err(LinkError::Rejected(RpcError::new(
+                code::UNCONFIRMED,
+                "conflicting iMessage receipts",
+            ))),
+            (Ok(v), _) | (_, Ok(v)) => Ok(v),
+            (Err(first), Err(check)) if first.partial().is_none() && check.partial().is_some() => {
+                Err(check)
+            }
+            (Err(first), _) => Err(first),
+        }
     }
 
     /// Sends a request like [`Self::request`], running `on_ok` synchronously on the connection
@@ -204,7 +251,7 @@ impl SenseLink {
         timeout: Duration,
         on_ok: impl FnOnce(&Value) + Send + 'static,
     ) -> Result<Value, LinkError> {
-        self.request_inner(method, params, timeout, Some(Box::new(on_ok)), None)
+        self.request_inner(method, params, timeout, Some(Box::new(on_ok)))
     }
 
     fn request_inner(
@@ -213,8 +260,24 @@ impl SenseLink {
         params: &impl Serialize,
         timeout: Duration,
         on_ok: Option<OnOkHook>,
-        check: Option<&OutboundParams>,
     ) -> Result<Value, LinkError> {
+        let (id, rx) = self.begin_request(method, params, on_ok)?;
+        match rx.recv_timeout(timeout) {
+            Ok(reply) => reply.map_err(LinkError::Rejected),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.pending).remove(&id);
+                Err(LinkError::Timeout)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(LinkError::Disconnected),
+        }
+    }
+
+    fn begin_request(
+        &self,
+        method: &str,
+        params: &impl Serialize,
+        on_ok: Option<OnOkHook>,
+    ) -> Result<(u64, mpsc::Receiver<Reply>), LinkError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         lock(&self.pending).insert(id, PendingRequest { tx, on_ok });
@@ -231,40 +294,7 @@ impl SenseLink {
             lock(&self.pending).remove(&id);
             return Err(e);
         }
-        match rx.recv_timeout(timeout) {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) if check.is_some() => {
-                let error = LinkError::Rejected(e);
-                if error.imessage_refused() {
-                    return Err(error);
-                }
-                // The sense's HTTP request can itself have timed out after a post.
-                self.request(method::OUTBOUND_RECEIPT, params, timeout)
-                    .and_then(|v| checked_receipt(check.expect("checked above"), v))
-                    .map_err(|_| error)
-            }
-            Ok(Err(e)) => Err(LinkError::Rejected(e)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let checked = check.map(|p| {
-                    self.request(method::OUTBOUND_RECEIPT, p, timeout)
-                        .and_then(|v| checked_receipt(p, v))
-                });
-                lock(&self.pending).remove(&id);
-                if let (Some(p), Some(checked)) = (check, checked) {
-                    return match (rx.try_recv(), checked) {
-                        (_, Ok(v)) => Ok(v),
-                        (Ok(Ok(v)), _) => checked_receipt(p, v),
-                        (Ok(Err(e)), _) => Err(LinkError::Rejected(e)),
-                        (_, Err(LinkError::Rejected(e))) if e.code == code::UNCONFIRMED => {
-                            Err(LinkError::Rejected(e))
-                        }
-                        _ => Err(LinkError::Timeout),
-                    };
-                }
-                Err(LinkError::Timeout)
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(LinkError::Disconnected),
-        }
+        Ok((id, rx))
     }
 
     /// Replies to a plugin request (responses carry no host metadata).
