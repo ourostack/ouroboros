@@ -2901,7 +2901,7 @@ impl Host {
         } else {
             reply
         };
-        self.finish_reply(ctx, ck, reply, Some(stream))
+        self.finish_reply(ctx, ck, session_id, reply, Some(stream))
     }
 
     fn typing_renewal(&self) -> Duration {
@@ -3015,6 +3015,7 @@ impl Host {
         &self,
         ctx: &mut Ctx<'_>,
         ck: &str,
+        session: &str,
         reply: TurnReply,
         stream: Option<StreamState>,
     ) -> bool {
@@ -3071,7 +3072,7 @@ impl Host {
                     })
                     .transpose();
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
-                let (mut joined, notes, session): (Vec<String>, _, _) = lock(&self.inner.convs)
+                let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
                     .get(ck)
                     .map(|c| {
                         (
@@ -3082,10 +3083,9 @@ impl Host {
                                 .map(|j| j.key.clone())
                                 .collect(),
                             c.turn.notes.clone(),
-                            c.turn.session_id.clone(),
                         )
                     })
-                    .unwrap_or_else(|| (Vec::new(), Default::default(), ctx.session_id.clone()));
+                    .unwrap_or_default();
                 if ctx.job.key != key {
                     joined.push(ctx.job.key.clone());
                 }
@@ -3096,7 +3096,9 @@ impl Host {
                     return false;
                 }
                 ctx.refusal_settled = true;
-                self.inner.runner.refusal_settled(&session);
+                // An approval can be answered in another thread. Recovery has no
+                // open mailbox, so use the session the decision belongs to.
+                self.inner.runner.refusal_settled(session);
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
                     || receipt
@@ -3991,7 +3993,13 @@ impl Host {
             for member in handled {
                 self.release(&member.key);
             }
-            self.finish_reply(ctx, ck, TurnReply::RefusalUnconfirmed, None);
+            self.finish_reply(
+                ctx,
+                ck,
+                &approved.session_id,
+                TurnReply::RefusalUnconfirmed,
+                None,
+            );
             return stop == ApprovalStop::Recorded && self.complete_stopped_answer(ctx);
         }
         self.close_mailbox(ck, &resumed.reply, &cancel, None);
@@ -4020,6 +4028,7 @@ impl Host {
                     return self.finish_reply(
                         ctx,
                         ck,
+                        &approved.session_id,
                         unless_cancelled(
                             &cancel,
                             TurnReply::Failed {
@@ -4033,7 +4042,13 @@ impl Host {
                         None,
                     );
                 }
-                return self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None);
+                return self.finish_reply(
+                    ctx,
+                    ck,
+                    &approved.session_id,
+                    unless_cancelled(&cancel, resumed.reply),
+                    None,
+                );
             }
         };
         // Never mark the approval spent if its checkpoint is still retained in ArcStore
@@ -4077,7 +4092,13 @@ impl Host {
                                 ("how", json!("reconciled_next_approval")),
                             ],
                         );
-                        return self.finish_reply(ctx, ck, TurnReply::NeedsApproval(prompt), None);
+                        return self.finish_reply(
+                            ctx,
+                            ck,
+                            &approved.session_id,
+                            TurnReply::NeedsApproval(prompt),
+                            None,
+                        );
                     }
                     let how = if resumed.checkpoint_already_claimed
                         || is_already_claimed_approval_reply(&resumed.reply)
@@ -4104,6 +4125,7 @@ impl Host {
                     return self.finish_reply(
                         ctx,
                         ck,
+                        &approved.session_id,
                         unless_cancelled(
                             &cancel,
                             TurnReply::Failed {
@@ -4118,7 +4140,13 @@ impl Host {
                 (None, None) => {}
             }
         }
-        self.finish_reply(ctx, ck, unless_cancelled(&cancel, resumed.reply), None)
+        self.finish_reply(
+            ctx,
+            ck,
+            &approved.session_id,
+            unless_cancelled(&cancel, resumed.reply),
+            None,
+        )
     }
 
     /// A retired checkpoint can have a confirmed tool effect and a refused continuation.
@@ -4155,6 +4183,7 @@ impl Host {
         Some(self.finish_reply(
             ctx,
             ck,
+            &approved.session_id,
             TurnReply::Refused {
                 reason,
                 already_sent,
@@ -4294,7 +4323,13 @@ impl Host {
                 Level::Info,
                 &[("kind", json!("approval")), ("how", json!("next_approval"))],
             );
-            return self.finish_reply(ctx, ck, TurnReply::NeedsApproval(prompt), None);
+            return self.finish_reply(
+                ctx,
+                ck,
+                &approved.session_id,
+                TurnReply::NeedsApproval(prompt),
+                None,
+            );
         }
         self.emit(
             "decision_replayed",
