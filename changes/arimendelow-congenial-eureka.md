@@ -1,1 +1,0 @@
-Cancelling a chat turn stops its foreground shell command and its children, so you can use the chat again without waiting for a timeout. The result distinguishes cancellation from a timeout. Commands started with `background: true` keep running.

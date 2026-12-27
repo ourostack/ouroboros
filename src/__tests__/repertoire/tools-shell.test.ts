@@ -29,6 +29,13 @@ vi.mock("child_process", () => ({
   spawn: vi.fn(),
 }))
 
+// stop-process-tree.test.ts covers it, with real processes.
+vi.mock("../../repertoire/stop-process-tree", () => ({
+  endWithUs: vi.fn(() => vi.fn()),
+  groupRemains: vi.fn(() => true),
+  stopProcessTree: vi.fn(),
+}))
+
 vi.mock("../../repertoire/skills", () => ({
   listSkills: vi.fn(),
   loadSkill: vi.fn(),
@@ -89,6 +96,7 @@ import { getAgentName, getAgentRoot, loadAgentConfig } from "../../heart/identit
 import { EventEmitter } from "events"
 import { PassThrough } from "node:stream"
 import { resetShellSessions } from "../../repertoire/shell-sessions"
+import { endWithUs, groupRemains, stopProcessTree } from "../../repertoire/stop-process-tree"
 
 const SHELL_OWNER = { agentName: "testagent", agentRoot: "/mock/repo/testagent" }
 
@@ -292,7 +300,7 @@ describe("shell tool", () => {
         pid, stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null, unref: vi.fn(),
       })
       vi.mocked(spawn).mockReturnValueOnce(child)
-      const kill = vi.spyOn(process, "kill").mockReturnValue(true)
+      const kill = vi.mocked(stopProcessTree).mockReset()
       const controller = new AbortController()
       Object.defineProperty(process, "platform", { value: os })
       const result = shellToolDefinitions[0].handler({ command: "fixture" }, { signin: async () => undefined, signal: controller.signal })
@@ -326,12 +334,14 @@ describe("shell tool", () => {
       await expect(result).rejects.toThrow(/could not stop.*denied/)
     })
 
-    it("keeps cancellation distinct from a timeout when the group is already gone at delivery", async () => {
+    it("says so when only a process it can't trace holds the output open", async () => {
       const { controller, kill, child, result } = await fixture()
-      kill.mockImplementationOnce(() => { throw Object.assign(new Error(), { code: "ESRCH" }) })
+      vi.mocked(groupRemains).mockReturnValueOnce(false)
+      child.emit("exit", 0, null)
       controller.abort()
-      child.emit("close", 0, null)
-      await expect(result).rejects.toThrow("command-cancelled")
+      await expect(result).rejects.toThrow(/could not stop.*still holds its output open/)
+      expect(kill).not.toHaveBeenCalled()
+      expect(vi.mocked(endWithUs).mock.results.at(-1)!.value).toHaveBeenCalledOnce()
     })
 
     it("keeps the output bound and the first stop reason when cancellation follows overflow", async () => {
@@ -344,7 +354,7 @@ describe("shell tool", () => {
       child.emit("close", null, "SIGKILL")
       await expect(result).rejects.toThrow(/exceeded the output buffer/)
       expect(vi.mocked(writeFileSync).mock.lastCall?.[1]).toHaveLength(limit)
-      expect(kill).toHaveBeenCalledExactlyOnceWith(-child.pid, "SIGKILL")
+      expect(kill).toHaveBeenCalledExactlyOnceWith(child.pid)
     })
 
     it.each([true, false])("targets only the child's tree on Windows and reports failure (stopped: %s)", async (stopped) => {
