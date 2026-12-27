@@ -35,6 +35,7 @@ pub mod codes {
     pub const SENSE_DISCONNECTED: &str = "sense_disconnected";
     /// The sense told the daemon it is broken, or needs setting up.
     pub const SENSE_REPORTS_ERROR: &str = "sense_reports_error";
+    pub const INTAKE_BUSY: &str = "intake_busy";
     /// Replies on the sense went out with no delivery receipt.
     pub const SENSE_SENDS_UNCONFIRMED: &str = "sense_sends_unconfirmed";
     /// The latest message on a chat sense has waited too long with no reply.
@@ -212,6 +213,32 @@ fn live_entry<'a>(live: &'a Value, id: &str) -> Option<&'a Value> {
         .find(|s| s["id"].as_str() == Some(id))
 }
 
+fn oldest_turn(
+    intake: &Value,
+    sense: Option<&str>,
+    now: u64,
+    redactor: &SecretRedactor,
+) -> Option<String> {
+    let (started, turn) = intake["turns"]
+        .as_array()?
+        .iter()
+        .filter(|t| sense.is_none_or(|id| t["sense"] == id))
+        .filter_map(|t| Some((t["started_ms"].as_u64()?, t)))
+        .filter(|(started, t)| {
+            sense.is_none()
+                || (now.saturating_sub(*started) >= UNANSWERED_AFTER_MS
+                    && (t["joined"].as_u64() > Some(0) || t["queued"].as_u64() > Some(0)))
+        })
+        .min_by_key(|(started, _)| *started)?;
+    Some(format!(
+        "; {} running for {} ({} joined, {} waiting)",
+        redactor.redact(turn["session"].as_str()?),
+        age(now.saturating_sub(started)),
+        turn["joined"],
+        turn["queued"]
+    ))
+}
+
 fn verdict(
     id: &str,
     live: Option<&Value>,
@@ -274,10 +301,12 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     }
+    let intake = &live["intake"];
+    let running = oldest_turn(intake, Some(id), now_ms, redactor).unwrap_or_default();
     if activity.unconfirmed_sends > 0 {
         return red(
             format!(
-                "{} repl{} sent with no delivery receipt, so people may not have them",
+                "{} repl{} sent with no delivery receipt, so people may not have them{running}",
                 activity.unconfirmed_sends,
                 if activity.unconfirmed_sends == 1 {
                     "y was"
@@ -295,6 +324,35 @@ fn verdict(
             },
             RepairActor::AgentRunnable,
         );
+    }
+    let full = intake["since_ms"].as_u64().map(|since| {
+        format!(
+            "daemon busy for {}: {} turns running, {} chats waiting, {} messages from people it doesn't know refused; those from people it knows are kept",
+            age(now_ms.saturating_sub(since)),
+            intake["running"],
+            intake["waiting"],
+            intake["refused"]
+        )
+    });
+    // Every credit in use for a moment is ordinary; a message turned away is not.
+    let window = &entry["health"]["inbound_busy"];
+    let refusing = window["since_ms"]
+        .as_u64()
+        .filter(|_| window["refused"].as_u64() > Some(0));
+    let busy = match refusing {
+        Some(since) => Some(format!(
+            "busy for {}: {} inbound messages awaiting acknowledgement, {} refused",
+            age(now_ms.saturating_sub(since)),
+            window["inflight"],
+            window["refused"]
+        )),
+        None => full.clone().filter(|_| id == "a2a"),
+    };
+    if let Some(mut says) = busy {
+        says += &oldest_turn(intake, None, now_ms, redactor).unwrap_or_default();
+        return red(says, codes::INTAKE_BUSY,
+            "check running turns with `ouro-v2 status`; run `ouro-v2 doctor` again when capacity returns".into(),
+            RepairActor::AgentRunnable);
     }
     let waited = activity
         .last_inbound_ms
@@ -316,8 +374,9 @@ fn verdict(
     {
         return red(
             format!(
-                "the latest message came in {} ago and has no reply; {turn}",
-                age(waited.unwrap_or(0))
+                "the latest message came in {} ago and has no reply; {turn}{running}{}",
+                age(waited.unwrap_or(0)),
+                full.map(|full| format!("; {full}")).unwrap_or_default()
             ),
             codes::SENSE_MESSAGE_UNANSWERED,
             "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person".into(),
@@ -325,6 +384,7 @@ fn verdict(
         );
     }
     let mut says = green_says(&activity, now_ms);
+    says += &running;
     if let Some(detail) = entry["health"]["detail"].as_str() {
         says += &format!("; {}", redactor.redact(detail));
     }
@@ -520,6 +580,43 @@ mod tests {
 
     fn run(b: &Bundle, db: &Path, l: Option<&Value>) -> Vec<SenseVerdict> {
         check(b, l, db, NOW, &SecretRedactor::new(), &|| Value::Null)
+    }
+
+    #[test]
+    fn busy_names_the_running_chat_and_clears_without_another_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"a2a": {"enabled":true}}));
+        let (_, db) = store(&b);
+        let mut l = live(json!([connected("a2a")]), false);
+        l["intake"] = json!({"since_ms": NOW - 2 * MIN, "running": 2, "refused": 3,
+            "waiting": 1, "turns": [{"sense":"a2a", "session":"a2a:example",
+                "started_ms": NOW - 180 * MIN, "joined": 100, "queued": 4}]});
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(!v.ok());
+        for text in [
+            "busy",
+            "2 min",
+            "3 messages from people it doesn't know refused",
+            "a2a:example",
+            "3 h",
+            "100 joined",
+            "4 waiting",
+        ] {
+            assert!(v.says.contains(text), "{}", v.says);
+        }
+        assert!(!v.problem.as_ref().unwrap().fix.contains("fix what sense-"));
+        l["intake"]["since_ms"] = Value::Null;
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(v.ok() && v.says.contains("100 joined"), "{}", v.says);
+        l["senses"][0]["health"]["inbound_busy"] = json!({"since_ms": NOW - MIN,
+            "refused": 7, "inflight": 8});
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(!v.ok() && v.says.contains("7 refused") && v.says.contains("8 inbound"));
+        l["senses"][0]["health"]["inbound_busy"]["refused"] = json!(0);
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(v.ok(), "nothing was turned away: {}", v.says);
+        l["senses"][0] = connected("a2a");
+        assert!(run(&b, &db, Some(&l))[0].ok());
     }
 
     #[test]
