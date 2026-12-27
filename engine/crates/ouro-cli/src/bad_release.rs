@@ -120,4 +120,45 @@ mod tests {
             assert!(why.contains("Works on <earlier tag>"), "{notes}: {why}");
         }
     }
+
+    /// `mark-release` with a stand-in for `gh` that keeps the notes in a file.
+    #[cfg(unix)]
+    #[test]
+    fn what_mark_release_writes_is_read_and_clearing_it_leaves_the_notes_as_they_were() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (gh, notes) = (dir.path().join("gh"), dir.path().join("notes"));
+        let script = "#!/bin/sh\ncase \"$2\" in\n  view) cat \"$(dirname \"$0\")/notes\" ;;\n  edit) while [ \"$1\" != --notes-file ]; do shift; done; cp \"$2\" \"$(dirname \"$0\")/notes\" ;;\nesac\n";
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&notes, "## What's Changed\n* A fix\n").unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let mark = |args: &[&str]| {
+            let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/mark-release");
+            let out = std::process::Command::new("python3")
+                .arg(tool)
+                .arg(TAG)
+                .args(args)
+                .env("PATH", format!("{}:{path}", dir.path().display()))
+                .output()
+                .unwrap();
+            let kept = std::fs::read_to_string(&notes).unwrap();
+            (out.status.success(), read(TAG, &json!(kept)), kept)
+        };
+        let case = "a message sent\nduring a restart is lost";
+        // Marking it again replaces the mark.
+        for works_on in ["v2-2.0.5", "v2-2.0.6"] {
+            let (ok, bad, kept) = mark(&["--works-on", works_on, "--case", case]);
+            assert!(ok, "{kept}");
+            let bad = bad.unwrap().unwrap();
+            assert_eq!(bad.works_on, works_on);
+            assert_eq!(bad.case, "a message sent during a restart is lost");
+        }
+        let (ok, _, kept) = mark(&["--works-on", "v2-2.0.8", "--case", case]);
+        assert!(!ok && kept.contains("Works on v2-2.0.6"), "{kept}");
+        let (ok, bad, kept) = mark(&["--clear"]);
+        assert!(ok);
+        assert_eq!(bad, Ok(None));
+        assert_eq!(kept, "## What's Changed\n* A fix\n");
+    }
 }

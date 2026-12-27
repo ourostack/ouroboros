@@ -117,6 +117,22 @@ On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, thro
 
 `"autoUpdate": false` in `agent.json` turns this off. Agents that start one install share its binaries, so any of them turning it off holds updates for all of them, and for `ouro` on a Mac with no v1 agent. The first build with this feature has to be installed once with `ouro-v2 update`; each release after it installs itself. On Linux and Windows, `ouro-v2 status` shows `auto_update: unsupported` and doctor's `update` line says to run `ouro-v2 update` by hand.
 
+### When a release turns out bad
+
+Try the case that fails on the release before it too. If it works there, mark the bad one:
+
+```
+engine/tools/mark-release v2-2.0.7 --works-on v2-2.0.6 --case "a message sent during a restart is lost"
+```
+
+If it fails there too, going back doesn't help, so ship a fix instead. The mark is the first line of that release's notes on GitHub, so anyone reading the release sees it; `mark-release <tag> --clear` takes it off.
+
+- **Machines not on it yet** skip it. `ouro-v2 update` and the hourly job take the newest release without a mark, and `ouro-v2 update` says what it skipped and why.
+- **Macs already on it** go back at their next hourly check, to the newest earlier release without a mark. They don't wait for a lull, and turns that were running go on from their last saved step. Doctor's `update` line turns red, so the agent hears what happened, and turns green when a newer release installs or the mark comes off.
+- **Linux and Windows** have no hourly job. `ouro-v2 update` goes back there too, when someone runs it.
+
+`ouro-v2 update --version <tag>` installs a marked release anyway, and automatic updates then leave it for 7 days. A mark that can't be read changes nothing on any machine; the update fails and says what the line should look like. Builds from before marks existed don't know them.
+
 ### Going back to an earlier build
 
 `ouro-v2 rollback` puts back the build the last install replaced and restarts each agent onto it; running it again undoes that. Every install that replaces a build keeps it in `.ouro-v2-previous` beside the binaries, one build deep. For any other release, run `ouro-v2 update --version <tag>`.

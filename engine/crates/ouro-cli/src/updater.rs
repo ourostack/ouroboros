@@ -1449,10 +1449,10 @@ fn newest_good(listed: Value, marked: &mut Vec<BadRelease>) -> Result<Option<Rel
     Ok(None)
 }
 
-/// The newest published `v2-*` release that isn't marked bad, and the newer ones that are. GitHub lists releases newest first, so the first page
-/// holds the newest v2 release whenever it holds any; when v1's more frequent releases fill
-/// that page, the newest `v2-*` tag is found by name and its release read, stepping down past
-/// a tag whose release isn't published yet.
+/// The newest published `v2-*` release that isn't marked bad, and the newer ones that are. GitHub
+/// lists releases newest first, so the first page holds the newest v2 release whenever it holds
+/// any; when v1's more frequent releases fill that page, the newest `v2-*` tag is found by name
+/// and its release read, stepping down past a tag whose release isn't published yet.
 fn latest_release(
     transport: &dyn ReleaseTransport,
     repo: &str,
