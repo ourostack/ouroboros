@@ -1414,13 +1414,16 @@ fn a_copy_on_its_own_answers_at_once_and_knows_the_others_by_their_notes() {
 
 #[test]
 fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor() {
-    let w = World::new();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let mut w = World::new();
+    // Git dates the note that can't be read, so this clock starts at the real time too.
+    w.clock = Arc::new(ManualClock::new(now));
     std::fs::remove_file(w.root("studio").join("state/copies.key")).unwrap();
     // A remote may refuse commits from any other address than the bundle's own.
     git(&w.root("mini"), &["config", "user.email", "twin@work"]);
     git(&w.root("studio"), &["config", "user.email", "twin@work"]);
     let (a, b) = (w.start("mini"), w.start("studio"));
-    a.remind("bins", T0 + 60 * MINUTE);
+    a.remind("bins", now + 60 * MINUTE);
     a.hear(w.message("one"));
     w.pass(2 * MINUTE, &[&a, &b]);
     let out = Command::new("git")
@@ -1435,8 +1438,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     for private in ["15550199", "bins", "imessage", "mini"] {
         assert!(!said.contains(private), "{private}");
     }
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
-    let seen = report(&w.root("mini"), now);
+    let seen = report(&w.root("mini"), w.clock.now_ms());
     let seen = seen.as_array().unwrap();
     assert!(
         seen.iter()
