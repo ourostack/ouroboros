@@ -993,6 +993,40 @@ fn imessage_sense_roundtrip_webhook_auth_outbound_stream_and_reactions() {
     sense.stop();
 }
 
+#[derive(Debug)]
+enum FirstText {
+    NoPlan,
+    Planned,
+    Reserved { since_ms: u64 },
+    MessageIdSaved,
+    ReceiptSaved,
+}
+
+// Request 77 has a fresh log and a single text. Read only committed milestones, never
+// the handler's mutex (held across HTTP) or the contents of a message or receipt.
+fn first_text_progress(log: &std::path::Path) -> rusqlite::Result<FirstText> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+    let db = Connection::open_with_flags(log, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::ZERO)?;
+    let stage = db
+        .query_row(
+            "SELECT since, guid IS NOT NULL, receipt IS NOT NULL
+             FROM parts JOIN sends USING (key) WHERE slot = 0",
+            [],
+            |row| {
+                Ok(match (row.get(0)?, row.get(1)?, row.get(2)?) {
+                    (_, _, true) => FirstText::ReceiptSaved,
+                    (_, true, _) => FirstText::MessageIdSaved,
+                    (Some(since_ms), _, _) => FirstText::Reserved { since_ms },
+                    (None, _, _) => FirstText::Planned,
+                })
+            },
+        )
+        .optional()?;
+    Ok(stage.unwrap_or(FirstText::NoPlan))
+}
+
 #[test]
 fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_guid() {
     assert!(sense_imessage::is_loopback_http_url(
@@ -1009,9 +1043,19 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
         "https://127.0.0.1:1234"
     ));
 
-    let (bb_addr, bb_calls, posts) = start_mock_bb().unwrap();
-    let (host, connector) = MockHost::new("tok-bb-pro", Limits::default(), true);
     let staging = tempfile::tempdir().unwrap();
+    let log = staging.path().join("deliveries.db");
+    let at_post = log.clone();
+    let (tx, observed) = mpsc::channel();
+    let (bb_addr, bb_calls, posts) = mock_with(move |path, _| {
+        if path == "/api/v1/message/text" {
+            // The reservation must be visible to another reader before the stand-in answers.
+            let _ = tx.send((ouro_sense_sdk::now_ms(), first_text_progress(&at_post)));
+        }
+        None
+    })
+    .unwrap();
+    let (host, connector) = MockHost::new("tok-bb-pro", Limits::default(), true);
 
     // IMessageConfig::new defaults allow_loopback_http = true for http://127.0.0.1 / http://localhost!
     let mut cfg = IMessageConfig::new(
@@ -1052,9 +1096,22 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
         composed_ui: None,
         attachments: vec![],
     };
-    let resp = posts
-        .push(&host, &sense, 77, method::OUTBOUND, &out, None)
-        .next(Duration::from_secs(2));
+    let submitted = ouro_sense_sdk::now_ms();
+    let attempt = posts.push(&host, &sense, 77, method::OUTBOUND, &out, None);
+    // Tooling drain, 2026-12-27 (#3977): opening a log alone peaked at 4.231 s in
+    // Windows job 161078020419, round 6. Use the round trip's 10 s guard above,
+    // matching SendTo's one-text budget. This test checks the receipt, not disk speed.
+    let wait = Duration::from_secs(10);
+    let resp = host.recv(wait);
+    let elapsed = ouro_sense_sdk::now_ms().saturating_sub(submitted);
+    let observation = observed.try_recv();
+    let resp = resp.unwrap_or_else(|| {
+        let missing = attempt.missing(wait);
+        panic!(
+            "{missing}; submitted at {submitted} ms; at text POST: {observation:?}; delivery log after wait: {:?}",
+            first_text_progress(&log)
+        );
+    });
     match resp {
         Frame::Response {
             id: 77,
@@ -1064,12 +1121,23 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
         }
         _ => panic!("expected success for request 77 as the next frame"),
     }
+    let (posted, progress) = observation.expect("text POST before receipt");
+    let Ok(FirstText::Reserved { since_ms }) = progress else {
+        panic!("expected a committed reservation at the text POST, saw {progress:?}");
+    };
+    // `since` is sampled after the plan commits and just before reserving the part.
+    eprintln!(
+        "Request 77: reservation started at +{} ms, stand-in read text at +{} ms, host frame at +{elapsed} ms",
+        since_ms.saturating_sub(submitted),
+        posted.saturating_sub(submitted)
+    );
 
     let calls = bb_calls.lock().unwrap();
-    let sent = calls
+    let mut texts = calls
         .iter()
-        .find(|(u, _)| u.starts_with("/api/v1/message/text"))
-        .expect("POST /api/v1/message/text");
+        .filter(|(u, _)| u.starts_with("/api/v1/message/text"));
+    let sent = texts.next().expect("POST /api/v1/message/text");
+    assert!(texts.next().is_none(), "request 77 posted twice");
     assert_eq!(sent.1["chatGuid"], chat_guid);
     assert_eq!(sent.1["message"], "Proactive check-in");
     assert!(sent.1.get("selectedMessageGuid").is_none());
