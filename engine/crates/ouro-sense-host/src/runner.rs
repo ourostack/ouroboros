@@ -17,6 +17,7 @@ use ouro_core::turn::{
     ApprovalDisposition, TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome,
     resume_turn_durable, run_turn_streaming,
 };
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -59,6 +60,17 @@ pub struct ReplyTo {
     /// That id again when all the turn opens with was written in one reply thread. Otherwise
     /// `None`: an id would start a thread, or answer someone in another's.
     pub in_reply_to: Option<String>,
+}
+
+impl ReplyTo {
+    /// The exact `send_message` arguments for a word there.
+    pub fn arguments(&self) -> Value {
+        let mut args = json!({"sense": self.sense, "conversation_id": self.conversation_id});
+        if let Some(id) = &self.in_reply_to {
+            args["in_reply_to"] = json!(id);
+        }
+        args
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
