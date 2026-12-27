@@ -175,6 +175,8 @@ fn one_persons_correction_is_not_a_rule_for_another() {
         assert!(pip.call("counter", bad).is_err());
     }
     let receipt = pip.call("counter", input.clone()).unwrap();
+    assert_eq!(receipt["said_at"], "2026-12-27T12:00:00Z");
+    assert_eq!(receipt["lasts"], "until 2026-12-27T15:00:00Z");
     let kept = pip.read(&receipt["saved"]);
     assert_eq!(kept["said"], QUEUE);
     assert_eq!(kept["place"], "imessage:counter");

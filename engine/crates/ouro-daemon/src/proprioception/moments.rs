@@ -373,7 +373,13 @@ pub(crate) fn record(
                 "line":issue, "replay":replay
             });
             receipt["saved"] = json!(lesson);
+            receipt["said_at"] = json!(ouro_arc::format_iso8601_utc(source.sent_ms));
             receipt["lasts"] = json!(f.lasts);
+            receipt["next"] = json!(if until.is_some() {
+                "Already saved for this person and job. The end time is a cutoff, not a repeating schedule. After it, carry on as usual. Don't add a standing rule."
+            } else {
+                "Already saved for this person and job. Don't add a separate standing rule."
+            });
             (lesson, repair, body)
         }
     };

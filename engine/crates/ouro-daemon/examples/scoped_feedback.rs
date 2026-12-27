@@ -9,13 +9,14 @@ use contract::live;
 use ouro_arc::{ArcStore, InboundEvent};
 use ouro_core::telemetry::NullSink;
 use ouro_core::{
-    CancelToken, ManualClock, Message, ModelRequest, StopReason, SystemBlock, SystemClock,
-    ToolCall, ToolContext, ToolDescriptor, ToolExecutor, Trust, collect_response,
+    CancelToken, ManualClock, Message, ModelError, ModelRequest, StopReason, SystemBlock,
+    SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, Trust, collect_response,
 };
 use ouro_daemon::DaemonTools;
 use ouro_providers::{BuildContext, UreqTransport, build_executor};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const NOON: u64 = 1_798_372_800_000;
@@ -216,6 +217,34 @@ fn cell(text: &str) -> String {
         .replace('|', "&#124;")
 }
 
+// Same one-minute recovery and per-job retry budget as repeated_send. Respect a longer
+// wait if the provider asks for one. Never retry a model's actual choice.
+fn retry_delay(error: &ModelError) -> Option<Duration> {
+    let minute = Duration::from_secs(60);
+    match error {
+        ModelError::RateLimited { retry_after_ms } => {
+            Some(minute.max(Duration::from_millis(retry_after_ms.unwrap_or_default())))
+        }
+        ModelError::Unavailable(_) | ModelError::Unreachable(_) => Some(minute),
+        _ => None,
+    }
+}
+
+fn failure(error: &ModelError) -> &'static str {
+    match error {
+        ModelError::RateLimited { .. } => "rate limit",
+        ModelError::Unavailable(_) | ModelError::Unreachable(_) => "provider unavailable",
+        ModelError::QuotaExhausted(_) => "quota exhausted",
+        ModelError::Refused(_) => "model refusal",
+        ModelError::SignInRefused { .. } => "sign-in refused",
+        ModelError::InvalidRequest(_) => "invalid request",
+        ModelError::UnsupportedModel(_) => "unsupported model",
+        ModelError::ContextOverflow(_) => "context overflow",
+        ModelError::Invalid(_) => "invalid response",
+        ModelError::Cancelled => "cancelled",
+    }
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [version, rounds] = args.as_slice() else {
@@ -244,6 +273,8 @@ fn main() -> Result<()> {
     println!(
         "| Model | Case | Round | Next action | Proposal | Reply |\n|---|---|---|---|---|---|"
     );
+    // Same budget as repeated_send: 10 one-minute waits fit in a 40-minute job.
+    let mut retries = 10;
     for target in targets {
         let executor = build_executor(
             live::settings(&target).map_err(|_| "Invalid provider settings")?,
@@ -252,10 +283,30 @@ fn main() -> Result<()> {
         for case in [Case::Price, Case::Queue, Case::Doris] {
             for round in 1..=rounds {
                 let req = request(case, &target.model, candidate)?;
-                let response = executor
-                    .complete(&req, &CancelToken::new())
-                    .and_then(collect_response)
-                    .map_err(|_| "Model request failed. Comparison incomplete.")?;
+                let response = loop {
+                    match executor
+                        .complete(&req, &CancelToken::new())
+                        .and_then(collect_response)
+                    {
+                        Ok(reply) => break reply,
+                        Err(e) => {
+                            let reason = failure(&e);
+                            let Some(delay) = retry_delay(&e).filter(|_| retries > 0) else {
+                                return Err(format!(
+                                    "{} {case:?} {round}: {reason}. Comparison incomplete.",
+                                    target.model
+                                )
+                                .into());
+                            };
+                            retries -= 1;
+                            eprintln!(
+                                "{} {case:?} {round}: {reason}, waiting {delay:?}",
+                                target.model
+                            );
+                            std::thread::sleep(delay);
+                        }
+                    }
+                };
                 if !matches!(response.stop, StopReason::ToolUse | StopReason::EndTurn) {
                     return Err("Incomplete model response".into());
                 }
@@ -283,6 +334,18 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use ouro_core::ContentBlock;
+
+    #[test]
+    fn retry_only_transient_failures_and_keep_provider_details_private() {
+        let busy = ModelError::RateLimited {
+            retry_after_ms: Some(90_000),
+        };
+        assert_eq!(retry_delay(&busy), Some(Duration::from_secs(90)));
+        let refused = ModelError::Refused("private detail".into());
+        assert_eq!(retry_delay(&refused), None);
+        assert_eq!(failure(&refused), "model refusal");
+        assert!(retry_delay(&ModelError::Unavailable("offline".into())).is_some());
+    }
 
     #[test]
     fn a_rule_an_unrelated_edit_and_silence_are_visible() -> Result<()> {
