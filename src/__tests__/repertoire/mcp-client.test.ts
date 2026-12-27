@@ -101,6 +101,22 @@ describe("McpClient", () => {
   }
 
   describe("connect (initialize handshake)", () => {
+    it("waits 30 seconds for a server that is slow to start before it gives up", async () => {
+      const { McpClient } = await getMcpClient()
+      vi.useFakeTimers()
+      try {
+        const connecting = new McpClient({ command: "slow-server" }).connect()
+        const failed = expect(connecting).rejects.toThrow("MCP request timeout after 30000ms: initialize")
+        await vi.advanceTimersByTimeAsync(29_999)
+        expect(mockProc.kill).not.toHaveBeenCalled()
+        await vi.advanceTimersByTimeAsync(1)
+        await failed
+        expect(mockProc.kill).toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
     it("spawns the process and completes initialize handshake", async () => {
       const { McpClient } = await getMcpClient()
       const client = new McpClient({ command: "my-server", args: ["--port", "3000"], env: { TOKEN: "abc" } })
