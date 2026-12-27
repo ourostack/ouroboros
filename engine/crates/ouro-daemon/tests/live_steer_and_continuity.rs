@@ -1466,6 +1466,9 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         assert!(woken.id.starts_with("left-out-"), "{woken:?}");
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
+        // It is told that it can't check, and which way to lean.
+        let lean = "hearing it twice costs them less than never hearing it";
+        assert_eq!(woken.prompt.contains(lean), !shown, "{woken:?}");
         // They got its words inside something longer. Without being shown that, a wake-up told
         // only that it was left out would send it again.
         let held = Handed {
