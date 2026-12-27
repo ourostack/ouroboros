@@ -162,12 +162,11 @@ impl Fault {
 
     fn finding(self, name: &str, why: &str, unread: bool) -> Finding {
         let inspect = "check `plugins` in agent.json and the pins in plugins.lock.json, then run `ouro-v2 doctor` again";
-        // A plugin named in agent.json is a download of its own; the bundle's are held to a pin. The
-        // running agent reads neither again by itself once it has one.
+        // A plugin named in agent.json is a download of its own; the bundle's are held to a pin.
         let reload = if why.contains("desk-v2") {
-            "delete that plugin's folder and run `ouro-v2 restart`, which downloads it again; if it fails the same way, take it out of `plugins` in agent.json"
+            "delete that plugin's folder, and the running agent downloads it again by itself; if it fails the same way, take it out of `plugins` in agent.json"
         } else {
-            "restore its pinned copy, pin a version that loads or take it out of plugins.lock.json, then run `ouro-v2 restart`"
+            "restore its pinned copy, pin a version that loads or take it out of plugins.lock.json; the agent's next turn picks that up"
         };
         let (says, fix) = match self {
             Self::UnknownName => (
@@ -176,7 +175,7 @@ impl Fault {
             ),
             Self::Pin => (
                 format!("plugin `{name}` doesn't match a valid pin"),
-                "restore the pinned copy or correct its commit and digest in plugins.lock.json, then run `ouro-v2 restart`",
+                "restore the pinned copy or correct its commit and digest in plugins.lock.json; the agent's next turn picks that up",
             ),
             Self::Skill => (format!("plugin `{name}` has an invalid skill"), reload),
             Self::Load => (format!("plugin `{name}` couldn't load"), reload),
@@ -213,7 +212,7 @@ impl Fault {
             ),
             Self::Lock => (
                 "the plugin lockfile couldn't load".into(),
-                "correct plugins.lock.json, then run `ouro-v2 restart`",
+                "correct plugins.lock.json; the agent's next turn picks that up",
             ),
             Self::Conflict => (
                 if name.is_empty() {
@@ -221,7 +220,7 @@ impl Fault {
                 } else {
                     format!("plugin `{name}` has a skill whose name is already taken")
                 },
-                "take one of the plugins out, or pin a version without that skill, then run `ouro-v2 restart`",
+                "take one of the plugins out, or pin a version without that skill; the agent's next turn picks that up",
             ),
             Self::Unread => (
                 format!("{PLUGIN_CHECK} failed without usable plugin details"),
