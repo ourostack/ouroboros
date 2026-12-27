@@ -213,6 +213,12 @@ fn a_late_post_or_reply_cannot_describe_the_next_send() {
 type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
 
 fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog, Posts)> {
+    mock_with(|_, _| None)
+}
+
+fn mock_with(
+    mut answer: impl FnMut(&str, &Value) -> Option<Value> + Send + 'static,
+) -> std::io::Result<(std::net::SocketAddr, CallLog, Posts)> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(std::io::Error::other)?;
     let addr = server
         .server_addr()
@@ -236,7 +242,10 @@ fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog, Posts)> {
                     .and_then(|s| s.lines().next());
                 parsed = json!({"selectedMessageGuid": target});
             }
-            let reply = if url.starts_with("/api/v1/message/query") {
+            let path = url.split('?').next().unwrap();
+            let reply = if let Some(reply) = answer(path, &parsed) {
+                reply
+            } else if url.starts_with("/api/v1/message/query") {
                 let chat = &parsed["chatGuid"];
                 if chat.is_string() {
                     assert_eq!(parsed["where"][0]["statement"], "message.guid LIKE :prefix");
@@ -297,6 +306,320 @@ fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog, Posts)> {
         }
     });
     Ok((addr, seen, posts))
+}
+
+fn target_page(ask: &Value, rows: Vec<Value>) -> Value {
+    json!({"status":200, "data":rows, "metadata":{
+        "limit":ask["limit"], "offset":0, "total":rows.len(), "count":rows.len()
+    }})
+}
+
+fn garden_reply(key: &str, file: Option<&std::path::Path>) -> OutboundParams {
+    let mut out = stream_frame(OutboundKind::Message, key, "The plan");
+    out.stream_id = None;
+    out.conversation_id = "orchard".into();
+    out.in_reply_to = Some("bluebird".into());
+    if let Some(path) = file {
+        out.attachments.push(ouro_sense_sdk::AttachmentRef {
+            handle: "note".into(),
+            name: Some("note.txt".into()),
+            mime: "text/plain".into(),
+            path: Some(path.to_string_lossy().into()),
+            bytes: 4,
+        });
+    }
+    out
+}
+
+#[test]
+fn contradictory_chat_membership_never_makes_a_prefix_unique() {
+    use ouro_sense_sdk::SenseHandler;
+    for (top, linked) in [("orchard", "meadow"), ("meadow", "orchard")] {
+        let (addr, calls, _) = mock_with(move |path, ask| {
+            (path == "/api/v1/message/query").then(|| target_page(ask, vec![
+                json!({"originalROWID":1,"guid":"bluebird-one","chats":[{"guid":"orchard"}]}),
+                json!({"originalROWID":2,"guid":"bluebird-private","chatGuid":top,"chats":[{"guid":linked}]}),
+            ]))
+        }).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let error = stream_handler(addr)
+            .unwrap()
+            .outbound(garden_reply("conflict", Some(file.path())))
+            .unwrap_err();
+        assert_eq!(error.code, code::TERMINAL);
+        assert!(error.message.contains("Nothing was sent") && !error.message.contains("private"));
+        assert_eq!(calls.lock().unwrap().len(), 1, "only the lookup");
+        eprintln!("Conflicting membership: {}", error.message);
+    }
+}
+
+#[test]
+fn an_unrecognized_chat_alias_needs_a_fresh_address_not_a_suffix_guess() {
+    use ouro_sense_sdk::SenseHandler;
+    let (addr, calls, _) = mock_with(|path, ask| {
+        (path == "/api/v1/message/query").then(|| target_page(ask, vec![
+            json!({"originalROWID":1,"guid":"bluebird-private","chats":[{"guid":"any;-;orchard"}]}),
+        ]))
+    })
+    .unwrap();
+    let mut p = garden_reply("alias", None);
+    p.conversation_id = "iMessage;-;orchard".into();
+    let error = stream_handler(addr).unwrap().outbound(p).unwrap_err();
+    assert!(error.message.contains("conversation_id") && !error.message.contains("private"));
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    eprintln!("Different chat address: {}", error.message);
+}
+
+#[test]
+fn malformed_target_envelopes_do_not_break_the_next_call_on_the_same_sense() {
+    let mut replies = [
+        json!([]),
+        json!(7),
+        json!("bad"),
+        json!({"status":200,"data":{}}),
+    ]
+    .into_iter();
+    let (addr, calls, _) = mock_with(move |path, _| {
+        if path == "/api/v1/message/query" {
+            replies.next()
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    let (host, connector) = MockHost::new("bad-page", Limits::default(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{addr}"),
+        "test",
+        "hook",
+        dir.path().into(),
+    );
+    let sense =
+        IMessageSense::start(cfg, "bad-page", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let wait = Duration::from_secs(3);
+    assert!(sense.client().wait_connected(wait));
+    for id in 1..=5 {
+        let mut p = garden_reply(&format!("page-{id}"), None);
+        p.meta = host.meta();
+        assert!(host.push(method::OUTBOUND, &p, Some(id)));
+        let result = host
+            .recv_response(id, wait)
+            .expect("the same connection must answer");
+        if id < 5 {
+            let error = result.unwrap_err();
+            assert!(error.message.contains("Nothing was sent"));
+            assert_eq!(error.data.unwrap()["not_sent"], true);
+            assert_eq!(calls.lock().unwrap().len(), id as usize);
+        } else {
+            assert_eq!(result.unwrap()["external_message_id"], "bb-sent-1");
+        }
+    }
+    eprintln!("Four malformed replies refused; next valid reply accepted on the same connection.");
+    sense.stop();
+}
+
+#[test]
+fn an_explicit_crash_after_upload_keeps_the_file_and_stops_recovery_on_target_drift() {
+    use ouro_sense_sdk::SenseHandler;
+    let mut lookups = 0;
+    let (addr, calls, _) = mock_with(move |path, ask| match path {
+        "/api/v1/message/query" => {
+            lookups += 1;
+            let first =
+                json!({"originalROWID":1,"guid":"bluebird-one","chats":[{"guid":"orchard"}]});
+            let other =
+                json!({"originalROWID":2,"guid":"bluebird-two","chats":[{"guid":"orchard"}]});
+            Some(target_page(
+                ask,
+                match lookups {
+                    1 => vec![first],
+                    2 => vec![other],
+                    _ => vec![first, other],
+                },
+            ))
+        }
+        "/api/v1/message/text" => {
+            Some(json!({"status":500,"error":{"message":"Messages crashed"}}))
+        }
+        _ => None,
+    })
+    .unwrap();
+    let handler = stream_handler(addr).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let p = garden_reply("interrupted", Some(file.path()));
+    let error = handler.outbound(p.clone()).unwrap_err();
+    eprintln!("After accepted file: {}", error.message);
+    assert_eq!(error.code, code::UNCONFIRMED);
+    assert_eq!(error.data, None);
+    for detail in ["accepted file 1", "Messages crashed", "Delivery is unknown"] {
+        assert!(error.message.contains(detail));
+    }
+    for reason in ["changed", "verify"] {
+        let error = handler.recover_outbound(p.clone()).unwrap_err();
+        eprintln!("Recovery: {}", error.message);
+        assert_eq!(error.code, code::UNCONFIRMED);
+        assert!(error.message.contains(reason) && !error.message.contains("Nothing was sent"));
+    }
+    let calls = calls.lock().unwrap();
+    let posts: Vec<_> = calls
+        .iter()
+        .map(|(url, _)| url.split('?').next().unwrap())
+        .filter(|path| *path != "/api/v1/message/query")
+        .collect();
+    assert_eq!(
+        posts,
+        ["/api/v1/message/attachment", "/api/v1/message/text"]
+    );
+}
+
+#[test]
+fn the_file_and_slow_caption_share_one_host_wait_including_the_status_check() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let (host, connector) = MockHost::new("slow-caption", Limits::default(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "note").unwrap();
+    let mut cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{addr}"),
+        "test",
+        "hook",
+        dir.path().into(),
+    );
+    cfg.catch_up_every = Duration::from_secs(60);
+    let sense =
+        IMessageSense::start(cfg, "slow-caption", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let wait = sense_imessage::DEFAULT_REQUEST_TIMEOUT;
+    assert!(sense.client().wait_connected(wait));
+    let mut p = garden_reply("slow", Some(&file));
+    p.meta = host.meta();
+    let started = Instant::now();
+    assert!(host.push(method::OUTBOUND, &p, Some(1)));
+    let receive = |kind: &str| loop {
+        let mut request = server.recv_timeout(wait).unwrap().expect("request");
+        let path = request.url().split('?').next().unwrap();
+        if path == "/api/v1/icloud/account" {
+            request
+                .respond(tiny_http::Response::from_string(
+                    r#"{"status":200,"data":{}}"#,
+                ))
+                .unwrap();
+            continue;
+        }
+        assert!(
+            request.url().starts_with(kind),
+            "expected {kind}, got {path}"
+        );
+        let mut body = String::new();
+        request.as_reader().read_to_string(&mut body).unwrap();
+        break (request, body);
+    };
+    let (lookup, body) = receive("/api/v1/message/query?");
+    let page = target_page(
+        &serde_json::from_str(&body).unwrap(),
+        vec![json!({"originalROWID":1,"guid":"bluebird-one","chats":[{"guid":"orchard"}]})],
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    lookup
+        .respond(tiny_http::Response::from_string(page.to_string()))
+        .unwrap();
+    let (upload, _) = receive("/api/v1/message/attachment?");
+    std::thread::sleep(Duration::from_secs(5));
+    upload
+        .respond(tiny_http::Response::from_string(
+            json!({"status":200,"data":{"guid":"file-one"}}).to_string(),
+        ))
+        .unwrap();
+    let (_held, _) = receive("/api/v1/message/text?");
+    let (status, _) = receive("/api/v1/server/info?");
+    std::thread::sleep(Duration::from_millis(300));
+    status
+        .respond(tiny_http::Response::from_string(
+            json!({"status":200,"data":{"helper_connected":false}}).to_string(),
+        ))
+        .unwrap();
+    let error = host.recv_response(1, wait).unwrap().unwrap_err();
+    let elapsed = started.elapsed();
+    eprintln!("After {elapsed:?} of {wait:?}: {}", error.message);
+    assert!(
+        elapsed + Duration::from_secs(1) < wait,
+        "no margin for the host response"
+    );
+    assert_eq!(error.code, code::UNCONFIRMED);
+    for part in [
+        "accepted file 1",
+        "Delivery is unknown",
+        "helper is disconnected",
+    ] {
+        assert!(error.message.contains(part));
+    }
+    assert!(server.try_recv().unwrap().is_none());
+    sense.stop();
+}
+
+#[test]
+fn an_unknown_stream_overflow_is_not_reposted_on_tick_flush_or_replay() {
+    use ouro_sense_sdk::SenseHandler;
+    let (addr, calls, _) = mock_with(|path, body| {
+        (path == "/api/v1/message/text"
+            && body["tempGuid"]
+                .as_str()
+                .unwrap()
+                .starts_with("ouro:overflow:"))
+        .then(|| json!({"status":504}))
+    })
+    .unwrap();
+    let h = stream_handler(addr).unwrap();
+    let mut start = garden_reply("start", None);
+    start.kind = OutboundKind::StreamStart;
+    start.stream_id = Some("stream".into());
+    h.outbound(start.clone()).unwrap();
+    let mut end = start;
+    end.kind = OutboundKind::StreamFinal;
+    end.idempotency_key = "end".into();
+    end.text = "The plan. ".repeat(240);
+    assert_eq!(h.outbound(end.clone()).unwrap_err().code, code::UNCONFIRMED);
+    h.tick(ouro_sense_sdk::now_ms() + 5000);
+    h.flush_all();
+    assert_eq!(h.outbound(end.clone()).unwrap_err().code, code::UNCONFIRMED);
+    h.tick(u64::MAX);
+    assert_eq!(h.outbound(end).unwrap_err().code, code::UNCONFIRMED);
+    let posts = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(url, _)| url.starts_with("/api/v1/message/text?"))
+        .count();
+    assert_eq!(posts, 2, "one start and exactly one overflow post");
+}
+
+#[test]
+fn a_stream_file_follows_the_start_and_cannot_change_its_target() {
+    use ouro_sense_sdk::SenseHandler;
+    let (addr, calls, _) = start_mock_bb().unwrap();
+    let h = stream_handler(addr).unwrap();
+    let mut start = garden_reply("start", None);
+    start.kind = OutboundKind::StreamStart;
+    start.stream_id = Some("stream".into());
+    h.outbound(start.clone()).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut end = garden_reply("end", Some(file.path()));
+    end.kind = OutboundKind::StreamFinal;
+    end.stream_id = start.stream_id;
+    end.in_reply_to = Some("green-two".into());
+    assert_eq!(h.outbound(end.clone()).unwrap_err().code, code::UNCONFIRMED);
+    end.in_reply_to = None;
+    h.outbound(end).unwrap();
+    let calls = calls.lock().unwrap();
+    let files: Vec<_> = calls
+        .iter()
+        .filter(|(url, _)| url.starts_with("/api/v1/message/attachment?"))
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].1["selectedMessageGuid"], "BLUEBIRD-one");
 }
 
 #[test]

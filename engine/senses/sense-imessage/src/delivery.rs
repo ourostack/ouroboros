@@ -101,13 +101,18 @@ impl Part {
                 || ["dateRetracted", "dateEdited"]
                     .iter()
                     .any(|&field| !row[field].is_null() && !row[field].is_u64())
-                || !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
+            {
+                return Err(unknown());
+            }
+            if !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
                 || !row["chats"].is_null()
                     && !row["chats"].as_array().is_some_and(|chats| {
                         !chats.is_empty() && chats.iter().all(|c| c["guid"] == p.conversation_id)
                     })
             {
-                return Err(unknown());
+                return Err(uncertain(
+                    "the chat address could not be verified; check the current conversation_id",
+                ));
             }
             if !row["associatedMessageGuid"].is_null()
                 || !row["dateRetracted"].is_null()
@@ -359,16 +364,18 @@ impl Delivery<'_> {
         // Keep the caller's original request for receipt replay, but bind every part,
         // including recovery after a restart, to the same full message ID.
         let asked = self.p.in_reply_to.as_deref();
-        self.reply_to = self
-            .api
-            .reply_target(&self.p.conversation_id, asked)
-            .map_err(|e| {
-                if self.plan.is_some() {
-                    uncertain("could not verify the original reply target")
-                } else {
-                    e
-                }
-            })?;
+        if self.reply_to.is_none() {
+            self.reply_to = self
+                .api
+                .reply_target(&self.p.conversation_id, asked)
+                .map_err(|e| {
+                    if self.plan.is_some() {
+                        uncertain("could not verify the original reply target")
+                    } else {
+                        e
+                    }
+                })?;
+        }
         let reply = self.reply_to.as_ref().map(ReplyTarget::guid);
         let plan = if reply == asked {
             fingerprint(parts)?
