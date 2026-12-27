@@ -6542,11 +6542,10 @@ impl Host {
             return false;
         }
         let mut answered = self.answered(&job.key) || self.answered(&turn);
-        let mut legacy = turn != job.key;
         let mut apart = false;
         // A peer send settles the messages it covered. The turn that made it goes on from its
         // saved steps: a note such as "on it" is not the end of the job.
-        if job.sense_id == "a2a" && legacy && !answered {
+        if job.sense_id == "a2a" && turn != job.key && !answered {
             let owned = self.peer_owns_reply(&job.key);
             let Ok((owned, reader_sent)) =
                 owned.and_then(|o| Ok((o, self.peer_owns_reply(&turn)?)))
@@ -6556,22 +6555,6 @@ impl Host {
             answered = owned;
             // An earlier write by the reader does not cover later steering, which runs by itself.
             apart = reader_sent && !owned;
-            legacy = !reader_sent;
-        }
-        if !answered && legacy {
-            // Older tool sends have no peer binding. Only a saved receipt from the
-            // exact reader, session and destination can settle its joined message.
-            let p = &job.params;
-            let session = session_of(&conv_key(&p.transport, &p.conversation_id), p);
-            if let Some(to) = self.reply_to(&job, &session) {
-                answered = match self.inner.runner.already_sent(&session, &turn, &to) {
-                    Ok(sent) => sent,
-                    Err(e) => {
-                        self.alert("turn_receipt_unreadable", &turn, &e);
-                        return false;
-                    }
-                };
-            }
         }
         if answered {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();

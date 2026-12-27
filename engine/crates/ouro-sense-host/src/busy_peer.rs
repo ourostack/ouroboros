@@ -11,6 +11,16 @@ struct PeerTraffic {
     last_retry: Option<u64>,
 }
 
+/// Why a message is not being retried.
+#[derive(Clone, Copy)]
+enum Stopped {
+    /// Saved with the first refusal, for whatever reaches the deadline first: this daemon, one
+    /// restarted late, or an older one that can't retry. So it claims only what all can know.
+    Booked,
+    Expired,
+    Unconfirmed,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PeerDelivery {
     Delivered { message_id: String, replayed: bool },
@@ -210,7 +220,8 @@ impl Host {
             from_session,
         };
         let from = wait.from_session.as_deref();
-        let mut check = self.peer_notice(&wait.digest, params, false, from, until_ms);
+        let mut check = self.peer_notice(&wait.digest, params, Stopped::Booked, from, until_ms);
+        check.title = "Still trying to reach a busy agent (cancelling this stops it)".into();
         check.created_at_ms = Some(now);
         self.inner
             .store
@@ -348,7 +359,11 @@ impl Host {
         from: Option<&str>,
     ) -> Result<bool, String> {
         let now = self.now();
-        let task = self.peer_notice(&rec.digest, params, expired, from, now);
+        let why = match expired {
+            true => Stopped::Expired,
+            false => Stopped::Unconfirmed,
+        };
+        let task = self.peer_notice(&rec.digest, params, why, from, now);
         self.inner
             .store
             .stop_peer_send(rec, &task, now)
@@ -361,16 +376,24 @@ impl Host {
         &self,
         digest: &str,
         params: &OutboundParams,
-        expired: bool,
+        why: Stopped,
         from: Option<&str>,
         at: u64,
     ) -> ouro_arc::ScheduledTask {
-        let outcome = if expired {
-            "A message you sent another agent was not delivered: they stayed busy until the \
-             deadline. If it still matters, send it again."
-        } else {
-            "A message you sent another agent may have arrived: the connection failed during a \
-             retry. Sending it again could deliver it twice, so check with them first."
+        let outcome = match why {
+            Stopped::Booked => {
+                "A message you sent another agent was not confirmed in time: they said they were \
+                 busy. It was probably not delivered, though a retry that was cut off may have \
+                 arrived."
+            }
+            Stopped::Expired => {
+                "A message you sent another agent was not delivered: they stayed busy until the \
+                 deadline. If it still matters, send it again."
+            }
+            Stopped::Unconfirmed => {
+                "A message you sent another agent may have arrived: the connection failed while it \
+                 was being sent. Sending it again could deliver it twice, so check with them first."
+            }
         };
         let from = from.map_or(String::new(), |s| {
             format!(" You sent it from session `{s}`.")
