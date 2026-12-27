@@ -1846,7 +1846,8 @@ mod first_up {
               daemon-reload) echo reload >> "$HOME/changes";;
               is-enabled) test -f "$HOME/$3.enabled";;
               is-active) test -f "$HOME/$3.active";;
-              show) unit="$HOME/.config/systemd/user/ouro-v2-Ada.service"; test -f "$unit"; echo "$unit";;
+              show) if [ "$3" = --property=Version ]; then echo 255; exit; fi
+                unit="$HOME/.config/systemd/user/ouro-v2-Ada.service"; test -f "$unit"; echo "$unit";;
               enable) name=${4:-$3}; echo "$name" >> "$HOME/changes"; : > "$HOME/$name.enabled"
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
               start) : > "$HOME/$3.active"; echo start >> "$HOME/changes"
@@ -1866,7 +1867,8 @@ mod first_up {
             script(
                 "gh",
                 r#"case "$*" in
-              "api --hostname github.com user") test ! -f "$HOME/offline"; echo '{"login":"alice","id":42}';;
+              "api --hostname github.com user") test ! -f "$HOME/offline"
+                if [ -f "$HOME/switched" ]; then echo '{"login":"bob","id":43}'; else echo '{"login":"alice","id":42}'; fi;;
               "api --hostname github.com user/repos -f name=$NAME -F private=true")
                 test ! -d "$HOME/copy.git"; /usr/bin/git init -q --bare "$HOME/copy.git"
                 echo create >> "$HOME/changes"; /bin/cat "$HOME/repo";;
@@ -1879,7 +1881,8 @@ mod first_up {
                 r#"case "$*" in
               *" push "*) echo push >> "$HOME/changes"; test ! -f "$HOME/interrupt";;
             esac
-            exec /usr/bin/git -c "url.file://$HOME/copy.git.insteadOf=https://github.com/alice/$NAME.git" "$@""#,
+            /usr/bin/git -c "url.file://$HOME/copy.git.insteadOf=https://github.com/alice/$NAME.git" "$@"
+            case "$*" in *" push "*) test ! -f "$HOME/lost-reply";; esac"#,
             );
             let machine = Self { home, root, server };
             machine.visibility("private");
@@ -2028,10 +2031,51 @@ mod first_up {
         let first = m.cli("up");
         assert!(first.to_string().contains("No confirmed backup"), "{first}");
         std::fs::rename(h.join("interrupt"), h.join("recovered")).unwrap();
+        write(h, "switched", "");
+        let other = m.cli("up");
+        assert!(other.to_string().contains("gh auth switch"), "{other}");
+        assert_eq!(m.changes().lines().filter(|l| *l == "push").count(), 1);
+        std::fs::rename(h.join("switched"), h.join("restored")).unwrap();
         let next = m.cli("up");
         assert_eq!(next["data"]["already_running"], true);
         assert!(next.to_string().contains("Private backup"), "{next}");
         assert_eq!(m.changes().lines().filter(|l| *l == "create").count(), 1);
+    }
+
+    #[test]
+    fn a_lost_push_reply_is_checked_without_a_second_upload() {
+        let m = Machine::new();
+        write(m.home.path(), "lost-reply", "");
+        assert_eq!(m.cli("up")["data"]["first_backup"]["confirmed"], false);
+        let again = m.cli("up");
+        assert_eq!(again["data"]["first_backup"]["confirmed"], true, "{again}");
+        assert_eq!(m.changes().lines().filter(|l| *l == "push").count(), 1);
+    }
+
+    #[test]
+    fn an_older_bundle_gets_no_automatic_upload_or_replacement_job() {
+        let m = Machine::new();
+        let h = m.home.path();
+        std::fs::rename(m.root.join("state/first-backup.json"), h.join("unused")).unwrap();
+        std::fs::copy(h.join("descriptor"), m.root.join("state/daemon.json")).unwrap();
+        let file = if cfg!(target_os = "macos") {
+            "Library/LaunchAgents/bot.ouro.v2.Ada.plist"
+        } else {
+            ".config/systemd/user/ouro-v2-Ada.service"
+        };
+        write(h, file, "a job for another agent");
+        let up = m.cli("up");
+        assert_eq!(up["data"]["already_running"], true);
+        assert!(
+            up.to_string()
+                .contains("Couldn't confirm automatic startup"),
+            "{up}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(h.join(file)).unwrap(),
+            "a job for another agent"
+        );
+        assert!(!h.join("copy.git").exists());
     }
 }
 
