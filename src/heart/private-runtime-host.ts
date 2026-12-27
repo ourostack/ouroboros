@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { EventEmitter } from "node:events"
 import * as fs from "node:fs"
 import * as path from "node:path"
@@ -5,7 +6,7 @@ import type { ChildProcess } from "node:child_process"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { PrivateRuntimeWorkerController } from "../senses/private-runtime-worker"
 import { getAgentRoot, runAsAgent } from "./identity"
-import { runBesideTurnQueue } from "./turn-execution-lease"
+import { JobCrashedError, runBesideTurnQueue } from "./turn-execution-lease"
 
 export interface PrivateRuntimeDispatchResult {
   type: "ouro.privateRuntimeDispatchResult"
@@ -24,6 +25,21 @@ function safeDispatchError(error: unknown): string {
 
 /** After a daemon died during a job, jobs stay out of the daemon until it has been up this long: the span in which linux-service.ts counts crashes. */
 const APART_SECONDS = 600
+
+/** How long a job may take to stop after its own stray error, before only a new daemon can end it. */
+const CRASHED_JOB_SECONDS = 30
+
+/** The worker whose job the current code belongs to, however far down its timers and promises. */
+const jobWorker = new AsyncLocalStorage<{ crash(error: Error, restartDaemon: () => void): void }>()
+
+/**
+ * For the daemon's handlers of errors nothing caught. In a process of its own such an error ended the worker, and a new
+ * one took the next job. Inside the daemon the job could wait forever, with every later job behind it, so its worker
+ * ends here too. `restartDaemon` runs only if the job won't stop. Does nothing for an error from outside a job.
+ */
+export function crashJobOfStrayError(error: Error, restartDaemon: () => void): void {
+  jobWorker.getStore()?.crash(error, restartDaemon)
+}
 
 /** Present while a job runs inside the daemon, so one left behind means the daemon died during it. */
 const markPath = (agentName: string): string => path.join(getAgentRoot(agentName), "state", "job-in-daemon")
@@ -122,11 +138,26 @@ export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | 
   const stop = new AbortController()
   let running = 0
   let exited = false
+  let crashed = false
   const exit = (code: number | null, signal: NodeJS.Signals | null): void => {
     if (exited) return
     exited = true
     child.connected = false
     events.emit("exit", code, signal)
+  }
+
+  const crash = (error: Error, restartDaemon: () => void): void => {
+    if (running === 0 || stop.signal.aborted) return // the job had already ended, or is being stopped
+    crashed = true
+    emitNervesEvent({
+      level: "error",
+      component: "senses",
+      event: "senses.private_runtime_job_crashed",
+      message: "a background job threw an error nothing caught; stopping it and starting a new worker",
+      meta: { agentName, error: error.message },
+    })
+    stop.abort(new JobCrashedError(error.message))
+    setTimeout(() => { if (running > 0) restartDaemon() }, CRASHED_JOB_SECONDS * 1000).unref()
   }
 
   const handler = (async () => {
@@ -165,20 +196,20 @@ export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | 
       running += 1
       if (!stop.signal.aborted) mark(agentName, true)
       void handler
-        .then((handle) => runAsAgent(agentName, () => runBesideTurnQueue(() => handle(message))))
+        .then((handle) => jobWorker.run({ crash }, () => runAsAgent(agentName, () => runBesideTurnQueue(() => handle(message)))))
         .catch(() => undefined) // a failed start has been reported above
         .finally(() => {
           running -= 1
           if (running > 0) return
-          if (stop.signal.aborted) exit(0, null)
-          else mark(agentName, false)
+          if (!stop.signal.aborted || crashed) mark(agentName, false)
+          if (stop.signal.aborted) exit(crashed ? 1 : 0, null)
         })
       sent?.(null)
       return true
     },
     kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
       stop.abort(new Error("the daemon is stopping its private runtime"))
-      mark(agentName, false) // a stop on purpose, even if a job outlasts it
+      if (!crashed) mark(agentName, false) // a stop on purpose, even if a job outlasts it
       if (signal === "SIGKILL") setImmediate(() => exit(null, "SIGKILL"))
       else if (running === 0) setImmediate(() => exit(0, null))
       return true

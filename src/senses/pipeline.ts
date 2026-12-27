@@ -64,7 +64,7 @@ import type { StructuredOutput } from "../heart/structured-output"
 import { readFlightRecorderResume, recordFlightRecorderEvent } from "../arc/flight-recorder"
 import { refreshContextLossSentinel } from "../heart/context-loss-sentinel"
 import { projectCareEvidence, type CareRecord } from "../arc/cares"
-import { withTurnExecutionLease } from "../heart/turn-execution-lease"
+import { JobCrashedError, withTurnExecutionLease } from "../heart/turn-execution-lease"
 import { beginTurnInFlight, isWatchedSense, watchTurnCallbacks } from "./turn-watch"
 import { parseLinkCode, redeemLinkCode } from "../mind/friend-link-codes"
 import { appendGatedObserve, askReplyGate, readReplyGateConfig, type ReplyGateVerdict } from "./reply-gate"
@@ -1818,9 +1818,10 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     throw error
   } finally {
     // Pending messages a turn did not handle go back for the next turn. Only a throw counts against them: a provider
-    // error fails the whole turn, whatever the batch holds, and must not use up every message in it.
+    // error fails the whole turn, whatever the batch holds, and must not use up every message in it. A turn stopped for
+    // its own stray error counts too, or the message that causes one would be read again for ever.
     // After the first tool start the claim holds nothing, so this is a no-op.
-    pendingClaim?.release({ failed: turnThrew })
+    pendingClaim?.release({ failed: turnThrew || input.signal?.reason instanceof JobCrashedError })
     if (!(handedOffHeldNotices && !turnThrew)) heldNoticeClaim?.release()
     // Step 6b: Post-turn sync (opt-in). The commit is synchronous, so the
     // turn's edits are recorded before the reply goes out; the push runs on
