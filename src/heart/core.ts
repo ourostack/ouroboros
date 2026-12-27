@@ -3447,7 +3447,7 @@ async function runCountedTurn(
           const reason = keepInTouchHold.kind === "ack"
             ? FLOW_TOOL_REFUSALS.speakFirstAck(Math.round(keepInTouchHold.quietMs / 1000))
             : FLOW_TOOL_REFUSALS.speakFirstUpdate(Math.round(keepInTouchHold.quietMs / 60_000))
-          rejectRefused(msg, refusalTexts(refusals.size ? reason.replace("make these calls again", "make the calls that weren't refused again") : reason))
+          rejectRefused(msg, refusalTexts(refusals.size ? reason.replace("make these calls again", "resend only the calls that weren't refused") : reason))
           continue
         }
         const approvalCalls = await Promise.all(validCalls.map(async (entry) => {
@@ -3546,9 +3546,10 @@ async function runCountedTurn(
         let refusedAtDispatch = false
         const isLastCall = (tc: object): boolean => tc === result.toolCalls[result.toolCalls.length - 1]
         for (const tc of result.toolCalls) {
-          if (signal?.aborted) break;
           // executeTool rechecks the binding and current authority immediately before invocation.
           if (refusedAtDispatch) holdUnlessIndependent(tc)
+          // A stopped turn starts nothing more, but a refused call still gets its answer: session repair would call it lost work to retry.
+          if (signal?.aborted && !refusals.has(tc)) continue
           const refusal = reportRefusal(tc)
           if (refusal !== undefined) {
             const content = withBudgetNote(refusal, isLastCall(tc), candidateToolNames)

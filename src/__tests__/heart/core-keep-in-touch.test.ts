@@ -312,7 +312,7 @@ describe("nobody is left on read (keep in touch)", () => {
 
     expect(visible[0]).toEqual({ at: 45_000, text: ACK })
     expect(work.map(({ at, name }) => [at, name])).toEqual([[45_000, "web_search"]])
-    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("make the calls that weren't refused again")
+    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("resend only the calls that weren't refused")
   })
 
   it("stays out of group chats, where staying quiet can be the right reply", async () => {

@@ -3410,6 +3410,28 @@ describe("runAgent tool loop guard", () => {
       expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search", "web_search"])
     })
 
+    it("answers a refused call even when the turn is stopped during the read before it", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Look it up, then write the note." }]
+      const controller = new AbortController()
+      const { runtime } = runtimeFor([
+        response("", [
+          call("web_search", "lookup", { query: "fictional draft" }),
+          call("write_file", "refused", { path: "note.txt", content: "draft" }),
+          call("web_search", "unstarted", { query: "another fictional draft" }),
+        ]),
+      ], messages)
+      const execTool = vi.fn(async () => { controller.abort(); return "found" })
+      const result = await runAgent(messages, makeCallbacks(), undefined, controller.signal, {
+        providerRuntimeOverride: runtime, execTool, tools: [writeTool, resolveToolDefinition("web_search")!.tool],
+        requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: (name) => name === "write_file" ? "No draft was approved." : undefined },
+      })
+      expect(result.outcome).toBe("aborted")
+      expect(execTool).toHaveBeenCalledOnce()
+      expectRefusalKept(messages, "refused", "not run: No draft was approved.")
+    })
+
     it("keeps a call that isn't on the menu in history when an approval stops the rest of its batch", async () => {
       const { resolveToolDefinition } = await import("../../repertoire/tools")
       const { runAgent } = await import("../../heart/core")
