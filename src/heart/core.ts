@@ -72,7 +72,7 @@ import {
   type RequiredPromptEvidence,
 } from "../mind/prompt-budget";
 import { buildSystem, flattenSystemPrompt } from "../mind/prompt";
-import type { SystemPrompt } from "../mind/prompt";
+import type { BuildSystemOptions, SystemPrompt } from "../mind/prompt";
 import type { McpTurnView } from "../repertoire/mcp-manager";
 import type { Channel } from "../mind/prompt";
 import { createKeptNotesJudge, injectKeptNotes } from "./kept-notes";
@@ -535,7 +535,7 @@ export interface RunAgentOptions {
    *  Used for reaction/feedback signals where silence is natural even in DMs. */
   isReactionSignal?: boolean;
   /** Pending messages from other sessions/private runtime, rendered in system prompt. */
-  pendingMessages?: Array<{ from: string; content: string }>;
+  pendingMessages?: BuildSystemOptions["pendingMessages"];
   /** Rendered start-of-turn packet for continuity-aware prompt. */
   startOfTurnPacket?: string;
   /** Skip pre-model kept-note judging for latency-critical live senses. */
@@ -863,7 +863,7 @@ function hasFreshPendingWork(options?: RunAgentOptions): boolean {
   const pendingMessages = options?.pendingMessages
   if (!Array.isArray(pendingMessages)) return false
   return pendingMessages.some((message) =>
-    typeof message?.content === "string"
+    !message?.advisory && typeof message?.content === "string"
     && message.content.trim().length > 0,
   )
 }

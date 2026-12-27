@@ -11,7 +11,10 @@
  */
 import * as fs from "fs"
 import * as path from "path"
+import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, type PendingMessage } from "../mind/pending"
 import { emitNervesEvent } from "../nerves/runtime"
+import { writeJsonAtomicSync } from "./atomic-file"
+import { formatOutageDuration, OWNER_OUTAGE_THRESHOLD_MS } from "./daemon/owner-channel-outage"
 
 export interface BundleSyncFailure {
   error: string
@@ -85,11 +88,14 @@ export function parseBundleSyncSkippedFiles(value: unknown): BundleSyncSkippedFi
   })
 }
 
+export function readBundleSyncFailure(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): BundleSyncFailure | null {
+  return parseBundleSyncFailure(readJson(path.join(agentRoot, "state", "pending-sync.json"), deps.readFileSync ?? fs.readFileSync))
+}
+
 export function readBundleSyncHealth(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): BundleSyncHealth {
-  const readFile = deps.readFileSync ?? ((p, encoding) => fs.readFileSync(p, encoding))
   return {
-    failure: parseBundleSyncFailure(readJson(path.join(agentRoot, "state", "pending-sync.json"), readFile)),
-    skippedFiles: parseBundleSyncSkippedFiles(readJson(path.join(agentRoot, "state", "sync-skipped-files.json"), readFile)),
+    failure: readBundleSyncFailure(agentRoot, deps),
+    skippedFiles: parseBundleSyncSkippedFiles(readJson(path.join(agentRoot, "state", "sync-skipped-files.json"), deps.readFileSync ?? fs.readFileSync)),
   }
 }
 
@@ -117,8 +123,81 @@ export function describeSkippedFiles(files: BundleSyncSkippedFile[]): string {
 export interface BundleSyncHealthRow {
   agent: string
   enabled: boolean
+  gitInitialized?: boolean
+  remoteUrl?: string
   failure?: BundleSyncFailure
   skippedFiles?: BundleSyncSkippedFile[]
+}
+
+export function refusedSyncKey(error: string): boolean {
+  return /permission denied \([^)]*\bpublickey\b/i.test(error)
+}
+
+export function isBundlePushFailure(failure: BundleSyncFailure): boolean {
+  return failure.classification === "push_rejected" || /^git push (failed:|timed out|aborted)/i.test(failure.error)
+}
+
+// Never put arbitrary remote stderr (including URLs and remote-supplied instructions) in a private notice.
+function pushReason(failure: BundleSyncFailure): string {
+  if (refusedSyncKey(failure.error)) return "The remote refused my SSH key. I should check the deploy key's access; retrying alone won't restore it."
+  if (failure.classification === "push_rejected") return "The remote branch moved ahead of mine."
+  if (failure.classification === "auth-failed" || /authentication failed/i.test(failure.error)) return "The remote refused authentication."
+  if (/timed out|could not resolve|connection refused|network is unreachable/i.test(failure.error)) return "I couldn't reach the remote."
+  return "Git couldn't push my changes. I can check the error with bundle_check_sync_status."
+}
+
+interface SyncNoticeCursor {
+  since: number | null
+  timestamp: number
+}
+
+function readCursor(file: string): SyncNoticeCursor | null {
+  if (!fs.statSync(file, { throwIfNoEntry: false })) return null
+  const record = asRecord(JSON.parse(fs.readFileSync(file, "utf-8")))
+  if (!record || typeof record.timestamp !== "number" || !(record.since === null || typeof record.since === "number")) {
+    throw new Error("invalid bundle sync notice state")
+  }
+  return { since: record.since, timestamp: record.timestamp }
+}
+
+/** The daemon alone writes these transitions. A private turn can claim a notice as soon as the rename lands. */
+function notifyBundleSync(row: BundleSyncHealthRow, agentRoot: string): void {
+  const state = path.join(agentRoot, "state")
+  const cursor = path.join(state, "bundle-sync-notice.json")
+  const staged = path.join(state, "bundle-sync-notice.pending")
+  const pending = getPrivateRuntimePendingDir(row.agent, agentRoot)
+  const publish = (next: SyncNoticeCursor) => {
+    fs.mkdirSync(pending, { recursive: true })
+    writeJsonAtomicSync(cursor, next)
+    fs.renameSync(staged, path.join(pending, `${next.timestamp}-bundle-sync.json`))
+    return next
+  }
+  // Restart on either side of the cursor write: finish the same rename, never recreate a claimed or settled file.
+  const interrupted = readCursor(staged)
+  let last = interrupted ? publish(interrupted) : readCursor(cursor)
+  const now = Date.now()
+  const queue = (since: number | null, content: string) => {
+    const next = { since, timestamp: Math.max(now, (last?.timestamp ?? 0) + 1) }
+    writeJsonAtomicSync(staged, {
+      ...PRIVATE_RUNTIME_PENDING, ...next, from: "bundle sync", disposition: "sync_notice", content,
+    } satisfies PendingMessage & SyncNoticeCursor)
+    last = publish(next)
+  }
+
+  const failure = row.failure
+  const since = failure ? Date.parse(failure.firstFailedAt) : null
+  if (since !== null && (!Number.isFinite(since) || since > now)) return
+  if (last && last.since !== null && last.since !== since) {
+    // An unreadable record, missing checkout or disconnected remote is not evidence of recovery.
+    if (!row.remoteUrl || (!failure && fs.statSync(path.join(state, "pending-sync.json"), { throwIfNoEntry: false }))) return
+    queue(null, `My bundle sync recovered from the failure that began at ${new Date(last.since).toISOString()}.`)
+  }
+  if (!failure || since === null || last?.since === since || !isBundlePushFailure(failure)) return
+  // Two attempts and 15 min: Copilot 2026-12-27, give transient failures the owner outage grace period;
+  // derived from the existing outage policy. A repeated key refusal needs an access check, not a longer wait.
+  if (failure.consecutiveFailures < 2 || (!refusedSyncKey(failure.error) && now - since < OWNER_OUTAGE_THRESHOLD_MS)) return
+  const elapsed = now - since < 60_000 ? "less than a minute" : formatOutageDuration(now - since)
+  queue(since, `At ${new Date(now).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(since).toISOString()}). ${pushReason(failure)}`)
 }
 
 /**
@@ -127,10 +206,21 @@ export interface BundleSyncHealthRow {
  * agent still runs, but its bundle is not being backed up, which must stay
  * visible until someone fixes it.
  */
-export function checkBundleSyncHealth(rows: readonly BundleSyncHealthRow[]): BundleSyncHealthCheck {
+export function checkBundleSyncHealth(rows: readonly BundleSyncHealthRow[], bundlesRoot?: string): BundleSyncHealthCheck {
   const problems: string[] = []
   for (const row of rows) {
     if (!row.enabled) continue
+    if (bundlesRoot && row.gitInitialized) {
+      try {
+        notifyBundleSync(row, path.join(bundlesRoot, `${row.agent}.ouro`))
+      } catch (error) {
+        emitNervesEvent({
+          level: "warn", component: "heart", event: "heart.bundle_sync_notice_error",
+          message: "could not queue the private bundle sync notice; the next check will retry",
+          meta: { agent: row.agent, error: String(error) },
+        })
+      }
+    }
     if (row.failure) problems.push(`${row.agent}: ${describeSyncFailure(row.failure)}`)
     if (row.skippedFiles && row.skippedFiles.length > 0) problems.push(`${row.agent}: ${describeSkippedFiles(row.skippedFiles)}`)
   }

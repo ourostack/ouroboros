@@ -7,7 +7,8 @@ import { emitNervesEvent } from "../nerves/runtime"
 import { gitRuntimeEnv, resolveGitBinary } from "./git-binary"
 import type { SyncConfig } from "./config"
 import type { SyncClassification } from "./sync-classification"
-import { parseBundleSyncFailure, type BundleSyncFailure } from "./sync-health"
+import { readBundleSyncFailure as readPreviousFailure, refusedSyncKey } from "./sync-health"
+import { writeJsonAtomicSync } from "./atomic-file"
 import { acquireSyncLock, tryAcquireSyncLockSync, type SyncLockBusy, type SyncLockHandle } from "./sync-lock"
 
 export interface SyncResult {
@@ -53,7 +54,7 @@ export interface PostTurnPushResult extends SyncResult {
  * or `conflictFiles` (pre-alpha.289 schema) — they fall back to "unknown".
  *
  * `classification` is the `SyncClassification` union from
- * `sync-classification.ts`. Sync itself writes `push_rejected`,
+ * `sync-classification.ts`. Sync itself writes `auth-failed` for a refused SSH key, `push_rejected`,
  * `pull_rebase_conflict` (a merge conflict outside `psyche/`) and `unknown`.
  */
 export interface PendingSyncRecord {
@@ -544,14 +545,6 @@ function gitDirEntry(agentRoot: string, name: string): string {
 
 // ---------- persistent records ----------
 
-function readPreviousFailure(agentRoot: string): BundleSyncFailure | null {
-  try {
-    return parseBundleSyncFailure(JSON.parse(fs.readFileSync(pendingSyncPath(agentRoot), "utf-8")) as unknown)
-  } catch {
-    return null
-  }
-}
-
 /** The repair ref the pending record names, if any. */
 function pendingRepairRef(agentRoot: string): string | null {
   try {
@@ -572,7 +565,6 @@ function writePendingSync(
   const previous = readPreviousFailure(agentRoot)
   const failedAt = new Date().toISOString()
   const previousFirst = previous && previous.firstFailedAt !== "unknown" ? previous.firstFailedAt : null
-  fs.mkdirSync(path.join(agentRoot, "state"), { recursive: true })
   const record: PendingSyncRecord = {
     error,
     failedAt,
@@ -582,7 +574,7 @@ function writePendingSync(
     consecutiveFailures: (previous?.consecutiveFailures ?? 0) + 1,
     ...(repairRef === undefined ? {} : { repairRef }),
   }
-  fs.writeFileSync(pendingSyncPath(agentRoot), JSON.stringify(record, null, 2), "utf-8")
+  writeJsonAtomicSync(pendingSyncPath(agentRoot), record)
 }
 
 function recordPendingSync(
@@ -1387,7 +1379,7 @@ async function pushUnlocked(agentRoot: string, config: SyncConfig, agentName: st
     }
     const rejected = !run.timedOut && !run.aborted && /\[rejected\]|non-fast-forward|fetch first/.test(run.stderr)
     const error = describeAsyncFailure("push", run, timeoutMs)
-    const classification = rejected ? "push_rejected" : "unknown"
+    const classification = refusedSyncKey(error) ? "auth-failed" : rejected ? "push_rejected" : "unknown"
     recordPendingSync(agentRoot, error, classification, [])
     emitNervesEvent({
       level: "warn",

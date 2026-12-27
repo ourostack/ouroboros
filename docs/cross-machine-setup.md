@@ -150,6 +150,8 @@ If `ouro vault status --agent <agent>` says the vault locator is not configured 
 
 When bundle sync is enabled, vault setup and guided connectors that edit `agent.json` run the existing bundle sync path after the change. Watch for the `bundle sync:` line in the command output; if it reports a push failure, the local vault action still succeeded, but the bundle change needs sync repair before another machine can see it.
 
+On v1, `ouro status` shows a pending failure right away. After repeated failures, the daemon queues one private notice for the agent with the reason and elapsed time, and one when sync recovers. A refused SSH key is flagged on the second failure; other push failures get 15 minutes to clear. The first recorded failure time survives restarts. Notices wait for the next eligible private turn: they don't start a turn or message anyone. The agent decides whether to investigate or ask for help.
+
 Then refresh and verify the credentials this machine can use:
 
 ```bash
