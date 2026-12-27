@@ -213,14 +213,17 @@ impl FriendDirectory for StaticFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        self.0
+        let mut matches = self
+            .0
             .iter()
-            .find(|f| {
+            .filter(|f| {
                 f.external_ids
                     .iter()
                     .any(|e| e.matches(transport, external_id, tenant))
             })
-            .cloned()
+            .cloned();
+        let record = matches.next()?;
+        matches.next().is_none().then_some(record)
     }
 
     fn records(&self) -> Vec<FriendRecord> {
@@ -267,12 +270,14 @@ impl FriendDirectory for BundleFriends {
         external_id: &str,
         tenant: Option<&str>,
     ) -> Option<FriendRecord> {
-        self.read_all().into_iter().find(|record| {
+        let mut matches = self.read_all().into_iter().filter(|record| {
             record
                 .external_ids
                 .iter()
                 .any(|e| e.matches(transport, external_id, tenant))
-        })
+        });
+        let record = matches.next()?;
+        matches.next().is_none().then_some(record)
     }
 
     fn current_did(&self, external_id: &str) -> Option<String> {
