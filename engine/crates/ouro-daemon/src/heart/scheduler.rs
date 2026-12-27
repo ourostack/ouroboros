@@ -45,7 +45,7 @@ use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
 };
-use ouro_mind::{ContextBudget, LaneName};
+use ouro_mind::{ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::model_context_window;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Value, json};
@@ -200,7 +200,7 @@ pub(crate) struct RetiredHabit {
 /// The file in `habits/` a habit record was synced from. The sync stores it as `file`, with
 /// `source` set to `habits/<file>`, under the file's name without `.md` as the habit's id. A
 /// habit saved any other way names no such file.
-fn synced_habit_file(rec: &Record) -> Option<&str> {
+pub(crate) fn synced_habit_file(rec: &Record) -> Option<&str> {
     let file = rec.body.get("file").and_then(Value::as_str)?;
     let source = rec.body.get("source").and_then(Value::as_str)?;
     let synced = file.strip_suffix(".md") == Some(rec.id.as_str())
@@ -335,6 +335,103 @@ pub fn resolve_habit_trust(body: &Value) -> std::result::Result<Trust, String> {
         trust = trust.min(level);
     }
     Ok(trust)
+}
+
+/// A habit that can't run as written, for a setting that can't be read.
+pub const HABIT_CANNOT_RUN: &str = "habit_cannot_run";
+
+/// What `doctor` says of the habits: each that can't run, with the line to change, and what the
+/// heartbeat does, unless it is one of those.
+pub(crate) fn check_habits(
+    arc: &ArcStore,
+    root: &std::path::Path,
+    now_ms: u64,
+) -> ouro_arc::Result<(Vec<Diagnostic>, Option<String>)> {
+    let (mut faults, mut heartbeat, mut others) = (Vec::new(), None, String::new());
+    for rec in arc.list(KIND_HABITS)? {
+        let status = extract_habit_status(&rec.body);
+        let active = status.eq_ignore_ascii_case("active");
+        let due = arc.habit_due(&rec, now_ms);
+        // What the record sets under any of `keys`.
+        let set = |keys: &[&str]| {
+            let places = [&rec.body, &rec.body["frontmatter"]];
+            let mut values = (places.iter()).flat_map(|at| keys.iter().map(|k| at[*k].as_str()));
+            values.find_map(|v| v.map(str::trim).filter(|v| !v.is_empty()).map(String::from))
+        };
+        const RHYTHM: &[&str] = &["cadence", "schedule", "interval"];
+        const QUIET: &[&str] = &["after_activity", "afterActivity"];
+        // The setting's names, and what it should have been.
+        let fault: Option<(&[&str], &str, &str)> = if status.eq_ignore_ascii_case("paused") {
+            None
+        } else if !active {
+            Some((&["status"], "a status", "`active` or `paused`"))
+        } else if due.invalid_cadence {
+            Some((
+                RHYTHM,
+                "a rhythm",
+                "an interval like `30m` or a cron like `0 4 * * *`",
+            ))
+        } else if due.after_activity_ms.is_none() && set(QUIET).is_some() {
+            Some((QUIET, "a duration", "one like `10m` or `1h`"))
+        } else if resolve_habit_trust(&rec.body).is_err() {
+            Some((
+                &["trust"],
+                "a trust level",
+                "family, friend, acquaintance or stranger, or delete it for family",
+            ))
+        } else {
+            None
+        };
+        if let Some((keys, kind, instead)) = fault {
+            let value = set(keys).unwrap_or_default();
+            let file = format!("habits/{}.md", rec.id);
+            let (written, place) = match std::fs::read_to_string(root.join(&file)) {
+                Ok(text) => {
+                    let line = text.lines().enumerate().find(|(_, line)| {
+                        line.split_once(':').is_some_and(|(k, v)| {
+                            keys.contains(&k.trim()) && v.trim().trim_matches(['"', '\'']) == value
+                        })
+                    });
+                    // Changed since the daemon last read it, which it does before it runs a habit.
+                    let Some((n, line)) = line else { continue };
+                    (line.trim().to_string(), format!("line {} of {file}", n + 1))
+                }
+                Err(_) => (
+                    format!("{}: {value}", keys[0]),
+                    format!("`{}` in its record", keys[0]),
+                ),
+            };
+            faults.push(Diagnostic::new(
+                Severity::Error,
+                HABIT_CANNOT_RUN,
+                format!(
+                    "the habit `{}` isn't running as written: `{written}` isn't {kind}",
+                    rec.id
+                ),
+                RepairActor::AgentRunnable,
+                format!("change {place} to {instead}"),
+            ));
+        } else if rec.id == "heartbeat" {
+            heartbeat = Some((status.to_string(), due.rhythm().filter(|_| active)));
+        } else if let Some(rhythm) = due.rhythm().filter(|_| active) {
+            others.push_str(&format!(" and `{}` ({rhythm})", rec.id));
+        }
+    }
+    let heartbeat = heartbeat.map(|(status, rhythm)| match rhythm {
+        Some(rhythm) => format!("the heartbeat's rhythm is {rhythm}"),
+        None => {
+            let (is, start) = if status.eq_ignore_ascii_case("active") {
+                ("has no rhythm", "cadence: 30m")
+            } else {
+                ("is paused", "status: active")
+            };
+            format!(
+                "the heartbeat {is}, so nothing else wakes the agent by itself except tasks it \
+                 saved{others}; `{start}` in habits/heartbeat.md starts it"
+            )
+        }
+    });
+    Ok((faults, heartbeat))
 }
 
 pub(crate) fn build_habit_prompt(

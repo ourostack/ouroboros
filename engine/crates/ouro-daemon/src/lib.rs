@@ -117,8 +117,8 @@ pub use heart::schedule_tools::{
     ScheduleTools,
 };
 pub use heart::scheduler::{
-    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, SchedulerConfig, SchedulerHandle, TickReport,
-    resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
+    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, HABIT_CANNOT_RUN, SchedulerConfig,
+    SchedulerHandle, TickReport, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
 };
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
@@ -299,24 +299,29 @@ impl DaemonError {
 
 pub type Result<T> = std::result::Result<T, DaemonError>;
 
-/// The habit every agent has unless its bundle defines `habits/ax-review.md`: a weekly review of
-/// its own surfaces' usage that ships fixes ([`surface_usage`]). `counting_since` (a UTC day)
-/// stands as its last run, so the first review comes a week after counting began.
+/// Every agent has these two habits unless its bundle defines its own `habits/<id>.md`: a round
+/// every 30 minutes, and a weekly review of its own surfaces' usage that ships fixes
+/// ([`surface_usage`]).
+const HEARTBEAT_FILE: &str = "heartbeat.md";
 const AX_REVIEW_FILE: &str = "ax-review.md";
 
-fn ax_review_habit(agent: &str, counting_since: &str) -> HabitInput {
-    let frontmatter: BTreeMap<String, String> = [("title", "AX review"), ("cadence", "weekly")]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+fn built_in_habit(
+    file: &str,
+    title: &str,
+    (key, rhythm): (&str, &str),
+    last_run: Option<String>,
+    body: String,
+) -> HabitInput {
     HabitInput {
-        file: AX_REVIEW_FILE.into(),
-        title: "AX review".into(),
-        cadence: Some("weekly".into()),
-        last_run: Some(format!("{counting_since}T00:00:00Z")),
+        file: file.into(),
+        title: title.into(),
+        cadence: (key == "cadence").then(|| rhythm.into()),
+        last_run,
         status: None,
-        frontmatter,
-        body: include_str!("ax_review.md").replace("{agent}", agent),
+        frontmatter: [("title", title), (key, rhythm)]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+        body,
     }
 }
 
@@ -2674,8 +2679,8 @@ impl Daemon {
             .ok_or_else(|| DaemonError::ControlApi("daemon state initialization race".into()))
     }
 
-    /// Copies the bundle's valid `habits/*.md` definitions, and the built-in AX review unless the
-    /// bundle has its own `habits/ax-review.md` (and, with a `friends` server, friends' reflect
+    /// Copies the bundle's valid `habits/*.md` definitions, and the built-in heartbeat and AX review
+    /// unless the bundle has its own (and, with a `friends` server, friends' reflect
     /// habits, [`friends_living::HABITS`]), into the store the scheduler reads, and
     /// retires each habit synced from a file that is gone or no longer defines a habit
     /// ([`heart::scheduler::retire_removed_habits`]), so it stops running. Habits saved any other way
@@ -2695,13 +2700,43 @@ impl Daemon {
                 body: h.body.clone(),
             })
             .collect();
+        let stored = |file: &str| {
+            let id = file.trim_end_matches(".md");
+            store.get_record(ouro_arc::KIND_HABITS, id).ok().flatten()
+        };
+        // A built-in habit first runs one rhythm after it was first stored, so keep that time.
+        let since = |file: &str, now: String| {
+            stored(file)
+                .and_then(|r| r.body.get("lastRun")?.as_str().map(String::from))
+                .unwrap_or(now)
+        };
+        // A `heartbeat.md` with no frontmatter sets no rhythm, so the built-in one stands.
+        habits.retain(|h| h.file != HEARTBEAT_FILE || !h.frontmatter.is_empty());
+        let saved_its_own = stored(HEARTBEAT_FILE)
+            .is_some_and(|r| heart::scheduler::synced_habit_file(&r).is_none());
+        if !saved_its_own && !habits.iter().any(|h| h.file == HEARTBEAT_FILE) {
+            let now = format_utc_iso8601(self.clock.now_ms());
+            habits.push(built_in_habit(
+                HEARTBEAT_FILE,
+                "Heartbeat",
+                ("cadence", "30m"),
+                Some(since(HEARTBEAT_FILE, now)),
+                include_str!("heartbeat.md").into(),
+            ));
+        }
         if !habits.iter().any(|h| h.file == AX_REVIEW_FILE) {
             // Its first review falls a week after the ledger started counting.
             let counting_since = surface_usage::ledger_since(store)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| ouro_arc::day_from_ms(self.clock.now_ms()));
-            habits.push(ax_review_habit(&bundle.agent.name, &counting_since));
+            habits.push(built_in_habit(
+                AX_REVIEW_FILE,
+                "AX review",
+                ("cadence", "weekly"),
+                Some(format!("{counting_since}T00:00:00Z")),
+                include_str!("ax_review.md").replace("{agent}", &bundle.agent.name),
+            ));
         }
         if self.mcp_tools.has_server(friends_living::FRIENDS_SERVER) {
             let today = ouro_arc::day_from_ms(self.clock.now_ms());
@@ -2709,28 +2744,15 @@ impl Daemon {
                 if habits.iter().any(|h| h.file == file) {
                     continue;
                 }
-                let frontmatter: BTreeMap<String, String> = [("title", title), (key, rhythm)]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect();
-                habits.push(HabitInput {
-                    file: file.into(),
-                    title: title.into(),
-                    cadence: (key == "cadence").then(|| rhythm.into()),
-                    // The first dream comes a day after friends was set up, not at once, so
-                    // keep the day it was first stored.
-                    last_run: (key == "cadence").then(|| {
-                        store
-                            .get_record(ouro_arc::KIND_HABITS, file.trim_end_matches(".md"))
-                            .ok()
-                            .flatten()
-                            .and_then(|r| r.body.get("lastRun")?.as_str().map(String::from))
-                            .unwrap_or_else(|| format!("{today}T00:00:00Z"))
-                    }),
-                    status: None,
-                    frontmatter,
-                    body: body.into(),
-                });
+                let last_run =
+                    (key == "cadence").then(|| since(file, format!("{today}T00:00:00Z")));
+                habits.push(built_in_habit(
+                    file,
+                    title,
+                    (key, rhythm),
+                    last_run,
+                    body.into(),
+                ));
             }
         }
         let failed = |e: ouro_arc::ArcError| {
@@ -3244,9 +3266,20 @@ impl Daemon {
             None
         };
 
+        let store = self.report_store().ok().flatten();
+        let (cannot_run, heartbeat) = store
+            .as_ref()
+            .and_then(|arc| {
+                heart::scheduler::check_habits(arc, self.bundle().root(), self.clock.now_ms()).ok()
+            })
+            .unwrap_or_default();
+        checks.push(json!({"check": "habits_can_run", "ok": cannot_run.is_empty()}));
+        diagnostics.extend(cannot_run);
+
         let ok = checks.iter().all(|c| c["ok"] == json!(true));
         let mut out = json!({
             "ok": ok,
+            "heartbeat": heartbeat,
             "checks": checks,
             "diagnostics": diagnostics,
             "plugin_diagnostics": plugin_problems,
@@ -3259,7 +3292,6 @@ impl Daemon {
         if let Some(health) = imessage_health_json {
             out["imessage_health"] = health;
         }
-        let store = self.report_store().ok().flatten();
         let tasks = store.and_then(|arc| arc.list_scheduled_tasks().ok());
         let mut tasks = tasks.unwrap_or_default();
         tasks.retain(heart::scheduler::will_run_as_guest);
