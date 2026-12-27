@@ -23,7 +23,7 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 /// The most a board takes in a message. Chosen by this lane's agent on 2026-12-22: half of what a
-/// peer accepts in one request (`MAX_A2A_REQUEST_BYTES`, 128 KiB), so that with sealing and the
+/// pre-attachment peer accepts in one request (128 KiB), so that with sealing and the
 /// text it still arrives. Sure of the need, less of the exact size. The cards touched longest ago
 /// are left off first.
 const BOARD_BYTES: usize = 64 * 1024;

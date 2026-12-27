@@ -170,7 +170,7 @@ fn a2a_sense_http_edge_hardening_signed_roundtrip_and_relay_fallback() {
         })
     );
 
-    // 2. Oversized body (>128 KiB) rejected with HTTP 413.
+    // 2. Oversized body rejected with HTTP 413.
     let huge = "a".repeat(MAX_A2A_REQUEST_BYTES + 100);
     let oversize = ureq::post(&format!("http://{listen}/")).send_string(&huge);
     assert!(matches!(oversize, Err(ureq::Error::Status(413, _))));

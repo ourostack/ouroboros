@@ -8,7 +8,7 @@
 //! - Signing-key custody (`keystore`, `#1692`): keys live in the OS keychain;
 //!   a plaintext key file only by explicit choice on a machine with no keychain, flagged
 //!   wherever its custody is reported. Old key files are moved in once.
-//! - Hardened HTTP-edge A2A server (128 KiB cap, per-IP rate limit, unsigned messages rejected
+//! - Hardened HTTP-edge A2A server (1 MiB cap, per-IP rate limit, unsigned messages rejected
 //!   at edge), and a relay for peers it has no direct route to ([`relay`]).
 //! - A loopback-only `GET /health` ([`health`]): the link to the daemon, peers it can reply to,
 //!   sends failing in a row, the last message in, and refused requests with secrets scrubbed.
@@ -16,6 +16,7 @@
 //!   outbound delivery judged by the peer's own JSON-RPC answer: a refusal is an error, never
 //!   a receipt, and only an unreached peer's message goes to the relay.
 
+mod attachments;
 pub mod crypto;
 pub mod handoff;
 pub mod health;
@@ -49,4 +50,5 @@ pub use server::{A2AHttpServer, DirectSendOptions, send_direct};
 
 pub const SENSE_ID: &str = "a2a";
 pub const TRANSPORT: &str = "a2a";
-pub const MAX_A2A_REQUEST_BYTES: usize = 128 * 1024;
+/// #4015, 2026-12-27: match friends-relay's DEFAULT_MAX_BODY_BYTES on both routes.
+pub const MAX_A2A_REQUEST_BYTES: usize = 1024 * 1024;

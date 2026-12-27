@@ -91,8 +91,15 @@ use decisions::{
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
-fn receipt_timeout(files: usize) -> Duration {
-    SEND_TIMEOUT * u32::try_from(files.max(1)).unwrap_or(u32::MAX)
+fn receipt_timeout(transport: &str, files: usize) -> Duration {
+    // #4015, 2026-12-27: allow a second send for the caption if an older peer
+    // declines files. One window can expire after a card lookup and two routes.
+    let sends = if transport == "a2a" && files > 0 {
+        2
+    } else {
+        1
+    };
+    SEND_TIMEOUT * u32::try_from(files.max(sends)).unwrap_or(u32::MAX)
 }
 
 /// A reply held while someone on the call is talking is offered again every second for a
@@ -5104,7 +5111,8 @@ impl Host {
         } else {
             method::OUTBOUND
         };
-        link.request_with_on_ok(method, params, receipt_timeout(params.attachments.len()), move |v| {
+        let patience = receipt_timeout(&params.transport, params.attachments.len());
+        link.request_with_on_ok(method, params, patience, move |v| {
             if let Some(attempt) = recovery {
                 if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
                     host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
@@ -5604,7 +5612,7 @@ impl Host {
             ],
         );
         self.inner.runner.sending(sense_id);
-        let patience = receipt_timeout(params.attachments.len());
+        let patience = receipt_timeout(&params.transport, params.attachments.len());
         match link.request(method::OUTBOUND, params, patience) {
             Ok(v) => {
                 let _ = store.record_receipt(idempotency_key, &v, self.now());
@@ -5824,7 +5832,7 @@ impl Host {
                 continue;
             };
             // Still in flight, or a reconnect's recovery is settling it: look again next tick.
-            let patience = receipt_timeout(params.attachments.len());
+            let patience = receipt_timeout(&params.transport, params.attachments.len());
             let in_flight_ms = 2 * patience.as_millis() as u64 + longest_wait.unwrap_or(0);
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
@@ -6959,8 +6967,10 @@ mod card_tests {
 
     #[test]
     fn a_message_gets_a_sends_time_for_each_file() {
-        assert_eq!(receipt_timeout(0), SEND_TIMEOUT);
-        assert_eq!(receipt_timeout(12), SEND_TIMEOUT * 12);
+        assert_eq!(receipt_timeout("a2a", 0), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("imessage", 1), SEND_TIMEOUT);
+        assert_eq!(receipt_timeout("imessage", 12), SEND_TIMEOUT * 12);
+        assert!(receipt_timeout("a2a", 1) >= SEND_TIMEOUT * 2);
     }
 
     #[test]
