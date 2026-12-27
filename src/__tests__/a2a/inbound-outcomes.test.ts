@@ -165,6 +165,25 @@ describe("A2A inbound outcomes", () => {
     expect(pendingIds(tmp.agentRoot)).toEqual([])
   })
 
+  it.each(["before the turn", "as the turn returns"])("does not mark the reply answered when the socket closes %s", async (when) => {
+    const tmp = bundle("a2a-lost-reply")
+    let response: http.ServerResponse
+    const runner = vi.fn(async () => {
+      response.destroy()
+      return { response: "not sent" }
+    })
+    const server = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: runner })
+    server.server.once("request", (req, res) => {
+      response = res
+      if (when === "before the turn") req.once("end", () => res.destroy())
+    })
+    await expect(postRpc(server, "SendMessage", textMessage("work"))).rejects.toThrow()
+    await vi.waitFor(() => expect(outcomes(tmp.agentRoot)).toEqual([
+      expect.objectContaining({ outcome: "failed", detail: expect.stringContaining("disconnected") }),
+    ]))
+    expect(runner).toHaveBeenCalledTimes(when === "before the turn" ? 0 : 1)
+  })
+
   it("lets CancelTask stop the running turn, and the turn's end does not overwrite CANCELED", async () => {
     const tmp = bundle("a2a-outcome-cancel")
     let runner: A2ATurnRunner = async () => ({ response: "first answer" })
@@ -483,6 +502,35 @@ describe("A2A inbound outcomes", () => {
     const taskDir = path.join(tmp.agentRoot, "state", "a2a", "tasks")
     const states = fs.readdirSync(taskDir).map((name) => (JSON.parse(fs.readFileSync(path.join(taskDir, name), "utf-8")) as A2ATask).status.state)
     expect(states).toEqual(["TASK_STATE_FAILED"])
+  })
+
+  it("does not infer a direct delivery from a saved answer after a crash", async () => {
+    const tmp = bundle("a2a-crash-before-write")
+    journalAccepted(tmp.agentRoot, "saved", { origin: "direct" })
+    const store = new FileA2ATaskStore(tmp.agentRoot)
+    store.put({ id: "task-saved", contextId: "default", status: { state: "TASK_STATE_COMPLETED", timestamp: new Date().toISOString() }, history: [] }, "a2a-task-token:hash-saved")
+    const runner = vi.fn(async () => ({ response: "again" }))
+    const next = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: runner })
+    await next.replayed
+    expect(runner).not.toHaveBeenCalled()
+    expect(readInboundOutcome(tmp.agentRoot, "a2a", "saved")).toMatchObject({ outcome: "failed" })
+  })
+
+  it("does not overwrite a recovered outcome when the old connection finally closes", async () => {
+    const tmp = bundle("a2a-recovered-disconnect")
+    const held = heldTurn()
+    const old = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: held.runner })
+    const sent = postRpc(old, "SendMessage", textMessage("work"))
+    const { signal } = await held.started
+    const [id] = pendingIds(tmp.agentRoot)
+    const next = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async () => ({ response: "unexpected" }) })
+    await next.replayed
+    const recovered = readInboundOutcome(tmp.agentRoot, "a2a", id!)
+    expect(recovered?.outcome).toBe("failed")
+    old.server.closeAllConnections()
+    await expect(sent).rejects.toThrow()
+    await vi.waitFor(() => expect(signal?.aborted).toBe(true))
+    expect(outcomes(tmp.agentRoot)).toEqual([recovered])
   })
 })
 

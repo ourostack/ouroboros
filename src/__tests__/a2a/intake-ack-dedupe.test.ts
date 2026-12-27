@@ -3,13 +3,15 @@
 // ask is answered at intake, with no new session and no model turn.
 import * as fs from "node:fs"
 import * as path from "node:path"
+import { getGlobalDispatcher } from "undici"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { didKeyIdentityFromEd25519, ready, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
-import { startA2AServer, type A2AServerHandle, type A2ATurnRunner } from "../../a2a/server"
+import { A2A_TURN_TIMEOUT_MS, startA2AServer, type A2AServerHandle, type A2ATurnRunner } from "../../a2a/server"
 import { deliverSealedA2AChat, sendA2AMessage, sendSealedA2AChat } from "../../a2a/client"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
+import { FileA2ASeenLedger } from "../../a2a/seen-ledger"
 import { INTAKE_DEDUPE_RETENTION_MS, openIntakeDedupe } from "../../a2a/intake-dedupe"
 import * as inboundJournal from "../../senses/inbound-journal"
 import { openInboundJournal } from "../../senses/inbound-journal"
@@ -77,6 +79,20 @@ const sealedParams = (client: DidKeyIdentity, to: A2AIdentity, text: string, con
 const plain = (text: string, configuration?: Record<string, unknown>) => ({ message: { role: "ROLE_USER", messageId: `m-${Math.random()}`, parts: [{ text }] }, ...(configuration ? { configuration } : {}) })
 
 describe("waiting for an A2A answer", () => {
+  it("allows a silent older peer both the queue and turn windows at the HTTP layer", async () => {
+    const { client, cardUrl } = await agent(async () => ({ response: "answer" }))
+    const dispatch = vi.spyOn(getGlobalDispatcher(), "dispatch")
+    try {
+      await sendSealedA2AChat({ cardUrl, text: "work", identity: client, sodium })
+      const posts = dispatch.mock.calls.map(([options]) => options).filter((request) => request.method === "POST")
+      expect(posts).toHaveLength(1)
+      expect(posts[0]?.headersTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+      expect(posts[0]?.bodyTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+    } finally {
+      dispatch.mockRestore()
+    }
+  })
+
   it("keeps the same sealed request alive past five minutes and returns just its answer", async () => {
     const started = gate()
     const turn = gate()
@@ -101,7 +117,8 @@ describe("waiting for an A2A answer", () => {
     }
     // Exercise both Node fetch idle windows (waiting for headers, then between body chunks) over real HTTP.
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] })
-    const reply = sendSealedA2AChat({ cardUrl, text: "work", identity: client, sodium, conversationId: "one", fetchImpl })
+    const seen = new FileA2ASeenLedger(path.join(tmp.bundlesRoot, "client"))
+    const reply = sendSealedA2AChat({ cardUrl, text: "work", identity: client, seen, conversationId: "one", fetchImpl })
     try {
       await started.opened
       for (const seconds of [270, 40, 231]) {
@@ -117,6 +134,9 @@ describe("waiting for an A2A answer", () => {
     }
     expect(await reply).toMatchObject({ text: "finished once", peerDid: tmp.identity.did, conversationId: "one" })
     expect(posts).toBe(1)
+    const message = taskOf(JSON.parse(progress)).status.message!
+    expect(await openChatMessage({ sodium, self: client, message, senderDid: tmp.identity.did, senderEd25519Pub: tmp.identity.ed25519Pub, seen }))
+      .toEqual({ ok: false, reason: "replayed" })
   })
 
   it("returns the peer's actual deadline failure after a full turn in the queue and a full turn running", async () => {

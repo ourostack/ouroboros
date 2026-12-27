@@ -13,7 +13,7 @@ describe("a message whose reply is uncertain", () => {
   })
 
   it("refuses an empty result and never resends a contradictory response", async () => {
-    for (const reply of [{ result: null }, { result: {}, error: { code: -32601, message: "method not found" } }]) {
+    for (const reply of [{ result: null }, { error: { code: -32601 } }, { error: null }, { result: {}, error: { code: -32601, message: "method not found" } }]) {
       const fetchImpl = vi.fn(async (_url, init) => Response.json({ jsonrpc: "2.0", id: JSON.parse(init.body).id, ...reply }))
       await expect(sendA2AMessage({ ...send, fetchImpl })).rejects.toThrow(/may already have run/)
       expect(fetchImpl).toHaveBeenCalledTimes(1)
@@ -32,11 +32,13 @@ describe("a message whose reply is uncertain", () => {
     })))
     try {
       const canceled = sendA2AMessage({ ...send, fetchImpl, signal: caller.signal })
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1))
       caller.abort(new Error("stop now"))
       await expect(canceled).rejects.toThrow("stop now")
       const timedOut = sendA2AMessage({ ...send, fetchImpl })
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
       deadline.abort()
-      await expect(timedOut).rejects.toThrow(/timed out.*may already have run/)
+      await expect(timedOut).rejects.toThrow(/timed out.*may already have run/i)
       expect(fetchImpl).toHaveBeenCalledTimes(2)
     } finally {
       timeout.mockRestore()
