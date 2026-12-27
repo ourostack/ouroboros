@@ -246,7 +246,11 @@ impl Download {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755));
         }
-        std::fs::rename(&part, to).map_err(|e| fail(e.to_string()))
+        // Another agent's daemon may have finished the same file and named it first.
+        std::fs::rename(&part, to).or_else(|e| match to.is_file() {
+            true => Ok(()),
+            false => Err(fail(e.to_string())),
+        })
     }
 
     /// Downloads an archive and puts the one folder in it at `to`, whole or not at all.

@@ -40,6 +40,7 @@ pub trait Transcriber: Send + Sync + fmt::Debug {
 }
 
 /// How long to wait before trying again to get what opening files needs.
+// 60 s: Claude 2026-12-23, moved here from `MediaPolicy`; guess, not measured.
 pub const SET_UP_RETRY: Duration = Duration::from_secs(60);
 
 /// Gets what `ear` lacks without making the caller wait, trying again until it is there.

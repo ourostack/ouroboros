@@ -4,11 +4,12 @@
 use crate::doctor_report::Line;
 use ouro_core::tools::{Tools, Waiting};
 use ouro_daemon::ActionName;
+use ouro_daemon::Daemon;
 use ouro_daemon::hands::messages;
 use ouro_daemon::heart::copies::For;
 use ouro_daemon::installation::give_access;
+use ouro_daemon::sense_bridge::{Transcriber, Whisper, voice_note_transcriber};
 use ouro_daemon::senses::peers::this_kvm;
-use ouro_daemon::{Daemon, sense_bridge::voice_note_transcriber};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -43,14 +44,9 @@ pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
     if agent.senses.values().any(|sense| sense.enabled) {
         add("ffmpeg", "seeing videos", downloads("ffmpeg"));
         add("ffprobe", "seeing videos", downloads("ffprobe"));
-        // These come with the first voice note, so nothing is missing before it.
-        let wanted = |waiting: Option<Waiting>| {
-            (waiting.filter(|w| *w != Waiting::NotStarted)).map(State::Downloads)
-        };
-        let cli = wanted(ear.tools.waiting("whisper-cli"));
-        add("whisper-cli", "hearing voice notes", cli);
-        let model = wanted(ear.waiting_for_model());
-        add("the whisper model", "hearing voice notes", model);
+    }
+    for (name, waiting) in to_hear(&ear) {
+        add(name, "hearing voice notes", waiting.map(State::Downloads));
     }
     let how = "install Apple's command line tools with `xcode-select --install`, which asks on the Mac's screen";
     let git = (!has_git(&ear.tools)).then_some(State::Install(how));
@@ -67,6 +63,17 @@ pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
         ouro,
     );
     found
+}
+
+/// What hearing waits for. It comes with the first voice note, so nothing is missing before a download began.
+fn to_hear(ear: &Whisper) -> Vec<(&'static str, Option<Waiting>)> {
+    if !ear.begun() {
+        return Vec::new();
+    }
+    vec![
+        ("whisper-cli", ear.tools.waiting("whisper-cli")),
+        ("the whisper model", ear.waiting_for_model()),
+    ]
 }
 
 /// A tool that needs something only one of the agent's Macs may have.
@@ -327,6 +334,32 @@ mod tests {
         }
         assert!(!fix.contains("get gh"), "{fix}");
         assert!(lacking(vec![("gh", State::Optional("get gh"))]).ok);
+    }
+
+    #[test]
+    fn the_model_is_missing_once_a_voice_note_asked_for_it_until_it_is_here() {
+        let home = tempfile::tempdir().unwrap();
+        let mut ear = Whisper::new(vec![home.path().into()]);
+        ear.tools.dirs = vec![home.path().into()];
+        ear.tools.builds.clear();
+        let model = |ear: &Whisper| to_hear(ear).pop().and_then(|(_, waiting)| waiting);
+        assert!(to_hear(&ear).is_empty(), "nobody has asked");
+
+        let part = home.path().join(format!("{}.part", ear.model.sha256));
+        std::fs::write(&part, "some").unwrap();
+        assert_eq!(model(&ear), Some(Waiting::Coming(4)));
+
+        // Stopped long ago, and a full disk kept it from saying why.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let file = std::fs::File::options().write(true).open(&part).unwrap();
+        file.set_modified(old).unwrap();
+        assert_eq!(model(&ear), Some(Waiting::NotStarted));
+
+        let name = "ggml-large-v3-turbo-q5_0";
+        std::fs::write(home.path().join(format!("{name}.why")), "no network").unwrap();
+        assert_eq!(model(&ear), Some(Waiting::Failed("no network".into())));
+        std::fs::write(home.path().join(format!("{name}.bin")), "a model").unwrap();
+        assert!(to_hear(&ear).is_empty());
     }
 
     #[test]
