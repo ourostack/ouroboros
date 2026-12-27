@@ -226,18 +226,20 @@ impl Client {
     /// Creates the login item `name`, or updates the one there, and reads it back. An update
     /// keeps what this doesn't set as the server has it, and the server refuses it if the item
     /// changed since it was read. Sent once: a lost answer never writes twice. Nothing is sent
-    /// once `wanted` errs.
+    /// once `wanted` errs. Build the password from that same revision, so a shared record
+    /// can't lose fields changed between a separate read and this update.
     pub fn save(
         &mut self,
         name: &str,
         username: &str,
-        password: &str,
+        password: impl FnOnce(&Items) -> Result<Secret, VaultError>,
         notes: &str,
         replaces: &dyn Fn(&str) -> bool,
         wanted: &dyn Fn() -> Result<(), VaultError>,
     ) -> Result<(), VaultError> {
         wanted()?;
         let before = self.items()?;
+        let password = password(&before)?;
         let old = before.all.iter().find(|item| item.name == name);
         let now = old.and_then(|item| item.login.as_ref()?.password.as_ref());
         if now.is_some_and(|now| !replaces(now)) {
@@ -252,7 +254,7 @@ impl Client {
         let method = if old.is_null() { "POST" } else { "PUT" };
         let (answer, _) = self.with_session(|client, session| {
             wanted()?;
-            let body = login_body(old, session, name, username, password, notes)?;
+            let body = login_body(old, session, name, username, &password, notes)?;
             client.send(method, &path, Some(session), Some(&body))
         })?;
         let what = format!("vault {what} for {}", self.email);
@@ -263,7 +265,7 @@ impl Client {
         let kept = after.all.iter().find(|item| item.name == name);
         let kept = kept.is_some_and(|item| {
             let login = item.login.as_ref();
-            login.and_then(|l| l.password.as_deref()) == Some(&password.to_owned())
+            login.and_then(|l| l.password.as_ref()) == Some(&password)
                 && login.and_then(|l| l.username.as_deref()).unwrap_or("") == username
                 && item.notes.as_deref().map_or("", String::as_str) == notes
         });
