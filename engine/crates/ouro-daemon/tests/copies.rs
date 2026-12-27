@@ -634,9 +634,13 @@ fn refused_in_a_run(w: &World, a: &Copy, b: &Copy) {
 }
 
 fn bins(copy: &Copy) -> Option<ouro_arc::TurnStatus> {
+    Some(bins_turn(copy)?.status)
+}
+
+fn bins_turn(copy: &Copy) -> Option<ouro_arc::TurnAttempt> {
     let turns = copy.store.recent_turns(0, 50).unwrap();
     let turn = turns.iter().find(|t| t.key.starts_with("scheduled:bins"))?;
-    Some(copy.store.turn_attempt(&turn.key).unwrap()?.status)
+    copy.store.turn_attempt(&turn.key).unwrap()
 }
 
 #[test]
@@ -693,12 +697,16 @@ fn a_run_taken_over_while_the_notes_were_out_of_reach_is_left_to_the_other_copy(
     });
     assert!(ticking.errors.is_empty(), "{:?}", ticking.errors);
     assert_eq!(ticking.skipped_session_busy, 1, "it gave way");
-    // It was refused about once a minute while it waited, however many of those it got to.
-    let refused = a.asked("remember bins");
+    // Its own asks don't tell: each refused minute adds one, and a reload gives it another model.
+    let tries = bins_turn(&a).unwrap().attempts;
     a.model.refused.store(false, SeqCst);
     w.pass(5 * MINUTE, &[&a, &b]);
-    let asked = (a.asked("remember bins"), b.asked("remember bins"));
-    assert_eq!(asked, (refused, 1), "it never runs again");
+    assert_eq!(
+        bins_turn(&a).unwrap().attempts,
+        tries,
+        "it isn't started again"
+    );
+    assert_eq!(b.asked("remember bins"), 1);
 }
 
 #[test]
