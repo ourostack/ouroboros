@@ -33,8 +33,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ouro_arc::{
-    ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS, RecentTurn, ScheduledTask,
-    answers, format_iso8601_utc,
+    ANSWERED_WHERE_IT_LANDS, ArcStore, HEARD_BY_EVERY_COPY, HabitReceipt, KIND_SCHEDULED_TASKS,
+    RecentTurn, ScheduledTask, answers, format_iso8601_utc,
 };
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
@@ -238,6 +238,12 @@ pub struct Other {
     /// Its last note says it stopped on purpose.
     pub stopped: bool,
     pub teams: Option<Word>,
+}
+
+/// Whether a turn's answer arrived, or it chose to give none. An older build's note says only
+/// whether one may have gone out.
+fn answer_arrived(t: &RecentTurn) -> bool {
+    t.state == "done" && t.arrived.unwrap_or(t.went_out != Some(false))
 }
 
 /// How far a run on another copy is, as this machine sees it.
@@ -1378,6 +1384,10 @@ impl Copies {
         // have left can't.
         let over = |t: &RecentTurn| match t.went_out.filter(|_| home.is_some()) {
             Some(went_out) => went_out,
+            // Two copies whose answers were both lost would each leave the message to the other.
+            None if sense.is_some_and(|s| ANSWERED_WHERE_IT_LANDS.contains(&s)) => {
+                answer_arrived(t)
+            }
             None => t.state == "done",
         };
         let asking = sense.is_some() && {
@@ -1751,14 +1761,15 @@ impl OtherCopies for Copies {
     }
 
     fn answered(&self, key: &str) -> bool {
-        lock(&self.state).any_says(key, |t| {
-            t.state == "done" && t.arrived.unwrap_or(t.went_out != Some(false))
-        })
+        lock(&self.state).any_says(key, answer_arrived)
     }
 
     fn given(&self, key: &str) -> Say {
         let state = lock(&self.state);
-        if state.any_says(key, |t| t.went_out == Some(true)) {
+        let sense = answers(key).split(':').next().unwrap_or_default();
+        let lands = ANSWERED_WHERE_IT_LANDS.contains(&sense);
+        let gave = |t: &RecentTurn| t.went_out == Some(true) && (!lands || answer_arrived(t));
+        if state.any_says(key, gave) {
             Say::Done
         } else if state.unsure(self.clock.now_ms()) {
             Say::Wait

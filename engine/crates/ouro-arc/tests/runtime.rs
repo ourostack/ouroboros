@@ -409,7 +409,7 @@ fn copies_are_told_which_answers_arrived_and_which_were_another_copys() {
     let b = bundle();
     let s = store_in(b.path());
     let keys = [
-        "landed", "partly", "lost", "sending", "unheard", "stranger", "silent", "theirs",
+        "landed", "partly", "lost", "sending", "unheard", "stranger", "silent", "theirs", "beside",
     ];
     for key in keys {
         s.record_inbound(&inbound(key, &json!({})), 98).unwrap();
@@ -440,6 +440,9 @@ fn copies_are_told_which_answers_arrived_and_which_were_another_copys() {
     s.hold_stranger("stranger", &json!({}), 103).unwrap();
     s.mark_answered_elsewhere("theirs", 104).unwrap();
 
+    s.record_inbound(&inbound("back:beside", &json!({})), 105)
+        .unwrap();
+
     let turns = s.recent_turns(0, 20).unwrap();
     let told = keys.map(|key| {
         let turn = turns.iter().find(|t| t.key == key).unwrap();
@@ -456,6 +459,7 @@ fn copies_are_told_which_answers_arrived_and_which_were_another_copys() {
             ("stranger", "done", Some(false)),
             ("silent", "done", None),
             ("theirs", "elsewhere", None),
+            ("beside", "done", Some(false)),
         ]
     );
 }
