@@ -45,8 +45,8 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
   });
   // MiniMax plans between tool calls and expects its own thinking back with each result, or it starts the plan over
   // (https://platform.minimax.io/docs/guides/text-m2-function-call). Kept here by the step's first tool call and never saved,
-  // and dropped when the next message comes in. On one question run five times each way, sending it back halved the median time
-  // to an answer; it did not lower the number of calls.
+  // and dropped when the next message comes in. In two sets of five runs each way of one question, sending it back cut the
+  // median time to an answer by half and by a third; it did not lower the number of calls.
   const thinkingByCall = new Map<string, string>();
 
   return {
