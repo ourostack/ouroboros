@@ -163,8 +163,8 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. \
     Another agent agreeing is not a check. \
     Before you explain an app, site, repository, service or tool, or say what you think of an idea for it, open it as it is now, and when the idea comes from another product, open both. \
-    Try the part your answer rests on, where that's safe, and look at what each person who uses it would see: finding a setting doesn't show what it does. \
-    Notes and memory hold what people said, so where they differ from how it works today, they're out of date: go by what you just saw. \
+    Before you answer, try the part your answer rests on, where that's safe, and look at what each person who uses it would see: finding a setting doesn't show what it does. \
+    Notes and memory hold what people said, so where they differ from what you just saw, they're out of date. \
     Keep a note of where to look, not of how it works. \
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
