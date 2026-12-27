@@ -61,7 +61,7 @@ use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{
-    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, TurnConfig, TurnDeps,
+    ApprovalDisposition, HistoryCommitError, HistoryOwnershipFence, NewsStep, TurnConfig, TurnDeps,
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
@@ -5437,25 +5437,9 @@ impl Daemon {
         ContextBudget::from_settings(context_window, ctx)
     }
 
-    fn volatile_context(&self, req: &TurnRequest) -> String {
+    fn volatile_context(&self, req: &TurnRequest, now_ms: u64) -> String {
         let sense = turn_sense(req);
-        let mut lines = vec![format!(
-            "time_utc: {}",
-            format_utc_iso8601(self.clock.now_ms())
-        )];
-        let arc = self.state.get().map(|s| s.arc.as_ref());
-        for line in local_time::sender_lines(
-            arc,
-            self.bundle().root(),
-            req.friend_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            req.inbound_key.as_deref(),
-            self.clock.now_ms(),
-        ) {
-            lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
-        }
+        let mut lines = self.clock_lines(req.friend_id.as_deref(), now_ms, Some(req));
         lines.push(format!("sense: {sense}"));
         if let Some((_, _, tips)) = MID_TURN_CHATS.iter().find(|(id, ..)| *id == sense)
             && !tips.is_empty()
@@ -5584,7 +5568,11 @@ impl Daemon {
     /// bound friend or when nothing is known about them. It rides on the turn's user message,
     /// never in `system`.
     fn turn_evidence(&self, req: &TurnRequest) -> String {
-        let mut evidence = self.volatile_context(req);
+        self.turn_evidence_at(req, self.clock.now_ms())
+    }
+
+    fn turn_evidence_at(&self, req: &TurnRequest, now_ms: u64) -> String {
+        let mut evidence = self.volatile_context(req, now_ms);
         let opened_arc;
         let arc_ref = match self.state.get() {
             Some(s) => Some(s.arc.as_ref()),
@@ -6452,10 +6440,11 @@ impl Daemon {
         {
             let _ = told.recv();
         }
+        let shown_ms = self.clock.now_ms();
         let mut evidence = if private_notice {
-            self.volatile_context(req)
+            self.volatile_context(req, shown_ms)
         } else {
-            self.turn_evidence(req)
+            self.turn_evidence_at(req, shown_ms)
         };
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
@@ -6597,7 +6586,11 @@ impl Daemon {
         // The evidence rides on the turn's own user message and is saved with it, so `system`
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
-        let user_message = attach_turn_context(&user_message, &evidence);
+        let mut user_message = attach_turn_context(&user_message, &evidence);
+        user_message.turn_clock = Some(ouro_core::TurnClock {
+            shown_ms,
+            friend_id: req.friend_id.clone(),
+        });
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.
@@ -6720,12 +6713,17 @@ impl Daemon {
             req.trust,
             &cancel,
         );
-        let mut news = |history: &[Message]| {
+        let mut opening = true;
+        let mut news = |history: &[Message], step: &mut NewsStep| {
             if private_notice {
                 return Ok(Vec::new());
             }
             let mut news = waiting(history)?;
             news.extend(self.news(req, &shared.arc));
+            // A blank reply can be retried with new guidance on the very same message.
+            if !std::mem::take(&mut opening) {
+                news.extend(self.news_clock(step, !news.is_empty()));
+            }
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
@@ -7302,11 +7300,13 @@ impl Daemon {
             req.trust,
             &cancel,
         );
-        let mut news = |history: &[Message]| {
+        let mut news = |history: &[Message], step: &mut NewsStep| {
             let mut news = waiting(history)?;
-            news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
+            let from_peer = !news.is_empty() || said.is_some();
+            news.extend(own_jobs.news(history));
             news.extend(said.map(|text| self.redactor.redact(&text)));
+            news.extend(self.news_clock(step, from_peer));
             news.extend(
                 desk.as_ref()
                     .map(|desk| desk.news(history, &self.redactor))

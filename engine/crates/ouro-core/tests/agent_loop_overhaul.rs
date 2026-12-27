@@ -683,11 +683,16 @@ fn guidance_queued_before_the_turn_reaches_the_first_request() {
 fn news_is_asked_for_with_the_guidance_that_just_came() {
     let rig = Rig::new(Scripted::new(vec![
         calls(&[("t1", "steer", json!({"text": "also check the logs"}))]),
+        say(""),
         say("ok"),
     ]));
     let mut heard = Vec::new();
-    let mut news = |history: &[Message]| {
-        heard.push(texts(history.last().unwrap()).join(" "));
+    let mut news = |history: &[Message], step: &mut NewsStep| {
+        heard.push((
+            texts(history.last().unwrap()).join(" "),
+            step.guided,
+            step.tool_result,
+        ));
         Ok(vec![format!("news {}", heard.len())])
     };
     let observer = TurnObserver {
@@ -695,15 +700,25 @@ fn news_is_asked_for_with_the_guidance_that_just_came() {
         ..TurnObserver::default()
     };
     let mut history = Vec::new();
+    let mut chat = cfg();
+    chat.rest_enabled = true;
+    chat.chat = Some(json!({"sense": "teams", "conversation_id": "chat-1"}));
     run_turn_observed(
         &rig.deps(),
-        &cfg(),
+        &chat,
         &mut history,
         Message::user_text("go"),
         observer,
     )
     .unwrap();
-    assert_eq!(heard, ["go", "also check the logs"]);
+    assert_eq!(
+        heard,
+        [
+            ("go".to_string(), false, false),
+            ("also check the logs".to_string(), true, true),
+            ("also check the logs news 2".to_string(), false, false),
+        ]
+    );
     let second = &rig.model.requests()[1];
     let last = second.messages.last().unwrap();
     assert_eq!(texts(last), ["also check the logs", "news 2"]);
@@ -713,7 +728,7 @@ fn news_is_asked_for_with_the_guidance_that_just_came() {
 fn a_saved_step_leaves_only_later_guidance_in_the_mailbox() {
     let rig = Rig::new(Scripted::new(vec![say("ok")]));
     rig.cancel.steer_note("first", Some("note:helper:1"));
-    let mut news = |_: &[Message]| {
+    let mut news = |_: &[Message], _: &mut NewsStep| {
         rig.cancel.steer_note("later", Some("note:helper:2"));
         Ok(Vec::new())
     };
@@ -750,7 +765,7 @@ fn unreadable_waiting_notes_stop_the_step_before_the_model_is_called() {
     rig.cancel.steer_note("second", Some("note:helper:2"));
     let mut saved = Vec::new();
     let mut checkpoint = |history: &[Message]| saved = history.to_vec();
-    let mut news = |history: &[Message]| {
+    let mut news = |history: &[Message], _: &mut NewsStep| {
         assert_eq!(
             texts(history.last().unwrap()),
             ["continue", "first", "second"]
@@ -838,7 +853,7 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
         }
         Ok(())
     };
-    let mut news = |_: &[Message]| Err("cannot read waiting notes".to_string());
+    let mut news = |_: &[Message], _: &mut NewsStep| Err("cannot read waiting notes".to_string());
     let failed = resume_turn_durable(
         &rig.deps(),
         &cfg(),
@@ -861,12 +876,17 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
     assert!(rig.cancel.steer_notes().read.is_empty());
     assert_eq!(rig.model.requests().len(), 1);
     let mut retry = persisted.clone();
-    let mut pending = |_: &[Message]| {
+    let mut pending = |_: &[Message], step: &mut NewsStep| {
         assert!(rig.cancel.claim_pending_note("note:helper:2"));
+        step.clock = Some(TurnClock {
+            shown_ms: 42,
+            friend_id: None,
+        });
         Ok(vec!["waiting on disk".into()])
     };
     let mut reject = |messages: &[Message], _: Option<&HistoryOwnershipFence>| {
         assert_eq!(messages[0].read_notes, ["note:helper:2", "note:helper:1"]);
+        assert_eq!(messages[0].turn_clock.as_ref().unwrap().shown_ms, 42);
         assert!(
             !rig.cancel
                 .steer_note("waiting on disk", Some("note:helper:2"))
@@ -904,6 +924,7 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
     assert!(matches!(resumed.result, Ok(TurnOutcome::Completed { .. })));
     let requests = rig.model.requests();
     assert_eq!(requests.len(), 2);
+    assert!(requests[1].messages[0].turn_clock.is_none());
     let last = requests[1].messages.last().unwrap();
     assert_eq!(texts(last), ["receipt", "keep this", "waiting on disk"]);
     assert_eq!(last.content[2], picture);
@@ -975,7 +996,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
                 wrote: false,
             });
         }
-        let mut news = |_: &[Message]| match added {
+        let mut news = |_: &[Message], _: &mut NewsStep| match added {
             "news" => Ok(vec!["news".to_string()]),
             _ => Ok(Vec::new()),
         };

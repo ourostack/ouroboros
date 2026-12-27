@@ -1342,7 +1342,14 @@ fn a_follow_up_that_steers_a_running_turn_reaches_the_model_and_the_session_defu
                 "{session}"
             );
             assert!(
-                messages.iter().any(|m| spoken(m).ends_with(&defused)),
+                messages.iter().any(|m| {
+                    matches!(m.content.as_slice(), [
+                        ..,
+                        ContentBlock::Text { text, .. },
+                        ContentBlock::Text { text: clock, .. },
+                    ] if text == &defused && clock.starts_with(ouro_mind::now::NEWS_PREFIX)
+                        && clock.contains("\nlocal_time: "))
+                }),
                 "{session}: {messages:?}"
             );
         }
