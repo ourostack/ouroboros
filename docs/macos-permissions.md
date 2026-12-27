@@ -21,6 +21,10 @@ Jobs that are still running when one signed release replaces another keep Automa
 
 `ouro-v2 doctor` has a red `macos` line when the daemon had Full Disk Access and lost it, with the fix. When `read_chat`, `connect-messages` or `doctor` finds the access missing, it tells the agent how to grant it through the Mac's [Housesitter](https://github.com/ourostack/housesitter) KVM, or says that no KVM is set up. A Mac password that Housesitter doesn't hold stays with the person. A Mac with System Integrity Protection off doesn't enforce Full Disk Access, so the line is always green there.
 
+## When macOS kills a program as it starts
+
+After a macOS update, macOS has killed `ouro-v2` and some senses two to three seconds after their first start, over their code signature. launchd starts a killed program again, and they stayed up. `ouro-v2 doctor` names each one macOS killed since the Mac started, in a green `macos_kills` line, with the command to run if one is still down. An update that this happens to isn't put back, as long as everything is up again within 12 minutes.
+
 ## Folders file search stays out of
 
 Desktop, Documents, Downloads, Movies, Music (including the Apple Music library), Pictures, iCloud Drive (`~/Library/Mobile Documents`) and cloud-storage folders (`~/Library/CloudStorage`) each raise their own prompt the first time a program reads inside them. `glob`, `grep` and the "file not found" suggestions skip them when they walk a folder that contains them, such as the whole home.
