@@ -3731,3 +3731,31 @@ fn only_a_persons_message_counts_as_one() {
     said("imessage", 400, json!({"is_group": true}));
     assert_eq!(s.last_person_inbound_ms().unwrap(), Some(400));
 }
+
+/// A cleared send may be made again, so one that may have arrived is not cleared while a message
+/// that waited for a busy chat, or came back from one, can still be judged by it.
+#[test]
+fn a_waiting_messages_unsure_send_is_never_given_up() {
+    let dir = bundle();
+    let s = store_in(dir.path());
+    let returned = "tool:send_message:cli:back-once-ab12-s1:00";
+    for key in ["h1", "h2", returned] {
+        s.begin_side_effect(&attempt(key, false, false), 1).unwrap();
+        s.quarantine_side_effect(key, 2).unwrap();
+    }
+    let waiting = "chat:chat-dm:relay:h1";
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: waiting,
+        payload: &json!({}),
+    };
+    s.record_inbound(&event, 1).unwrap();
+    s.begin_turn(waiting, 3, 1).unwrap();
+    let status = |key| s.get_side_effect(key).unwrap().unwrap().status;
+    assert_eq!(s.give_up_unknown(9, 9).unwrap(), 1);
+    assert_eq!(status("h2"), SideEffectStatus::Cleared);
+    assert_eq!(status("h1"), SideEffectStatus::Unknown);
+    s.complete_turn(waiting).unwrap();
+    assert_eq!(s.give_up_unknown(9, 9).unwrap(), 1);
+    assert_eq!(status(returned), SideEffectStatus::Unknown);
+}

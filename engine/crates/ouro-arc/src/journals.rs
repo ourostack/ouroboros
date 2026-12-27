@@ -1925,6 +1925,20 @@ impl ArcStore {
         })
     }
 
+    /// The same for the attempt `attempt` alone. False if that one is over already: a newer one
+    /// must get its own chance to settle.
+    pub fn clear_attempt(&self, key: &str, attempt: u32, now_ms: u64) -> Result<bool> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.attempts != attempt || rec.status != SideEffectStatus::Attempted {
+                return Ok(false);
+            }
+            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            flight(tx, now_ms, "side_effect.cleared", &rec)?;
+            Ok(true)
+        })
+    }
+
     /// Journals the receipt after the write. Idempotent once a receipt exists.
     pub fn record_receipt(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
         self.store_receipt(key, receipt, now_ms, None)
@@ -2082,15 +2096,19 @@ impl ArcStore {
     /// receipt came and nothing reconciles it, so it is cleared and flown as
     /// `side_effect.given_up`. Returns how many. It may still have arrived, so the timeline goes on
     /// calling a checked one unconfirmed. A phone call stays unknown, since a cleared one
-    /// may be dialed again.
+    /// may be dialed again, and so does a send of a message that waited for a busy chat, while that
+    /// is unsettled or when it came back to its writer: a cleared one may be sent again.
     pub fn give_up_unknown(&self, before_ms: u64, now_ms: u64) -> Result<usize> {
         let before = to_i64(before_ms, "before_ms")?;
         self.transaction(|tx| {
             let keys: Vec<String> = tx
                 .conn()
                 .prepare(
-                    "SELECT idempotency_key FROM side_effect_journal \
-                     WHERE status = 'unknown' AND resolved_at_ms < ?1 AND action <> 'voice_call'",
+                    "SELECT idempotency_key FROM side_effect_journal j \
+                     WHERE status = 'unknown' AND resolved_at_ms < ?1 AND action <> 'voice_call' \
+                     AND instr(idempotency_key, ':back-once-') = 0 AND NOT EXISTS ( \
+                     SELECT 1 FROM turn_attempts t WHERE t.status IN ('pending', 'running') \
+                     AND instr(t.inbound_key, ':relay:' || j.idempotency_key) > 0)",
                 )?
                 .query_map(params![before], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
@@ -2147,6 +2165,36 @@ impl ArcStore {
     /// key it would have had here.
     pub fn record_sent_elsewhere(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
         self.record_local(SENT_ELSEWHERE, key, receipt, now_ms)
+    }
+
+    /// Keeps `what` of a message one of the agent's sessions handed to a chat's turn, by the
+    /// message's own `id`. The first one kept stays.
+    pub fn record_held(&self, id: &str, what: &str, kept: &Value, now_ms: u64) -> Result<()> {
+        match self.held(id, what)? {
+            Some(_) => Ok(()),
+            None => self.record_local("held", &format!("held:{id}:{what}"), kept, now_ms),
+        }
+    }
+
+    /// What [`Self::record_held`] kept.
+    pub fn held(&self, id: &str, what: &str) -> Result<Option<Value>> {
+        let kept = self.get_side_effect(&format!("held:{id}:{what}"))?;
+        Ok(kept.and_then(|kept| kept.receipt))
+    }
+
+    /// The ids of the messages [`Self::record_held`] kept `has` for and not `lacks`.
+    pub fn held_with(&self, has: &str, lacks: &str) -> Result<Vec<String>> {
+        self.read_transaction(|tx| {
+            let mut found = tx.conn().prepare(
+                "SELECT substr(h.idempotency_key, 6, length(h.idempotency_key) - 6 - length(?1)) \
+                 FROM side_effect_journal h WHERE h.action = 'held' \
+                 AND h.idempotency_key LIKE 'held:%:' || ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM side_effect_journal l WHERE l.idempotency_key = \
+                 substr(h.idempotency_key, 1, length(h.idempotency_key) - length(?1)) || ?2)",
+            )?;
+            let ids = found.query_map([has, lacks], |row| row.get(0))?;
+            Ok(ids.collect::<std::result::Result<_, _>>()?)
+        })
     }
 
     fn record_local(&self, action: &str, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
