@@ -1,0 +1,1 @@
+A message that was in a failed background turn is now read alone, so one bad message no longer takes good ones with it. When a message is set aside after three failed tries, the agent is told what it said instead of only the log.

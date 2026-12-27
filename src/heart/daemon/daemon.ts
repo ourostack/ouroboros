@@ -26,7 +26,7 @@ import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getPackageVersion } from "../../mind/bundle-manifest"
 import { CLI_UPDATE_DIST_TAG, fetchNpmDistTagsRegistryJson, startUpdateChecker, stopUpdateChecker } from "../versioning/update-checker"
 import { execSync } from "child_process"
-import { drainPending, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
+import { countRetriedMessages, drainPending, getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
 import {
   handleAgentCatchup, handleAgentCheckGuidance,
   handleAgentCheckScope, handleAgentDelegate, handleAgentGetContext,
@@ -969,6 +969,7 @@ export class OuroDaemon {
   private readonly nativeHabitRunner?: OuroDaemonOptions["nativeHabitRunner"]
   private readonly nativeHabitMatch?: OuroDaemonOptions["nativeHabitMatch"]
   private readonly nativeHabitClaims = new Set<string>()
+  private readonly retryingMessages = new Set<string>()
   private readonly authenticatedSchedulerPokes = new WeakMap<object, SchedulerOrigin>()
   private readonly schedulerFireVerifier?: OuroDaemonOptions["schedulerFireVerifier"]
   private readonly schedulerFireConsumer?: OuroDaemonOptions["schedulerFireConsumer"]
@@ -2454,6 +2455,35 @@ export class OuroDaemon {
     }
   }
 
+  /**
+   * A message that was in a failed turn is read alone (`claimPending`), so each one needs a turn. They follow a turn that
+   * ended well, and stop at the first that leaves as many waiting: whatever is wrong then may be no message's fault.
+   */
+  private async retryFailedMessages(agent: string): Promise<void> {
+    if (this.retryingMessages.has(agent)) return
+    this.retryingMessages.add(agent)
+    try {
+      const dir = getPrivateRuntimePendingDir(agent, path.join(this.bundlesRoot, `${agent}.ouro`))
+      for (let waiting = countRetriedMessages(dir), left; waiting > 0; waiting = left) {
+        const id = randomUUID()
+        await this.handlePrivateRuntimeWake({
+          kind: "private.wake",
+          agent,
+          reason: "a message is waiting that an earlier turn failed on",
+          triggerSource: "message-retry",
+          idempotencyKey: `message-retry:${agent}:${id}`,
+          originRefs: [{ kind: "message-retry", id }],
+        })
+        left = countRetriedMessages(dir)
+        if (left >= waiting) return
+      }
+    } catch (error) {
+      emitNervesEvent({ level: "warn", component: "daemon", event: "daemon.message_retry_error", message: "a waiting message's turn failed again; the next wake goes on from there", meta: { agent, error: String(error) } })
+    } finally {
+      this.retryingMessages.delete(agent)
+    }
+  }
+
   private async handlePrivateRuntimeWake(
     command: Extract<DaemonCommand, { kind: "private.wake" | "inner.wake" }>,
     beforeDispatch?: (decision: PrivateTurnDecision) => void | Promise<void>,
@@ -2502,8 +2532,10 @@ export class OuroDaemon {
     await beforeDispatch?.(decision)
     await this.processManager.startAgent(command.agent)
     const message = this.buildPrivateRuntimeWorkerWakeMessage(command, decision, externalEvent)
-    if (this.processManager.dispatchToAgent) await this.processManager.dispatchToAgent(command.agent, message)
-    else this.processManager.sendToAgent?.(command.agent, message)
+    if (this.processManager.dispatchToAgent) {
+      await this.processManager.dispatchToAgent(command.agent, message)
+      void this.retryFailedMessages(command.agent)
+    } else this.processManager.sendToAgent?.(command.agent, message)
     return {
       ok: true,
       message: `woke private runtime for ${command.agent}`,
