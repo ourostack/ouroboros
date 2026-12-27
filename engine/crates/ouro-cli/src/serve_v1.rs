@@ -702,10 +702,10 @@ impl V1Driver for V1Link {
         }
     }
 
-    fn catchup(&self) -> Result<ReadReply, String> {
+    fn catchup(&self, can_preview_reply: &dyn Fn() -> bool) -> Result<ReadReply, String> {
         let sessions =
             crate::memory_cli::saved_sessions(&self.daemon).map_err(|e| e.to_string())?;
-        let recent: Vec<Value> = sessions
+        let mut recent: Vec<Value> = sessions
             .into_iter()
             .filter(|s| {
                 s["id"]
@@ -719,7 +719,11 @@ impl V1Driver for V1Link {
             lines.push("No recent sessions".to_string());
         } else {
             lines.push(format!("Recent sessions ({}):", recent.len()));
-            for s in &recent {
+            for s in &mut recent {
+                if s["id"] == self.session && s["last_role"] == "assistant" && !can_preview_reply()
+                {
+                    s["last_message"] = json!("");
+                }
                 let mut line = format!(
                     "  - {} ({}, {} messages)",
                     s["id"].as_str().unwrap_or("?"),
@@ -956,6 +960,19 @@ mod tests {
 
     #[test]
     fn a_client_timeout_surfaces_the_late_reply_on_its_next_unrelated_call() {
+        late_reply("get_task", "The blue room is free.");
+    }
+
+    #[test]
+    fn catchup_leaves_the_late_answer_for_check_response() {
+        late_reply("catchup", "The blue room is free.");
+        late_reply(
+            "catchup",
+            &format!("The blue room is free. {}", "Details. ".repeat(20)),
+        );
+    }
+
+    fn late_reply(first_tool: &str, answer: &str) {
         use ouro_core::{ModelEvent, StopReason};
         use ouro_daemon::{ControlConfig, ControlServer};
         use ouro_mcp::{
@@ -996,11 +1013,12 @@ mod tests {
         let (started, running) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let wait = Mutex::new(wait);
+        let delayed = answer.to_owned();
         let model = Arc::new(ScriptedModel::new(Box::new(move |_, step| {
             let answer = if step == 0 {
                 started.send(()).unwrap();
                 wait.lock().unwrap().recv_timeout(READ_TIMEOUT).unwrap();
-                "The blue room is free."
+                delayed.as_str()
             } else {
                 "The green room is booked."
             };
@@ -1083,22 +1101,40 @@ mod tests {
             recent.structured_content.unwrap()["recentSessions"],
             json!([])
         );
-        let next = call(&a, "get_task");
-        eprintln!("A get_task: {next:?}");
-        assert_eq!(next.structured_content, clean.structured_content);
-        assert_eq!(next.content[0], clean.content[0]);
-        assert!(next.text().contains("check_response") && !next.text().contains("blue room"));
+        let next = call(&a, first_tool);
+        eprintln!("A {first_tool}: {next:?}");
+        assert!(next.text().contains("check_response"));
+        if first_tool == "get_task" {
+            assert_eq!(next.structured_content, clean.structured_content);
+            assert_eq!(next.content[0], clean.content[0]);
+        }
+        let catchup = call(&a, "catchup");
+        eprintln!("A catchup after notice: {catchup:?}");
+        assert!(!catchup.text().contains("check_response"));
         assert_eq!(call(&a, "get_task").content, clean.content);
-        let late = call(&a, "check_response");
-        eprintln!("A check_response: {late:?}");
-        assert_eq!(late.text(), "The blue room is free.");
-        assert_eq!(
-            late.structured_content.unwrap()["messages"],
-            json!(["The blue room is free."])
-        );
-        let again = messages(&a);
-        eprintln!("A check_response: {again}");
-        assert_eq!(again, json!([]));
+        for result in [&next, &catchup] {
+            assert!(!result.text().contains("blue room"), "{}", result.text());
+            let data = result.structured_content.as_ref().unwrap();
+            assert!(!data.to_string().contains("blue room"), "{data}");
+        }
+        let summary = &catchup.structured_content.unwrap()["recentSessions"][0];
+        assert_eq!(summary["message_count"], 2);
+        assert!(summary["id"].is_string());
+        let collect = || {
+            let late = call(&a, "check_response");
+            eprintln!("A check_response: {late:?}");
+            assert_eq!(late.text(), answer);
+            assert_eq!(
+                late.structured_content.unwrap()["messages"],
+                json!([answer])
+            );
+            let again = messages(&a);
+            eprintln!("A check_response: {again}");
+            assert_eq!(again, json!([]));
+        };
+        if first_tool == "catchup" {
+            collect();
+        }
         let normal = a
             .call_tool(
                 "send_message",
@@ -1107,6 +1143,17 @@ mod tests {
             .unwrap();
         eprintln!("A send_message: {normal:?}");
         assert_eq!(normal.text(), "The green room is booked.");
+        let preview = call(&a, "catchup");
+        eprintln!("A catchup after normal send: {}", preview.text());
+        assert!(preview.text().contains("The green room is booked."));
+        assert_eq!(
+            preview.structured_content.unwrap()["recentSessions"][0]["last_message"],
+            normal.text()
+        );
+        if first_tool == "get_task" {
+            // The newer answer has a preview even with the older answer still waiting.
+            collect();
+        }
         assert_eq!(call(&a, "get_task").content, clean.content);
         assert_eq!(messages(&a), json!([]));
         assert_eq!(model.call_count(), 2);
@@ -1269,7 +1316,7 @@ mod tests {
             status.text
         );
         assert!(!status.text.contains("ouro-v2 up"), "{}", status.text);
-        let catchup = link.catchup().unwrap();
+        let catchup = link.catchup(&|| true).unwrap();
         assert!(
             catchup.text.contains("The daemon answered with an error"),
             "{}",
@@ -1438,7 +1485,7 @@ mod tests {
             "No matches found"
         );
 
-        let catchup = link.catchup().unwrap();
+        let catchup = link.catchup(&|| true).unwrap();
         assert!(
             catchup.text.starts_with("No recent sessions"),
             "{}",

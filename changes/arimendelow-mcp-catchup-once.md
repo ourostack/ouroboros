@@ -1,0 +1,1 @@
+After an MCP timeout, `catchup` tells you a late reply is ready without showing it in the preview. Read it once with `check_response`. Newer replies that reached you normally still appear in `catchup`.
