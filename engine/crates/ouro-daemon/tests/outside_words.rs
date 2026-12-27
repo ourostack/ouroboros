@@ -149,11 +149,17 @@ fn outside_text_is_marked_wherever_it_enters() {
     arc.record_inbound(&heard, 1).unwrap();
 
     let path = root.join("recipe.md").display().to_string();
+    // On Windows the shell is `cmd`, which knows neither `cat` nor single quotes.
+    let print = if cfg!(windows) {
+        format!("type {}", path.trim_start_matches(r"\\?\"))
+    } else {
+        format!("cat '{path}'")
+    };
     let asked = asked_after(
         &daemon,
         vec![
             ("read_file", json!({"path": path})),
-            ("shell", json!({"command": format!("cat '{path}'")})),
+            ("shell", json!({"command": print})),
             ("read_file", json!({"path": "missing.md"})),
             ("peek_session", json!({"session": "mail:kit"})),
         ],
