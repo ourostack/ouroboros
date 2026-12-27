@@ -202,8 +202,13 @@ SELECT i.idempotency_key,
          -- A stranger here may be known to another copy.
          WHEN EXISTS (SELECT 1 FROM side_effect_journal WHERE idempotency_key = 'stranger:' || t.inbound_key)
            THEN 0
-         -- A side turn took it, and it is still to be answered under that key.
-         WHEN EXISTS (SELECT 1 FROM turn_attempts WHERE inbound_key = 'back:' || t.inbound_key AND status <> 'completed')
+         -- A side turn took it, and it came in again under this key: unfinished, failed or lost there.
+         WHEN EXISTS (SELECT 1 FROM turn_attempts b WHERE b.inbound_key = 'back:' || t.inbound_key
+                      AND (b.status <> 'completed' OR b.last_error IS NOT NULL
+                           OR EXISTS (SELECT 1 FROM side_effect_journal j
+                                      WHERE j.idempotency_key > 'out:' || b.inbound_key || ':'
+                                      AND j.idempotency_key < 'out:' || b.inbound_key || ';'
+                                      AND j.receipt IS NULL)))
            THEN 0
          -- sense-a2a had no address for its sender, and sent nothing.
          ELSE (SELECT NOT {LOST} AND max(j.receipt IS NOT NULL
