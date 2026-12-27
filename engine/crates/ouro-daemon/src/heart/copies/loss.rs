@@ -86,6 +86,10 @@ fn groups(
     for id in losses.keys().filter(|id| Some(*id) != here.as_ref()) {
         groups.entry(id.clone()).or_default();
     }
+    let mut cancelled = super::cancels::ids(store)?;
+    if let Some(copies) = copies {
+        cancelled.extend(copies.cancelled_unheard());
+    }
     let mut include = |note: &Note, moved: u64| {
         if Some(&note.machine) == here.as_ref() {
             return;
@@ -106,6 +110,9 @@ fn groups(
         for id in ids {
             let watch = note.watching.iter().find(|w| w.id == *id);
             let made = watch.and_then(|w| w.created_at_ms).unwrap_or(note.at_ms);
+            if cancelled.contains(id) {
+                continue;
+            }
             if losses.get(&note.machine).is_some_and(|at| made < *at) || made >= now {
                 continue;
             }
