@@ -141,8 +141,11 @@ fn build_job(row: JobRow) -> Result<JobRecord> {
     })
 }
 
+/// Starts the keys in `runtime_blobs` under which jobs' sources are.
+pub(crate) const JOB_SOURCE: &str = "job_source:";
+
 fn source_key(job_id: &str) -> String {
-    format!("job_source:{job_id}")
+    format!("{JOB_SOURCE}{job_id}")
 }
 
 impl ArcStore {
