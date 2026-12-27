@@ -1,0 +1,1 @@
+On Macs with auto-login, `ouro-v2 doctor --probe` now reports whether macOS opened and kept the original login keychain or replaced it at the last restart. If the result is unknown, Doctor says so instead of asking you to check your password.
