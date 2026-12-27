@@ -119,7 +119,7 @@ jobs:
     name: two products, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Chosen 2026-12-27 by ouroboros-host-ouroboros-4099: a cold engine build plus 75 live turns and
-    # 45 verdicts at 5 rounds, with room; a guess until the first live run.
+    # 45 verdicts at 5 rounds, with room: the first live runs took 23 to 28 minutes.
     timeout-minutes: 90
     strategy:
       fail-fast: false
