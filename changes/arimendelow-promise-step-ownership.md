@@ -1,0 +1,1 @@
+On Ouro v2, the now board shows which parts of an ask have nobody working on them and which card rows are ready to check. A watch on another row no longer makes the whole ask look covered. `track_promise` gives the agent the Desk updates to mark requested rows. Delivery alone never ticks a step.

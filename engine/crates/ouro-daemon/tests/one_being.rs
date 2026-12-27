@@ -942,9 +942,10 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     clock.advance(40 * 86_400_000);
     ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
     let seen = board(OWNER_CHAT, "friend-owner");
-    let whole =
-        format!("{line}; 0 done, left: book the boat; tell Sam; nothing is set to keep it [");
+    let whole = format!("{line}; 0 done; nothing is set to keep it [");
     assert!(seen.contains(&whole), "{seen}");
+    assert!(seen.contains("#1 book the boat: no row; nobody"), "{seen}");
+    assert!(seen.contains("#2 tell Sam: no row; nobody"), "{seen}");
     assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
     assert!(!board("chat-sam", "friend-sam").contains(line));
 
@@ -959,9 +960,9 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert_eq!(step(&id, "book the boat").unwrap()["left"], 1);
     let seen = board(OWNER_CHAT, "friend-owner");
     assert!(
-        seen.contains(&format!(
-            "{line}; 1 done, left: tell Sam; nothing is set to keep it ["
-        )),
+        seen.contains(&format!("{line}; 1 done; nothing is set to keep it ["))
+            && seen.contains("#2 tell Sam: no row; nobody")
+            && !seen.contains("#1 book the boat"),
         "{seen}"
     );
     let last = step(&id, "tell Sam").unwrap();
@@ -972,6 +973,82 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert!(!board(OWNER_CHAT, "friend-owner").contains(line));
     let refused = step(&id, "tell Sam").unwrap_err();
     assert!(refused.contains("has no steps"), "{refused}");
+}
+
+#[test]
+fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let arc = d.arc_store().unwrap();
+    let card = |state: &str| {
+        write(
+            &root,
+            "desk/trips/boat/task.md",
+            &format!(
+                "---\nstatus: processing\n---\n## Steps\n\n\
+                 | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n\
+                 | book | - | - | {state} | receipt-42 |\n\
+                 | tell | book | - | pending | - |\n\
+                 | tell-crew | - | - | pending | - |\n\
+                 ## Other\n| missing | - | - | delivered | unrelated |\n"
+            ),
+        );
+    };
+    card("delivered");
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+        "words":"book the boat and tell Sam", "keptBy":"trips/boat",
+        "steps":[{"step":"book"}, {"step":"tell"}, {"step":"missing"}]});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+        .unwrap();
+    let watch = json!({"id":"crew", "title":"Check crew", "prompt":"Check trips/boat#tell-crew",
+        "schedule":"once", "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
+        .unwrap();
+    arc.put_record(
+        ouro_arc::KIND_JOB_MONITORS,
+        "crew",
+        &json!({
+            "job_id":"crew-job", "command":"wait", "cwd":"/", "wake_on":"exit",
+            "expires_at_ms":T1430 + 60 * MIN, "max_wakes":1, "done":false
+        }),
+    )
+    .unwrap();
+    let board = || turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    let seen = board();
+    for expected in [
+        "trips/boat#book: delivered",
+        "receipt-42",
+        "check the result, then tick",
+        "trips/boat#tell: pending; nobody",
+        "trips/boat#missing: no row; nobody",
+        "Check trips/boat#tell-crew",
+    ] {
+        assert!(seen.contains(expected), "missing {expected}: {seen}");
+    }
+    ouro_daemon::heart::obligations::sweep(&arc, &root, T1430);
+    let saved = arc
+        .get_record(ouro_arc::KIND_OBLIGATIONS, "boat")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.body, ask);
+
+    // The next turn reads the card again. Only a prompt naming this exact row covers it.
+    card("merged");
+    let task = json!({"id":"sam", "title":"Call Sam", "prompt":"Check trips/boat#tell",
+        "schedule":"once", "status":"active", "enabled":true, "one_shot":true,
+        "next_run_ms": T1430 + MIN});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "sam", &task)
+        .unwrap();
+    let seen = board();
+    assert!(seen.contains("trips/boat#book: merged"), "{seen}");
+    assert!(!seen.contains("then tick"), "{seen}");
+    assert!(
+        seen.contains("trips/boat#tell: pending; task sam"),
+        "{seen}"
+    );
+    assert!(!seen.contains("trips/boat#tell: pending; nobody"), "{seen}");
 }
 
 /// Finished work was closed as kept while the person had never heard. A close names the message that
@@ -1350,7 +1427,8 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     let seen = board(Trust::Family);
     assert!(
-        seen.contains("0 done, left: finish; on site/film [film]"),
+        seen.contains("0 done; on site/film [film]")
+            && seen.contains("#1 site/film#finish: no row; nobody"),
         "{seen}"
     );
     let line = format!(

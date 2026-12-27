@@ -13,7 +13,9 @@
 use crate::hands::outbound_record::note_read;
 use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
-use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
+use crate::heart::obligations::{
+    ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, rows::Cards, title, unkept,
+};
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
 use crate::proprioception::related::{Desk, OpenCards, about};
@@ -25,7 +27,8 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Work, Working,
+    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, RowState, Sent, Since, Work,
+    Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -249,6 +252,7 @@ impl View<'_> {
     /// else only what the person this turn answers asked. With it, the cards and tasks those are on
     /// and when the first was asked.
     fn asked(&self, labels: &Labels<'_>) -> (Vec<Asked>, BTreeMap<String, u64>) {
+        let mut cards = Cards::default();
         let mut asked: Vec<(Option<u64>, Asked)> = self
             .arc
             .list(KIND_OBLIGATIONS)
@@ -257,12 +261,9 @@ impl View<'_> {
             .filter(|r| r.body["status"] == ASKED)
             .filter_map(|r| {
                 let friend = r.body["origin"]["friendId"].as_str()?;
-                let steps = r.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
-                let left = steps.iter().filter(|s| s["done"].is_null());
-                let left: Vec<String> = left
-                    .filter_map(|s| s["step"].as_str().map(str::to_string))
-                    .collect();
                 (self.whole || self.friend_id == Some(friend)).then(|| {
+                    let steps = r.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+                    let left = cards.steps(self.bundle_root, &r.body);
                     let at = r.body["createdAt"].as_str();
                     let at = at.and_then(|at| ouro_arc::parse_iso8601_utc_ms(at).ok());
                     let asked = Asked {
@@ -272,6 +273,13 @@ impl View<'_> {
                         done: steps.len() - left.len(),
                         left,
                         kept_by: match unkept(self.arc, self.bundle_root, &r.body) {
+                            Some(_)
+                                if self.whole
+                                    && r.body["keptBy"].is_null()
+                                    && steps.iter().any(|s| s["keptBy"].is_string()) =>
+                            {
+                                Err("linked by step".into())
+                            }
                             Some(why) => Err(why),
                             None => Ok(r.body["keptBy"].as_str().unwrap_or_default().to_string()),
                         },
@@ -287,6 +295,11 @@ impl View<'_> {
         for (at, a) in &asked {
             if let Ok(on) = &a.kept_by {
                 since.entry(on.clone()).or_insert(at.unwrap_or(0));
+            }
+            for row in a.left.iter().filter_map(|step| step.row.as_ref()) {
+                if let Some((card, _)) = row.id.split_once('#') {
+                    since.entry(card.into()).or_insert(at.unwrap_or(0));
+                }
             }
         }
         (asked.into_iter().map(|(_, a)| a).collect(), since)
@@ -335,6 +348,23 @@ impl View<'_> {
         for id in open.updated.keys() {
             targets.entry(id.clone()).or_default();
         }
+        // Index exact row references alongside cards when reading briefs. A session about
+        // a card, or a task created by that session, never inherits a row.
+        let rows: Vec<_> = board
+            .asked
+            .iter_mut()
+            .flat_map(|ask| &mut ask.left)
+            .filter_map(|step| step.row.as_mut())
+            .filter(|row| matches!(row.state, RowState::Recorded(_)))
+            .filter(|row| {
+                row.id
+                    .split_once('#')
+                    .is_some_and(|(card, _)| open.updated.contains_key(card))
+            })
+            .collect();
+        for row in &rows {
+            targets.insert(row.id.clone(), None);
+        }
         let mut tasks: Vec<_> = self
             .arc
             .scheduled_tasks()
@@ -382,6 +412,24 @@ impl View<'_> {
             })
             .collect();
         let sessions = self.sessions(&targets, active, running, &live)?;
+        for row in rows {
+            for session in &sessions {
+                if session.running && session.on.contains(&&row.id) {
+                    row.by.push(format!("session {}", session.id));
+                }
+            }
+            for (task, _) in &live {
+                let watch = watches.get(&task.id);
+                if watch.is_some_and(|w| w.expires_at_ms <= now_ms) {
+                    continue;
+                }
+                if names(&task.prompt, &row.id) || watch.is_some_and(|w| names(&w.command, &row.id))
+                {
+                    let kind = if watch.is_some() { "watch" } else { "task" };
+                    row.by.push(format!("{kind} {}", task.id));
+                }
+            }
+        }
         for (task, words) in &live {
             if watches.get(&task.id).is_some_and(|m| m.max_wakes > 1)
                 && !open.updated.keys().any(|id| names(words, id))
@@ -396,6 +444,7 @@ impl View<'_> {
         }
         board.work = targets
             .iter()
+            .filter(|(id, at)| at.is_some() || open.updated.contains_key(*id))
             .filter_map(|(id, asked)| {
                 let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
                 let mut work = Work {

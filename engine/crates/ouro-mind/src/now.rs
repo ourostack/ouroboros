@@ -98,11 +98,81 @@ pub struct Asked {
     pub words: String,
     /// How many of its steps are done, and the ones that are not.
     pub done: usize,
-    pub left: Vec<String>,
+    pub left: Vec<Step>,
     /// The card or task it is on, or why nothing keeps it. What is live there is [`Work`].
     pub kept_by: Result<String, String>,
     /// The day it is due, `YYYY-MM-DD`, when it has one.
     pub due: Option<String>,
+}
+
+/// A tick belongs to the ask. Work and evidence belong to the named row on the card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub number: usize,
+    pub text: String,
+    pub row: Option<CardRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardRow {
+    pub id: String,
+    pub state: RowState,
+    pub evidence: Option<String>,
+    pub by: Vec<String>,
+    pub needs_notice: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowState {
+    Missing,
+    Unreadable,
+    Recorded(String),
+}
+
+impl Step {
+    fn detail(&self, unknown: bool) -> String {
+        let mut prefix = format!("  #{} ", self.number);
+        let Some(row) = &self.row else {
+            return format!(
+                "{prefix}{}: no row; nobody linked. Use `link` with `step_number` and `kept_by` track/slug#row",
+                clean(&self.text)
+            );
+        };
+        if !row.id.ends_with(&format!("#{}", self.text)) {
+            prefix.push_str(&format!("{} on ", clean(&self.text)));
+        }
+        let prefix = format!("{prefix}{}: ", clean(&row.id));
+        let state = match &row.state {
+            RowState::Missing => {
+                return format!(
+                    "{prefix}no row; nobody linked. Check the link or add the row with task_update"
+                );
+            }
+            RowState::Unreadable => {
+                return format!("{prefix}row unknown; check the card's Steps table");
+            }
+            RowState::Recorded(state) => state,
+        };
+        let mut line = format!("{prefix}{state}");
+        if state == "delivered" {
+            line.push_str("; check the result, then tick with `step` and tell them");
+        } else if state == "dropped" {
+            line.push_str("; check what they still need");
+        } else if !row.by.is_empty() {
+            line.push_str(&format!("; {}", clean(&row.by.join(", "))));
+        } else if unknown {
+            line.push_str("; owner unknown");
+        } else {
+            line.push_str("; nobody linked to this row here. Check before starting work");
+        }
+        if let Some(evidence) = &row.evidence {
+            line.push_str(&format!("; evidence: {}", gist(evidence)));
+        }
+        if row.needs_notice {
+            line.push_str("; note on the card with task_update that a person asked for this row");
+        }
+        line
+    }
 }
 
 /// What is live on an open card or a task keeping an ask.
@@ -316,8 +386,10 @@ impl NowBoard {
             .filter(|a| self.may_read_promise(Some(&a.friend_id)))
         {
             let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
-            if !a.left.is_empty() {
-                let left: Vec<String> = a.left.iter().map(|s| clean(s)).collect();
+            if self.all_family && !a.left.is_empty() {
+                line.push_str(&format!("; {} done", a.done));
+            } else if !a.left.is_empty() {
+                let left: Vec<String> = a.left.iter().map(|s| clean(&s.text)).collect();
                 line.push_str(&format!("; {} done, left: {}", a.done, left.join("; ")));
             }
             if let Some(due) = &a.due {
@@ -328,6 +400,9 @@ impl NowBoard {
                 Err(why) => line.push_str(&format!("; {}", clean(why))),
             }
             out.push(format!("{line} [{}]", clean(&a.id)));
+            if self.all_family {
+                out.extend(a.left.iter().map(|s| s.detail(self.work_unknown)));
+            }
         }
         for u in self
             .untold
@@ -422,11 +497,21 @@ impl NowBoard {
                     .into(),
             );
         }
-        let asked: std::collections::HashSet<_> = self
+        let mut asked: std::collections::HashSet<_> = self
             .asked
             .iter()
             .filter_map(|a| a.kept_by.as_deref().ok())
             .collect();
+        for row in self
+            .asked
+            .iter()
+            .flat_map(|a| &a.left)
+            .filter_map(|s| s.row.as_ref())
+        {
+            if let Some((card, _)) = row.id.split_once('#') {
+                asked.insert(card);
+            }
+        }
         idle.sort_by_key(|w| std::cmp::Reverse(w.updated_ago_ms));
         let mut shown = Vec::new();
         let mut extra = 0;
@@ -911,7 +996,11 @@ mod tests {
                 friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "private ask".into(),
-                left: vec!["private step".into()],
+                left: vec![Step {
+                    number: 1,
+                    text: "private step".into(),
+                    row: None,
+                }],
                 done: 0,
                 due: None,
                 kept_by: Ok("private/card".into()),
