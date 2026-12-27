@@ -443,6 +443,8 @@ export function usage(): string {
     "  ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
     "  ouro restart [--agent <name>] [--json]",
     "  ouro mind [--agent <name>] [--wait <seconds>] [--json]",
+    "  ouro undo-later keep [<number>] [--agent <name>] [--json]",
+    "  ouro undo-later <command> --what <the change> [--minutes <n>] [--agent <name>] [--json]",
     "  ouro cancel --session <id> [--agent <name>] [--json]",
     "  ouro approvals [--agent <name>] [--json]",
     "  ouro approvals decide --checkpoint <id> --digest <digest> --why <reason> [--deny] [--session <id>] [--lane <outward|inner>] [--trust <stranger|acquaintance|friend|family>] [--agent <name>] [--dry-run] [--json]",
@@ -3124,7 +3126,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
 
   // `ouro backup --agent <name> list`: the subcommand comes next, whichever side of the name it is on.
-  if (["memory", "ax", "bundle", "backup", "friction", "db", "approvals", "auth"].includes(head) && second?.startsWith("--agent")) {
+  if (["memory", "ax", "bundle", "backup", "friction", "db", "approvals", "auth", "undo-later"].includes(head) && second?.startsWith("--agent")) {
     let next = 1
     while (args[next]?.startsWith("--agent")) next += args[next] === "--agent" ? 2 : 1
     const word = args[next]
@@ -3154,6 +3156,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
   if (head === "restart") return parseV2Command("restart", args)
   if (head === "mind") return parseV2Command("mind", args)
+  if (head === "undo-later") return parseV2Command(second === "keep" ? "undo-later keep" : "undo-later", args)
   if (head === "cancel") return parseV2Command("cancel", args)
   if (head === "models") return parseV2Command("models", args)
   if (head === "senses") return parseV2Command("senses", args)

@@ -74,6 +74,8 @@ describe("commands ouro-v2 does", () => {
     [["backup", "verify", "a b.db"], "backup verify"],
     [["backup", "--keep", "14"], "backup"],
     [["restart", "--json"], "restart"],
+    [["undo-later", "cp a b", "--what", "a new model", "--minutes", "10"], "undo-later"],
+    [["undo-later", "keep", "2"], "undo-later keep"],
     [["cancel", "--session", "cli"], "cancel"],
     [["senses", "--pause"], "senses"],
     [["approvals", "--json"], "approvals"],

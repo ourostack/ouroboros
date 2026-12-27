@@ -455,6 +455,13 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     usage: "ouro mind [--agent <name>] [--wait <seconds>] [--json]",
     example: "ouro mind",
   },
+  "undo-later": {
+    category: "Lifecycle",
+    description: "Before a change that could cut an ouro-v2 agent off, set how to undo it; the undo runs unless the change is confirmed in time",
+    usage: "ouro undo-later <command> --what <the change> [--minutes <n>] [--agent <name>] [--json]",
+    example: 'ouro undo-later "cp state/agent.json.saved agent.json" --what "a new model"',
+    subcommands: ["keep"],
+  },
   cancel: {
     category: "Lifecycle",
     description: "Stop the turn an ouro-v2 agent is running in one session",
@@ -589,6 +596,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Check an ouro-v2 backup without changing it",
     usage: "ouro backup verify <file or name> [--agent <name>] [--json]",
     example: "ouro backup verify ouro.db",
+  },
+  "undo-later keep": {
+    description: "Confirm a change to an ouro-v2 agent once you have seen it work, so it isn't undone",
+    usage: "ouro undo-later keep [<number>] [--agent <name>] [--json]",
+    example: "ouro undo-later keep",
   },
   "bundle inspect": {
     description: "Show an ouro-v2 agent's lanes, senses, habits, skills and plugins",
