@@ -25,7 +25,8 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Work, Working,
+    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, WatchLine, Work,
+    Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -322,8 +323,8 @@ impl View<'_> {
     /// What is live on open cards and tasks keeping asks, by what a turn, a task or a watch leaves in
     /// the store anyway. A task or watch counts for each card it names, and for the card of a
     /// session it names or was started by. A habit runs whatever happens, so it counts for none.
-    /// Of the agent's other machines it knows only the watches. Beside it come the standing
-    /// watches that name no card, on any machine: each may cover any of them.
+    /// Of the agent's other machines it knows only the watches. Show a watch separately if
+    /// none of the cards shown name it. Only a standing watch with no card may cover others.
     fn work(
         &self,
         mut since: BTreeMap<String, u64>,
@@ -331,12 +332,9 @@ impl View<'_> {
         active: &[ActiveTurn],
         running: &[RunningInbound],
         now_ms: u64,
-    ) -> ouro_arc::Result<(Vec<Work>, Vec<String>)> {
+    ) -> ouro_arc::Result<(Vec<Work>, Vec<WatchLine>)> {
         // A paused card can still keep a person's ask. Leave the ask visible, not an idle warning.
         since.retain(|id, _| !id.contains('/') || open.updated.contains_key(id));
-        if since.is_empty() && open.updated.is_empty() {
-            return Ok(Default::default());
-        }
         let mut targets: BTreeMap<_, _> =
             since.into_iter().map(|(id, at)| (id, Some(at))).collect();
         for id in open.updated.keys() {
@@ -370,24 +368,36 @@ impl View<'_> {
                 (t, words)
             })
             .collect();
-        let sessions = self.sessions(&targets, active, running, &live)?;
+        let sessions = if targets.is_empty() {
+            Vec::new()
+        } else {
+            self.sessions(&targets, active, running, &live)?
+        };
         let there = self.copies.map(Copies::watching).unwrap_or_default();
-        let mut unnamed = Vec::new();
-        for (task, words) in &live {
-            if watches.get(&task.id).is_some_and(|m| m.max_wakes > 1)
-                && !open.updated.keys().any(|id| names(words, id))
-            {
-                unnamed.push(task.prompt.clone());
+        let groups = ouro_hands::jobs::JobGroups::default();
+        let line = |what: String, obs: monitors::Observation, standing: bool| WatchLine {
+            what,
+            observation: obs.words(),
+            stopped: obs.stopped(),
+            may_cover_others: standing && !obs.stopped(),
+        };
+        let mut local = BTreeMap::new();
+        for (task, _) in &live {
+            if task.status == TASK_WATCHING {
+                let obs = watches
+                    .get(&task.id)
+                    .map_or_else(monitors::Observation::default, |m| {
+                        monitors::Observation::here(self.arc, &groups, &task.id, m)
+                    });
+                let standing = watches.get(&task.id).is_some_and(|m| m.max_wakes > 1);
+                local.insert(&task.id, line(task.prompt.clone(), obs, standing));
             }
         }
-        for (on, watch) in &there {
-            if watch.standing && watch.cards.is_empty() {
-                unnamed.push(place(on, &watch.what));
-            }
-        }
+        let mut shown = HashSet::<&String>::new();
         let work = targets
             .iter()
             .filter_map(|(id, asked)| {
+                let mut on_card = Vec::new();
                 let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
                 let mut work = Work {
                     id: id.clone(),
@@ -406,7 +416,11 @@ impl View<'_> {
                     // A watch's title is only its job's id.
                     let watch = watches.contains_key(&task.id);
                     let what = if watch { &task.prompt } else { &task.title };
-                    if task.status == "running" {
+                    if let Some(watch) = local.get_mut(&task.id) {
+                        watch.may_cover_others = false;
+                        on_card.push(&task.id);
+                        work.watches.push(watch.clone());
+                    } else if task.status == "running" {
                         work.running.push(what.clone());
                     } else {
                         let at = task.next_run_ms.map(|at| at.saturating_sub(now_ms));
@@ -414,7 +428,9 @@ impl View<'_> {
                     }
                 }
                 for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
-                    work.wakes.push((place(on, &w.what), None));
+                    on_card.push(&w.id);
+                    work.watches
+                        .push(line(place(on, &w.what), w.observation, false));
                 }
                 for s in on {
                     if s.running {
@@ -429,9 +445,28 @@ impl View<'_> {
                         });
                     }
                 }
-                (asked.is_some() || work.idle()).then_some(work)
+                if asked.is_some() || work.idle() || work.watches.iter().any(|w| w.stopped) {
+                    shown.extend(on_card);
+                    Some(work)
+                } else {
+                    None
+                }
             })
             .collect();
+        let mut unnamed: Vec<_> = local
+            .into_iter()
+            .filter(|(id, _)| !shown.contains(id))
+            .map(|(_, watch)| watch)
+            .collect();
+        for (on, watch) in &there {
+            if !shown.contains(&watch.id) {
+                unnamed.push(line(
+                    place(on, &watch.what),
+                    watch.observation,
+                    watch.standing && watch.cards.is_empty(),
+                ));
+            }
+        }
         Ok((work, unnamed))
     }
 

@@ -166,6 +166,7 @@ pub struct Watch {
     pub on: String,
     /// Whether it still runs there, when that is known.
     pub runs: Option<bool>,
+    pub(crate) observation: monitors::Observation,
     /// Whether the watch is known to be that machine's.
     known: bool,
     /// It is up, but its build takes no call to end a watch.
@@ -180,6 +181,13 @@ impl Watch {
         Self {
             on: peer.note.name.clone(),
             runs: (up && takes).then(|| peer.keeps(id)),
+            observation: peer
+                .note
+                .watching
+                .iter()
+                .find(|w| up && w.id == id)
+                .map(|w| w.observation)
+                .unwrap_or_default(),
             known: true,
             too_old: up && !takes,
             machine: (up && takes).then(|| peer.note.machine.clone()),
@@ -629,6 +637,7 @@ impl Copies {
             return Watch {
                 on: machine.into(),
                 runs: None,
+                observation: Default::default(),
                 known: true,
                 too_old: false,
                 machine: None,

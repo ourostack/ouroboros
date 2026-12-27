@@ -401,6 +401,7 @@ impl ScheduleTools {
         let paused = self.store.flag("paused").unwrap_or(false);
         // Read before the tasks: one that ends meanwhile isn't taken for another machine's.
         let mut monitors = monitors::all(&self.store);
+        let groups = ouro_hands::jobs::JobGroups::default();
         let mut all_tasks = self
             .store
             .list_scheduled_tasks()
@@ -423,9 +424,11 @@ impl ScheduleTools {
             let kept_by = monitor
                 .as_ref()
                 .and_then(|m| monitors::kept_by(&self.store, &task, m));
+            let mut observation = None;
             let theirs = kept_by.map(|by| {
                 self.copies.get().map_or((by.clone(), None), |copies| {
                     let watch = copies.watch(&by, &task.id, task.created_at_ms);
+                    observation = Some(watch.observation);
                     (watch.on, watch.runs)
                 })
             });
@@ -434,7 +437,7 @@ impl ScheduleTools {
             let over = task.status == "cancelled"
                 || !matches!(task.status.as_str(), "active" | "running" | "watching")
                     && monitor.as_ref().is_some_and(last);
-            let status = match &theirs {
+            let mut status = match &theirs {
                 // One cancelled here may still run there: an older build didn't pass it on.
                 Some((_, Some(true))) => "watching",
                 Some(_) if over => task.status.as_str(),
@@ -442,11 +445,28 @@ impl ScheduleTools {
                 Some((_, Some(false))) => "ended",
                 None => task.status.as_str(),
             };
+            if theirs.is_none()
+                && !over
+                && let Some(m) = &monitor
+            {
+                observation = Some(monitors::Observation::here(
+                    &self.store,
+                    &groups,
+                    &task.id,
+                    m,
+                ));
+            }
+            if status == "watching" {
+                status = observation.get_or_insert_default().status();
+            }
             let machine = theirs.as_ref().map_or_else(
                 || task.machine_id.as_deref().map(machine),
                 |(on, _)| Some(machine(on)),
             );
-            let is_active = matches!(status, "active" | "running" | "watching" | "unknown");
+            let is_active = matches!(
+                status,
+                "active" | "running" | "watching" | "unknown" | "missing" | "frozen"
+            );
             if !is_active && asked.is_none() {
                 // An agent finishes hundreds, and all of them whole don't fit in a prompt.
                 if include_completed {
@@ -468,6 +488,9 @@ impl ScheduleTools {
             if asked.is_none() {
                 let (machine, watch) = (machine.as_deref(), monitor.as_ref());
                 let mut brief = self.brief_task(&task, status, machine, watch);
+                if let Some(observation) = observation {
+                    brief["observation"] = observation.fields();
+                }
                 if let Some(how) = runs_as {
                     brief["runs_as"] = json!(how);
                 }
@@ -475,7 +498,7 @@ impl ScheduleTools {
                 continue;
             }
             let last_receipt = self.store.latest_habit_receipt(&task.id).ok().flatten();
-            scheduled_tasks.push(json!({
+            let mut whole = json!({
                 "id": task.id,
                 "title": task.title,
                 "prompt": task.prompt,
@@ -495,12 +518,21 @@ impl ScheduleTools {
                 "last_receipt": last_receipt,
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
+                    if let Some(fields) = monitor.as_object_mut() {
+                        for key in ["last_scan_ms", "first_seen_stopped_ms", "last_event_seen_ms", "scan_failed"] {
+                            fields.remove(key);
+                        }
+                    }
                     if let Some((_, runs)) = theirs {
                         monitor["done"] = json!(runs.map(|runs| !runs));
                     }
                     monitor
                 }),
-            }));
+            });
+            if let Some(observation) = observation {
+                whole["observation"] = observation.fields();
+            }
+            scheduled_tasks.push(whole);
         }
 
         let noted = |id: &str, title: &str, watch: &Watch| {
@@ -508,7 +540,8 @@ impl ScheduleTools {
             json!({
                 "id": id,
                 "title": title,
-                "status": if runs { "watching" } else { "unknown" },
+                "status": if runs { watch.observation.status() } else { "unknown" },
+                "observation": watch.observation.fields(),
                 "machine": watch.on,
             })
         };
@@ -926,7 +959,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) are tasks with status `watching` and a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List unfinished tasks and habits: next run, last outcome, machine and pause flag. `id` shows one whole where `…` marks cut text. A watch's `observation` separates the last successful monitor scan from script checks and events seen. `frozen` or `missing` means the job isn't looking; `unknown` means we can't tell. Another machine's watch says `ended` once over there or `unknown` when unreachable. `left_out` counts finished tasks.",
                 json!({
                     "type": "object",
                     "properties": {

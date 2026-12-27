@@ -39,7 +39,7 @@ fn make_bundle(dir: &Path) -> PathBuf {
 
 /// Records the prompt of every model call, answering as the synthetic model does.
 #[derive(Default)]
-struct Prompts(Mutex<Vec<String>>);
+struct Prompts(Mutex<Vec<String>>, Mutex<String>);
 
 impl Prompts {
     fn all(&self) -> Vec<String> {
@@ -60,6 +60,7 @@ impl ModelExecutor for Prompts {
             .find(|m| m.role == ouro_core::Role::User);
         let text = last.map(|m| m.text()).unwrap_or_default();
         let context = last.and_then(turn_context_of).unwrap_or_default();
+        *self.1.lock().unwrap() = context.to_string();
         self.0
             .lock()
             .unwrap()
@@ -174,6 +175,36 @@ impl World {
         std::fs::write(self.root.join(name), "").unwrap();
     }
 
+    fn card(&self, asked: bool) {
+        let dir = self.root.join("desk/site/film-day");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        if !asked {
+            return;
+        }
+        self.arc()
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "film",
+                &json!({"status":"asked", "words":"film", "keptBy":"site/film-day",
+                    "createdAt":"2026-12-20T10:00:00Z", "origin":{"friendId":"friend-owner"}}),
+            )
+            .unwrap();
+    }
+
+    fn board(&self) -> String {
+        let mut req = TurnRequest::new("cli:board", "what is open?");
+        req.trust = Trust::Family;
+        self.daemon.run_turn(&req, self.model.as_ref()).unwrap();
+        self.model.1.lock().unwrap().clone()
+    }
+
+    fn listed(&self, input: Value) -> Value {
+        let (list, error) = self.call("list_scheduled_tasks", input);
+        assert!(!error, "{list}");
+        list["scheduled_tasks"][0].clone()
+    }
+
     /// Waits until the job's log holds `text`.
     fn wait_output(&self, id: &str, text: &str) {
         let jobs = self.daemon.job_manager().unwrap();
@@ -192,6 +223,193 @@ fn wait_for(mut done: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// Stop only this test's disposable jobs, even if an assertion fails while one is frozen.
+#[cfg(unix)]
+pub(super) struct WatchCleanup(Arc<ouro_hands::JobManager>, Vec<String>);
+
+#[cfg(unix)]
+impl WatchCleanup {
+    pub(super) fn new(daemon: &Daemon) -> Self {
+        Self(daemon.job_manager().unwrap(), Vec::new())
+    }
+
+    pub(super) fn keep(&mut self, job: &str) {
+        self.1.push(job.to_owned());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WatchCleanup {
+    fn drop(&mut self) {
+        for job in &self.1 {
+            self.0.kill(job).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_quiet_watch_and_a_frozen_one_read_differently_without_changing_the_job() {
+    let w = world();
+    w.card(true);
+    let id = w
+        .monitor(
+            "echo ready; sleep 60",
+            json!({"wake_on":"line","match":"^news","prompt":"Read site/film-day."}),
+        )
+        .unwrap();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let job = w.job(&id);
+    jobs.keep(&job.job_id);
+    let group = job.pgid.unwrap();
+    assert_eq!(group, job.pid);
+    assert!(group > 1);
+    w.wait_output(&id, "ready");
+    let check = || {
+        let now = w.daemon.clock().now_ms();
+        let read = scan(&w.daemon, now);
+        assert!(read.errors.is_empty() && read.fired.is_empty(), "{read:?}");
+        now
+    };
+    check();
+    let generation = || {
+        w.arc()
+            .get_record(KIND_JOB_MONITORS, &id)
+            .unwrap()
+            .unwrap()
+            .generation
+    };
+    let before = generation();
+    w.clock.advance(60_000);
+    let quiet = check();
+    assert_eq!(generation(), before, "a quiet scan rewrote the monitor");
+    let brief = w.listed(json!({}));
+    assert_eq!(brief["status"], "watching", "{brief}");
+    assert_eq!(brief["observation"]["last_scan_ms"], quiet);
+    assert_eq!(brief["observation"]["script_check"], "unknown");
+    let board = w.board();
+    assert!(
+        board.contains("output checked 2026-12-21T17:01:01Z"),
+        "{board}"
+    );
+    assert!(board.contains("script check unknown"), "{board}");
+
+    let signal = |how: &str, target: String| {
+        assert_eq!(w.job(&id), job);
+        assert!(
+            std::process::Command::new("/bin/kill")
+                .args([how, &target])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    signal("-STOP", job.pid.to_string());
+    assert!(wait_for(|| w.listed(json!({}))["status"] == "unknown"));
+    signal("-STOP", format!("-{group}"));
+    assert!(wait_for(|| w.listed(json!({}))["status"] == "frozen"));
+    let stopped = check();
+    w.clock.advance(60_000);
+    check();
+    for input in [json!({}), json!({"id":id})] {
+        let listed = w.listed(input);
+        assert_eq!(listed["status"], "frozen", "{listed}");
+        assert_eq!(listed["observation"]["last_scan_ms"], quiet);
+        assert_eq!(listed["observation"]["first_seen_stopped_ms"], stopped);
+    }
+    let board = w.board();
+    assert!(
+        board.contains("not looking") && !board.contains("wakes me"),
+        "{board}"
+    );
+    assert!(
+        board.contains(&ouro_arc::format_iso8601_utc(stopped)),
+        "{board}"
+    );
+    assert!(
+        board.contains(&ouro_arc::format_iso8601_utc(quiet)),
+        "{board}"
+    );
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    assert_eq!(w.record(&id).wakes, 0);
+    assert_eq!(w.job(&id), job);
+
+    signal("-CONT", format!("-{group}"));
+    assert!(wait_for(|| {
+        check();
+        w.listed(json!({}))["status"] == "watching"
+    }));
+    assert!(!w.board().contains("not looking"));
+    assert_eq!(w.record(&id).relaunches, 0);
+}
+
+#[test]
+fn an_event_watch_reports_input_even_when_nothing_matches() {
+    let w = world();
+    w.card(false);
+    let (made, error) = w.call(
+        "schedule_task",
+        json!({
+            "title":"Film", "prompt":"Read site/film-day.", "on_event":"^wanted"
+        }),
+    );
+    assert!(!error, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    let check = || {
+        let now = w.daemon.clock().now_ms();
+        assert!(scan(&w.daemon, now).fired.is_empty());
+        now
+    };
+    check();
+    assert!(w.listed(json!({}))["observation"]["last_event_seen_ms"].is_null());
+    ouro_daemon::senses::events::append(&w.root, &["other event".into()]).unwrap();
+    let seen = check();
+    w.clock.advance(60_000);
+    let quiet = check();
+    let brief = w.listed(json!({}));
+    assert_eq!(brief["status"], "watching", "{brief}");
+    let obs = &brief["observation"];
+    assert_eq!(obs["last_event_seen_ms"], seen);
+    assert_eq!(obs["last_scan_ms"], quiet);
+    assert_eq!(*obs, w.listed(json!({"id":id}))["observation"]);
+    let board = w.board();
+    assert!(
+        board.contains("event log checked 2026-12-21T17:01:02Z"),
+        "{board}"
+    );
+    assert!(
+        board.contains("last event seen 2026-12-21T17:00:02Z"),
+        "{board}"
+    );
+    assert_eq!(w.record(id).wakes, 0);
+
+    let log = ouro_arc::events_log_path(&w.root);
+    std::fs::rename(&log, log.with_extension("log.1")).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    w.arc()
+        .put_record(
+            "event_relay",
+            "cursor",
+            &json!({
+                "at_ms":seen, "failing":{"tried_ms":quiet}
+            }),
+        )
+        .unwrap();
+    check();
+    let unreadable = w.listed(json!({}));
+    assert_eq!(unreadable["status"], "unknown");
+    let obs = &unreadable["observation"];
+    assert_eq!(obs["last_scan_ms"], quiet);
+    assert_eq!(obs["last_event_seen_ms"], seen);
+    assert_eq!(obs["relay_checked_ms"], seen);
+    assert_eq!(obs["relay_failed_ms"], quiet);
+    let board = w.board();
+    assert!(
+        board.contains("could not check") && board.contains("relay pull failed"),
+        "{board}"
+    );
 }
 
 #[test]

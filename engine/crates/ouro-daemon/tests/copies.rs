@@ -4198,7 +4198,20 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
         let there = tool_on(from, "list_scheduled_tasks", json!({"id": id})).unwrap();
         assert_eq!(whole["on"], json!(from.machine));
         let (whole, there) = (&whole["scheduled_tasks"][0], &there["scheduled_tasks"][0]);
-        assert_eq!(whole, there);
+        let mut received = whole.clone();
+        let mut current = there.clone();
+        let earlier = received["observation"]["last_scan_ms"].take().as_u64();
+        let later = current["observation"]["last_scan_ms"].take().as_u64();
+        assert!(earlier <= later, "{whole} then {there}");
+        if earlier.is_none() {
+            assert_eq!(received["observation"]["state"], "waiting");
+            assert!(matches!(
+                current["observation"]["state"].as_str(),
+                Some("waiting" | "checked")
+            ));
+            received["observation"]["state"] = current["observation"]["state"].clone();
+        }
+        assert_eq!(received, current);
         assert_eq!(whole["watch"]["done"], json!(false), "{whole}");
         let done = cancelled_on(&w, &up, to, &id).unwrap();
         assert_eq!(done["job"], format!("stopped on {}", from.machine));
@@ -4694,8 +4707,10 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let kind = ouro_arc::KIND_OBLIGATIONS;
         second.store.put_record(kind, card, &ask).unwrap();
     }
-    let watch = |input: Value| {
+    let mut jobs = super::monitors::WatchCleanup::new(&first.daemon);
+    let mut watch = |input: Value| {
         let made = tool_on(&first, "shell", input).unwrap();
+        jobs.keep(made["job_id"].as_str().unwrap());
         let id = made["watch_id"].as_str();
         id.unwrap_or_else(|| panic!("{made}")).to_string()
     };
@@ -4726,10 +4741,26 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
     assert!(!seen.contains(idle), "{seen}");
     assert_eq!(seen.matches("site/sound-day").count(), 1, "{seen}");
     for line in [
-        "- on site/film-day (\"on mini: The film lane ended. Read site/film-day and site/sound-day.\" wakes me)",
-        "these watches name no card and may cover some: \"on mini: A lane needs a move.\". Look before starting one: site/launch-day",
+        "- on site/film-day (\"on mini: The film lane ended. Read site/film-day and site/sound-day.\": exit checked ",
+        "these watches name no card and may cover some: \"on mini: A lane needs a move.\": output checked ",
+        "script check unknown. Look before starting one: site/launch-day",
     ] {
         assert!(seen.contains(line), "{seen}");
+    }
+
+    let list = tool_on(&second, "list_scheduled_tasks", json!({})).unwrap();
+    for id in &ids {
+        let task = list["scheduled_tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == *id)
+            .unwrap();
+        let checked = task["observation"]["last_scan_ms"].as_u64().unwrap();
+        assert!(
+            seen.contains(&ouro_arc::format_iso8601_utc(checked)),
+            "{seen}"
+        );
     }
 
     // Once they are over, nothing is.

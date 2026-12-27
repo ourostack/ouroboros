@@ -1,0 +1,1 @@
+In v2 the board and `list_scheduled_tasks` show when a watch last checked for exit, output or events. They distinguish quiet watches from frozen or missing jobs, say when the monitor first saw a freeze and make clear when the script's own checks are unknown.
