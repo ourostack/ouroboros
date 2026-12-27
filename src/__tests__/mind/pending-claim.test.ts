@@ -223,7 +223,7 @@ describe("claimPending", () => {
 
   it("still tells the agent about a failed message with no time or words", () => {
     const dir = pendingDir()
-    fs.writeFileSync(path.join(dir, "1-a.json"), JSON.stringify({ from: "mail", failedTries: MAX_PENDING_FAILED_TRIES }))
+    fs.writeFileSync(path.join(dir, "1-a.json"), JSON.stringify({ from: "mail", packetId: 5, failedTries: MAX_PENDING_FAILED_TRIES }))
     expect(claimPending(dir).messages[0]!.content).toMatch(/It came from mail and said:\n\n$/)
     expect(fs.existsSync(path.join(dir, "1-a.json.failed"))).toBe(true)
   })
