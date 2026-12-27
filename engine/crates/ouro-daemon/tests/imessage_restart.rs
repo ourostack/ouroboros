@@ -128,6 +128,15 @@ fn new_host(root: &Path, agent: Arc<Agent>, log: Arc<MemorySink>) -> Host {
 }
 
 fn connect(root: &Path, port: u16, host: &Host) -> IMessageSense {
+    connect_with_timeout(root, port, host, None)
+}
+
+fn connect_with_timeout(
+    root: &Path,
+    port: u16,
+    host: &Host,
+    timeout: Option<Duration>,
+) -> IMessageSense {
     let h = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (sense_end, host_end) = duplex();
@@ -145,7 +154,7 @@ fn connect(root: &Path, port: u16, host: &Host) -> IMessageSense {
     cfg.outbound.max_chars = 20;
     cfg.catch_up_every = WAIT;
     // Use the sense's normal verdict budget for loopback HTTP, below the host's send timeout.
-    cfg.request_timeout = cfg.outbound.verdict_wait;
+    cfg.request_timeout = timeout.unwrap_or(cfg.outbound.verdict_wait);
     let sense =
         IMessageSense::start(cfg, "test-token", Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(WAIT));
@@ -735,10 +744,7 @@ struct Recovery {
     row: SideEffectRecord,
 }
 
-fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
-    let dir = tempfile::tempdir().unwrap();
-    let bundle = dir.path().join("testagent.ouro");
-    let root = bundle.as_path();
+fn setup(root: &Path) {
     std::fs::create_dir_all(root.join("psyche")).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
     std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
@@ -746,6 +752,129 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
     let agent = json!({"name": "testagent", "outward": lane, "inner": lane,
         "senses": {"cli": {"enabled": true}, "imessage": {"enabled": true}}});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+}
+
+fn tool(daemon: &Daemon, id: &str, name: &'static str, input: Value) -> (bool, String) {
+    let model = ScriptedModel::new(Box::new(move |_, step| {
+        Ok(if step == 0 {
+            vec![
+                ModelEvent::Block(Block::tool_use("call", name, input.clone())),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            vec![
+                ModelEvent::TextDelta("Noted.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        })
+    }));
+    let mut turn = RequestTurn::new("trip", "Check the update.");
+    turn.trust = Trust::Family;
+    turn.inbound_key = Some(id.into());
+    daemon.run_turn(&turn, &model).unwrap();
+    model.requests()[1]
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            Block::ToolResult {
+                content, is_error, ..
+            } => Some((*is_error, content.clone())),
+            _ => None,
+        })
+        .expect("the caller must get a result")
+}
+
+fn next_turn(daemon: &Daemon, id: &str) -> Vec<Message> {
+    let model = ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::TextDelta("Noted.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let mut turn = RequestTurn::new(&format!("imessage:{CHAT}"), "Which dock?");
+    turn.transport = Some("imessage".into());
+    turn.inbound_key = Some(id.into());
+    daemon.run_turn(&turn, &model).unwrap();
+    model.requests()[0].messages.clone()
+}
+
+#[test]
+fn a_late_imessage_receipt_is_not_a_failed_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("testagent.ouro");
+    setup(&root);
+    let file = root.join("map.txt");
+    let bytes = "x".repeat(148 * 1024);
+    std::fs::write(&file, &bytes).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let host = new_host(
+        &root,
+        Arc::new(Agent::default()),
+        Arc::new(MemorySink::default()),
+    );
+    let daemon = daemon(&root, &host);
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let receiver = std::thread::spawn(move || {
+        let mut chat = Chat::default();
+        while matches!(
+            stopped.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ) {
+            if let Some(req) = server.recv_timeout(POLL).unwrap()
+                && let Some(held) = chat.answer(req, Send::File, &History::Actual, 2)
+            {
+                // Both posts are already in the chat. Hold the answer past the host's 15 s wait.
+                std::thread::sleep(Duration::from_secs(16));
+                held.respond(Response::from_string(
+                    json!({"status":200, "data":chat.rows[1]}).to_string(),
+                ))
+                .unwrap();
+            }
+        }
+        chat
+    });
+    let sense = connect_with_timeout(&root, port, &host, Some(WAIT));
+    let (error, result) = tool(
+        &daemon,
+        "share",
+        "send_message",
+        json!({
+            "sense":"imessage", "conversation_id":CHAT, "in_reply_to":"original",
+            "text":"Map attached.", "attachments":[file]
+        }),
+    );
+    let context = next_turn(&daemon, "answer");
+    sense.stop();
+    stop.send(()).unwrap();
+    let chat = receiver.join().unwrap();
+    assert_eq!(chat.posts, [bytes.as_str(), "Map attached."]);
+    assert_eq!(chat.uploads.len(), 1);
+    assert!(
+        !error,
+        "both parts arrived once but the caller heard: {result}"
+    );
+    let receipt: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(receipt["message_id"], "message-2");
+    assert_eq!(receipt["delivered"], true);
+    assert_eq!(receipt["attachments"][0]["bytes"], bytes.len());
+    let records: Vec<_> = context.iter().filter(|m| m.proactive_outbound).collect();
+    assert_eq!(records.len(), 1);
+    let words = records[0].text();
+    assert!(
+        words.contains("map.txt") && words.contains("Map attached."),
+        "{words}"
+    );
+    eprintln!("caller: {result}; next turn: {words}; uploads: 1; captions: 1");
+}
+
+fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("testagent.ouro");
+    let root = bundle.as_path();
+    setup(root);
     for (name, bytes) in send.files() {
         std::fs::write(root.join(name), bytes).unwrap();
     }
