@@ -13,7 +13,7 @@ pub(super) fn git(dir: &Path, args: &[&str]) {
 
 pub(super) fn init_remote(dir: &Path) {
     git(dir, &["init", "-q", "--bare", "remote.git"]);
-    // This disposable remote needs no `gc --auto` process after every note it receives.
+    // This disposable remote needs no automatic clean-up process after every note it receives.
     git(
         &dir.join("remote.git"),
         &["config", "receive.autogc", "false"],
