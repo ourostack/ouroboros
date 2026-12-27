@@ -122,9 +122,21 @@ fn fragment(run: Runner<'_>, name: &str) -> Result<String, String> {
 }
 
 pub(crate) fn check_available(run: Runner<'_>, name: &str, file: &Path) -> Result<(), String> {
-    if fragment(run, name)
-        .is_ok_and(|path| !path.trim().is_empty() && Path::new(path.trim()) != file)
-    {
+    let path = match fragment(run, name) {
+        Ok(path) => path,
+        Err(why) => {
+            let state = run(
+                "systemctl",
+                &["--user", "show", "--property=LoadState", "--value", name],
+            )?;
+            return if state.trim() == "not-found" {
+                Ok(())
+            } else {
+                Err(why)
+            };
+        }
+    };
+    if !path.trim().is_empty() && Path::new(path.trim()) != file {
         return Err(format!(
             "another job uses {name}; check `systemctl --user cat {name}`"
         ));
@@ -177,11 +189,6 @@ fn linux_job(
     let enabled = || run("systemctl", &["--user", "is-enabled", &name]).is_ok();
     let new = !file.try_exists().map_err(|e| e.to_string())?;
     if new {
-        // A machine with no user manager can still run detached, and `down` must work there.
-        run(
-            "systemctl",
-            &["--user", "show", "--property=Version", "--value"],
-        )?;
         check_available(run, &name, &file)?;
         write_job(&file, &text, None, false)?;
     } else if fs::read_to_string(&file).map_err(|e| e.to_string())? != text {
