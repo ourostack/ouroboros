@@ -1,5 +1,6 @@
 //! Where saved material came from. A source is evidence, never permission. Keep it out of
-//! searchable text and tool results; the ordinary Arc snapshot carries it beside its record.
+//! searchable text and tool results (`arc_query` leaves these rows out); the ordinary Arc snapshot
+//! carries it beside its record.
 //!
 //! Beside, because a build from before sources reads a record into a type without them and writes
 //! it back without them. A record of a kind it doesn't know it keeps, exports and imports whole.
@@ -23,8 +24,6 @@ pub(crate) const SOURCES: &str = "record_sources";
 pub enum Place {
     /// A conversation, by its session. One in a terminal is on [`Source::machine`] alone.
     Chat(String),
-    /// Work known to have started outside a chat.
-    Outside,
     /// No reliable evidence, including a missing handoff.
     #[default]
     Unknown,
@@ -62,9 +61,7 @@ impl Source {
     /// A direct session, before any forwarding. A scheduled session needs its saved parent.
     pub fn session(session: &str, at_ms: Option<u64>) -> Self {
         let place = match session.split_once(':').map_or(session, |(kind, _)| kind) {
-            // The built-in one. Any other habit may have been asked for in a chat, and nothing
-            // says which.
-            _ if session == "habit:heartbeat" => Place::Outside,
+            // A habit may have been asked for in a chat, and nothing says which.
             "scheduled" | "habit" => Place::Unknown,
             _ if session.trim().is_empty() => Place::Unknown,
             _ => Place::Chat(session.into()),
@@ -153,7 +150,8 @@ impl Tx<'_> {
             return self.saved_source(KIND_SCHEDULED_TASKS, id);
         }
         let mut source = Source::session(session, at_ms);
-        source.machine = remembered(self)?;
+        // Not knowing it is no reason to refuse what is being saved.
+        source.machine = remembered(self).ok().flatten();
         Ok(source)
     }
 }

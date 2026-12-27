@@ -2,6 +2,7 @@
 //! `flight_events` retention compaction + `VACUUM`.
 
 use crate::error::{ArcError, Result};
+use crate::places::SOURCES;
 use crate::schema;
 use crate::store::{ArcStore, OpenPhase};
 use crate::util::{day_from_ms, to_i64};
@@ -508,6 +509,24 @@ fn execute_readonly_stmt(
     })
 }
 
+/// What a query sees of `table`: all of it, but for where records came from ([`crate::places`]).
+fn shown(table: &str) -> String {
+    match table {
+        "arc_records" => format!("main.{table} WHERE kind <> '{SOURCES}'"),
+        _ => format!("main.{table}"),
+    }
+}
+
+/// `sql` with `main.arc_records` as plain `arc_records`, for which a query gets a view.
+fn unqualified(sql: &str) -> String {
+    const MAIN: &str = "main.";
+    let mut sql = sql.to_string();
+    while let Some(at) = sql.to_ascii_lowercase().find("main.arc_records") {
+        sql.replace_range(at..at + MAIN.len(), "");
+    }
+    sql
+}
+
 /// For one query: each table, as the query writes it, with the names it was given and their SQL.
 type Given = BTreeMap<String, BTreeMap<String, String>>;
 
@@ -528,6 +547,17 @@ fn execute_by_name(
         .collect();
     let mut given = Given::new();
     let mut read_as = BTreeMap::new();
+    let unqualified = unqualified(sql);
+    let mut sql = sql;
+    let pragma = |sql: &str| {
+        sql.get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case("pragma"))
+    };
+    if tables.contains_key("arc_records") && !pragma(sql) {
+        sql = &unqualified;
+        given.insert("arc_records".into(), BTreeMap::new());
+        name_tables(conn, &given, &tables)?;
+    }
     loop {
         let ran = execute_readonly_stmt(conn, sql, bind.to_vec(), opts, parse_json_cols, &given);
         let msg = match ran {
@@ -580,19 +610,29 @@ fn execute_by_name(
                 detail: format!("{msg}. {}", there.join(". ")),
             });
         }
-        for (said, names) in &given {
-            let names: String = (names.iter())
-                .map(|(name, sql)| format!(", {sql} AS \"{name}\""))
-                .collect();
-            // A view on this connection alone, in memory. The file itself is open read-only, and
-            // `query_only`, which would refuse the view too, is back on before the query runs.
-            conn.execute_batch(&format!(
-                "PRAGMA query_only = OFF; DROP VIEW IF EXISTS temp.{said}; \
-                 CREATE TEMP VIEW {said} AS SELECT *{names} FROM main.{}; PRAGMA query_only = ON;",
-                tables[said]
-            ))?;
-        }
+        name_tables(conn, &given, &tables)?;
     }
+}
+
+/// Gives each table in `given` its names, for the statement that uses them.
+fn name_tables(
+    conn: &Connection,
+    given: &Given,
+    tables: &BTreeMap<String, &'static str>,
+) -> Result<()> {
+    for (said, names) in given {
+        let names: String = (names.iter())
+            .map(|(name, sql)| format!(", {sql} AS \"{name}\""))
+            .collect();
+        // A view on this connection alone, in memory. The file itself is open read-only, and
+        // `query_only`, which would refuse the view too, is back on before the query runs.
+        conn.execute_batch(&format!(
+            "PRAGMA query_only = OFF; DROP VIEW IF EXISTS temp.{said}; \
+             CREATE TEMP VIEW {said} AS SELECT *{names} FROM {}; PRAGMA query_only = ON;",
+            shown(tables[said])
+        ))?;
+    }
+    Ok(())
 }
 
 /// Where a name a table doesn't have was found.
@@ -647,7 +687,7 @@ fn find_name(conn: &Connection, table: &str, name: &str) -> Result<Option<Found>
         rows,
     }) = same
     {
-        let all = conn.query_row(&format!("SELECT count(*) FROM main.{table}"), [], |r| {
+        let all = conn.query_row(&format!("SELECT count(*) FROM {}", shown(table)), [], |r| {
             r.get(0)
         })?;
         return Ok(Some(Found {
@@ -687,9 +727,10 @@ fn fields(conn: &Connection, table: &str) -> Result<Vec<Field>> {
             continue;
         }
         let mut stmt = conn.prepare(&format!(
-            "SELECT key, count(*) FROM main.{table}, json_each({document}) \
+            "SELECT key, count(*) FROM (SELECT * FROM {}), json_each({document}) \
              WHERE json_type({document}) = 'object' AND key NOT GLOB '*[^A-Za-z0-9_]*' \
-             GROUP BY key ORDER BY count(*) DESC, key"
+             GROUP BY key ORDER BY count(*) DESC, key",
+            shown(table)
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok(Field {
@@ -821,9 +862,11 @@ pub fn inspect_db_stats(db_path: &Path) -> Result<DbStats> {
     if exists {
         let conn = open_readonly_connection(db_path)?;
         for &table in QUERYABLE_TABLES {
-            if let Ok(count) = conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
-                r.get::<_, i64>(0)
-            }) {
+            if let Ok(count) =
+                conn.query_row(&format!("SELECT COUNT(*) FROM {}", shown(table)), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            {
                 tables.insert(table.to_string(), u64::try_from(count).unwrap_or(0));
             }
         }

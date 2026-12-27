@@ -565,6 +565,32 @@ fn a_job_handed_off_keeps_its_place() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_reminder_and_a_watch_set_in_a_chat_say_so_privately() {
+    let w = World::new();
+    let a = w.start("mini");
+    let remind = json!({"title": "Oven", "prompt": "Look at it", "in_minutes": 90});
+    let watch = json!({"command": "sleep 1", "wake_on": "exit", "prompt": "It is done."});
+    let remind = tool_on(&a, "schedule_task", remind).unwrap();
+    let watch = tool_on(&a, "shell", watch).unwrap();
+    let id = watch["watch_id"].clone();
+    for (kind, id) in [
+        ("scheduled_tasks", &remind["task"]["id"]),
+        ("scheduled_tasks", &id),
+        ("job_monitors", &id),
+    ] {
+        let source = a.store.record_source(kind, id.as_str().unwrap()).unwrap();
+        assert_eq!(source.place, ouro_arc::Place::Chat("cli".into()), "{kind}");
+        assert_eq!(source.machine.as_deref(), Some("mini"));
+        assert!(source.at_ms.is_some());
+    }
+    let list = tool_on(&a, "list_scheduled_tasks", json!({})).unwrap();
+    for shown in [remind, watch, list] {
+        assert!(!shown.to_string().contains("said_by"), "{shown}");
+    }
+}
+
 #[test]
 fn copies_started_together_run_each_habit_and_task_once() {
     let w = World::new();

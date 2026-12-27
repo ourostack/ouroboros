@@ -1,7 +1,7 @@
 use crate::common::{bundle, store_in};
 use ouro_arc::{
-    ArcError, ArcStore, KIND_OBLIGATIONS_INNER, KIND_SCHEDULED_TASKS, Lane, Place, Source,
-    TYPED_KINDS, bundle_db_path,
+    ArcError, ArcStore, KIND_OBLIGATIONS_INNER, KIND_SCHEDULED_TASKS, Lane, Place, QueryOptions,
+    Source, TYPED_KINDS, TableLookupFilter, bundle_db_path,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,6 @@ fn what_a_session_saves_belongs_to_it_and_a_run_to_its_tasks_place() {
     for chat in ["teams:room#thread", "mcp:tool", "cli", "film-look"] {
         assert_eq!(place(chat), Place::Chat(chat.into()));
     }
-    assert_eq!(place("habit:heartbeat"), Place::Outside);
     assert_eq!(place("habit:asked-for-somewhere"), Place::Unknown);
     assert_eq!(place(""), Place::Unknown);
     let from = store.source_for_session("teams:room", Some(9)).unwrap();
@@ -114,6 +113,64 @@ fn an_older_copy_can_learn_the_first_place_but_cannot_replace_it() {
         .unwrap();
     store.create_scheduled_task_from(&task, &original).unwrap();
     assert_eq!(kept(), original);
+}
+
+#[test]
+fn another_task_under_a_reused_id_does_not_get_the_old_ones_place() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let task = store.wake_task("one".into(), "task".into(), "pack".into(), "friend", 1);
+    store.create_scheduled_task(&task).unwrap();
+    let mut other = task.clone();
+    other.created_at_ms = Some(2);
+    let source = json!(Source::session("teams:other", Some(2)));
+    store.learn_task_source(&other, &source).unwrap();
+    other.created_at_ms = task.created_at_ms;
+    other.created_by_session = Some("teams:other".into());
+    store.learn_task_source(&other, &source).unwrap();
+    let kept = store.record_source(KIND_SCHEDULED_TASKS, "one").unwrap();
+    assert_eq!(kept, Source::default());
+}
+
+#[test]
+fn no_query_or_count_shows_where_a_record_came_from() {
+    let b = bundle();
+    let store = store_in(b.path());
+    store
+        .put_record("subagents", "s1", &json!({"id": "s1"}))
+        .unwrap();
+    let asked = |sql: &str| store.query_readonly(sql, QueryOptions::default());
+    let looked = || {
+        store
+            .query_table_readonly(
+                "records",
+                &TableLookupFilter::default(),
+                QueryOptions::default(),
+            )
+            .unwrap()
+    };
+    let queries = [
+        "SELECT * FROM arc_records",
+        "SELECT * FROM records",
+        "SELECT kind, count(*) FROM main.arc_records GROUP BY kind",
+        "WITH r AS (SELECT * FROM Main.Arc_Records) SELECT rowid, id FROM arc_records",
+        "SELECT id, state FROM arc_records WHERE body->>'id' = 's1'",
+        "PRAGMA table_info(arc_records)",
+    ];
+    let before = queries.map(|sql| format!("{:?}", asked(sql)));
+    let (rows, counts) = (looked(), store.db_stats().unwrap().tables);
+    let task = store.wake_task("one".into(), "task".into(), "pack".into(), "friend", 1);
+    let source = Source::session("teams:secret-room", Some(1));
+    store.create_scheduled_task_from(&task, &source).unwrap();
+    for (sql, before) in queries.iter().zip(before) {
+        assert_eq!(format!("{:?}", asked(sql)), before, "{sql}");
+    }
+    assert_eq!(looked().rows, rows.rows);
+    let after = store.db_stats().unwrap().tables;
+    assert_eq!(after["arc_records"], counts["arc_records"]);
+    // Nor does the help for a mistaken query.
+    let help = asked("SELECT nonsense FROM arc_records").unwrap_err();
+    assert!(!help.to_string().contains("said_by"), "{help}");
 }
 
 #[test]
