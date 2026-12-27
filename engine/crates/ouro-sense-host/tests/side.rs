@@ -209,7 +209,7 @@ fn a_rest_that_says_listening_keeps_the_side_strand_away() {
 }
 
 #[test]
-fn there_is_one_side_strand_per_chat() {
+fn there_is_one_side_strand_per_destination() {
     let gate = Arc::new(Gate::default());
     let busy = gate.clone();
     let chat = Chat::new(typing(), true, move |_, _| {
@@ -460,6 +460,56 @@ fn a_word_in_one_thread_leaves_the_other_waiting_on_its_own_clock() {
         chat.rec.outbound.lock().unwrap()[1].in_reply_to.as_deref(),
         Some("m1")
     );
+    chat.end(&gate);
+}
+
+#[test]
+fn a_reply_to_an_earlier_message_in_the_thread_still_counts() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.in_chat("m1", Some("van"), "can you check the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the first side turn", || ended(&chat.rig) == ["said"]);
+    chat.pass(1);
+    chat.in_chat("m2", Some("van"), "what time does it come?");
+    chat.pass(1);
+    chat.rig
+        .host
+        .send_proactive_with_attachments("chat", "c1", Some("m1"), "At two.", &[], "w1")
+        .unwrap();
+    chat.pass(30);
+    assert_eq!(chat.asked().len(), 1);
+    assert_eq!(chat.rec.texts(), ["side: 1", "At two."]);
+    chat.end(&gate);
+}
+
+#[test]
+fn a_busy_reply_in_flight_when_the_side_starts_can_still_overtake_it() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.in_chat("m1", Some("van"), "when is the van?");
+    gate.wait_reached(1);
+    chat.pass(29);
+    let sending = Arc::new(Gate::default());
+    let held = sending.clone();
+    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    let host = chat.rig.host.clone();
+    let reply = std::thread::spawn(move || {
+        host.send_proactive_with_attachments("chat", "c1", Some("van"), "At two.", &[], "w1")
+    });
+    sending.wait_reached(1);
+    chat.pass(1);
+    chat.beside.wait_reached(1);
+    sending.release();
+    reply.join().unwrap().unwrap();
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["overtaken"]);
+    assert_eq!(chat.rec.texts(), ["At two."]);
     chat.end(&gate);
 }
 

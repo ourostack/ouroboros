@@ -1170,6 +1170,84 @@ fn a_side_turn_is_briefed_at_its_own_trust() {
     }
 }
 
+#[test]
+fn side_answers_during_a_lookup_reach_only_their_own_threads() {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let model = ScriptedModel::new(Box::new(|req, call| {
+        let invoke = |name: &str, input| {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        };
+        if call == 0 {
+            return Ok(invoke("lookup", json!({})));
+        }
+        let brief = req
+            .messages
+            .iter()
+            .map(own_words)
+            .find(|text| text.contains(ouro_sense_host::host::BRIEF));
+        let Some(brief) = brief else {
+            return Ok(says("NO_REPLY"));
+        };
+        if brief.contains("where are the photos?") {
+            return Ok(says("In the album."));
+        }
+        // The model tries the main chat first. That would lose the thread's answer.
+        if req.messages.last().is_some_and(|m| own_words(m) == brief) {
+            return Ok(invoke(
+                "send_message",
+                json!({
+                    "sense": "imessage", "conversation_id": SAM_CHAT, "text": "Wrong place."
+                }),
+            ));
+        }
+        Ok(says("At two."))
+    }));
+    let w = SenseWorld::with(Arc::new(model), clock.clone());
+    w.sam_writes("busy", "look up the train");
+    w.gate.wait_reached(1);
+    clock.advance(1_000);
+    w.host
+        .send_proactive("imessage", SAM_CHAT, "Looking now.", "w1")
+        .unwrap();
+    clock.advance(1_000);
+    for (id, thread, text) in [
+        ("m1", "van", "when is the van?"),
+        ("m2", "photos", "where are the photos?"),
+    ] {
+        w.plugin()
+            .send_inbound(&InboundParams {
+                idempotency_key: id.into(),
+                transport: "imessage".into(),
+                conversation_id: SAM_CHAT.into(),
+                thread_id: Some(thread.into()),
+                sender_external_id: SAM_PHONE.into(),
+                sent_at: 0,
+                content_blocks: vec![ouro_sense_sdk::ContentBlock::Text { text: text.into() }],
+                attachments: vec![],
+                transport_meta: json!({"message_id": id}),
+            })
+            .unwrap();
+    }
+    clock.advance(30_000);
+    wait_for("both side answers", || {
+        events(&w.daemon, "sense_host", "side_turn").len() == 2
+    });
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let store = w.daemon.arc_store().unwrap();
+    for (id, text) in [("m1", "At two."), ("m2", "In the album.")] {
+        let key = format!("side:imessage:imessage:{id}");
+        let (_, sent) = store.get_side_effect_and_payload(&key).unwrap();
+        let payload = sent.unwrap().payload;
+        assert_eq!(payload["in_reply_to"], id);
+        assert_eq!(payload["text"], text);
+    }
+    assert_eq!(w.outbox.sent().len(), 3);
+}
+
 /// Sam's chat, busy with a lookup when he asks for a booking, which its side turn makes before it
 /// takes `then`. The chat's own turns book whatever they are asked to, unless they are told of a
 /// booking.

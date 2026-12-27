@@ -125,29 +125,17 @@ struct Due {
     since_ms: u64,
     transport: String,
     conversation: String,
-    targets: String,
 }
 
 impl Due {
     fn new(thread: &Option<String>, waiting: &[(u64, Job)]) -> Self {
         let (since_ms, first) = &waiting[0];
-        let mut targets = vec![thread.clone()];
-        if thread.is_some() {
-            targets.extend(waiting.iter().filter_map(|(_, job)| {
-                job.params
-                    .transport_meta
-                    .get("message_id")
-                    .and_then(id_text)
-                    .map(Some)
-            }));
-        }
         Self {
             thread: thread.clone(),
             first_key: first.key.clone(),
             since_ms: *since_ms,
             transport: first.params.transport.clone(),
             conversation: first.params.conversation_id.clone(),
-            targets: json!(targets).to_string(),
         }
     }
 }
@@ -368,22 +356,38 @@ impl Host {
     }
 
     /// When something last reached this destination, not just somewhere in its conversation.
-    fn reached(&self, due: &Due, since_ms: u64) -> Option<u64> {
-        let sql = "SELECT json_object('at', max(j.resolved_at_ms)) FROM side_effect_journal j
+    fn reached(&self, due: &Due) -> Option<u64> {
+        let sql = "SELECT json_group_array(json_object('at', j.resolved_at_ms,
+                   'target', json_extract(p.payload, '$.in_reply_to'))) FROM side_effect_journal j
                    JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
                    WHERE j.action = ?1 AND j.attempted_at_ms >= CAST(?2 AS INTEGER)
                    AND j.receipt IS NOT NULL AND json_extract(p.payload, '$.transport') = ?3
-                   AND json_extract(p.payload, '$.conversation_id') = ?4
-                   AND EXISTS (SELECT 1 FROM json_each(?5)
-                               WHERE value IS json_extract(p.payload, '$.in_reply_to'))";
+                   AND json_extract(p.payload, '$.conversation_id') = ?4";
         let bind = [
             method::OUTBOUND,
-            &since_ms.to_string(),
+            &due.since_ms.to_string(),
             &due.transport,
             &due.conversation,
-            &due.targets,
         ];
-        self.recall_payload(sql, &bind)?["at"].as_u64()
+        let sent = self.recall_payload(sql, &bind)?;
+        sent.as_array()?
+            .iter()
+            .filter_map(|word| {
+                let reaches = match (due.thread.as_deref(), word["target"].as_str()) {
+                    (None, None) => true,
+                    (Some(root), Some(id)) => {
+                        id == root
+                            || self
+                                .recall_inbound(&[&due.transport, &due.conversation, id])
+                                .and_then(|p| reply_target(&p))
+                                .as_deref()
+                                == Some(root)
+                    }
+                    _ => false,
+                };
+                word["at"].as_u64().filter(|_| reaches)
+            })
+            .max()
     }
 
     fn look_beside(&self, ck: &str) {
@@ -414,7 +418,7 @@ impl Host {
         if !lock(&self.inner.active_keys).insert(key.clone()) {
             return;
         }
-        let reached = self.reached(&due, due.since_ms);
+        let reached = self.reached(&due);
         let errand = self.on_conv(ck, |conv| {
             if let Some(at) = reached {
                 conv.unheard.heard(&due.thread, at);
@@ -438,7 +442,7 @@ impl Host {
 
     /// Runs `errand` in the session `side` and sends what it says. Returns how that went.
     fn run_beside(&self, side: &str, errand: &Errand) -> &'static str {
-        let (first, began) = (&errand.jobs[0], self.now());
+        let first = &errand.jobs[0];
         let p = &first.params;
         let Some(binding) = self.inner.config.binding(&first.sense_id) else {
             return "no sense";
@@ -481,8 +485,8 @@ impl Host {
             TurnReply::Silent => return "said nothing",
             _ => return "failed",
         };
-        // The busy turn had these too, and has spoken: a second answer would only repeat it.
-        if !errand.takes() && self.reached(&errand.due, began).is_some() {
+        // Include a send already in flight when we started whose receipt only just arrived.
+        if !errand.takes() && self.reached(&errand.due).is_some() {
             return "overtaken";
         }
         let handed = Handed {
@@ -651,7 +655,8 @@ impl Host {
         let mut brief = format!(
             "{BRIEF} Your turn in this chat has been busy for {}, and \
              last moved {} ago, so they have heard nothing since they wrote. Write one short \
-             message that is true now. Your final text goes straight to them, and that turn is \
+             message about only the messages under 'They wrote'. Your final text goes straight \
+             to the place they wrote, and that turn is \
              told what you said. {may} If nothing true would help them, reply {SILENT_REPLY}.]\n",
             minutes(errand.ran_ms),
             minutes(errand.still_ms),

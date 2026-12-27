@@ -4616,19 +4616,24 @@ impl Host {
                 text,
             });
         }
+        let inbound = self.recall_inbound(&bind)?;
+        let text = describe_heard(&inbound)?;
+        Some(Quote {
+            author: QuoteAuthor::Sender(inbound.sender_external_id),
+            text,
+        })
+    }
+
+    /// An earlier message in this transport and conversation, by its platform id.
+    fn recall_inbound(&self, bind: &[&str; 3]) -> Option<InboundParams> {
         let heard = "SELECT payload FROM inbound_journal WHERE transport = ?1 \
              AND json_extract(payload, '$.params.conversation_id') = ?2 \
              AND (json_extract(payload, '$.params.transport_meta.message_guid') = ?3 \
              OR CAST(json_extract(payload, '$.params.transport_meta.message_id') AS TEXT) = ?3) \
              AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL \
              ORDER BY seq DESC LIMIT 1";
-        let payload = self.recall_payload(heard, &bind)?;
-        let inbound: InboundParams = serde_json::from_value(payload.get("params")?.clone()).ok()?;
-        let text = describe_heard(&inbound)?;
-        Some(Quote {
-            author: QuoteAuthor::Sender(inbound.sender_external_id),
-            text,
-        })
+        let payload = self.recall_payload(heard, bind)?;
+        serde_json::from_value(payload.get("params")?.clone()).ok()
     }
 
     /// The payload a one-row lookup in the journals finds.
