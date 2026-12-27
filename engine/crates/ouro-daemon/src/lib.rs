@@ -1001,8 +1001,9 @@ pub struct Daemon {
     serves: AtomicBool,
     /// Cancelled once the daemon starts to stop, so a turn waiting to start ends its wait.
     stopping: CancelToken,
-    /// How often each sense was restarted for being silent, and when it last was.
-    silent_restarts: Mutex<HashMap<String, (u32, u64)>>,
+    /// How often each sense was restarted for being silent, when it last was, and whether the agent
+    /// was told.
+    silent_restarts: Mutex<HashMap<String, (u32, u64, bool)>>,
     /// Whether stderr is a log ([`Self::log_provider_events`]).
     logs_providers: AtomicBool,
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
