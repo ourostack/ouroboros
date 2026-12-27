@@ -4114,6 +4114,29 @@ function assertFreeformVaultItemWritable(itemName: string): void {
   if (reservedMessage) throw new Error(reservedMessage)
 }
 
+function ordinaryItemPath(item: string): boolean {
+  return !freeformVaultItemReservedMessage(item)
+    && !/^(?:runtime|user-profile|ops\/bitwarden)(?:\/|$)/.test(item)
+    && !item.split("/").some(part => !part || part === "." || part === "..")
+}
+
+function vaultItemPipeline({ agent, item, secretField }: { agent: string; item: string; secretField?: string }): string {
+  const field = secretField ? ` --secret-field ${shellArg(secretField)}` : ""
+  return `ouro vault item get --agent ${shellArg(agent)} --item ${shellArg(item)}${field} | your-command`
+}
+
+async function ownsVaultItem(agent: string, deps: OuroCliDeps): Promise<boolean> {
+  if (agent === "SerpentGuide" || (deps.whoamiInfo && runtimeContextAgentName(deps) !== agent)) return false
+  const root = agentBundleRoot(agent, deps)
+  const friends = path.join(root, "friends")
+  // A read must not create a bundle, link a caller or raise their trust.
+  if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory() || !fs.lstatSync(friends, { throwIfNoEntry: false })?.isDirectory()) return false
+  const owner = machineOwnerUsername()
+  const records = await new FileFriendStore(friends).listAll()
+  const matches = records.filter(record => record.externalIds.some(id => isLocalMachineOwnerIdentity(id.provider, id.externalId, owner)))
+  return matches.length === 1 && matches[0]!.trustLevel === "family" && matches[0]!.kind !== "agent" && matches[0]!.admissionState !== "revoked"
+}
+
 function porkbunAccountForCompatibility(command: Extract<ResolvedOuroCliCommand, { kind: "vault.item.set" | "vault.item.status" }>): string | undefined {
   if (command.compatibilityAlias !== PORKBUN_OPS_COMPATIBILITY_ALIAS) return undefined
   return normalizePorkbunOpsAccount(porkbunOpsAccountFromItemName(command.item))
@@ -4396,6 +4419,50 @@ async function executeVaultItemSet(
   return message
 }
 
+async function executeVaultItemGet(
+  command: Extract<VaultCliCommand, { kind: "vault.item.get" }>,
+  deps: OuroCliDeps,
+): Promise<string> {
+  const { agent, item, secretField } = command
+  if (deps.isTTY || !deps.writePipe) {
+    throw Object.assign(new Error(`A vault value goes only to a pipe, never to a terminal or file. Run: ${vaultItemPipeline(command)}`), { code: "private-protocol-required" })
+  }
+  if (!ordinaryItemPath(item) || !(await ownsVaultItem(agent, deps).catch(() => false))) {
+    throw Object.assign(new Error("Only the linked local owner can pipe an ordinary item from this agent's vault. Check the agent and path with ouro vault item list."), { code: "vault-item-denied" })
+  }
+
+  // Neither a vault exception nor a JSON parser's excerpt can safely go to stderr or the event log.
+  let record: unknown
+  try {
+    const store = getCredentialStore(agent)
+    const meta = await store.get(item)
+    if (meta?.domain === item) record = JSON.parse(await store.getRawSecret(item, "password"))
+  } catch {
+    throw Object.assign(new Error(`Couldn't read the ordinary item. Check access with ouro vault status --agent ${shellArg(agent)}.`), { code: "vault-read-failed" })
+  }
+  if (record === undefined) {
+    throw Object.assign(new Error(`Item not found. Check the path with ouro vault item list --agent ${shellArg(agent)}.`), { code: "vault-item-missing" })
+  }
+  if (!isPlainRecord(record) || record.schemaVersion !== 1 || !isPlainRecord(record.secretFields)) {
+    throw Object.assign(new Error("Not an ordinary item saved by ouro vault item set. Check its path with ouro vault item list."), { code: "vault-read-failed" })
+  }
+  const fields = Object.entries(record.secretFields)
+  const selected = secretField ? fields.find(([name]) => name === secretField) : fields.length === 1 ? fields[0] : undefined
+  if (!selected) {
+    throw Object.assign(new Error("Choose one saved secret field with --secret-field <name>. See ouro vault item get --help."), { code: "vault-item-field" })
+  }
+  const value = selected[1]
+  if (typeof value !== "string" || !value.trim()) {
+    throw Object.assign(new Error("Invalid secret field. Check the item saved with ouro vault item set."), { code: "vault-read-failed" })
+  }
+  try {
+    await deps.writePipe(value)
+  } catch {
+    throw Object.assign(new Error("Couldn't write the value to the pipe. Check the receiving command before retrying."), { code: "vault-pipe-failed" })
+  }
+  return ""
+}
+
 async function executeVaultItemStatus(
   command: Extract<ResolvedOuroCliCommand, { kind: "vault.item.status" }>,
   deps: OuroCliDeps,
@@ -4417,6 +4484,9 @@ async function executeVaultItemStatus(
   if (meta?.username) lines.push(account ? `account: ${meta.username}` : `username: ${meta.username}`)
   if (meta?.notes) lines.push("notes: present")
   lines.push("secret values were not printed")
+  if (meta && !command.compatibilityAlias && ordinaryItemPath(command.item)) {
+    lines.push(`To pipe one value: ${vaultItemPipeline(command)}`, "For multiple fields, add --secret-field <name> before the pipe.")
+  }
   const message = lines.join("\n")
   deps.writeStdout(message)
   return message
@@ -10262,6 +10332,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   if (command.kind === "vault.item.status") {
     return executeVaultItemStatus(command, deps)
+  }
+
+  if (command.kind === "vault.item.get") {
+    return executeVaultItemGet(command, deps)
   }
 
   if (command.kind === "vault.item.list") {

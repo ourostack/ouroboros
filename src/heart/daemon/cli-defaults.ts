@@ -7,6 +7,7 @@
 
 import { execFileSync, spawn, execSync } from "child_process"
 import * as fs from "fs"
+import { Socket } from "node:net"
 import * as os from "os"
 import * as path from "path"
 import { getAgentBundlesRoot, getAgentRoot, getRepoRoot, PROVIDER_CREDENTIALS, type AgentProvider } from "../identity"
@@ -160,6 +161,19 @@ export async function defaultStartDaemonForFrontend(
 
 function defaultWriteStdout(text: string): void {
   process.stdout.write(text.endsWith("\n") ? text : `${text}\n`)
+}
+
+export function stdoutPipeWriter(stdout: NodeJS.WritableStream & { isTTY?: boolean }): OuroCliDeps["writePipe"] {
+  if (stdout.isTTY || !(stdout instanceof Socket)) return undefined
+  return text => new Promise((resolve, reject) => {
+    stdout.once("error", reject)
+    stdout.write(text, error => {
+      // A failed write also emits 'error' after this callback.
+      if (error) return reject(error)
+      stdout.off("error", reject)
+      resolve()
+    })
+  })
 }
 
 /* v8 ignore start -- thin terminal adapter around process stdout @preserve */
@@ -929,6 +943,7 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       process.exitCode = Math.max(current, code)
     },
     writeRaw: defaultWriteRaw,
+    writePipe: stdoutPipeWriter(process.stdout),
     isTTY: process.stdout.isTTY === true,
     checkSocketAlive: checkDaemonSocketAlive,
     cleanupStaleSocket: defaultCleanupStaleSocket,

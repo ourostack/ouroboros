@@ -694,9 +694,8 @@ function opaqueAnsiShellAtoms(command: string): AnsiShellAtom[] {
   return atoms
 }
 
-function shellContainsAmbiguousAnsiMailCacheSync(command: string): boolean {
+function shellContainsAmbiguousAnsiCommand(command: string, expected: readonly string[]): boolean {
   if (!command.includes("$'")) return false
-  const expected = ["ouro", "mail", "sync-cache"]
   let states = new Set(["0:0"])
 
   const crossTokenBoundary = (current: ReadonlySet<string>): { matched: boolean; states: Set<string> } => {
@@ -839,15 +838,18 @@ function shellAssignmentPosition(command: string, index: number): boolean {
   return previous < 0 || /[;&|()\n]/.test(command[previous]!)
 }
 
-function parseShellWords(value: string): string[] | undefined {
+function literalShellTokens(value: string) {
   if (hasUnescapedShellSubstitution(value) || /(^|[^\\])\$(?!['"])/.test(value)) return undefined
   try {
-    const entries = parseShell(value)
-    if (entries.some((entry) => typeof entry !== "string")) return undefined
-    return entries as string[]
+    return parseShell(value)
   } catch {
     return undefined
   }
+}
+
+function parseShellWords(value: string): string[] | undefined {
+  const entries = literalShellTokens(value)
+  return entries?.every(entry => typeof entry === "string") ? entries : undefined
 }
 
 function shellAssignmentPersists(command: string, endIndex: number): boolean {
@@ -1319,14 +1321,25 @@ function shellCommandsContainMailCacheSync(
   return false
 }
 
-function shellContainsMailCacheSync(command: string): boolean {
-  const executableCommand = executableShellView(command)
-  if (shellContainsAmbiguousAnsiMailCacheSync(executableCommand)) return true
-  return shellCommandsContainMailCacheSync(executableCommand)
-}
-
-function mailCacheSyncShellGuardrail(toolName: string, args: Record<string, string>, context: GuardContext): GuardResult {
-  if (toolName !== "shell" || !shellContainsMailCacheSync(args.command ?? "")) return allow
+function privateCommandGuardrail(toolName: string, args: Record<string, string>, context: GuardContext): GuardResult {
+  if (toolName !== "shell") return allow
+  const command = args.command ?? ""
+  const executable = executableShellView(command)
+  // The shell captures stdout for the conversation. Its capture pipe is not a recipient for a vault value.
+  if (/\bvault\s+item\s+get\b/.test(executable.replace(/['"\\]/g, "")) || shellContainsAmbiguousAnsiCommand(executable, ["ouro", "vault", "item", "get"])) {
+    const words = literalShellTokens(normalizeShellNewlines(command)) ?? []
+    if (words[0] === "ouro" && words.every(word => typeof word === "string") && (words[1] === "help" || words.includes("--help") || words.includes("-h"))) return allow
+    if (context.trustLevel !== "family" || !context.agentRoot) return deny("piping a vault item requires family trust in the owning agent's chat.")
+    const pipe = words.findIndex(word => typeof word !== "string" && "op" in word && word.op === "|")
+    const owner = words.indexOf("--agent")
+    const agent = path.basename(context.agentRoot, ".ouro")
+    if (pipe < 0 || pipe === words.length - 1 || owner < 0 || owner >= pipe || words[owner + 1] !== agent
+      || words.some((word, index) => index !== pipe && typeof word !== "string")
+      || words.slice(0, 4).join(" ") !== "ouro vault item get" || words.slice(pipe + 1).join(" ").includes("vault item get")) {
+      return deny("pipe only your own vault item directly to its consuming command: ouro vault item get --agent <your-name> --item <path> | your-command.")
+    }
+  }
+  if (!shellContainsAmbiguousAnsiCommand(executable, ["ouro", "mail", "sync-cache"]) && !shellCommandsContainMailCacheSync(executable)) return allow
   if (context.trustLevel === undefined || context.trustLevel === "family") return allow
   return deny("hosted mail cache convergence requires family trust.")
 }
@@ -1386,8 +1399,8 @@ function checkTrustLevelGuardrails(toolName: string, args: Record<string, string
   if (toolName === "shell" && (args.command ?? "").includes("shared-login") && context.trustLevel !== "family") {
     return deny("logins people share with the agent require family trust.")
   }
-  const cacheSyncResult = mailCacheSyncShellGuardrail(toolName, args, context)
-  if (!cacheSyncResult.allowed) return cacheSyncResult
+  const privateCommand = privateCommandGuardrail(toolName, args, context)
+  if (!privateCommand.allowed) return privateCommand
 
   const mailResult = mailTrustGuardrail(toolName, context)
   if (!mailResult.allowed) return mailResult

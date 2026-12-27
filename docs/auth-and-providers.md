@@ -301,8 +301,11 @@ Use freeform vault items when an agent or human needs to store a credential or s
 ouro vault item set --agent <agent> --item <path> --secret-field <name> [--public-field <key=value>] [--note <text>]
 ouro vault item set --agent <agent> --item <path> --template porkbun-api
 ouro vault item status --agent <agent> --item <path>
+ouro vault item get --agent <agent> --item <path> [--secret-field <name>] | your-command
 ouro vault item list --agent <agent> [--prefix <path-prefix>]
 ```
+
+`status` checks metadata only. To use a value saved with `item set`, pipe `item get` directly to a trusted command that reads stdin without displaying or recording it. The linked local owner needs access to that agent's unlocked vault. With one secret, omit `--secret-field`; with several, name exactly one. Only its saved UTF-8 bytes go to the pipe, with no added newline. Terminals, regular files and managed records are refused.
 
 Templates are convenience only. A template may shape hidden prompts and field names, but it does not create a new credential species. `--template porkbun-api` stores an ordinary vault item with hidden `apiKey` and `secretApiKey` fields.
 
@@ -726,6 +729,7 @@ ouro vault config status --agent <agent> [--scope agent|machine|all]
 ouro vault item set --agent <agent> --item <path> --secret-field <field> [--public-field <key=value>] [--note <text>]
 ouro vault item set --agent <agent> --item <path> --template porkbun-api
 ouro vault item status --agent <agent> --item <path>
+ouro vault item get --agent <agent> --item <path> [--secret-field <name>] | your-command
 ouro vault item list --agent <agent> [--prefix <path-prefix>]
 ouro vault ops porkbun set --agent <agent> --account <account>
 ouro vault ops porkbun status --agent <agent> [--account <account>]

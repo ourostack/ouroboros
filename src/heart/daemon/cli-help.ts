@@ -362,7 +362,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     description: "Create, replace, recover, unlock, inspect, and populate the agent credential vault",
     usage: "ouro vault <create|replace|recover|unlock|escrow|status|config|item|ops> [--agent <name>]",
     example: "ouro vault status",
-    subcommands: ["create", "replace", "recover", "unlock", "escrow", "status", "config set", "config status", "vault copies-key", "vault share", "vault shared-login", "vault provider-credential", "vault a2a-key", "vault item set", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
+    subcommands: ["create", "replace", "recover", "unlock", "escrow", "status", "config set", "config status", "vault copies-key", "vault share", "vault shared-login", "vault provider-credential", "vault a2a-key", "vault item set", "vault item get", "vault item status", "vault item list", "vault ops porkbun set", "vault ops porkbun status"],
   },
   thoughts: {
     category: "Internal",
@@ -898,6 +898,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Store an ordinary vault item / credential with no assumed use. Prompts for hidden secret fields, stores optional public fields and notes, and secret values are not printed. For a website login, name the secret password and add --public-field url=<site> and --public-field username=<name>, so a shared copy fills in on that site.",
     usage: "ouro vault item set [--agent <name>] --item <path> (--secret-field <name>...|--template <template>) [--public-field <key=value>] [--note <text>]",
     example: "ouro vault item set --agent <agent> --item ops/porkbun/you@example.com --template porkbun-api",
+  },
+  "vault item get": {
+    description: "Pipe one value saved with vault item set directly to a command that won't print it. Only the linked local owner can do this. With several secrets, name one with --secret-field. No added newline, terminal or file output.",
+    usage: "ouro vault item get --agent <name> --item <path> [--secret-field <name>] | your-command",
+    example: "ouro vault item get --agent <agent> --item travel/airline --secret-field password | your-command",
   },
   "vault item status": {
     description: "Show metadata for an ordinary vault item without printing secret values",
