@@ -3,3 +3,5 @@ One long conversation no longer shuts out other people. Messages from known send
 `ouro-v2 doctor` distinguishes a busy daemon from a broken A2A connection, names long-running chats with messages behind them, and clears temporary pressure when room returns without waiting for a new message.
 
 When a peer explicitly refuses a whole direct A2A message as busy, `send_message` and the Control API report that it is queued, not delivered. The daemon retries with the same key across restarts until the deadline, then notifies the agent privately if delivery failed. A timeout does not authorize another send.
+
+A queued answer or reminder stays with one sender. Retries leave room for fresh messages, and restarting after a tool delivered an answer no longer sends joined messages back for another reply.

@@ -1323,7 +1323,10 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             }
             let recorder = state.daemon.outbound_recorder("the Control API");
             let delivery = if sense_id == "a2a" {
-                recorder.send_peer(&host, conversation_id, None, text, &idempotency_key, None)
+                host.send_peer_message(conversation_id, None, text, &idempotency_key, None)
+                    .and_then(|delivery| {
+                        recorder.record_peer(&host, delivery, text, &idempotency_key, None)
+                    })
             } else {
                 recorder
                     .send(

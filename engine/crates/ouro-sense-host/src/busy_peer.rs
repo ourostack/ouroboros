@@ -87,12 +87,26 @@ impl Host {
         in_reply_to: Option<&str>,
         text: &str,
         key: &str,
+        turn: Option<&str>,
     ) -> Result<PeerDelivery, String> {
         let (link, params) = self.prepare_proactive("a2a", peer, in_reply_to, text, &[], key)?;
         if params.transport != "a2a" {
             return Err("the A2A sense is not bound to the peer transport".into());
         }
-        self.send_unprompted(&link, &params, true)
+        self.send_unprompted(&link, &params, true, turn)
+    }
+
+    /// A pending or uncertain tool write owns the reply as well. It is not a receipt,
+    /// but neither a final message nor a replay may start a second delivery.
+    pub(super) fn peer_owns_reply(&self, turn: &str) -> ouro_arc::Result<bool> {
+        if !turn.starts_with("a2a:") {
+            return Ok(false);
+        }
+        self.inner
+            .store
+            .peer_submission(turn, None)
+            .inspect_err(|e| self.alert("peer_submission_unreadable", turn, &e.to_string()))
+            .map(|status| status.is_some())
     }
 
     pub(super) fn restore_peer_sends(&self) {
