@@ -67,6 +67,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
+use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
 use ouro_sense_sdk::{ActionName, ActionStatus, code};
@@ -164,14 +165,41 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
 const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
 /// What `send_message` says of a message the turn running in that chat was given to say.
-fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
+fn handed_over(sense: &str, conversation_id: &str, note: &str) -> Value {
     json!({
         "handed": true,
         "sense": sense,
         "conversation_id": conversation_id,
         "note": note,
     })
-    .to_string()
+}
+
+pub(crate) fn reaction_name(value: &Value) -> Result<Option<&str>, &'static str> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(name) if name.trim().is_empty() => Ok(None),
+        // Inherited from rest (2026-12-27): a short name, not a message. Compatibility, not a transport limit.
+        Value::String(name) if name.trim().len() <= 64 => Ok(Some(name.trim())),
+        _ => Err("Use a short reaction name such as heart, or omit react."),
+    }
+}
+
+fn tapback(input: &Value) -> Result<Option<(&str, String)>, &'static str> {
+    let name = reaction_name(&input["react"])?;
+    let target = match &input["react_to"] {
+        Value::Null => None,
+        Value::String(id) if id.trim().is_empty() => None,
+        Value::String(id) => Some(id.trim().to_owned()),
+        Value::Number(id) if id.is_u64() => Some(id.to_string()),
+        _ => return Err("Give `react_to` the message id from that chat."),
+    };
+    match (name, target) {
+        (None, None) => Ok(None),
+        (Some(name), Some(id)) => Ok(Some((name, id))),
+        _ => {
+            Err("Give both `react` (such as heart) and `react_to` (the message id), or omit both.")
+        }
+    }
 }
 
 fn infer_session_sense(session_id: &str) -> String {
@@ -1170,11 +1198,13 @@ impl DaemonTools {
             _ => return Err("`text` must be a string".into()),
         };
         let files = outbound_files(&input["attachments"])?;
-        if text.trim().is_empty() && files.is_empty() {
-            return Err(
-                "`text` (non-empty string) is required unless `attachments` names a file".into(),
-            );
-        }
+        let message = ouro_core::waiting::sends_message(input);
+        let action = action_id(ctx, call_id);
+        let tap = tapback(input)?.map(|(name, id)| {
+            let content = json!([sense, conversation_id, id, name]);
+            let key = self.call_key("react", &ctx.session_id, action, &content.to_string());
+            (name, id, key)
+        });
         if !files.is_empty() && ctx.trust < Trust::Family {
             return Err(format!(
                 "`send_message` attachments read files on this machine, which needs Family trust; \
@@ -1189,22 +1219,47 @@ impl DaemonTools {
                 .prepare_attachments(&files)
                 .map_err(|e| e.to_string())?
         };
-        let idempotency_key = self.send_message_key(
-            &ctx.session_id,
-            action_id(ctx, call_id),
-            &to,
-            text,
-            &attachments,
-        );
+        let idempotency_key = match (message, &tap) {
+            (true, _) => self.send_message_key(&ctx.session_id, action, &to, text, &attachments),
+            (false, Some((_, _, key))) => key.clone(),
+            (false, None) => {
+                return Err("Give `text`, `attachments`, or `react` with `react_to`.".into());
+            }
+        };
+        // Only after the text went out or was handed over. A tapback failure must not
+        // turn that receipt into a failed send and invite a second copy of the text.
+        let finish = |host: &Host, mut receipt: Value| -> Result<String, String> {
+            if let Some((name, id, key)) = &tap {
+                let on = ReplyTo {
+                    sense: sense.into(),
+                    conversation_id: conversation_id.into(),
+                    message_id: Some(id.clone()),
+                    in_reply_to: None,
+                };
+                let result = host.react_to_message(&on, name, key);
+                receipt["react"] = json!(name);
+                receipt["react_to"] = json!(id);
+                receipt["reacted"] = json!(result.is_ok());
+                if let Err(why) = result {
+                    if !message {
+                        return Err(format!("Tapback to {id}: {why}"));
+                    }
+                    receipt["reaction_error"] = json!(why);
+                }
+            }
+            Ok(receipt.to_string())
+        };
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
-            let handed = host.as_ref().map(|h| h.was_handed(sense, &idempotency_key));
-            let handed = handed.transpose();
-            if handed.map_err(|e| e.to_string())? == Some(true) {
-                return Ok(handed_over(sense, conversation_id, ALREADY_HANDED));
+            if message
+                && let Some(h) = host.as_ref()
+                && h.was_handed(sense, &idempotency_key)
+                    .map_err(|e| e.to_string())?
+            {
+                return finish(h, handed_over(sense, conversation_id, ALREADY_HANDED));
             }
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
@@ -1230,6 +1285,12 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
+        if !message {
+            return finish(
+                &host,
+                json!({"sense":sense,"conversation_id":conversation_id}),
+            );
+        }
         if sense == IMESSAGE_SENSE && made_here && ctx.subagent_depth == 0 && !ctx.approved {
             bind_imessage_call(
                 host.store(),
@@ -1294,7 +1355,7 @@ impl DaemonTools {
                 Relayed::AlreadyHanded => Some(ALREADY_HANDED),
             };
             if let Some(note) = note {
-                return Ok(handed_over(sense, conversation_id, note));
+                return finish(&host, handed_over(sense, conversation_id, note));
             }
         }
         let sent = self
@@ -1341,7 +1402,7 @@ impl DaemonTools {
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
                 .collect();
         }
-        Ok(receipt.to_string())
+        finish(&host, receipt)
     }
 
     /// The idempotency key of one `send_message` call, from what it sends: each file by content
@@ -1975,7 +2036,9 @@ impl ToolExecutor for DaemonTools {
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},
-                        "text": {"type": "string", "description": "Outbound message text to deliver; a caption when files are attached. Required unless `attachments` names a file."},
+                        "text": {"type": "string", "description": "Message to deliver, or a caption for files. Optional with files or a reaction."},
+                        "react": {"type": "string", "description": "Put a tapback such as heart, thumbs_up or laugh on `react_to`, with or without text. A reaction alone does not replace your final reply. Check `reacted` separately from text delivery."},
+                        "react_to": {"type": "string", "description": "Required with `react`: the message id in this chat (`message_id` or a [message ...] heading). Independent of `in_reply_to`, which threads the text."},
                         "attachments": {
                             "type": "array",
                             "description": "Files to send before the text, each by absolute path (Family trust).",

@@ -5420,9 +5420,9 @@ impl Host {
         Some((message_id, now.saturating_sub(at)))
     }
 
-    /// A tapback only reaches the turn's own chat, never one from tool input.
+    /// `action` identifies one tapback across retries, not a text delivery.
     /// Never retry an unconfirmed reaction: some transports toggle it on a second call.
-    pub fn react_to_message(&self, to: &ReplyTo, name: &str, inbound: &str) -> Result<(), String> {
+    pub fn react_to_message(&self, to: &ReplyTo, name: &str, action: &str) -> Result<(), String> {
         let target = to
             .message_id
             .as_deref()
@@ -5433,7 +5433,7 @@ impl Host {
         if !link.capabilities.reactions {
             return Err("this sense does not support reactions".into());
         }
-        let key = format!("reaction:{inbound}");
+        let key = format!("reaction:{action}");
         let p = ReactionParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: key.clone(),
