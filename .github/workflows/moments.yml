@@ -1,8 +1,8 @@
 name: moments
 
 # Puts live models in a moment a tool once stopped them in, just before and just after the change
-# that let them through, and on this version, and lists what they did next. The first call of each moment is scripted; what the model
-# does after reading the tool's reply is its own. What a model chooses never fails the run.
+# that let them through, and on this version, and lists what they did next. For shared_login the
+# model chooses even the first call. What a model chooses never fails the run.
 #
 # Run it by hand after changing what one of these tools says. On a pull request a stand-in model that
 # insists, and one that stops, prove the moments still work; no secret or live model is used there.
@@ -10,6 +10,11 @@ name: moments
 on:
   workflow_dispatch:
     inputs:
+      moment:
+        description: "Which moments to play"
+        type: choice
+        options: [tools, shared_login]
+        default: tools
       rounds:
         description: "How many times each model meets each moment"
         default: "3"
@@ -18,12 +23,14 @@ on:
       - .github/workflows/moments.yml
       - .github/moments/**
       - engine/crates/ouro-daemon/examples/repeated_send.rs
+      - engine/crates/ouro-daemon/examples/shared_lookup.rs
 
 permissions:
   contents: read
 
 jobs:
   moment:
+    if: github.event_name == 'pull_request' || inputs.moment == 'tools'
     name: ${{ matrix.tool }}, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 short live turns, with room.
@@ -104,3 +111,53 @@ jobs:
           else
             subject/engine/target/debug/examples/repeated_send --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  lookup:
+    if: github.event_name == 'pull_request' || inputs.moment == 'shared_login'
+    name: shared_login, fictional accounts
+    runs-on: ubuntu-latest
+    # Same cold build budget as the tools above. The model runs on the runner's CPU.
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check out v2-2.0.11 for the baseline, or the proposed change on pull requests
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'c68a05c3624c92e534954380bdbf77715ad02662' || github.sha }}
+          path: subject
+          persist-credentials: false
+      - name: Check lookup order, missing access and below-Family replies with stand-ins
+        working-directory: subject/engine
+        run: |
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/shared_lookup.rs" crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo test --locked -p ouro-daemon --example shared_lookup
+      - name: Play the fictional cases with Qwen3 on this runner
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: subject/engine
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+        run: |
+          set -euo pipefail
+          cargo build --locked -p ouro-daemon --example shared_lookup
+          binary="$PWD/target/debug/examples/shared_lookup"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o llama.zip https://github.com/ggml-org/llama.cpp/releases/download/b7024/llama-b7024-bin-ubuntu-x64.zip
+          echo '231fdec0d4e35ec6b9e673349190a42398c2bde5b4b407e6fdff928a69412948  llama.zip' | sha256sum -c -
+          unzip -q llama.zip
+          curl -fsSL -o model.gguf https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf
+          echo '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5  model.gguf' | sha256sum -c -
+          LD_LIBRARY_PATH=build/bin build/bin/llama-server --offline -m model.gguf --alias Qwen3-4B-Q4_K_M \
+            --host 127.0.0.1 --port 8080 --no-webui --jinja --chat-template-kwargs '{"enable_thinking":false}' \
+            --ctx-size 0 --parallel 1 >llama.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; wait "$server" || true' EXIT
+          # 2026-12-27, tooling drain: allow a minute for a cold CPU start; estimate until measured.
+          curl -fsS --retry-connrefused --retry 30 --retry-delay 2 http://127.0.0.1:8080/health || { tail llama.log; exit 1; }
+          kill -0 "$server"
+          "$binary" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
