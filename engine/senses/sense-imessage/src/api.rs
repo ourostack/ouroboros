@@ -166,26 +166,37 @@ impl BlueBubblesApi {
             let p = format!("{}/", base.path());
             base.set_path(&p);
         }
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(cfg.timeout)
-            .timeout_read(cfg.timeout)
-            .timeout_write(cfg.timeout)
-            .timeout(cfg.timeout)
-            .redirects(0)
-            // One connection per request. BlueBubbles closes idle keep-alive sockets on its own
-            // clock, and ureq never resends a POST with a body, so a reused socket the server
-            // closed mid-request failed sends (most often a large attachment) as an I/O error.
-            .max_idle_connections(0)
-            .build();
         send_health.register_secret(&cfg.password);
         Ok(Self {
             base,
             timeout: cfg.timeout,
             password: cfg.password,
-            agent,
+            agent: Self::http_agent(cfg.timeout),
             send_health,
             own: Mutex::default(),
         })
+    }
+
+    fn http_agent(timeout: Duration) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(timeout)
+            .timeout_read(timeout)
+            .timeout_write(timeout)
+            .timeout(timeout)
+            .redirects(0)
+            // One connection per request. BlueBubbles closes idle keep-alive sockets on its own
+            // clock, and ureq never resends a POST with a body, so a reused socket the server
+            // closed mid-request failed sends (most often a large attachment) as an I/O error.
+            .max_idle_connections(0)
+            .build()
+    }
+
+    // In ureq 2, Request::timeout cannot shorten the agent's connect timeout.
+    fn agent_for(&self, limit: Option<Duration>) -> ureq::Agent {
+        match limit {
+            Some(left) => Self::http_agent(left.min(self.timeout)),
+            None => self.agent.clone(),
+        }
     }
 
     pub fn send_health(&self) -> Arc<SendHealth> {
@@ -216,19 +227,23 @@ impl BlueBubblesApi {
         to: Option<SendTo<'_>>,
     ) -> Result<Value, RpcError> {
         let url = self.endpoint(path)?;
-        let mut request = self
-            .agent
+        let payload = body.to_string();
+        let limit = match to {
+            Some(to) => Some(to.remaining(self.timeout)?),
+            None if path == "api/v1/message/query" && body["chatGuid"].is_string() => {
+                Some(self.lookup_budget())
+            }
+            None => None,
+        };
+        let resp = self
+            .agent_for(limit)
             .post(&url)
-            .set("Content-Type", "application/json");
-        if let Some(to) = to {
-            request = request.timeout(to.remaining(self.timeout)?);
-            let resp = request.send_string(&body.to_string());
-            return self.message_response(path, resp, to, body["tempGuid"].as_str());
+            .set("Content-Type", "application/json")
+            .send_string(&payload);
+        match to {
+            Some(to) => self.message_response(path, resp, to, body["tempGuid"].as_str()),
+            None => handle_json_response(path, resp, &self.password),
         }
-        if path == "api/v1/message/query" && body["chatGuid"].is_string() {
-            request = request.timeout(self.lookup_budget());
-        }
-        handle_json_response(path, request.send_string(&body.to_string()), &self.password)
     }
 
     // Copilot, 2026-12-27: two seconds is an estimate for local lookups and
@@ -536,9 +551,8 @@ impl BlueBubblesApi {
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
         let resp = self
-            .agent
+            .agent_for(Some(to.remaining(self.timeout)?))
             .post(&url)
-            .timeout(to.remaining(self.timeout)?)
             .set(
                 "Content-Type",
                 &format!("multipart/form-data; boundary={boundary}"),
@@ -609,7 +623,9 @@ impl BlueBubblesApi {
         let resp = if typing {
             self.agent.post(&url).call()
         } else {
-            self.agent.delete(&url).timeout(self.lookup_budget()).call()
+            self.agent_for(Some(self.lookup_budget()))
+                .delete(&url)
+                .call()
         };
         let _ = handle_json_response(&path, resp, &self.password)?;
         Ok(())
@@ -627,11 +643,7 @@ impl BlueBubblesApi {
     ) -> Result<Vec<u8>, RpcError> {
         let path = format!("api/v1/attachment/{}/download", encode_segment(guid));
         let url = self.endpoint(&path)?;
-        let mut request = self.agent.get(&url);
-        if let Some(limit) = limit {
-            request = request.timeout(limit.min(self.timeout));
-        }
-        let resp = match request.call() {
+        let resp = match self.agent_for(limit).get(&url).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(s, r)) => {
                 let detail =
@@ -672,11 +684,7 @@ impl BlueBubblesApi {
 
     /// A GET that gives up after `limit` when that is given, else after the usual timeout.
     fn get_json(&self, path: &str, url: &str, limit: Option<Duration>) -> Result<Value, RpcError> {
-        let mut request = self.agent.get(url);
-        if let Some(limit) = limit {
-            request = request.timeout(limit);
-        }
-        handle_json_response(path, request.call(), &self.password)
+        handle_json_response(path, self.agent_for(limit).get(url).call(), &self.password)
     }
 
     fn chat_info(&self, chat_guid: &str, limit: Option<Duration>) -> Result<ChatInfo, RpcError> {
@@ -1321,6 +1329,45 @@ pub fn canonical_to_tapback(name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shorter_request_budget_also_stops_the_tcp_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut api = BlueBubblesApi::new(BlueBubblesConfig {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+            password: "test".into(),
+            allow_loopback_http: true,
+            timeout: crate::DEFAULT_REQUEST_TIMEOUT,
+        })
+        .unwrap();
+        // Inject an exhausted budget, not a slow network. Even if the response
+        // times out, a connect made with the original budget reaches accept().
+        let exhausted = Some(Duration::ZERO);
+        assert!(api.read("api/v1/server/info", exhausted).is_err());
+        assert!(api.look_up_verdict("receipt", exhausted).is_err());
+        assert!(api.download("file", 4, exhausted).is_err());
+        api.timeout = Duration::ZERO;
+        assert!(api.reply_target("orchard", Some("bird")).is_err());
+        assert!(api.set_typing("orchard", false).is_err());
+        let reply = ReplyTarget("bird-one".into());
+        let to = SendTo::new("orchard", Some(&reply), Instant::now(), 1);
+        assert!(
+            api.upload(to, b"note", "note.txt", "text/plain", "file")
+                .is_err()
+        );
+        assert!(api.post_text(to, "note", &[], "caption").is_err());
+        let mut connections = 0;
+        loop {
+            match listener.accept() {
+                Ok(_) => connections += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("could not check the loopback listener: {e}"),
+            }
+        }
+        eprintln!("Connections accepted after the request budget expired: {connections}");
+        assert_eq!(connections, 0);
+    }
 
     #[test]
     fn own_addresses_outlive_a_read_that_names_nobody_which_is_soon_tried_again() {
