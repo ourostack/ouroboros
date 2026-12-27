@@ -1,0 +1,3 @@
+On a phone call, `rest` with a blank `hang_up` now stays on the line and listens. Before, it dropped the call at once, even while the other person was talking, and some models fill in every field of a tool. To end a call without a word, for example when the last words can't be spoken, an agent passes `hang_up_silently: true`.
+
+A blank optional field now counts as left out in the last built-in tools that still read it as something else: `schedule_task` with `on_event`, `mail_sender` and `tune_habit`. `schedule_task` also reads 0 minutes as not given. To drop a habit's cadence, its quiet time or its machine, `tune_habit` now takes `none`.
