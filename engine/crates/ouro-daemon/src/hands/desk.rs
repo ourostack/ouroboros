@@ -13,6 +13,7 @@
 //! the release when a daemon starts, and [`restore`] gets it again when one of Desk's servers
 //! starts and the copy is gone. A plugin named later, or one that didn't come, downloads while the
 //! agent works ([`fetch_plugins`]); a file beside it says why it isn't here yet ([`missing`]).
+//! An offline start keeps the skills it started with until a restart or an explicit plugin edit.
 
 use crate::STATIC_INSTRUCTIONS;
 use crate::hands::mcp_client::{McpEntryTransport, McpServerEntry};
@@ -77,8 +78,9 @@ pub(crate) fn root(home: &Path) -> PathBuf {
 }
 
 /// Fetches what a starting daemon uses unless this machine has it: the pinned Desk when `desk`,
-/// and the plugins the agent names. Clears the releases no daemon started with lately.
-pub fn fetch(home: &Path, desk: bool, plugins: &[String]) -> Result<(), String> {
+/// and the plugins the agent names. Report that result before touching the retention markers:
+/// a slow cache sweep must not hold up a daemon that has all its skills.
+pub fn fetch(home: &Path, desk: bool, plugins: &[String], ready: impl FnOnce(Result<(), String>)) {
     let lock = lock();
     let cache = cache(home);
     let url = url(&lock);
@@ -87,9 +89,8 @@ pub fn fetch(home: &Path, desk: bool, plugins: &[String]) -> Result<(), String> 
     } else {
         Ok(())
     };
-    let fetched = desk.and_then(|()| fetch_plugins_from(&url, &lock, &cache, plugins));
+    ready(desk.and_then(|()| fetch_plugins_from(&url, &lock, &cache, plugins)));
     clear_old(&cache, &lock.commit, SystemTime::now());
-    fetched
 }
 
 /// Fetches Desk again if its copy is gone.
@@ -239,6 +240,10 @@ fn not_in_repository(lock: &Lock, name: &str) -> String {
 
 /// Why this machine doesn't have the plugin `name`, or `None` when it does.
 pub(crate) fn missing(home: &Path, name: &str) -> Option<String> {
+    missing_for(home, name, false)
+}
+
+pub(crate) fn missing_for(home: &Path, name: &str, starting: bool) -> Option<String> {
     let lock = lock();
     let kept = cache(home).join(&lock.commit);
     if !is_kebab_name(name) {
@@ -256,6 +261,11 @@ pub(crate) fn missing(home: &Path, name: &str) -> Option<String> {
     });
     if why == not_in_repository(&lock, name) {
         return Some(why);
+    }
+    if starting {
+        return Some(format!(
+            "plugin `{name}` was unavailable at startup: {why}. Once installed, run `ouro-v2 restart` to use its skills."
+        ));
     }
     Some(format!(
         "plugin `{name}` isn't on this machine yet: {why}. The running agent gets it by itself, and its skills work from the first turn after that"
@@ -733,6 +743,76 @@ mod tests {
         // Its server gets the copy when it starts.
         assert!(told_of_desk(&daemon));
         assert_eq!(server_names(&daemon), ["desk"]);
+    }
+
+    #[test]
+    fn installed_skills_are_ready_before_cache_bookkeeping() {
+        let home = home_with_desk();
+        let release = root(home.path()).parent().unwrap().to_owned();
+        skill(&release.join("rail/skills"), "train-times", "from rail");
+        let used = release.join(USED);
+        let mut ready = false;
+        fetch(home.path(), true, &["rail".into()], |result| {
+            result.unwrap();
+            assert!(!used.exists());
+            ready = true;
+        });
+        assert!(ready && used.is_file());
+    }
+
+    #[test]
+    fn offline_start_names_missing_skills_and_keeps_its_prompt_when_they_arrive() {
+        let home = home_with_desk();
+        let desk = root(home.path());
+        let away = home.path().join("away");
+        fs::rename(&desk, &away).unwrap();
+        let bundle = agent(json!({"name": "a", "plugins": ["rail"]}));
+        let start = || {
+            Daemon::open(bundle.path())
+                .unwrap()
+                .with_startup_desk(Some(home.path().into()))
+        };
+        let daemon = start();
+        let prompt = || {
+            let turn = crate::TurnRequest::new("s", "Which train?");
+            daemon.conversation_turn_config(&turn, "m").system[0]
+                .text
+                .clone()
+        };
+        let first = prompt();
+        assert!(first.contains("skill-management:") && first.contains("mine:"));
+        assert!(!first.contains("start-task:") && !first.contains("train-times:"));
+        let problems = daemon.extensions().plugin_problems().join("\n");
+        assert!(
+            problems.contains("Desk")
+                && problems.contains("`rail`")
+                && problems.contains("restart")
+                && !problems.contains("first turn after")
+        );
+
+        fs::rename(away, &desk).unwrap();
+        skill(
+            &desk.with_file_name("rail/skills"),
+            "train-times",
+            "from rail",
+        );
+        daemon.refresh_bundle();
+        assert_eq!(prompt(), first);
+        skill(&bundle.path().join("skills"), "local", "local edit");
+        daemon.refresh_bundle();
+        let edited = prompt();
+        assert!(
+            edited.contains("local:")
+                && !edited.contains("start-task:")
+                && !edited.contains("train-times:")
+        );
+
+        let restarted = start();
+        let loaded = restarted.extensions();
+        assert!(
+            loaded.skills.get("start-task").is_some() && loaded.skills.get("train-times").is_some()
+        );
+        assert!(loaded.plugin_problems().is_empty());
     }
 
     #[test]
