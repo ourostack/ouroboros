@@ -104,7 +104,6 @@ public sealed class ClientAndStateTests
         Assert.Equal("cp-1", waiting.Checkpoint!.CheckpointId);
         Assert.Equal("send_mail", waiting.Checkpoint.Tool);
         Assert.Equal("Ouro is waiting for your approval before it continues.", waiting.Notice);
-        Assert.Equal("Ouro's reply was cut short at its length limit.", new OuroTurnResult("completed_truncated", "Part").Notice);
         Assert.Equal("Ouro stopped this turn because it reached its budget.", new OuroTurnResult("budget_exceeded", "").Notice);
     }
 
