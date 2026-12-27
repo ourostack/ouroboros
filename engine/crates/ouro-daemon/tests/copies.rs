@@ -1631,6 +1631,25 @@ fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
     assert!(found.had.iter().all(|h| h.name != tasks), "{found:?}");
 }
 
+/// Migration Assistant copies the home folder, so both Macs have the same machine id.
+#[test]
+fn a_machine_copied_from_another_says_what_worked_on_that_one() {
+    let w = World::new();
+    let old = w.start_as("studio", "studio", "host-studio");
+    old.copies.beat();
+    let new = w.start_as("mini", "studio", "host-mini");
+    let place = w.place("mini", "studio", "host-mini");
+    // Its own notes replace the old one's, and keep what that one said.
+    for _ in 0..3 {
+        new.copies.beat();
+        w.clock.advance(MINUTE);
+        let found = had_elsewhere_at(&place, w.clock.now_ms());
+        let texts = found.find(Kind::Sense, "imessage").unwrap();
+        assert!(texts.on.contains("copied from"), "{found:?}");
+        assert!(!texts.alive, "{found:?}");
+    }
+}
+
 /// Copies on one machine go down together, and two that share a machine id share one note, so
 /// neither pair is the two machines doctor wants.
 #[test]

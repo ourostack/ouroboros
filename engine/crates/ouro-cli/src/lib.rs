@@ -4793,8 +4793,15 @@ fn execute_for_bundle(
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }
         "doctor" if has(p, "moved") => {
-            let (data, text) = doctor_moved::run(&daemon, &agent);
-            let mut out = OutcomeBuilder::done("doctor", &doctor_moved::headline(&data));
+            let scope = match flag(p, "bundle") {
+                Some(bundle) => format!(" --bundle {}", memory_cli::shell_word(bundle)),
+                None => format!(" --agent {}", memory_cli::shell_word(&agent)),
+            };
+            let (data, text) = match doctor_moved::run(&daemon, &agent, &scope) {
+                Ok(told) => told,
+                Err(why) => return refused(why),
+            };
+            let mut out = OutcomeBuilder::done("doctor", doctor_moved::headline(&data));
             out.target = Some(AxRef {
                 kind: "bundle".into(),
                 id: agent,
@@ -4804,12 +4811,12 @@ fn execute_for_bundle(
             out.postcondition = Postcondition {
                 checked: true,
                 holds: Some(true),
-                how: "asked each sense, model and tool server through the running daemon, and compared agent.json with what the agent's other machines last had working"
+                how: "asked the running daemon for each sense, model and tool server; `abilities` marks what gave no answer `untried`, and `compared_with` says which machines' records were read"
                     .into(),
             };
             out.data = Some(data);
             out.next = vec![next_step(
-                format!("{TOOL_NAME} doctor --moved --json"),
+                format!("{TOOL_NAME} doctor --moved{scope} --json"),
                 "after a fix, try everything again",
             )];
             ExecResult::Outcome {

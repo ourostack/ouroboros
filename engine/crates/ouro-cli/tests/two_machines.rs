@@ -245,9 +245,10 @@ fn a_moved_agent_is_told_what_stayed_behind() {
     };
 
     first.start();
-    let (code, said) = moved(&first);
-    assert_eq!(notes(&said)["state"], "works", "{said}");
-    assert_eq!((code, &said["ok"]), (Some(0), &json!(true)), "{said}");
+    let (_, said) = moved(&first);
+    let here = notes(&said);
+    assert_eq!(here["state"], "untried", "{said}");
+    assert!(here["says"].as_str().unwrap().starts_with("running here"));
     let mut stopped = first.daemon.take().unwrap();
     let pid = stopped.id().to_string();
     Command::new("kill").arg(pid).status().unwrap();
@@ -256,6 +257,7 @@ fn a_moved_agent_is_told_what_stayed_behind() {
     second.start();
     let said = wait_for("the old one's note", Duration::from_secs(90), || {
         let (code, said) = moved(&second);
+        assert_eq!(said["ok"], false, "{said}");
         assert_eq!(code, Some(3), "{said}");
         let heard = said["compared_with"]["machines"].as_array()?;
         (!heard.is_empty()).then_some(said)

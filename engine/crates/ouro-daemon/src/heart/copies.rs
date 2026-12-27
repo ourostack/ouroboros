@@ -169,6 +169,51 @@ struct Note {
     /// Missing from a build before notes said.
     #[serde(default)]
     worked: Option<BTreeMap<String, u64>>,
+    /// The machine that had this one's id before it, when its home folder was copied here.
+    #[serde(default)]
+    before: Option<Before>,
+}
+
+/// What a machine last said worked there.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Before {
+    name: String,
+    at_ms: u64,
+    /// By [`Had::key`].
+    worked: BTreeMap<String, u64>,
+    /// Its build didn't say which tool servers worked.
+    older: bool,
+}
+
+impl From<&Note> for Before {
+    fn from(note: &Note) -> Self {
+        let then = || {
+            let here = Here {
+                senses: note.senses.clone(),
+                answers: note.answers.clone().unwrap_or_default(),
+                ..Here::default()
+            };
+            let working = here.working().into_iter();
+            working.map(|key| (key, note.at_ms)).collect()
+        };
+        Self {
+            name: note.name.clone(),
+            at_ms: note.at_ms,
+            worked: note.worked.clone().unwrap_or_else(then),
+            older: note.worked.is_none(),
+        }
+    }
+}
+
+/// The machine whose note `own` is, when that was another one with this one's id.
+fn before(own: &Note, host: &str) -> Option<Before> {
+    let moved = !own.host.is_empty() && !host.is_empty() && own.host != host;
+    if !moved {
+        return own.before.clone();
+    }
+    let mut before = Before::from(own);
+    before.name += " (the machine this one was copied from)";
+    Some(before)
 }
 
 /// One thing the agent could do on another machine ([`had_elsewhere`]).
@@ -182,8 +227,6 @@ pub struct Had {
     pub ago_ms: u64,
     /// That machine hasn't said it stopped and was heard from lately.
     pub alive: bool,
-    /// No other machine was heard from later than this one.
-    pub latest: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +265,8 @@ pub struct Elsewhere {
     pub machines: Vec<String>,
     /// Other machines' notes that can't be read with the key here.
     pub unreadable: usize,
+    /// Those of `machines` whose build didn't say which tool servers worked.
+    pub older: Vec<String>,
     /// Why no machine leaves notes ([`report`]).
     pub off: Option<String>,
 }
@@ -534,6 +579,8 @@ struct State {
     shown: Vec<texts::ShownText>,
     /// When each thing last worked here, for [`Note::worked`].
     worked: BTreeMap<String, u64>,
+    /// For [`Note::before`].
+    before: Option<Before>,
 }
 
 /// Where the notes go.
@@ -958,8 +1005,15 @@ impl Copies {
     fn recall_working(&self) {
         let (notes, _) = read_notes(&self.place).unwrap_or_default();
         let own = notes.into_iter().find(|n| n.machine == self.place.machine);
+        let Some(own) = own else {
+            return;
+        };
         let mut state = lock(&self.state);
-        for (key, at) in own.and_then(|n| n.worked).into_iter().flatten() {
+        state.before = before(&own, &self.place.host);
+        if !own.host.is_empty() && own.host != self.place.host {
+            return;
+        }
+        for (key, at) in own.worked.into_iter().flatten() {
             let kept = state.worked.entry(key).or_insert(at);
             *kept = at.max(*kept);
         }
@@ -1099,6 +1153,7 @@ impl Copies {
             addresses: here.addresses,
             shown: self.shown_lately(now),
             worked: Some(worked),
+            before: lock(&self.state).before.clone(),
         })
     }
 
@@ -1951,20 +2006,18 @@ pub fn had_elsewhere(bundle: &Path, now: u64) -> Elsewhere {
 pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
     let (mut notes, mut unread) = read_notes(place).unwrap_or_default();
     unread.retain(|(m, _)| *m != place.machine);
-    notes.retain(|n| n.machine != place.machine);
-    notes.sort_by_key(|n| std::cmp::Reverse(n.at_ms));
+    let own = notes.iter().position(|n| n.machine == place.machine);
+    let own = own.map(|at| notes.remove(at));
+    let copied = own.and_then(|own| before(&own, &place.host));
+    let mut others: Vec<(Before, bool)> = copied.into_iter().map(|b| (b, false)).collect();
+    others.extend(notes.iter().map(|note| {
+        let quiet = now.saturating_sub(note.at_ms) >= SILENT + 2 * MINUTE;
+        (Before::from(note), !note.stopped && !quiet)
+    }));
+    others.sort_by_key(|(n, _)| std::cmp::Reverse(n.at_ms));
     let mut had: Vec<Had> = Vec::new();
-    for (nth, note) in notes.iter().enumerate() {
-        let worked = note.worked.clone().unwrap_or_else(|| {
-            let then = Here {
-                senses: note.senses.clone(),
-                answers: note.answers.clone().unwrap_or_default(),
-                ..Here::default()
-            };
-            let working = then.working().into_iter();
-            working.map(|key| (key, note.at_ms)).collect()
-        });
-        for (key, at) in worked {
+    for (note, alive) in &others {
+        for (key, &at) in &note.worked {
             let found = Kind::ALL.into_iter().find_map(|kind| {
                 let name = key.strip_prefix(kind.prefix())?;
                 Some((kind, name.to_string()))
@@ -1978,8 +2031,7 @@ pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
                 name,
                 on: note.name.clone(),
                 ago_ms: now.saturating_sub(at),
-                alive: !note.stopped && now.saturating_sub(note.at_ms) < SILENT + 2 * MINUTE,
-                latest: nth == 0,
+                alive: *alive,
             };
             let mut known = had.iter_mut();
             match known.find(|h| h.kind == this.kind && h.name == this.name) {
@@ -1989,9 +2041,11 @@ pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
             }
         }
     }
+    let older = others.iter().filter(|(n, _)| n.older);
     Elsewhere {
         had,
-        machines: notes.into_iter().map(|n| n.name).collect(),
+        older: older.map(|(n, _)| n.name.clone()).collect(),
+        machines: others.iter().map(|(n, _)| n.name.clone()).collect(),
         unreadable: unread.len(),
         off: None,
     }

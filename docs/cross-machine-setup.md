@@ -67,7 +67,7 @@ The agent name is inferred from the URL. Override with `--agent <name>` if neede
 
 **Guided flow:** After cloning in a terminal, the CLI offers to continue with provider auth, starting the agent, and dev tool setup, all inline. You can accept each step or skip it and run the commands yourself later. Without a terminal it asks nothing and prints those commands instead.
 
-**An agent on ouro-v2** gets the commands that work for it: `ouro vault unlock` if it has a vault, `ouro auth verify`, `ouro up --agent <name>` and `ouro chat <name>`. Starting it leaves v1's daemon alone. Once it is up, `ouro-v2 doctor --moved --agent <name>` tries what the agent could do on its other machine and lists what doesn't work here and how to bring it.
+**An agent on ouro-v2** gets the commands that work for it: `ouro vault unlock` if it has a vault, `ouro auth verify`, `ouro up --agent <name>` and `ouro chat <name>`. Starting it leaves v1's daemon alone. Once it is up, `ouro-v2 doctor --moved --agent <name>` tries what the agent last did on its other machine and lists what doesn't work here and how to bring it. The other machine has to have run an `ouro-v2` that has `doctor --moved` for its tool servers to be compared; the list says when it hadn't.
 
 A clone that fails exits 1 and says why.
 
