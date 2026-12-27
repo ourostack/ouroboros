@@ -1198,15 +1198,18 @@ impl Host {
         conversation_id: &str,
         message: &str,
     ) -> Result<SteerReceipt, SteerError> {
-        self.steer_active_note(transport, conversation_id, message, None)
+        self.steer_active_note(transport, conversation_id, message, None, true)
     }
 
+    /// [`Self::steer_active_turn`] for a note with an id. Unless it is `urgent`, the turn makes
+    /// the calls it has decided on first.
     pub fn steer_active_note(
         &self,
         transport: &str,
         conversation_id: &str,
         message: &str,
         note_id: Option<&str>,
+        urgent: bool,
     ) -> Result<SteerReceipt, SteerError> {
         if message.trim().is_empty() {
             return Err(SteerError::Blank);
@@ -1216,7 +1219,7 @@ impl Host {
             let mut convs = lock(&self.inner.convs);
             convs.get_mut(&ck).and_then(|conv| {
                 let mailbox = conv.turn.open_mailbox()?;
-                let added = mailbox.token.steer_note(message, note_id);
+                let added = mailbox.token.steer_note(message, note_id, urgent);
                 if added {
                     mailbox.steers.push(None);
                 }

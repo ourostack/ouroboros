@@ -4870,8 +4870,14 @@ impl Daemon {
         guidance: &str,
     ) -> std::result::Result<SteerReceipt, SteerError> {
         let session = self.canonical_session(session);
-        self.steering
-            .steer(sense_host, &session, guidance, None, self.clock.now_ms())
+        self.steering.steer(
+            sense_host,
+            &session,
+            guidance,
+            None,
+            true,
+            self.clock.now_ms(),
+        )
     }
 
     fn history_path(&self, session: &str) -> PathBuf {

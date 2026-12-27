@@ -2599,7 +2599,7 @@ fn persisted_and_live_notes_have_one_delivery_in_either_order() {
         let token = CancelToken::new();
         let producer = token.clone();
         if live_first {
-            assert!(producer.steer_note(&text, Some(&id)));
+            assert!(producer.steer_note(&text, Some(&id), true));
         }
         let note_id = id.clone();
         let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
@@ -2607,7 +2607,7 @@ fn persisted_and_live_notes_have_one_delivery_in_either_order() {
                 // In the disk-first order the producer resumes only after the
                 // first request, leaving a second step to catch a duplicate.
                 if !live_first {
-                    assert!(!producer.steer_note(&text, Some(&note_id)));
+                    assert!(!producer.steer_note(&text, Some(&note_id), true));
                 }
                 Ok(vec![
                     ModelEvent::Block(ContentBlock::tool_use("look", "sense_status", json!({}))),

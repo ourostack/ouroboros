@@ -559,6 +559,65 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     );
 }
 
+/// Steers Sam's turn, which is about to book, with `note` from a background session. Returns what
+/// its tools ran, what it read next and what the tool answered.
+fn booking_while_tapped(note: Value) -> (Vec<String>, String, String) {
+    let w = SenseWorld::new();
+    w.sam_writes("k1", "find a table for tonight and book it");
+    w.gate.wait_reached(1);
+    let mut input = note;
+    input["session"] = json!(SAM_SESSION);
+    let background = ScriptedModel::new(Box::new(move |_, step| {
+        let say = |text: &str| ModelEvent::TextDelta(text.into());
+        Ok(if step == 0 {
+            let tap = ouro_core::ContentBlock::tool_use("tap", "steer_session", input.clone());
+            vec![
+                ModelEvent::Block(tap),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            vec![say("told"), ModelEvent::Stop(StopReason::EndTurn)]
+        })
+    }));
+    let mut req = TurnRequest::new("scheduled:build", "the build finished");
+    req.trust = Trust::Family;
+    let report = w.daemon.run_turn(&req, &background).unwrap();
+    assert_eq!(report.status, "completed");
+    let told = serde_json::to_string(&background.requests()[1].messages).unwrap();
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let read = own_words(w.model.requests()[1].messages.last().unwrap());
+    (w.tools.ran(), read, told)
+}
+
+#[test]
+fn news_from_a_background_session_lets_a_chats_turn_finish_what_it_decided() {
+    let (ran, read, told) = booking_while_tapped(json!({"guidance": "the build finished"}));
+    assert_eq!(ran, ["lookup", "book"]);
+    assert!(read.contains("the build finished"), "{read}");
+    assert!(
+        told.contains("after the calls it has already decided on"),
+        "{told}"
+    );
+}
+
+#[test]
+fn a_persons_words_passed_on_by_another_session_count_as_theirs() {
+    let words = json!({"guidance": "\"not tonight after all\"", "said_by": "Sam"});
+    let (ran, read, told) = booking_while_tapped(words);
+    assert_eq!(ran, ["lookup"]);
+    assert!(read.contains("not tonight after all"), "{read}");
+    assert!(told.contains("instead of any call to act"), "{told}");
+}
+
+#[test]
+fn a_session_can_say_its_own_note_is_urgent() {
+    let note = json!({"guidance": "that place has closed", "urgent": true});
+    let (ran, read, _) = booking_while_tapped(note);
+    assert_eq!(ran, ["lookup"]);
+    assert!(read.contains("that place has closed"), "{read}");
+}
+
 #[test]
 fn a_photo_reaches_a_sense_turn_as_a_picture_and_is_saved_by_handle() {
     let w = SenseWorld::new();
