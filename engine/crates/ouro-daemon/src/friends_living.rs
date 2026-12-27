@@ -1,9 +1,9 @@
 //! Living relationships through the bundle's `friends` MCP server (@ouro.bot/friends), when the
 //! bundle configures one. Each sense turn is observed: the person's message before the turn, then
-//! each one the turn reads and each one it delivers while it runs, with when it was sent, and how
-//! it answered. Another person's message that waits for a turn of its own is told when that turn
-//! reads it, after what the agent wrote meanwhile, so friends still has it as owed an answer; its
-//! time says where it belongs. Before the agent speaks, friends' `perceive` adds the social
+//! each one the turn reads, and each one it delivered there once that step is saved, with when it
+//! was sent, and how it answered. friends puts a room's events in order of time, and counts as owed
+//! only what comes after the agent's last word. So a message read after the agent wrote or rested
+//! there, though sent before, is told without its time ([`LastWords`]). Before the agent speaks, friends' `perceive` adds the social
 //! picture of the room to the turn's context: who's here and their local time, whose turn it is,
 //! how the agent's last messages landed, the room's norms and the agent's impressions of each
 //! person. friends writes no friend record, so none of this touches trust. Without a `friends`
@@ -13,6 +13,8 @@ use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
 use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 
 /// The `mcpServers` name the daemon looks for.
 pub const FRIENDS_SERVER: &str = "friends";
@@ -93,20 +95,70 @@ fn at(ms: u64) -> Value {
     ))
 }
 
+/// When something was sent, unless a sense gave no time or one still to come: friends then goes by
+/// when it hears of it.
+fn sent_at(ms: Option<u64>, now_ms: u64) -> Option<Value> {
+    ms.filter(|sent| (1..=now_ms).contains(sent)).map(at)
+}
+
+/// When the agent last wrote or rested in each room, as friends was told, in `observe`'s form.
+#[derive(Debug, Default)]
+pub struct LastWords(Mutex<HashMap<String, String>>);
+
+impl LastWords {
+    /// The agent's last word in `room`. For a room friends was told nothing of since this process
+    /// started, `earlier` says when it was.
+    pub fn in_room(&self, room: &str, earlier: impl FnOnce() -> Option<u64>) -> String {
+        let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let earlier = || said_at(&earlier().map(at).unwrap_or_default()).to_string();
+        rooms
+            .entry(room.to_string())
+            .or_insert_with(earlier)
+            .clone()
+    }
+
+    /// Keeps the agent's words and rests in `args`, which friends was told by `now_ms`.
+    pub fn note(&self, args: &Value, now_ms: u64) {
+        let now = at(now_ms);
+        let events = args["events"].as_array().into_iter().flatten();
+        let own = events.filter(|e| e["from"] == "agent" && e["type"] != "reaction");
+        let last = own.map(|e| said_at(e.get("at").unwrap_or(&now))).max();
+        if let (Some(room), Some(last)) = (args["room"].as_str(), last) {
+            let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let known = rooms.entry(room.to_string()).or_default();
+            if last > known.as_str() {
+                *known = last.to_string();
+            }
+        }
+    }
+}
+
+fn said_at(at: &Value) -> &str {
+    at.as_str().unwrap_or_default()
+}
+
 /// `observe` arguments for messages the turn's person sent, each under its own id: those the turn
-/// starts with, or those it read while it ran. Each has the time it was sent, unless that is after
-/// `now_ms` by a sender's fast clock: friends then goes by when it hears of it.
-pub fn inbound_observation(req: &TurnRequest, said: &[Said], now_ms: u64) -> Option<Value> {
+/// starts with, or those it read while it ran. Each has the time it was sent. When one was sent
+/// before the agent's `last_word` in the room, they go without, in the order they were read:
+/// friends would take it for answered.
+pub fn inbound_observation(
+    req: &TurnRequest,
+    said: &[Said],
+    last_word: &str,
+    now_ms: u64,
+) -> Option<Value> {
     let room = room_of(req)?;
     let from = speaker(req)?;
+    let mut times = said.iter().filter_map(|said| sent_at(said.at_ms, now_ms));
+    let in_order = times.all(|sent| said_at(&sent) >= last_word);
     let events: Vec<Value> = (said.iter())
         .map(|said| {
             let mut event = json!({ "type": "message", "from": from, "text": said.text });
             if let Some(id) = said.message_id.as_deref() {
                 event["messageId"] = json!(id);
             }
-            if let Some(sent) = said.at_ms.filter(|sent| *sent <= now_ms) {
-                event["at"] = at(sent);
+            if let Some(sent) = sent_at(said.at_ms, now_ms).filter(|_| in_order) {
+                event["at"] = sent;
             }
             if req.group.is_none() {
                 event["to"] = json!(["agent"]);
@@ -136,13 +188,13 @@ pub fn to_room<'a>(
 }
 
 /// One message the agent wrote, answering `reply_to`.
-fn wrote(said: &Said, reply_to: Option<&str>) -> Value {
+fn wrote(said: &Said, reply_to: Option<&str>, now_ms: u64) -> Value {
     let mut event = json!({ "type": "message", "from": "agent" });
     if !said.text.is_empty() {
         event["text"] = json!(said.text);
     }
-    if let Some(delivered) = said.at_ms {
-        event["at"] = at(delivered);
+    if let Some(delivered) = sent_at(said.at_ms, now_ms) {
+        event["at"] = delivered;
     }
     if let Some(id) = &said.message_id {
         event["messageId"] = json!(id);
@@ -155,15 +207,21 @@ fn wrote(said: &Said, reply_to: Option<&str>) -> Value {
 
 /// `observe` arguments for a message the turn just wrote in its room, answering `reply_to`, the
 /// last message it had read.
-pub fn wrote_observation(req: &TurnRequest, said: &Said, reply_to: Option<&str>) -> Option<Value> {
-    Some(room_args(req, room_of(req)?, vec![wrote(said, reply_to)]))
+pub fn wrote_observation(
+    req: &TurnRequest,
+    said: &Said,
+    reply_to: Option<&str>,
+    now_ms: u64,
+) -> Option<Value> {
+    let event = wrote(said, reply_to, now_ms);
+    Some(room_args(req, room_of(req)?, vec![event]))
 }
 
 /// The messages in `delivered` that went to the turn's room and friends wasn't `told` of.
-fn untold(req: &TurnRequest, delivered: &[Delivered], told: &ToldSoFar) -> Vec<Value> {
+fn untold(req: &TurnRequest, delivered: &[Delivered], told: &ToldSoFar, now_ms: u64) -> Vec<Value> {
     let answering = req.reply_to.as_ref().and_then(|r| r.message_id.as_deref());
     (to_room(req, delivered).skip(told.wrote))
-        .map(|d| wrote(&d.said(), answering))
+        .map(|d| wrote(&d.said(), answering, now_ms))
         .collect()
 }
 
@@ -174,8 +232,9 @@ pub fn sent_observation(
     req: &TurnRequest,
     delivered: &[Delivered],
     told: &ToldSoFar,
+    now_ms: u64,
 ) -> Option<Value> {
-    let events = untold(req, delivered, told);
+    let events = untold(req, delivered, told, now_ms);
     let room = room_of(req).filter(|_| !events.is_empty())?;
     Some(room_args(req, room, events))
 }
@@ -193,6 +252,7 @@ pub fn outbound_observation(
     delivered: &[Delivered],
     rest: Option<&RestDecision>,
     told: &ToldSoFar,
+    now_ms: u64,
 ) -> Option<Value> {
     if status != "completed" {
         return None;
@@ -205,7 +265,7 @@ pub fn outbound_observation(
         }
         event
     };
-    let mut events = untold(req, delivered, told);
+    let mut events = untold(req, delivered, told, now_ms);
     if events.is_empty() && told.wrote > 0 {
         // It answered already. What it read after that it either chose to leave, or still owes.
         let left = rest.is_some_and(|r| !r.via_hook && r.react.is_none());
@@ -275,15 +335,61 @@ mod tests {
         for (at_ms, at) in [
             (Some(NOW - 60_000), json!("2026-12-24T11:59:00.500Z")),
             (Some(NOW + 1), Value::Null),
+            (Some(0), Value::Null),
             (None, Value::Null),
         ] {
+            let wrote = Delivered {
+                at_ms,
+                ..sent("chat1", Some("a1"))
+            };
+            let args = wrote_observation(&turn(true), &wrote.said(), None, NOW).unwrap();
+            assert_eq!(args["events"][0]["at"], at);
             let said = Said {
                 at_ms,
                 ..opening(&turn(true))
             };
-            let args = inbound_observation(&turn(true), &[said], NOW).unwrap();
+            let args = inbound_observation(&turn(true), &[said], "", NOW).unwrap();
             assert_eq!(args["events"][0]["at"], at);
         }
+    }
+
+    #[test]
+    fn messages_sent_before_the_agents_last_word_go_without_their_times() {
+        let told = LastWords::default();
+        let room = "imessage:chat1";
+        let ago = |ms: u64| Some(NOW - ms);
+        let times = |last_word: &str, sent: [Option<u64>; 2]| {
+            let said = sent.map(|at_ms| Said {
+                at_ms,
+                ..opening(&turn(true))
+            });
+            let args = inbound_observation(&turn(true), &said, last_word, NOW).unwrap();
+            [0, 1].map(|nth| args["events"][nth].get("at").is_some())
+        };
+        // Before this process: as the journal has it, asked once.
+        assert_eq!(told.in_room(room, || None), "");
+        let last = told.in_room(room, || ago(0));
+        assert_eq!(times(&last, [ago(3), ago(1)]), [true, true]);
+
+        let wrote = Said {
+            at_ms: ago(2),
+            ..opening(&turn(true))
+        };
+        let wrote = wrote_observation(&turn(true), &wrote, None, NOW).unwrap();
+        told.note(&wrote, NOW);
+        let last = told.in_room(room, || None);
+        assert_eq!(times(&last, [ago(2), ago(1)]), [true, true]);
+        assert_eq!(times(&last, [ago(3), ago(1)]), [false, false]);
+
+        // A rest is a last word too, and has no time of its own; a reaction is none.
+        let quiet = json!({ "room": room, "events": [{ "type": "reaction", "from": "agent" }] });
+        told.note(&quiet, NOW);
+        assert_eq!(told.in_room(room, || None), last);
+        let rested = json!({ "room": room, "events": [{ "type": "rest", "from": "agent" }] });
+        told.note(&rested, NOW);
+        let last = told.in_room(room, || None);
+        assert_eq!(times(&last, [ago(1), ago(0)]), [false, false]);
+        assert_eq!(told.in_room("imessage:other", || None), "");
     }
 
     #[test]
@@ -294,7 +400,7 @@ mod tests {
                 wrote,
                 read_since: true,
             };
-            sent_observation(&turn(true), delivered, &told)
+            sent_observation(&turn(true), delivered, &told, NOW)
                 .map(|args| args["events"].as_array().unwrap().len())
         };
         assert_eq!(count(&sends, 0), Some(2));
@@ -305,7 +411,7 @@ mod tests {
 
     #[test]
     fn a_group_message_is_observed_in_its_room() {
-        let args = inbound_observation(&turn(true), &[opening(&turn(true))], NOW).unwrap();
+        let args = inbound_observation(&turn(true), &[opening(&turn(true))], "", NOW).unwrap();
         assert_eq!(
             args,
             json!({
@@ -321,7 +427,7 @@ mod tests {
     fn a_direct_message_is_to_the_agent_and_falls_back_to_the_sender_name() {
         let mut req = turn(false);
         req.friend_id = Some("  ".into());
-        let args = inbound_observation(&req, &[opening(&req)], NOW).unwrap();
+        let args = inbound_observation(&req, &[opening(&req)], "", NOW).unwrap();
         assert_eq!(args["roomKind"], "direct");
         assert_eq!(args["events"][0]["from"], "Theo");
         assert_eq!(args["events"][0]["to"], json!(["agent"]));
@@ -332,11 +438,11 @@ mod tests {
     fn turns_without_a_room_or_speaker_are_not_observed() {
         let mut req = turn(true);
         req.reply_to = None;
-        assert!(inbound_observation(&req, &[opening(&req)], NOW).is_none());
+        assert!(inbound_observation(&req, &[opening(&req)], "", NOW).is_none());
         let mut req = turn(true);
         req.friend_id = None;
         req.sender_name = None;
-        assert!(inbound_observation(&req, &[opening(&req)], NOW).is_none());
+        assert!(inbound_observation(&req, &[opening(&req)], "", NOW).is_none());
     }
 
     fn sent(conversation: &str, id: Option<&str>) -> Delivered {
@@ -358,6 +464,7 @@ mod tests {
             &[],
             None,
             &ToldSoFar::default(),
+            NOW,
         )
         .unwrap();
         assert_eq!(
@@ -376,6 +483,7 @@ mod tests {
             &delivered,
             None,
             &ToldSoFar::default(),
+            NOW,
         )
         .unwrap();
         assert_eq!(
@@ -395,6 +503,7 @@ mod tests {
                 &[sent("other", None)],
                 None,
                 &ToldSoFar::default(),
+                NOW,
             )
             .unwrap();
             assert_eq!(
@@ -423,6 +532,7 @@ mod tests {
             &[],
             Some(&quiet),
             &ToldSoFar::default(),
+            NOW,
         )
         .unwrap();
         assert_eq!(
@@ -438,6 +548,7 @@ mod tests {
             &[],
             Some(&tapback),
             &ToldSoFar::default(),
+            NOW,
         )
         .unwrap();
         assert_eq!(
@@ -455,7 +566,7 @@ mod tests {
         let sends = [sent("chat1", Some("a1")), sent("chat1", Some("a2"))];
         let events = |wrote, read_since, rest| {
             let told = ToldSoFar { wrote, read_since };
-            outbound_observation(&turn(true), "completed", "", &sends, rest, &told)
+            outbound_observation(&turn(true), "completed", "", &sends, rest, &told, NOW)
                 .map(|args| args["events"].clone())
         };
         assert_eq!(
@@ -489,7 +600,8 @@ mod tests {
                     "on it",
                     &[],
                     None,
-                    &ToldSoFar::default()
+                    &ToldSoFar::default(),
+                    NOW
                 )
                 .is_none(),
                 "{status}"
@@ -498,8 +610,16 @@ mod tests {
         let mut req = turn(true);
         req.reply_to = None;
         assert!(
-            outbound_observation(&req, "completed", "on it", &[], None, &ToldSoFar::default())
-                .is_none()
+            outbound_observation(
+                &req,
+                "completed",
+                "on it",
+                &[],
+                None,
+                &ToldSoFar::default(),
+                NOW
+            )
+            .is_none()
         );
     }
 

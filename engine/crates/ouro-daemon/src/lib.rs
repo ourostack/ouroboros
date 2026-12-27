@@ -920,6 +920,8 @@ pub struct Daemon {
     sandbox: OnceLock<Arc<Sandbox>>,
     credentials: Arc<CredentialManager>,
     mcp_tools: Arc<McpClientTools>,
+    /// The agent's last word in each room, as the `friends` server was told.
+    last_words: friends_living::LastWords,
     /// Optional caller-supplied override replacing the full built-in toolset (e.g. unit tests).
     custom_tools: Option<Arc<dyn ToolExecutor>>,
     /// Extra tool executors (such as MCP client tools) composed alongside built-in tools.
@@ -2215,6 +2217,7 @@ impl Daemon {
             sandbox: OnceLock::new(),
             credentials,
             mcp_tools,
+            last_words: friends_living::LastWords::default(),
             custom_tools: None,
             extra_tools: Vec::new(),
             messages_home: ouro_mind::user_home_dir().filter(|_| cfg!(target_os = "macos")),
@@ -5613,8 +5616,26 @@ impl Daemon {
 
     /// Tells friends what the person said in a sense turn's room, one event for each message.
     pub fn observe_said(&self, req: &TurnRequest, said: &[ouro_sense_host::host::Said]) {
+        let Some(room) = friends_living::room_of(req)
+            .filter(|_| self.mcp_tools.has_server(friends_living::FRIENDS_SERVER))
+        else {
+            return;
+        };
+        let last_word = said
+            .iter()
+            .filter_map(|said| said.at_ms)
+            .min()
+            .map(|since| {
+                self.last_words.in_room(&room, || {
+                    let chat = &req.reply_to.as_ref()?.conversation_id;
+                    self.arc_store().ok()?.last_sent(chat, since).ok()?
+                })
+            });
+        let last_word = last_word.unwrap_or_default();
         let now_ms = self.clock.now_ms();
-        self.observe(friends_living::inbound_observation(req, said, now_ms));
+        self.observe(friends_living::inbound_observation(
+            req, said, &last_word, now_ms,
+        ));
     }
 
     /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`.
@@ -5624,7 +5645,10 @@ impl Daemon {
         said: &ouro_sense_host::host::Said,
         reply_to: Option<&str>,
     ) {
-        self.observe(friends_living::wrote_observation(req, said, reply_to));
+        let now_ms = self.clock.now_ms();
+        self.observe(friends_living::wrote_observation(
+            req, said, reply_to, now_ms,
+        ));
     }
 
     /// Tells friends what a sense turn that didn't finish had `delivered` in its room, less what
@@ -5635,7 +5659,10 @@ impl Daemon {
         delivered: &[Delivered],
         told: &friends_living::ToldSoFar,
     ) {
-        self.observe(friends_living::sent_observation(req, delivered, told));
+        let now_ms = self.clock.now_ms();
+        self.observe(friends_living::sent_observation(
+            req, delivered, told, now_ms,
+        ));
     }
 
     /// Has the sense host's listener tell friends what the turn answering `key` wrote in its room,
@@ -5674,6 +5701,7 @@ impl Daemon {
             &report.delivered,
             report.rest.as_ref(),
             told,
+            self.clock.now_ms(),
         ));
     }
 
@@ -5682,7 +5710,8 @@ impl Daemon {
         if let Some(args) = args {
             let _ = self
                 .mcp_tools
-                .call(friends_living::FRIENDS_SERVER, "observe", args);
+                .call(friends_living::FRIENDS_SERVER, "observe", args.clone());
+            self.last_words.note(&args, self.clock.now_ms());
         }
     }
 
