@@ -46,6 +46,8 @@ fn gh_items(text: &str) -> Vec<String> {
             .expect("GitHub repository pattern")
     });
     let mut items = Vec::new();
+    // A command goes on after a backslash that ends its line.
+    let text = text.replace("\\\n", " ");
     for command in text.split(['\n', ';', '|', '&', '(', ')', '`']) {
         let words = command.split_whitespace();
         let mut words = words
@@ -55,7 +57,7 @@ fn gh_items(text: &str) -> Vec<String> {
             })
             .skip_while(|w| *w != "gh" && !w.ends_with("/gh"))
             .skip(1);
-        let (mut kind, mut verb, mut repo, mut number) = (None, None, None, None);
+        let (mut kind, mut verb, mut repo, mut item) = (None, None, None, None);
         while let Some(word) = words.next() {
             match word {
                 "-R" | "--repo" => repo = words.next(),
@@ -66,18 +68,15 @@ fn gh_items(text: &str) -> Vec<String> {
                 _ if word.starts_with('-') => {}
                 _ if kind.is_none() => kind = Some(word),
                 _ if verb.is_none() => verb = Some(word),
-                _ if number.is_none()
-                    && !word.is_empty()
-                    && word.bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    number = Some(word);
-                }
+                _ if item.is_none() => item = Some(word),
                 _ => {}
             }
         }
         if let (Some("pr" | "issue"), Some(verb), Some(repo), Some(number)) =
-            (kind, verb, repo.and_then(|r| REPO.captures(r)), number)
+            (kind, verb, repo.and_then(|r| REPO.captures(r)), item)
             && !matches!(verb, "list" | "status" | "create")
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
         {
             items.push(format!("{}#{number}", repo[1].to_ascii_lowercase()));
         }
@@ -188,6 +187,12 @@ pub fn add_related(
             if other.prompt != JOB_WOKE && entry["purpose"] != json!(prompt) {
                 entry["prompt"] = json!(prompt);
             }
+            // One that tells somebody else is no duplicate, however alike the words are.
+            if let (Some(sense), Some(chat)) = (&other.target_sense, &other.target_conversation_id)
+            {
+                entry["target_sense"] = json!(redactor.redact(sense));
+                entry["target_conversation_id"] = json!(redactor.redact(chat));
+            }
             // The turns another machine ran are recorded there, so a count here would say 0.
             let cost = if elsewhere(other.machine_id.as_deref()) {
                 entry["counts"] = json!("not known here: another of your machines runs it");
@@ -213,7 +218,7 @@ pub fn add_related(
         Ok(others) => {
             reply["related_alarms"] = Value::Array(others);
             reply["related_alarms_note"] = json!(
-                "You set these other alarms yourself in earlier turns, for the same card or GitHub item as the new one, and they are still set. Counts are turns started in the last 24 hours and how many ended in rest. If the new alarm does the job of one of them, cancel that one now: pass its id to cancel_scheduled_task. Keep any that does something the new one doesn't."
+                "These other alarms of yours, set earlier for the same card or GitHub item as the new one, are still set. Counts are turns started in the last 24 hours and how many ended in rest. If the new alarm does all that one of them does, cancel that one now: pass its id to cancel_scheduled_task. Keep any that does something else or reports to another chat. list_scheduled_tasks with an id shows a cut prompt whole."
             );
         }
         Err(_) => {

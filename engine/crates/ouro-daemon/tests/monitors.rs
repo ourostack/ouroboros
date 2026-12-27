@@ -542,6 +542,7 @@ mod related_alarms {
             "gh pr checks --interval 30 42 --repo=boats/dock",
             "until gh pr view --repo https://github.com/boats/dock 42; do sleep 60; done",
             "gh -R boats/dock pr view 42",
+            "gh pr checks 42 \\\n  -R boats/dock",
             "Run gh pr checks 42 -R boats/dock, then go on.",
             "gh api repos/boats/dock/pulls/42",
             "gh api /repos/boats/dock/pulls/42",
@@ -558,7 +559,7 @@ mod related_alarms {
             "title":"Merged", "prompt":"Go on.", "on_event":"boats/dock#(41|42) .*merged"
         });
         let event = call(&tools, &ctx, "schedule_task", event);
-        assert_eq!(event["related_alarms"].as_array().unwrap().len(), 11);
+        assert_eq!(event["related_alarms"].as_array().unwrap().len(), 12);
         for other in [
             "gh pr checks --interval 42 7 -R boats/dock",
             "gh run watch 42 -R boats/dock",
@@ -575,6 +576,7 @@ mod related_alarms {
             "for pr in $all; do gh pr checks $pr -R boats/dock\nsleep 60; done",
             "until [ $(gh pr list -R boats/dock --json number | wc -l) -gt 0 ]; do sleep 60; done",
             "gh pr checks $pr -R boats/dock 2>&1 | tee log",
+            "Run gh pr checks $pr -R boats/dock every 60 minutes",
         ] {
             assert!(set(other).get("related_alarms").is_none(), "{other}");
         }
@@ -621,13 +623,24 @@ mod related_alarms {
                 .cas_update(KIND_SCHEDULED_TASKS, id, task.generation, &body)
                 .unwrap();
         }
+        let input = json!({
+            "title":"Tell Sam", "prompt":"Check boats/dock#7", "in_minutes":5,
+            "target_sense":"imessage", "target_conversation_id":"sam"
+        });
+        call(&tools, &ctx, "schedule_task", input);
         let reply = set("Again", 0);
         let related = reply["related_alarms"].as_array().unwrap();
         let order: Vec<_> = related.iter().map(|a| a["purpose"].as_str()).collect();
-        assert_eq!(order, [Some("Often"), Some("Seldom"), Some("Elsewhere")]);
+        assert_eq!(
+            order,
+            ["Often", "Seldom", "Tell Sam", "Elsewhere"].map(Some)
+        );
         assert_eq!(related[0]["rested_24h"], 3);
-        assert!(related[2].get("fired_24h").is_none());
-        assert!(related[2]["counts"].as_str().unwrap().contains("not known"));
+        assert!(related[0].get("target_sense").is_none());
+        assert_eq!(related[2]["target_sense"], "imessage");
+        assert_eq!(related[2]["target_conversation_id"], "sam");
+        assert!(related[3].get("fired_24h").is_none());
+        assert!(related[3]["counts"].as_str().unwrap().contains("not known"));
     }
 
     #[test]
