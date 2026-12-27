@@ -889,15 +889,61 @@ fn new_files_in_a_checkout_get_normal_modes_and_the_agents_own_stay_private() {
     );
     assert_eq!(mode_of(&outside.join("already")), 0o600);
 
-    // A private file a patch moves, or deletes and then puts back, stays private.
-    let (from, to) = (outside.join("already"), outside.join("moved"));
+    // A private file a patch moves stays private, and one from a checkout becomes private among
+    // the agent's own.
+    let (moved, own) = (outside.join("moved"), bundle.join("diary/moved"));
+    for (from, to) in [("already", &moved), ("appended", &own)] {
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-x\n+y\n*** End Patch\n",
+            outside.join(from).display(),
+            to.display()
+        );
+        call(&patches, "apply_patch", json!({"patch": patch}));
+        assert_eq!(mode_of(to), 0o600, "{from}");
+    }
+
+    // One a patch deletes is put back private when the rest can't be written: `z` can't be both
+    // a file and a folder.
     let patch = format!(
-        "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-x\n+y\n*** End Patch\n",
-        from.display(),
-        to.display()
+        "*** Begin Patch\n*** Delete File: {}\n*** Add File: {z}\n+x\n*** Add File: {z}/file\n+x\n*** End Patch\n",
+        moved.display(),
+        z = outside.join("z").display()
     );
-    call(&patches, "apply_patch", json!({"patch": patch}));
-    assert_eq!(mode_of(&to), 0o600);
+    let refused = patches.apply(&patch, &family).unwrap_err();
+    assert!(refused.contains("rolled back"), "{refused}");
+    assert!(std::fs::read_to_string(&moved).unwrap().starts_with('y'));
+    assert_eq!(mode_of(&moved), 0o600);
+}
+
+/// #4097: 644 and 755 whatever the umask, so a loose one doesn't let everyone write.
+#[cfg(unix)]
+#[test]
+fn new_files_in_a_checkout_are_not_writable_by_others_under_an_open_umask() {
+    if !under_umask(
+        "000",
+        "new_files_in_a_checkout_are_not_writable_by_others_under_an_open_umask",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let top = dir.path().canonicalize().unwrap();
+    let (bundle, checkout) = (top.join("me.ouro"), top.join("checkout"));
+    std::fs::create_dir(&bundle).unwrap();
+    std::fs::create_dir(&checkout).unwrap();
+    let files = FsTools::new(Place::new(&bundle, &bundle, None));
+    let call = ToolCall {
+        id: "c".into(),
+        name: "write_file".into(),
+        input: json!({"path": checkout.join("new/file"), "content": "x"}),
+    };
+    let family = ToolContext {
+        trust: Trust::Family,
+        ..ctx()
+    };
+    let out = files.execute(&call, &family);
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(mode_of(&checkout.join("new/file")), 0o644);
+    assert_eq!(mode_of(&checkout.join("new")), 0o755);
 }
 
 /// #4098: the daemon's umask is an ordinary one on most machines.

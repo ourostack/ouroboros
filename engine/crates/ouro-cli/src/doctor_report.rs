@@ -2221,13 +2221,16 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ));
     }
 
-    let open: Vec<String> = diagnostics
+    // `state/` comes first when it is open, since it is the way to the rest.
+    let mut open = diagnostics
         .iter()
-        .filter(|d| d["code"] == STATE_PERMISSIONS_LOOSE)
-        .map(|d| format!("{}. {}", text(&d["message"]), text(&d["repair"])))
-        .collect();
-    if !open.is_empty() {
-        out.push(Line::green("privacy", open.join(" ")));
+        .filter(|d| d["code"] == STATE_PERMISSIONS_LOOSE);
+    if let Some(first) = open.next() {
+        let mut line = Line::red("privacy", first);
+        if let (Some(fix), more @ 1..) = (&mut line.fix, open.count()) {
+            fix.push_str(&format!(" {more} more open: `--json` names each."));
+        }
+        out.push(line);
     }
 
     let behind_builds = |d: &Value| d["code"] == crate::launchd_check::BEHIND_BUILDS;

@@ -121,7 +121,8 @@ fn dry_run(root: &Path) -> (i32, Value) {
 }
 
 /// What doctor says of these bundles, each an agent on one machine, whatever else it says: one
-/// finding, its copies, because `sync` is off, and nothing else red or in error.
+/// finding, its copies, because `sync` is off, and nothing else red or in error, but for
+/// conversations other accounts may be able to read.
 fn one_machine(exit: i32, v: &Value) {
     assert_eq!(exit, EXIT_FINDINGS, "{v}");
     assert_eq!(v["data"]["copies"], json!({"off": "sync_off"}), "{v}");
@@ -133,7 +134,14 @@ fn one_machine(exit: i32, v: &Value) {
             .filter(|l| l["ok"] == false)
             .map(|l| &l["area"])
             .collect();
-        assert_eq!(red, [&json!("copies")], "{v}");
+        let mut want = vec!["copies"];
+        if diagnostics
+            .iter()
+            .any(|d| d["code"] == "state_permissions_loose")
+        {
+            want.push("privacy");
+        }
+        assert_eq!(red, want, "{v}");
     }
 }
 
@@ -251,7 +259,6 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
 
     // Plain doctor names every problem `--fix` repairs, with an agent-runnable repair.
     let (exit, report) = doctor(&root);
-    // Info and warnings fail no check: the one finding is the copies.
     one_machine(exit, &report);
     let missing = diagnostics(&report, "state_dir_missing");
     for path in ["state/media", "state/senses"] {
@@ -796,6 +803,27 @@ fn a_state_folder_linked_from_elsewhere_is_never_followed() {
     );
 }
 
+/// An older daemon that still runs has the files beside its database open to others too.
+#[cfg(unix)]
+#[test]
+fn one_fix_closes_a_database_in_use_and_the_files_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = untidy_bundle(dir.path());
+    let in_use = ouro_arc::ArcStore::open(&ouro_arc::bundle_db_path(&root)).unwrap();
+    let files = ["state/ouro.db", "state/ouro.db-shm", "state/ouro.db-wal"];
+    for file in files {
+        set_mode(&root.join(file), 0o644);
+    }
+
+    let (_, done) = fix(&root);
+    let applied = paths(&done, "applied");
+    for file in files {
+        assert!(applied.iter().any(|a| a == file), "{file}: {applied:?}");
+        assert_eq!(mode(&root.join(file)), 0o600, "{file}");
+    }
+    drop(in_use);
+}
+
 #[cfg(unix)]
 #[test]
 fn an_open_state_folder_on_another_disk_is_named_and_left() {
@@ -926,10 +954,11 @@ fn text_output_names_each_repair_and_what_is_left() {
     // Plain doctor points at `--fix` while there are repairs to make, and only then.
     let plain = call(&["doctor", "--bundle", b]);
     assert_eq!(plain.exit, EXIT_FINDINGS, "{}", plain.stderr);
+    let red = if cfg!(unix) { 2 } else { 1 };
     assert!(
-        plain.stdout.starts_with("untidy: 1 red\n")
-            && plain.stdout.contains("\n  copies  red    `sync` is off"),
-        "the one finding is the copies: {}",
+        plain.stdout.starts_with(&format!("untidy: {red} red\n"))
+            && plain.stdout.contains("red    `sync` is off"),
+        "the findings are the copies and, on Unix, the open state/: {}",
         plain.stdout
     );
     assert!(

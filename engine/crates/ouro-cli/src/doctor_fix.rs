@@ -256,12 +256,7 @@ impl Scan {
     /// since, or a file this user can't change.
     #[cfg(unix)]
     fn private_state(&mut self, root: &Path) {
-        let database_open = open_to_others(&ouro_arc::bundle_db_path(root)).is_some();
         for rel in ouro_arc::PRIVATE_STATE {
-            // SQLite makes the files beside the database with its mode, so its finding says it all.
-            if database_open && rel.contains("db-") {
-                continue;
-            }
             let path = under(root, rel);
             if rel == "state" && path.is_symlink() {
                 self.linked_state(&path);
@@ -586,7 +581,11 @@ fn apply(root: &Path, repair: &Repair) -> io::Result<()> {
     match &repair.action {
         Action::CreateDir => create_private_dir(&path),
         #[cfg(unix)]
-        Action::Chmod { to, .. } => set_mode(&path, *to),
+        Action::Chmod { to, .. } => match set_mode(&path, *to) {
+            // The files beside a database go when its last connection closes.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            set => set,
+        },
         Action::AddFrontmatter {
             original, bytes, ..
         } => replace_file(&path, original, bytes),

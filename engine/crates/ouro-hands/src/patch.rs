@@ -121,7 +121,7 @@ impl PatchTools {
 
     /// Writes `path`, with `mode` when the file had one before.
     fn write(&self, path: &Path, bytes: &[u8], mode: Option<&Permissions>) -> std::io::Result<()> {
-        let mut file = self.place.open_to_write(path, false)?;
+        let mut file = self.place.open_to_write(path, false, mode.is_some())?;
         if let Some(mode) = mode {
             let _ = file.set_permissions(mode.clone());
         }
@@ -224,9 +224,13 @@ impl PatchTools {
                         apply_hunks(path, &existing, hunks)?
                     };
                     if dst != src {
-                        // A moved file keeps its mode, so a private one stays private.
+                        // A moved file keeps its mode, so a private one stays private. One from
+                        // a checkout becomes private among the agent's own files.
                         let mode = std::fs::metadata(&src).ok().map(|m| m.permissions());
-                        if let Some(mode) = moved_modes.remove(&src).or(mode) {
+                        if let Some(mut mode) = moved_modes.remove(&src).or(mode) {
+                            if self.place.is_shareable(&src) && !self.place.is_shareable(&dst) {
+                                close(&mut mode);
+                            }
                             moved_modes.insert(dst.clone(), mode);
                         }
                         staged.insert(src.clone(), StagedContent::Deleted);
@@ -365,6 +369,16 @@ impl PatchTools {
         Ok(contained)
     }
 }
+
+/// Takes everyone else's access off `mode`.
+#[cfg(unix)]
+fn close(mode: &mut Permissions) {
+    use std::os::unix::fs::PermissionsExt;
+    mode.set_mode(mode.mode() & !ouro_core::private_files::OTHERS);
+}
+
+#[cfg(not(unix))]
+fn close(_: &mut Permissions) {}
 
 fn record_missing_dirs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let mut missing = Vec::new();

@@ -141,7 +141,7 @@ impl Place {
 
     /// Whether a new file at `path` gets a checkout's usual modes, as one a shell command makes
     /// does (#3610). The agent's own files keep the daemon's umask, but for a checkout among them.
-    fn is_shareable(&self, path: &Path) -> bool {
+    pub(crate) fn is_shareable(&self, path: &Path) -> bool {
         let bundle = self.bundle();
         // The file isn't there yet, and nor may its folder be.
         let there = path.ancestors().skip(1).find(|dir| dir.is_dir());
@@ -158,8 +158,14 @@ impl Place {
     }
 
     /// Opens `path` to be written, creating it and its folders if missing. Something already
-    /// there keeps its mode. `append` keeps what the file holds, and can read it.
-    pub(crate) fn open_to_write(&self, path: &Path, append: bool) -> std::io::Result<File> {
+    /// there keeps its mode. `append` keeps what the file holds, and can read it. `private` makes
+    /// a new file 0600, for a caller that then sets its mode.
+    pub(crate) fn open_to_write(
+        &self,
+        path: &Path,
+        append: bool,
+        private: bool,
+    ) -> std::io::Result<File> {
         let shareable = cfg!(unix) && self.is_shareable(path);
         if let Some(parent) = path.parent() {
             let missing = parent.ancestors().take_while(|dir| !dir.exists());
@@ -171,11 +177,15 @@ impl Place {
             }
             std::fs::create_dir_all(parent)?;
         }
-        let mut options = File::options();
+        let mut options = if private {
+            ouro_core::private_files::options()
+        } else {
+            File::options()
+        };
         options.write(true).read(append).append(append);
         match options.clone().create_new(true).open(path) {
             Ok(file) => {
-                if shareable {
+                if shareable && !private {
                     share(&file, 0o644);
                 }
                 Ok(file)
@@ -257,13 +267,13 @@ impl Place {
     }
 }
 
-/// Adds `bits` to the mode of a new file or folder, which keeps a shared group's own. Best effort:
-/// a disk that keeps no modes still keeps the file.
+/// Gives a new file or folder the permissions `bits` whatever the umask, and leaves the setgid bit
+/// a shared folder passes on. Best effort: a disk that keeps no modes still keeps the file.
 #[cfg(unix)]
 fn share(made: &File, bits: u32) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = made.metadata() {
-        let mode = meta.permissions().mode() | bits;
+        let mode = (meta.permissions().mode() & !0o777) | bits;
         let _ = made.set_permissions(std::fs::Permissions::from_mode(mode));
     }
 }
@@ -772,7 +782,7 @@ impl FsTools {
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
         let (bytes, shown) = (content.len(), rel(&self.place.root(ctx.trust)?, &path));
         let said = if append {
-            let file = self.place.open_to_write(&path, true);
+            let file = self.place.open_to_write(&path, true, false);
             let mut last = *b"\n";
             file.and_then(|mut f| {
                 if had > 0 {
@@ -789,7 +799,7 @@ impl FsTools {
                 "added {bytes} bytes on a new line at the end of {shown}, after the {had} it had"
             )
         } else {
-            (self.place.open_to_write(&path, false))
+            (self.place.open_to_write(&path, false, false))
                 .and_then(|mut file| file.write_all(content.as_bytes()))
                 .map_err(|e| e.to_string())?;
             match had {
