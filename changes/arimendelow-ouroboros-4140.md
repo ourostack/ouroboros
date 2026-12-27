@@ -1,1 +1,1 @@
-On a Mac, background jobs that are running when `ouro-v2` updates keep the permissions it was given, so they no longer fail or raise permission prompts partway through. This starts with the update after the one that brings this change.
+On a Mac, background jobs that are running when one `ouro-v2` release updates to the next keep its Automation, Accessibility and Screen Recording permissions, so they no longer lose them or raise prompts partway through. This starts with the update after the one that brings this change.
