@@ -250,6 +250,7 @@ describe("ouro up: CLI update flow", () => {
     // pass's, and the pass then read the newer daemon as a failure and rolled back.
     const deps = makeDeps({
       acquireSelfUpdateLock: vi.fn(() => null),
+      syncGlobalOuroBotWrapper: vi.fn(),
       checkForCliUpdate: vi.fn(async () => ({ available: true, latestVersion: "0.1.0-alpha.90" })),
       readVersionIntent: vi.fn(() => ({ schemaVersion: 1, mode: "latest", targetVersion: "0.1.0-alpha.80" })),
       installCliVersion: vi.fn(async () => {}),
@@ -266,6 +267,7 @@ describe("ouro up: CLI update flow", () => {
     expect(deps.activateCliVersion).not.toHaveBeenCalled()
     expect(deps.writeVersionIntent).not.toHaveBeenCalled()
     expect(deps.reExecFromNewVersion).not.toHaveBeenCalled()
+    expect(deps.syncGlobalOuroBotWrapper).not.toHaveBeenCalled()
   })
 
   it("holds the self-update lock while it installs and frees it before re-executing", async () => {

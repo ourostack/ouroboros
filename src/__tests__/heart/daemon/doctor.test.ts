@@ -297,6 +297,14 @@ exec node "$ENTRY" "$@"
     const current = checkCliPath(createMockDeps({ readFileSync: readFileFor({ [statePath]: state("current", "current at 0.1.0-alpha.1836") }) }))
     expect(current.checks[1]).toMatchObject({ status: "pass", detail: expect.stringContaining("current at 0.1.0-alpha.1836") })
 
+    const freshButStuck = JSON.stringify({
+      schemaVersion: 1, outcome: "deferred", lastRunAt: new Date().toISOString(),
+      deferredSince: new Date(Date.now() - 86_400_000).toISOString(), currentVersion: "0.1.0-alpha.1836",
+      latestVersion: "0.1.0-alpha.1900", waitingInstalled: true, detail: "not enough memory",
+    })
+    const stuck = checkCliPath(createMockDeps({ readFileSync: readFileFor({ [statePath]: freshButStuck }) }))
+    expect(stuck.checks[1]).toMatchObject({ id: "cli.updates", status: "warn", detail: expect.stringMatching(/needs attention.*not enough memory.*ouro update 0.1.0-alpha.1900/) })
+
     const held = checkCliPath(createMockDeps({
       readFileSync: readFileFor({ [statePath]: state("current", "current").replace(/"lastRunAt":"[^"]*"/, '"lastRunAt":"2020-01-01T00:00:00.000Z"') }),
       macUpdates: () => ({ by: "held", heldBy: "slugger" }),

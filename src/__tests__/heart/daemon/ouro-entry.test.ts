@@ -89,7 +89,8 @@ describe("ouro CLI entrypoint", () => {
     await Promise.resolve()
 
     expect(runOuroCli).toHaveBeenCalledWith(["status"])
-    expect(configureDaemonRuntimeLogger).toHaveBeenCalledWith("ouro")
+    expect(configureDaemonRuntimeLogger).not.toHaveBeenCalled()
+    expect((await import("../../../heart/daemon/compile-cache")).ouroCompileCacheDirectory).toBeNull()
     expect(emitNervesEvent).toHaveBeenCalledWith(
       expect.objectContaining({ event: "daemon.cli_entry_start" }),
     )
@@ -126,7 +127,7 @@ describe("ouro CLI entrypoint", () => {
     expect(emitNervesEvent).toHaveBeenCalledWith(
       expect.objectContaining({ event: "daemon.cli_entry_error" }),
     )
-    expect(configureDaemonRuntimeLogger).toHaveBeenCalledWith("ouro")
+    expect(configureDaemonRuntimeLogger).not.toHaveBeenCalled()
     expect(stderrSpy).toHaveBeenCalledWith("fail\n")
     expect(exitSpy).toHaveBeenCalledWith(1)
 
@@ -192,7 +193,7 @@ describe("ouro CLI entrypoint", () => {
         meta: expect.objectContaining({ error: "string-failure" }),
       }),
     )
-    expect(configureDaemonRuntimeLogger).toHaveBeenCalledWith("ouro")
+    expect(configureDaemonRuntimeLogger).not.toHaveBeenCalled()
     expect(stderrSpy).toHaveBeenCalledWith("string-failure\n")
     expect(exitSpy).toHaveBeenCalledWith(1)
 

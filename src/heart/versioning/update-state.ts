@@ -29,6 +29,11 @@ export interface SelfUpdateState {
   /** Release source that answered the version lookup or served the install. */
   source?: string
   detail?: string
+  /** The same machine can miss many releases in one uninterrupted wait. */
+  deferredSince?: string
+  waitingInstalled?: boolean
+  notifiedAgent?: string
+  noticeError?: string
   /** Versions that failed their smoke test or health check; never retried. */
   failedVersions: string[]
   consecutiveFailures: number
@@ -43,6 +48,17 @@ export interface UpdateStateDeps {
 }
 
 export const UPDATER_INTERVAL_SECONDS = 60 * 60
+
+// Slugger, #3856, 2026-12-27: a day without progress needs attention, not another quiet retry.
+export const DEFERRED_NOTICE_MS = 24 * 60 * 60 * 1000
+
+export function updateOverdue(state: SelfUpdateState, now: number): boolean {
+  return now - Date.parse(state.deferredSince ?? "") >= DEFERRED_NOTICE_MS
+}
+
+export function retryUpdate(state: SelfUpdateState): string {
+  return state.waitingInstalled && state.latestVersion ? `ouro update ${state.latestVersion}` : "ouro self-update"
+}
 
 export function updateStatePath(homeDir = os.homedir()): string {
   return path.join(homeDir, ".ouro-cli", "update-state.json")
@@ -128,11 +144,12 @@ export function formatUpdateStatusLine(
       line = `Updates: pinned to ${version} (checked ${age}; ${state.detail ?? "pin honored"})`
       break
     case "deferred":
-      line = `Updates: ${state.latestVersion ?? "a new version"} waits, staying on ${version} (checked ${age}; ${state.detail ?? "deferred"})`
+      line = `Updates: ${updateOverdue(state, options.now) ? "needs attention: " : ""}${state.latestVersion ?? "a new version"} waits${state.deferredSince ? ` since ${state.deferredSince}` : ""} (checked ${age}; ${state.detail ?? "deferred"}); retry: \`${retryUpdate(state)}\``
       break
     default:
       line = `Updates: needs attention: ${state.outcome} ${age} on ${version}${state.latestVersion ? ` (latest ${state.latestVersion})` : ""}: ${state.detail ?? "no detail"}`
   }
+  if (state.noticeError) line += `; agent notice failed: ${state.noticeError}`
   if (stale) {
     line += `; needs attention: the updater has not run since ${state.lastRunAt}`
   }

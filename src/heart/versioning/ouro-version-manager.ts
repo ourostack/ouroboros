@@ -362,7 +362,7 @@ export function selectVersionsToPrune(
  */
 export function pruneOldVersions(
   retain: number = DEFAULT_RETAIN_VERSIONS,
-  deps: Pick<OuroVersionManagerDeps, "homeDir" | "readdirSync" | "readlinkSync" | "rmSync"> & { waiting?: string } = {},
+  deps: Pick<OuroVersionManagerDeps, "homeDir" | "readdirSync" | "readlinkSync" | "rmSync"> & { waiting?: string; preserve?: string[] } = {},
 ): { kept: string[]; deleted: string[]; failed: Array<{ version: string; error: string }> } {
   const cliHome = getOuroCliHome(deps.homeDir)
   /* v8 ignore start -- dep defaults: tests always inject @preserve */
@@ -393,6 +393,8 @@ export function pruneOldVersions(
   const failed: Array<{ version: string; error: string }> = []
 
   for (const version of toDelete) {
+    // During drift the live daemon and the recorded launch target can both differ from CurrentVersion.
+    if (deps.preserve?.includes(version)) continue
     const versionDir = path.join(versionsDir, version)
     try {
       rmSync(versionDir, { recursive: true, force: true })
