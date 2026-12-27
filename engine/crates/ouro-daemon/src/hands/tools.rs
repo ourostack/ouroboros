@@ -1779,16 +1779,24 @@ impl DaemonTools {
             .filter(|_| whole)
             .and_then(|s| s.machine());
         let now = self.clock.now_ms();
-        if input.get("check").is_some() || input.get("accept").is_some() {
+        let text = |key: &str| {
+            input
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(id) = text("accept").or(text("check")) {
             let machine = machine.ok_or("Check or accept on the original machine in a top-level session where only Family reads the now board.")?;
-            if !input.as_object().is_some_and(|args| args.len() == 1) {
+            let blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
+            let given = input.as_object().into_iter().flatten();
+            if given.filter(|(_, value)| !blank(value)).count() != 1 {
                 return Err(
                     "Send only `check` or `accept` with the offer id, separate from a new report."
                         .into(),
                 );
             }
-            let taking = input.get("accept").is_some();
-            let id = required_str(input, if taking { "accept" } else { "check" })?;
+            let taking = text("accept").is_some();
             let result = crate::nerves::friction::respond(
                 &self.bundle_root,
                 &machine,
@@ -1798,13 +1806,6 @@ impl DaemonTools {
             )?;
             return Ok(self.friction_receipt(result));
         }
-        let text = |key: &str| {
-            input
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        };
         let component = text("component").ok_or("`component` (non-empty string) is required")?;
         let severity = text("severity")
             .map(str::to_ascii_lowercase)
