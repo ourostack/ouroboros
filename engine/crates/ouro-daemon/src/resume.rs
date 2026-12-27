@@ -188,6 +188,20 @@ pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
     sent
 }
 
+/// `history` with what the step `waiting` stopped had finished by then, which only the checkpoint
+/// holds until the turn goes on.
+pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -> Vec<Message> {
+    let mut history = history.to_vec();
+    let calls = |m: &Message| m.tool_uses().iter().any(|c| c.0 == waiting.tool_call.id);
+    let result = |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { .. });
+    if let Some(at) = history.iter().rposition(calls)
+        && !(history[at + 1..].iter()).any(|m| m.content.iter().any(result))
+    {
+        history.insert(at + 1, Message::user(waiting.completed.clone()));
+    }
+    history
+}
+
 /// Where the turn that `history` ends in opened.
 pub(crate) fn opened(history: &[Message]) -> usize {
     let opening = |m: &Message| turn_key(m).is_some();
@@ -400,7 +414,11 @@ mod tests {
             )
             .unwrap();
         store
-            .record_receipt(&to, &json!({"external_message_id": "m9"}), 2)
+            .record_receipt(
+                &to,
+                &json!({"external_message_id": "m9", "delivered_at": 1}),
+                2,
+            )
             .unwrap();
         // The same fallback call id with other words, or in a call that isn't valid, is not it.
         for (input, sent) in [(send, true), (reply, false), (json!({}), false)] {
@@ -412,7 +430,12 @@ mod tests {
                 found(&store, &mut history),
                 Found::Steps { start: 0, .. }
             ));
-            assert_eq!(delivered(&history, "k").len(), usize::from(sent));
+            let went = delivered(&history, "k");
+            assert_eq!(went.len(), usize::from(sent));
+            if sent {
+                let first = (went[0].text.as_str(), went[0].at_ms);
+                assert_eq!(first, ("On my way", Some(1)), "as first sent");
+            }
             let result = serde_json::to_string(&history[2].content[0]).unwrap();
             assert_eq!(result.contains("m9"), sent, "{result}");
             assert_eq!(result.contains(OUTCOME_UNKNOWN), !sent, "{result}");

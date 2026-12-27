@@ -1332,6 +1332,11 @@ impl DaemonTools {
             host.turn_wrote(&ctx.session_id);
         }
         let mut receipt = sent.receipt(sense, conversation_id);
+        // From the journal, so a retry says when it first went.
+        let journaled = host.store().get_side_effect(&idempotency_key);
+        if let Some(first) = journaled.ok().flatten().and_then(|row| row.receipt) {
+            receipt["delivered_at"] = first["delivered_at"].clone();
+        }
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
         }
@@ -2522,6 +2527,7 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
         "sense": input["sense"],
         "conversation_id": input["conversation_id"],
         "message_id": receipt["external_message_id"],
+        "delivered_at": receipt["delivered_at"],
         "replayed": true,
     })
     .to_string()

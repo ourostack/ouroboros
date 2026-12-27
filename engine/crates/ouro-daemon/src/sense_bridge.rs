@@ -229,15 +229,13 @@ impl DaemonTurnRunner {
                 self.reply(report, turn)
             }
             Err(err) => {
+                let sent = self.daemon.saved_turn_deliveries(&turn.session, key);
+                self.daemon.observe_sent(turn, &sent, &so_far);
                 let mut reply = reply_from_error(err);
                 if let TurnReply::Refused { already_sent, .. } = &mut reply
                     && let Some(to) = &turn.reply_to
                 {
-                    *already_sent = self
-                        .daemon
-                        .saved_turn_deliveries(&turn.session, key)
-                        .iter()
-                        .any(|d| d.is_to(&to.sense, &to.conversation_id));
+                    *already_sent = (sent.iter()).any(|d| d.is_to(&to.sense, &to.conversation_id));
                 }
                 reply
             }
@@ -277,15 +275,14 @@ impl DaemonTurnRunner {
                             so_far.read_since = true;
                         }
                         Told::Wrote {
-                            message_id,
+                            said,
                             earlier,
                             done,
                         } => {
                             // friends knows a message it has by its id. Without one it would
                             // count it twice.
-                            if !earlier || message_id.is_some() {
-                                let (id, to) = (message_id.as_deref(), last_read.as_deref());
-                                self.daemon.observe_wrote(turn, id, to);
+                            if !earlier || said.message_id.is_some() {
+                                (self.daemon).observe_wrote(turn, &said, last_read.as_deref());
                             }
                             so_far.wrote += 1;
                             so_far.read_since &= earlier;
@@ -303,9 +300,12 @@ impl DaemonTurnRunner {
         })
     }
 
-    /// Tells friends what `turn` answered, less what it was `told` while the turn ran.
+    /// Tells friends what `turn` answered, less what it was `told` while the turn ran. One that
+    /// was stopped, failed or waits for an approval has only what it had already delivered.
     fn tell_answer(&self, turn: &TurnRequest, report: &crate::TurnReport, told: &ToldSoFar) {
-        if observe_answer(turn, report) {
+        if report.status != "completed" {
+            self.daemon.observe_sent(turn, &report.delivered, told);
+        } else if observe_answer(turn, report) {
             self.daemon.observe_answer(turn, report, told);
         }
     }
@@ -1229,6 +1229,8 @@ mod observation_tests {
             sense: "imessage".into(),
             conversation_id: "club".into(),
             message_id: Some("two".into()),
+            text: "hello".into(),
+            at_ms: None,
         });
         assert!(observe_answer(&req, &report));
         for status in ["cancelled", "awaiting_approval", "timed_out"] {

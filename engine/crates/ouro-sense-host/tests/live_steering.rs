@@ -1721,8 +1721,12 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     gate.wait_reached(2);
     rig.host.turn_saved(turn);
     rig.host.turn_saved(turn);
-    let wrote = vec![Some("a1".to_string()), None];
-    let told = rig.host.tell_wrote(turn, wrote, false).unwrap();
+    let wrote = [Some("a1".to_string()), None].map(|message_id| Said {
+        message_id,
+        text: "wrote".into(),
+        at_ms: Some(7),
+    });
+    let told = rig.host.tell_wrote(turn, wrote.to_vec(), false).unwrap();
     assert!(
         rig.host
             .tell_wrote("chat:chat-dm:other", vec![], false)
@@ -1733,7 +1737,7 @@ fn a_turns_listener_hears_each_message_it_is_given_once() {
     let heard: Vec<_> = (reads.iter())
         .map(|told| match told {
             Told::Read(read) => said(&read),
-            Told::Wrote { message_id, .. } => (message_id.unwrap_or_default(), "wrote".into()),
+            Told::Wrote { said, .. } => (said.message_id.unwrap_or_default(), said.text),
         })
         .collect();
     assert_eq!(

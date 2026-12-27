@@ -283,6 +283,7 @@ impl Job {
         (!text.is_empty()).then(|| Said {
             message_id: (self.params.transport_meta.get("message_id")).and_then(id_text),
             text,
+            at_ms: Some(self.params.sent_at).filter(|at| *at > 0),
         })
     }
 
@@ -337,12 +338,14 @@ struct Turn {
     tell: Option<Sender<Told>>,
 }
 
-/// One message a turn was given, in its sender's own words.
+/// One message a turn was given or wrote, in its sender's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
     /// Its platform id, when its sense gives one.
     pub message_id: Option<String>,
     pub text: String,
+    /// When it was sent, or for one a turn wrote, delivered.
+    pub at_ms: Option<u64>,
 }
 
 /// What [`Host::said`]'s listener hears while a turn runs, in the order it happened.
@@ -352,8 +355,7 @@ pub enum Told {
     Read(Said),
     /// The turn wrote to the chat it answers.
     Wrote {
-        /// The message's platform id, when its sense gives one.
-        message_id: Option<String>,
+        said: Said,
         /// Whether an earlier attempt of the turn wrote it, so it may have been told before.
         earlier: bool,
         /// Dropped once it is told.
@@ -1447,20 +1449,20 @@ impl Host {
         })
     }
 
-    /// Gives [`Host::said`]'s listener the messages the turn wrote to the chat it answers, by
-    /// platform id. What comes back closes once they are told. `None` when nobody listens.
+    /// Gives [`Host::said`]'s listener the messages the turn wrote to the chat it answers.
+    /// What comes back closes once they are told. `None` when nobody listens.
     pub fn tell_wrote(
         &self,
         turn_key: &str,
-        messages: Vec<Option<String>>,
+        messages: Vec<Said>,
         earlier: bool,
     ) -> Option<Receiver<()>> {
         let tell = self.on_turn(turn_key, |turn| turn.tell.clone())??;
         let (done, told) = std::sync::mpsc::channel();
-        for message_id in messages {
+        for said in messages {
             let done = done.clone();
             let _ = tell.send(Told::Wrote {
-                message_id,
+                said,
                 earlier,
                 done,
             });
