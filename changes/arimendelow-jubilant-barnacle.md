@@ -1,0 +1,1 @@
+`ouro-v2 auth` now saves and restores API keys for Anthropic, OpenAI and MiniMax as well as GitHub Copilot sign-ins. On Windows it saves directly to the agent's vault and reports a failure if it can't confirm the write. `ouro provider refresh` takes the current vault copy for each configured v2 lane and enabled fallback provider.
