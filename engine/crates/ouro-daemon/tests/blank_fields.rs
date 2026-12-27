@@ -1,0 +1,190 @@
+//! Some models fill in every field of a tool and put `""` in the ones they don't use. Every
+//! built-in tool reads such a field as left out. This calls the ones a daemon always lists; those
+//! a turn or a Mac's Messages adds (`rest`, `subagent_spawn`, `read_chat`) are tested with their
+//! own set-up. A call that needs a vault or a connected sense may stop there first.
+
+use ouro_core::Trust;
+use ouro_core::exec::{Clock, ManualClock};
+use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
+
+/// A call of each tool that has optional text, with only the fields it needs.
+fn calls() -> Vec<(&'static str, Value)> {
+    vec![
+        // First, because it reads back the calls made before it.
+        ("peek_session", json!({})),
+        ("arc_query", json!({"table": "obligations"})),
+        ("grep", json!({"pattern": "Keep the wor[k]"})),
+        ("list_scheduled_tasks", json!({})),
+        ("list_skills", json!({})),
+        (
+            "mail_sender",
+            json!({"sender": "pat@example.com", "decision": "let_in"}),
+        ),
+        ("recall_memory", json!({})),
+        ("recall_memory", json!({"query": "boat", "kinds": [""]})),
+        (
+            "report_friction",
+            json!({"component": "shell", "severity": "low", "symptom": "slow"}),
+        ),
+        (
+            "schedule_task",
+            json!({"title": "t", "prompt": "p", "in_minutes": 5}),
+        ),
+        (
+            "schedule_task",
+            json!({"title": "t", "prompt": "p", "on_event": "ping"}),
+        ),
+        (
+            "schedule_task",
+            json!({"title": "t", "prompt": "p", "cron": "0 4 * * *"}),
+        ),
+        (
+            "send_message",
+            json!({"sense": "imessage", "conversation_id": "chat-1", "text": "hi"}),
+        ),
+        (
+            "set_time_zone",
+            json!({"time_zone": "Asia/Tokyo", "friend_id": "friend-pat"}),
+        ),
+        ("shared_login", json!({})),
+        ("shell", json!({"command": "echo hi"})),
+        (
+            "steer_session",
+            json!({"session": "imessage:chat-1", "guidance": "skip it"}),
+        ),
+        (
+            "track_promise",
+            json!({"action": "open", "friend": "Pat", "promise": "send the deck"}),
+        ),
+        ("tune_habit", json!({"id": "heartbeat", "cadence": "2h"})),
+        ("tune_habit", json!({"id": "heartbeat", "status": "paused"})),
+        ("view_image", json!({"path": "dot.png"})),
+        ("voice_call", json!({"to": "+15550142"})),
+        ("whereabouts", json!({"friend_id": "friend-pat"})),
+    ]
+}
+
+/// It goes to the web, so nothing here calls it.
+const NOT_CALLED: [&str; 1] = ["web_search"];
+
+fn bundle(dir: &Path) -> std::path::PathBuf {
+    let root = dir.join("companion.ouro");
+    let write = |rel: &str, bytes: &[u8]| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let agent = json!({
+        "name": "companion",
+        "outward": {"provider": "synthetic", "model": "synthetic-1"},
+        "inner": {"provider": "synthetic", "model": "synthetic-1"},
+    });
+    write(".gitignore", b"state/\n");
+    write("agent.json", agent.to_string().as_bytes());
+    write("psyche/SOUL.md", b"Helpful, truthful, reversible.");
+    write("dot.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+    write(
+        "habits/heartbeat.md",
+        b"---\ntitle: Heartbeat\ncadence: 30m\nafter_activity: 5m\nstatus: active\n---\nKeep the work moving.\n",
+    );
+    write(
+        "friends/friend-pat.json",
+        br#"{"id":"friend-pat","name":"Pat","trustLevel":"family","kind":"human"}"#,
+    );
+    root
+}
+
+fn optional_text(schema: &Value) -> Vec<String> {
+    let required = schema["required"].as_array().cloned().unwrap_or_default();
+    let fields = schema["properties"].as_object().into_iter().flatten();
+    fields
+        .filter(|(name, field)| field["type"] == "string" && !required.contains(&json!(name)))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// What each call answered on one new desk, without the parts that differ on every run.
+fn answers<'a>(calls: impl Iterator<Item = (&'a str, &'a Value)>) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    // Paths come out in several forms on Windows, and only this name differs between desks.
+    let place = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let clock = Arc::new(ManualClock::new(1_798_000_000_000));
+    let root = bundle(dir.path());
+    let daemon = Daemon::open(&root).unwrap();
+    let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+    let varies = regex::Regex::new("[0-9a-f]{8,}|\"(took|duration|elapsed)[a-z_]*\":[0-9.]+");
+    let varies = varies.unwrap();
+    let answer = |(n, (tool, input)): (usize, (&str, &Value))| {
+        clock.advance(1_000);
+        let session = format!("pat-{n}");
+        let mut req = TurnRequest::new(&session, &format!("/tool {tool} {input}"));
+        req.transport = Some("imessage".into());
+        req.friend_id = Some("friend-pat".into());
+        req.trust = Trust::Family;
+        daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+        // The stand-in's reply shows only the start of what the tool said.
+        let (said, _) = crate::scheduler::last_tool_result_for_session(&root, &session);
+        // A tool that reads the chat back quotes the call itself.
+        let quoted = json!(input.to_string()).to_string();
+        let said = said
+            .replace(quoted.trim_matches('"'), "<call>")
+            .replace(&place, "<dir>");
+        varies.replace_all(&said, "#").into_owned()
+    };
+    calls.enumerate().map(answer).collect()
+}
+
+#[test]
+fn a_blank_optional_field_is_the_same_as_leaving_it_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = (Daemon::open(bundle(dir.path())).unwrap())
+        .tool_descriptors()
+        .unwrap();
+    let calls = calls();
+    for tool in &tools {
+        let fields = optional_text(&tool.input_schema);
+        assert!(
+            fields.is_empty()
+                || NOT_CALLED.contains(&&*tool.name)
+                || calls.iter().any(|(name, _)| *name == tool.name),
+            "`{}` has optional text ({fields:?}): add a call of it to `calls`",
+            tool.name
+        );
+    }
+    let fill = |(name, call): &(&str, Value)| {
+        let tool = tools.iter().find(|t| t.name == *name);
+        let mut filled = call.clone();
+        for field in optional_text(&tool.expect(name).input_schema) {
+            if filled.get(&field).is_none() {
+                filled[field] = json!("");
+            }
+        }
+        filled
+    };
+    let filled: Vec<Value> = calls.iter().map(fill).collect();
+    let without = answers(calls.iter().map(|(name, call)| (*name, call)));
+    let with = answers(calls.iter().map(|(name, _)| *name).zip(&filled));
+    let mut wrong = Vec::new();
+    for (n, (name, _)) in calls.iter().enumerate() {
+        println!(
+            "{name}: {}",
+            without[n].chars().take(160).collect::<String>()
+        );
+        if with[n] != without[n] {
+            wrong.push(format!(
+                "{name} {}\n  blank: {}\n  left out: {}",
+                filled[n], with[n], without[n]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
