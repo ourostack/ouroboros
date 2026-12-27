@@ -1749,6 +1749,10 @@ impl OtherCopies for Copies {
         lock(&self.state).any_says(key, |t| t.state == "done")
     }
 
+    fn answered(&self, key: &str) -> bool {
+        lock(&self.state).any_says(key, |t| t.state == "done" && t.went_out != Some(false))
+    }
+
     fn given(&self, key: &str) -> Say {
         let state = lock(&self.state);
         if state.any_says(key, |t| t.went_out == Some(true)) {
