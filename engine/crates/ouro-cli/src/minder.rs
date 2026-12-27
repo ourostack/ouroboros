@@ -455,6 +455,9 @@ impl Host for Here<'_> {
 /// What `up` says of the minder of the agent at `bundle`, after writing its job when it is missing.
 /// `up` asks only for an agent kept where agents live, never a throwaway or synthetic one.
 pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
+    if !crate::startup::valid_name(agent) {
+        return " No startup jobs: use an agent name with letters, digits, dots, dashes or underscores.".into();
+    }
     let (Some(home), Ok(exe)) = (crate::user_home_dir(), std::env::current_exe()) else {
         return String::new();
     };
@@ -530,8 +533,8 @@ pub(crate) fn keep(
     // systemd stops all a job started when the job ends, and `mind` may have started the daemon.
     let service = format!(
         "[Unit]\nDescription=Restarts {agent}'s ouro-v2 daemon when it freezes\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=\"{}\" mind --bundle \"{}\"\n",
-        exe.display(),
-        bundle.display()
+        crate::startup::unit_path(exe)?,
+        crate::startup::unit_path(bundle)?
     );
     let timer = format!(
         "[Unit]\nDescription=Looks at {agent}'s ouro-v2 daemon every minute\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=1min\n\n[Install]\nWantedBy=timers.target\n"
@@ -550,7 +553,10 @@ pub(crate) fn keep(
         std::fs::read_to_string(units.join(file)).is_ok_and(|now| now == *text)
     };
     let timer = format!("{name}.timer");
-    if files.iter().all(written) && run("systemctl", &["--user", "is-enabled", &timer]).is_ok() {
+    if files.iter().all(written)
+        && run("systemctl", &["--user", "is-enabled", &timer]).is_ok()
+        && run("systemctl", &["--user", "is-active", &timer]).is_ok()
+    {
         return Ok(None);
     }
     std::fs::create_dir_all(&units).map_err(|e| io(&units, e))?;

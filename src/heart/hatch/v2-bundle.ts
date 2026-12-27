@@ -1,4 +1,5 @@
 // The hatch writes a bundle v1's way. This turns a new one into a bundle ouro-v2 runs.
+import { randomUUID } from "node:crypto"
 import * as fs from "fs"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
@@ -15,6 +16,14 @@ export function makeV2Bundle(bundleRoot: string): void {
   rewriteJson(path.join(bundleRoot, "agent.json"), ({ provider: _provider, humanFacing, agentFacing, ...rest }) => ({ ...rest, outward: humanFacing, inner: agentFacing }))
   rewriteJson(path.join(bundleRoot, "bundle-meta.json"), (meta) => ({ ...meta, engine: "rust-v2" }))
   fs.writeFileSync(path.join(bundleRoot, ".gitignore"), "state/\ndesk/.state/\n", "utf-8")
+  // A later retry must never pick up files the owner added after hatch.
+  const files = fs.readdirSync(bundleRoot, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.relative(bundleRoot, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"))
+    .filter((file) => file === ".gitignore" || !file.split("/").some((part) => part === "state" || part.startsWith(".")))
+  const state = path.join(bundleRoot, "state")
+  fs.mkdirSync(state, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(path.join(state, "first-backup.json"), JSON.stringify({ name: `ouro-${randomUUID()}`, files }), { mode: 0o600, flag: "wx" })
   emitNervesEvent({
     component: "daemon",
     event: "daemon.hatch_v2_bundle",
