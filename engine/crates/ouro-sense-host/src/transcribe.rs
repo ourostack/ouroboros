@@ -107,13 +107,14 @@ impl ModelStamp {
     }
 }
 
-fn checked_model(model: &Download, path: &Path) -> bool {
+fn checked_model(model: &Download, path: &Path) -> Result<bool, String> {
+    let read = || model.check_digest(path).map_err(|e| e.to_string());
     #[cfg(unix)]
     if let Some(stamp) = ModelStamp::read(path, &model.sha256) {
         use std::sync::{Arc, Mutex, OnceLock};
         // One shared model per process, including Doctor's concurrent fleet members.
         // Only exchange the entry under the guard, never read a file under it.
-        type Check = Arc<OnceLock<bool>>;
+        type Check = Arc<OnceLock<Result<bool, String>>>;
         static LAST: Mutex<Option<(ModelStamp, Check)>> = Mutex::new(None);
         let check = {
             let mut last = LAST
@@ -128,9 +129,21 @@ fn checked_model(model: &Download, path: &Path) -> bool {
                 }
             }
         };
-        return *check.get_or_init(|| model.matches_digest(path));
+        let result = check.get_or_init(read);
+        if result.is_err() {
+            let mut last = LAST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last
+                .as_ref()
+                .is_some_and(|(_, current)| Arc::ptr_eq(current, &check))
+            {
+                *last = None;
+            }
+        }
+        return result.clone();
     }
-    model.matches_digest(path)
+    read()
 }
 
 impl Whisper {
@@ -149,13 +162,11 @@ impl Whisper {
 
     /// How the download of the model is going, if there is none here.
     pub fn waiting_for_model(&self) -> Option<Waiting> {
-        if let Some(path) = find_model(&self.model_dirs) {
-            return self
-                .check_model(&path)
-                .err()
-                .map(|e| Waiting::Failed(e.to_string()));
+        match self.usable_model() {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(self.model.waiting_shared(&self.download_path()?)),
+            Err(why) => Some(Waiting::Failed(why.to_string())),
         }
-        Some(self.model.waiting_shared(&self.download_path()?))
     }
 
     fn download_path(&self) -> Option<PathBuf> {
@@ -163,22 +174,31 @@ impl Whisper {
     }
 
     fn find(&self) -> Result<WhisperCpp, Missing> {
-        let model = find_model(&self.model_dirs);
-        if let Some(path) = &model {
-            self.check_model(path)?;
-        }
-        WhisperCpp::with_model(&self.model_dirs, &self.tools.dirs, model)
+        WhisperCpp::with_model(&self.model_dirs, &self.tools.dirs, self.usable_model()?)
     }
 
-    fn check_model(&self, path: &Path) -> Result<(), Missing> {
+    fn usable_model(&self) -> Result<Option<PathBuf>, Missing> {
+        let found = find_model(&self.model_dirs);
+        let Some(path) = self.download_path() else {
+            return Ok(found);
+        };
         // Only our shared download has a pinned digest. A person's own model can differ.
-        if self.download_path().as_deref() != Some(path) {
-            return Ok(());
+        if found.as_ref().is_some_and(|p| p != &path) {
+            return Ok(found);
         }
-        if !checked_model(&self.model, path) {
+        let unreadable = |why| Missing::UnreadableModel(path.display().to_string(), why);
+        if found.is_none() {
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(unreadable(e.to_string())),
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => return Err(Missing::OccupiedModel(path.display().to_string())),
+            }
+        }
+        if !checked_model(&self.model, &path).map_err(unreadable)? {
             return Err(Missing::InvalidModel(path.display().to_string()));
         }
-        Ok(())
+        Ok(Some(path))
     }
 
     // A saved voice note can be read directly, without the inbound host's setup step.
@@ -206,8 +226,8 @@ impl Transcriber for Whisper {
     fn ready(&self) -> bool {
         match self.find() {
             Err(Missing::WhisperCli) => !self.tools.can_get("whisper-cli"),
-            Err(Missing::Model(_) | Missing::InvalidModel(_)) => false,
             Ok(_) | Err(Missing::Converter) => true,
+            Err(_) => false,
         }
     }
 
@@ -215,7 +235,7 @@ impl Transcriber for Whisper {
         match self.find() {
             Err(Missing::WhisperCli) => self.tools.can_get("whisper-cli"),
             Err(Missing::Model(_)) => true,
-            Ok(_) | Err(Missing::Converter | Missing::InvalidModel(_)) => false,
+            _ => false,
         }
     }
 
@@ -237,6 +257,10 @@ pub enum Missing {
         "the shared speech model at {0} failed its checksum; move it aside to download a fresh copy"
     )]
     InvalidModel(String),
+    #[error("the speech model path {0} is occupied; move it aside to download the model")]
+    OccupiedModel(String),
+    #[error("could not check the speech model at {0}: {1}; try the note again")]
+    UnreadableModel(String, String),
 }
 
 #[derive(Debug, Clone)]

@@ -315,6 +315,29 @@ fn a_changed_managed_model_is_not_used_or_overwritten() {
 }
 
 #[test]
+fn an_occupied_download_path_requires_repair_not_more_downloads() {
+    let rig = Rig::new();
+    for kind in ["directory", "dangling"] {
+        let dir = rig.dir.path().join(kind);
+        std::fs::create_dir(&dir).unwrap();
+        let model = dir.join("ggml-large-v3-turbo-q5_0.bin");
+        if kind == "directory" {
+            std::fs::create_dir(&model).unwrap();
+        } else {
+            std::os::unix::fs::symlink(dir.join("missing"), &model).unwrap();
+        }
+        let mut ear = Whisper::new(vec![dir.clone()]);
+        ear.tools.dirs = vec![dir];
+        ear.tools.builds.clear();
+        assert!(!ear.needs_setup());
+        let why = ear.transcribe(&rig.audio).unwrap_err();
+        assert!(why.contains("move it aside"), "{why}");
+        assert_eq!(ear.waiting_for_model(), Some(Waiting::Failed(why)));
+        assert!(model.is_dir() || model.is_symlink());
+    }
+}
+
+#[test]
 fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     let (rig, server) = (Rig::new(), tempfile::tempdir().unwrap());
     let bin = rig.dir.path().join("bin");
