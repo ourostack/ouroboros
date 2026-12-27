@@ -1,0 +1,11 @@
+name: probe-2998
+on: { push: { branches: ["probe/2998-*"] } }
+permissions: { contents: read }
+jobs:
+  register:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - shell: pwsh
+        run: ./probe-2998.ps1
