@@ -21,9 +21,9 @@ const LOCK: &str = "state/daemon-running.lock";
 /// 10 s: Claude 2026-12-27, close enough to say when a killed daemon stopped, and one timestamp
 /// write each time; guess.
 const SEEN_EVERY_MS: u64 = 10_000;
-/// 30 s: Claude 2026-12-27, longer than a stopping daemon's last sync should take. Past it the new
-/// daemon starts anyway, without this record; guess.
-const OUTGOING_WAIT: Duration = Duration::from_secs(30);
+/// 5 s: Claude 2026-12-27, far longer than a stopping daemon holds the lock once asked, and well
+/// inside the 25 s `up` waits for an answer. Past it the daemon starts without this record; guess.
+const OUTGOING_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Run {
@@ -84,13 +84,19 @@ impl Interruption {
                 (self.run.panic_at.as_ref()).map_or_else(String::new, |at| format!(", in {at}"))
             ),
             (None, seen) => format!(
-                "The daemon stopped without a clean exit; no reason recorded, as after a kill or a \
-                 power cut. It was last seen running at {}.",
+                "The daemon stopped without a clean exit; no reason recorded, as after a kill, a \
+                 power cut{}. It was last seen running at {}.",
+                // Windows ends a daemon at sign-out and shutdown without asking it to stop.
+                if cfg!(windows) {
+                    " or Windows shutting down"
+                } else {
+                    " or a fatal signal"
+                },
                 format_iso8601_utc(seen.unwrap_or(self.run.started_at_ms))
             ),
         };
         let restart = match (self.restarted_at_ms, self.downtime_ms()) {
-            (None, _) => "It has not restarted.".into(),
+            (None, _) => "No restart recorded since.".into(),
             (Some(at), None) => format!("It restarted at {}.", format_iso8601_utc(at)),
             (Some(at), Some(down)) => format!(
                 "It restarted at {}, down for {}{}.",
@@ -125,6 +131,9 @@ struct Record {
     active: Option<Run>,
     last: Option<Interruption>,
     seen_panic: Option<u64>,
+    /// A panic no start has reported yet: the active run's, or that of a start that never served.
+    #[serde(skip)]
+    panicked: Option<Run>,
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -154,7 +163,10 @@ impl Record {
             && Some(panic.id) != record.seen_panic
         {
             record.seen_panic = Some(panic.id);
-            record.active = Some(panic);
+            if record.active.as_ref().is_some_and(|run| run.id == panic.id) {
+                record.active = None;
+            }
+            record.panicked = Some(panic);
         }
         Ok(record)
     }
@@ -176,9 +188,10 @@ fn latest(root: &Path) -> io::Result<Option<Interruption>> {
     let record = Record::read(root)?;
     // During startup the lock can already belong to the replacement, while the
     // record still names the process that died.
-    if let Some(run) = record.active.clone()
-        && (stopped || run.panic_at_ms.is_some() || !ouro_core::turn::is_os_pid_alive(run.pid))
-    {
+    let died = record.panicked.or_else(|| {
+        (record.active).filter(|run| stopped || !ouro_core::turn::is_os_pid_alive(run.pid))
+    });
+    if let Some(run) = died {
         return Ok(Some(Interruption::new(root, run, None)));
     }
     Ok(record.last)
@@ -210,9 +223,12 @@ impl Foreground {
             {
                 let panic = Run {
                     panic_at_ms: Some(SystemClock.now_ms()),
-                    panic_at: info
-                        .location()
-                        .map(|l| format!("{}:{}", l.file(), l.line())),
+                    panic_at: info.location().map(|l| {
+                        // A dependency's path starts with the builder's home folder.
+                        let file = l.file();
+                        let file = file.rsplit_once(".cargo").map_or(file, |(_, rest)| rest);
+                        format!("{file}:{}", l.line())
+                    }),
                     ..active.run.clone()
                 };
                 if let Err(e) = save(&active.root, PANIC, &panic) {
@@ -299,7 +315,9 @@ impl Daemon {
             }
             read => read.map_err(|e| DaemonError::ControlApi(e.to_string()))?,
         };
-        if let Some(run) = record.active.take() {
+        // Both, when a daemon died and the start after it panicked.
+        for run in [record.active.take(), record.panicked.take()] {
+            let Some(run) = run else { continue };
             let id = format!("daemon-interruption-{:016x}", run.id);
             let interruption = Interruption::new(root, run, Some(started_at_ms));
             // Queue before replacing the marker. Retrying after a failure in between
@@ -315,7 +333,6 @@ impl Daemon {
         record.active = Some(foreground.run.clone());
         save(root, RECORD, &record).map_err(|e| DaemonError::ControlApi(e.to_string()))?;
         let _ = foreground.serving.set(record);
-        self.seen_running();
         Ok(())
     }
 

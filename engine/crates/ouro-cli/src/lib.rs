@@ -2648,12 +2648,15 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
             ouro_daemon::stop_if_told(|| {
-                drop(daemon.flush_snapshots_now());
                 daemon.finish_run();
+                drop(daemon.flush_snapshots_now());
             });
             let _ = daemon.flush_snapshots_if_due();
             daemon.seen_running();
         }
+        // It was asked to stop, so however long the rest takes, this isn't an interruption, and
+        // a next daemon needn't wait for it.
+        daemon.finish_run();
         if let Some(mut srv) = sense_socket_server {
             srv.stop();
         }
@@ -2664,7 +2667,6 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
-        daemon.finish_run();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
         return ExecResult::Outcome {
