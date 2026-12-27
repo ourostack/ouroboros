@@ -236,6 +236,7 @@ impl Host {
                     since,
                     super::RECENT_SENDS,
                 )
+                .unwrap_or_default()
             })
             .unwrap_or_default();
         if !sent.is_empty() {
