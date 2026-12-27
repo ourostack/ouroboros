@@ -245,7 +245,11 @@ fn an_approved_result_counts_even_when_another_daemon_resumes_it() {
     let d = open();
     let model = Scripted::new(|n, _| match n {
         0 => ask("f", "find_tools", json!({"names":["flight_book"]})),
-        1 => ask("run", "flight_book", json!({"record":"sample"})),
+        1 => stream(vec![
+            Ok(ModelEvent::TextDelta("The offer".into())),
+            Ok(ModelEvent::Stop(StopReason::MaxTokens)),
+        ]),
+        2 => ask("run", "flight_book", json!({"record":"sample"})),
         _ => reply("finished", Usage::default()),
     });
     let request = turn("trip", "book", "one");

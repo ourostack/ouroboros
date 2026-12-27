@@ -1577,7 +1577,8 @@ pub fn resume_turn_durable_with_liveness(
                     let batch = CallBatch {
                         calls: &calls,
                         found: untried_matches(
-                            &history[current_turn_start(history)..],
+                            history,
+                            current_turn_start(history),
                             &checkpoint.completed,
                         ),
                         start: checkpoint.call_index,
@@ -6156,7 +6157,7 @@ fn drive(
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
             calls: &calls,
-            found: untried_matches(&history[dctx.turn_start..], &[]),
+            found: untried_matches(history, dctx.turn_start, &[]),
             start: 0,
             results: Vec::new(),
             forced: None,
@@ -6555,7 +6556,21 @@ fn execute_group(
 /// calls and answers, so an approval can resume in another process. The last
 /// assistant message is the current batch; its completed calls can consume, but
 /// cannot introduce, matches for their siblings.
-fn untried_matches(history: &[Message], completed: &[ContentBlock]) -> HashSet<String> {
+fn untried_matches(
+    history: &[Message],
+    mut start: usize,
+    completed: &[ContentBlock],
+) -> HashSet<String> {
+    // Approval recovery starts at the last user-role message. A harness
+    // continuation is still part of the same turn, never a new request.
+    while start > 0 && history[start].id.is_none()
+        && history[start].content.iter().any(|block| matches!(block,
+            ContentBlock::Text { text, .. } if [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON, NOT_SENT]
+                .iter().any(|prefix| text.starts_with(*prefix))))
+    {
+        start = current_turn_start(&history[..start]);
+    }
+    let history = &history[start..];
     let mut used = HashSet::new();
     for (index, message) in history.iter().enumerate().rev() {
         if message.role != Role::Assistant {

@@ -126,7 +126,21 @@ impl Hidden {
                 continue;
             }
             let description = description(d);
-            let weight = rank(&d.name, description);
+            // A named desk is a destination. "Update work on task" does not ask
+            // to write to desk-work; only its full server or tool name does.
+            let weight = match mcp_name(d) {
+                Some((server, local))
+                    if server.starts_with("desk-")
+                        && !wanted.contains(&d.name.as_str())
+                        && !d.name.eq_ignore_ascii_case(need)
+                        && !need
+                            .split(|c: char| !c.is_alphanumeric() && c != '-')
+                            .any(|word| word.eq_ignore_ascii_case(server)) =>
+                {
+                    score(&terms, &format!("mcp__desk__{local}"), description)
+                }
+                _ => rank(&d.name, description),
+            };
             if weight > 0 {
                 hits.push((
                     weight,

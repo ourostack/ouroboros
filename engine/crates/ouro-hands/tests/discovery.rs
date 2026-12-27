@@ -93,6 +93,12 @@ fn an_unqualified_job_uses_the_primary_desk_even_when_its_tool_is_in_front() {
                 .any(|item| item["name"] == work)
         );
         assert_eq!(matches(json!({"names":[work]}))[0]["name"], work);
+        if name == "task_update" {
+            assert_eq!(
+                matches(json!({"need":"update work on task"}))[0]["name"],
+                primary
+            );
+        }
         assert_eq!(
             matches(json!({"need":format!("desk-work {name}")}))[0]["name"],
             work
