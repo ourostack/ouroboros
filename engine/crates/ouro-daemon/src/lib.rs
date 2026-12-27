@@ -4594,6 +4594,7 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         read_only: Option<&[&str]>,
     ) -> Result<Value> {
+        self.refresh_bundle();
         let (model_name, pinned) = self.pin_lane(lane)?;
         let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
@@ -6443,6 +6444,7 @@ impl Daemon {
                             &hooks,
                             self.subagent_turn_config(req, model_name, &evidence),
                             child_model,
+                            None,
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
@@ -6850,14 +6852,25 @@ impl Daemon {
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
         child_model: Option<Arc<dyn ModelExecutor>>,
+        bindings: Option<&BTreeMap<String, String>>,
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
             return (shared.base_tools)();
         }
-        let base = self.live_tools(shared);
+        let mut base = self.live_tools(shared);
         let Some(model) = child_model else {
             return base;
         };
+        // The spawner and its default read-only grant must see the same surviving destinations.
+        if let Some(original) = bindings {
+            let allowed = base
+                .descriptors()
+                .into_iter()
+                .filter(|d| d.binding.as_ref() == original.get(&d.name))
+                .map(|d| d.name)
+                .collect();
+            base = Arc::new(NarrowedTools::new(base, allowed));
+        }
         let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
             #[cfg(windows)]
             foreground: self.foreground_scope(&cfg_preview.session_id),
@@ -7096,6 +7109,7 @@ impl Daemon {
                     &hooks,
                     self.subagent_turn_config(req, &model_name, &evidence),
                     child_model,
+                    checkpoint.as_ref().map(|cp| &cp.tool_bindings),
                 )),
             ])),
         );

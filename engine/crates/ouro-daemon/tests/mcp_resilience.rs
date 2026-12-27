@@ -3,6 +3,7 @@
 //! `mock_mcp_server`) that fails in the way its `MOCK_MODE` says, and logs every start and
 //! every tool call to its `MOCK_DIR`, so the tests can count processes and side effects.
 
+use ouro_core::policy::ApprovalAnswer;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
@@ -48,6 +49,12 @@ fn mock_mcp_server() {
     println!();
     let dir = PathBuf::from(std::env::var("MOCK_DIR").unwrap());
     let mode = std::env::var("MOCK_MODE").unwrap_or_default();
+    if mode == "stdin_only" {
+        std::io::Read::read_exact(&mut std::io::stdin(), &mut [0]).unwrap();
+        append_line(&dir.join("waiting"), &std::process::id().to_string());
+        eventually("test releasing the reader", || dir.join("release").exists());
+        return;
+    }
     if mode == "leaf" {
         append_line(&dir.join("leaf.log"), &std::process::id().to_string());
         std::thread::sleep(Duration::from_secs(10));
@@ -63,7 +70,8 @@ fn mock_mcp_server() {
         std::process::exit(3);
     }
     let mut out = std::io::stdout();
-    for line in std::io::stdin().lock().lines() {
+    let mut input = std::io::stdin().lock();
+    while let Some(line) = (&mut input).lines().next() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -82,19 +90,27 @@ fn mock_mcp_server() {
                 std::process::exit(1);
             }
         }
-        if (mode == "stall" || mode == "launcher") && method == "tools/list" {
+        if matches!(mode.as_str(), "stall" | "launcher" | "stdin_launcher")
+            && method == "tools/list"
+        {
             eprintln!("private-stderr");
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
                 .args([
                     "--ignored",
                     "--exact",
                     "mcp_resilience::mock_mcp_server",
                     "--nocapture",
                 ])
-                .env("MOCK_MODE", "leaf")
-                .spawn()
-                .unwrap();
-            if mode == "launcher" {
+                .env("MOCK_MODE", "leaf");
+            if mode == "stdin_launcher" {
+                command
+                    .env("MOCK_MODE", "stdin_only")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+            }
+            let mut child = command.spawn().unwrap();
+            if mode != "stall" {
                 std::process::exit(0);
             }
             let _ = child.wait();
@@ -137,6 +153,7 @@ fn mock_mcp_server() {
                     "name": "poke",
                     "description": "Change something",
                     "inputSchema": {"type": "object"},
+                    "annotations": {"destructiveHint": mode == "confirm"},
                 },
             ]}),
             "tools/call" => {
@@ -178,6 +195,13 @@ fn mock_mcp_server() {
         )
         .unwrap();
         out.flush().unwrap();
+        if mode == "blocked_input" && method == "tools/list" {
+            // A byte of the next request proves the client has begun writing into the pipe.
+            std::io::Read::read_exact(&mut input, &mut [0]).unwrap();
+            append_line(&dir.join("waiting"), "writing");
+            eventually("test releasing stdin", || dir.join("release").exists());
+            return;
+        }
         let exits_now = mode == EXIT_AFTER_FIRST_CALL || mode == CRASH_ON_RESTART;
         if method == "tools/call" && start == 1 && exits_now {
             std::process::exit(0);
@@ -280,7 +304,16 @@ fn mcp_tools(root: &Path, entries: Vec<McpServerEntry>, policy: RestartPolicy) -
 }
 
 fn call(mcp: &McpClientTools, tool: &str, text: &str) -> ToolOutcome {
-    mcp.execute(
+    cancellable_call(mcp, tool, text, &CancelToken::new())
+}
+
+fn cancellable_call(
+    mcp: &McpClientTools,
+    tool: &str,
+    text: &str,
+    cancel: &CancelToken,
+) -> ToolOutcome {
+    mcp.execute_cancellable(
         &ToolCall {
             id: "call".into(),
             name: tool.into(),
@@ -294,6 +327,7 @@ fn call(mcp: &McpClientTools, tool: &str, text: &str) -> ToolOutcome {
             subagent_depth: 0,
             action_key: None,
         },
+        cancel,
     )
 }
 
@@ -574,6 +608,43 @@ fn closing_after_the_launcher_exits_stops_the_child_holding_its_pipes() {
     assert_stopped(leaf);
 }
 
+#[test]
+#[cfg(unix)]
+fn retirement_releases_a_writer_when_only_the_launchers_stdin_survives() {
+    use ouro_mcp::{StdioTransport, Transport};
+    let dir = tempfile::tempdir().unwrap();
+    let McpEntryTransport::Stdio {
+        command, args, env, ..
+    } = mock_entry("launcher", dir.path(), "stdin_launcher").transport
+    else {
+        unreachable!()
+    };
+    let transport = StdioTransport::spawn(&command, &args, &env, Some(dir.path())).unwrap();
+    transport
+        .send(&json!({"method": "tools/list", "id": 1}))
+        .unwrap();
+    eventually("launcher to exit", || transport.exit_status().is_some());
+    let (finished, done) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = transport.send(&json!({"text": "x".repeat(2 * 1024 * 1024)}));
+            finished.send(result).unwrap();
+        });
+        eventually("reader to hold the pipe", || {
+            !read_lines(&dir.path().join("waiting")).is_empty()
+        });
+        let pid = read_lines(&dir.path().join("waiting"))[0].parse().unwrap();
+        transport.close();
+        let sent = done.recv_timeout(Duration::from_secs(5));
+        append_line(&dir.path().join("release"), "go");
+        assert_stopped(pid);
+        assert!(
+            sent.expect("stdin-only helper kept the writer blocked")
+                .is_err()
+        );
+    });
+}
+
 fn assert_stopped(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(1);
     while ouro_sandbox::is_alive(pid) {
@@ -589,8 +660,8 @@ fn configure_servers(root: &Path, servers: &[(&str, &Path, &str)]) {
         else {
             unreachable!()
         };
-        entries[name] =
-            json!({"command": command, "args": args, "env": {"MOCK_DIR": dir, "MOCK_MODE": mode}});
+        entries[name] = json!({"command": command, "args": args,
+            "requireApproval": mode == "confirm", "env": {"MOCK_DIR": dir, "MOCK_MODE": mode}});
     }
     std::fs::write(
         root.join("agent.json"),
@@ -609,6 +680,206 @@ fn refresh(daemon: &Daemon) {
     daemon
         .run_turn(&TurnRequest::new("refresh", "hello"), &SyntheticModel)
         .unwrap();
+}
+
+#[test]
+fn an_approval_and_its_siblings_cannot_cross_server_edits() {
+    struct Batch;
+    impl ModelExecutor for Batch {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            if !req.tools.iter().any(|t| t.name == "subagent_spawn") {
+                return SyntheticModel.complete(req, cancel);
+            }
+            let results: Vec<_> = req
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .iter()
+                .filter_map(|block| {
+                    if let ContentBlock::ToolResult { content, .. } = block {
+                        Some(content.as_str())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let events = if results.is_empty() {
+                let mut calls: Vec<_> = [
+                    "original__poke",
+                    "peer__poke",
+                    "original__peek",
+                    "changed__peek",
+                    "peer__peek",
+                ]
+                .into_iter()
+                .map(|name| {
+                    ModelEvent::Block(ContentBlock::tool_use(
+                        name,
+                        format!("mcp__{name}"),
+                        json!({}),
+                    ))
+                })
+                .collect();
+                for (id, target, explicit) in [
+                    ("named", "child", true),
+                    ("inherited", "child", false),
+                    ("kept", "peer", true),
+                ] {
+                    let tool = format!("mcp__{target}__peek");
+                    let mut input = json!({"task": format!("/tool {tool} {{}}")});
+                    if explicit {
+                        input["allowed_tools"] = json!([tool]);
+                    }
+                    calls.push(ModelEvent::Block(ContentBlock::tool_use(
+                        id,
+                        "subagent_spawn",
+                        input,
+                    )));
+                }
+                calls.push(ModelEvent::Stop(StopReason::ToolUse));
+                calls
+            } else {
+                vec![
+                    ModelEvent::TextDelta(results.join("\n")),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            };
+            Ok(Box::new(events.into_iter().map(Ok)))
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let original = tempfile::tempdir().unwrap();
+    let peer = tempfile::tempdir().unwrap();
+    let changed = tempfile::tempdir().unwrap();
+    let child = tempfile::tempdir().unwrap();
+    let inherited = ("child", child.path(), "");
+    let first = ("original", original.path(), "confirm");
+    let kept = ("peer", peer.path(), "confirm");
+    configure_servers(
+        root.path(),
+        &[first, kept, inherited, ("changed", changed.path(), "")],
+    );
+    let daemon = Daemon::open(root.path()).unwrap().with_machine("test");
+    let mut req = TurnRequest::new("approval", "run the batch");
+    req.trust = Trust::Own;
+    let approve = |card: Value| {
+        let answer = ApprovalAnswer {
+            checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+            digest: card["digest"].as_str().unwrap().into(),
+            approved: true,
+            actor_trust: Trust::Family,
+        };
+        daemon
+            .resume_with_cancel_arc(&req, &answer, Arc::new(Batch), CancelToken::new())
+            .unwrap()
+    };
+    let card = daemon
+        .run_turn_arc(&req, Arc::new(Batch))
+        .unwrap()
+        .approval
+        .unwrap();
+    assert_eq!(card["tool"], "mcp__original__poke");
+    configure_servers(root.path(), &[kept, ("changed", root.path(), "")]);
+    refresh(&daemon);
+    configure_servers(
+        root.path(),
+        &[first, kept, inherited, ("changed", root.path(), "")],
+    );
+    let next = approve(card).approval.unwrap();
+    assert_eq!(next["tool"], "mcp__peer__poke");
+    let report = approve(next);
+    for line in report.text.lines() {
+        if let Ok(spawned) = serde_json::from_str::<Value>(line) {
+            let id = spawned["id"].as_str().unwrap();
+            let mut wait = req.clone();
+            wait.message = format!(r#"/tool subagent_wait {{"id":"{id}"}}"#);
+            let result = daemon
+                .run_turn_arc(&wait, Arc::new(SyntheticModel))
+                .unwrap();
+            assert!(result.text.contains("completed"), "{}", result.text);
+        } else {
+            println!("{line}");
+        }
+    }
+    assert!(calls(original.path()).is_empty(), "{}", report.text);
+    assert!(calls(root.path()).is_empty());
+    assert!(
+        calls(child.path()).is_empty(),
+        "a child ran on the replacement"
+    );
+    assert_eq!(calls(peer.path()), ["1 poke", "1 peek", "1 peek"]);
+    assert_eq!(report.text.matches("did not run").count(), 3);
+}
+
+#[test]
+fn retiring_a_server_with_a_cancelled_blocked_write_does_not_stall_turns() {
+    let root = tempfile::tempdir().unwrap();
+    let old = tempfile::tempdir().unwrap();
+    configure_servers(root.path(), &[("old", old.path(), "blocked_input")]);
+    let daemon = Daemon::open(root.path()).unwrap().with_machine("test");
+    let tools = daemon.mcp_tools();
+    let cancel = CancelToken::new();
+    let (finished, done) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // Larger than the stdio pipe: the stand-in reads a single byte and stops.
+        let write = scope.spawn(|| {
+            cancellable_call(
+                tools,
+                "mcp__old__echo",
+                &"x".repeat(2 * 1024 * 1024),
+                &cancel,
+            )
+        });
+        eventually("the stalled writer", || old.path().join("waiting").exists());
+        cancel.cancel();
+        assert!(write.join().unwrap().is_error);
+        configure_servers(root.path(), &[("peer", root.path(), "")]);
+        scope.spawn(|| {
+            refresh(&daemon);
+            finished
+                .send(call(tools, "mcp__peer__peek", "ready"))
+                .unwrap();
+        });
+        // Release even a broken implementation so the test itself can always join.
+        let result = done.recv_timeout(Duration::from_secs(5));
+        append_line(&old.path().join("release"), "go");
+        let reply = result.expect("the next turn waited on the old server's stdin");
+        println!("{}", reply.content);
+        assert_eq!(reply.content, "peek #1: ready");
+    });
+    assert_stopped(started_pids(old.path())[0]);
+}
+
+#[test]
+fn independent_delegations_refresh_servers_without_an_ordinary_turn() {
+    let root = tempfile::tempdir().unwrap();
+    configure_servers(root.path(), &[]);
+    let daemon = Daemon::open(root.path()).unwrap().with_machine("test");
+    let ask = || {
+        let result = daemon
+            .delegate_subagent(
+                "parent",
+                "/tool mcp__sample__peek {}",
+                ouro_mind::LaneName::Inner,
+                Trust::Own,
+                Arc::new(SyntheticModel),
+            )
+            .unwrap();
+        let reply = result["result"]["summary"].as_str().unwrap().to_string();
+        println!("{reply}");
+        reply
+    };
+    assert!(ask().contains("unknown tool"));
+    configure_servers(root.path(), &[("sample", root.path(), "")]);
+    assert!(ask().contains("peek #1"));
+    configure_servers(root.path(), &[]);
+    assert!(ask().contains("unknown tool"));
+    assert_eq!(calls(root.path()), ["1 peek"]);
 }
 
 #[test]
@@ -750,8 +1021,7 @@ fn a_call_waiting_on_discovery_never_crosses_to_a_replacement() {
     assert_eq!(server(tools, "slow")["connected"], true);
 }
 
-#[test]
-fn a_turn_cannot_send_a_queued_call_to_a_readded_server_of_the_same_name() {
+fn run_across_readd(message: &str) -> String {
     struct Waiting {
         listed: Mutex<Option<mpsc::Sender<()>>>,
         release: Mutex<mpsc::Receiver<()>>,
@@ -784,10 +1054,10 @@ fn a_turn_cannot_send_a_queued_call_to_a_readded_server_of_the_same_name() {
         listed: Mutex::new(Some(listed)),
         release: Mutex::new(gate),
     };
-    let mut request = TurnRequest::new("original", "/tool mcp__mock__poke {}");
+    let mut request = TurnRequest::new("original", message);
     request.trust = Trust::Own;
-    std::thread::scope(|scope| {
-        let queued = scope.spawn(|| daemon.run_turn(&request, &model).unwrap());
+    let reply = std::thread::scope(|scope| {
+        let queued = scope.spawn(|| daemon.run_turn_arc(&request, Arc::new(model)).unwrap());
         ready.recv_timeout(Duration::from_secs(20)).unwrap();
         configure_servers(root.path(), &[]);
         refresh(&daemon);
@@ -795,15 +1065,43 @@ fn a_turn_cannot_send_a_queued_call_to_a_readded_server_of_the_same_name() {
         configure_servers(root.path(), &config);
         refresh(&daemon);
         release.send(()).unwrap();
-        let reply = queued.join().unwrap().text;
-        println!("{reply}");
-        assert!(
-            reply.contains("server was removed or reconfigured"),
-            "{reply}"
-        );
+        queued.join().unwrap().text
     });
+    let result = reply.strip_prefix("synthetic: tool result: ").unwrap();
+    let reply = if let Ok(spawned) = serde_json::from_str::<Value>(result) {
+        let id = spawned["id"].as_str().unwrap();
+        request.message = format!(r#"/tool subagent_wait {{"id":"{id}"}}"#);
+        daemon
+            .run_turn_arc(&request, Arc::new(SyntheticModel))
+            .unwrap()
+            .text
+    } else {
+        reply
+    };
     assert_eq!(started_pids(root.path()).len(), 2);
     assert!(calls(root.path()).is_empty());
+    println!("{reply}");
+    reply
+}
+
+#[test]
+fn a_turn_cannot_send_a_queued_call_to_a_readded_server_of_the_same_name() {
+    let reply = run_across_readd("/tool mcp__mock__poke {}");
+    assert!(
+        reply.contains("server was removed or reconfigured"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn a_child_keeps_the_view_of_the_parent_that_spawns_it() {
+    let reply = run_across_readd(
+        r#"/tool subagent_spawn {"task":"/tool mcp__mock__peek {}","allowed_tools":["mcp__mock__peek"]}"#,
+    );
+    assert!(
+        reply.contains("server was removed or reconfigured"),
+        "{reply}"
+    );
 }
 
 #[test]

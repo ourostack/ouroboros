@@ -39,8 +39,8 @@ use crate::credentials::CredentialManager;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
-    ToolOutcome, Trust,
+    CancelToken, Clock, Effect, OsRng, SystemClock, ToolCall, ToolContext, ToolDescriptor,
+    ToolExecutor, ToolOutcome, Trust, random_hex,
 };
 use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
@@ -335,6 +335,8 @@ struct ServerView {
 /// across a reconnect, but never across a removal and re-addition, even with identical settings.
 struct Server {
     entry: McpServerEntry,
+    /// A checkpoint can outlive the in-memory route. Never persist launch settings as identity.
+    binding: String,
     restart: Mutex<()>,
 }
 
@@ -371,6 +373,7 @@ impl ServerSlot {
         Self {
             server: Arc::new(Server {
                 entry,
+                binding: random_hex(&OsRng, 16),
                 restart: Mutex::new(()),
             }),
             state: ServerState::Pending,
@@ -3020,14 +3023,17 @@ impl InnerState {
             for tool in &slot.tools {
                 let name = exposed_name(&entry.name, &tool.name);
                 let (effect, confirm) = classify_tool_effect(tool, entry.require_approval);
-                out.push(
-                    ToolDescriptor::new(
-                        name,
-                        tool_description(&entry.name, tool),
-                        normalize_input_schema(&tool.input_schema),
-                    )
-                    .with_effect(effect, confirm),
-                );
+                let mut descriptor = ToolDescriptor::new(
+                    name,
+                    tool_description(&entry.name, tool),
+                    normalize_input_schema(&tool.input_schema),
+                )
+                .with_effect(effect, confirm);
+                descriptor.binding = self
+                    .routes
+                    .get(&descriptor.name)
+                    .map(|r| r.server.binding.clone());
+                out.push(descriptor);
             }
         }
         out
