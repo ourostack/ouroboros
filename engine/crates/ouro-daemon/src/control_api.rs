@@ -491,10 +491,7 @@ impl ControlServer {
             write_descriptor(daemon.bundle().root(), &desc).map_err(|e| {
                 DaemonError::ControlApi(format!("failed writing daemon descriptor: {e}"))
             })?;
-            if let Err(e) = daemon.begin_run(started_at_ms) {
-                remove_descriptor(daemon.bundle().root(), desc.pid);
-                return Err(e);
-            }
+            daemon.begin_run(started_at_ms);
         }
 
         let sched_handle =
