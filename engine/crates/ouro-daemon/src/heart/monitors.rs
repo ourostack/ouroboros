@@ -764,7 +764,7 @@ pub(crate) fn all(arc: &ArcStore) -> HashMap<String, JobMonitor> {
 }
 
 /// A machine that isn't known, but isn't this one.
-pub(crate) const ANOTHER_MACHINE: &str = "another machine";
+pub(crate) const ANOTHER_MACHINE: &str = ouro_arc::UNKNOWN_MACHINE;
 
 /// The other machine that keeps `task`'s monitor and runs its job, if one does. A monitor that
 /// is over while its task still watches was copied from another's database: this machine never
@@ -807,12 +807,50 @@ pub(crate) struct Watched {
     pub standing: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    #[serde(default)]
+    pub created_at_ms: Option<u64>,
+    #[serde(default)]
+    pub restart: Value,
+}
+
+/// Instructions, never a call: the old working directory and the condition both
+/// need checking on the replacement machine. Don't include log output or a PID.
+pub(super) fn restart(task: &ScheduledTask, monitor: &JobMonitor) -> Value {
+    let (tool, mut input) = if monitor.wake_on == WakeOn::Event {
+        ("schedule_task", json!({"on_event": monitor.pattern}))
+    } else {
+        (
+            "shell",
+            json!({"command": monitor.command, "cwd": monitor.cwd,
+            "wake_on": monitor.wake_on, "match": monitor.pattern}),
+        )
+    };
+    input["title"] = json!(task.title);
+    input["prompt"] = json!(task.prompt);
+    input["target_sense"] = json!(task.target_sense);
+    input["target_conversation_id"] = json!(task.target_conversation_id);
+    input["max_wakes"] = json!(monitor.max_wakes);
+    input["debounce_seconds"] = json!(monitor.debounce_ms / 1_000);
+    if let Some(start) = task.created_at_ms {
+        input["expires_in_minutes"] = json!(
+            monitor
+                .expires_at_ms
+                .saturating_sub(start)
+                .div_ceil(60_000)
+                .max(1)
+        );
+    }
+    if let Some(fields) = input.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    json!({"tool":tool, "input":input})
 }
 
 /// What each of `tasks` that is a watch this machine keeps is for.
 pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> Vec<Watched> {
     let kept = kept_here(arc, tasks);
     let kept = tasks.iter().filter(|t| kept.contains(&t.id));
+    let redactor = SecretRedactor::new();
     kept.filter_map(|t| {
         let monitor = of(arc, &t.id)?;
         let words = format!("{} {}", t.prompt, monitor.command);
@@ -831,6 +869,8 @@ pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> V
             cards,
             standing: monitor.max_wakes > 1,
             paused: t.status == TASK_PAUSED,
+            created_at_ms: t.created_at_ms,
+            restart: redactor.redact_value(&restart(t, &monitor)),
         })
     })
     .collect()
