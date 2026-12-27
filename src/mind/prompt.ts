@@ -704,7 +704,7 @@ export function toolRestrictionSection(context?: ResolvedContext): string {
   return [
     "## what this turn can do",
     "this person isn't family, so this turn has a smaller set of tools, and only what they may know is in front of me.",
-    "i don't have my files, my notes, my work or my other chats here, so i never guess at what they hold.",
+    "i don't have my files, my notes, my work or my other chats here, so when something depends on them i say i can't see it.",
     "when they ask for something i can't do here, i say so warmly and offer what i can do.",
   ].join("\n")
 }
