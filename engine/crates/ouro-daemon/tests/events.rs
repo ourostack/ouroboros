@@ -524,6 +524,8 @@ fn an_unlisted_repository_warns_but_a_local_event_can_still_wake_the_watch() {
         sources(json!(["another/project", "example/project-tools"])),
         wired("github"),
         sources(json!([])),
+        wired("github"),
+        sources(json!([])),
     ]);
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
@@ -537,6 +539,10 @@ fn an_unlisted_repository_warns_but_a_local_event_can_still_wake_the_watch() {
         (
             r"github example/project@main push",
             "github example/project@main push",
+        ),
+        (
+            r"^github\s+example/project#42\s+pull_request closed",
+            "github example/project#42 pull_request closed",
         ),
     ] {
         let reply = watch(&w, pattern);
@@ -584,7 +590,7 @@ fn an_unknown_repository_list_keeps_the_note_without_claiming_delivery_will_fail
             json!({"enabled": true, "relay": url, "tokenFile": token}),
         ));
         pulled(&w);
-        let reply = watch(&w, "^github example/project ping$");
+        let reply = watch(&w, r"^github example/project\s+ping$");
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert!(reply.get("warning").is_none(), "{reply}");
         assert!(
@@ -603,16 +609,18 @@ fn a_pattern_covering_multiple_repositories_does_not_ask_for_a_list() {
     let dir = tempfile::tempdir().unwrap();
     let token = dir.path().join("events-token");
     std::fs::write(&token, "test").unwrap();
-    let (url, seen) = relay_server(vec![wired("github"), wired("github"), wired("github")]);
+    let patterns = [
+        "^github example/project#7|^github example/other#8",
+        "^github example/project.*#7",
+        "^github example/project",
+        r"^github example/project\s*.*",
+    ];
+    let (url, seen) = relay_server(vec![wired("github"); patterns.len()]);
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
     ));
     pulled(&w);
-    for pattern in [
-        "^github example/project#7|^github example/other#8",
-        "^github example/project.*#7",
-        "^github example/project",
-    ] {
+    for pattern in patterns {
         let reply = watch(&w, pattern);
         assert!(reply.get("warning").is_none(), "{reply}");
         assert!(

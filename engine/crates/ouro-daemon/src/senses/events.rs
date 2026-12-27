@@ -306,6 +306,27 @@ fn github_repository(starts: &[regex_syntax::hir::literal::Literal]) -> Option<S
         .then(|| name.to_owned())
 }
 
+/// `line` joins fields with one space. For prefix extraction only, `\s` and `\s+` at a
+/// field boundary therefore mean the same thing as a space. Optional separators don't.
+fn github_with_spaces(hir: regex_syntax::hir::Hir) -> Option<String> {
+    use regex_syntax::hir::{Hir, HirKind, literal::Extractor};
+    let HirKind::Concat(mut parts) = hir.into_kind() else {
+        return None;
+    };
+    let whitespace = regex_syntax::parse(r"\s").ok()?;
+    let space = Hir::literal([b' ']);
+    for part in &mut parts {
+        let unit = match part.kind() {
+            HirKind::Repetition(rep) if rep.min == 1 => rep.sub.as_ref(),
+            _ => &*part,
+        };
+        if unit == &whitespace || unit == &space {
+            *part = space.clone();
+        }
+    }
+    github_repository(Extractor::new().extract(&Hir::concat(parts)).literals()?)
+}
+
 /// The relay source whose lines `pattern` is for: the one name that all it can match begins with.
 /// `desk` can also be a machine or a word in a subject, so it counts only at the line's start.
 pub(crate) fn relay_source(pattern: &str) -> Option<(&'static str, Option<String>)> {
@@ -325,7 +346,7 @@ pub(crate) fn relay_source(pattern: &str) -> Option<(&'static str, Option<String
         return None;
     }
     let repository = if source == "github" {
-        github_repository(starts)
+        github_repository(starts).or_else(|| github_with_spaces(hir))
     } else {
         None
     };
