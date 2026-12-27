@@ -251,7 +251,8 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             })
             .filter(|text| {
                 mid_reply |= text.starts_with(CONTINUE_PROMPT);
-                !harness_wrote(text)
+                // A recorded send is the agent's own message, private line and all.
+                m.proactive_outbound || !harness_wrote(text)
             })
             .collect();
         let mut words = text.join(" ");
@@ -1062,7 +1063,6 @@ mod tests {
 
         // The id can be on any message: a turn that went on after an approval saves it later.
         history[3].read_notes = vec![send_id("key", line)];
-        history.extend(turn("Family (saved)", "More?", None));
         let (_, sent) = heard(Trust::Friend, &history);
         assert_eq!(sent.matches("HELD").count(), 1, "{sent}");
         assert!(!sent.contains("NEWS") && !sent.contains("NOTE"), "{sent}");
