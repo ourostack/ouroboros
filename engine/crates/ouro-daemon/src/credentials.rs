@@ -56,6 +56,10 @@ pub enum CredentialError {
     },
     #[error("invalid credential for `{provider}`: {detail}")]
     Invalid { provider: String, detail: String },
+    #[error(
+        "this machine holds a different `{provider}` API key from the one in the agent's vault"
+    )]
+    Differs { provider: String },
 }
 
 impl CredentialError {
@@ -1367,7 +1371,12 @@ impl CredentialManager {
         {
             return Err(error);
         }
-        if let Some(val) = self.read_provider_vault(provider, since)? {
+        // A vault that can't be read still leaves the environment to try.
+        let (found, vault_error) = match self.read_provider_vault(provider, since) {
+            Ok(found) => (found, None),
+            Err(error) => (None, Some(error)),
+        };
+        if let Some(val) = found {
             // Put the vault's copy back where this machine keeps v2's, so the next start doesn't
             // need the vault. A keychain that can't take it costs only that. The vault can take many
             // seconds, and one stored here meanwhile is newer than what it answered.
@@ -1406,9 +1415,11 @@ impl CredentialManager {
                 }
             }
         }
-        Err(keychain_error.unwrap_or_else(|| CredentialError::Missing {
-            provider: provider.into(),
-        }))
+        Err(vault_error
+            .or(keychain_error)
+            .unwrap_or_else(|| CredentialError::Missing {
+                provider: provider.into(),
+            }))
     }
 
     pub(crate) fn read_for_retry(
@@ -1506,6 +1517,11 @@ impl CredentialManager {
         self.vault.is_some()
     }
 
+    /// Whether a provider credential can be kept on this machine, outside the agent's vault.
+    pub fn keeps_providers_here(&self) -> bool {
+        self.keychain.stores_providers()
+    }
+
     pub fn vault_reads_provider(&self, provider: &str) -> bool {
         self.vault_connected()
             || (vault_provider(provider).is_some() && self.provider_vault.is_some())
@@ -1518,7 +1534,7 @@ impl CredentialManager {
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
         match (&self.provider_vault, vault_provider(provider)) {
             (Some(vault), Some(name)) => vault
-                .get(name, self.times_forgotten(provider), since)
+                .get(name, self.times_forgotten(name), since)
                 .map_err(|detail| CredentialError::Backend {
                     backend: "vaultwarden",
                     detail,
@@ -1687,10 +1703,13 @@ impl CredentialManager {
     }
 
     /// Replaces this machine's copy of `provider`'s credential with the one the agent's vault holds
-    /// now. The vault keeps its own record as it is.
+    /// now. The vault keeps its own record as it is. An API key here that differs may be the newer
+    /// one, saved while the vault couldn't be written, and nothing else holds it: only `replace`
+    /// lets the vault's take its place.
     pub fn store_from_provider_vault(
         &self,
         provider: &str,
+        replace: bool,
     ) -> Result<CredentialSource, CredentialError> {
         self.forget(provider);
         if let Some(secret) = self.provider_vault_secret(provider)? {
@@ -1706,6 +1725,19 @@ impl CredentialManager {
             // A Windows copy reads the vault itself and keeps nothing in the keychain.
             self.cache_secret(provider, &secret, None);
             return Ok(CredentialSource::Vault);
+        }
+        if !replace
+            && ouro_vault::takes_api_key(provider)
+            && let Ok(Some(here)) = self
+                .keychain
+                .get(&self.service_name(), &Self::item_path(provider))
+                .map(|here| here.map(Zeroizing::new))
+            && !here.trim().is_empty()
+            && here.trim() != secret.trim()
+        {
+            return Err(CredentialError::Differs {
+                provider: provider.into(),
+            });
         }
         let secret = self.with_kept_integration(provider, secret);
         self.store(provider, &secret).or_else(|refused| {
@@ -1768,7 +1800,12 @@ impl CredentialManager {
     fn replaced(&self, provider: &str) {
         self.standings().remove(provider);
         // Under the lock, so nothing read before this is remembered after it.
-        *self.counts().entry(provider.into()).or_default() += 1;
+        let mut counts = self.counts();
+        *counts.entry(provider.into()).or_default() += 1;
+        // `copilot` and `github-copilot` share one vault answer, kept under the vault's name.
+        if let Some(name) = vault_provider(provider).filter(|name| *name != provider) {
+            *counts.entry(name.into()).or_default() += 1;
+        }
     }
 
     pub(crate) fn times_forgotten(&self, provider: &str) -> u64 {

@@ -60,7 +60,11 @@ describe("signing an ouro-v2 agent in", () => {
     const lane = (provider: string) => ({ provider, model: "m" })
     fs.writeFileSync(path.join(bundlesRoot, "slugger.ouro", "agent.json"), JSON.stringify({ ...LANES, outward: lane(outward), inner: lane(inner), ...more }))
   }
-  const fromVault = (bundlesRoot: string, provider = "github-copilot") => ["auth", ["auth", "--provider", provider, "--from-vault", ...bundle(bundlesRoot)]]
+  const refreshed = (bundlesRoot: string, provider: string) => ["auth", ["auth", "--provider", provider, "--from-vault", ...bundle(bundlesRoot)]]
+  // A key ouro has just saved in the vault is the newest, so it replaces the one ouro-v2 holds.
+  const fromVault = (bundlesRoot: string, provider = "github-copilot") => provider === "github-copilot"
+    ? refreshed(bundlesRoot, provider)
+    : ["auth", ["auth", "--provider", provider, "--from-vault", "--replace", ...bundle(bundlesRoot)]]
 
   it("saves a Copilot sign-in in the vault whole, then has ouro-v2 take it from there", async () => {
     const bundlesRoot = home({ slugger: "v2" })
@@ -268,19 +272,19 @@ describe("signing an ouro-v2 agent in", () => {
 
     setLanes(bundlesRoot, "anthropic", "github-copilot", VAULT)
     expect(await run("provider", "refresh", "--agent", "slugger")).toBe("")
-    expect(deps.runV2Command.mock.calls).toEqual([fromVault(bundlesRoot, "anthropic"), fromVault(bundlesRoot)])
+    expect(deps.runV2Command.mock.calls).toEqual([refreshed(bundlesRoot, "anthropic"), refreshed(bundlesRoot, "github-copilot")])
     expect(deps.sendCommand).not.toHaveBeenCalled()
 
     deps.runV2Command.mockClear()
     const inner = [{ provider: "minimax", model: "m" }, { provider: "anthropic", model: "n" }]
     setLanes(bundlesRoot, "anthropic", "anthropic", { ...VAULT, providerFallback: { inner, chains: { outward: [{ provider: "openai-codex", model: "o" }] } } })
     await run("provider", "refresh", "--agent", "slugger")
-    expect(deps.runV2Command.mock.calls).toEqual(["anthropic", "openai-codex", "minimax"].map(p => fromVault(bundlesRoot, p)))
+    expect(deps.runV2Command.mock.calls).toEqual(["anthropic", "openai-codex", "minimax"].map(p => refreshed(bundlesRoot, p)))
 
     deps.runV2Command.mockClear()
     setLanes(bundlesRoot, "anthropic", "anthropic", { ...VAULT, providerFallback: { enabled: false, inner } })
     await run("provider", "refresh", "--agent", "slugger")
-    expect(deps.runV2Command.mock.calls).toEqual([fromVault(bundlesRoot, "anthropic")])
+    expect(deps.runV2Command.mock.calls).toEqual([refreshed(bundlesRoot, "anthropic")])
   })
 
   it("refreshes engine-only names without offering them for interactive sign-in", async () => {
@@ -289,7 +293,7 @@ describe("signing an ouro-v2 agent in", () => {
     const refresh = () => run("provider", "refresh", "--agent", "slugger")
     setLanes(bundlesRoot, "openai", "copilot", { ...VAULT, providerFallback: { inner: [{ provider: "openai-compat", model: "m" }] } })
     await refresh()
-    expect(deps.runV2Command.mock.calls).toEqual(["openai", "copilot", "openai-compat"].map(p => fromVault(bundlesRoot, p)))
+    expect(deps.runV2Command.mock.calls).toEqual(["openai", "copilot", "openai-compat"].map(p => refreshed(bundlesRoot, p)))
     deps.runV2Command.mockClear()
     setLanes(bundlesRoot, "anthropic", "unsupported", VAULT)
     await expect(refresh()).rejects.toMatchObject({ code: "provider-not-on-v2" })
