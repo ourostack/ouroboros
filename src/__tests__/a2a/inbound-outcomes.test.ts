@@ -520,7 +520,7 @@ describe("A2A inbound outcomes", () => {
   it("does not overwrite a recovered outcome when the old connection finally closes", async () => {
     const tmp = bundle("a2a-recovered-disconnect")
     const held = heldTurn()
-    const old = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: held.runner })
+    const old = await startA2AServer({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: held.runner })
     const sent = postRpc(old, "SendMessage", textMessage("work"))
     await held.started
     const [id] = pendingIds(tmp.agentRoot)
