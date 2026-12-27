@@ -1722,7 +1722,14 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
         .unwrap();
     let dead = finished.id();
     finished.wait().unwrap();
-    let record_as = |agent: &str, pid: u32, path: &str, id: &str| {
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let record_from = |started_at_ms: u64, agent: &str, pid: u32, path: &str, id: &str| {
         write_descriptor(
             &root,
             &DaemonDescriptor {
@@ -1730,13 +1737,15 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
                 addr: "127.0.0.1:1".into(),
                 token: "t".into(),
                 agent: agent.into(),
-                started_at_ms: 1,
+                started_at_ms,
                 sense_socket: Some(path.into()),
                 sense_socket_id: Some(id.into()),
             },
         )
         .unwrap();
     };
+    let record_as =
+        |agent: &str, pid: u32, path: &str, id: &str| record_from(now, agent, pid, path, id);
     let record = |pid: u32, path: &str, id: &str| record_as("companion", pid, path, id);
     let kept = |why: &str| {
         assert!(
@@ -1779,6 +1788,13 @@ fn a_windows_daemon_removes_only_its_own_dead_sense_socket() {
 
     // Exactly the dead daemon's socket.
     record(dead, &path, &stale.id_text());
+    assert!(ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path));
+    assert!(std::fs::symlink_metadata(&sock_path).is_err());
+
+    // The dead daemon's socket, when another process has had its id since, as after a reboot.
+    leave_stale_socket(&sock_path);
+    let reused = ouro_sandbox::windows_file(&sock_path).unwrap();
+    record_from(1, "companion", std::process::id(), &path, &reused.id_text());
     assert!(ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path));
     assert!(std::fs::symlink_metadata(&sock_path).is_err());
 

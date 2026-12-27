@@ -67,6 +67,7 @@ pub use stop::{note_foreground, stop_foreground, stop_if_told, stop_left_behind,
 #[cfg(windows)]
 pub use winfile::{
     WindowsFile, WindowsProcess, remove_windows_socket, windows_file, windows_process,
+    windows_process_from,
 };
 
 #[cfg(target_os = "linux")]
