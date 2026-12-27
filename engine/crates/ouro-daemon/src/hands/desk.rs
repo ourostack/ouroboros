@@ -557,10 +557,20 @@ mod tests {
             "created_at":claim["created_at"]});
         fs::write(desk.join("comments"), json!([example]).to_string()).unwrap();
         assert_eq!(check()["issue"]["claim"], "unclaimed");
+        let indented = json!({"body":"Example:\n\n    <!-- ouro-claim: someone -->",
+            "created_at":claim["created_at"]});
+        fs::write(desk.join("comments"), json!([indented]).to_string()).unwrap();
+        assert_eq!(check()["issue"]["claim"], "unclaimed");
         fs::write(desk.join("status"), "closed").unwrap();
         assert_eq!(check()["issue"]["claim"], "closed");
         fs::write(desk.join("status"), "open").unwrap();
-        fs::write(desk.join("comments"), json!([claim]).to_string()).unwrap();
+        let indented_release =
+            json!({"body":"Example:\n\n    <!-- ouro-claim-release: queue-worker -->"});
+        fs::write(
+            desk.join("comments"),
+            json!([claim, indented_release]).to_string(),
+        )
+        .unwrap();
         let checked = check();
         assert_eq!(checked["issue"]["claimed_by"], "queue-worker", "{checked}");
         assert_eq!(checked["ownership"], "unclaimed");

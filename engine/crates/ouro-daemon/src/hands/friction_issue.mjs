@@ -40,7 +40,7 @@ async function claim({ repo, number, route }) {
     for (const comment of await read(`${route}/comments?per_page=100`, true)) {
       const text = withoutFences(comment.body).trimEnd().replace(/\n<!-- ouro-drain-status -->$/u, "").trimEnd()
       const from = /^Taken over by \S+ from ([\w.-]+): /u.exec(text)?.[1]
-      const footer = /^[ \t]*<!-- ouro-claim(-release)?: ([\w.-]+) -->$/u.exec(text.split("\n").at(-1))
+      const footer = /^<!-- ouro-claim(-release)?: ([\w.-]+) -->$/u.exec(text.split("\n").at(-1))
       if (!footer) continue
       const [, released, name] = footer
       if (released) {
