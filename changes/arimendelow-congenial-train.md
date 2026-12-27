@@ -1,0 +1,1 @@
+`ouro-v2 doctor` now points out when a connected sense has been unusually quiet, showing how long it has been since the last incoming message and how that compares with its own past traffic. If there is too little history, doctor says so. Neither case is a fault on its own.

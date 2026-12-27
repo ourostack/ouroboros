@@ -97,6 +97,8 @@ Every `ouro-v2 update`, including one that finds nothing new to install, ends by
 
 `ouro-v2 --version` identifies the CLI. `ouro-v2 status` and `ouro-v2 doctor` compare the running daemon with its launch file, the senses installed alongside it and the commits connected senses report. `data.build.sense_issues` in `--json` distinguishes an older installed file from a running sense that still needs a restart.
 
+`ouro-v2 doctor` marks a connected sense `unproven` when incoming messages are unusually quiet or there is too little history to tell. It looks at the last 64 incoming messages on that sense, ignoring gaps under 30 seconds within a burst. Once it has three gaps, it flags a silence longer than three times the second-longest gap. This allows for pauses between bursts without treating one long outage as normal. Replies, relays, reactions, approval answers, late transcripts and outgoing calls don't reset the clock. In `--json`, `data.senses` reports `incoming` (`usual`, `quiet` or `unproven`), `incoming_gap_ms` and `usual_gap_ms`. Silence alone never makes a sense red or triggers a repair.
+
 While the daemon opens the store, `ouro-v2 status --json` reports `data.status: "starting"` and `data.ready: false`. Check again for live counts. A database lock alone means the store is busy. Retry `status` when the lock clears.
 
 `doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
