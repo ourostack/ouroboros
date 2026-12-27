@@ -63,7 +63,6 @@ import { defaultIsProcessAlive } from "./startup-tui"
 import { portableGitAsset } from "./portable-git"
 import { readDaemonTombstone } from "./daemon-tombstone"
 import { isV2Bundle, listChoosableAgents, ouroHere, V2_PROVIDERS } from "./v2-daemon"
-import { TURN_ENV } from "../../repertoire/mcp-write-guard"
 
 // ── Default implementations ──
 
@@ -80,7 +79,7 @@ function spawnDetachedDaemonProcess(
     detached: true,
     stdio: ["ignore", outFd, errFd],
     // A daemon outlives the shell it was started from, and that shell's turn.
-    env: { ...environment, [TURN_ENV]: undefined },
+    env: { ...environment, OURO_TURN: undefined },
   })
   child.unref()
   // Don't close fds — the child process needs them. They'll be cleaned up when the parent exits.

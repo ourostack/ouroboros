@@ -28,7 +28,6 @@
  */
 
 import { emitNervesEvent } from "../../nerves/runtime"
-import { TURN_ENV } from "../../repertoire/mcp-write-guard"
 import type { OuroCliCommand, OuroCliDeps, DeskCliCommand } from "./cli-types"
 import type { DaemonResponse } from "./daemon"
 import { parseDeskAdminCommand } from "./desk-admin"
@@ -335,7 +334,7 @@ export async function executeDeskCommand(
     server,
     tool: command.tool,
     args: JSON.stringify(command.toolArgs),
-    turn: process.env[TURN_ENV],
+    turn: process.env.OURO_TURN,
     ...(command.agent ? { agent: command.agent } : {}),
   }
 
