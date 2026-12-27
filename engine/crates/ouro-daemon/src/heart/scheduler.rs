@@ -2025,6 +2025,7 @@ impl HabitRunner for LiveHabitRunner {
             self.clock.as_ref(),
             crate::TurnGuard {
                 start: own,
+                attempts: Vec::new(),
                 evidence_first: true,
             },
             (
