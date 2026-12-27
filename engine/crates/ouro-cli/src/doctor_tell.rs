@@ -1,6 +1,7 @@
 //! `ouro-v2 doctor --tell <agent>`: tells one agent what is red. Each red line is sent when it
 //! first turns red. Reminders after [`peers::SAY_AGAIN`] skip lines needing a person or owned by
-//! open work. When a line is green again the agent hears that it cleared.
+//! open work, and a habit that can't run is said once. When a line is green again the agent hears
+//! that it cleared.
 //!
 //! Each agent's daemon runs this for its own doctor ([`peers::watch_own`]). With `--all`, run on a
 //! schedule, it tells the agent about the whole fleet. Both keep what was told in one file, the
@@ -14,7 +15,7 @@
 //! last written, which every run that told what it had does.
 
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
-use crate::doctor_report::{Line, PEER_DARK};
+use crate::doctor_report::{HABITS, Line, PEER_DARK};
 use crate::{ControlClient, Reached};
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
@@ -123,7 +124,7 @@ fn to_say<'a>(
     let (mut red, _) = news(results, &BTreeMap::new());
     red.retain(|(k, _, l)| {
         at.get(k)
-            .is_none_or(|&at| actionable(l) && peers::say_again(at, now))
+            .is_none_or(|&at| l.area != HABITS && actionable(l) && peers::say_again(at, now))
     });
     red
 }
@@ -970,6 +971,23 @@ mod tests {
                 red.reverse();
             }
         }
+    }
+
+    #[test]
+    fn a_habit_that_cannot_run_is_said_once_until_it_is_fixed() {
+        let red = vec![(
+            member("one"),
+            vec![line(
+                HABITS,
+                false,
+                "the habit `standup` isn't running as written",
+            )],
+        )];
+        let said = to_say(&red, &BTreeMap::new(), 0);
+        assert_eq!(said.len(), 1);
+        let at = BTreeMap::from([(said[0].0.clone(), 0)]);
+        let later = 10 * peers::SAY_AGAIN.as_millis() as u64;
+        assert!(to_say(&red, &at, later).is_empty());
     }
 
     #[test]

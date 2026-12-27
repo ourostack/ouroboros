@@ -58,6 +58,12 @@ fn make_bundle(dir: &Path, name: &str, extra_agent: Value) -> PathBuf {
     write_file(&root, ".gitignore", "state/\n");
     write_file(&root, "agent.json", &cfg.to_string());
     write_file(&root, "psyche/SOUL.md", "Helpful, truthful, reversible.");
+    // Only the test's own habits run.
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+    );
     root
 }
 

@@ -24,6 +24,8 @@ export interface ProviderVisibilityReadiness {
   error?: string
   reason?: string
   attempts?: number
+  /** The fallback answering in this lane's place. */
+  backup?: { provider: AgentProvider; model: string }
 }
 
 interface ProviderVisibilityConfiguredLane {
@@ -99,6 +101,7 @@ function readinessVisibility(binding: EffectiveProviderBinding): ProviderVisibil
     ...(binding.readiness.error ? { error: binding.readiness.error } : {}),
     ...(binding.readiness.reason ? { reason: binding.readiness.reason } : {}),
     ...(binding.readiness.attempts !== undefined ? { attempts: binding.readiness.attempts } : {}),
+    ...(binding.readiness.backup ? { backup: binding.readiness.backup } : {}),
   }
 }
 
@@ -163,9 +166,10 @@ function credentialLabel(credential: ProviderVisibilityCredential): string {
   return "missing"
 }
 
-function readinessLabel(readiness: ProviderVisibilityReadiness): string {
+export function readinessLabel(readiness: ProviderVisibilityReadiness): string {
   if (readiness.status === "failed") {
-    return readiness.error ? `failed: ${readiness.error}` : "failed"
+    const failed = readiness.error ? `failed: ${readiness.error}` : "failed"
+    return readiness.backup ? `${failed}; answering on the backup ${readiness.backup.provider} / ${readiness.backup.model}` : failed
   }
   if (readiness.status === "stale") {
     return readiness.reason ? `stale: ${readiness.reason}` : "stale"
@@ -178,7 +182,8 @@ function readinessLabel(readiness: ProviderVisibilityReadiness): string {
 
 function providerStatusDetail(lane: ProviderVisibilityConfiguredLane): string | undefined {
   if (lane.credential.status === "missing" || lane.credential.status === "invalid-pool") return undefined
-  return lane.readiness.error
+  const { backup, error } = lane.readiness
+  return backup ? `${error}; answering on the backup ${backup.provider} / ${backup.model}` : error
 }
 
 export function formatProviderVisibilityLine(lane: ProviderVisibilityLane): string {
