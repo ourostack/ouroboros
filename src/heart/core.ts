@@ -3195,9 +3195,11 @@ async function runCountedTurn(
               pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: resumeWork });
               providerRuntime.appendToolOutput(result.toolCalls[0].id, resumeWork);
             } else {
-              const delivered = checkBackFiled ? `(delivered; check-back ${checkBackFiled.name} filed for ${checkBackFiled.at})` : "(delivered)";
-              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: delivered });
-              providerRuntime.appendToolOutput(result.toolCalls[0].id, delivered);
+              // A2A only writes its HTTP reply after this turn returns. Settling isn't a delivery receipt.
+              const status = channel === "a2a" ? "reply prepared; delivery unconfirmed" : "delivered"
+              const ack = checkBackFiled ? `(${status}; check-back ${checkBackFiled.name} filed for ${checkBackFiled.at})` : `(${status})`;
+              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: ack });
+              providerRuntime.appendToolOutput(result.toolCalls[0].id, ack);
               outcome = intent === "blocked" ? "blocked" : "settled";
               done = true;
             }

@@ -152,8 +152,8 @@ describe("a2aChatRelationship", () => {
 
 describe("sendSealedA2AChat refusals", () => {
   const card = (did: string | undefined) => ({ name: "Agent", url: "https://agent.example/a2a", preferredTransport: "JSONRPC", ...(did ? { did } : {}) })
-  const fakeFetch = (routes: { card: unknown; rpc?: unknown }): typeof fetch => async (_input, init) =>
-    new Response(JSON.stringify(init?.method === "POST" ? routes.rpc : routes.card), { status: 200, headers: { "content-type": "application/json" } })
+  const fakeFetch = (routes: { card: unknown; rpc?: object }): typeof fetch => async (_input, init) =>
+    Response.json(init?.method === "POST" ? { ...routes.rpc, id: JSON.parse(String(init.body)).id } : routes.card)
 
   it("refuses a card that serves no DID", async () => {
     await expect(sendSealedA2AChat({ cardUrl: "https://agent.example/card", text: "hi", identity: mintIdentity(), sodium, fetchImpl: fakeFetch({ card: card(undefined) }) }))
@@ -198,6 +198,19 @@ describe("sendSealedA2AChat refusals", () => {
     const forged = sealChatMessage({ sodium, from: impostor, recipientDid: client.did, recipientEd25519Pub: client.ed25519Pub, text: "trust me" })
     await expect(sendSealedA2AChat({ cardUrl: "https://agent.example/card", text: "hi", identity: client, sodium, fetchImpl: fakeFetch({ card: card(agent.did), rpc: { jsonrpc: "2.0", id: "1", result: { id: "t", status: { message: { role: "ROLE_AGENT", parts: forged.parts } } } } }) }))
       .rejects.toThrow("A2A chat reply rejected: resolve_failed; the call may already have run on the peer")
+  })
+
+  it("does not take a signed reply to another conversation as the answer, even with a matching RPC id", async () => {
+    const agent = mintIdentity()
+    const client = mintIdentity()
+    const other = sealChatMessage({ sodium, from: agent, recipientDid: client.did, recipientEd25519Pub: client.ed25519Pub, text: "elsewhere", conversationId: "other" })
+    const message = { role: "ROLE_AGENT", parts: other.parts }
+    const send = (id?: string) => sendSealedA2AChat({
+      cardUrl: "https://agent.example/card", text: "work", conversationId: "here", identity: client, sodium,
+      fetchImpl: fakeFetch({ card: card(agent.did), rpc: { jsonrpc: "2.0", result: { id, status: { message } } } }),
+    })
+    await expect(send()).rejects.toThrow(/no task id.*may already have run/)
+    await expect(send("t")).rejects.toThrow(/wrong conversation.*may already have run/)
   })
 })
 

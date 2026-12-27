@@ -3,13 +3,15 @@
 // ask is answered at intake, with no new session and no model turn.
 import * as fs from "node:fs"
 import * as path from "node:path"
+import { getGlobalDispatcher } from "undici"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { didKeyIdentityFromEd25519, ready, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
-import { startA2AServer, type A2AServerHandle, type A2ATurnRunner } from "../../a2a/server"
-import { deliverSealedA2AChat, sendSealedA2AChat } from "../../a2a/client"
+import { A2A_TURN_TIMEOUT_MS, startA2AServer, type A2AServerHandle, type A2ATurnRunner } from "../../a2a/server"
+import { deliverSealedA2AChat, sendA2AMessage, sendSealedA2AChat } from "../../a2a/client"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
+import { FileA2ASeenLedger } from "../../a2a/seen-ledger"
 import { INTAKE_DEDUPE_RETENTION_MS, openIntakeDedupe } from "../../a2a/intake-dedupe"
 import * as inboundJournal from "../../senses/inbound-journal"
 import { openInboundJournal } from "../../senses/inbound-journal"
@@ -75,6 +77,120 @@ const sealedParams = (client: DidKeyIdentity, to: A2AIdentity, text: string, con
   return { message: { role: "ROLE_USER", messageId: `m-${Math.random()}`, parts: sealed.parts }, ...(configuration ? { configuration } : {}) }
 }
 const plain = (text: string, configuration?: Record<string, unknown>) => ({ message: { role: "ROLE_USER", messageId: `m-${Math.random()}`, parts: [{ text }] }, ...(configuration ? { configuration } : {}) })
+
+describe("waiting for an A2A answer", () => {
+  it("allows a silent older peer both the queue and turn windows at the HTTP layer", async () => {
+    const { client, cardUrl } = await agent(async () => ({ response: "answer" }))
+    const dispatch = vi.spyOn(getGlobalDispatcher(), "dispatch")
+    try {
+      await sendSealedA2AChat({ cardUrl, text: "work", identity: client, sodium })
+      const posts = dispatch.mock.calls.map(([options]) => options).filter((request) => request.method === "POST")
+      expect(posts).toHaveLength(1)
+      expect(posts[0]?.headersTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+      expect(posts[0]?.bodyTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+    } finally {
+      dispatch.mockRestore()
+    }
+  })
+
+  it("keeps the same sealed request alive past five minutes and returns just its answer", async () => {
+    const started = gate()
+    const turn = gate()
+    const { client, cardUrl, tmp } = await agent(async () => {
+      started.open()
+      await turn.opened
+      return { response: "finished once" }
+    })
+    let posts = 0
+    let progress = ""
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const response = await fetch(url, init)
+      if (init?.method !== "POST") return response
+      posts++
+      expect(response.headers.get("content-type")).toContain("application/json")
+      return new Response(response.body!.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          progress += new TextDecoder().decode(chunk)
+          controller.enqueue(chunk)
+        },
+      })))
+    }
+    // Exercise both Node fetch idle windows (waiting for headers, then between body chunks) over real HTTP.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] })
+    const seen = new FileA2ASeenLedger(path.join(tmp.bundlesRoot, "client"))
+    const reply = sendSealedA2AChat({ cardUrl, text: "work", identity: client, seen, conversationId: "one", fetchImpl })
+    try {
+      await started.opened
+      for (const seconds of [270, 40, 231]) {
+        const before = progress.length
+        await vi.advanceTimersByTimeAsync(seconds * 1000)
+        await vi.waitFor(() => expect(progress.length).toBeGreaterThan(before))
+        expect(progress.trim()).toBe("")
+        expect(openInboundJournal(tmp.agentRoot, "a2a").pending()).toHaveLength(1)
+      }
+    } finally {
+      turn.open()
+      vi.useRealTimers()
+    }
+    expect(await reply).toMatchObject({ text: "finished once", peerDid: tmp.identity.did, conversationId: "one" })
+    expect(posts).toBe(1)
+    const message = taskOf(JSON.parse(progress)).status.message!
+    expect(await openChatMessage({ sodium, self: client, message, senderDid: tmp.identity.did, senderEd25519Pub: tmp.identity.ed25519Pub, seen }))
+      .toEqual({ ok: false, reason: "replayed" })
+  })
+
+  it("returns the peer's actual deadline failure after a full turn in the queue and a full turn running", async () => {
+    const started = gate()
+    const queued = gate()
+    const { server } = await agent(async (input) => {
+      queued.open()
+      await started.opened
+      input.onTurnStart?.()
+      return new Promise(() => undefined)
+    })
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] })
+    try {
+      const sent = sendA2AMessage({ endpointUrl: server.endpointUrl, message: "long work" })
+      const result = expect(sent).rejects.toMatchObject({ code: -32000, message: expect.stringContaining("stopped after 600 s without finishing") })
+      await queued.opened
+      await vi.advanceTimersByTimeAsync(599_000)
+      started.open()
+      await vi.advanceTimersByTimeAsync(600_000)
+      await result
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("stops a disconnected direct turn and does not run its action again on restart or a keyed resend", async () => {
+    const running = gate()
+    const release = gate()
+    const action = vi.fn()
+    let signal: AbortSignal | undefined
+    const { server, tmp, cardUrl, client, close } = await agent(async (input) => {
+      signal = input.signal
+      action()
+      running.open()
+      await release.opened
+      return { response: "late" }
+    })
+    const send = { text: notice("act once"), identity: client, sodium }
+    const sent = sendSealedA2AChat({ ...send, cardUrl })
+    await running.opened
+    const journal = openInboundJournal(tmp.agentRoot, "a2a")
+    const [pending] = journal.pending()
+    server.server.closeAllConnections()
+    await expect(sent).rejects.toThrow(/may already have run.*before sending again/i)
+    await vi.waitFor(() => expect(signal?.aborted).toBe(true))
+    release.open()
+    await close()
+    expect(journal.outcome(pending!.id)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("disconnected") })
+    const next = await agent(async () => { action(); return { response: "again" } }, tmp)
+    await next.server.replayed
+    expect((await sendSealedA2AChat({ ...send, cardUrl: next.cardUrl })).text).toContain("Already have this")
+    expect(action).toHaveBeenCalledTimes(1)
+  })
+})
 
 describe("an A2A message that asks to be answered once taken", () => {
   it("is acknowledged before the turn ends, and the turn still runs to an answer", async () => {

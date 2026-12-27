@@ -1,7 +1,50 @@
-import { describe, expect, it } from "vitest"
-import { A2AHttpStatusError, A2ARpcError, postJsonRpc } from "../../a2a/client"
+import { describe, expect, it, vi } from "vitest"
+import { A2AHttpStatusError, A2ARpcError, postJsonRpc, sendA2AMessage } from "../../a2a/client"
 
 const request = { jsonrpc: "2.0" as const, id: "1", method: "message/send", params: {} }
+
+describe("a message whose reply is uncertain", () => {
+  const send = { endpointUrl: "https://peer/a2a", message: "act once" }
+
+  it.each([200, 500])("does not take another request's method-not-found on HTTP %i as permission to resend", async (status) => {
+    const fetchImpl = vi.fn(async () => Response.json({ jsonrpc: "2.0", id: "other", error: { code: -32601, message: "not found" } }, { status }))
+    await expect(sendA2AMessage({ ...send, fetchImpl })).rejects.toThrow(/may already have run.*before sending again/)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it("refuses an empty result and never resends a contradictory response", async () => {
+    for (const reply of [{ result: null }, { error: { code: -32601 } }, { error: null }, { result: {}, error: { code: -32601, message: "method not found" } }]) {
+      const fetchImpl = vi.fn(async (_url, init) => Response.json({ jsonrpc: "2.0", id: JSON.parse(init.body).id, ...reply }))
+      await expect(sendA2AMessage({ ...send, fetchImpl })).rejects.toThrow(/may already have run/)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it("bounds the body wait even if a peer sends whitespace forever and honors earlier caller cancellation", async () => {
+    const caller = new AbortController()
+    const deadline = new AbortController()
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal)
+    const fetchImpl = vi.fn(async (_url, init) => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(" "))
+        init.signal.addEventListener("abort", () => controller.error(init.signal.reason), { once: true })
+      },
+    })))
+    try {
+      const canceled = sendA2AMessage({ ...send, fetchImpl, signal: caller.signal })
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1))
+      caller.abort(new Error("stop now"))
+      await expect(canceled).rejects.toThrow("stop now")
+      const timedOut = sendA2AMessage({ ...send, fetchImpl })
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
+      deadline.abort()
+      await expect(timedOut).rejects.toThrow(/timed out.*may already have run/i)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+    } finally {
+      timeout.mockRestore()
+    }
+  })
+})
 
 describe("postJsonRpc on a non-2xx reply", () => {
   it("returns a JSON-RPC answer carried on an error status (the peer decided)", async () => {
