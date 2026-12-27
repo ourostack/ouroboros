@@ -3565,18 +3565,25 @@ fn run_auth(
     data["provider_tested"] = json!(false);
     out.data = Some(data);
     let bundle = ouro_core::ouro_cli::shell_word(&root.to_string_lossy());
-    out.next = vec![if status.configured {
-        next_step(
+    out.next = if status.configured {
+        vec![next_step(
             format!("{TOOL_NAME} doctor --bundle {bundle} --probe --json"),
             "test the configured lanes and their Copilot backups",
-        )
+        )]
     } else {
         let scope = if allow_env { " --allow-env" } else { "" };
-        next_step(
-            format!("{TOOL_NAME} auth --bundle {bundle} --provider {named} --check{scope} --json"),
-            "retry the credential lookup",
-        )
-    }];
+        let auth = format!("{TOOL_NAME} auth --bundle {bundle} --provider {named}");
+        vec![
+            next_step(
+                format!("{auth} --check{scope} --json"),
+                "retry the credential lookup",
+            ),
+            next_step(
+                format!("{auth} --credential-stdin --json"),
+                "store a credential if there is none",
+            ),
+        ]
+    };
     ExecResult::Outcome {
         text,
         outcome: Box::new(out),
@@ -6482,6 +6489,8 @@ mod tests {
             if !present {
                 let retry = answer["next"][0]["command"].as_str().unwrap();
                 assert!(retry.contains("--provider github-copilot --second --check"));
+                let store = answer["next"][1]["command"].as_str().unwrap();
+                assert!(store.contains("--provider github-copilot --second --credential-stdin"));
             }
         }
     }
