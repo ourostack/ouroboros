@@ -557,6 +557,13 @@ pub(crate) fn hide_sessions(history: &mut Cow<'_, [Message]>, room: Option<&Repl
     }
 }
 
+enum Settlement {
+    Missing,
+    Recorded,
+    /// A turn took the guidance, but the host can still hide it on refusal.
+    AwaitingDecision,
+}
+
 impl PendingRecord {
     fn history_id(&self) -> String {
         if self.note {
@@ -576,10 +583,15 @@ impl PendingRecord {
             .unwrap_or_else(|| recorded_text(&self.via, &self.text))
     }
 
-    fn settled(&self, arc: &ArcStore, history: &[Message]) -> ouro_arc::Result<bool> {
+    fn settlement(
+        &self,
+        arc: &ArcStore,
+        history: &[Message],
+        finished: Option<&str>,
+    ) -> ouro_arc::Result<Settlement> {
         let id = self.history_id();
         if self.note && arc.refused_steer_read(&id)?.is_some() {
-            return Ok(true);
+            return Ok(Settlement::Recorded);
         }
         for (index, message) in history.iter().enumerate().rev() {
             if !holds_note(message, &id) {
@@ -593,19 +605,35 @@ impl PendingRecord {
                     .iter()
                     .rev()
                     .find_map(crate::resume::turn_key)
-                && arc.turn_refused(key)?
             {
-                continue;
+                // The runner releases the chat before the host commits the outcome.
+                // During approval the original attempt is already completed: a
+                // retired refusal leaves a read marker before the host marks the turn.
+                let awaiting = finished != Some(key)
+                    && (arc
+                        .poll_turn_attempt(key)?
+                        .is_some_and(|t| t.is_in_progress())
+                        || arc.refused_steer_read(&id)?.is_some());
+                if arc.turn_refused(key)? {
+                    continue;
+                }
+                if awaiting {
+                    return Ok(Settlement::AwaitingDecision);
+                }
             }
-            return Ok(true);
+            return Ok(Settlement::Recorded);
         }
         // Only pre-ID writers could have checkpointed the words alone. A person
         // quoting the notice is not evidence that a turn took a new delivery.
-        Ok(!self.tracks_note_id
+        if !self.tracks_note_id
             && self
                 .guidance
                 .as_deref()
-                .is_some_and(|text| holds_guidance(history, text)))
+                .is_some_and(|text| holds_guidance(history, text))
+        {
+            return Ok(Settlement::Recorded);
+        }
+        Ok(Settlement::Missing)
     }
 
     fn message(&self) -> Message {
@@ -812,7 +840,12 @@ pub(crate) fn waiting_guidance(
         let pending = load_pending(root, session)?;
         let mut ready = Vec::new();
         for (_, record) in pending {
-            if record.settled(arc, history).map_err(|e| e.to_string())? {
+            if !matches!(
+                record
+                    .settlement(arc, history, None)
+                    .map_err(|e| e.to_string())?,
+                Settlement::Missing
+            ) {
                 continue;
             }
             let id = record.history_id();
@@ -850,6 +883,17 @@ pub(crate) fn drain_pending_with_store(
     arc: &ArcStore,
     session: &str,
 ) -> Result<Vec<String>, String> {
+    drain_at_boundary(bundle_root, arc, session, None)
+}
+
+/// Only the runner committing its own successful turn can vouch for that key
+/// before the host has journaled the result.
+pub(crate) fn drain_at_boundary(
+    bundle_root: &Path,
+    arc: &ArcStore,
+    session: &str,
+    finished: Option<&str>,
+) -> Result<Vec<String>, String> {
     let pending = load_pending(bundle_root, session)?;
     if pending.is_empty() {
         return Ok(Vec::new());
@@ -858,6 +902,14 @@ pub(crate) fn drain_pending_with_store(
     const MAX_CAS_RETRIES: usize = 8;
     let mut committed = false;
     for _ in 0..MAX_CAS_RETRIES {
+        // Even a guidance-only drain (no history CAS) must respect live approvals.
+        if !arc
+            .list_session_approvals(session)
+            .map_err(|e| e.to_string())?
+            .is_empty()
+        {
+            return Ok(Vec::new());
+        }
         let loaded =
             load_session_history_authoritative(arc, session, bundle_root).map_err(|e| {
                 format!(
@@ -874,13 +926,15 @@ pub(crate) fn drain_pending_with_store(
         }
         let before = history.len();
         for (_, record) in &pending {
-            if record
-                .settled(arc, &history[..before])
+            match record
+                .settlement(arc, &history[..before], finished)
                 .map_err(|e| e.to_string())?
             {
-                continue;
+                Settlement::Recorded => continue,
+                // Leave the batch in send order for the settlement callback.
+                Settlement::AwaitingDecision => return Ok(Vec::new()),
+                Settlement::Missing => history.push(record.message()),
             }
-            history.push(record.message());
         }
         if history.len() == before {
             committed = true;
@@ -1277,6 +1331,17 @@ mod tests {
             )
             .unwrap();
         store.begin_turn("refused", 1, 1_000).unwrap();
+        // The runner returned, but the host has not journaled the refusal yet.
+        // A second sender draining the same chat must not claim the first line.
+        let second = record(session, "later", "another send", 1_500);
+        write_pending(root, &second).unwrap();
+        drain_pending_with_store(root, &store, session).unwrap();
+        assert!(
+            load_pending(root, session)
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p == &pending)
+        );
         store
             .refuse_turn("refused", "safety", None, &[], &Default::default(), 2_000)
             .unwrap();
@@ -1291,7 +1356,7 @@ mod tests {
         crate::resume::hide_refused(&store, &mut saved).unwrap();
         assert_eq!(
             ouro_core::message::sendable_messages(&saved),
-            [pending.message()]
+            [pending.message(), second.message()]
         );
     }
 

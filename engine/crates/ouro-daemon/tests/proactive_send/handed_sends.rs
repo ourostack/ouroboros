@@ -1,11 +1,15 @@
 use super::{FAMILY_PHONE, HOLD, WAIT, World, sent_by};
 use ouro_core::message::sendable_messages;
 use ouro_core::policy::ApprovalAnswer;
-use ouro_core::{ContentBlock, ModelError, ModelEvent, ModelRequest, StopReason, Trust, Usage};
+use ouro_core::{
+    CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, StopReason, Trust, Usage,
+};
 use ouro_daemon::recent_exchange::recent_exchange;
+use ouro_daemon::sense_bridge::DaemonTurnRunner;
 use ouro_daemon::{Daemon, TurnReport, TurnRequest};
 use ouro_mind::LaneName;
 use ouro_mind::testing::ScriptedModel;
+use ouro_sense_host::runner::TurnRunner;
 use serde_json::json;
 
 const CHAT: &str = "imessage:bridge";
@@ -74,20 +78,57 @@ fn check_send(world: &World, request: &ModelRequest) {
 
 #[test]
 fn a_refusal_after_continuation_and_approval_keeps_the_send() {
-    check_refused_approval(false);
+    check_refused_approval(Refusal::Direct);
 }
 
 #[test]
 fn overflow_during_approval_keeps_the_refused_turn_masked() {
-    check_refused_approval(true);
+    check_refused_approval(Refusal::Overflow);
 }
 
-fn check_refused_approval(overflow: bool) {
+#[test]
+fn overflow_after_a_retry_masks_the_first_attempt_too() {
+    check_refused_approval(Refusal::Retry);
+}
+
+#[test]
+fn a_send_between_approval_retirement_and_host_settlement_cannot_erase_another() {
+    check_refused_approval(Refusal::HostWindow);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Refusal {
+    Direct,
+    Overflow,
+    Retry,
+    HostWindow,
+}
+
+fn check_refused_approval(case: Refusal) {
     let (world, clock) = World::at_send_time();
+    let overflow = matches!(case, Refusal::Overflow | Refusal::Retry);
     if overflow {
-        // One older exchange can be trimmed without losing the active opening.
+        // In the retry case the overflow cut lands just after the first opening.
         let earlier = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
-        turn(&world, "Earlier", Trust::Family, &earlier);
+        for _ in 0..if case == Refusal::Retry { 5 } else { 1 } {
+            turn(&world, "Earlier", Trust::Family, &earlier);
+        }
+    }
+    let mut request = TurnRequest::new(CHAT, "PRIVATE booking");
+    request.inbound_key = Some(world.next_key("booking"));
+    request.trust = Trust::Family;
+    if case == Refusal::Retry {
+        let interrupted = ScriptedModel::new(Box::new(|_, step| {
+            if step == 0 {
+                return Ok(vec![
+                    ModelEvent::TextDelta("PRIVATE first attempt".into()),
+                    ModelEvent::Stop(StopReason::MaxTokens),
+                ]);
+            }
+            Err(ModelError::InvalidRequest("interrupted".into()))
+        }));
+        let error = world.daemon.run_turn(&request, &interrupted).unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error}");
     }
     let daemon = world.daemon.clone();
     let model = ScriptedModel::new(Box::new(move |request, step| {
@@ -113,7 +154,7 @@ fn check_refused_approval(overflow: bool) {
             ModelEvent::Stop(StopReason::ToolUse),
         ])
     }));
-    let original = turn(&world, "PRIVATE booking", Trust::Family, &model);
+    let original = world.daemon.run_turn(&request, &model).unwrap();
     let card = original.approval.unwrap();
     let answer = ApprovalAnswer {
         checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
@@ -145,13 +186,56 @@ fn check_refused_approval(overflow: bool) {
         }
         Err(ModelError::Refused("safety".into()))
     }));
-    let report = world
-        .daemon
-        .decide_approval(&answer, None, LaneName::Outward, &refusing)
-        .unwrap();
+    let store = world.daemon.arc_store().unwrap();
+    let report = if case == Refusal::HostWindow {
+        let cancel = CancelToken::new();
+        let report = world
+            .daemon
+            .resume_with_cancel(&request, &answer, &refusing, cancel.clone())
+            .unwrap();
+        assert!(!store.turn_refused(&original.inbound_key).unwrap());
+        assert_eq!(
+            store
+                .retired_refusal(&answer.checkpoint_id)
+                .unwrap()
+                .as_deref(),
+            Some("safety")
+        );
+        let host = world.daemon.sense_host().unwrap();
+        world
+            .daemon
+            .outbound_recorder("send_message")
+            .send(
+                &host,
+                "imessage",
+                "bridge",
+                "Follow-up.",
+                "bridge-2",
+                Some("cli:w"),
+            )
+            .unwrap();
+        store
+            .refuse_turn(
+                &original.inbound_key,
+                "safety",
+                None,
+                &[],
+                &cancel.steer_notes(),
+                world.daemon.clock().now_ms(),
+            )
+            .unwrap();
+        DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
+            .refusal_settled(CHAT);
+        assert_eq!(world.outbox.sent().len(), 2);
+        report
+    } else {
+        world
+            .daemon
+            .decide_approval(&answer, None, LaneName::Outward, &refusing)
+            .unwrap()
+    };
     assert_eq!(report.status, "refused");
     assert_eq!(refusing.call_count(), if overflow { 3 } else { 1 });
-    let store = world.daemon.arc_store().unwrap();
     assert!(store.turn_refused(&original.inbound_key).unwrap());
     let calls = refusing.requests();
     assert!(
@@ -176,13 +260,51 @@ fn check_refused_approval(overflow: bool) {
             .unwrap();
         let messages: Vec<ouro_core::Message> = serde_json::from_str(&snapshot.body).unwrap();
         let key = format!("turn:{}", original.inbound_key);
-        let opening = messages.iter().any(|m| m.id.as_ref() == Some(&key));
+        let openings = messages
+            .iter()
+            .filter(|m| m.id.as_ref() == Some(&key))
+            .count();
         let checkpoint = messages
             .iter()
             .any(|m| m.text().contains("PRIVATE checkpoint"));
-        println!("Refusal journaled; opening stored={opening}, checkpoint stored={checkpoint}");
-        assert!(opening && checkpoint);
+        println!("Refusal journaled; openings stored={openings}, checkpoint stored={checkpoint}");
+        assert!(checkpoint);
+        if case == Refusal::Retry {
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.text().contains("PRIVATE first attempt"))
+            );
+        }
+        assert_eq!(openings, if case == Refusal::Retry { 2 } else { 1 });
     }
+    check_refused_send(&world);
+}
+
+#[test]
+fn a_busy_lock_owner_need_not_drain_for_the_refusal_callback() {
+    let (world, _) = World::at_send_time();
+    let lock = world.daemon.session_lock(CHAT);
+    let guard = lock.lock().unwrap();
+    assert!(!send(&world.daemon));
+    let runner =
+        DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward);
+    let (started, ready) = std::sync::mpsc::channel();
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        runner.refusal_settled(CHAT);
+        done.send(()).unwrap();
+    });
+    ready.recv_timeout(WAIT).unwrap();
+    let returned_early = finished
+        .recv_timeout(std::time::Duration::from_millis(100))
+        .is_ok();
+    drop(guard);
+    if !returned_early {
+        finished.recv_timeout(WAIT).unwrap();
+    }
+    worker.join().unwrap();
     check_refused_send(&world);
 }
 
