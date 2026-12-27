@@ -6,6 +6,7 @@ import {
   cadenceFallbackDelayMs,
   DEFAULT_CADENCE_MS,
   cadenceDueSinceMs,
+  cadenceOccurrenceStartMs,
   cadenceRetrySuffix,
   evaluateCadenceDue,
   nextCadenceRunAt,
@@ -251,6 +252,16 @@ describe("cron cadences that aren't daily", () => {
     expect(weekly("someday")).toBe(false)
     expect(weekly(null, new Date(2026, 6, 13, 9, 1).getTime())).toBe(true)
     expect(evaluateCadenceDue("0 9 * * 1", "not-a-date", now)!.due).toBe(false)
+  })
+})
+
+describe("cadenceOccurrenceStartMs", () => {
+  it("starts an interval habit's occurrence where its id changes", () => {
+    const from = "2026-07-09T12:00:00.000Z"
+    const at = (minutes: number): number => Date.parse(from) + minutes * 60_000
+    expect(cadenceOccurrenceStartMs("30m", from, at(59), null)).toBe(at(30))
+    expect(cadenceOccurrenceStartMs("30m", null, at(60), from)).toBe(at(60))
+    expect(cadenceOccurrenceStartMs("30m", null, at(60), null)).toBe(0)
   })
 })
 

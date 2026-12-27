@@ -66,7 +66,7 @@ import type { LettersCommand, LettersWriter } from "../letters/writer"
 import { FrontendSessionService, lazyFrontendAuthority } from "../frontend-session-service"
 import { frontendSocketPathForDaemon, startFrontendSocketServer, type FrontendSocketServer } from "../frontend-socket"
 import { FrontendJournalStore } from "../frontend-journal"
-import { cadenceDueSinceMs, cadenceRetrySuffix, cadenceTriedSinceMs, evaluateCadenceDue } from "./cadence"
+import { cadenceDueSinceMs, cadenceRetrySuffix, cadenceOccurrenceStartMs, evaluateCadenceDue } from "./cadence"
 import { PrivateRuntimeDispatchTimeoutError } from "./process-manager"
 
 /** The habit wakes that come from a clock rather than from someone asking. */
@@ -1975,10 +1975,6 @@ export class OuroDaemon {
     if (dueState !== null && !dueState.due) {
       return { kind: "skipped", habit, skipReason: `habit not due yet: last ran ${habit.lastRun ?? "never"}, cadence ${habit.cadence}` }
     }
-    // This wake's key isn't the overdue check's, so it isn't refused as that one's duplicate: count the runs instead.
-    if (dueState !== null && this.timerRunsSince(options.agent, habit.name, cadenceTriedSinceMs(habit.cadence, nowMs)) >= 2) {
-      return { kind: "skipped", habit, skipReason: "it was already tried twice since it fell due" }
-    }
     if (habit.lastRun === null) {
       return { kind: "ready", habit, occurrenceId: `${options.trigger}:first-run:${habit.cadence}${cadenceRetrySuffix(habit.cadence, null, nowMs, habit.created)}` }
     }
@@ -2062,6 +2058,18 @@ export class OuroDaemon {
         meta: { agent: command.agent, habitName: habit.name, triggerSource: command.triggerSource },
       })
       return this.skippedHabitDispatchResponse({ agent: command.agent, habitName: habit.name, skipReason: "an earlier run of it is still going" })
+    }
+    // launchd's wake and the overdue check's have different keys, so neither is refused as the other's duplicate.
+    if (TIMER_HABIT_SOURCES.includes(String(command.triggerSource))
+      && this.timerRunsSince(command.agent, habit.name, cadenceOccurrenceStartMs(habit.cadence, habit.lastRun, Date.now(), habit.created)) >= 2) {
+      emitNervesEvent({
+        level: "warn",
+        component: "daemon",
+        event: "daemon.habit_wake_tried_twice",
+        message: "habit wake skipped because two runs of it were already tried this time",
+        meta: { agent: command.agent, habitName: habit.name, triggerSource: command.triggerSource },
+      })
+      return this.skippedHabitDispatchResponse({ agent: command.agent, habitName: habit.name, skipReason: "a duplicate, already tried twice this time" })
     }
     const response = await this.startHabitRun(command, habit)
     const refused = (response.data as { decision?: PrivateTurnDecision } | undefined)?.decision
