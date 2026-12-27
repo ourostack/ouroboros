@@ -56,13 +56,17 @@ const CHAT_SENSES: [&str; 4] = ["teams", "imessage", "bluebubbles", "telegram"];
 /// Senses with no process of their own to connect.
 const IN_PROCESS_SENSES: [&str; 2] = ["cli", "events"];
 
-// 64 messages: Copilot 2026-12-27, to span several bursts without weighing distant traffic; guess.
-const RECENT_MESSAGES: usize = 64;
-// 30 s: Copilot 2026-12-27, treat rapid arrivals in one poll as a burst; guess from sense-mail's default poll.
-const BURST_MS: u64 = 30_000;
-// 3 gaps: Copilot 2026-12-27, so one unusually short or long gap can't set the pace; derived.
-const MIN_GAPS: usize = 3;
-// 3 times: Copilot 2026-12-27, to allow a weekend on a normally daily sense; guess.
+const DAY_MS: u64 = 24 * 3_600_000;
+// 60 days: Claude 2026-12-27, long enough that nights, weekends and a holiday count as normal; guess.
+const PATTERN_MS: u64 = 60 * DAY_MS;
+// 64 messages: Copilot 2026-12-27, so rare mail is judged over a longer time than that; guess.
+const PATTERN_MESSAGES: usize = 64;
+// 7 days: Claude 2026-12-27, so a first weekend isn't news; derived from the length of a week.
+const MIN_SPAN_MS: u64 = 7 * DAY_MS;
+// 4 days with messages: Claude 2026-12-27, so one or two talks aren't a pattern: two that each
+// run over a day's edge touch 3; derived.
+const MIN_DAYS: usize = 4;
+// 3 times: Copilot 2026-12-27, so one missed day or a long weekend isn't news; guess.
 const QUIET_MULTIPLE: u64 = 3;
 
 /// What `state/ouro.db` records about one sense.
@@ -72,7 +76,8 @@ pub struct SenseActivity {
     pub last_inbound_ms: Option<u64>,
     /// Time since the last external arrival. A journaled relay or transcript isn't a new one.
     pub incoming_gap_ms: Option<u64>,
-    /// The usual upper end of the completed intervals between incoming messages.
+    /// How long its silences get when all is well: the second longest between recent messages.
+    /// None until there are enough days of them to tell.
     pub usual_gap_ms: Option<u64>,
     /// When the latest reply on the sense was delivered.
     pub last_reply_ms: Option<u64>,
@@ -424,10 +429,10 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         _ => 0,
     };
     let ours = format!("action = 'sense.outbound' AND idempotency_key GLOB 'out:{id}:*'");
-    // A relay or late transcript can have a turn to check, but isn't a new arrival.
-    // Keep both reads in seq order so each stops as soon as it has its sample.
-    // Take the second-longest gap between bursts: allow regular long pauses, but
-    // don't let a single earlier outage make the next one look normal.
+    // A relay, a late transcript, a text another machine handed over and a call the agent placed
+    // can have a turn to check, but none shows that messages still arrive here.
+    // The usual silence is the second longest, so one earlier outage doesn't make the next look
+    // normal. It is looked for over weeks: a busy chat's last messages are all from one evening.
     let sql = format!(
         "WITH messages AS NOT MATERIALIZED ( \
            SELECT seq, idempotency_key AS k, received_at_ms AS at, payload FROM inbound_journal \
@@ -438,15 +443,23 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
            SELECT k, at, json_extract(payload, '$.params.transport') AS tr, \
                   json_extract(payload, '$.params.conversation_id') AS conv \
            FROM messages ORDER BY seq DESC LIMIT 1 \
-         ), recent AS ( \
+         ), arrivals AS NOT MATERIALIZED ( \
            SELECT seq, at FROM messages \
            WHERE COALESCE(json_extract(payload, '$.params.transport_meta.relay'), 0) = 0 \
              AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NOT 1 \
-             AND json_extract(payload, '$.params.transport_meta.direction') IS NOT 'outbound' \
-           ORDER BY seq DESC LIMIT {RECENT_MESSAGES} \
-         ), gaps AS ( \
-           SELECT gap FROM (SELECT at - lag(at) OVER (ORDER BY seq) AS gap FROM recent) \
-           WHERE gap >= {BURST_MS} \
+             AND json_extract(payload, '$.params.transport_meta.brought_by') IS NULL \
+             AND (json_extract(payload, '$.params.conversation_id') IN ( \
+               SELECT json_extract(payload, '$.params.conversation_id') FROM messages \
+               WHERE json_extract(payload, '$.params.transport_meta.direction') = 'outbound')) IS NOT 1 \
+         ), newest AS ( \
+           SELECT at FROM arrivals ORDER BY seq DESC LIMIT 1 \
+         ), recent AS MATERIALIZED ( \
+           SELECT seq, at FROM arrivals \
+           WHERE at >= (SELECT at FROM newest) - {PATTERN_MS} OR seq >= COALESCE( \
+             (SELECT seq FROM arrivals ORDER BY seq DESC LIMIT 1 OFFSET {PATTERN_MESSAGES} - 1), 0) \
+         ), pattern AS ( \
+           SELECT COUNT(DISTINCT (n.at - r.at) / {DAY_MS}) >= {MIN_DAYS} \
+             AND n.at - MIN(r.at) >= {MIN_SPAN_MS} AS known FROM recent r, newest n \
          ), reply AS ( \
            SELECT MAX(COALESCE(resolved_at_ms, attempted_at_ms)) AS at FROM side_effect_journal \
            WHERE {ours} AND status = 'receipt' \
@@ -461,9 +474,10 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
          ) \
          SELECT (SELECT at FROM latest) AS last_inbound_ms, \
-                (SELECT at FROM recent ORDER BY seq DESC LIMIT 1) AS last_arrival_ms, \
-                (SELECT gap FROM gaps WHERE (SELECT COUNT(*) FROM gaps) >= {MIN_GAPS} \
-                  ORDER BY gap DESC LIMIT 1 OFFSET 1) AS usual_gap_ms, \
+                (SELECT at FROM newest) AS last_arrival_ms, \
+                (SELECT gap FROM (SELECT at - lag(at) OVER (ORDER BY seq) AS gap FROM recent) \
+                  WHERE (SELECT known FROM pattern) ORDER BY gap DESC LIMIT 1 OFFSET 1) \
+                  AS usual_gap_ms, \
                 (SELECT MAX(at) FROM (SELECT at FROM reply UNION ALL SELECT at FROM told)) \
                   AS last_reply_ms, \
                 (SELECT CASE WHEN status = 'completed' AND EXISTS (SELECT 1 FROM control_flags f \
@@ -602,8 +616,8 @@ mod tests {
         );
         let (arc, db) = store(&b);
         let l = live(json!([connected("mail"), connected("a2a")]), false);
-        for (id, days) in [("mail", 1), ("a2a", 30)] {
-            for i in (0..4).rev() {
+        for (id, days, sent) in [("mail", 1, 8), ("a2a", 30, 4)] {
+            for i in (0..sent).rev() {
                 inbound(
                     &arc,
                     id,
@@ -646,21 +660,78 @@ mod tests {
         assert!(future.says.contains("dated in the future"));
     }
 
+    /// `per_day` messages, ten minutes apart from 9:00, on each of `days` days before today.
+    fn busy(arc: &ArcStore, days: impl Iterator<Item = u64>, per_day: u64) {
+        for day in days {
+            for i in 0..per_day {
+                let at = NOW - day * DAY + i * 10 * MIN;
+                inbound(arc, "mail", &format!("mail:{day}:{i}"), "text", at);
+            }
+        }
+    }
+
     #[test]
-    fn a_daily_burst_does_not_make_a_normal_pause_look_unusual() {
+    fn a_busy_senses_nights_and_weekends_are_usual_and_days_of_silence_are_not() {
+        let l = live(json!([connected("mail")]), false);
         let dir = tempfile::tempdir().unwrap();
         let b = bundle(dir.path(), json!({"mail":{"enabled":true}}));
         let (arc, db) = store(&b);
-        for day in (0..5).rev() {
-            for i in (0..10).rev() {
-                let at = NOW - day * DAY - 20 * 60 * MIN - i * MIN;
-                inbound(&arc, "mail", &format!("mail:{day}:{i}"), "text", at);
-            }
-        }
-        let l = live(json!([connected("mail")]), false);
+        // 80 a day, so the last 64 are all from one day. The last day is yesterday.
+        busy(&arc, (1..=10).rev(), 80);
+        let night = DAY - 79 * 10 * MIN;
         let v = &run(&b, &db, Some(&l))[0];
+        assert_eq!(v.activity.usual_gap_ms, Some(night));
+        assert_eq!(v.activity.incoming_gap_ms, Some(night));
         assert_eq!(v.to_json()["incoming"], "usual");
-        assert_eq!(v.activity.usual_gap_ms, Some(DAY - 9 * MIN));
+        let later = read_activity(&db, "mail", NOW + 3 * DAY);
+        assert_eq!(later.unusually_quiet(), Some(true));
+
+        // Weekdays only: a weekend is usual, a silent week more than that isn't.
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"mail":{"enabled":true}}));
+        let (arc, db) = store(&b);
+        busy(&arc, (3..=30).rev().filter(|day| day % 7 > 2), 80);
+        let weekend = &run(&b, &db, Some(&l))[0];
+        assert_eq!(weekend.to_json()["incoming"], "usual");
+        assert!(weekend.activity.usual_gap_ms > Some(2 * DAY));
+        let gone = read_activity(&db, "mail", NOW + 7 * DAY);
+        assert_eq!(gone.unusually_quiet(), Some(true));
+    }
+
+    #[test]
+    fn one_or_two_talks_or_a_first_busy_week_are_too_little_to_judge() {
+        // Each message's age in minutes after the last one, oldest first.
+        let two_talks = [8 * 1440 + 6, 8 * 1440 + 4, 8 * 1440 + 3, 6, 4, 3, 0];
+        let working_week: Vec<u64> = (0..5).rev().map(|day| day * 1440).collect();
+        for ages in [&[6, 4, 3, 0][..], &two_talks, &working_week] {
+            let dir = tempfile::tempdir().unwrap();
+            let b = bundle(dir.path(), json!({"mail":{"enabled":true}}));
+            let (arc, db) = store(&b);
+            for (i, age) in ages.iter().enumerate() {
+                let at = NOW - 3 * DAY - age * MIN;
+                inbound(&arc, "mail", &format!("mail:{i}"), "text", at);
+            }
+            let activity = read_activity(&db, "mail", NOW);
+            assert_eq!(activity.incoming_gap_ms, Some(3 * DAY), "{ages:?}");
+            assert_eq!(activity.unusually_quiet(), None, "{ages:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_another_machine_handed_over_does_not_show_that_texts_arrive_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = bundle(dir.path(), json!({"imessage":{"enabled":true}}));
+        let (arc, db) = store(&b);
+        for i in (0..8).rev() {
+            let key = format!("imessage:imessage:{i}");
+            inbound(&arc, "imessage", &key, "text", NOW - (7 + i) * DAY);
+        }
+        let meta = json!({"brought_by":"studio"});
+        inbound_with_meta(&arc, "imessage", "imessage:imessage:new", "text", NOW, meta);
+        let activity = read_activity(&db, "imessage", NOW);
+        assert_eq!(activity.last_inbound_ms, Some(NOW));
+        assert_eq!(activity.incoming_gap_ms, Some(7 * DAY));
+        assert_eq!(activity.unusually_quiet(), Some(true));
     }
 
     #[test]
@@ -690,7 +761,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let b = bundle(dir.path(), json!({"voice":{"enabled":true}}));
         let (arc, db) = store(&b);
-        for i in (1..4).rev() {
+        for i in (1..8).rev() {
             inbound(
                 &arc,
                 "voice_pstn",
@@ -713,6 +784,20 @@ mod tests {
             ("voice:voice_pstn:call", json!({"direction":"outbound"})),
         ] {
             inbound_with_meta(&arc, "voice_pstn", key, "text", NOW, meta);
+        }
+        // Only a call's first event says who placed it, not what the other person says on it.
+        for (said, meta) in [
+            ("connected", json!({"direction":"outbound"})),
+            ("tx", json!({})),
+        ] {
+            let payload = json!({"params": {"conversation_id":"call-1", "transport_meta":meta,
+                "content_blocks": [{"kind": "text", "text": "hi"}]}});
+            let event = InboundEvent {
+                transport: "voice_pstn",
+                idempotency_key: &format!("voice:voice_pstn:{said}:call-1"),
+                payload: &payload,
+            };
+            arc.record_inbound(&event, NOW).unwrap();
         }
         let activity = read_activity(&db, "voice", NOW);
         assert_eq!(activity.incoming_gap_ms, Some(7 * DAY));
