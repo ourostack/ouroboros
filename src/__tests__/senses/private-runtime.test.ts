@@ -2455,6 +2455,19 @@ describe("private runtime", () => {
     expect(mockBuildSystem.mock.calls.at(-1)![2].friend).toMatchObject({ id: "maya" })
   })
 
+  it("tells the tick of an await that timed out what it was waiting for", async () => {
+    const done = path.join(agentRoot, "awaiting", ".done")
+    fs.mkdirSync(done, { recursive: true })
+    const write = (name: string, seen: string) => fs.writeFileSync(path.join(done, `${name}.md`), `---\ncondition: high tide\nstatus: expired\nfiled_for_friend_id: null\nlast_observation_at_expiry: ${seen}\n---\n`, "utf8")
+    write("tide", "still low")
+    write("tide-2", "null")
+    mockLoadSession.mockReturnValue(null)
+    for (const awaitName of ["tide", "tide-2"]) await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName, now: () => new Date("2026-03-06T12:00:00.000Z") })
+    const said = mockHandleInboundTurn.mock.calls.map((call: any) => String(call[0].messages[0].content))
+    expect(said[0]).toContain("it was waiting for: high tide\nlast seen: still low")
+    expect(said[1]).toContain("nothing was ever seen.")
+  })
+
   it("does not hand an await tick the shared session's last assistant text as its checkpoint (one await's verdict must not become another's)", async () => {
     const awaitingDir = path.join(agentRoot, "awaiting")
     fs.mkdirSync(awaitingDir, { recursive: true })

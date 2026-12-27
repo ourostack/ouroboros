@@ -1043,8 +1043,10 @@ describe("ponder packets in runAgent", () => {
     })
 
     expect(result.outcome).toBe("settled")
-    expect(JSON.stringify(messages)).toContain("this turn can't queue private work")
-    expect(JSON.stringify(messages)).not.toContain("Call ponder")
+    expect(result.completion?.answer).toBe("I can't work on this privately, but here is what I know now.")
+    const retry = JSON.stringify(mockCreate.mock.calls[1]![0])
+    expect(retry).toContain("this turn can't queue private work")
+    expect(retry).not.toContain("Call ponder")
   })
 
   it("allows a blocking clarification for private-return requests without a ponder packet", async () => {

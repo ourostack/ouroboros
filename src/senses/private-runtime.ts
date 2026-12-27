@@ -43,6 +43,7 @@ import { listSessionActivity, type SessionActivityRecord } from "../heart/sessio
 import { sendProactiveBlueBubblesMessageToSession } from "./bluebubbles"
 import { buildHabitTurnMessage, type PriorHabitSessionSummaryInfo } from "./habit-turn-message"
 import { buildAwaitTurnMessage } from "./await-turn-message"
+import { readAwaitDoneDefinition } from "../heart/awaiting/await-files"
 import { parseAwaitFile, type AwaitFile } from "../heart/awaiting/await-parser"
 import { applyAwaitRuntimeState, type AwaitRuntimeState } from "../heart/awaiting/await-runtime-state"
 import {
@@ -1346,7 +1347,11 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
         // file missing — fall through to error message
       }
 
-      if (!awaitFound || !condition) {
+      const done = awaitFound ? null : readAwaitDoneDefinition(agentRoot, awaitName)
+      if (done?.status === "expired" && done.condition) {
+        const seen = done.last_observation_at_expiry
+        userContent = `await "${awaitName}" timed out before it was met, and is closed. it was waiting for: ${done.condition}\n${seen ? `last seen: ${seen}` : "nothing was ever seen."}\ni tell whoever asked, with surface.`
+      } else if (!awaitFound || !condition) {
         userContent = `await "${awaitName}" could not be read (file not found or no condition). check awaiting/${awaitName}.md.`
       } else {
         userContent = buildAwaitTurnMessage({
