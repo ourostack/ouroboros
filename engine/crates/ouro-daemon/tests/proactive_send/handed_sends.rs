@@ -308,24 +308,78 @@ fn a_busy_lock_owner_need_not_drain_for_the_refusal_callback() {
     check_refused_send(&world);
 }
 
-#[test]
-fn a_sense_refusal_records_the_send_before_the_next_turn() {
+fn after_live_send(model: ScriptedModel) -> World {
     let (world, _) = World::at_send_time();
     let ask = format!(r#"/tool sense_status {{"note":"{HOLD} PRIVATE"}}"#);
     assert!(world.deliver_from(FAMILY_PHONE, "bridge", &ask));
     world.model.wait_until_held();
     assert!(send(&world.daemon));
-    world
-        .model
-        .refuse_next
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *world.model.after_hold.lock().unwrap() = Some(model);
     world.model.release();
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    world
+}
+
+#[test]
+fn a_sense_refusal_records_the_send_before_the_next_turn() {
+    let world = after_live_send(ScriptedModel::failing(ModelError::Refused("safety".into())));
     assert_eq!(
         world.outbox.sent().last().unwrap().1,
         ouro_sense_host::runner::REFUSAL_REPLY
     );
     check_refused_send(&world);
+}
+
+#[test]
+fn a_broken_loop_followed_by_a_refused_recovery_keeps_the_send() {
+    let world = after_live_send(ScriptedModel::new(Box::new(|request, _| {
+        if request.messages.len() == 1 {
+            return Err(ModelError::Refused("safety".into()));
+        }
+        Ok(vec![
+            ModelEvent::TextDelta("PRIVATE repeating".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ])
+    })));
+    assert_eq!(
+        world.outbox.sent().last().unwrap().1,
+        ouro_sense_host::runner::REFUSAL_REPLY
+    );
+    check_refused_send(&world);
+}
+
+#[test]
+fn clean_recovery_does_not_take_the_same_send_again() {
+    let world = after_live_send(ScriptedModel::new(Box::new(|request, _| {
+        if request.messages.len() > 1 {
+            return Err(ModelError::Invalid("interrupted".into()));
+        }
+        Ok(reply(0))
+    })));
+    assert_eq!(world.outbox.sent().last().unwrap().1, "Noted.");
+    let words = sent_by("cli:w", LINE);
+    let copies = world
+        .history(CHAT)
+        .iter()
+        .filter(|(_, text)| text.contains(&words))
+        .count();
+    assert_eq!(copies, 1);
+    let exchange = recent_exchange(
+        &world.daemon,
+        CHAT,
+        Trust::Friend,
+        world.daemon.clock().now_ms(),
+    );
+    assert_eq!(exchange.matches(LINE).count(), 1);
+    assert_eq!(
+        world
+            .outbox
+            .sent()
+            .iter()
+            .filter(|(_, text)| text == LINE)
+            .count(),
+        1
+    );
 }
 
 fn check_refused_send(world: &World) {
