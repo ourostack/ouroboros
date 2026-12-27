@@ -27,7 +27,7 @@ use crate::jsonrpc::{
 };
 use crate::util::lock;
 use crate::{PROTOCOL_VERSION, SUPPORTED_VERSIONS};
-use ouro_core::{CancelToken, exec::MAX_SHELL_TIMEOUT_MS};
+use ouro_core::{Alive, CancelToken, exec::MAX_SHELL_TIMEOUT_MS};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -621,7 +621,7 @@ impl Inner {
         // From here on the turn may be silent for as long as the request may, and no longer.
         let _within = cancel.map(|turn| {
             params["_meta"]["progressToken"] = json!(id);
-            turn.within(limit)
+            turn.within(limit, Alive::WaitingFor("an MCP server"))
         });
         // Over HTTP a send can last as long as the call, so it must not hold up a cancel.
         let (me, message) = (Arc::clone(self), request(id, method, params));

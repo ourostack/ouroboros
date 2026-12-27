@@ -18,7 +18,7 @@ use crate::installation::NO_KVM;
 use crate::installation::give_access;
 use crate::local_time::ago;
 use ouro_arc::parse_iso8601_utc_ms;
-use ouro_core::{CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
+use ouro_core::{Alive, CancelToken, Clock, Effect, ToolCall, ToolContext, ToolDescriptor};
 use ouro_core::{ToolExecutor, ToolOutcome, Trust};
 use ouro_sense_host::transcribe::{Transcriber, set_up_soon, voice_note_line};
 use serde_json::{Value, json};
@@ -621,7 +621,7 @@ impl MessagesTools {
                         Err("this computer is getting what hears it, about 590 MB, once; read it again in a few minutes, and `ouro-v2 doctor` says how it is going".into())
                     }
                     (None, Some(path)) => {
-                        let _within = cancel.within(HEARING);
+                        let _within = cancel.within(HEARING, Alive::Command);
                         self.ear.transcribe(Path::new(path))
                     }
                     (None, None) => continue,
