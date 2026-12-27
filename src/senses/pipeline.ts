@@ -51,7 +51,7 @@ import { detectBundleState } from "../heart/bundle-state"
 import { preTurnPull, postTurnPush } from "../heart/sync"
 import type { SyncConfig } from "../heart/config"
 import { readAgentHomeElsewhere } from "../heart/daemon/agent-discovery"
-import { describeSyncFailure, isBundlePushFailure, pushReason, pushStreak, readBundleSyncFailure, refusedSyncKey, syncNoticeDir } from "../heart/sync-health"
+import { describeSyncFailure, isBundlePushFailure, pushReason, pushStreak, readBundleSyncFailure, reconcileSyncNotices, repeatsPushFailure, syncNoticeDir } from "../heart/sync-health"
 import { getSyncConfig } from "../heart/config"
 import { describeCurrentSessionTiming, stampIngressTime, type SessionEvent } from "../heart/session-events"
 import { describeSessionActivityTiming, selectFreshestFriendFacingActivity } from "../heart/session-activity"
@@ -1178,13 +1178,13 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     if (!pullResult.ok) {
       syncFailure = pullResult.error
     }
-    // The daemon queues push incidents privately. Don't replay the same refusal on every fetch and every turn.
+    // A matching fetch failure is already covered by the private push incident.
     if (fs.existsSync(path.join(agentRoot, "state", "pending-sync.json"))) {
       const failure = readBundleSyncFailure(agentRoot)
       const push = pushStreak(failure)
       if (failure && push && isBundlePushFailure(failure)) {
         pendingPush = pushReason(push)
-        if (syncFailure && refusedSyncKey(syncFailure) && refusedSyncKey(failure.error)) syncFailure = undefined
+        if (syncFailure && repeatsPushFailure(syncFailure, failure)) syncFailure = undefined
       } else if (!syncFailure) {
         syncFailure = failure ? `bundle ${describeSyncFailure(failure)}` : "bundle sync failed earlier; state/pending-sync.json is unreadable"
       }
@@ -1255,6 +1255,11 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   pendingClaim = input.claimPending?.(input.pendingDir)
   // Scoped prompts omit pending messages. Never claim or charge a retry for an advisory they cannot see.
   if (input.channel === "inner" && !input.runAgentOptions?.toolContext?.relationshipAuthorization) {
+    // A transient outage can outlast its grace period between health checks, including across a restart.
+    if (syncConfig.enabled && !liveLatencyMode && input.claimPending && !input.runAgentOptions?.habitSession) {
+      const agentRoot = getAgentRoot()
+      if (fs.existsSync(path.join(agentRoot, "state", "pending-sync.json"))) reconcileSyncNotices(agentRoot, "turn")
+    }
     const notices = syncNoticeDir(input.pendingDir)
     if (fs.existsSync(notices)) syncClaim = input.claimPending?.(notices, "advisory")
   }

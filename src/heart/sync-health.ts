@@ -167,6 +167,25 @@ export function pushCause(error: string, classification: string): PushStreak["ca
   return "unknown"
 }
 
+/** A transport category alone isn't a match: DNS failures can name different hosts. */
+export function repeatsPushFailure(fetchError: string, failure: BundleSyncFailure): boolean {
+  if (!/^git fetch (?:failed:|timed out)/i.test(fetchError)) return false
+  const cause = pushCause(fetchError, "unknown")
+  if (cause === "unknown" || cause !== pushCause(failure.error, failure.classification)) return false
+  if (cause === "key") {
+    const target = /(?:^|\s)([^\s:]+@[^\s:]+): permission denied \([^)]*publickey/i
+    const fetched = target.exec(fetchError)?.[1]
+    const pushed = target.exec(failure.error)?.[1]
+    return !fetched || !pushed || fetched === pushed
+  }
+  const detail = (error: string) => error
+    .replace(/^git (?:fetch|push) /, "")
+    .replace(/^failed: could not check whether .+ is empty before pushing to it: git ls-remote /, "")
+    .replace(/^timed out after \d+ ms$/, "timed out")
+    .trim()
+  return detail(fetchError) === detail(failure.error)
+}
+
 function parsePushStreak(value: unknown): PushStreak | undefined {
   const push = asRecord(value)
   if (!push || typeof push.firstFailedAt !== "string" || typeof push.consecutiveFailures !== "number") return
@@ -258,14 +277,16 @@ function notifyBundleSync(agentRoot: string, failure: BundleSyncFailure | null, 
   queue(since, `At ${new Date(now).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(since).toISOString()}). ${pushReason(push)}`)
 }
 
-/** Called under the sync writer's lock, or by a non-waiting health check for legacy records and retries. */
-export function reconcileSyncNotices(agentRoot: string, source: "writer" | "health", hasRemote: boolean): void {
+/** Only the writer already holds the lock. Health checks and private turns never wait for it. */
+export function reconcileSyncNotices(agentRoot: string, source: "writer" | "health" | "turn", hasRemote = false): void {
   try {
-    const lock = source === "health" ? tryAcquireSyncLockSync(agentRoot) : undefined
+    const lock = source === "writer" ? undefined : tryAcquireSyncLockSync(agentRoot)
     if (lock && "busy" in lock) return
     try {
       // A push can complete after discovery. Never publish from the stale row.
-      notifyBundleSync(agentRoot, readBundleSyncFailure(agentRoot), hasRemote)
+      const failure = readBundleSyncFailure(agentRoot)
+      // The turn doesn't probe Git. A new push streak is evidence of a transition, a missing file alone isn't.
+      notifyBundleSync(agentRoot, failure, source === "turn" ? Boolean(failure) : hasRemote)
     } finally {
       lock?.release()
     }
