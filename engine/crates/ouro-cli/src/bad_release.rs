@@ -181,6 +181,10 @@ mod tests {
             "v2-2.0.10",
         ];
         assert!(mark(&fixed).0);
+        // Two in a row with the same fault are marked together, neither being good for the other.
+        list("", &["v2-2.0.8"]);
+        assert!(mark(&["v2-2.0.8", "--works-on", "v2-2.0.6", "--case", case]).0);
+        assert!(!mark(&["v2-2.0.8", "--works-on", "v2-2.0.5", "--case", case]).0);
         // Marking it again replaces the mark.
         for (works_on, six) in [
             ("v2-2.0.5", "> **Bad release.** Works on v2-2.0.5. Case: x"),

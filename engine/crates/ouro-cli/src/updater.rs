@@ -1445,14 +1445,30 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
 
 const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
 
-/// The newest release in `listed` that isn't marked bad or in `failed`, and is older than `under`
-/// when that is given. The marked ones it passes over are added to `marked`, and so are those from
-/// `current` up.
+/// Which releases may replace the one installed.
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    /// Only ones before this.
+    under: Option<&'a str>,
+    /// None before this.
+    from: Option<&'a str>,
+    failed: &'a [String],
+}
+
+impl Wanted<'_> {
+    fn takes(&self, tag: &str) -> bool {
+        self.under.is_none_or(|under| is_newer(tag, under))
+            && self.from.is_none_or(|from| !is_newer(tag, from))
+            && !self.failed.iter().any(|one| one == tag)
+    }
+}
+
+/// The newest release in `listed` that is `wanted` and isn't marked bad. The marked ones it passes
+/// over are added to `marked`, and so are those from `current` up.
 fn newest_good(
     listed: Value,
     current: &str,
-    under: Option<&str>,
-    failed: &[String],
+    wanted: Wanted<'_>,
     marked: &mut Vec<BadRelease>,
 ) -> Result<Option<ReleaseMeta>, String> {
     let mut left = listed;
@@ -1466,9 +1482,7 @@ fn newest_good(
         if good.is_some() && !from_here_up {
             break;
         }
-        let wanted = good.is_none()
-            && under.is_none_or(|under| is_newer(&tag, under))
-            && !failed.contains(&tag);
+        let wanted = good.is_none() && wanted.takes(&tag);
         // A mark that can't be read only matters on a release that would be installed.
         let bad = if wanted {
             release.bad.clone()?
@@ -1514,8 +1528,8 @@ fn own_mark(
 }
 
 /// The newest published `v2-*` release that isn't marked bad, and the marked ones from `current`
-/// up. When `current` is marked itself, those in `failed` don't count, and with `older` one before
-/// it goes first.
+/// up. When `current` is marked itself, those in `failed` don't count, nor any before the one its
+/// mark says works, and with `older` one before it goes first.
 fn latest_release(
     transport: &dyn ReleaseTransport,
     repo: &str,
@@ -1527,22 +1541,29 @@ fn latest_release(
     let listed = transport.get_json(&format!("{api}/releases?per_page=50"))?;
     let own = own_mark(transport, &api, &listed, current)?;
     let failed = if own.is_some() { failed } else { &[] };
+    // Nobody tried the case before the release that works, unless that one was marked since.
+    let mut from = own.as_ref().map(|own| own.works_on.clone());
+    while let Some(tag) = &from
+        && let Some(bad) = own_mark(transport, &api, &listed, tag)?
+    {
+        from = Some(bad.works_on);
+    }
+    let any = Wanted {
+        under: None,
+        from: from.as_deref(),
+        failed,
+    };
     let mut marked = Vec::new();
     let mut good = None;
     if older && own.is_some() {
-        let under = Some(current);
-        good = published(
-            transport,
-            &api,
-            &listed,
-            current,
-            under,
-            failed,
-            &mut marked,
-        )?;
+        let before = Wanted {
+            under: Some(current),
+            ..any
+        };
+        good = published(transport, &api, &listed, current, before, &mut marked)?;
     }
     if good.is_none() {
-        good = published(transport, &api, &listed, current, None, failed, &mut marked)?;
+        good = published(transport, &api, &listed, current, any, &mut marked)?;
     }
     if let Some(own) = own.filter(|own| !marked.contains(own)) {
         marked.push(own);
@@ -1562,11 +1583,10 @@ fn published(
     api: &str,
     listed: &Value,
     current: &str,
-    under: Option<&str>,
-    failed: &[String],
+    wanted: Wanted<'_>,
     marked: &mut Vec<BadRelease>,
 ) -> Result<Option<ReleaseMeta>, String> {
-    let mut good = newest_good(listed.clone(), current, under, failed, marked)?;
+    let mut good = newest_good(listed.clone(), current, wanted, marked)?;
     if good.is_none() {
         let refs = transport.get_json(&format!("{api}/git/matching-refs/tags/v2-"))?;
         let mut tags: Vec<(ParsedVersion, &str)> = refs
@@ -1574,9 +1594,7 @@ fn published(
             .into_iter()
             .flatten()
             .filter_map(|r| r["ref"].as_str()?.strip_prefix("refs/tags/"))
-            .filter(|tag| validate_tag(tag).is_ok())
-            .filter(|tag| under.is_none_or(|under| is_newer(tag, under)))
-            .filter(|tag| !failed.iter().any(|one| one == tag))
+            .filter(|tag| validate_tag(tag).is_ok() && wanted.takes(tag))
             .filter_map(|tag| Some((parse_version(tag)?, tag)))
             .collect();
         tags.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
@@ -1587,7 +1605,7 @@ fn published(
                 // Stepping past one that may be good could go back too far.
                 Err(e) => return Err(e),
             };
-            good = newest_good(json!([json]), current, under, failed, marked)?;
+            good = newest_good(json!([json]), current, wanted, marked)?;
             if good.is_some() {
                 break;
             }
@@ -1660,7 +1678,7 @@ pub fn run_update(
                 let why = if opts.failed.is_empty() {
                     "every published `v2-*` release is marked bad"
                 } else {
-                    "every published `v2-*` release is marked bad or failed here"
+                    "every `v2-*` release that would do is marked bad or failed here"
                 };
                 return Ok(UpdateResult::NoneGood {
                     why: why.into(),
@@ -2519,6 +2537,35 @@ mod tests {
         let why = run_update(&options(false, false), &Down(&github)).unwrap_err();
         assert_eq!(why, "timed out");
         assert_eq!(tag_in(dir.path()), "v2-2.0.7");
+    }
+
+    #[test]
+    fn a_machine_goes_back_no_further_than_the_release_the_mark_says_works() {
+        use crate::previous::fixture::{build, install};
+        let target = current_target().unwrap();
+        const SIX: &str = "> **Bad release.** Works on v2-2.0.5. Case: a chat is lost";
+        for (six, lands) in [("", "v2-2.0.7"), (SIX, "v2-2.0.5")] {
+            let dir = tempfile::tempdir().unwrap();
+            install(dir.path(), "v2-2.0.7");
+            let releases = [
+                ("v2-2.0.7", BAD, build("v2-2.0.7")),
+                ("v2-2.0.6", six, build("v2-2.0.6")),
+                ("v2-2.0.5", "", build("v2-2.0.5")),
+                ("v2-2.0.4", "", build("v2-2.0.4")),
+            ];
+            let options = UpdateOptions {
+                current_version: "0.1.0".into(),
+                repo: DEFAULT_REPO.into(),
+                requested_version: None,
+                check_only: false,
+                older: false,
+                failed: vec!["v2-2.0.6".into()],
+                install_dir: Some(dir.path().to_owned()),
+                target,
+            };
+            run_update(&options, &github(target, &releases)).unwrap();
+            assert_eq!(tag_in(dir.path()), lands);
+        }
     }
 
     #[test]

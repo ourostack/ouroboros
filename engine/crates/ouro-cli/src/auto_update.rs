@@ -406,7 +406,10 @@ fn update(host: &dyn Host) -> Done {
     };
     let here = host.installed().map(|(tag, _)| tag);
     let failed = state.all_failed();
-    let found = host.newer(hold.is_some(), &failed);
+    // Nor does the job install the release someone went back from.
+    let from = hold.as_ref().map(|hold| hold.from.clone());
+    let skip: Vec<String> = failed.iter().cloned().chain(from).collect();
+    let found = host.newer(hold.is_some(), &skip);
     if found.is_ok() {
         let old = state.clone();
         state.no_answer = None;
@@ -508,7 +511,7 @@ fn update(host: &dyn Host) -> Done {
     if let Some(hold) = new_hold() {
         return Done::OnHold(hold);
     }
-    let tag = match host.install(hold.is_some(), &failed) {
+    let tag = match host.install(hold.is_some(), &skip) {
         Ok(Some(tag)) => tag,
         Ok(None) => return up_to_date(state),
         Err(e) => {
@@ -630,9 +633,13 @@ pub(crate) fn no_answer(state: &State) -> Option<String> {
     })
 }
 
-/// The command that puts `from` back by hand, with each agent's restart.
-fn recovery(failed: &Failure) -> String {
-    let mut steps = vec![format!("`{TOOL_NAME} update --version {}`", failed.from)];
+/// The commands that put `from` back by hand, unless it is what is `installed`, and restart each
+/// agent.
+fn recovery(failed: &Failure, installed: Option<&str>) -> String {
+    let mut steps = Vec::new();
+    if installed != Some(failed.from.as_str()) || failed.agents.is_empty() {
+        steps.push(format!("`{TOOL_NAME} update --version {}`", failed.from));
+    }
     steps.extend(
         failed
             .agents
@@ -683,11 +690,19 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
         .as_ref()
         .filter(|bad| installed == Some(bad.tag.as_str()))
         .map(|bad| {
-            format!("{bad}, so at its hourly check this install leaves it for a good release that hasn't failed here, as soon as there is one; `{TOOL_NAME} update` installs the newest good one now")
+            // By hand it would install one that failed here again.
+            let now = if state.all_failed().is_empty() {
+                format!("; `{TOOL_NAME} update` installs the newest good one now")
+            } else {
+                String::new()
+            };
+            format!("{bad}, so at its hourly check this install leaves it for a good release that hasn't failed here, as soon as there is one{now}")
         });
-    // On a marked build a failed step off it is what matters, whatever holds newer ones.
+    // On a marked build a failed step off it is what matters, whatever holds newer ones, unless
+    // someone has installed that build by name since.
     let stuck = on
         && leaving.is_some()
+        && hold.is_none_or(|hold| hold.named.is_none())
         && state
             .failed
             .as_ref()
@@ -727,7 +742,7 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                     "the automatic update to {} failed at {when}, and {} could not be seen running again: {}",
                     failed.tag, failed.from, failed.why
                 ),
-                format!("run {}", recovery(failed)),
+                format!("run {}", recovery(failed, installed)),
             )
         };
         let next = leaving
@@ -1556,9 +1571,54 @@ mod tests {
     }
 
     #[test]
-    fn each_good_release_gets_one_try_from_a_marked_one_on_hold_or_not() {
+    fn the_release_someone_went_back_from_is_not_put_back_when_the_older_one_is_marked() {
         let hold = Hold {
             from: NEWER.into(),
+            until_ms: 1_700_000_000_000,
+            named: None,
+        };
+        let mut world = World::new(true);
+        *world.installed.borrow_mut() = NEW;
+        world.release = Some(NEWER);
+        world.before = Some(OLD);
+        world.marked = vec![bad(NEW, OLD)];
+        world.fails = vec![OLD];
+        *world.hold.borrow_mut() = Some(hold.clone());
+        assert!(matches!(run(&world), Done::RolledBack { tag, .. } if tag == OLD));
+        world.steps.borrow_mut().clear();
+        assert_eq!(run(&world), Done::OnHold(hold.clone()));
+        assert!(world.steps.borrow().is_empty(), "{:?}", world.steps);
+
+        if cfg!(target_os = "macos") {
+            // `update` by hand would install the one that failed again.
+            let says = line(true, Some(NEW), &world.state(), Some(&hold)).says;
+            assert!(!says.contains("installs the newest good one now"), "{says}");
+            // Installed by name since, it stays, so nothing failed is left to repair.
+            let named = Hold {
+                named: Some(NEW.into()),
+                ..hold
+            };
+            let line = line(true, Some(NEW), &world.state(), Some(&named));
+            assert!(line.ok, "{}", line.says);
+            assert!(!line.says.contains("hourly check"), "{}", line.says);
+        }
+        // With the old build in place already, only the agents are left to restart.
+        let failed = Failure {
+            from: NEW.into(),
+            agents: vec!["twin".into()],
+            ..Failure::default()
+        };
+        assert_eq!(
+            recovery(&failed, Some(NEW)),
+            "`ouro-v2 restart --agent twin`"
+        );
+        assert!(recovery(&failed, Some(OLD)).contains("update --version v2-alpha.48"));
+    }
+
+    #[test]
+    fn each_good_release_gets_one_try_from_a_marked_one_on_hold_or_not() {
+        let hold = Hold {
+            from: "a build from source".into(),
             until_ms: 1_700_000_000_000,
             named: None,
         };

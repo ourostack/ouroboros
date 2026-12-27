@@ -4460,7 +4460,7 @@ fn execute(
                     format!(
                         "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
                     )
-                } else if problem.contains("release is marked bad") {
+                } else if problem.contains("is marked bad") {
                     "wait for the next release, or name one to install it anyway with `--version <tag>`"
                         .into()
                 } else if problem.contains("unverified") {
