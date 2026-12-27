@@ -1210,6 +1210,35 @@ impl Trust {
         Self::ALL.into_iter().find(|level| level.as_str() == name)
     }
 
+    /// The environment variable a turn's shell passes on whose turn it is in. Ouro on v1 writes and
+    /// reads it too (`src/repertoire/mcp-write-guard.ts`). It prevents mistakes and isn't a security
+    /// wall: a command can change its own environment.
+    pub const SHELL_ENV: &str = "OURO_TURN";
+
+    /// What [`Self::SHELL_ENV`] holds for a command of this turn's, which Ouro stops at `until_ms`
+    /// when it has a time limit.
+    pub fn for_shell(self, until_ms: Option<u64>) -> String {
+        let mut turn = serde_json::json!({"trust": self.as_str()});
+        if let Some(until_ms) = until_ms {
+            turn["until"] = until_ms.into();
+        }
+        turn.to_string()
+    }
+
+    /// The trust [`Self::for_shell`] passed on. `Err` when `turn` is broken, or its command should
+    /// have ended by now: then the trust is a friend's at most.
+    pub fn of_shell(turn: &str, now_ms: u64) -> Result<Self, Self> {
+        let turn: Value = serde_json::from_str(turn).unwrap_or_default();
+        let trust = turn["trust"].as_str().and_then(Self::parse);
+        let ended = turn
+            .get("until")
+            .is_some_and(|until| until.as_u64().is_none_or(|until| until <= now_ms));
+        match trust {
+            Some(trust) if !ended => Ok(trust),
+            trust => Err(trust.unwrap_or(Self::Friend).min(Self::Friend)),
+        }
+    }
+
     /// Whether someone below Family began the turn, so it may not read other people's words.
     pub fn is_guest(self) -> bool {
         self < Self::Own
