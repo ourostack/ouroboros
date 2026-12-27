@@ -68,7 +68,7 @@ import type { LettersCommand, LettersWriter } from "../letters/writer"
 import { FrontendSessionService, lazyFrontendAuthority } from "../frontend-session-service"
 import { frontendSocketPathForDaemon, startFrontendSocketServer, type FrontendSocketServer } from "../frontend-socket"
 import { FrontendJournalStore } from "../frontend-journal"
-import { cadenceDueSinceMs, cadenceRetrySuffix, evaluateCadenceDue } from "./cadence"
+import { cadenceDueSinceMs, cadenceRetrySuffix, cadenceTriedSinceMs, evaluateCadenceDue } from "./cadence"
 import { PrivateRuntimeDispatchTimeoutError } from "./process-manager"
 
 /** The habit wakes that come from a clock rather than from someone asking. */
@@ -1981,8 +1981,12 @@ export class OuroDaemon {
     if (dueState !== null && !dueState.due) {
       return { kind: "skipped", habit, skipReason: `habit not due yet: last ran ${habit.lastRun ?? "never"}, cadence ${habit.cadence}` }
     }
+    // This wake's key isn't the overdue check's, so it isn't refused as that one's duplicate: count the runs instead.
+    if (dueState !== null && this.timerRunsSince(options.agent, habit.name, cadenceTriedSinceMs(habit.cadence, nowMs)) >= 2) {
+      return { kind: "skipped", habit, skipReason: "it was already tried twice since it fell due" }
+    }
     if (habit.lastRun === null) {
-      return { kind: "ready", habit, occurrenceId: `${options.trigger}:first-run:${habit.cadence}` }
+      return { kind: "ready", habit, occurrenceId: `${options.trigger}:first-run:${habit.cadence}${cadenceRetrySuffix(habit.cadence, null, nowMs, habit.created)}` }
     }
     return {
       kind: "ready",
@@ -2104,13 +2108,16 @@ export class OuroDaemon {
     if (this.habitRuns.get(receiptId)?.ended) return false
     const nowMs = Date.now()
     if (!evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs, habit.created)?.due) return false
-    const sinceMs = cadenceDueSinceMs(habit.cadence, habit.lastRun, nowMs)
+    return this.timerRunsSince(agent, habit.name, cadenceDueSinceMs(habit.cadence, habit.lastRun, nowMs)) === 1
+  }
+
+  /** How many runs of the habit a timer started since `sinceMs`. */
+  private timerRunsSince(agent: string, habitName: string, sinceMs: number): number {
     const ledgerPath = privateTurnLedgerPath(agent, { bundlesRoot: this.bundlesRoot, ...this.privateRuntimePolicyDeps })
-    const tried = readPrivateTurnLedger(ledgerPath).filter((row) => row.executable
+    return readPrivateTurnLedger(ledgerPath).filter((row) => row.executable
       && TIMER_HABIT_SOURCES.includes(row.triggerSource)
-      && row.originRefs.some((ref) => ref.kind === "habit" && ref.id === habit.name)
-      && Date.parse(row.decidedAt) >= sinceMs)
-    return tried.length === 1
+      && row.originRefs.some((ref) => ref.kind === "habit" && ref.id === habitName)
+      && Date.parse(row.decidedAt) >= sinceMs).length
   }
 
   private async runNativeRsvpHabit(

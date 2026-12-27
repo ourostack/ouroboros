@@ -166,6 +166,9 @@ describe("fixed-time cadence helpers", () => {
     // 14 hours after the lost 07:20 run, as on 2026-11-25.
     expect(cadenceRetrySuffix("30m", lastRun, lastRunMs + 14 * 60 * minute)).toBe(":retry:27")
     expect(cadenceRetrySuffix("30m", null, lastRunMs)).toBe("")
+    expect(cadenceRetrySuffix("30m", null, lastRunMs + 29 * minute, lastRun)).toBe("")
+    expect(cadenceRetrySuffix("30m", null, lastRunMs + 60 * minute, lastRun)).toBe(":retry:2")
+    expect(cadenceRetrySuffix("30m", null, lastRunMs, "someday")).toBe("")
     expect(cadenceRetrySuffix("30m", "not-a-date", lastRunMs)).toBe("")
     expect(cadenceRetrySuffix("0 10 * * *", lastRun, lastRunMs + 3 * 24 * 60 * minute)).toBe("")
   })
