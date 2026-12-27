@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub(crate) mod rows;
+pub(crate) mod waits;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// A promise made without a due date is due this long after it last changed.

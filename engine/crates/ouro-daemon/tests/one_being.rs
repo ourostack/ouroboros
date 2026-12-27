@@ -1078,6 +1078,109 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
     assert!(!seen.contains("- on trips/boat"), "{seen}");
 }
 
+/// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each
+/// still had something set, so none was listed as having nobody (#4074).
+#[test]
+fn a_part_whose_wait_is_over_says_so_while_a_watch_or_task_is_still_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock);
+    let arc = d.arc_store().unwrap();
+    let parts = [
+        (
+            "fix",
+            "tell them once a/tool#2 is out; waits for a/tool#2 to be released",
+        ),
+        ("resume", "waits for 2026-12-01"),
+        ("answer", "waits for a/tool#3"),
+        ("ship", "merged; waits for a/tool#6 to be released"),
+        ("ask-sam", "waits for Sam's answer about a/tool#3"),
+    ];
+    let row =
+        |(id, evidence): &(&str, &str)| format!("| {id} | - | - | in progress | {evidence} |\n");
+    write(
+        &root,
+        "desk/trips/boat/task.md",
+        &format!(
+            "---\nstatus: processing\n---\n## Steps\n\n\
+             | Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|\n{}",
+            parts.iter().map(row).collect::<String>()
+        ),
+    );
+    let steps: Vec<_> = parts.iter().map(|(id, _)| json!({"step": id})).collect();
+    let ask = json!({"status":"asked", "origin":{"friendId":"friend-owner"},
+        "words":"fix the boat tool", "keptBy":"trips/boat", "steps":steps});
+    arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
+        .unwrap();
+    for (id, status) in [("fix", "active"), ("answer", "running"), ("ship", "active")] {
+        let task = json!({"id":format!("see-{id}"), "title":"Look again",
+            "prompt":format!("Check trips/boat#{id}"), "schedule":"once", "status":status,
+            "enabled":true, "one_shot":true, "next_run_ms": T1430 + 1440 * MIN});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, &format!("see-{id}"), &task)
+            .unwrap();
+    }
+    // What the hourly sweep last heard from GitHub.
+    let happened = |what: &str, ago: u64| json!({"Ok": {"what": what, "at_ms": T1430 - ago * MIN}});
+    let heard = json!({
+        "a/tool#2 to be released": happened("a/tool#2 was released in v3", 2 * 1440),
+        "a/tool#3 to close": happened("a/tool#3 closed", 60),
+        "a/tool#6 to be released": {"Ok": null},
+    });
+    write(&root, "state/waits.json", &heard.to_string());
+
+    let seen = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    let part = |id: &str| {
+        let line = seen
+            .lines()
+            .find(|l| l.contains(&format!("trips/boat#{id}: ")));
+        line.unwrap_or_else(|| panic!("no {id}: {seen}"))
+            .to_string()
+    };
+    let over = "in progress; what this waited for has happened: ";
+    let fix = part("fix");
+    assert!(
+        fix.contains(&format!("{over}a/tool#2 was released in v3 2d ago")),
+        "{fix}"
+    );
+    assert!(fix.contains("; still set: task see-fix"), "{fix}");
+    let resume = part("resume");
+    assert!(
+        resume.contains(&format!("{over}2026-12-01 has begun")),
+        "{resume}"
+    );
+    let answer = part("answer");
+    assert!(
+        answer.contains(&format!("{over}a/tool#3 closed 1h ago")),
+        "{answer}"
+    );
+    // Its task is already at work, so the board doesn't ask for the same work again.
+    assert!(
+        answer.contains(". Running on it: task see-answer. Check"),
+        "{answer}"
+    );
+    assert!(!answer.contains("still set"), "{answer}");
+    // Merged, but the release that holds it isn't out.
+    let ship = part("ship");
+    assert!(!ship.contains("has happened"), "{ship}");
+    assert!(!ship.contains("not checked yet"), "{ship}");
+    assert!(
+        ship.contains("; waits for a/tool#6 to be released"),
+        "{ship}"
+    );
+    assert!(ship.contains("in progress; task see-ship"), "{ship}");
+    // Only the agent can judge this one.
+    let sam = part("ask-sam");
+    assert!(sam.contains("in progress; nobody linked"), "{sam}");
+    assert!(
+        sam.contains("; only you can tell whether its wait is over"),
+        "{sam}"
+    );
+    // It only shows.
+    let saved = arc.get_record(ouro_arc::KIND_OBLIGATIONS, "boat");
+    assert_eq!(saved.unwrap().unwrap().body, ask);
+}
+
 /// Finished work was closed as kept while the person had never heard. A close names the message that
 /// told them; without one it still closes, and the board says so.
 #[test]

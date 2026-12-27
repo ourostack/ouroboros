@@ -118,8 +118,23 @@ pub struct CardRow {
     pub id: String,
     pub state: RowState,
     pub evidence: Option<String>,
+    /// The sessions, tasks and watches that name it. `running ` starts a task or watch at work now.
     pub by: Vec<String>,
     pub needs_notice: bool,
+    /// What it says it waits for.
+    pub wait: Option<RowWait>,
+}
+
+/// How what a row waits for stood when it was last checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RowWait {
+    For(String),
+    /// All of it has happened: what, and when.
+    Over(String),
+    /// Why it can't be checked.
+    Unknown(String),
+    /// It is only in words, for the agent to judge.
+    Words,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,12 +173,49 @@ impl Step {
             line.push_str("; check the result, then tick with `step` and tell them");
         } else if state == "dropped" {
             line.push_str("; check what they still need");
-        } else if !row.by.is_empty() {
-            line.push_str(&format!("; {}", clean(&row.by.join(", "))));
-        } else if unknown {
-            line.push_str("; owner unknown");
+        } else if let Some(RowWait::Over(what)) = &row.wait {
+            // A watch or task set for later doesn't cover it: what it waited for is here now.
+            let (mut running, mut set) = (Vec::new(), Vec::new());
+            for by in &row.by {
+                if let Some(now) = by.strip_prefix("running ") {
+                    running.push(now);
+                } else if by.starts_with("session ") {
+                    running.push(by);
+                } else {
+                    set.push(by.as_str());
+                }
+            }
+            line.push_str(&format!(
+                "; what this waited for has happened: {}. ",
+                clean(what)
+            ));
+            if running.is_empty() && unknown {
+                line.push_str("Owner unknown: check that nobody is on it, then do what comes next");
+            } else if running.is_empty() {
+                line.push_str("Do what comes next and update the row");
+            } else {
+                line.push_str(&format!(
+                    "Running on it: {}. Check that it does what comes next",
+                    clean(&running.join(", "))
+                ));
+            }
+            if !set.is_empty() {
+                line.push_str(&format!("; still set: {}", clean(&set.join(", "))));
+            }
         } else {
-            line.push_str("; nobody linked to this row here. Check before starting work");
+            let waits = matches!(row.wait, Some(RowWait::For(_)));
+            if !row.by.is_empty() {
+                line.push_str(&format!("; {}", clean(&row.by.join(", "))));
+            } else if unknown {
+                line.push_str("; owner unknown");
+            } else if !waits {
+                line.push_str("; nobody linked to this row here. Check before starting work");
+            }
+            if let Some(RowWait::For(what) | RowWait::Unknown(what)) = &row.wait {
+                line.push_str(&format!("; waits for {}", clean(what)));
+            } else if row.wait == Some(RowWait::Words) {
+                line.push_str("; only you can tell whether its wait is over");
+            }
         }
         if let Some(evidence) = &row.evidence {
             line.push_str(&format!("; evidence: {}", gist(evidence)));
@@ -767,6 +819,34 @@ mod tests {
         assert_eq!(board.render_news(), None);
         board.all_family = false;
         assert_eq!(board.render(), None);
+    }
+
+    #[test]
+    fn a_session_running_on_a_part_whose_wait_is_over_is_not_called_still_set() {
+        let mut step = Step {
+            number: 1,
+            text: "ship".into(),
+            row: Some(CardRow {
+                id: "trips/boat#ship".into(),
+                state: RowState::Recorded("in progress".into()),
+                evidence: None,
+                by: vec!["session Boat".into(), "task look".into()],
+                needs_notice: false,
+                wait: Some(RowWait::Over("a/tool#3 closed 1h ago".into())),
+            }),
+        };
+        assert_eq!(
+            step.detail(false).trim(),
+            "#1 trips/boat#ship: in progress; what this waited for has happened: a/tool#3 closed \
+             1h ago. Running on it: session Boat. Check that it does what comes next; still set: \
+             task look"
+        );
+        step.row.as_mut().unwrap().by.clear();
+        let unread = step.detail(true);
+        assert!(
+            unread.contains("1h ago. Owner unknown: check that nobody is on it"),
+            "{unread}"
+        );
     }
 
     fn named(id: &str, name: Option<&str>) -> Named {
