@@ -2417,6 +2417,89 @@ fn down_unloads_the_agents_launchd_job_and_up_loads_it_again() {
     assert!(!home.join("loaded").exists() && !running());
 }
 
+/// A service starts `up --foreground` directly. There is no background `up` to write the job.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn foreground_up_loads_the_minder_for_a_kept_bundle() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    struct Foreground(std::process::Child);
+    impl Drop for Foreground {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let home = dir.path();
+    let root = bundle(&home.join("AgentBundles"), "stand-in");
+    let exe = std::fs::canonicalize(env!("CARGO_BIN_EXE_ouro-v2")).unwrap();
+    std::os::unix::fs::symlink("/bin/ps", home.join("ps")).unwrap();
+    let script = |name: &str, body: &str| {
+        write(home, name, &format!("#!/bin/sh\n{body}\n"));
+        std::fs::set_permissions(home.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script("git", "exit 1");
+    script("node", "exit 0");
+    script("id", "echo 501");
+    script("plutil", r#"[ "$2" = xml1 ] && /bin/cp "$5" "$4""#);
+    script(
+        "launchctl",
+        r#"case "$1 $2" in
+            "print gui/501/"*) exit 1 ;;
+            "bootstrap gui/501") /bin/cp "$3" "$HOME/loaded" ;;
+        esac"#,
+    );
+    script(
+        "systemctl",
+        r#"[ "$*" != "--user enable --now ouro-v2-minder-synthetic.timer" ] ||
+            /bin/cp "$HOME/.config/systemd/user/ouro-v2-minder-synthetic.service" "$HOME/loaded""#,
+    );
+    let up = || {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["up", "--foreground", "--bundle"])
+            .arg(&root)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", home)
+            .stdin(Stdio::null());
+        cmd
+    };
+    assert!(up().arg("--check").status().unwrap().success());
+    assert!(!home.join("loaded").exists());
+    let mut daemon = Foreground(up().spawn().unwrap());
+    let start = Instant::now();
+    let desc = loop {
+        if let Some(desc) = ouro_daemon::read_descriptor(&root)
+            && !ouro_daemon::control_api::Startup::in_progress(&root)
+        {
+            break desc;
+        }
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let client = ouro_daemon::ControlClient::from_descriptor(&desc);
+    client.health().unwrap();
+    let loaded = std::fs::read_to_string(home.join("loaded")).expect("no minder was loaded");
+    if cfg!(target_os = "macos") {
+        let job: Value = serde_json::from_str(&loaded).unwrap();
+        assert_eq!(
+            job["ProgramArguments"],
+            json!([exe, "mind", "--bundle", root])
+        );
+    } else {
+        assert!(loaded.contains(&format!(
+            "\"{}\" mind --bundle \"{}\"",
+            exe.display(),
+            root.display()
+        )));
+    }
+    client.shutdown().unwrap();
+}
+
 /// It can't look there, so it must not say that all is well.
 #[cfg(not(unix))]
 #[test]

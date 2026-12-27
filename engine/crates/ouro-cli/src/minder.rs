@@ -58,6 +58,9 @@ pub(crate) struct State {
 pub(crate) struct Owed {
     pub started: u64,
     pub starter: Starter,
+    /// The minder is clearing a systemd start limit and hasn't had its start request accepted.
+    #[serde(default)]
+    pub start_pending: bool,
 }
 
 /// One look at the daemon. `started` is 0 when none runs.
@@ -79,8 +82,12 @@ pub(crate) enum Starter {
     Launchd,
     /// A plain `up`, which this program runs.
     Up,
-    /// The systemd unit it runs in.
+    /// Older records didn't say which systemd manager owns the unit. Only wait for those.
     Unit(String),
+    Systemd {
+        unit: String,
+        user: bool,
+    },
 }
 
 /// The process to stop, known to be this agent's daemon, and what starts it again.
@@ -197,12 +204,13 @@ fn bring_back(
     let owed = Owed {
         started,
         starter: frozen.starter,
+        start_pending: false,
     };
     state
         .froze
         .retain(|(at, _)| now.saturating_sub(*at) < AGAIN_MS);
     // Before it is stopped, so a minder that is cut off itself still brings it back.
-    state.owed = Some(owed.clone());
+    let previous = state.owed.replace(owed.clone());
     kept(state)?;
     let commit = state.commit.clone();
     let mut said = String::new();
@@ -214,9 +222,13 @@ fn bring_back(
     }
     let pid = frozen.pid;
     if let Err(why) = host.stop(started, pid) {
-        state.owed = None;
-        let _ = host.save(state);
-        return Err(format!("{said}it could not be stopped: {why}"));
+        // A second kill can miss a process that finally exited after the first one.
+        let failure = format!("{said}it could not be stopped: {why}");
+        if state.owed != previous {
+            state.owed = previous;
+            host.save(state).map_err(|e| format!("{failure}; {e}"))?;
+        }
+        return Err(failure);
     }
     if let Err(why) = host.start(&owed) {
         return Err(format!(
@@ -298,19 +310,26 @@ struct Here<'a> {
 }
 
 impl Here<'_> {
+    fn systemctl(&self, user: bool, unit: &str, args: &[&str]) -> Result<String, String> {
+        let scope = if user { "--user" } else { "--system" };
+        let mut command = vec![scope, "--no-ask-password"];
+        command.extend_from_slice(args);
+        command.extend(["--", unit]);
+        (self.run)("systemctl", &command)
+    }
+
     /// The systemd unit whose main process is `pid`, when systemd starts that again after a kill.
-    fn unit(&self, pid: &str) -> Option<String> {
+    fn unit(&self, pid: &str) -> Option<Starter> {
         let groups = (self.run)("cat", &[&format!("/proc/{pid}/cgroup")]).ok()?;
         let group = groups.lines().find_map(|l| l.strip_prefix("0::"))?;
         let unit = group
             .rsplit('/')
             .next()
             .filter(|u| u.ends_with(".service"))?;
-        let mut args = vec!["show", "-p", "MainPID", "-p", "Restart", unit];
-        if group.contains("/user@") {
-            args.insert(0, "--user");
-        }
-        let shown = (self.run)("systemctl", &args).ok()?;
+        let user = group.contains("/user@");
+        let shown = self
+            .systemctl(user, unit, &["show", "-p", "MainPID", "-p", "Restart"])
+            .ok()?;
         let value = |key: &str| {
             let mut lines = shown.lines().filter_map(|l| l.split_once('='));
             lines
@@ -319,7 +338,48 @@ impl Here<'_> {
         };
         // A daemon some other service's program started, such as cron, is in that one's group.
         let again = ["always", "on-failure", "on-abnormal", "on-abort"];
-        (value("MainPID")? == pid && again.contains(&value("Restart")?)).then(|| unit.to_owned())
+        (value("MainPID")? == pid && again.contains(&value("Restart")?)).then(|| Starter::Systemd {
+            unit: unit.to_owned(),
+            user,
+        })
+    }
+
+    /// Leave an ordinary restart to systemd. Only a failed unit that hit its start limit needs help.
+    fn start_limited(&self, user: bool, unit: &str, owed: &Owed) -> Result<(), String> {
+        let still_owed =
+            || read_descriptor(self.bundle).is_some_and(|d| d.started_at_ms == owed.started);
+        let shown = self.systemctl(
+            user,
+            unit,
+            &["show", "-p", "MainPID", "-p", "ActiveState", "-p", "Result"],
+        )?;
+        let has = |field: &str| shown.lines().any(|line| line == field);
+        let limited = has("ActiveState=failed") && has("Result=start-limit-hit");
+        let retry = owed.start_pending && has("ActiveState=inactive");
+        if !has("MainPID=0") || !(limited || retry) || !still_owed() {
+            return Ok(());
+        }
+        let mut state = self.state();
+        if state.owed.as_ref() != Some(owed) {
+            return Err("the pending restart changed while checking systemd".into());
+        }
+        let mut pending = |start_pending| {
+            state.owed = Some(Owed {
+                start_pending,
+                ..owed.clone()
+            });
+            self.save(&state)
+        };
+        if limited {
+            // reset-failed leaves an inactive unit, indistinguishable from one stopped on purpose.
+            pending(true)?;
+            self.systemctl(user, unit, &["reset-failed"])?;
+        }
+        if still_owed() {
+            self.systemctl(user, unit, &["--no-block", "start"])?;
+            pending(false)?;
+        }
+        Ok(())
     }
 }
 
@@ -382,8 +442,8 @@ impl Host for Here<'_> {
         let by_launchd = launchd::starts(self.run, &self.agents, &desc.agent, self.bundle);
         let starter = if by_launchd == Ok(true) {
             Starter::Launchd
-        } else if let Some(unit) = self.unit(&pid) {
-            Starter::Unit(unit)
+        } else if let Some(starter) = self.unit(&pid) {
+            starter
         } else if restart_cli::plain_up(&command) {
             Starter::Up
         } else {
@@ -440,6 +500,10 @@ impl Host for Here<'_> {
                 format!("`{TOOL_NAME} up`")
             }
             Starter::Unit(unit) => format!("systemd ({unit})"),
+            Starter::Systemd { unit, user } => {
+                self.start_limited(*user, unit, owed)?;
+                format!("systemd ({unit})")
+            }
         };
         let back = || restart_cli::answering_since(bundle) > owed.started;
         if restart_cli::wait(self.comes_back, self.pause, back) {
@@ -498,6 +562,15 @@ pub(crate) fn keep(
 ) -> Result<Option<String>, String> {
     let io = |path: &Path, e: std::io::Error| format!("can't write {}: {e}", path.display());
     let said = "a minder looks at it every minute and restarts it if it freezes";
+    // The detached child and its caller can both see a live daemon before either loads the job.
+    let path = bundle.join("state/minder-job.lock");
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| io(&path, e))?;
+    lock.lock()
+        .map_err(|e| format!("can't lock {}: {e}", path.display()))?;
     if mac {
         let label = format!("{}.minder", launchd::label_for(agent));
         let plist = home.join(format!("Library/LaunchAgents/{label}.plist"));
@@ -762,12 +835,15 @@ mod tests {
         up: Result<(), &'static str>,
         /// The systemd unit the daemon runs in, its `Restart=`, and whether it is the daemon's own.
         unit: Option<(&'static str, &'static str, bool)>,
+        user_unit: bool,
+        after_kill: &'static str,
         /// Whether a LaunchAgent runs it.
         launchd: bool,
         /// Whether `up` starts one that answers.
         revive: Cell<bool>,
         /// Whether it is still there after a kill, as one waiting for a disk is.
         lingers: Cell<bool>,
+        gone_at_kill: bool,
     }
 
     const WELL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
@@ -786,9 +862,12 @@ mod tests {
                 command,
                 up: Ok(()),
                 unit: None,
+                user_unit: true,
+                after_kill: "ActiveState=activating\nResult=signal\nMainPID=0\n",
                 launchd: false,
                 revive: Cell::new(false),
                 lingers: Cell::new(false),
+                gone_at_kill: false,
             };
             agent.start(7);
             agent
@@ -831,12 +910,31 @@ mod tests {
                 })),
                 ("ps", _) => Ok(command.unwrap()),
                 ("cat", _) => self.unit.map_or(Err("no /proc".into()), |(unit, ..)| {
-                    Ok(format!(
-                        "0::/user.slice/user@501.service/app.slice/{unit}\n"
-                    ))
+                    let slice = if self.user_unit {
+                        "user.slice/user@501.service/app.slice"
+                    } else {
+                        "system.slice"
+                    };
+                    Ok(format!("0::/{slice}/{unit}\n"))
                 }),
-                ("systemctl", ["--user", "show", ..]) => {
-                    let (_, restart, own) = self.unit.unwrap();
+                ("systemctl", _) => {
+                    let (unit, restart, own) = self.unit.unwrap();
+                    assert_eq!(args.contains(&"--user"), self.user_unit);
+                    assert_eq!(args.last(), Some(&unit));
+                    if !args.contains(&"show") {
+                        if args.contains(&"reset-failed") {
+                            self.ran.borrow_mut().push("reset-failed".into());
+                        } else {
+                            assert!(args.contains(&"start"));
+                            self.ran.borrow_mut().push("start".into());
+                            self.start(8);
+                            self.answer(WELL);
+                        }
+                        return Ok(String::new());
+                    }
+                    if self.listener.borrow().is_none() {
+                        return Ok(format!("Restart={restart}\n{}", self.after_kill));
+                    }
                     let main = if own { pid } else { 1 };
                     Ok(format!("Restart={restart}\nMainPID={main}\n"))
                 }
@@ -859,6 +957,9 @@ mod tests {
                     self.ran
                         .borrow_mut()
                         .push(format!("{program} {}", args.join(" ")));
+                    if self.gone_at_kill {
+                        return Err("no such process".into());
+                    }
                     Ok(String::new())
                 }
                 (_, ["up", ..]) => {
@@ -880,6 +981,10 @@ mod tests {
         }
 
         fn look_now(&self) -> Option<Did> {
+            self.look_with(&|program, args| self.run(program, args))
+        }
+
+        fn look_with(&self, run: Runner<'_>) -> Option<Did> {
             pass(&Here {
                 bundle: &self.bundle(),
                 exe: self
@@ -887,7 +992,7 @@ mod tests {
                     .join(format!("ouro-v2{}", std::env::consts::EXE_SUFFIX)),
                 wait: Duration::from_millis(100),
                 now: &|| self.now.get(),
-                run: &|program, args| self.run(program, args),
+                run,
                 agents: self.dir.path().join("LaunchAgents"),
                 pause: Duration::from_millis(1),
                 comes_back: Duration::from_millis(50),
@@ -1044,6 +1149,91 @@ mod tests {
     }
 
     #[test]
+    fn the_minder_restarts_only_the_rate_limited_service_in_its_own_manager() {
+        for user in [true, false] {
+            let mut agent = Agent::new(Some(PLAIN));
+            agent.unit = Some(("me.service", "always", true));
+            agent.user_unit = user;
+            agent.look();
+            agent.look();
+            assert!(agent.look().unwrap().failed);
+            assert_eq!(
+                agent.ran.borrow().len(),
+                1,
+                "let systemd finish its restart"
+            );
+            agent.after_kill = "ActiveState=failed\nResult=start-limit-hit\nMainPID=0\n";
+            let retry = agent.look().unwrap();
+            assert!(!retry.failed, "{retry:?}");
+            assert_eq!(agent.ran.borrow()[1..], ["reset-failed", "start"]);
+            assert_eq!(agent.state().owed, None);
+            assert_eq!(agent.state().froze.len(), 1);
+            assert_eq!(agent.look(), None);
+        }
+    }
+
+    #[test]
+    fn a_service_reset_before_a_failed_start_is_tried_again() {
+        let mut agent = Agent::new(Some(PLAIN));
+        agent.unit = Some(("me.service", "always", true));
+        agent.look();
+        agent.look();
+        assert!(agent.look().unwrap().failed);
+        agent.after_kill = "ActiveState=failed\nResult=start-limit-hit\nMainPID=0\n";
+        let at_reset = RefCell::new(None);
+        let failed = agent
+            .look_with(&|program, args| {
+                if args.contains(&"reset-failed") {
+                    at_reset.replace(Some(agent.state()));
+                }
+                if args.contains(&"start") {
+                    return Err("manager unavailable".into());
+                }
+                agent.run(program, args)
+            })
+            .unwrap();
+        assert!(failed.failed && failed.said.contains("manager unavailable"));
+        // Losing the minder just after reset-failed must leave the same retry as a refused start.
+        assert_eq!(at_reset.into_inner(), Some(agent.state()));
+        agent.after_kill = "ActiveState=inactive\nResult=success\nMainPID=0\n";
+        let retry = agent.look().unwrap();
+        assert!(!retry.failed, "{retry:?}");
+        assert_eq!(agent.ran.borrow()[1..], ["reset-failed", "start"]);
+        assert_eq!(agent.state().owed, None);
+    }
+
+    #[test]
+    fn the_minder_does_not_start_a_service_stopped_on_purpose() {
+        let mut agent = Agent::new(Some(PLAIN));
+        agent.unit = Some(("me.service", "always", true));
+        agent.after_kill = "ActiveState=inactive\nResult=success\nMainPID=0\n";
+        agent.look();
+        agent.look();
+        assert!(agent.look().unwrap().failed);
+        agent.after_kill = "ActiveState=failed\nResult=start-limit-hit\nMainPID=0\n";
+        let refused = agent
+            .look_with(&|program, args| {
+                if args.contains(&"reset-failed") {
+                    return Err("access denied".into());
+                }
+                agent.run(program, args)
+            })
+            .unwrap();
+        assert!(refused.failed && refused.said.contains("access denied"));
+        assert!(agent.state().owed.is_some());
+        // `down` runs between clearing the limit and asking systemd to start.
+        agent.look_with(&|program, args| {
+            if args.contains(&"reset-failed") {
+                ouro_daemon::remove_descriptor(&agent.bundle(), std::process::id());
+            }
+            agent.run(program, args)
+        });
+        assert_eq!(agent.look(), None);
+        assert_eq!(agent.ran.borrow()[1..], ["reset-failed"]);
+        assert_eq!(agent.state().owed, None);
+    }
+
+    #[test]
     fn a_daemon_launchd_runs_is_started_by_launchd() {
         let mut agent = Agent::new(Some(PLAIN));
         agent.launchd = true;
@@ -1106,6 +1296,26 @@ mod tests {
             !said.failed && said.said.contains("a new daemon answers now"),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn the_minder_keeps_trying_when_a_slow_daemon_exits_during_the_second_kill() {
+        let mut agent = Agent::new(Some(PLAIN));
+        agent.up = Err("one still runs");
+        agent.lingers.set(true);
+        for _ in 0..5 {
+            agent.look();
+        }
+        agent.lingers.set(false);
+        agent.gone_at_kill = true;
+        let second = agent.look().unwrap();
+        assert!(second.failed && second.said.contains("no such process"));
+        agent.up = Ok(());
+        agent.revive.set(true);
+        let retry = agent.look().expect("still owes the first restart");
+        assert!(!retry.failed, "{retry:?}");
+        assert_eq!(agent.state().froze.len(), 1);
+        assert_eq!(agent.state().owed, None);
     }
 
     #[test]

@@ -2440,8 +2440,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let minded = || {
         let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
         let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
-        let wanted = kept && !uses_synthetic && !has(p, "foreground");
-        if wanted {
+        if kept && !uses_synthetic {
             minder::for_up(&root, &agent)
         } else {
             String::new()
@@ -2680,6 +2679,11 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 };
             }
         };
+        // A service can start this process directly, with no `up` waiting for it to answer.
+        let minder = minded();
+        if !minder.is_empty() {
+            eprintln!("{TOOL_NAME}: {}", minder.trim());
+        }
         drop(starting);
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
