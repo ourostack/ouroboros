@@ -53,10 +53,12 @@ fn table(card: &str) -> Option<Table> {
         if line.starts_with("## ") || line.starts_with("# ") {
             steps = line.eq_ignore_ascii_case("## Steps");
         }
-        if !steps || !line.starts_with('|') {
+        if !steps || !line.contains('|') {
             continue;
         }
-        if found {
+        // A table without its opening pipes, or a partial row after the table,
+        // might describe the same work. Don't suggest adding any rows to it.
+        if found || !line.starts_with('|') {
             return None;
         }
         found = true;
@@ -304,6 +306,10 @@ mod tests {
             format!(
                 "{header}\n| art | - | - | delivered | receipt |\n| art | - | - | pending | - |"
             ),
+            format!(
+                "{header}\n| art | - | - | delivered | receipt |\nart | - | - | pending | - |"
+            ),
+            "Step | Depends on | Repo | State | Evidence\n---|---|---|---|---\nart | - | - | pending | -".into(),
             format!("{header}\n| art | other | - | delivered | receipt |"),
             format!(
                 "{header}\n| art | other | - | delivered | receipt |\n| other | art | - | pending | - |"
