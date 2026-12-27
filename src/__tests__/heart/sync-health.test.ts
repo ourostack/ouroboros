@@ -246,6 +246,21 @@ describe("checkBundleSyncHealth", () => {
       expect(read()).toEqual([])
     })
 
+    it("ignores stale recoveries after publication, including when a newer push has already failed", () => {
+      const { row, failure, read, check } = fixture()
+      const restore = failure("incomplete", 0, "repair_restore_incomplete")
+      const ended = { firstFailedAt: new Date(now - 120_000).toISOString(), consecutiveFailures: 2, cause: "key", recoveredAt: now - 90_000 }
+      const interrupted = { ...restore, recoveredPushes: [null, { ...ended, consecutiveFailures: 1 }, ended] }
+      check({ ...row, failure: interrupted })
+      expect(read()).toEqual([expect.stringContaining("SSH key"), expect.stringContaining("pushes recovered")])
+      check({ ...row, failure: interrupted })
+      expect(read()).toEqual([])
+      check({ ...row, failure: failure(refusal) })
+      expect(read()).toEqual([expect.stringContaining("SSH key")])
+      check({ ...row, failure: interrupted })
+      expect(read()).toEqual([])
+    })
+
     it.each([
       ["push_rejected", "non-fast-forward", "branch moved ahead"],
       ["auth-failed", "Authentication failed", "refused authentication"],

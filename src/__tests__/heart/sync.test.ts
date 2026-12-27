@@ -416,7 +416,7 @@ esac
     await restartAndPush()
     await restartAndPush()
     const failure = readBundleSyncFailure(bundle)!
-    expect.soft(repeatsPushFailure("git fetch failed: Connection refused", failure)).toBe(true)
+    expect(repeatsPushFailure("git fetch failed: Connection refused", failure)).toBe(true)
     expect(repeatsPushFailure("git fetch failed: Could not resolve host: other.invalid", failure)).toBe(false)
     expect(read()).toEqual([])
     vi.setSystemTime(Date.now() + 60 * 60_000)
@@ -425,10 +425,24 @@ esac
     write(bundle, "accepted", "")
     expect(await restartAndPush()).toEqual({ ok: true })
     expect(pending(bundle)).not.toHaveProperty("push")
+    fs.unlinkSync(path.join(bundle, "accepted"))
+    fs.unlinkSync(path.join(bundle, "network"))
+    vi.setSystemTime(Date.now() + 60_000)
+    expect((await restartAndPush()).ok).toBe(false)
+    expect((await restartAndPush()).ok).toBe(false)
+    write(bundle, "accepted", "")
+    expect(await restartAndPush()).toEqual({ ok: true })
+    fs.unlinkSync(path.join(bundle, "accepted"))
+    vi.setSystemTime(Date.now() + 60_000)
+    expect((await restartAndPush()).ok).toBe(false)
     fs.rmdirSync(cursor)
     check()
     check()
-    expect(read()).toEqual([expect.stringMatching(/1 h.*couldn't reach/), expect.stringContaining("pushes recovered")])
+    expect(read()).toEqual([
+      expect.stringMatching(/1 h.*couldn't reach/), expect.stringContaining("pushes recovered"),
+      expect.stringContaining("SSH key"), expect.stringContaining("pushes recovered"),
+    ])
+    expect(pending(bundle)).toMatchObject({ push: { consecutiveFailures: 1 } })
   })
 
   it("counts only failed pushes, not earlier local commit failures, for the notice and its age", async () => {
