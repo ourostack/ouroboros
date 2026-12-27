@@ -88,6 +88,9 @@ use decisions::{
 };
 
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+// 12 s: iMessage recovery lane 2026-12-27, the sense's 10 s VERDICT_BY plus 2 s
+// for the response to reach us; margin is a guess, not a measured transport bound.
+const IMESSAGE_CHECK_BUDGET: Duration = Duration::from_secs(12);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
 fn receipt_timeout(files: usize) -> Duration {
@@ -650,6 +653,8 @@ struct Inner {
     closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<HashSet<String>>, Condvar),
+    /// When the shared wait runs out, start with the skipped send next time.
+    next_check: Mutex<HashMap<String, String>>,
     approvals: Mutex<HashMap<String, PendingApproval>>,
     actions: Mutex<HashMap<String, ActionEntry>>,
     action_cv: Condvar,
@@ -920,6 +925,7 @@ impl Host {
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
+                next_check: Mutex::default(),
                 approvals: Mutex::new(HashMap::new()),
                 actions: Mutex::new(HashMap::new()),
                 action_cv: Condvar::new(),
@@ -1126,7 +1132,11 @@ impl Host {
             let active = guard.contains(key);
             if remaining.is_zero() && !active {
                 // Never deliver a stale send after the interrupted caller was told to check.
-                if !self.inner.store.expire_attempt(key, row.attempts, now)? {
+                if !self
+                    .inner
+                    .store
+                    .expire_imessage(key, row.attempts, None, now)?
+                {
                     continue;
                 }
                 break;
@@ -3022,22 +3032,23 @@ impl Host {
         // the same turn's final text a second copy of an uncertain caption.
         let reply = if let TurnReply::Text(text) = &reply
             && ctx.job.sense_id == "imessage"
-            && let Some(since) = self.on_turn(&ctx.job.key, |turn| turn.started_ms)
-            && self
-                .recent_sends(
-                    &format!(
-                        "j.status IN ('unknown', 'receipt') AND instr(j.idempotency_key, {}) = 1",
-                        sql_text(&format!("tool:send_message:{ck}:"))
-                    ),
-                    "imessage",
-                    &ctx.job.params.conversation_id,
-                    since,
-                    DEFAULT_QUERY_MAX_ROWS,
-                )
-                .iter()
-                .any(|(_, attempted)| attempted.trim() == text.trim())
         {
-            TurnReply::Silent
+            match self.inner.store.echoes_imessage(
+                &ctx.job.key,
+                &ctx.job.params.conversation_id,
+                text,
+            ) {
+                Ok(true) => TurnReply::Silent,
+                Ok(false) => reply,
+                Err(error) => {
+                    self.alert(
+                        "outbound_repeat_check_failed",
+                        &ctx.job.key,
+                        &error.to_string(),
+                    );
+                    return false;
+                }
+            }
         } else {
             reply
         };
@@ -5016,6 +5027,20 @@ impl Host {
                         && approval.is_none()
                         && self.plain_answer(key) =>
                 {
+                    if let Some(attempt) = retry
+                        && link.sense_id == "imessage"
+                        && params.transport == "imessage"
+                        && params.kind == OutboundKind::Message
+                        && !error.imessage_refused()
+                    {
+                        let detail = failure_detail(&self.inner.config.redactor, &e.message);
+                        return self.park_imessage(
+                            key,
+                            attempt,
+                            &detail,
+                            error.partial().is_some(),
+                        );
+                    }
                     self.give_up(link, params, e)
                 }
                 _ => {
@@ -5560,35 +5585,22 @@ impl Host {
         } else {
             None
         };
-        if imessage && idempotency_key.starts_with("tool:send_message:") {
-            // A model can repeat a timed-out call under a fresh ID, including files.
-            for previous in store
-                .checked_sends(&conv_key("imessage", conversation_id))
-                .map_err(|e| e.to_string())?
-            {
-                if previous.key == idempotency_key || !self.may_be_repeated(&previous) {
-                    continue;
-                }
-                if let (_, Some(stored)) = store
-                    .get_side_effect_and_payload(&previous.key)
-                    .map_err(|e| e.to_string())?
-                {
-                    let mut earlier = stored.payload;
-                    earlier["idempotency_key"] = json!(idempotency_key);
-                    if earlier == payload {
-                        return Err(match previous.message_id {
-                            Some(id) => {
-                                format!("Already accepted as iMessage {id}. Not sent again.")
-                            }
-                            None => format!(
-                                "An identical iMessage is still unconfirmed. {CHECK_IMESSAGE}"
-                            ),
-                        });
-                    }
-                }
-            }
+        // Two fresh call IDs can race. Keep the check and journal entry together, never
+        // the wait for a receipt: the other caller must see the in-flight attempt.
+        let booking = imessage.then(|| lock(&self.inner.idle.0));
+        if imessage
+            && idempotency_key.starts_with("tool:send_message:")
+            && let Some(why) = self.imessage_repeat(
+                conversation_id,
+                params.in_reply_to.as_deref(),
+                &params.text,
+                &payload["attachments"],
+                Some(idempotency_key),
+            )?
+        {
+            return Err(why);
         }
-        match store
+        let outcome = store
             .begin_side_effect_with_payload(
                 &SideEffectAttempt {
                     idempotency_key,
@@ -5601,8 +5613,9 @@ impl Host {
                 None,
                 self.now(),
             )
-            .map_err(|e| format!("failed to journal outbound side effect: {e}"))?
-        {
+            .map_err(|e| format!("failed to journal outbound side effect: {e}"))?;
+        drop(booking);
+        match outcome {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {
                     return Ok((receipt_message_id(&receipt, idempotency_key), true));
@@ -5614,7 +5627,10 @@ impl Host {
                     if record.status == SideEffectStatus::Cleared {
                         return Err("iMessage refused this send; nothing was sent.".into());
                     }
-                    if record.status == SideEffectStatus::Unknown && record.digest == digest {
+                    if record.status == SideEffectStatus::Unknown
+                        && record.digest == digest
+                        && self.now().saturating_sub(record.attempted_at_ms) <= REPEAT_WINDOW_MS
+                    {
                         match link.imessage_receipt(params, SEND_TIMEOUT) {
                             Ok(v) => {
                                 store
@@ -5756,11 +5772,37 @@ impl Host {
         }
     }
 
-    /// Whether saying `send` again would be a repeat: it went, or may have, within
-    /// [`REPEAT_WINDOW_MS`]. After that the same words are a new message, as for any other send.
-    fn may_be_repeated(&self, send: &Moment) -> bool {
-        send.kind != MomentKind::NotSent
-            && self.now().saturating_sub(send.at_ms) <= REPEAT_WINDOW_MS
+    fn imessage_repeat(
+        &self,
+        chat: &str,
+        reply_to: Option<&str>,
+        text: &str,
+        attachments: &Value,
+        sending: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let previous = self
+            .inner
+            .store
+            .imessage_repeat(
+                chat,
+                reply_to,
+                text,
+                attachments,
+                sending,
+                self.now().saturating_sub(REPEAT_WINDOW_MS),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(previous.map(|record| {
+            if let Some(receipt) = record.receipt
+                && let Some(id) = receipt["external_message_id"].as_str()
+            {
+                format!("Already accepted as iMessage {id}. Not sent again.")
+            } else if record.status == SideEffectStatus::Attempted {
+                format!("An identical iMessage is still in progress. {CHECK_IMESSAGE}")
+            } else {
+                format!("An identical iMessage is still unconfirmed. {CHECK_IMESSAGE}")
+            }
+        }))
     }
 
     /// Why `text` may not be handed to the turn running in this iMessage chat: the same words,
@@ -5771,28 +5813,7 @@ impl Host {
         in_reply_to: Option<&str>,
         text: &str,
     ) -> Result<Option<String>, String> {
-        let store = &self.inner.store;
-        for send in store
-            .checked_sends(&conv_key("imessage", conversation_id))
-            .map_err(|e| e.to_string())?
-        {
-            if send.kind != MomentKind::Unconfirmed || !self.may_be_repeated(&send) {
-                continue;
-            }
-            let (_, stored) = store
-                .get_side_effect_and_payload(&send.key)
-                .map_err(|e| e.to_string())?;
-            if let Some(StoredSideEffectPayload { payload, .. }) = stored
-                && payload["text"] == text
-                && payload["in_reply_to"].as_str() == in_reply_to
-                && payload["attachments"].as_array().is_none_or(Vec::is_empty)
-            {
-                return Ok(Some(format!(
-                    "An identical iMessage is still unconfirmed. {CHECK_IMESSAGE}"
-                )));
-            }
-        }
-        Ok(None)
+        self.imessage_repeat(conversation_id, in_reply_to, text, &json!([]), None)
     }
 
     /// Recheck just this chat's uncertain sends. Never use crash recovery here:
@@ -5806,10 +5827,18 @@ impl Host {
         let Ok(link) = self.link_for("imessage") else {
             return Ok(sends);
         };
-        let deadline = Instant::now() + SEND_TIMEOUT;
+        let started = Instant::now();
+        let at = self.now();
+        let first = lock(&self.inner.next_check)
+            .remove(session)
+            .and_then(|key| sends.iter().position(|send| send.key == key))
+            .unwrap_or_default();
         let mut changed = false;
-        for send in &sends {
-            if send.kind != MomentKind::Unconfirmed {
+        for send in sends[first..].iter().chain(&sends[..first]) {
+            // Keep the warning, not the wait, past the duplicate guard's window.
+            if send.kind != MomentKind::Unconfirmed
+                || self.now().saturating_sub(send.at_ms) > REPEAT_WINDOW_MS
+            {
                 continue;
             }
             let key = &send.key;
@@ -5846,9 +5875,15 @@ impl Host {
                 );
                 continue;
             }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            // A refusal is reported only once. Never ask with just the tail of a
+            // previous lookup's budget, or that one answer can outlive our waiter.
+            let elapsed =
+                Duration::from_millis(self.now().saturating_sub(at)).max(started.elapsed());
+            let left = SEND_TIMEOUT.saturating_sub(elapsed);
+            if left < IMESSAGE_CHECK_BUDGET {
+                lock(&self.inner.next_check).insert(session.into(), key.clone());
                 break;
-            };
+            }
             match link.imessage_receipt(&params, left) {
                 Ok(receipt) => {
                     store.record_receipt(key, &receipt, self.now())?;
@@ -5947,6 +5982,26 @@ impl Host {
         }
     }
 
+    /// The durable warning reaches both peek and the next turn. Don't also queue
+    /// a second, in-memory copy for that turn.
+    fn park_imessage(&self, key: &str, attempt: u32, detail: &str, partial: bool) -> bool {
+        match self
+            .inner
+            .store
+            .expire_imessage(key, attempt, Some((detail, partial)), self.now())
+        {
+            Ok(true) => {
+                self.alert("outbound_failed", key, detail);
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                self.alert("outbound_uncertainty_not_saved", key, &error.to_string());
+                false
+            }
+        }
+    }
+
     /// A plan is not a claim. The preceding request may have used the rest of this
     /// send's window, or another pass may have claimed or settled it in the meantime.
     fn recover_imessage(&self, link: &SenseLink, key: &str, attempt: u32, digest: &str) -> bool {
@@ -6013,11 +6068,16 @@ impl Host {
             self.too_late_to_resend(&current, now)
         };
         if let Some(why) = why {
-            if !matches!(store.expire_attempt(key, attempt, now), Ok(true)) {
+            if plain && params.transport == "imessage" && params.kind == OutboundKind::Message {
+                if !self.park_imessage(key, attempt, why, false) {
+                    return false;
+                }
+            } else if matches!(store.expire_attempt(key, attempt, now), Ok(true)) {
+                self.tell_agent(&params, why);
+            } else {
                 return false;
             }
             self.alert("outbound_unknown", key, why);
-            self.tell_agent(&params, why);
             return true;
         }
         let Ok(next) = store.retry_planned_attempt(key, attempt, now) else {

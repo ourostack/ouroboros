@@ -1,0 +1,1 @@
+If a restart interrupts an iMessage, `peek_session` and the chat's next turn now warn when it may already have arrived. The agent holds back duplicates across a restart and while a send is in progress. Receipt checks leave time for a late refusal and stop after ten minutes without guessing whether the message arrived.

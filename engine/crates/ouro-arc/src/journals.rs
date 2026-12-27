@@ -425,6 +425,19 @@ fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
     })
 }
 
+const INTERRUPTED_IMESSAGE: &str = "The send was interrupted. It may already have arrived.";
+
+/// A later lookup can discover accepted parts, but an absent reservation must not
+/// erase a known refusal of the next part.
+fn note_send_check(tx: &Tx<'_>, key: &str, detail: &str, partial: bool) -> Result<()> {
+    tx.conn().execute(
+        "INSERT INTO runtime_blobs(key,body) VALUES ('send-check:' || ?1,json_object('detail',?2,'partial',?3)) \
+         ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE ?3 AND NOT json_extract(body,'$.partial')",
+        params![key, detail, partial],
+    )?;
+    Ok(())
+}
+
 // A cleared effect normally permits another attempt. A target's terminal refusal does not.
 fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
     flag_in(tx, &format!("refused:{key}"))
@@ -853,6 +866,16 @@ impl ArcStore {
                 }
                 TurnStatus::Pending => {
                     let attempt = turn.attempts + 1;
+                    // Keep the start of the original turn before a replay replaces it. A tool
+                    // send from that turn still counts, but one from the turn ahead does not.
+                    if turn.attempts > 0 && inbound_key.starts_with("imessage:") {
+                        tx.conn().execute(
+                            "UPDATE inbound_journal SET payload = json_insert(payload, '$.first_started_ms', t.last_started_ms)
+                             FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1
+                             AND transport = 'imessage' AND t.last_started_ms IS NOT NULL",
+                            [inbound_key],
+                        )?;
+                    }
                     set_turn(
                         tx,
                         inbound_key,
@@ -1415,6 +1438,67 @@ impl ArcStore {
         })
     }
 
+    /// The turn may be finishing on a different attempt than the one that called
+    /// `send_message`. Read both ends from the journal, not the restarted host's clock.
+    pub fn echoes_imessage(&self, turn: &str, chat: &str, text: &str) -> Result<bool> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT json_extract(p.payload, '$.text') FROM side_effect_journal j
+                 JOIN side_effect_payloads p USING (idempotency_key)
+                 WHERE j.action = 'sense.outbound' AND j.status IN ('attempted', 'unknown', 'receipt')
+                   AND j.attempted_at_ms >= (
+                     SELECT coalesce(json_extract(i.payload, '$.first_started_ms'), t.last_started_ms)
+                     FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key
+                     WHERE t.inbound_key = ?1)
+                   AND instr(j.idempotency_key, 'tool:send_message:imessage:' || ?2 || ':') = 1
+                   AND json_extract(p.payload, '$.transport') = 'imessage'
+                   AND json_extract(p.payload, '$.conversation_id') = ?2",
+            )?;
+            let mut rows = stmt.query(params![turn, chat])?;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, Option<String>>(0)?.is_some_and(|sent| sent.trim() == text.trim()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// A direct tool send also checks for late receipts. A handoff only needs to know
+    /// about unsettled text. Neither should present a live attempt as a warning in chat.
+    pub fn imessage_repeat(
+        &self,
+        chat: &str,
+        reply_to: Option<&str>,
+        text: &str,
+        attachments: &Value,
+        sending: Option<&str>,
+        since_ms: u64,
+    ) -> Result<Option<SideEffectRecord>> {
+        self.read_transaction(|tx| {
+            let key: Option<String> = tx.conn().query_row(
+                "SELECT j.idempotency_key FROM side_effect_journal j
+                 JOIN side_effect_payloads p USING (idempotency_key)
+                 WHERE j.action = 'sense.outbound' AND j.attempted_at_ms >= ?1
+                   AND j.idempotency_key IS NOT ?2 AND p.payload_kind = 'non_approval'
+                   AND (j.status IN ('attempted', 'unknown') OR
+                       (?2 IS NOT NULL AND j.status = 'receipt' AND EXISTS
+                         (SELECT 1 FROM runtime_blobs WHERE key = 'send-check:' || j.idempotency_key)))
+                   AND json_extract(p.payload, '$.transport') = 'imessage'
+                   AND json_extract(p.payload, '$.conversation_id') = ?3
+                   AND json_extract(p.payload, '$.kind') = 'message'
+                   AND json_extract(p.payload, '$.composed_ui') IS NULL
+                   AND json_extract(p.payload, '$.in_reply_to') IS ?4
+                   AND json_extract(p.payload, '$.text') = ?5
+                   AND coalesce(json_extract(p.payload, '$.attachments'), '[]') = ?6
+                 ORDER BY j.attempted_at_ms DESC LIMIT 1",
+                params![to_i64(since_ms, "since_ms")?, sending, chat, reply_to, text, attachments.to_string()],
+                |r| r.get(0),
+            ).optional()?;
+            key.map(|key| require_side_effect(tx, &key)).transpose()
+        })
+    }
+
     /// Records that the first attempt at `key` certainly never left. It says nothing of a later
     /// attempt.
     pub fn mark_unsent(&self, key: &str, now_ms: u64) -> Result<()> {
@@ -1483,6 +1567,22 @@ impl ArcStore {
         self.quarantine_attempt(key, Some(attempt), now_ms, None)
     }
 
+    /// Park only the attempt recovery inspected, and leave its warning in the same commit.
+    pub fn expire_imessage(
+        &self,
+        key: &str,
+        attempt: u32,
+        detail: Option<(&str, bool)>,
+        now_ms: u64,
+    ) -> Result<bool> {
+        self.quarantine_attempt(
+            key,
+            Some(attempt),
+            now_ms,
+            Some(detail.unwrap_or((INTERRUPTED_IMESSAGE, false))),
+        )
+    }
+
     fn quarantine_attempt(
         &self,
         key: &str,
@@ -1498,13 +1598,7 @@ impl ArcStore {
                 return Ok(false);
             }
             if let Some((detail, partial)) = detail {
-                // A later lookup can discover accepted parts, but an absent
-                // reservation must not erase a known refusal of the next part.
-                tx.conn().execute(
-                    "INSERT INTO runtime_blobs(key,body) VALUES ('send-check:' || ?1,json_object('detail',?2,'partial',?3)) \
-                     ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE ?3 AND NOT json_extract(body,'$.partial')",
-                    params![key, detail, partial],
-                )?;
+                note_send_check(tx, key, detail, partial)?;
             }
             match rec.status {
                 SideEffectStatus::Unknown => Ok(true),
@@ -1674,6 +1768,21 @@ impl ArcStore {
                 } else if rec.can_reconcile {
                     RecoveryDecision::NeedsReconcile
                 } else {
+                    // Any sense can be the first to reconnect. This row won't be
+                    // offered to iMessage again once it leaves `attempted`.
+                    if rec.action == "sense.outbound"
+                        && tx.conn().query_row(
+                            "SELECT EXISTS(SELECT 1 FROM side_effect_payloads
+                             WHERE idempotency_key = ?1 AND payload_kind = 'non_approval'
+                               AND json_valid(payload) AND json_extract(payload, '$.transport') = 'imessage'
+                               AND json_extract(payload, '$.kind') = 'message'
+                               AND json_extract(payload, '$.idempotency_key') = ?1)",
+                            [&key],
+                            |row| row.get::<_, bool>(0),
+                        )?
+                    {
+                        note_send_check(tx, &key, INTERRUPTED_IMESSAGE, false)?;
+                    }
                     set_side_effect(tx, &key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
                         tx,

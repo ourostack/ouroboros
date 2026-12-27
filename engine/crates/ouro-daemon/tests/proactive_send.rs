@@ -1445,6 +1445,58 @@ fn words_that_already_went_are_pointed_out_once_and_then_sent_again() {
 }
 
 #[test]
+fn a_running_imessage_turn_is_not_handed_a_copy_of_an_in_flight_send() {
+    use sha2::{Digest, Sha256};
+
+    let world = World::new();
+    let chat = "chat-16";
+    let text = "Dinner is at 7.";
+    world.deliver_from(FAMILY_PHONE, chat, &format!("{HOLD} Dinner plans?"));
+    world.model.wait_until_held();
+    let host = world.daemon.sense_host().unwrap();
+    let key = "tool:send_message:one:call:digest";
+    let payload = json!({
+        "nonce":"", "seq":0, "idempotency_key":key, "kind":"message",
+        "transport":"imessage", "conversation_id":chat, "text":text, "attachments":[]
+    });
+    let digest = Sha256::digest(ouro_sense_sdk::canonical_json(&payload));
+    host.store()
+        .begin_side_effect_with_payload(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: &format!("{digest:x}"),
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &payload,
+            None,
+            world.daemon.clock().now_ms(),
+        )
+        .unwrap();
+    let result = world.send_message_text("two", chat, text);
+    world.model.release();
+    assert!(host.wait_idle(WAIT));
+    eprintln!("send_message: {result}; outbox: {:?}", world.outbox.sent());
+    assert!(
+        result.contains("Do not resend") && !result.contains(key),
+        "{result}"
+    );
+    assert!(!world.outbox.sent().iter().any(|(_, sent)| sent == text));
+    assert!(
+        !world
+            .model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.messages.iter().any(|m| {
+                m.role == Role::User && m.text().contains("[from your session two, for this chat;")
+            }))
+    );
+}
+
+#[test]
 fn an_unconfirmed_message_is_not_said_again_by_the_turn_running_in_the_chat() {
     let world = World::new();
     let text = format!("{NO_ANSWER} Dinner is at 7.");
