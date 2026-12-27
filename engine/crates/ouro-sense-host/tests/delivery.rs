@@ -157,6 +157,156 @@ fn send_peer(rig: &Rig) -> Result<ouro_sense_host::host::PeerDelivery, String> {
 }
 
 #[test]
+fn busy_review_interrupted_legacy_peer_send_is_not_a_refusal() {
+    use ouro_core::ManualClock;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let rig = rig_on(clock, echo_runner(), peers);
+    let key = "tool:send_message:cli:legacy";
+    stuck_on(&rig, "a2a", key, 1_000);
+    let peer = Scripted::new(|_, _| Ok(()));
+    let client = connect_as(&rig, "a2a", peer.clone());
+    assert!(rig.host.wait_idle(T));
+    let another = "api:a2a:legacy";
+    stuck_on(&rig, "a2a", another, 1_000);
+    rig.host.sweep_stuck_outbound();
+    assert!(
+        peer.kinds().is_empty(),
+        "unproved sends: {:?}",
+        peer.kinds()
+    );
+    for key in [key, another] {
+        assert_eq!(
+            rig.store.get_side_effect(key).unwrap().unwrap().status,
+            SideEffectStatus::Unknown
+        );
+    }
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn busy_review_automatic_retries_leave_room_for_new_traffic_across_restart() {
+    use ouro_core::ManualClock;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let manual = |cfg: &mut ouro_sense_host::config::HostConfig| {
+        peers(cfg);
+        cfg.outage_replay.tick = None;
+    };
+    let rig = rig_on(clock.clone(), echo_runner(), manual);
+    let peer = Scripted::new(|_, n| {
+        if n <= 60 {
+            Err(peer_busy())
+        } else {
+            Err(network_error())
+        }
+    });
+    let client = connect_as(&rig, "a2a", peer.clone());
+    for i in 0..59 {
+        rig.host
+            .send_peer_message("did:key:butler", None, "note", &format!("k{i}"))
+            .unwrap();
+    }
+    client.shutdown();
+    rig.host.shutdown();
+    let Rig { dir, .. } = rig;
+    let rig = rig_in(dir, echo_runner(), manual, friends(), clock.clone());
+    let client = connect_as(&rig, "a2a", peer.clone());
+    assert!(rig.host.wait_idle(T));
+    clock.advance(1_000);
+    rig.host.sweep_stuck_outbound();
+    let ambiguous = rig
+        .store
+        .list_side_effects(Some(SideEffectStatus::Unknown))
+        .unwrap()
+        .len();
+    let notices = rig.store.list_scheduled_tasks().unwrap().len();
+    assert_eq!(
+        ambiguous, notices,
+        "every interrupted retry needs a private notice"
+    );
+    assert_eq!(
+        peer.kinds().len(),
+        59,
+        "a fresh message must still fit ({ambiguous} ambiguous retries; {notices} notices)"
+    );
+    send_peer(&rig).unwrap();
+    clock.advance(60_000);
+    rig.host.sweep_stuck_outbound();
+    assert_eq!(
+        peer.kinds().len(),
+        61,
+        "not a whole window's retries at once"
+    );
+    assert_eq!(
+        rig.store.list_scheduled_tasks().unwrap().len(),
+        1,
+        "an ambiguous retry needs a private notice"
+    );
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn busy_review_sqlite_wait_cannot_authorize_a_late_dispatch() {
+    use ouro_core::{Clock, ManualClock};
+    struct Observed {
+        time: ManualClock,
+        watching: AtomicBool,
+        started: std::sync::mpsc::Sender<()>,
+    }
+    impl Clock for Observed {
+        fn now_ms(&self) -> u64 {
+            let now = self.time.now_ms();
+            if self.watching.load(Ordering::SeqCst) {
+                self.started.send(()).unwrap();
+            }
+            now
+        }
+    }
+    let (started, at) = std::sync::mpsc::channel();
+    let clock = Arc::new(Observed {
+        time: ManualClock::new(1_000),
+        watching: AtomicBool::new(false),
+        started,
+    });
+    let rig = rig_on(clock.clone(), echo_runner(), |cfg| {
+        peers(cfg);
+        cfg.outage_replay.tick = None;
+        cfg.outbound_resend_window_ms = 100;
+    });
+    let peer = Scripted::new(|_, n| if n == 1 { Err(peer_busy()) } else { Ok(()) });
+    let client = connect_as(&rig, "a2a", peer.clone());
+    assert!(rig.host.wait_idle(T));
+    send_peer(&rig).unwrap();
+    clock.time.advance(50);
+    let writer = ouro_arc::ArcStore::open_bundle(rig.dir.path()).unwrap();
+    std::thread::scope(|s| {
+        writer
+            .transaction(|_| {
+                clock.watching.store(true, Ordering::SeqCst);
+                s.spawn(|| rig.host.sweep_stuck_outbound());
+                at.recv_timeout(T).unwrap();
+                // Wait for the worker to reach the writer, after reading the due time.
+                while at
+                    .recv_timeout(std::time::Duration::from_millis(100))
+                    .is_ok()
+                {}
+                clock.time.advance(100);
+                clock.watching.store(false, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+    });
+    rig.host.sweep_stuck_outbound();
+    assert_eq!(peer.kinds().len(), 1);
+    let tasks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].prompt.contains("not delivered"));
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn busy_peer_refuses_twice_then_gets_one_message_without_another_call() {
     let rig = rig_with(echo_runner(), peers);
     let peer = Scripted::new(|_, n| if n <= 2 { Err(peer_busy()) } else { Ok(()) });
@@ -305,12 +455,29 @@ fn busy_peer_refusal_can_be_spent_once_and_a_crash_in_flight_does_not_rearm_it()
         .unwrap()
         .1
         .unwrap();
-    assert!(!rig.store.claim_peer_retry(&wait, &stored, 1_000).unwrap());
+    assert!(
+        !rig.store
+            .claim_peer_retry(&wait, &stored, clock.as_ref())
+            .unwrap()
+    );
+    clock.advance(50);
     let mut changed = stored.clone();
     changed.payload["text"] = serde_json::json!("different");
-    assert!(!rig.store.claim_peer_retry(&wait, &changed, 1_050).unwrap());
-    assert!(rig.store.claim_peer_retry(&wait, &stored, 1_050).unwrap());
-    assert!(!rig.store.claim_peer_retry(&wait, &stored, 1_050).unwrap());
+    assert!(
+        !rig.store
+            .claim_peer_retry(&wait, &changed, clock.as_ref())
+            .unwrap()
+    );
+    assert!(
+        rig.store
+            .claim_peer_retry(&wait, &stored, clock.as_ref())
+            .unwrap()
+    );
+    assert!(
+        !rig.store
+            .claim_peer_retry(&wait, &stored, clock.as_ref())
+            .unwrap()
+    );
     client.shutdown();
     rig.host.shutdown();
     let Rig { dir, .. } = rig;

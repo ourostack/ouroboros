@@ -4861,6 +4861,14 @@ impl Host {
             .and_then(|l| l.as_deref().ok())
             .unwrap_or(link);
         let key = params.idempotency_key.as_str();
+        let _peer_claim = if link.sense_id == "a2a" {
+            let Some(claim) = self.claim_send(key) else {
+                return false;
+            };
+            Some(claim)
+        } else {
+            None
+        };
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let supports = self.idempotent(link);
@@ -5055,8 +5063,13 @@ impl Host {
                 LinkError::Rejected(e) => Some(e),
                 LinkError::Disconnected | LinkError::Timeout => None,
             };
-            let retryable =
-                refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
+            let retryable = refused.is_some_and(|e| {
+                if link.sense_id == "a2a" {
+                    e.is_whole_peer_busy()
+                } else {
+                    e.is_retryable()
+                }
+            });
             if retryable && let Some(&wait_ms) = waits.next() {
                 self.emit(
                     "outbound_retry",
@@ -5164,6 +5177,23 @@ impl Host {
         if !link.is_open() {
             let _ = self.inner.store.mark_unsent(key, self.now());
             return Err(LinkError::Disconnected);
+        }
+        if link.sense_id == "a2a" {
+            match self.peer_dispatch(retry.is_some()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(LinkError::Rejected(RpcError::new(
+                        code::UNCONFIRMED,
+                        "peer retry held by the shared rate limit",
+                    )));
+                }
+                Err(e) => {
+                    return Err(LinkError::Rejected(RpcError::new(
+                        code::UNCONFIRMED,
+                        format!("could not reserve peer capacity: {e}"),
+                    )));
+                }
+            }
         }
         let host = self.clone();
         let out_key = key.to_string();
@@ -5659,7 +5689,7 @@ impl Host {
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
-        let _claim = if peer {
+        let _claim = if sense_id == "a2a" {
             Some(
                 self.claim_send(idempotency_key)
                     .ok_or("this peer send is in progress; do not resend")?,
@@ -5729,6 +5759,10 @@ impl Host {
             ],
         );
         self.inner.runner.sending(sense_id);
+        if sense_id == "a2a" {
+            self.peer_dispatch(false)
+                .map_err(|e| format!("could not record peer traffic: {e}"))?;
+        }
         let patience = receipt_timeout(params.attachments.len());
         match link.request(method::OUTBOUND, params, patience) {
             Ok(v) => {
@@ -5981,6 +6015,11 @@ impl Host {
                 waiting = true;
                 continue;
             }
+            if params.transport == "a2a" || link.sense_id == "a2a" {
+                self.fence_interrupted_peer(rec, &params);
+                handled += 1;
+                continue;
+            }
             if link.sense_id == "imessage" {
                 handled += 1;
                 waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
@@ -6071,6 +6110,14 @@ impl Host {
                     );
                     continue;
                 };
+                if params.transport == "a2a"
+                    || (sense_id == "a2a" && self.owns_transport(sense_id, &params.transport))
+                {
+                    if let Some(rec) = journal.as_ref() {
+                        self.fence_interrupted_peer(rec, &params);
+                    }
+                    continue;
+                }
                 if params.transport == "imessage"
                     && !self.owns_transport(sense_id, &params.transport)
                 {

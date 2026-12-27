@@ -1476,13 +1476,15 @@ impl ArcStore {
         &self,
         wait: &PeerWait,
         payload: &StoredSideEffectPayload,
-        now: u64,
+        clock: &dyn ouro_core::Clock,
     ) -> Result<bool> {
         self.transaction(|tx| {
             let Some(proof) = tx.get_record(PEER_WAITS, &wait.digest)? else {
                 return Ok(false);
             };
             let rec = require_side_effect(tx, &wait.key)?;
+            // Acquiring the SQLite writer can itself outlast the retry window.
+            let now = clock.now_ms();
             if now < wait.due_ms
                 || now >= wait.until_ms
                 || flag_in(tx, "paused")?
@@ -1830,7 +1832,11 @@ impl ArcStore {
                 .prepare(
                     "SELECT idempotency_key FROM side_effect_journal \
                      WHERE status = 'unknown' AND resolved_at_ms < ?1 AND action <> 'voice_call' \
-                     AND NOT (action = 'sense.outbound' AND can_reconcile AND NOT supports_idempotency)",
+                     AND NOT (action = 'sense.outbound' AND ( \
+                        (can_reconcile AND NOT supports_idempotency) OR EXISTS ( \
+                            SELECT 1 FROM side_effect_payloads p \
+                            WHERE p.idempotency_key = side_effect_journal.idempotency_key \
+                            AND json_extract(p.payload, '$.transport') = 'a2a')))",
                 )?
                 .query_map(params![before], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
