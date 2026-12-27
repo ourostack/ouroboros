@@ -1,0 +1,1 @@
+Bundle sync on v2 now catches `state/` files in unpublished commits even when a later commit removes them, including on Apple Git 2.50.1. `ouro-v2 doctor` names the files and explains how to keep them on disk without sending them in Git history.

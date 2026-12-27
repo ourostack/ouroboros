@@ -166,6 +166,50 @@ impl Repo<'_> {
         n.parse().map_err(|_| format!("git rev-list said `{n}`"))
     }
 
+    fn tracking_ref(&self) -> String {
+        format!("refs/remotes/{}/{}", self.to.remote, self.to.branch)
+    }
+
+    /// Apple Git 2.50.1 can report no commits for this filter without an explicit diff.
+    /// Ask for names, including on merged branches, but allow a deletion from the remote.
+    fn check_outgoing_state(
+        &self,
+        base: Option<&str>,
+        tip: &str,
+        tracked: &[String],
+    ) -> Result<(), String> {
+        let range = base.map_or_else(|| tip.to_string(), |base| format!("{base}..{tip}"));
+        let mut paths = self.list(&[
+            "log",
+            "--format=",
+            "--name-only",
+            "-z",
+            "--full-history",
+            "-m",
+            "--root",
+            "--no-renames",
+            "--diff-filter=d",
+            &range,
+            "--",
+            "state",
+        ])?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        paths.extend_from_slice(tracked);
+        paths.sort();
+        paths.dedup();
+        let Some(base) = base else {
+            return Err(format!(
+                "the bundle's history includes {paths:?}. If the remote branch exists, fetch it and let sync retry. Before a first push, remove state/ from every commit that includes it"
+            ));
+        };
+        let fork = self.git(&["merge-base", base, tip])?;
+        Err(format!(
+            "a commit that isn't on the remote yet includes state/ files. Keep these local: {paths:?}. A later deletion still sends the earlier commit. Pause sync, save any staged edits and fetch the remote. If the base is still current and all commits since it are private, combine them with `git reset --soft {fork} && git rm -rf --cached --ignore-unmatch -- state` in the bundle. This keeps the files on disk. Resume sync to commit the rest"
+        ))
+    }
+
     /// Whether the bundle is as sync needs it. Asked again before each change, since the agent
     /// or a person may use git here meanwhile.
     fn ready(&self) -> Result<(), String> {
@@ -198,8 +242,21 @@ impl Repo<'_> {
             );
         }
         ouro_arc::assert_state_ignored(self.root).map_err(|e| e.to_string())?;
-        if !self.git(&["ls-files", "--", "state"])?.is_empty() {
-            return Err("git tracks files under state/, which must stay on this machine. In the bundle, run `git rm -r --cached state` and commit".into());
+        let tracked = self.list(&["ls-files", "-z", "--", "state"])?;
+        if !tracked.is_empty() {
+            // This check runs before fetch. Don't suggest a removal commit on top of a local add.
+            let head = self.git(&["rev-parse", "--revs-only", "HEAD"])?;
+            if !head.is_empty() {
+                let base = self.git(&["rev-parse", "--revs-only", &self.tracking_ref()])?;
+                self.check_outgoing_state(
+                    (!base.is_empty()).then_some(base.as_str()),
+                    &head,
+                    &tracked,
+                )?;
+            }
+            return Err(format!(
+                "git tracks {tracked:?}. Save any staged edits you need, then run `git rm -rf --cached -- state` in the bundle. This keeps the files on disk. Sync will commit any removal; earlier remote history stays intact"
+            ));
         }
         Ok(())
     }
@@ -792,7 +849,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
         stopped,
         email: None,
     };
-    let theirs = format!("refs/remotes/{remote}/{branch}");
+    let theirs = repo.tracking_ref();
     repo.email = Some(address(|args| repo.git(args), &to.agent, &theirs));
     clear_dead_lock(root);
     repo.settle_held()?;
@@ -801,6 +858,7 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
 
     let head = format!("refs/heads/{branch}");
     if repo.long(&["ls-remote", remote, &head])?.is_empty() {
+        repo.check_outgoing_state(None, &head, &[])?;
         return Err(format!(
             "the remote has no `{branch}` yet, and a first push puts the whole bundle there. Once its owner agrees, run `git push {remote} {branch}` in the bundle"
         ));
@@ -829,30 +887,15 @@ fn cycle(root: &Path, to: &Settings, stopped: &AtomicBool, mut again: u8) -> Res
 
     let mut pushed = Value::Null;
     let commit = repo.git(&["rev-parse", &head])?;
-    let ahead = format!("{theirs}..{commit}");
+    let fetched = repo.git(&["rev-parse", &theirs])?;
+    let ahead = format!("{fetched}..{commit}");
     let commits = repo.count(&ahead)?;
     if commits > 0 {
-        // Every commit, on merged branches too, but not one that only takes such a file away.
-        if !repo
-            .git(&[
-                "log",
-                "--format=%H",
-                "--full-history",
-                "-m",
-                "--diff-filter=d",
-                &ahead,
-                "--",
-                "state",
-            ])?
-            .is_empty()
-        {
-            return Err("a commit that isn't on the remote yet has files under state/, which must stay on this machine. Take them out of that commit".into());
-        }
+        repo.check_outgoing_state(Some(&fetched), &commit, &[])?;
         let bytes = repo
             .long(&["rev-list", "--objects", "--disk-usage", &ahead])?
             .parse::<u64>()
             .unwrap_or(0);
-        let fetched = repo.git(&["rev-parse", &theirs])?;
         if let Err(why) = repo.long(&["push", "--quiet", remote, &format!("{commit}:{head}")]) {
             // The other copy's push may still be landing.
             thread::sleep(Duration::from_secs(1));
@@ -1373,6 +1416,19 @@ exec git "$@"
                 .unwrap();
             assert!(status.success());
             false
+        }
+
+        #[test]
+        fn a_failed_state_history_check_stops_the_push() {
+            if !with_git("--full-history", "echo 'cannot read history' >&2; exit 1") {
+                return;
+            }
+            let w = World::new();
+            let before = w.sh("git --git-dir=remote.git rev-parse main");
+            w.sh("echo local > twin.ouro/diary.md");
+            assert!(!w.sync());
+            assert!(w.line().1.contains("cannot read history"), "{:?}", w.line());
+            assert_eq!(w.sh("git --git-dir=remote.git rev-parse main"), before);
         }
 
         #[test]
@@ -2189,14 +2245,18 @@ exec git "$@"
             ),
         ] {
             let w = World::new();
-            let there = w.sh("git -C remote.git rev-parse main");
+            let there = w.sh("git --git-dir=remote.git rev-parse main");
             w.sh(&format!("cd twin.ouro && {setup}"));
             assert!(!w.sync());
             assert!(w.line().1.contains(why), "{}", w.line().1);
-            assert_eq!(w.sh("git -C remote.git rev-parse main"), there);
+            if why != ".gitignore" {
+                assert!(w.line().1.contains("state/ouro.db"), "{}", w.line().1);
+            }
+            assert_eq!(w.sh("git --git-dir=remote.git rev-parse main"), there);
         }
         // Nor by way of a branch that was merged, whose own commits are pushed with it.
         let w = World::new();
+        let there = w.sh("git --git-dir=remote.git rev-parse main");
         let id = "export GIT_AUTHOR_NAME=o GIT_AUTHOR_EMAIL=o@x GIT_COMMITTER_NAME=o GIT_COMMITTER_EMAIL=o@x";
         w.sh(&format!(
             "cd twin.ouro && {id} && git checkout -qb side && echo secret > state/ouro.db && git add -f state && git commit -qm oops
@@ -2204,22 +2264,81 @@ exec git "$@"
         ));
         assert!(!w.sync());
         assert!(w.line().1.contains("isn't on the remote"), "{}", w.line().1);
+        assert!(w.line().1.contains("state/ouro.db"), "{}", w.line().1);
+        assert_eq!(w.sh("git --git-dir=remote.git rev-parse main"), there);
+        follow_state_advice(&w);
+        assert_eq!(w.sh("git --git-dir=remote.git rev-parse main"), there);
         // A remote that has such a file already is cleaned as doctor says, and sync goes on.
         let w = World::new();
         w.sh(&format!(
             "cd twin.ouro && {id} && echo old > state/x && git add -f state && git commit -qm old && git push -q origin main"
         ));
         assert!(!w.sync());
-        w.sh(&format!(
-            "cd twin.ouro && {id} && git rm -rq --cached state && git commit -qm clean"
-        ));
-        assert!(w.sync(), "{}", w.line().1);
+        assert!(w.line().1.contains("state/x") && !w.line().1.contains("reset"));
+        follow_state_advice(&w);
+        assert_eq!(w.sh("cat twin.ouro/state/x"), "old");
+        assert_eq!(w.sh("git --git-dir=remote.git ls-tree main -- state"), "");
+        assert_eq!(w.sh("git --git-dir=remote.git show main^:state/x"), "old");
         // Nor does the remote's own state/ replace the live one.
         let w = World::new();
         w.sh("echo live > twin.ouro/state/ouro.db
               cd other && mkdir state && echo old > state/ouro.db && git add -f state && git commit -qm state && git push -q");
         assert!(!w.sync());
         assert_eq!(w.sh("cat twin.ouro/state/ouro.db"), "live");
+    }
+
+    fn follow_state_advice(w: &World) {
+        let (ok, said, _) = w.line();
+        assert!(!ok, "{said}");
+        let repair = said
+            .split('`')
+            .find(|s| s.starts_with("git rm ") || s.starts_with("git reset "))
+            .unwrap();
+        w.sh(&format!("cd twin.ouro && git fetch -q && {repair}"));
+        assert!(w.sync() && w.line().0, "{:?}", w.line());
+    }
+
+    #[test]
+    fn doctor_keeps_state_on_disk_and_out_of_every_pushed_commit() {
+        for committed in [false, true] {
+            let w = World::new();
+            w.sh("cd twin.ouro && git config user.name o && git config user.email o@x
+                  echo local > diary.md && echo staged > 'state/one note' && git add diary.md && git add -f 'state/one note'");
+            if committed {
+                w.sh("cd twin.ouro && git commit -qm oops && echo second > state/two && git add -f state/two && git commit -qm more");
+            }
+            w.sh("echo edited > 'twin.ouro/state/one note'");
+            assert!(!w.sync());
+            let said = w.line().1;
+            assert!(said.contains("state/one note"), "{said}");
+            assert_eq!(said.contains("git reset --soft"), committed, "{said}");
+            if committed {
+                assert!(said.contains("state/two"), "{said}");
+            }
+            follow_state_advice(&w);
+            assert_eq!(w.sh("cat 'twin.ouro/state/one note'"), "edited");
+            assert_eq!(w.sh("git --git-dir=remote.git show main:diary.md"), "local");
+            assert_eq!(
+                w.sh("git --git-dir=remote.git log --full-history --format=%H main -- state"),
+                ""
+            );
+        }
+    }
+
+    #[test]
+    fn doctor_waits_for_a_missing_remote_ref_before_suggesting_a_rewrite() {
+        let w = World::new();
+        w.sh("cd twin.ouro && git branch -dr origin/main && echo local > state/x && git add -f state/x
+              git -c user.name=o -c user.email=o@x commit -qm oops");
+        assert!(!w.sync());
+        let said = w.line().1;
+        assert!(
+            said.contains("state/x") && !said.contains("git reset"),
+            "{said}"
+        );
+        w.sh("git -C twin.ouro fetch -q origin");
+        assert!(!w.sync());
+        assert!(w.line().1.contains("git reset --soft"), "{:?}", w.line());
     }
 
     #[test]
@@ -2352,7 +2471,20 @@ exec git "$@"
         w.sh("rm -rf remote.git && git init -q --bare -b main remote.git");
         assert!(!w.sync());
         assert!(w.line().1.contains("owner"), "{}", w.line().1);
-        assert_eq!(w.sh("git -C remote.git for-each-ref"), "");
+        assert_eq!(w.sh("git --git-dir=remote.git for-each-ref"), "");
+
+        w.sh(
+            "cd twin.ouro && git config user.name o && git config user.email o@x
+              echo local > state/x && git add -f state/x && git commit -qm oops
+              git rm -q --cached state/x && git commit -qm gone",
+        );
+        assert!(!w.sync());
+        let said = w.line().1;
+        assert!(
+            said.contains("state/x") && !said.contains("git push"),
+            "{said}"
+        );
+        assert_eq!(w.sh("git --git-dir=remote.git for-each-ref"), "");
     }
 
     #[test]
