@@ -68,7 +68,8 @@ pub(crate) fn gh_api(path: &str, jq: &str) -> Result<String, NoAnswer> {
 }
 
 /// Each running binary and its commit: this `ouro-v2` and, from the daemon's `status`, the daemon
-/// and each connected sense. `unknown` for a binary built before builds carried their commit.
+/// and each connected sense that has reported its health since it connected (see [`unheard`]).
+/// `unknown` for a binary built before builds carried their commit.
 pub(crate) fn running(status: Option<&Value>) -> Vec<(String, String)> {
     let mut out = vec![(
         "ouro-v2".to_string(),
@@ -76,12 +77,28 @@ pub(crate) fn running(status: Option<&Value>) -> Vec<(String, String)> {
     )];
     let Some(status) = status else { return out };
     out.push(("daemon".into(), commit_of(&status["engine"]["commit"])));
-    let senses = status["senses"]["senses"].as_array().into_iter().flatten();
-    for s in senses.filter(|s| s["connected"] == json!(true)) {
-        let id = s["id"].as_str().unwrap_or("?");
-        out.push((format!("sense-{id}"), commit_of(&s["health"]["commit"])));
+    for s in connected(status).filter(|s| s["health"].is_object()) {
+        out.push((sense_binary(s), commit_of(&s["health"]["commit"])));
     }
     out
+}
+
+/// Each connected sense that hasn't reported its health yet. The first report, which carries the
+/// commit, comes one heartbeat interval after it connects, so its absence says nothing of the build.
+fn unheard(status: &Value) -> Vec<String> {
+    connected(status)
+        .filter(|s| !s["health"].is_object())
+        .map(sense_binary)
+        .collect()
+}
+
+fn connected(status: &Value) -> impl Iterator<Item = &Value> {
+    let senses = status["senses"]["senses"].as_array().into_iter().flatten();
+    senses.filter(|s| s["connected"] == json!(true))
+}
+
+fn sense_binary(sense: &Value) -> String {
+    format!("sense-{}", sense["id"].as_str().unwrap_or("?"))
 }
 
 fn commit_of(v: &Value) -> String {
@@ -235,6 +252,15 @@ pub(crate) fn report(status: Option<&Value>, github: Option<Github>) -> Value {
     }
     let issues = sense_issues(status, &running, &mut says);
     out["sense_issues"] = json!(issues);
+    let unheard = unheard(status);
+    if !unheard.is_empty() {
+        let (who, one) = names(&unheard);
+        says.push_str(&format!(
+            "; {who} {} just connected and will say what build {} within seconds",
+            if one { "has" } else { "have" },
+            if one { "it runs" } else { "they run" }
+        ));
+    }
     out["says"] = json!(says);
     // Whether a branch build carries the release is GitHub's to say, when it was asked.
     let off_main = daemon["on_main"] == false && !out["main"].is_string() && out["unread"] != true;
@@ -263,6 +289,10 @@ pub(crate) fn report(status: Option<&Value>, github: Option<Github>) -> Value {
                 &restart
             }
         );
+    }
+    if !unheard.is_empty() {
+        // An earlier fault in one of these has not cleared. Set last: `unread` above is GitHub's.
+        out["unread"] = json!(true);
     }
     out
 }
@@ -694,6 +724,46 @@ mod tests {
                 .unwrap()
                 .starts_with("compare")
         );
+    }
+
+    #[test]
+    fn a_sense_is_not_called_an_old_build_before_its_first_health_report() {
+        let build = json!({"commit": MAIN, "on_main": true});
+        let status = |health: Value| {
+            json!({
+                "engine": build, "installed_engine": build,
+                "senses": {"senses": [{"id": "imessage", "connected": true, "health": health}]},
+            })
+        };
+        // Without this test's own binary, whose commit isn't one the made-up GitHub knows.
+        let judged = |health| verdict(&running(Some(&status(health)))[1..], Some(&github));
+        let waiting = judged(Value::Null);
+        assert_eq!(waiting["ok"], true, "{waiting}");
+        assert!(waiting.get("fix").is_none(), "{waiting}");
+        assert_eq!(judged(json!({"commit": MAIN}))["ok"], true);
+        // One that reports its health and names no commit is an old build.
+        let old = judged(json!({"status": "ready", "commit": ""}));
+        assert_eq!(old["ok"], false, "{old}");
+        assert!(
+            old["says"]
+                .to_string()
+                .contains("sense-imessage doesn't say")
+        );
+
+        let waiting = report(Some(&status(Value::Null)), None);
+        assert_eq!(waiting["ok"], true, "{waiting}");
+        assert_eq!(waiting["unread"], true, "an earlier fault has not cleared");
+        let says = waiting["says"].to_string();
+        assert!(says.contains("sense-imessage has just connected"), "{says}");
+        let reported = report(Some(&status(json!({"commit": MAIN}))), None);
+        assert_ne!(reported["unread"], true, "{reported}");
+
+        // A fault GitHub has nothing to do with is still told while a sense is waited for.
+        let mut stray = status(Value::Null);
+        stray["engine"]["on_main"] = json!(false);
+        let stray = report(Some(&stray), None);
+        assert_eq!(stray["ok"], false, "{stray}");
+        assert_eq!(stray["fix"], RELEASE_REPAIR);
     }
 
     #[test]
