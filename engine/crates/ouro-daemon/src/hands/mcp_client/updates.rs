@@ -251,6 +251,7 @@ impl ServerSlot {
             return None;
         }
         let newest = package.published.as_ref()?;
+        let failed = package.rollback.as_ref().map(|(bad, _)| bad.clone());
         if package
             .rollback
             .as_ref()
@@ -286,14 +287,16 @@ impl ServerSlot {
         package.pending = true;
         // Two machines that each save their own choice leave the bundle's sync a conflict, so
         // one takes a new release and the others follow the file, or take it an hour later.
-        let moved = saved.cmp_precedence(&package.launch).is_gt();
+        // One that already failed here isn't followed again before the release after it.
+        let moved =
+            saved.cmp_precedence(&package.launch).is_gt() && failed.as_ref() != Some(&saved);
         let next = if moved && turn != Turn::Alone {
             saved
         } else if turn == Turn::Unsure {
             return None;
         } else if turn != Turn::Alone && splits_records(&package.launch, newest) {
             package.held = Some(format!(
-                "{newest} keeps its records in a form that older Friends can't read, and other machines share this bundle. With all of them on, put {newest} in agent.json; each one follows"
+                "{newest} keeps its records in a form that older Friends can't read, and other machines may share this bundle. Once all of them have synced, put {newest} in agent.json on each one"
             ));
             return None;
         } else if turn == Turn::Later && !package.overdue {

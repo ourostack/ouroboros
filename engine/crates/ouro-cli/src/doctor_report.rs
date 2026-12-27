@@ -2868,7 +2868,7 @@ for line in sys.stdin:
         assert_eq!(release("friends"), "0.1.0-alpha.63");
 
         // Alpha.60 changed the form of the records, so machines that share them don't cross it one
-        // by one. Once somebody saves it for all of them, each follows.
+        // by one. Once somebody saves it, this one follows.
         let new_form = saved();
         fs::write(&file, new_form.replace("alpha.63", "alpha.58")).unwrap();
         let shared = Daemon::open(&root).unwrap();
@@ -2884,6 +2884,18 @@ for line in sys.stdin:
             .check_updates_on_loopback(None, Turn::First, || true);
         let answer = shared.mcp_tools().call("friends", "release", json!({}));
         assert_eq!(answer.unwrap().unwrap(), "0.1.0-alpha.63");
+
+        // Another machine saved a release that can't start here, and the one after it fixes that.
+        fs::write(&file, new_form.replace("alpha.63", "alpha.58")).unwrap();
+        let stuck = Daemon::open(&root).unwrap();
+        stuck.mcp_tools().ensure_connected();
+        fs::write(&file, new_form.replace("alpha.63", "alpha.59")).unwrap();
+        check_on(&stuck, "0.1.0-alpha.59", Turn::First, &|| true);
+        assert!(report_of(&stuck).contains("after 0.1.0-alpha.59 failed"));
+        check_on(&stuck, "0.1.0-alpha.59.1", Turn::First, &|| true);
+        let answer = stuck.mcp_tools().call("friends", "release", json!({}));
+        assert_eq!(answer.unwrap().unwrap(), "0.1.0-alpha.59.1");
+        fs::write(&file, &new_form).unwrap();
 
         // A machine whose file already names a release that needs a newer Ouro says so.
         let good = saved();

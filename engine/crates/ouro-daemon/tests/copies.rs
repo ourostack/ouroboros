@@ -1442,6 +1442,13 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
         seen.iter()
             .any(|c| c["machine"] == "studio" && c["unreadable"] == true)
     );
+
+    // A copy that can't be read is still another copy, and so may one be that can't be looked for.
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let turn = |copies, bundle: &Path| turn_of(copies, bundle, "mcp-updates");
+    assert_eq!(turn(Some(&*a.copies), &w.root("mini")), Turn::First);
+    assert_eq!(turn(None, &w.root("mini")), Turn::First);
+    assert_eq!(turn(None, w.dir.path()), Turn::Alone, "not synced");
 }
 
 /// How many notes `machine`'s own repository of them holds.
