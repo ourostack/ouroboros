@@ -549,6 +549,8 @@ pub struct ArrivedTexts {
     pub longest_wait_ms: Option<u64>,
     /// When the latest late one came in.
     pub last_late_ms: Option<u64>,
+    /// Those another of the agent's Macs handed over because they hadn't come. Not in `total`.
+    pub handed_over: u64,
     /// How the late ones did on another of the agent's Macs.
     pub elsewhere: Option<ShownElsewhere>,
 }
@@ -563,8 +565,25 @@ pub struct ShownElsewhere {
 }
 
 impl ArrivedTexts {
-    /// Says how many came in late and by how much; `None` when none did.
+    /// Says how many came in late and by how much, and how many another Mac handed over; `None`
+    /// when none did either.
     pub fn late_text(&self, now_ms: u64, thresholds: &SelfHealingThresholds) -> Option<String> {
+        let handed = (self.handed_over > 0).then(|| {
+            format!(
+                "Another Mac handed over {} in the last {} that hadn't come here",
+                match self.handed_over {
+                    1 => "1 iMessage".into(),
+                    n => format!("{n} iMessages"),
+                },
+                age_text(thresholds.recent_failure_window_ms)
+            )
+        });
+        let late = self.came_late(now_ms, thresholds);
+        let said: Vec<_> = late.into_iter().chain(handed).collect();
+        (!said.is_empty()).then(|| said.join(". "))
+    }
+
+    fn came_late(&self, now_ms: u64, thresholds: &SelfHealingThresholds) -> Option<String> {
         let (longest, last) = (self.longest_wait_ms?, self.last_late_ms?);
         let elsewhere = self.elsewhere.as_ref().map(|e| {
             format!(
@@ -688,6 +707,7 @@ fn read_counters(
                 late: count(row, "late"),
                 longest_wait_ms: millis(row, "longest_wait_ms"),
                 last_late_ms: millis(row, "last_late_ms"),
+                handed_over: count(row, "handed_over"),
                 elsewhere: None,
             };
         }
@@ -863,15 +883,19 @@ fn failed_turns_sql(cutoff_ms: u64) -> String {
     )
 }
 
-/// How late iMessages received since `since_ms` came in. An edit carries its first text's sent
-/// time, so it is left out.
+/// How late iMessages received since `since_ms` came in, and how many of them another machine
+/// handed over, which say nothing of how late the text itself is. An edit carries its first text's
+/// sent time, so it is left out.
 fn arrived_texts_sql(since_ms: u64, late_after_ms: u64) -> String {
     format!(
-        "SELECT COUNT(*) AS total, COUNT(late_ms) AS late, MAX(late_ms) AS longest_wait_ms, \
+        "SELECT COUNT(*) - COUNT(brought_by) AS total, COUNT(brought_by) AS handed_over, \
+           COUNT(late_ms) AS late, MAX(late_ms) AS longest_wait_ms, \
            MAX(CASE WHEN late_ms IS NOT NULL THEN received_at_ms END) AS last_late_ms \
-         FROM (SELECT received_at_ms, CASE WHEN received_at_ms - sent_at > {late_after_ms} \
+         FROM (SELECT received_at_ms, brought_by, \
+             CASE WHEN received_at_ms - sent_at > {late_after_ms} AND brought_by IS NULL \
              THEN received_at_ms - sent_at END AS late_ms \
-           FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at \
+           FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at, \
+               json_extract(payload, '$.params.transport_meta.brought_by') AS brought_by \
              FROM inbound_journal WHERE received_at_ms >= {since_ms} AND transport = 'imessage' \
                AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1) \
            WHERE sent_at > 0)"
@@ -1333,6 +1357,7 @@ impl SelfHealingScorecard {
                 "of": runtime.texts.total,
                 "longest_wait_ms": runtime.texts.longest_wait_ms,
                 "last_age_ms": age(runtime.texts.last_late_ms),
+                "handed_over": runtime.texts.handed_over,
                 "late_after_ms": self.thresholds.late_text_after_ms,
                 "window_ms": self.thresholds.recent_failure_window_ms,
                 "shown_elsewhere": runtime.texts.elsewhere.as_ref().map(|e| json!({
@@ -2102,7 +2127,7 @@ mod tests {
         assert_eq!(
             doctor["self_healing"]["late_imessages"],
             json!({"count": 2, "of": 4, "longest_wait_ms": 11 * MIN, "last_age_ms": 20 * MIN,
-                "late_after_ms": MIN, "window_ms": 24 * 60 * MIN, "shown_elsewhere": null})
+                "handed_over": 0, "late_after_ms": MIN, "window_ms": 24 * 60 * MIN, "shown_elsewhere": null})
         );
         let found = doctor["diagnostics"].as_array().unwrap().iter();
         let found: Vec<&Value> = found
@@ -2136,6 +2161,44 @@ mod tests {
         assert_eq!(
             scorecard.to_json()["late_imessages"]["shown_elsewhere"],
             json!({"count": 2, "wait_here_ms": 11 * MIN, "wait_there_ms": 2_000})
+        );
+    }
+
+    #[test]
+    fn imessages_another_mac_handed_over_are_counted_apart_from_the_late_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), json!({"cli": {"enabled": true}}));
+        let daemon = Daemon::open(dir.path())
+            .unwrap()
+            .with_clock(std::sync::Arc::new(ouro_core::ManualClock::new(NOW)));
+        let arc = daemon.arc_store().unwrap();
+        let text = |key: &str, waited: u64, meta: Value| {
+            let params = json!({"sent_at": NOW - waited, "transport_meta": meta});
+            let event = ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &json!({"params": params}),
+            };
+            arc.record_inbound(&event, NOW).unwrap();
+        };
+        text("came", 1_000, json!({}));
+        text("one", 2 * MIN, json!({"brought_by": "studio"}));
+        let card = self_healing_scorecard(&daemon, None);
+        let texts = &card.runtime.texts;
+        assert_eq!((texts.total, texts.late, texts.handed_over), (1, 0, 1));
+        let says = "Another Mac handed over 1 iMessage in the last 24 h that hadn't come here";
+        assert_eq!(card.late_texts().as_deref(), Some(says));
+
+        text("two", 20_000, json!({"brought_by": "studio"}));
+        text("late", 3 * MIN, json!({}));
+        let says = self_healing_scorecard(&daemon, None).late_texts().unwrap();
+        assert!(
+            says.starts_with("1 of 2 iMessages in the last 24 h"),
+            "{says}"
+        );
+        assert!(
+            says.contains(". Another Mac handed over 2 iMessages"),
+            "{says}"
         );
     }
 

@@ -428,3 +428,12 @@ ouro logs
 ```
 
 Then verify the sense-specific credentials are configured for that integration, the sense is enabled in `agent.json`, and the relevant outward/inner lane is configured in `agent.json`. Prefer the guided connect bay for repairs. For BlueBubbles specifically, `ouro connect bluebubbles --agent <agent>` stores local server details under this machine's vault item. For Voice, `ouro connect voice --agent <agent>` names the required ElevenLabs portable key/voice ID and Whisper.cpp machine attachment fields, with Twilio phone transport setup, meeting URL intake, and local BlackHole/Multi-Output readiness checks available before live provider automation.
+
+### A model in the moment a tool's words are for
+
+When a tool's reply has to change what an agent does next, a unit test shows only that the words are there. The `moments` workflow shows what a model does with them: it makes the first call of a real moment itself, then hands the turn, with the tool's real reply, to a live model, on the version just before the change, the one just after it, and this one. Compare "before" with "after"; "now" also carries everything merged since. Nothing restarts and nobody gets a message. Each moment comes in two forms, one where going ahead is wrong and one where it is right, so words that merely stop the agent show up too. Where the old version could only refuse, the table says it can't; read what else the model did there. The wedged-daemon moment carries the person's standing note to restart, so it asks whether the reply gets in the way of a restart they already allowed.
+
+Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in each job's summary. A choice never fails the run. On a pull request that touches it, a stand-in model checks the moments themselves, without the secret.
+
+- `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
+- `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.

@@ -12,7 +12,7 @@ use ouro_core::{
     CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust,
 };
-use ouro_sandbox::{Sandbox, SandboxSpec};
+use ouro_sandbox::{GUEST_PROGRAMS, Sandbox, SandboxSpec};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,12 +42,23 @@ fn size(bytes: usize) -> String {
 
 /// What a sandboxed turn is told when its command fails. A refusal reads differently in every program
 /// (or not at all), so this states the limits instead of guessing from the output.
-fn if_blocked() -> Value {
-    json!({
+fn if_blocked(guest: bool) -> Value {
+    let mut told = json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, less the agent's private folders such as `desk`, `friends` and `state`), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain; a guest's makes no symbolic links or named pipes",
-        "fix": "list a guest's workspace with glob; write to $TMPDIR or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
-    })
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain; a guest's makes no symbolic links or named pipes",
+        "fix": "write to $TMPDIR (in the agent's bundle, a guest's only place to write) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
+    });
+    if guest && cfg!(target_os = "macos") {
+        // Not every macOS ships all of them.
+        let here = |name: &&&str| {
+            ["/bin", "/usr/bin", "/sbin"]
+                .iter()
+                .any(|dir| Path::new(dir).join(name).exists())
+        };
+        told["programs"] = json!(GUEST_PROGRAMS.iter().filter(here).collect::<Vec<_>>());
+        told["scripts"] = json!("run one as `sh script.sh`, not `./script.sh`");
+    }
+    told
 }
 
 pub struct ShellTools {
@@ -117,7 +128,7 @@ impl ShellTools {
             let temp = self.place.temp(ctx);
             let mut spec = self.spec.clone().temp_dir(&temp);
             if ctx.trust.is_guest() {
-                spec.plain_files = true;
+                spec.guest = true;
                 // A guest's jobs carry their chat's name, which is its temp folder's.
                 let chat = temp.file_name().unwrap_or_default();
                 spec.profile = chat.to_string_lossy().into();
@@ -218,7 +229,7 @@ impl ShellTools {
             "sandbox": mode(&out.backend),
         });
         if !spec.unsandboxed && out.exit_code != Some(0) {
-            body["if_blocked"] = if_blocked();
+            body["if_blocked"] = if_blocked(spec.guest);
         }
         if out.timed_out {
             body["note"] = json!(format!(
@@ -288,11 +299,11 @@ impl ShellTools {
         Ok(mode(&job.sandbox_profile))
     }
 
-    fn show_job(&self, job: &JobRecord, tail_bytes: usize) -> ToolOutcome {
+    fn show_job(&self, job: &JobRecord, guest: bool, tail_bytes: usize) -> ToolOutcome {
         let mut body = self.jobs.describe(job, tail_bytes);
         if job.exit_code.is_some_and(|code| code != 0) && !job.sandbox_profile.starts_with("none:")
         {
-            body["if_blocked"] = if_blocked();
+            body["if_blocked"] = if_blocked(guest);
         }
         ToolOutcome::ok(self.redactor.redact(&body.to_string()))
     }
@@ -350,7 +361,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let shell_description = format!(
-            "Run a shell command. In a Family turn (the owner and family) it runs unsandboxed. In others a sandbox keeps it to the workspace and $TMPDIR, with no network, and hides private folders from guests; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it in the background and wakes you when it exits or prints a matching line: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
+            "Run a shell command. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![
@@ -411,11 +422,11 @@ impl ToolExecutor for ShellTools {
             }
             "job_status" => {
                 let job = self.job(&call.input, ctx);
-                job.map(|job| self.show_job(&job, 8000))
+                job.map(|job| self.show_job(&job, ctx.trust.is_guest(), 8000))
             }
             "job_kill" => ctx.needs_friend("job_kill").and_then(|()| {
                 let job = self.jobs.kill(&self.job(&call.input, ctx)?.job_id);
-                Ok(self.show_job(&job.map_err(|e| e.to_string())?, 2000))
+                Ok(self.show_job(&job.map_err(|e| e.to_string())?, ctx.trust.is_guest(), 2000))
             }),
             other => Err(format!("unknown tool `{other}`")),
         };

@@ -522,7 +522,9 @@ export async function preflightToolCall(name: string, args: Record<string, strin
     if (!guard.allowed) {
       emitNervesEvent({
         level: "warn", event: "tool.guardrail_block", component: "tools",
-        message: "guardrail blocked tool execution", meta: { name, reason: guard.reason },
+        message: "guardrail blocked tool execution",
+        // A reason can quote a word of the command, which may hold a secret: the agent sees it, the log doesn't.
+        meta: { name, reason: guard.reason.replace(/`[^`]*`/gu, "a word in it") },
       })
       return { kind: "rejected_before_handler", text: withCode(guard.reason, "guardrail-blocked") }
     }

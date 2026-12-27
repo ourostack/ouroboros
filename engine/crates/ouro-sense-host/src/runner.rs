@@ -238,6 +238,16 @@ pub struct FrictionNote {
     pub evidence: String,
 }
 
+/// The busy turn that [`TurnRunner::run_beside`] answers for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beside {
+    /// Its session.
+    pub chat: String,
+    /// Whether it has read none of the messages, so what they ask may be done here. Otherwise
+    /// this turn only looks things up.
+    pub takes: bool,
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -274,6 +284,16 @@ pub trait TurnRunner: Send + Sync {
         on_delta: &mut dyn FnMut(&str),
     ) -> TurnReply {
         self.run(req, on_delta)
+    }
+    /// Answers a person whose chat's own turn is busy or stuck, beside that turn. Only its reply
+    /// goes out: it shows nothing while it runs, and can't ask for an approval.
+    fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
+        self.run(req, &mut |_| {})
+    }
+    /// The tool calls the side turn `key` made in `session`, for whoever takes over what it left.
+    /// `None` when that can't be known.
+    fn did_beside(&self, _session: &str, _key: &str) -> Option<Vec<String>> {
+        None
     }
     fn resume(
         &self,
@@ -322,7 +342,24 @@ pub trait TurnRunner: Send + Sync {
             &[],
             handed.key,
         )
-        .map(|_| ())
+        .map(|_| host.pass_on(sense, conversation_id, handed))
+    }
+
+    /// Gives a handed message back to the agent to judge: the turn in its chat read it, and the
+    /// person has since got `got`, oldest first, which doesn't hold its words. When `unsure`, a
+    /// message that may not have arrived does, and won't be sent again. It was written by a
+    /// session of `trust`, so the turn it starts has that and no more, and only Family is shown
+    /// `got`. An error has the host try again later.
+    fn left_out(
+        &self,
+        _sense: &str,
+        _conversation_id: &str,
+        _handed: &Handed<'_>,
+        _trust: Trust,
+        _got: &[String],
+        _unsure: bool,
+    ) -> Result<(), String> {
+        Err("this runner has no agent to wake".into())
     }
 
     /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction

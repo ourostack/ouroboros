@@ -282,7 +282,7 @@ mod sys {
         })?;
         let resolved = crate::paths::resolve(spec)?;
         let mut plan = plan(abi, &resolved, &crate::paths::system_read_paths());
-        if spec.plain_files {
+        if spec.guest {
             plan.rules
                 .iter_mut()
                 .for_each(|rule| rule.1 &= !(MAKE_SYM | MAKE_FIFO));

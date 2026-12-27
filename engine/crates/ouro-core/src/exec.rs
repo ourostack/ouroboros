@@ -487,6 +487,18 @@ impl CancelToken {
         true
     }
 
+    /// Puts `new` where the first piece of guidance not yet delivered that starts with `old` has
+    /// that. False when none does: the turn has read it.
+    pub fn reword(&self, old: &str, new: &str) -> bool {
+        let mut steering = self.steering();
+        let mut unread = steering.queued.iter_mut();
+        let Some(piece) = unread.find(|piece| piece.text.starts_with(old)) else {
+            return false;
+        };
+        piece.text.replace_range(..old.len(), new);
+        true
+    }
+
     /// True while guidance queued with [`Self::steer`] is not yet delivered.
     pub fn has_steering(&self) -> bool {
         self.steering().queued.iter().any(|piece| piece.urgent)
@@ -1244,7 +1256,7 @@ impl ToolContext {
             return Ok(());
         }
         Err(format!(
-            "`{tool}` can show other people's messages or your private notes, so a guest's turn can't use it. Fix: answer from this chat, its files and the workspace, or have the owner ask in their own chat."
+            "`{tool}` can show other people's messages or your private notes, so a guest's turn can't use it. Fix: answer from this chat and its files, or have the owner ask in their own chat."
         ))
     }
 }

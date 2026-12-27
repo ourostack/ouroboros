@@ -676,7 +676,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["c,a", "A"]), ["A", "C"])
         self.assertEqual(li.parse_scenarios(["h", "g", " b "]), ["B", "G", "H"])
         self.assertEqual(li.parse_scenarios(["k,i", "J"]), ["I", "J", "K"])
-        self.assertEqual(li.parse_scenarios(["o,l", "M"]), ["L", "M", "O"])
+        self.assertEqual(li.parse_scenarios(["o,l", "N"]), ["L", "N", "O"])
         self.assertEqual(li.parse_scenarios(["p,o", "R"]), ["O", "P", "R"])
         self.assertEqual(li.parse_scenarios(["r", "P"]), ["P", "R"])
         self.assertEqual(li.parse_scenarios(["u,s", "T"]), ["S", "T", "U"])

@@ -300,6 +300,13 @@ pub(crate) fn resolve_task_trust(task: &ScheduledTask) -> Trust {
     }
 }
 
+/// Whether `task` will still run, in a guest's turn, which can't open the agent's private folders.
+/// The agent's own tasks saved at `friend` before `own` existed do.
+pub(crate) fn will_run_as_guest(task: &ScheduledTask) -> bool {
+    matches!(task.status.as_str(), "active" | "running" | "watching")
+        && resolve_task_trust(task).is_guest()
+}
+
 /// The trust a habit's turn runs with. A bundle habit is the owner's own standing instruction, so
 /// it runs as Family unless it sets `trust` (in the frontmatter of `habits/<id>.md`, or at the top
 /// level of the record) to `friend`, `acquaintance` or `stranger`. No guest begins a habit, so
@@ -980,7 +987,12 @@ impl BackgroundScheduler {
                 || claimed.task.created_by_session.as_ref() == Some(chat)
         });
         let recent = shown.map(|chat| {
-            let mut recent = recent_exchange(&self.daemon, &chat, now_ms);
+            let mut recent = recent_exchange(
+                &self.daemon,
+                &chat,
+                resolve_task_trust(&claimed.task),
+                now_ms,
+            );
             let sense = claimed.task.target_sense.as_deref().unwrap_or_default();
             let host = self.daemon.sense_host();
             let copies = self.daemon.copies();
@@ -1827,7 +1839,7 @@ impl HabitRunner for LiveHabitRunner {
         crate::push_line(&mut evidence, &limits.unwrap_or_default());
         for text in crate::proprioception::inner::shared_now(
             &view,
-            (lane == LaneName::Inner).then_some(model.as_ref()),
+            (lane == LaneName::Inner && !trust.is_guest()).then_some(model.as_ref()),
             now_ms,
         ) {
             crate::push_line(&mut evidence, &self.redactor.redact(&text));
@@ -1838,14 +1850,16 @@ impl HabitRunner for LiveHabitRunner {
             instructions,
             tools.descriptors(),
             &history,
-            budget,
-        );
+            budget.clone(),
+        )
+        .for_trust(trust);
         cfg.system = ouro_mind::assemble(&prompt_input).system;
         if cfg.system.is_empty() {
             cfg.system
                 .push(SystemBlock::cached(ouro_mind::prompt::stable_system_text(
                     bundle,
                     instructions,
+                    trust,
                 )));
         }
 
@@ -1856,6 +1870,19 @@ impl HabitRunner for LiveHabitRunner {
             bundle.root(),
             self.sink.as_ref(),
             self.clock.as_ref(),
+        );
+        // A habit's history is read at the trust it runs with now.
+        let model = crate::TrimmingExecutor::new(
+            &model,
+            budget,
+            &session,
+            self.sink.as_ref(),
+            self.clock.as_ref(),
+            crate::TurnGuard {
+                start: own,
+                evidence_first: true,
+            },
+            (trust, None),
         );
         let deps = TurnDeps {
             model: &model,
@@ -1941,6 +1968,7 @@ impl HabitRunner for LiveHabitRunner {
                 bundle.root(),
                 &self.store,
                 &session,
+                trust,
                 history.get(own..).unwrap_or_default(),
                 self.clock.now_ms(),
             );

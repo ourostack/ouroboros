@@ -1,0 +1,1 @@
+`list_scheduled_tasks` and `ouro-v2 doctor` now say which saved tasks run in a guest's turn, which can't open the agent's private folders. If one is the agent's own work, have it schedule the task again and then cancel the old one, or both will run. Nothing is changed or stopped for you.

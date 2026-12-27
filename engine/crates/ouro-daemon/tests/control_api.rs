@@ -117,6 +117,13 @@ fn send_masked_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
     stream.flush().unwrap();
 }
 
+/// A turn of the agent's own work.
+fn own(session: &str, message: &str) -> TurnRequest {
+    let mut turn = TurnRequest::new(session, message);
+    turn.trust = Trust::Own;
+    turn
+}
+
 #[test]
 fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -136,7 +143,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
     let write_turn = daemon
         .run_turn_arc(
-            &TurnRequest::new(
+            &own(
                 "tools-s1",
                 r#"/tool write_file {"path":"notes/hello.txt","content":"ouroboros v2 works"}"#,
             ),
@@ -152,7 +159,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
 
     let read_turn = daemon
         .run_turn_arc(
-            &TurnRequest::new("tools-s2", r#"/tool read_file {"path":"notes/hello.txt"}"#),
+            &own("tools-s2", r#"/tool read_file {"path":"notes/hello.txt"}"#),
             Arc::clone(&model),
         )
         .unwrap();
@@ -161,7 +168,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     // Escape attempt is refused by FsTools containment.
     let escape = daemon
         .run_turn_arc(
-            &TurnRequest::new("tools-s3", r#"/tool read_file {"path":"../../etc/passwd"}"#),
+            &own("tools-s3", r#"/tool read_file {"path":"../../etc/passwd"}"#),
             Arc::clone(&model),
         )
         .unwrap();
@@ -174,7 +181,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     // Real desk_search searches diary + arc records!
     daemon
         .run_turn_arc(
-            &TurnRequest::new(
+            &own(
                 "tools-s4",
                 r#"/tool desk_record_write {"text":"meeting with Ada about Rust v2"}"#,
             ),
@@ -272,7 +279,7 @@ fn tools_skills_fs_search_and_in_process_subagent_work_end_to_end() {
     // Subagent spawn inside run_turn rejects escalating sandbox_profile fail-closed.
     let bad_profile = daemon
         .run_turn_arc(
-            &TurnRequest::new(
+            &own(
                 "tools-s5",
                 r#"/tool subagent_spawn {"task":"hi","sandbox_profile":"unrestricted"}"#,
             ),

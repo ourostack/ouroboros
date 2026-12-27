@@ -95,9 +95,9 @@ fn a_leading_tilde_is_the_home_folder() {
     assert!(friend.contains("outside the workspace"), "{friend}");
 }
 
-/// A bundle's habits, hooks, friends and the like act for the owner, so a guest reads them only.
+/// A bundle's habits, hooks, friends and the like act for the owner, so only Family changes them.
 #[test]
-fn a_guest_never_writes_what_acts_for_the_owner() {
+fn only_family_writes_what_acts_for_the_owner() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path().canonicalize().unwrap();
     let (bundle, repo) = (home.join("a.ouro"), home.join("repo"));
@@ -138,31 +138,32 @@ fn a_guest_never_writes_what_acts_for_the_owner() {
         "state/ouro.db",
         "desk/../habits/x.sh",
     ] {
-        let refused = write(&bundle, Trust::Friend, path);
-        assert!(refused.is_error, "{path}");
-        assert!(refused.content.contains("Fix: "), "{}", refused.content);
         let nested = format!("a.ouro/{path}");
-        assert!(write(&home, Trust::Friend, &nested).is_error, "{nested}");
+        for trust in [Trust::Friend, Trust::Own] {
+            let refused = write(&bundle, trust, path);
+            assert!(refused.is_error, "{path}");
+            assert!(refused.content.contains("Fix: "), "{}", refused.content);
+            assert!(write(&home, trust, &nested).is_error, "{nested}");
+        }
     }
     // These don't exist yet, and a disk that ignores case would take either spelling.
     for path in ["hooks.json", "Hooks.json", "HOO\u{212a}S.JSON"] {
-        assert!(write(&bundle, Trust::Friend, path).is_error, "{path}");
+        assert!(write(&bundle, Trust::Own, path).is_error, "{path}");
     }
-    let config = json!({"path": "agent.json"});
-    let read = run(
-        &FsTools::new(place(&bundle)),
-        Trust::Friend,
-        "read_file",
-        config,
-    );
-    assert!(!read.is_error, "{}", read.content);
     assert!(!write(&bundle, Trust::Own, "desk/a.md").is_error);
     assert!(!write(&bundle, Trust::Own, "state/tmp/a.txt").is_error);
-    for path in ["desk/a.md", "Tasks/a.md", "state/tmp/a.txt"] {
+    assert!(!write(&bundle, Trust::Own, "new/a.md").is_error);
+    for path in ["desk/a.md", "new/a.md", "a.txt", "state/tmp/a.txt"] {
         assert!(write(&bundle, Trust::Friend, path).is_error, "{path}");
     }
-    let done = write(&bundle, Trust::Friend, "new/a.md");
-    assert!(!done.is_error, "{}", done.content);
+    // A workspace inside the bundle is as private as the folder it is.
+    for (trust, listed) in [(Trust::Friend, false), (Trust::Own, true)] {
+        let fs = FsTools::new(place(&bundle.join("desk")));
+        for (tool, pattern) in [("glob", "**"), ("grep", "x")] {
+            let said = run(&fs, trust, tool, json!({"pattern": pattern})).content;
+            assert_eq!(said.contains("a.md"), listed, "{tool}: {said}");
+        }
+    }
     // An editor's repository has folders by these names too, and they are only folders.
     assert!(!write(&repo, Trust::Friend, "tools/a.sh").is_error);
     assert!(!write(&bundle, Trust::Family, "habits/x.md").is_error);

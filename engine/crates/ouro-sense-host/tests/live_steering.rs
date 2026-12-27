@@ -22,41 +22,7 @@ use ouro_sense_sdk::*;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvError, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
-
-/// Parks each caller until the test lets it go, in arrival order, so a test can act while a
-/// turn is provably in the middle of running.
-#[derive(Default)]
-struct Gate {
-    /// Arrivals so far, and how many of them the test has let go.
-    state: Mutex<(usize, usize)>,
-    cv: Condvar,
-}
-
-impl Gate {
-    fn pass(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.0 += 1;
-        let me = state.0;
-        self.cv.notify_all();
-        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.1 < me).unwrap();
-        assert!(!wait.timed_out(), "arrival {me} was never let go");
-    }
-
-    fn wait_reached(&self, n: usize) {
-        let state = self.state.lock().unwrap();
-        let (_state, wait) = self.cv.wait_timeout_while(state, T, |s| s.0 < n).unwrap();
-        assert!(
-            !wait.timed_out(),
-            "fewer than {n} arrivals reached the gate"
-        );
-    }
-
-    fn release(&self) {
-        self.state.lock().unwrap().1 += 1;
-        self.cv.notify_all();
-    }
-}
+use std::sync::{Arc, Mutex};
 
 type RunFn = dyn Fn(&TurnRequest, &mut dyn FnMut(&str)) -> TurnReply + Send + Sync;
 type ResumeFn = dyn Fn(&ApprovalDecision, &CancelToken) -> TurnReply + Send + Sync;
@@ -1505,6 +1471,18 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts(), turns.map(|(_, to)| to));
+
+    // One another machine brought isn't here to answer, so the answer goes under what it answers.
+    for (key, thread) in [("m9", Some("a1")), ("m10", None)] {
+        let mut message = dm(key, "hm");
+        message.transport_meta = json!({"message_guid": key, "brought_by": "studio"});
+        if let Some(root) = thread {
+            message.transport_meta["reply_to"] = json!({"message_id": root});
+        }
+        client.send_inbound(&message).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    assert_eq!(rec.texts()[5..], ["a1", "main chat"]);
     client.shutdown();
 }
 

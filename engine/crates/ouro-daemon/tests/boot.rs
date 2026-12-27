@@ -1704,11 +1704,10 @@ fn view_image_round_trips_real_pixels_through_daemon_turn_and_provider_serializa
         step: AtomicUsize::new(0),
         seen: Mutex::new(Vec::new()),
     });
+    let mut turn = TurnRequest::new("vision-rt", "inspect shots/screen.png");
+    turn.trust = Trust::Own;
     let report = daemon
-        .run_turn_arc(
-            &TurnRequest::new("vision-rt", "inspect shots/screen.png"),
-            Arc::clone(&model) as Arc<dyn ModelExecutor>,
-        )
+        .run_turn_arc(&turn, Arc::clone(&model) as Arc<dyn ModelExecutor>)
         .unwrap();
     assert_eq!(report.status, "completed");
     assert_eq!(report.text, "Verified the screenshot.");

@@ -117,11 +117,12 @@ pub struct SandboxSpec {
     /// Where the child's temp files go, since the machine's `/tmp` is outside every profile.
     #[serde(default)]
     pub temp_dir: Option<PathBuf>,
-    /// The command can make no symbolic link or named pipe, nor move one, so whatever opens a path
-    /// after it, this sandbox or a tool outside it, can't be led elsewhere or left waiting. A
-    /// container doesn't enforce it.
+    /// A guest's command. It can make no symbolic link or named pipe, nor move one, so whatever
+    /// opens a path after it, this sandbox or a tool outside it, can't be led elsewhere or left
+    /// waiting. On macOS it also starts only [`crate::GUEST_PROGRAMS`]. A container
+    /// doesn't enforce either.
     #[serde(default)]
-    pub plain_files: bool,
+    pub guest: bool,
 }
 
 impl SandboxSpec {
@@ -137,7 +138,7 @@ impl SandboxSpec {
             container: ContainerPolicy::Never,
             unsandboxed: false,
             temp_dir: None,
-            plain_files: false,
+            guest: false,
         }
     }
 

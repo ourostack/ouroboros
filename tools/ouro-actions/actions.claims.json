@@ -1,5 +1,5 @@
 {
-  "version": "0.2.0",
+  "version": "0.2.1",
   "claims": [
     {
       "id": "action.one-declaration",
@@ -47,7 +47,7 @@
       "id": "action.consequential-confirms",
       "tier": "must",
       "appliesTo": ["cli", "mcp", "webmcp", "web-control", "app-intent"],
-      "rule": "A consequential action is prepared by the agent and committed by the person: web's effect is \"others\" (web's kit then requires --why and previews with --dry-run), MCP marks it destructive and open-world, WebMCP marks it consequential, and its App Intent asks requestConfirmation() before it acts.",
+      "rule": "A consequential action is prepared by the agent and committed by the person: web's effect is \"others\" (web's kit then says who sees it and previews with --dry-run), MCP marks it destructive and open-world, WebMCP marks it consequential, and its App Intent asks requestConfirmation() before it acts.",
       "why": "An effect other people see, or one that can't be taken back, must not happen on an agent's say alone.",
       "evidence": {
         "basis": "hazard",
@@ -61,15 +61,15 @@
       "id": "action.gate-source",
       "tier": "must",
       "appliesTo": ["cli", "mcp", "webmcp", "web-control", "app-intent"],
-      "rule": "A consequential or person-only action, the two that stop an agent, links to whoever asked for the stop in `source`: one https link to a maintainer's decision, a platform's policy or the account owner's setting.",
-      "why": "A tool the agent calls does what it is asked; a stop stands only where someone with the standing to ask for it did, and the link is how anyone checks that. A stop nobody asked for is a write that reaches others: logged with the agent's --why, and not asked first.",
+      "rule": "A consequential or person-only action, the two that can stop an agent, stands only where the decision is a person's or a platform won't let an agent do it, and links to that in `source`: one https link to a maintainer's decision, a platform's policy or the account owner's setting.",
+      "why": "A tool the agent calls does what it is asked; anything else it should know goes in the reply while the call goes ahead. The link is how anyone checks whose decision it is; a link alone doesn't earn the stop. Declare anything else as a write that reaches others: it is logged, with the agent's --why when it gives one, and nobody is asked first.",
       "evidence": {
         "basis": "hazard",
         "source": "https://github.com/ourostack/ouroboros-website/blob/main/src/pages/blog/trust-the-agent.astro",
         "finding": "A tool refused to archive an agent's own sessions on a rule nobody had asked for, and nothing in the declaration said where the rule came from."
       },
-      "check": "test/actions.test.mts (a consequential or person-only action without a source fails the report, and one with a link holds).",
-      "fix": "Set source to the decision, issue or policy that asked for the stop, or declare the action consent \"write\" with reaches: \"others\" and run generate."
+      "check": "test/actions.test.mts (a consequential or person-only action without a source fails the report, and one with a link holds). It proves the link only; whoever reviews the action judges whose decision it is.",
+      "fix": "Set source to the page that shows whose decision it is, or, if the decision is neither a person's nor a platform's, declare the action consent \"write\" with reaches: \"others\" and run generate."
     },
     {
       "id": "action.agent-description",
