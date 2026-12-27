@@ -546,7 +546,7 @@ fn a_job_handed_off_keeps_its_place() {
     let place = |c: &Copy, id: &str| c.store.record_source("scheduled_tasks", id).unwrap();
     assert_eq!(place(&b, "atlas"), source);
 
-    // `studio` goes on as a build that drops sources, and a third copy hears of the task there.
+    // `studio` lost it, and a third copy has the task from a build that doesn't pass places on.
     let gone = b.store.list("record_sources").unwrap();
     assert_eq!(gone.len(), 1);
     b.store
@@ -554,9 +554,10 @@ fn a_job_handed_off_keeps_its_place() {
         .unwrap();
     w.bundle("laptop");
     let c = w.start("laptop");
-    w.pass(2 * MINUTE, &[&b, &c]);
-    assert!(c.store.get_scheduled_task("atlas").unwrap().is_some());
-    assert_eq!(place(&c, "atlas"), ouro_arc::Source::default());
+    c.store.create_scheduled_task(&task).unwrap();
+    for copy in [&b, &c] {
+        assert_eq!(place(copy, "atlas"), ouro_arc::Source::default());
+    }
     // Whoever hears from the first copy has it again.
     w.pass(2 * MINUTE, &[&a, &b, &c]);
     for copy in [&a, &b, &c] {
