@@ -136,6 +136,24 @@ fn parse_kinds(input: &Value) -> Result<Vec<String>, String> {
     }
 }
 
+/// Said when a search had only the caller's own words to go by.
+const LESSER_SEARCH: &str = "only the words of `query`, which misses what was written in others; for a \
+     fuller search, call again with `also`";
+
+fn parse_also(input: &Value) -> Result<Vec<String>, String> {
+    let words = match input.get("also") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(words)) => vec![words.trim().to_string()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(|word| word.trim().to_string()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("`also` entries must be strings")?,
+        Some(_) => return Err("`also` must be an array of strings".into()),
+    };
+    Ok(words.into_iter().filter(|word| !word.is_empty()).collect())
+}
+
 fn parse_limit(input: &Value) -> Result<usize, String> {
     match input.get("limit") {
         None | Some(Value::Null) => Ok(DEFAULT_MEMORY_LIMIT),
@@ -253,6 +271,9 @@ impl MemoryTools {
         if let Some(day) = &hit.newer_entry {
             obj.insert("newer_entry".into(), json!(day));
         }
+        if let Some(found_as) = hit.found_as {
+            obj.insert("found_as".into(), json!(found_as));
+        }
         obj.insert("updated_at_ms".into(), json!(hit.updated_at_ms));
         obj.insert("score".into(), json!(hit.score));
         if let Some(status) = &hit.status {
@@ -273,6 +294,7 @@ impl MemoryTools {
     fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
+        let also = parse_also(input)?;
         let kinds = parse_kinds(input)?;
         let limit = parse_limit(input)?;
         let status_raw = optional_str(input, "status")?;
@@ -307,8 +329,9 @@ impl MemoryTools {
         };
         let hits = self
             .store
-            .recall_memory(
+            .recall_memory_worded(
                 query,
+                &also,
                 &MemorySearchOptions {
                     kinds: kinds.clone(),
                     limit,
@@ -342,10 +365,10 @@ impl MemoryTools {
         if !filters.is_empty() {
             payload.insert("filters".into(), Value::Object(filters));
         }
-        let order = if hits.is_sorted_by(|a, b| a.updated_at_ms >= b.updated_at_ms) {
+        let order = if hits.iter().all(|hit| hit.found_as.is_none()) {
             "newest first"
         } else {
-            "most relevant first"
+            "newest first where every word matches, then warnings and close ones"
         };
         payload.insert("order".into(), json!(order));
         payload.insert("hit_count".into(), json!(hits.len()));
@@ -353,11 +376,14 @@ impl MemoryTools {
             "hits".into(),
             Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
         );
+        if query.is_some() && also.is_empty() {
+            payload.insert("searched".into(), json!(LESSER_SEARCH));
+        }
         if hits.is_empty() {
             payload.insert(
                 "hint".into(),
                 json!(
-                    "Nothing matched; drop a filter or use fewer query words to widen the search."
+                    "Nothing matched; drop a filter or offer other words in `also` to widen the search."
                 ),
             );
         }
@@ -873,13 +899,18 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and friend profiles. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only, redacts secrets, and needs Friend or Family trust.",
+                "Search what I remember: continuity records, diary, friend notes and friend profiles. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits with every word of `query` come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. Then come the closest others. `found_as` marks a `warning`, which could keep somebody from harm, so read it whatever you were asked, and a `close` hit, which may be about something else. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only, redacts secrets, and needs Friend or Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "Words to search for; leave it out to list everything newest first."
+                            "description": "Who, what and when, in a few words, such as `Pip exam 14 June`; leave it out to list everything newest first."
+                        },
+                        "also": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "20 to 40 single words the note itself might use, since it seldom uses mine: picture the different things it could say, and take the telling words of each. Synonyms, objects, places, feelings, reasons, what they'd want or refuse, and what could hurt them (`dizzy`, `inhaler`, `ladder`), in every language they write in. Without it I find only the words of `query`."
                         },
                         "kinds": {
                             "type": "array",
@@ -906,7 +937,7 @@ impl ToolExecutor for MemoryTools {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": MAX_MEMORY_LIMIT,
-                            "description": "Most hits to return (default 10, at most 25)."
+                            "description": "Most hits to return (default 10, at most 30)."
                         }
                     }
                 }),
@@ -987,6 +1018,7 @@ mod tests {
             friend_ids: Vec::new(),
             people: Vec::new(),
             newer_entry: None,
+            found_as: None,
         };
         assert!(StatusFilter::parse("open").accepts(&hit(Some("pending"), Some(true))));
         assert!(!StatusFilter::parse("Open").accepts(&hit(Some("fulfilled"), Some(false))));

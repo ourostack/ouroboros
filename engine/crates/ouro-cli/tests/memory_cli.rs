@@ -268,7 +268,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
     assert_eq!(schema["properties"]["kind"]["enum"], json!(MEMORY_KINDS));
     assert_eq!(schema["properties"]["limit"]["type"], "number");
     assert_eq!(schema["properties"]["limit"]["minimum"], 1);
-    assert_eq!(schema["properties"]["limit"]["maximum"], 25);
+    assert_eq!(schema["properties"]["limit"]["maximum"], 30);
     let limit_flag = search["flags"]
         .as_array()
         .unwrap()
@@ -276,7 +276,7 @@ fn help_lists_the_three_commands_with_their_words_flags_and_ranges() {
         .find(|f| f["name"] == "--limit")
         .unwrap();
     assert_eq!(limit_flag["type"], "number");
-    assert_eq!(limit_flag["maximum"], 25);
+    assert_eq!(limit_flag["maximum"], 30);
 
     let obligations = command("obligations");
     assert_eq!(
@@ -360,7 +360,10 @@ fn memory_search_ranks_cites_and_redacts_as_recall_memory_does() {
     assert_eq!(v["target"], json!({"kind": "agent", "id": "mem-agent"}));
     let data = &v["data"];
     assert_eq!(data["query"], "coffee order");
-    assert_eq!(data["order"], "newest first");
+    assert_eq!(
+        data["order"],
+        "newest first where every word matches, then warnings and close ones"
+    );
     assert_eq!(data["db_present"], true);
     assert_eq!(data["limit"], 10);
     let hits = data["hits"].as_array().unwrap();
@@ -393,7 +396,7 @@ fn memory_search_ranks_cites_and_redacts_as_recall_memory_does() {
     assert_eq!(
         lines[0],
         format!(
-            "{} memories match `coffee order`, newest first:",
+            "{} memories match `coffee order`, newest first where every word matches, then warnings and close ones:",
             hits.len()
         )
     );
@@ -494,7 +497,7 @@ fn memory_search_refuses_missing_words_and_bad_limits_as_usage() {
         &["memory", "search", "--bundle", b],
         &["memory", "search", "   ", "--bundle", b],
         &["memory", "search", "coffee", "--limit", "0", "--bundle", b],
-        &["memory", "search", "coffee", "--limit", "26", "--bundle", b],
+        &["memory", "search", "coffee", "--limit", "31", "--bundle", b],
         &[
             "memory", "search", "coffee", "--limit", "many", "--bundle", b,
         ],
@@ -521,20 +524,20 @@ fn memory_search_refuses_missing_words_and_bad_limits_as_usage() {
         "{v}"
     );
 
-    let (_, v) = call_json(&["memory", "search", "coffee", "--limit", "26", "--bundle", b]);
+    let (_, v) = call_json(&["memory", "search", "coffee", "--limit", "31", "--bundle", b]);
     assert_eq!(v["error"]["thing"], "--limit");
     assert_eq!(
         v["error"]["problem"],
-        "`26` is not a whole number from 1 to 25"
+        "`31` is not a whole number from 1 to 30"
     );
     assert_eq!(
         v["error"]["fix"],
-        "pass a whole number from 1 to 25, e.g. `--limit 25`"
+        "pass a whole number from 1 to 30, e.g. `--limit 30`"
     );
     let (_, v) = call_json(&["memory", "search", "coffee", "--limit", "0", "--bundle", b]);
     assert_eq!(
         v["error"]["fix"],
-        "pass a whole number from 1 to 25, e.g. `--limit 1`"
+        "pass a whole number from 1 to 30, e.g. `--limit 1`"
     );
 
     // The query is words, not a flag.
@@ -569,7 +572,7 @@ fn memory_search_refuses_missing_words_and_bad_limits_as_usage() {
     ]);
     assert_eq!(
         v["error"]["problem"],
-        "`[REDACTED:anthropic]` is not a whole number from 1 to 25"
+        "`[REDACTED:anthropic]` is not a whole number from 1 to 30"
     );
     assert_one_line_refusal(
         &call(&["memory", "search", "coffee", "--limit", ANTHROPIC_KEY]),
@@ -700,7 +703,7 @@ fn obligations_lists_open_promises_by_default_and_filters_by_status_and_friend()
     assert_eq!(v["data"]["more"], true);
     let next = v["next"][0]["command"].as_str().unwrap();
     assert!(
-        next.starts_with("ouro-v2 obligations --status all --limit 25 --bundle "),
+        next.starts_with("ouro-v2 obligations --status all --limit 30 --bundle "),
         "{next}"
     );
 }

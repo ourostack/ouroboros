@@ -16,8 +16,8 @@
 
 use ouro_arc::{
     ArcStore, KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MAX_MEMORY_LIMIT, MemoryHit,
-    MemorySearchOptions, day_from_ms,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemoryHit, MemorySearchOptions,
+    day_from_ms,
 };
 use ouro_sense_host::friends::ExternalId;
 use serde_json::Value;
@@ -466,6 +466,9 @@ fn format_open_item(hit: &MemoryHit, max_chars: usize) -> String {
     )
 }
 
+/// 25 items: slugger 12-27, what a chat already read before a search's own limit rose; guess.
+const MAX_ITEMS_READ: usize = 25;
+
 /// The open items linked to this person, soonest due first, with whether there may be more than
 /// were read.
 fn open_items(
@@ -475,7 +478,7 @@ fn open_items(
 ) -> (Vec<MemoryHit>, bool) {
     let options = MemorySearchOptions {
         kinds: vec![KIND_CARES.to_string()],
-        limit: MAX_MEMORY_LIMIT,
+        limit: MAX_ITEMS_READ,
         now_ms: 0,
     };
     let keep = |hit: &MemoryHit| hit.open == Some(true) && roster.links(identity, hit);
@@ -491,7 +494,7 @@ fn open_items(
             .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let maybe_more = items.len() >= MAX_MEMORY_LIMIT;
+    let maybe_more = items.len() >= MAX_ITEMS_READ;
     (items, maybe_more)
 }
 
@@ -874,6 +877,7 @@ mod tests {
             friend_ids: Vec::new(),
             people: Vec::new(),
             newer_entry: None,
+            found_as: None,
         };
         assert_eq!(cite(&hit), "[obligation:o-1 status=waiting_for_merge]");
         let note = MemoryHit {

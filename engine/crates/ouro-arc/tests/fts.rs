@@ -173,7 +173,7 @@ fn incremental_sync_indexes_all_continuity_tables_and_bundle_files() {
             },
         )
         .unwrap();
-    assert_eq!(stem_hits.len(), 1);
+    assert_eq!(stem_hits.len(), 1, "{stem_hits:?}");
     assert_eq!(stem_hits[0].kind, KIND_DIARY);
     assert_eq!(stem_hits[0].id, "2026-12-09.md");
 
@@ -250,7 +250,7 @@ fn punctuation_safe_fallback_and_bm25_recency_ranking() {
             },
         )
         .unwrap();
-    assert_eq!(ranked.len(), 2);
+    assert_eq!(ranked.len(), 2, "{ranked:?}");
     assert_eq!(ranked[0].id, "2026-12-09.md");
     assert_eq!(ranked[1].id, "2025-01-10.md");
     assert!(ranked[0].score > ranked[1].score);
@@ -352,7 +352,8 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
     }
 
     let all = search("gatefold", 25);
-    let note = all.last().unwrap();
+    // The oldest entry comes last of those with the word, before the lines that are only close.
+    let note = all.iter().rfind(|hit| hit.found_as.is_none()).unwrap();
     assert_eq!(note.id, "friend-ari.md");
     assert_eq!(note.snippet, "- 2026-12-01: Ari named Gatefold");
     // A date filter judges the note by that line, not by the file's mtime.
@@ -425,4 +426,143 @@ fn recall_finds_a_friend_by_what_they_work_on_and_care_about() {
     store.sync_memory_index(Some(root), 3).unwrap();
     assert!(find("lighthouse").is_empty());
     assert_eq!(find("biscuit")[0].id, "bot-1");
+}
+
+/// A diary with `day`'s lines among others, and what a search of it shows, best first.
+fn recalled(day: &str, lines: &str, query: &str, also: &[&str]) -> Vec<ouro_arc::MemoryHit> {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for other in 1..=9 {
+        write(
+            root,
+            &format!("desk/_record/diary/2026-05-0{other}.md"),
+            "Bought 14 eggs.\nWatered the beans.\nThe bus was late again, so the shop had shut.\nTomas rang about the van.\nSwept the yard.\n",
+        );
+    }
+    write(root, &format!("desk/_record/diary/{day}.md"), lines);
+    let now_ms = 1_781_006_400_000; // 2026-06-09T12:00:00Z
+    let store = ArcStore::open_bundle(root).unwrap();
+    store.sync_memory_index(Some(root), now_ms).unwrap();
+    let options = MemorySearchOptions {
+        kinds: Vec::new(),
+        limit: 3,
+        now_ms,
+    };
+    let also: Vec<String> = also.iter().map(|word| word.to_string()).collect();
+    store
+        .recall_memory_worded(Some(query), &also, &options, &|_| true)
+        .unwrap()
+}
+
+#[test]
+fn a_date_written_another_way_is_found() {
+    for (day, line, query) in [
+        ("2026-06-02", "Pip's exam is on the 14th.", "14 June"),
+        ("2026-06-02", "Exam moved to 14/06, same hall.", "June 14"),
+        ("2026-06-08", "The exam is on Sunday.", "14 June"),
+        ("2026-06-08", "On Sunday Pip fell.", "7 June"),
+        ("2026-06-02", "El examen es el 14 de junio.", "14 June"),
+        ("2026-06-02", "המבחן ב-14 ביוני.", "14 June"),
+    ] {
+        let hits = recalled(day, &format!("Mended the gate.\n{line}\n"), query, &[]);
+        assert!(hits[0].snippet.ends_with(line), "{query}: {hits:?}");
+        assert_eq!(hits[0].found_as, Some(ouro_arc::FoundAs::Close));
+    }
+}
+
+#[test]
+fn a_line_that_says_him_is_found_by_the_name() {
+    let lines = "Oren came by the workshop.\nBringing him the spare key on Friday.\n";
+    for query in ["Oren key", "Oren"] {
+        let hits = recalled("2026-06-02", lines, query, &[]);
+        let together = "Oren came by the workshop. / Bringing him the spare key on Friday.";
+        assert!(
+            hits.iter().any(|h| h.snippet == together),
+            "{query}: {hits:?}"
+        );
+    }
+}
+
+#[test]
+fn a_warning_about_somebody_comes_with_them() {
+    let lines = "Oren wants his birthday lunch at noon.\nOren booked lunch for six.\nOren paid for lunch.\nOren is allergic to walnuts.\nOren's lunch is in the garden.\n";
+    let hits = recalled("2026-06-02", lines, "Oren lunch", &[]);
+    let warning = hits.iter().find(|hit| hit.snippet.contains("walnuts"));
+    assert_eq!(warning.unwrap().found_as, Some(ouro_arc::FoundAs::Warning));
+}
+
+#[test]
+fn a_long_warning_shows_what_it_warns_of() {
+    let line = format!(
+        "Oren lunch: {} He is allergic to walnuts.\n",
+        "soup, bread, ".repeat(60)
+    );
+    let hits = recalled("2026-06-02", &line, "Oren lunch", &[]);
+    assert!(hits[0].snippet.contains("allergic to walnuts"), "{hits:?}");
+}
+
+#[test]
+fn an_ordinary_line_is_no_warning() {
+    let lines =
+        "Marta trae la cena.\nEl perro tiene miedo a los truenos.\nMarta canta en el coro.\n";
+    let hits = recalled("2026-06-02", lines, "Marta", &[]);
+    let warning = |hit: &ouro_arc::MemoryHit| hit.found_as == Some(ouro_arc::FoundAs::Warning);
+    assert!(!hits.iter().any(warning), "{hits:?}");
+}
+
+#[test]
+fn every_line_that_has_the_words_can_be_shown() {
+    let lines = "Boiler fixed by Tomas, two hundred.\nBoiler man left his hat.\n";
+    let hits = recalled("2026-06-02", lines, "boiler fixed", &[]);
+    assert!(
+        hits.iter().any(|h| h.snippet.contains("two hundred")),
+        "{hits:?}"
+    );
+    let stemmed = recalled(
+        "2026-06-02",
+        "Oren connected the pump.\n",
+        "connection",
+        &[],
+    );
+    assert!(stemmed[0].snippet.contains("connected the pump"));
+}
+
+#[test]
+fn a_warning_in_spanish_or_hebrew_comes_with_them_too() {
+    for (lines, query, warning) in [
+        (
+            "Marta trae la cena.\nMarta es alérgica al marisco.\n",
+            "Marta cena",
+            "marisco",
+        ),
+        (
+            "דנה מביאה ארוחת ערב.\nדנה אלרגית לבוטנים.\n",
+            "דנה ארוחת",
+            "לבוטנים",
+        ),
+    ] {
+        let hits = recalled("2026-06-02", lines, query, &[]);
+        let found = hits.iter().find(|hit| hit.snippet.contains(warning));
+        assert_eq!(found.unwrap().found_as, Some(ouro_arc::FoundAs::Warning));
+    }
+}
+
+#[test]
+fn words_offered_beside_the_query_find_what_was_written_in_others() {
+    let lines = "Mended the gate.\nHer inhaler lives in the blue rucksack.\n";
+    let found = |also: &[&str]| {
+        recalled("2026-06-02", lines, "Noa asthma", also)
+            .iter()
+            .any(|hit| hit.snippet.contains("inhaler"))
+    };
+    assert!(!found(&[]));
+    assert!(found(&["puffer", "inhaler"]));
+}
+
+#[test]
+fn the_same_words_still_find_what_they_found() {
+    let lines = "Oren's boiler is fixed.\nOren is allergic to walnuts.\n";
+    let hits = recalled("2026-06-02", lines, "boiler fixed", &["heating", "yard"]);
+    assert!(hits[0].snippet.ends_with("Oren's boiler is fixed."));
+    assert_eq!(hits[0].found_as, None);
 }

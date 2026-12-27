@@ -634,6 +634,14 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
             .contains("kayak"),
         "{by_words}"
     );
+    assert!(by_words["searched"].as_str().unwrap().contains("`also`"));
+    let other_words = h.ok(
+        "recall_memory",
+        json!({"query": "paddling", "also": ["canoe", "kayak"], "friend": "Jordan"}),
+    );
+    assert_eq!(hit_cites(&other_words), vec![kayak.clone()]);
+    assert_eq!(other_words["hits"][0]["found_as"], "close");
+    assert_eq!(other_words["searched"], Value::Null);
     let this_month = h.ok(
         "recall_memory",
         json!({"friend": "Jordan", "kinds": ["episodes", ""], "since": "2026-11-20"}),
