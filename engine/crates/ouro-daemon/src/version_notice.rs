@@ -193,18 +193,45 @@ fn notice(previous: &str, current: &str, log: Changelog) -> String {
         })
         .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0));
-    // #3742 (2026-12-25) asks for a few lines. Two gists plus the versions is our
-    // estimate of what fits without crowding out the request.
-    for line in entries
+    // Every release crossed has its first change told before any has its second.
+    let mut changes: Vec<_> = entries
         .into_iter()
-        .flat_map(|(_, changes)| changes)
-        .map(|change| gist(&change))
-        .filter(|line| !line.is_empty())
-        .take(2)
-    {
+        .flat_map(|(_, changes)| {
+            changes
+                .iter()
+                .map(|change| short(change))
+                .filter(|line| !line.is_empty())
+                .enumerate()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    changes.sort_by_key(|(place, _)| *place);
+    // 4 lines: the delivery agent for #3974, 2026-12-27, an estimate of the "few lines" #3742 asks for.
+    const TOLD: usize = 4;
+    let more = changes.len().saturating_sub(TOLD);
+    for (_, line) in changes.iter().take(TOLD) {
         push_line(&mut text, &format!("- {line}"));
     }
+    if more > 0 {
+        push_line(&mut text, &format!("- And {more} more."));
+    }
     text
+}
+
+/// The change on one line, ending at a sentence when it has to be cut.
+fn short(change: &str) -> String {
+    // 240 characters: the delivery agent for #3974, 2026-12-27, an estimate: a sentence or two.
+    const LONGEST: usize = 240;
+    let line = change.split_whitespace().collect::<Vec<_>>().join(" ");
+    let Some((end, _)) = line.char_indices().nth(LONGEST) else {
+        return line;
+    };
+    let start = &line[..end];
+    if let Some(stop) = start.rfind(". ") {
+        return start[..=stop].into();
+    }
+    let word = start.rfind(' ').unwrap_or(end);
+    format!("{} …", &start[..word])
 }
 
 #[cfg(test)]
@@ -252,5 +279,31 @@ mod tests {
             notice("0.1.0-alpha.1814", "v2-alpha.75", log()),
             "Ouroboros changed from 0.1.0-alpha.1814 to v2-alpha.75."
         );
+    }
+
+    #[test]
+    fn each_release_crossed_is_heard_from_before_one_is_heard_twice() {
+        let log = serde_json::from_str(
+            r#"{"versions":[
+            {"version":"v2-2.0.4","changes":["Four a.","Four b.","Four c."]},
+            {"version":"v2-2.0.3","changes":[]},
+            {"version":"v2-2.0.2","changes":["Two a.","Two b."]},
+            {"version":"v2-2.0.1","changes":["One a."]}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            notice("v2-2.0.0", "v2-2.0.4", log),
+            "Ouroboros updated from v2-2.0.0 to v2-2.0.4.\n- Four a.\n- Two a.\n- One a.\n- Four b.\n- And 2 more."
+        );
+    }
+
+    #[test]
+    fn a_long_change_ends_at_a_sentence() {
+        let first = format!("{}.", "word ".repeat(30).trim_end());
+        assert_eq!(short(&format!("{first} {first}")), first);
+        // Characters of several bytes, and no sentence to end at.
+        let cut = short(&"été ".repeat(100));
+        assert_eq!(cut, format!("{} …", "été ".repeat(60).trim_end()));
     }
 }
