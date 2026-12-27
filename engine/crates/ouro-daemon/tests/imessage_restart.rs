@@ -805,6 +805,7 @@ fn next_turn(daemon: &Daemon, id: &str) -> Vec<Message> {
 
 fn live_send(
     view: Option<History>,
+    stop_at: usize,
     check: impl FnOnce(&Daemon, &Mutex<History>, bool, &str, Value),
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -832,7 +833,7 @@ fn live_send(
             Err(std::sync::mpsc::TryRecvError::Empty)
         ) {
             if let Some(req) = server.recv_timeout(POLL).unwrap()
-                && let Some(held) = chat.answer(req, Send::File, &replies.lock().unwrap(), 2)
+                && let Some(held) = chat.answer(req, Send::File, &replies.lock().unwrap(), stop_at)
             {
                 if late {
                     // Both posts are already in the chat. Hold the answer past the host's 15 s wait.
@@ -859,12 +860,16 @@ fn live_send(
     host.shutdown();
     stop.send(()).unwrap();
     let chat = receiver.join().unwrap();
-    assert_eq!(chat.posts.len(), 2, "a receipt check posted again");
+    assert_eq!(chat.posts.len(), stop_at, "a receipt check posted again");
     assert!(chat.posts[0] == bytes);
-    assert_eq!(chat.posts[1], "Map attached.");
+    if stop_at == 2 {
+        assert_eq!(chat.posts[1], "Map attached.");
+    }
     assert_eq!(chat.uploads.len(), 1);
     eprintln!(
-        "uploads: 1; captions: 1; history checks after post: {:?}",
+        "uploads: {}; captions: {}; history checks after post: {:?}",
+        chat.uploads.len(),
+        chat.posts.len() - chat.uploads.len(),
         chat.reads_after
     );
 }
@@ -890,7 +895,7 @@ fn peek(daemon: &Daemon, id: &str) -> Value {
 
 #[test]
 fn a_late_imessage_receipt_is_not_a_failed_send() {
-    live_send(None, |daemon, _, error, result, _| {
+    live_send(None, 2, |daemon, _, error, result, _| {
         assert!(
             !error,
             "both parts arrived once but the caller heard: {result}"
@@ -913,13 +918,35 @@ fn a_late_imessage_receipt_is_not_a_failed_send() {
 }
 
 #[test]
+fn an_imessage_receipt_check_can_find_the_file_but_must_not_send_its_caption() {
+    live_send(
+        Some(History::MissingLast),
+        1,
+        |daemon, view, error, result, _| {
+            assert!(error && result.contains("unconfirmed"), "{result}");
+            *view.lock().unwrap() = History::Actual;
+            let found = peek(daemon, "found-file");
+            assert_eq!(found["kind"], "unconfirmed");
+            let evidence = found["text"].as_str().unwrap();
+            assert!(
+                evidence.contains("Accepted: file 1") && evidence.contains("text 1"),
+                "{found}"
+            );
+            let context = next_turn(daemon, "after-upload");
+            assert!(context.last().unwrap().text().contains("Accepted: file 1"));
+            eprintln!("partial receipt: {found}");
+        },
+    );
+}
+
+#[test]
 fn incomplete_or_ambiguous_imessage_evidence_can_be_settled_without_posting() {
     for missing in [
         History::MissingLast,
         History::TwoMatches,
         History::Pagination(json!({"total": 3})),
     ] {
-        live_send(Some(missing), |daemon, view, error, result, input| {
+        live_send(Some(missing), 2, |daemon, view, error, result, input| {
             assert!(
                 error
                     && result.contains("unconfirmed")
