@@ -418,7 +418,8 @@ fn ask(
     ctx: &ToolContext,
 ) -> Result<Value, String> {
     let question = text(input, "ask").ok_or("`ask` is the question, in words they can answer")?;
-    let outside = "`ask` is for a job that was handed off, from inside it. Here, ask the person.";
+    let outside =
+        "`ask` works only inside a job that was handed off. Here, put the question in your reply.";
     let id = job_in(&ctx.session_id).ok_or(outside)?;
     of(store, id).ok_or(outside)?;
     update(store, id, |job, _| {
