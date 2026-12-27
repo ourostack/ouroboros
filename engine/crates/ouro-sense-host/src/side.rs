@@ -2,10 +2,10 @@
 //! minute.
 //!
 //! While a turn runs, the host keeps the messages nothing has answered yet ([`Unheard`]). When
-//! nothing has reached the chat [`ANSWER_AFTER_MS`] after the last of them, one ordinary turn
-//! runs beside the busy one, in the session `<chat>#side`. It is told what they wrote, what the
+//! nothing has reached their thread or the main chat [`ANSWER_AFTER_MS`] after the last message
+//! there, one ordinary turn runs beside the busy one. It is told what they wrote, what the
 //! busy turn was asked and how long that has run, and its words go straight out, into the chat's
-//! history and to the busy turn. There is one per chat, only where people type.
+//! history and to the busy turn. There is one per reply destination, only where people type.
 //!
 //! Work is never started twice: whoever read a message first does what it asks. What the busy
 //! turn has read stays its own, and the side turn can only look things up and say how it stands.
@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
-use ouro_core::waiting::BESIDE;
+use ouro_core::waiting::beside_session;
 
 /// How long nothing may reach the chat after a message.
 // 30 s: this lane 12-27, ouroboros#3756's minute less the 16 s a slow reply took there, A_MOMENT_MS and 2 s to start; measured
@@ -59,11 +59,6 @@ pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
 }
 
-/// The session a chat's side turns run in.
-pub(super) fn session(ck: &str) -> String {
-    format!("{ck}{BESIDE}")
-}
-
 /// The note on a message a side turn hands back: what it `wrote` and what it `did`. Only the note
 /// itself ends in [`HANDED_BACK`]'s words, so whoever cuts it out finds all of it.
 fn back_note(wrote: &str, did: &str) -> String {
@@ -82,8 +77,8 @@ fn back_note(wrote: &str, did: &str) -> String {
 /// What a chat's turn owes a word.
 #[derive(Default)]
 pub(super) struct Unheard {
-    /// The messages nothing has reached the chat since, with when each came, oldest first.
-    pub(super) waiting: Vec<(u64, Job)>,
+    /// Oldest first in each thread. `None` is the main chat.
+    waiting: HashMap<Option<String>, Vec<(u64, Job)>>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -91,25 +86,77 @@ pub(super) struct Unheard {
 }
 
 impl Unheard {
-    /// Something reached the chat at `at`.
-    fn heard(&mut self, at: u64) {
-        self.waiting.retain(|(came, _)| *came > at);
+    pub(super) fn owe(&mut self, job: Job, now: u64) {
+        self.waiting
+            .entry(reply_target(&job.params))
+            .or_default()
+            .push((now, job));
     }
 
-    fn due(&self) -> Option<u64> {
-        let ((first, _), (last, _)) = (self.waiting.first()?, self.waiting.last()?);
+    pub(super) fn retain(&mut self, still: impl Fn(&Job) -> bool) {
+        self.waiting.retain(|_, waiting| {
+            waiting.retain(|(_, job)| still(job));
+            !waiting.is_empty()
+        });
+    }
+
+    fn heard(&mut self, thread: &Option<String>, at: u64) {
+        if let Some(waiting) = self.waiting.get_mut(thread) {
+            waiting.retain(|(came, _)| *came > at);
+            if waiting.is_empty() {
+                self.waiting.remove(thread);
+            }
+        }
+    }
+
+    fn due(&self, waiting: &[(u64, Job)]) -> Option<u64> {
+        let ((first, _), (last, _)) = (waiting.first()?, waiting.last()?);
         let said_all = (last + ANSWER_AFTER_MS).min(first + ONE_THOUGHT_MS);
         let more = if self.writing { A_MOMENT_MS } else { 0 };
         Some((said_all + more).max(self.held_ms + A_MOMENT_MS))
     }
 }
 
+/// Snapshot for checking deliveries without holding the conversation lock. A reply can name
+/// the thread root or any message in it. Only a send with no reply target reaches the main chat.
+struct Due {
+    thread: Option<String>,
+    first_key: String,
+    since_ms: u64,
+    transport: String,
+    conversation: String,
+    targets: String,
+}
+
+impl Due {
+    fn new(thread: &Option<String>, waiting: &[(u64, Job)]) -> Self {
+        let (since_ms, first) = &waiting[0];
+        let mut targets = vec![thread.clone()];
+        if thread.is_some() {
+            targets.extend(waiting.iter().filter_map(|(_, job)| {
+                job.params
+                    .transport_meta
+                    .get("message_id")
+                    .and_then(id_text)
+                    .map(Some)
+            }));
+        }
+        Self {
+            thread: thread.clone(),
+            first_key: first.key.clone(),
+            since_ms: *since_ms,
+            transport: first.params.transport.clone(),
+            conversation: first.params.conversation_id.clone(),
+            targets: json!(targets).to_string(),
+        }
+    }
+}
+
 /// What a side turn is started with.
 struct Errand {
-    /// The messages it answers, all from one person.
+    /// The messages it answers, all from one person in one place.
     jobs: Vec<Job>,
-    /// When the first came.
-    since_ms: u64,
+    due: Due,
     /// How many of them, from the first, the busy turn hadn't read, so they are marked as taken.
     taken: usize,
     /// The busy turn's session, and what it runs on.
@@ -117,7 +164,7 @@ struct Errand {
     /// How long it has run, and how long since anything in it moved.
     ran_ms: u64,
     still_ms: u64,
-    /// The message it opened with, when that isn't one of `jobs`.
+    /// What the busy turn opened with, if it was in this place and isn't one of `jobs`.
     asked: Option<String>,
 }
 
@@ -169,28 +216,39 @@ impl Conv {
         words.is_some_and(|(was, now)| token.reword(&was, &now))
     }
 
-    /// The errand the oldest unanswered message starts, with every other its sender left.
-    fn errand(&mut self, ck: &str, now_ms: u64) -> Option<Errand> {
-        let (since_ms, first) = self.unheard.waiting.first()?.clone();
+    /// Recheck the clock and the opening message after looking up receipts.
+    fn errand(&mut self, ck: &str, now_ms: u64, due: Due) -> Option<Errand> {
+        let waiting = self.unheard.waiting.get(&due.thread)?;
+        let (_, first) = waiting.first()?;
+        if first.key != due.first_key || self.unheard.due(waiting)? > now_ms {
+            return None;
+        }
+        let first = first.clone();
         let theirs = session_of(ck, &first.params);
-        let (jobs, others) = std::mem::take(&mut self.unheard.waiting)
+        let (jobs, others) = self
+            .unheard
+            .waiting
+            .remove(&due.thread)?
             .into_iter()
             .partition::<Vec<_>, _>(|(_, job)| {
                 job.sense_id == first.sense_id
                     && job.params.sender_external_id == first.params.sender_external_id
                     && session_of(ck, &job.params) == theirs
             });
-        self.unheard.waiting = others;
+        if !others.is_empty() {
+            self.unheard.waiting.insert(due.thread.clone(), others);
+        }
         let jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
         let taken = jobs.iter().take_while(|job| self.take(&job.key)).count();
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
-        let asked = (jobs.iter().all(|job| job.key != opening.key))
-            .then(|| opening.said())
-            .flatten();
+        let asked = (reply_target(&opening.params) == due.thread
+            && jobs.iter().all(|job| job.key != opening.key))
+        .then(|| opening.said())
+        .flatten();
         Some(Errand {
             jobs,
-            since_ms,
+            due,
             taken,
             chat: busy.session_id,
             ran_ms: now_ms.saturating_sub(busy.started_ms),
@@ -277,18 +335,24 @@ impl Host {
         self.on_conv(&ck, |conv| {
             conv.unheard.writing = writing;
             if shows {
-                conv.unheard.heard(now);
+                // Display-only streams have no in_reply_to (Host::outbound_params).
+                conv.unheard.heard(&None, now);
             }
         });
     }
 
-    /// A turn that rested because it is listening leaves everyone who wrote meanwhile to it.
-    pub(super) fn rested(&self, ck: &str, key: &str) {
-        let rest = self.inner.store.get_side_effect(&format!("rest:{key}"));
+    /// Listening in one place says nothing about a question waiting in another.
+    pub(super) fn rested(&self, ck: &str, job: &Job) {
+        let rest = self
+            .inner
+            .store
+            .get_side_effect(&format!("rest:{}", job.key));
         let receipt = rest.ok().flatten().and_then(|rest| rest.receipt);
         let reason = receipt.as_ref().and_then(|r| r["reason"].as_str());
         if reason.is_some_and(|reason| reason.to_lowercase().contains("listening")) {
-            self.on_conv(ck, |conv| conv.unheard.waiting.clear());
+            self.on_conv(ck, |conv| {
+                conv.unheard.waiting.remove(&reply_target(&job.params))
+            });
         }
     }
 
@@ -303,46 +367,71 @@ impl Host {
         let _ = self.steer_active_turn(&transport, conversation_id, &words);
     }
 
-    /// Whether anything reached the chat of `p` since `since_ms`, and when it last did.
-    fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<u64> {
-        let sent = self.inner.store.last_sent(&p.conversation_id, since_ms);
-        sent.ok().flatten()
+    /// When something last reached this destination, not just somewhere in its conversation.
+    fn reached(&self, due: &Due, since_ms: u64) -> Option<u64> {
+        let sql = "SELECT json_object('at', max(j.resolved_at_ms)) FROM side_effect_journal j
+                   JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                   WHERE j.action = ?1 AND j.attempted_at_ms >= CAST(?2 AS INTEGER)
+                   AND j.receipt IS NOT NULL AND json_extract(p.payload, '$.transport') = ?3
+                   AND json_extract(p.payload, '$.conversation_id') = ?4
+                   AND EXISTS (SELECT 1 FROM json_each(?5)
+                               WHERE value IS json_extract(p.payload, '$.in_reply_to'))";
+        let bind = [
+            method::OUTBOUND,
+            &since_ms.to_string(),
+            &due.transport,
+            &due.conversation,
+            &due.targets,
+        ];
+        self.recall_payload(sql, &bind)?["at"].as_u64()
     }
 
     fn look_beside(&self, ck: &str) {
-        let (now, key) = (self.now(), session(ck));
-        if self.inner.closed.load(Ordering::SeqCst) || lock(&self.inner.active_keys).contains(&key)
-        {
+        if self.inner.closed.load(Ordering::SeqCst) {
             return;
         }
+        let now = self.now();
         let due = self.on_conv(ck, |conv| {
             let mailbox = conv.turn.mailbox.as_ref();
             if mailbox.is_some_and(|m| m.token.waits()) {
                 conv.unheard.held_ms = now;
             }
-            conv.unheard.due().filter(|due| *due <= now)?;
-            let (came, job) = conv.unheard.waiting.first()?;
-            Some((*came, job.params.clone()))
+            let unheard = &conv.unheard;
+            unheard
+                .waiting
+                .iter()
+                .filter(|(_, waiting)| unheard.due(waiting).is_some_and(|at| at <= now))
+                .map(|(thread, waiting)| Due::new(thread, waiting))
+                .collect::<Vec<_>>()
         });
-        let Some((came, params)) = due.flatten() else {
-            return;
-        };
-        if let Some(at) = self.reached(&params, came) {
-            self.on_conv(ck, |conv| conv.unheard.heard(at));
-            return;
+        for due in due.unwrap_or_default() {
+            self.start_beside(ck, now, due);
         }
+    }
+
+    fn start_beside(&self, ck: &str, now: u64, due: Due) {
+        let key = beside_session(ck, due.thread.as_deref());
         if !lock(&self.inner.active_keys).insert(key.clone()) {
             return;
         }
+        let reached = self.reached(&due, due.since_ms);
+        let errand = self.on_conv(ck, |conv| {
+            if let Some(at) = reached {
+                conv.unheard.heard(&due.thread, at);
+                return None;
+            }
+            conv.errand(ck, now, due)
+        });
+        let Some(errand) = errand.flatten() else {
+            lock(&self.inner.active_keys).remove(&key);
+            return;
+        };
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
-        let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
-        errand.iter().for_each(|errand| self.keep_back(errand));
+        self.keep_back(&errand);
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
-            if let Some(errand) = errand {
-                let ended = ouro_core::panics::catch(|| host.run_beside(&key, &errand));
-                host.end_beside(&ck, &errand, ended.unwrap_or("panicked"));
-            }
+            let ended = ouro_core::panics::catch(|| host.run_beside(&key, &errand));
+            host.end_beside(&ck, &errand, ended.unwrap_or("panicked"));
             host.release(&key);
         });
     }
@@ -364,7 +453,12 @@ impl Host {
         let pictures = pictures.filter_map(|file| file.picture.as_ref());
         let ck = conv_key(&p.transport, &p.conversation_id);
         let last = errand.jobs.last().unwrap_or(first);
-        let to = self.reply_to(last, &session_of(&ck, p));
+        let Some(mut to) = self.reply_to(last, &session_of(&ck, p)) else {
+            return "no address";
+        };
+        if to.in_reply_to.is_none() {
+            to.in_reply_to.clone_from(&errand.due.thread);
+        }
         let request = TurnRequest {
             session_id: side.to_string(),
             text: self.side_brief(errand),
@@ -373,7 +467,7 @@ impl Host {
             cancel: CancelToken::new(),
             media: pictures.map(|(staged, _)| staged.clone()).collect(),
             group: self.group_of(first),
-            reply_to: to.clone(),
+            reply_to: Some(to.clone()),
             clean_context: true,
             inbound_key: Some(errand.key()),
         };
@@ -388,13 +482,13 @@ impl Host {
             _ => return "failed",
         };
         // The busy turn had these too, and has spoken: a second answer would only repeat it.
-        if !errand.takes() && self.reached(p, began).is_some() {
+        if !errand.takes() && self.reached(&errand.due, began).is_some() {
             return "overtaken";
         }
         let handed = Handed {
             from: side,
             text: &text,
-            in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
+            in_reply_to: to.in_reply_to.as_deref(),
             key: &errand.key(),
         };
         let runner = &self.inner.runner;
@@ -477,8 +571,18 @@ impl Host {
 
     /// What a turn is told of a message of `p`'s chat that the side turn `key` took.
     pub(super) fn handed_back(&self, p: &InboundParams, key: &str) -> String {
-        let side = session(&conv_key(&p.transport, &p.conversation_id));
-        let did = match self.inner.runner.did_beside(&side, key) {
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let thread = reply_target(p);
+        let side = beside_session(&ck, thread.as_deref());
+        let mut calls = self.inner.runner.did_beside(&side, key);
+        if calls.is_none() && thread.is_some() {
+            // A hand-back journaled before thread-specific side sessions.
+            calls = self
+                .inner
+                .runner
+                .did_beside(&beside_session(&ck, None), key);
+        }
+        let did = match calls {
             Some(calls) if calls.is_empty() => "It called no tools.".to_string(),
             Some(calls) => format!(
                 "It made these calls, which may have taken effect, so check before you do any of \
@@ -496,8 +600,10 @@ impl Host {
     fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
         let (now, p) = (self.now(), &errand.jobs[0].params);
         self.on_conv(ck, |conv| {
-            for (came, _) in &mut conv.unheard.waiting {
-                *came = (*came).max(now + 1);
+            if let Some(waiting) = conv.unheard.waiting.get_mut(&errand.due.thread) {
+                for (came, _) in waiting {
+                    *came = (*came).max(now + 1);
+                }
             }
         });
         let side = errand.key();
@@ -522,7 +628,7 @@ impl Host {
                 ("messages", json!(errand.jobs.len())),
                 ("took", json!(errand.takes())),
                 ("ended", json!(ended)),
-                ("waited_ms", json!(now.saturating_sub(errand.since_ms))),
+                ("waited_ms", json!(now.saturating_sub(errand.due.since_ms))),
             ],
         );
     }
