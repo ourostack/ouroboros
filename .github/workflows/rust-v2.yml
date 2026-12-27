@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with: { fetch-depth: 0 }
-      - run: git checkout ee1e152eca58fe506053d3abaddc2193b9cad503 -- crates/ouro-arc crates/ouro-daemon/src crates/ouro-sense-host/src
+      - run: git checkout HEAD~3 -- crates/ouro-arc crates/ouro-daemon/src crates/ouro-sense-host/src
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache/restore@v4
         with:
@@ -51,7 +51,7 @@ jobs:
         run: cargo test -p ouro-daemon --locked --test ouro-daemon -- copies::a_teams
       - name: The host's new tests against the first version
         if: always()
-        run: cargo test -p ouro-sense-host --locked -- relay::
+        run: cargo test -p ouro-sense-host --locked relay
   fixed:
     runs-on: ubuntu-latest
     timeout-minutes: 45
