@@ -314,8 +314,14 @@ const CUT: &str = "Older messages left this chat's context.";
 fn cut_notice(request: &ModelRequest) -> &str {
     let messages = &request.messages;
     assert_eq!(unmarked(messages).matches(CUT).count(), 1);
-    let context = turn_context_of(messages.last().unwrap()).expect("current turn evidence");
-    let line = context.lines().find(|line| line.starts_with(CUT)).unwrap();
+    // The harness's own block: the turn's evidence, or one after a later step's tool results.
+    let line = (messages.last().unwrap().content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } if text.starts_with("<turn_context ") => Some(text),
+            _ => None,
+        })
+        .find_map(|text| text.lines().find(|line| line.starts_with(CUT)))
+        .expect("the notice in the last message's turn context");
     eprintln!("Model request ({} messages): {line}", messages.len());
     line
 }
@@ -834,6 +840,48 @@ fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
         1
     );
     assert!(!unmarked(&saved_history(&root, "ledger")).contains(CUT));
+}
+
+#[test]
+fn a_later_cut_no_model_answered_reaches_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
+    earlier[8] = attach_turn_context(
+        &Message::user_text("Next batch"),
+        "time_utc: 2025-12-31T12:00:00Z",
+    );
+    seed_history(&root, "ledger", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+    let model = Scripted::new(|n, _| match n {
+        0 | 2 => Err(overflow()),
+        1 => tool_call("check", "fetch_report", Usage::default()),
+        // Its thinking used up the output limit, so nothing of the reply is kept.
+        3 => stream(vec![Ok(ModelEvent::Stop(StopReason::MaxTokens))]),
+        4 => Err(ModelError::Unavailable("synthetic outage".into())),
+        _ => reply("Checked.", Usage::default()),
+    });
+    d.run_turn_unjournaled(
+        &turn("ledger", "Check again.", "k1"),
+        model.as_ref(),
+        CancelToken::new(),
+    )
+    .unwrap_err();
+    for key in ["k2", "k3"] {
+        let report = d
+            .run_turn(&turn("ledger", "Any news?", key), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.trimmed_messages, 0);
+    }
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 7);
+    let both = format!("{CUT} Known turn times: 2025-12-31T09:00:00Z to 2025-12-31T12:00:00Z.");
+    for call in &calls[3..6] {
+        assert_eq!(cut_notice(call), both);
+    }
+    assert!(!unmarked(&calls[6].messages).contains(CUT));
 }
 
 #[test]
