@@ -3026,7 +3026,7 @@ impl Host {
             && self
                 .recent_sends(
                     &format!(
-                        "j.status = 'unknown' AND instr(j.idempotency_key, {}) = 1",
+                        "j.status IN ('unknown', 'receipt') AND instr(j.idempotency_key, {}) = 1",
                         sql_text(&format!("tool:send_message:{ck}:"))
                     ),
                     "imessage",
@@ -5703,8 +5703,15 @@ impl Host {
                         _ => e.to_string(),
                     };
                     let detail = failure_detail(&self.inner.config.redactor, &why);
+                    let partial = e.partial().is_some();
+                    let warning = if partial {
+                        ""
+                    } else {
+                        " It may already have arrived."
+                    };
                     let message = format!(
-                        "iMessage delivery unconfirmed: {detail}. Some or all may already have arrived. Use peek_session for this chat. {CHECK_IMESSAGE}"
+                        "iMessage delivery unconfirmed: {}.{warning} Do not resend. Check this chat with peek_session.",
+                        detail.trim_end_matches('.')
                     );
                     self.emit(
                         "outbound_uncertain",
@@ -5715,7 +5722,8 @@ impl Host {
                             ("error", json!(detail)),
                         ],
                     );
-                    if let Err(error) = store.unconfirmed_send(idempotency_key, &detail, self.now())
+                    if let Err(error) =
+                        store.unconfirmed_send(idempotency_key, &detail, partial, self.now())
                     {
                         self.alert(
                             "outbound_uncertainty_not_saved",
@@ -5804,7 +5812,7 @@ impl Host {
                     if let Some(partial) = error.partial() {
                         let detail = failure_detail(&self.inner.config.redactor, partial);
                         if !send.text.starts_with(&detail) {
-                            store.unconfirmed_send(key, &detail, self.now())?;
+                            store.unconfirmed_send(key, &detail, true, self.now())?;
                             changed = true;
                         }
                     }

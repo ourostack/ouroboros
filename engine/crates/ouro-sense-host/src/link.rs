@@ -228,12 +228,20 @@ impl SenseLink {
         if let Ok(late) = rx.try_recv() {
             original = receipt(late);
         }
-        match (original, checked) {
-            (Ok(a), Ok(b)) if a != b => Err(LinkError::Rejected(RpcError::new(
+        let conflict = match (&original, &checked) {
+            (Ok(a), Ok(b)) => a != b,
+            (Ok(_), Err(e)) | (Err(e), Ok(_)) => e.imessage_refused(),
+            _ => false,
+        };
+        if conflict {
+            return Err(LinkError::Rejected(RpcError::new(
                 code::UNCONFIRMED,
                 "conflicting iMessage receipts",
-            ))),
+            )));
+        }
+        match (original, checked) {
             (Ok(v), _) | (_, Ok(v)) => Ok(v),
+            (Err(_), Err(check)) if check.imessage_refused() => Err(check),
             (Err(first), Err(check)) if first.partial().is_none() && check.partial().is_some() => {
                 Err(check)
             }
@@ -338,5 +346,40 @@ impl SenseLink {
             (self.closer)();
         }
         lock(&self.pending).clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_imessage_caption_and_file_need_two_distinct_permanent_ids() -> serde_json::Result<()> {
+        let send = serde_json::from_value(json!({
+            "nonce":"test", "seq":1, "idempotency_key":"send", "transport":"imessage",
+            "conversation_id":"test", "kind":"message", "text":"Map attached.",
+            "attachments":[{"handle":"map","mime":"text/plain","bytes":1}]
+        }))?;
+        let check = |others: Value| {
+            checked_receipt(
+                &send,
+                json!({
+                    "external_message_id":"caption", "delivered_at":1, "other_message_ids":others
+                }),
+            )
+        };
+        for ids in [
+            json!([]),
+            json!(["caption"]),
+            json!(["ouro:temp"]),
+            json!([" "]),
+        ] {
+            assert!(
+                matches!(check(ids), Err(LinkError::Rejected(e)) if e.code == code::UNCONFIRMED)
+            );
+        }
+        assert!(check(json!(["file"])).is_ok());
+        Ok(())
     }
 }

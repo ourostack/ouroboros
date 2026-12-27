@@ -1466,8 +1466,14 @@ impl ArcStore {
 
     /// Keep the reason beside the attempt, never in `receipt`: even a partial
     /// success there would count as proof of the whole send throughout the host.
-    pub fn unconfirmed_send(&self, key: &str, detail: &str, now_ms: u64) -> Result<()> {
-        self.quarantine_attempt(key, None, now_ms, Some(detail))
+    pub fn unconfirmed_send(
+        &self,
+        key: &str,
+        detail: &str,
+        partial: bool,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.quarantine_attempt(key, None, now_ms, Some((detail, partial)))
             .map(|_| ())
     }
 
@@ -1482,7 +1488,7 @@ impl ArcStore {
         key: &str,
         attempt: Option<u32>,
         now_ms: u64,
-        detail: Option<&str>,
+        detail: Option<(&str, bool)>,
     ) -> Result<bool> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
@@ -1491,11 +1497,13 @@ impl ArcStore {
             {
                 return Ok(false);
             }
-            if let Some(detail) = detail {
+            if let Some((detail, partial)) = detail {
+                // A later lookup can discover accepted parts, but an absent
+                // reservation must not erase a known refusal of the next part.
                 tx.conn().execute(
-                    "INSERT INTO runtime_blobs(key,body) VALUES ('send-check:' || ?1,json_quote(?2)) \
-                     ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE body<>excluded.body",
-                    params![key, detail],
+                    "INSERT INTO runtime_blobs(key,body) VALUES ('send-check:' || ?1,json_object('detail',?2,'partial',?3)) \
+                     ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE ?3 AND NOT json_extract(body,'$.partial')",
+                    params![key, detail, partial],
                 )?;
             }
             match rec.status {
