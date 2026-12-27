@@ -1934,8 +1934,8 @@ impl TurnGuard {
 /// The model a conversation turn's loop calls. When the provider rejects a step as too long for
 /// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
 /// output), it trims what came before the turn as if the session measured twice the window, old
-/// tool output first and then the oldest messages, and sends the step once more (docs/design/context.md). The loop's own history keeps
-/// every message; the trimmed session, with the sender's look-alike tags defused
+/// tool output first and then the oldest messages, and sends the step once more
+/// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed session, with the sender's look-alike tags defused
 /// ([`TurnGuard`]), is what the provider gets and what the daemon checkpoints and saves
 /// ([`TrimmingExecutor::saved`]).
 struct TrimmingExecutor<'a> {
@@ -1945,8 +1945,8 @@ struct TrimmingExecutor<'a> {
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     guard: TurnGuard,
-    /// An approval resumes inside a saved turn. Its opening still owns the steps
-    /// that a later refusal must hide, even though only new input needs guarding.
+    /// Where the turn's own steps start, which no trim touches. A turn that goes on after a
+    /// restart or an approval has some from before `guard.start`.
     keep_from: usize,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
