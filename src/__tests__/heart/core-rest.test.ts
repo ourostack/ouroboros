@@ -994,6 +994,32 @@ describe("rest tool in runAgent", () => {
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("do not match")
   })
 
+  it("does a different change after one refusal when the repeated request really means something new", async () => {
+    const request = "Make a Desk card, write one line, mark it done."
+    const card = (slug: string) => JSON.stringify({ action: "set_desired_state", key: slug, value: "done", provenance: "stated", source: request })
+    for (const id of ["call_new_1", "call_new_2"]) mockCreate.mockReturnValueOnce(makeStream([
+      makeChunk(undefined, [{ index: 0, id, function: { name: "house_chore", arguments: card("card-2") } }]),
+    ]))
+    for (let index = 0; index < 8; index += 1) mockCreate.mockReturnValueOnce(makeStream(settleChunks("done.")))
+    const execTool = vi.fn(async () => JSON.stringify({ version: 1 }))
+    const result = await runAgent([
+      { role: "user", content: request },
+      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: card("card-1") } }] },
+      { role: "tool", tool_call_id: "call_failed", content: "error: Desk is still admitting" },
+      { role: "assistant", content: "It failed." },
+      { role: "user", content: request },
+    ] as any[], makeCallbacks(), "telegram", undefined, {
+      tools: [{ type: "function", function: { name: "house_chore", description: "Manage steward policy", parameters: { type: "object", properties: { action: { type: "string" }, key: { type: "string" }, value: { type: "string" }, provenance: { type: "string" }, source: { type: "string" } } } } }],
+      execTool,
+    })
+
+    expect(execTool).toHaveBeenCalledTimes(1)
+    expect(execTool).toHaveBeenCalledWith("house_chore", expect.objectContaining({ key: "card-2" }), expect.anything())
+    // Every tool is offered again, so the turn can end.
+    expect(mockCreate.mock.calls[2]?.[0]?.tools.map((tool: any) => tool.function.name)).toContain("settle")
+    expect(result).toMatchObject({ outcome: "settled" })
+  })
+
   it("keeps forcing a matching effect after a non-throwing relationship denial", async () => {
     const request = "Keep Books off."
     const desiredEffect = { action: "set_desired_state", key: "container:calibre", value: "intentionally_off", provenance: "stated", source: request }

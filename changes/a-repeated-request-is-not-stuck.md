@@ -1,0 +1,1 @@
+**A request sent again in the same words no longer gets stuck on a change that failed before.** Ouro kept offering only the tool that had failed and refused every other change without a limit, so an agent asked for its next card, or told "yes" again, could never do it or say so. It is now reminded once of the change that failed, and may then make a different one.

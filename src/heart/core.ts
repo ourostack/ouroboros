@@ -2052,6 +2052,8 @@ async function runCountedTurn(
   const NO_TOOL_CALL_MAX_RETRIES = 2;
   let unresolvedHistoricalEffects: HistoricalFailedEffect[] = [];
   let historicalToolFailureRetries = 0;
+  // Set once a different change was refused while an earlier failed one was forced.
+  let refusedAnotherChange = false;
   let providerIterations = 0;
   // Adaptive step budget: starts at the base, grows while tool calls make progress.
   let stepBudget = MAX_PROVIDER_ITERATIONS;
@@ -3378,11 +3380,14 @@ async function runCountedTurn(
           continue
         }
         const executionRejections = new Map<string, string>()
+        let anotherChange = false
         for (const entry of validCalls) {
           const args = validatedCallArguments.get(entry.call)!
           const fingerprint = effectFingerprint(entry.call.name, entry.call.arguments, toolSelection)
-          if (forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
-            executionRejections.set(entry.call.id, "rejected: this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect.")
+          // The same words can ask for something new ("yes", or the next card), so the model is told once and then decides.
+          if (forcingHistoricalEffect && !refusedAnotherChange && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
+            anotherChange = true
+            executionRejections.set(entry.call.id, "rejected: the same request failed earlier in this chat, and these arguments do not match the change that failed. Retry that exact change, or make this call again if the request now means something new.")
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
             executionRejections.set(entry.call.id, "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued.")
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
@@ -3393,6 +3398,8 @@ async function runCountedTurn(
             }
           }
         }
+        if (anotherChange) refusedAnotherChange = true
+        else if (refusedAnotherChange && executionRejections.size === 0 && validCalls.some((entry) => effectFingerprint(entry.call.name, entry.call.arguments, toolSelection))) unresolvedHistoricalEffects = []
         if (executionRejections.size > 0) {
           streamCallbackBuffer?.discard()
           for (const entry of validCalls) {
