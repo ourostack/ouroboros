@@ -1,21 +1,23 @@
 # Context
 
-**Rule:** when a conversation outgrows the model's window, drop the oldest messages. Nothing is summarized.
+**Rule:** when a conversation outgrows the model's window, old tool output leaves first, then the oldest messages. Nothing is summarized.
 
 - The limit is `context.maxTokens` in `agent.json`, defaulting to the model's context window.
 - The size is what the provider measured for the session's last request (its whole prompt, cached part included) plus the new message, as v1 measures it. Before a session has a measure, the size is estimated.
-- Past it, the oldest messages are dropped until the conversation measures `maxTokens × (1 − contextMargin/100)` (`contextMargin` defaults to 20). The margin means trimming happens now and then, not on every message, so the cached prompt stays put between trims.
-- A tool call is always dropped together with its result, and nothing past the target goes: the kept history may start at the agent's own message, which providers take (the daily provider contract check sends them that shape). The message being answered is never dropped.
-- Each cut is one line in the daemon's log: `context_trimmed` with the measure, the target, and how many messages there were and how many went (`context_overflow_retry` when the provider asked for it).
+- Past it, what old tool calls returned leaves first, oldest first: people's words matter more than a file listing that can be read again. If that isn't enough, the oldest messages are dropped. Both stop once the conversation measures `maxTokens × (1 − contextMargin/100)` (`contextMargin` defaults to 20). The margin means trimming happens now and then, not on every message, so the cached prompt stays put between trims.
+- When an output leaves, its call stays with a line in place of the output (`OUTPUT_LEFT` in `engine/crates/ouro-mind/src/context.rs`). The line says how to see it again, with the path of a saved image or a shell call's saved full output. The harness doesn't repeat the call: only the agent knows whether that is safe. An output no longer than the line stays, and so does what `send_message` returned, because it records what the agent said and to whom.
+- Each output counts as its estimated share of the measure. The output of the turn being answered always stays.
+- When messages go, a tool call is always dropped together with its result, and nothing past the target goes: the kept history may start at the agent's own message, which providers take (the daily provider contract check sends them that shape). The message being answered is never dropped.
+- Each cut is one line in the daemon's log: `context_trimmed` with the measure, the target, how many messages there were, how many went, and how many outputs left (`context_overflow_retry` when the provider asked for it).
 - When a request is too big to send, images give way before messages. A request carries at most `MAX_REQUEST_IMAGE_BYTES` of them (`engine/crates/ouro-daemon/src/lib.rs`), the newest ones, and fewer images when the provider refuses its size (`request_images_refused` in telemetry). Each image left out becomes a note with the path `view_image` opens it from. The stored session keeps them all.
-- If the provider still says the conversation is too long, the oldest messages before the current turn are dropped once more and the step is sent again.
+- If the provider still says the conversation is too long, the same is done once more to what came before the current turn, old output first, and the step is sent again.
 - The stored session is trimmed the same way, so it stays bounded.
 
-This is v1's `trimMessages` (`src/mind/context.ts`), ported to the v2 engine as `ouro_mind::trim_messages` with the same keys and meaning.
+The message part is v1's `trimMessages` (`src/mind/context.ts`), ported to the v2 engine as `ouro_mind::context::trim_report` with the same keys and meaning. Old output leaving first is new in v2.
 
 ## Why
 
-Ari set two goals: nobody (agent or person) should ever have to think about the context window, and one thread should carry many topics at once. A summary fails both. It quietly rewrites what was said, loses most of it, and summaries of summaries drift further each time; slugger's long thread showed all three on 2026-12-19. Dropping the oldest messages is predictable: what is in the window is exactly what was said.
+Ari set two goals: nobody (agent or person) should ever have to think about the context window, and one thread should carry many topics at once. A summary fails both. It quietly rewrites what was said, loses most of it, and summaries of summaries drift further each time; slugger's long thread showed all three on 2026-12-19. Dropping the oldest messages is predictable: what is in the window is exactly what was said, and a line marks each output that left.
 
 What matters past the window, the agent writes down as it goes: desk cards, friend notes, obligations and the diary. Those last and the agent can search them.
 

@@ -207,10 +207,20 @@ impl ChatHistory {
 }
 
 /// Where `message` is in `history`: at `near` when it is there, or else the same message
-/// nearest `near`. A removal mark doesn't count, nor does thinking, which requests leave out.
+/// nearest `near`. A removal mark doesn't count, nor does thinking, which requests leave out, nor
+/// what a call returned, which may have left the chat since.
 pub fn locate(history: &[Message], message: &Message, near: usize) -> Option<usize> {
     let said = |m: &Message| -> Vec<ContentBlock> {
-        (m.content.iter().filter(|b| !b.is_thinking()).cloned()).collect()
+        let blocks = m.content.iter().filter(|b| !b.is_thinking()).cloned();
+        blocks
+            .map(|mut block| {
+                if let ContentBlock::ToolResult { content, media, .. } = &mut block {
+                    content.clear();
+                    media.clear();
+                }
+                block
+            })
+            .collect()
     };
     let same = |m: &Message| m.role == message.role && said(m) == said(message);
     if history.get(near).is_some_and(same) {

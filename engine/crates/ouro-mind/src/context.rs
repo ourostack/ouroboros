@@ -1,34 +1,89 @@
 //! Context trimming, Ari's design (docs/design/context.md): when a session is over
-//! `context.maxTokens × (1 − context.contextMargin/100)`, the oldest messages are deleted until
-//! it is under, and nothing is ever summarized. Agents keep what matters by writing it down as
-//! they go. This is v1's `trimMessages` (`src/mind/context.ts`), ported.
+//! `context.maxTokens × (1 − context.contextMargin/100)`, what old tool calls returned leaves
+//! first, oldest first, and then the oldest messages, until it is under. Nothing is ever
+//! summarized. Agents keep what matters by writing it down as they go.
 
 use crate::budget::ContextBudget;
-use ouro_core::{ContentBlock, Message, Role};
+use ouro_core::message::media_note;
+use ouro_core::{ContentBlock, Message, Role, estimate_tokens};
+use std::path::{Path, PathBuf};
 
-/// What [`trim_messages`] did.
+/// Saved session history names each image by a `session-media:<sha256 hex>` handle for a
+/// checked file under `state/session-media/`, so no base64 is written to `state/sessions/`.
+pub const SESSION_MEDIA_SCHEME: &str = "session-media:";
+/// What context estimates count for one inline image; a saved handle stands in for one.
+const INLINE_MEDIA_ESTIMATE_BYTES: usize = 6_400;
+
+/// Where the saved image `digest` is.
+pub fn session_media_path(bundle_root: &Path, digest: &str) -> PathBuf {
+    bundle_root.join("state").join("session-media").join(digest)
+}
+
+/// The tokens context estimates miss for saved image handles: core counts an inline image as
+/// [`INLINE_MEDIA_ESTIMATE_BYTES`] but a handle as a short URL, and each is sent inline.
+pub fn session_media_estimate_gap(history: &[Message]) -> usize {
+    history
+        .iter()
+        .flat_map(Message::media_handles)
+        .filter(|handle| handle.starts_with(SESSION_MEDIA_SCHEME))
+        .map(|handle| INLINE_MEDIA_ESTIMATE_BYTES.saturating_sub(handle.len() + 256))
+        .sum::<usize>()
+        .div_ceil(4)
+}
+
+/// What stands in a call's result once its output has left. The agent decides whether the call
+/// is safe to repeat: only it knows what the call did.
+pub const OUTPUT_LEFT: &str = "[This output left the chat to make room. To see it again, repeat \
+the call if it only reads. If it changed or sent something, don't repeat it: look at what it \
+changed.]";
+
+/// The tool whose results stay: they say where the agent's own words went, and who heard them.
+const SENDS: &str = "send_message";
+
+/// What a trim does: see [`trim_report`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrimReport {
     pub target_tokens: usize,
     pub measured_tokens: usize,
     pub messages_before: usize,
     pub messages_dropped: usize,
+    /// How many tool results lose their output ([`drop_tool_outputs`]).
+    pub outputs_dropped: usize,
+    /// One past the last message whose tool results do, counted before any message goes.
+    pub outputs_before: usize,
 }
 
 impl TrimReport {
     pub fn trimmed(&self) -> bool {
-        self.messages_dropped > 0
+        self.messages_dropped > 0 || self.outputs_dropped > 0
     }
 }
 
-/// Deletes the oldest tool-coherent blocks of `messages` while `measured_tokens` is over the
-/// budget's target, counting each message as an equal share of `measured_tokens`, as v1 does.
-/// A block is an assistant message with tool calls and the tool results after it, or any other
-/// single message, so the history left never opens with a tool result. It may open with the
-/// agent's own message, which providers take (the live contract check sends them that
-/// shape, `starts_with_a_tool_call`). Messages from `keep_from` on (the current turn) are never deleted.
+/// Trims `messages` as [`trim_report`] says. An image that leaves is named by its path in the
+/// bundle.
 pub fn trim_messages(
     messages: &mut Vec<Message>,
+    budget: &ContextBudget,
+    measured_tokens: usize,
+    keep_from: usize,
+) -> TrimReport {
+    let report = trim_report(messages, budget, measured_tokens, keep_from);
+    drop_tool_outputs(messages, report.outputs_before, Path::new(""));
+    messages.drain(..report.messages_dropped);
+    report
+}
+
+/// What has to leave `messages` while `measured_tokens` is over the budget's target. Messages
+/// from `keep_from` on (the current turn) stay whole.
+///
+/// The output of old tool calls goes first, oldest first, each counted as its estimated share
+/// of `measured_tokens`. If that isn't enough, the oldest tool-coherent blocks go, counting each
+/// message as an equal share of what is left, as v1 does. A block is an assistant message with
+/// tool calls and the tool results after it, or any other single message, so the history left
+/// never opens with a tool result. It may open with the agent's own message, which providers
+/// take (the live contract check sends them that shape, `starts_with_a_tool_call`).
+pub fn trim_report(
+    messages: &[Message],
     budget: &ContextBudget,
     measured_tokens: usize,
     keep_from: usize,
@@ -38,23 +93,117 @@ pub fn trim_messages(
         target_tokens: target,
         measured_tokens,
         messages_before: messages.len(),
-        messages_dropped: 0,
+        ..TrimReport::default()
     };
     if measured_tokens <= target || messages.is_empty() {
         return report;
     }
     let keep_from = keep_from.min(messages.len());
-    let per_message = measured_tokens as f64 / messages.len() as f64;
     let mut remaining = measured_tokens as f64;
+
+    let estimated = estimate_tokens(messages) + session_media_estimate_gap(messages);
+    let share = remaining / estimated.max(1) as f64;
+    for at in 0..keep_from {
+        if remaining <= target as f64 {
+            return report;
+        }
+        let outputs = old_outputs(messages, at);
+        if !outputs.is_empty() {
+            let freed: usize = outputs.iter().map(|(_, tokens)| tokens).sum();
+            remaining -= share * freed as f64;
+            report.outputs_dropped += outputs.len();
+            report.outputs_before = at + 1;
+        }
+    }
+
+    let per_message = remaining / messages.len() as f64;
     let mut cut = 0;
     while cut < keep_from && remaining > target as f64 {
         let end = block_end(messages, cut).min(keep_from);
         remaining -= per_message * (end - cut) as f64;
         cut = end;
     }
-    messages.drain(..cut);
     report.messages_dropped = cut;
     report
+}
+
+/// Puts [`OUTPUT_LEFT`] in place of what the tool calls in `messages[..before]` returned, with
+/// the path of anything saved of it. Each call stays and keeps its result, since providers
+/// refuse a call without one. Doing it again changes nothing.
+pub fn drop_tool_outputs(messages: &mut [Message], before: usize, bundle_root: &Path) {
+    for at in 0..before.min(messages.len()) {
+        for (block, _) in old_outputs(messages, at) {
+            if let ContentBlock::ToolResult { content, media, .. } =
+                &mut messages[at].content[block]
+            {
+                *content = what_is_left(content, media, bundle_root);
+                media.clear();
+            }
+        }
+    }
+}
+
+/// The tool results in `messages[at]` that are longer than the note that would replace them:
+/// where each is in the message, and about how many tokens replacing it frees.
+fn old_outputs(messages: &[Message], at: usize) -> Vec<(usize, usize)> {
+    let results = messages[at].content.iter().enumerate();
+    results
+        .filter_map(|(i, block)| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                media,
+                ..
+            } if !content.starts_with(OUTPUT_LEFT) && !is_send(&messages[..at], tool_use_id) => {
+                let images = media
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::Media { .. }))
+                    .count();
+                let bytes = content.len() + images * INLINE_MEDIA_ESTIMATE_BYTES;
+                let freed = bytes.saturating_sub(OUTPUT_LEFT.len()) / 4;
+                (freed > 0).then_some((i, freed))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the call `id`, the latest of that id in `before`, sent a message.
+fn is_send(before: &[Message], id: &str) -> bool {
+    let mut calls = before.iter().rev().flat_map(Message::tool_uses);
+    calls
+        .find(|(call, ..)| *call == id)
+        .is_some_and(|(_, name, _)| name == SENDS)
+}
+
+/// The note for an output that leaves: how to get it back, and the paths of what was saved.
+fn what_is_left(content: &str, media: &[ContentBlock], bundle_root: &Path) -> String {
+    let mut note = OUTPUT_LEFT.to_string();
+    // A shell call too long to show whole names the file that has all of it.
+    if content.contains("\"full_output\"")
+        && let Ok(shell) = serde_json::from_str::<serde_json::Value>(content)
+        && let Some(path) = shell["full_output"].as_str()
+    {
+        note += &format!(" All of it is saved in `{path}`.");
+    }
+    for block in media {
+        if let ContentBlock::Media {
+            handle,
+            mime_type,
+            alt_text,
+        } = block
+            && let Some(digest) = handle.strip_prefix(SESSION_MEDIA_SCHEME)
+        {
+            let path = session_media_path(bundle_root, digest);
+            let why = format!("see it again with view_image `{}`", path.display());
+            if let ContentBlock::Text { text, .. } =
+                media_note(mime_type, alt_text.as_deref(), &why)
+            {
+                note += &format!(" {text}");
+            }
+        }
+    }
+    note
 }
 
 /// One past the last message of the block that starts at `start`.
