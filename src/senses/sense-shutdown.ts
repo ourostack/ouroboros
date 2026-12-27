@@ -1,4 +1,5 @@
 import { emitNervesEvent } from "../nerves/runtime"
+import { leaveCommandsRunning } from "../repertoire/stop-process-tree"
 
 /**
  * How long a sense may spend ending its in-flight turns after SIGTERM before it exits anyway.
@@ -27,6 +28,7 @@ export function installSenseShutdown(options: SenseShutdownOptions): () => void 
 
   const onSignal = (signal: NodeJS.Signals): void => {
     uninstall()
+    leaveCommandsRunning()
     emitNervesEvent({
       component: "senses",
       event: "senses.shutdown_started",

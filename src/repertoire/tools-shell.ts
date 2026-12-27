@@ -1,4 +1,4 @@
-import { exec, execFile, spawn } from "child_process";
+import { exec, execFile, spawn, type ChildProcess, type SpawnOptions } from "child_process";
 import { randomBytes } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -6,7 +6,7 @@ import { spawnBackgroundShell, getShellSession, listShellSessions, tailShellSess
 import { getAgentName, getAgentRoot, loadAgentConfig } from "../heart/identity";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ToolContext, ToolDefinition } from "./tools-base";
-import { endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
+import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
 import { withCode } from "./tool-error-code";
 import { assertRelationshipToolOwner } from "./tool-arguments";
 import { TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice } from "./tool-limits";
@@ -25,6 +25,9 @@ function shellHome(ctx?: ToolContext): string {
 type ShellFailure = { code?: unknown; signal?: unknown; killed?: boolean; stopError?: string }
 type ShellCallback = (error: (Error & ShellFailure) | null, stdout: string, stderr: string) => void
 
+// 10 s: Claude 2026-12-27, so a stuck taskkill can't hold the chat; guess, not measured
+const TASKKILL_MS = 10_000
+
 // exec can't create a private process group. Killing just its shell leaves children running with the pipes open.
 function runTurnCommand(command: string, cwd: string, timeout: number, signal: AbortSignal, finish: ShellCallback): void {
   if (signal.aborted) {
@@ -32,54 +35,63 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
     return
   }
   const grouped = process.platform !== "win32"
-  const child = spawn(command, { shell: true, cwd, detached: grouped, stdio: ["ignore", "pipe", "pipe"] })
+  // A shell around the command's own leads the group. Leading it, a bare `setsid program` would have to fork to get its
+  // session, and end, which leaves nothing to trace the program by.
+  const options = { cwd, detached: grouped, stdio: ["ignore", "pipe", "pipe"] } satisfies SpawnOptions
+  const child: ChildProcess = grouped
+    ? spawn("/bin/sh", ["-c", '/bin/sh -c "$1"; exit $?', "sh", command], options)
+    : spawn(command, { ...options, shell: true })
   const ended = grouped && child.pid ? endWithUs(child.pid) : undefined
   let failure: (Error & ShellFailure) | undefined
   let orphaned = false
-  child.once("exit", () => { orphaned = grouped && !groupRemains(child.pid!) })
-  const closePipes = () => {
-    child.stdout.destroy()
-    child.stderr.destroy()
+  const shellEnded = () => child.exitCode !== null || child.signalCode !== null
+  child.once("error", (error) => {
+    failure = error
+    // Out of file descriptors, Node gives a child that has no pipes and never closes.
+    if (!child.stdout) closed(null, null)
+  })
+  child.once("exit", () => {
+    orphaned = grouped && !groupRemains(child.pid!)
+    if (orphaned) ended?.()
+  })
+  /** Ends the call without waiting for the pipes, which something that got away may hold open. */
+  const settle = () => {
+    child.stdout?.destroy()
+    child.stderr?.destroy()
+    child.unref()
+    closed(null, null)
   }
   const stopFailed = (cause: unknown) => {
-    failure = Object.assign(new Error(), { stopError: String(cause) })
-    closePipes()
-    child.unref()
-    child.off("close", closed)
-    closed(null, null)
+    failure!.stopError = String(cause)
+    settle()
   }
   const stop = (code: "ABORT_ERR" | "ETIMEDOUT" | "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") => {
     const pid = child.pid
     // Only the first cause counts. In particular, never signal 0 (our group) or -1 (all processes).
     if (failure || !pid || pid <= 1) return
+    child.off("close", closed)
     failure = Object.assign(new Error(), { code, killed: true, signal: "SIGKILL" })
     if (!grouped) {
       // taskkill needs a live parent, not a PID that Windows may already have reused.
-      if (child.exitCode !== null || child.signalCode !== null) return stopFailed("the shell has already exited")
+      if (shellEnded()) return stopFailed("the shell has already exited")
       const taskkill = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "taskkill.exe")
-      execFile(taskkill, ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error) => {
-        if (error && child.exitCode === null && child.signalCode === null) return stopFailed(error)
-        closePipes()
+      execFile(taskkill, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: TASKKILL_MS }, (error) => {
+        if (error && !shellEnded()) return stopFailed(error)
+        settle()
       })
       return
     }
     // With the shell and its group both gone, its number may already be another program's.
-    if (orphaned) return stopFailed("the shell has already exited, but something it started still holds its output open")
-    try {
-      stopProcessTree(pid)
-    } catch (error) {
-      return stopFailed(error)
-    }
-    // An inherited pipe must not hold the session after the command has been stopped.
-    closePipes()
+    if (orphaned || (shellEnded() && !groupRemains(pid))) return stopFailed("the shell has already exited, but something it started still holds its output open")
+    stopProcessTree(pid).then(settle, stopFailed)
   }
-  const cancel = () => stop("ABORT_ERR")
+  const cancel = () => { if (!commandsAreLeftRunning()) stop("ABORT_ERR") }
   const timer = timeout === 0 ? undefined : setTimeout(() => stop("ETIMEDOUT"), timeout)
   signal.addEventListener("abort", cancel, { once: true })
-  const collect = (stream: NodeJS.ReadableStream) => {
+  const collect = (stream: NodeJS.ReadableStream | null) => {
     const chunks: Buffer[] = []
     let bytes = 0
-    stream.on("data", (chunk: Buffer) => {
+    stream?.on("data", (chunk: Buffer) => {
       if (failure) return
       const remaining = MAX_BUFFER - bytes
       chunks.push(chunk.subarray(0, remaining))
@@ -90,7 +102,6 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
   }
   const stdout = collect(child.stdout)
   const stderr = collect(child.stderr)
-  child.once("error", (error) => { failure = error })
   function closed(code: number | null, exitSignal: NodeJS.Signals | null) {
     clearTimeout(timer)
     ended?.()
@@ -106,7 +117,8 @@ export function shellFailureText(error: ShellFailure, timeout: number, stdout: s
   // The code goes on the first line, so it survives when a long failure is cut to fit.
   let ended: string
   if (error.stopError) {
-    ended = withCode(`could not stop the command: ${error.stopError}; check whether it is still running`, "command-failed")
+    const why = error.code === "ABORT_ERR" ? "the turn was cancelled" : error.code === "ETIMEDOUT" ? `the command ran past ${timeout} ms` : "the command exceeded the output buffer"
+    ended = withCode(`${why}, but could not stop the command: ${error.stopError}; check whether it is still running`, "command-failed")
   } else if (error.code === "ABORT_ERR") {
     ended = withCode(error.killed ? "the command was stopped because the turn was cancelled" : "the command did not start because the turn was cancelled", "command-cancelled")
   } else if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {

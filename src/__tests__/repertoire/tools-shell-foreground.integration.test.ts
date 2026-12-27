@@ -75,6 +75,26 @@ describe("foreground shell process boundary", () => {
     }, { timeout: 3000 })
   }, 30000)
 
+  it.skipIf(process.platform === "win32").each(["", "exec "])("Stop ends a program that starts its own session as the whole command: %ssetsid", async (exec) => {
+    const home = mkdtempSync(join(tmpdir(), "shell-setsid-"))
+    writeFileSync(join(home, "own.cjs"), 'require("node:fs").writeFileSync("ready", process.pid + "."); setTimeout(() => {}, 60000)')
+    // macOS has no setsid: this does the same, which is to fork only when it leads its group.
+    writeFileSync(join(home, "setsid.pl"), "use POSIX; if (getpgrp() == $$) { exit 0 if fork } POSIX::setsid(); exec @ARGV")
+    const controller = new AbortController()
+    const run = shell.handler({ command: `${exec}perl setsid.pl "${process.execPath}" own.cjs` }, {
+      agentName: "shell-fixture", agentRoot: home, signin: async () => undefined, signal: controller.signal,
+    })
+    const stopped = expect(run).rejects.toThrow("command-cancelled")
+    const pid = await vi.waitFor(() => {
+      const ready = readFileSync(join(home, "ready"), "utf8")
+      expect(ready).toMatch(/^[1-9]\d*\.$/)
+      return parseInt(ready, 10)
+    }, { timeout: 10000 })
+    controller.abort()
+    await stopped
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" })), { timeout: 3000 })
+  }, 30000)
+
   it("does not launch a foreground command if the turn stopped before dispatch", async () => {
     const home = mkdtempSync(join(tmpdir(), "shell-before-dispatch-"))
     const context = { signin: async () => undefined, agentName: "shell-fixture", agentRoot: home, signal: AbortSignal.abort() }
