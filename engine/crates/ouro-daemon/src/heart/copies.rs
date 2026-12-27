@@ -51,6 +51,7 @@ use zeroize::Zeroizing;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+pub(crate) mod cancels;
 pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
@@ -163,6 +164,12 @@ struct Note {
     /// Latest explicit declaration for each machine, including ones that have returned.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     losses: BTreeMap<String, u64>,
+    /// Watches cancelled there while the machines that keep them couldn't be heard ([`cancels`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cancels: Vec<String>,
+    /// Its build reads the others' `cancels`.
+    #[serde(default)]
+    takes_cancels: bool,
     /// Where people reach the agent's iMessage account, when its sense is connected there.
     #[serde(default)]
     addresses: Vec<String>,
@@ -996,6 +1003,8 @@ impl Copies {
                 losses.remove(ouro_arc::UNKNOWN_MACHINE);
                 losses
             },
+            cancels: cancels::ids(store).map_err(err)?.into_iter().collect(),
+            takes_cancels: true,
             addresses: here.addresses,
             shown: self.shown_lately(now),
         })
@@ -1089,6 +1098,19 @@ impl Copies {
             );
             error.to_string()
         })?;
+        // What fails here is tried again at the next beat.
+        let unsaved = |error: ouro_arc::ArcError| {
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "watch_cancel_not_applied",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+        };
+        let _ = self.learn_cancels(&notes).map_err(unsaved);
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);
@@ -1129,6 +1151,7 @@ impl Copies {
                 }
             }
         }
+        let _ = self.settle_cancels(state.peers.values()).map_err(unsaved);
         let others = state.heard_within(now, FORGOTTEN);
         if known_here && !others && state.noted_ms == 0 {
             state.settle_until = 0;
@@ -1323,12 +1346,13 @@ impl Copies {
 
     /// What the watches the other copies keep are for, each with its machine's name.
     pub(crate) fn watching(&self) -> Vec<(String, Watched)> {
-        let now = self.clock.now_ms();
+        let (now, cancelled) = (self.clock.now_ms(), self.cancelled_unheard());
         let state = lock(&self.state);
         let up = state.peers.values().filter(|p| p.alive(now));
         let on = |p: &Peer| {
             let watches = p.note.watching.iter().cloned();
             watches
+                .filter(|w| !cancelled.contains(&w.id) || !p.note.takes_cancels)
                 .map(|w| (p.note.name.clone(), w))
                 .collect::<Vec<_>>()
         };

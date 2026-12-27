@@ -809,6 +809,9 @@ pub(crate) struct Watched {
     pub paused: bool,
     #[serde(default)]
     pub created_at_ms: Option<u64>,
+    /// Missing from a build that doesn't say.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
     #[serde(default)]
     pub restart: Value,
 }
@@ -870,6 +873,7 @@ pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> V
             standing: monitor.max_wakes > 1,
             paused: t.status == TASK_PAUSED,
             created_at_ms: t.created_at_ms,
+            expires_at_ms: Some(monitor.expires_at_ms),
             restart: redactor.redact_value(&restart(t, &monitor)),
         })
     })
