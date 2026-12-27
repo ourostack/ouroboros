@@ -164,6 +164,17 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
       })
       return agent
     },
+    wakeDeferred: async (agent, since, attempt) => {
+      const answer = await sendDaemonCommand(socketPath, {
+        kind: "private.wake", agent, reason: "Ouro update needs attention", triggerSource: "self-update", budgetClass: "scheduled",
+        // The ledger records an allow before dispatch, so a failed dispatch needs a fresh attempt.
+        idempotencyKey: `self-update:${agent}:${since}:attempt:${attempt}`,
+        originRefs: [{ kind: "update-wait", id: since }, { kind: "cli-command", id: "ouro self-update" }],
+      })
+      if (!answer.ok) throw new Error(answer.error ?? "the daemon refused the wake")
+      const decision = (answer.data as { decision?: { executable?: unknown } } | undefined)?.decision
+      if (decision?.executable !== true) throw new Error(answer.message ?? "the daemon did not confirm the wake")
+    },
     lookupLatest: () => lookupLatestRelease(releaseSourceDeps),
     isInstalled: (version) => fs.existsSync(versionEntry(cliHome, version)) && validateInstalledVersionForActivation(version, { homeDir }).ok,
     install: (version, lookup, beforeNpm) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, beforeNpm }),
@@ -265,9 +276,9 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         return null
       }
     },
-    reclaimDisk: (preserve) => {
-      const pruned = pruneOldVersions(0, { homeDir, preserve })
-      emitNervesEvent({ component: "daemon", event: "daemon.self_update_reclaimed_disk", message: "removed versions other than current and previous to make room for an update", meta: { deleted: pruned.deleted } })
+    reclaimDisk: (preserve, releasePrevious) => {
+      const pruned = pruneOldVersions(0, { homeDir, preserve, releasePrevious })
+      emitNervesEvent({ component: "daemon", event: "daemon.self_update_reclaimed_disk", message: "pruned unused versions to make room for an update", meta: { releasePrevious, deleted: pruned.deleted } })
     },
     memory: () => {
       if (process.platform !== "linux") return null

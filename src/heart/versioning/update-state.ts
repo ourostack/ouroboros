@@ -32,7 +32,9 @@ export interface SelfUpdateState {
   /** The same machine can miss many releases in one uninterrupted wait. */
   deferredSince?: string
   waitingInstalled?: boolean
+  /** Older passes recorded only the queue recipient, never a wake. */
   notifiedAgent?: string
+  noticeWoken?: boolean
   noticeError?: string
   /** Versions that failed their smoke test or health check; never retried. */
   failedVersions: string[]
@@ -149,7 +151,9 @@ export function formatUpdateStatusLine(
     default:
       line = `Updates: needs attention: ${state.outcome} ${age} on ${version}${state.latestVersion ? ` (latest ${state.latestVersion})` : ""}: ${state.detail ?? "no detail"}`
   }
-  if (state.noticeError) line += `; agent notice failed: ${state.noticeError}`
+  if (state.noticeError) line += state.notifiedAgent
+    ? `; note queued for ${state.notifiedAgent}, wake failed: ${state.noticeError}; retrying the wake next pass`
+    : `; agent notice failed: ${state.noticeError}`
   if (stale) {
     line += `; needs attention: the updater has not run since ${state.lastRunAt}`
   }
