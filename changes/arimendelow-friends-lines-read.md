@@ -1,0 +1,1 @@
+Ouro reads the new files friends keeps what it thinks of people in, which two copies of one agent can share through git. `recall` still finds someone by what they work on and what matters to them, and a limit somebody lifted, or anything else forgotten, stays out of `recall` and out of every turn, also right after git has merged two copies.
