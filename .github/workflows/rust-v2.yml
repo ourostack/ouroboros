@@ -230,8 +230,8 @@ jobs:
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
 
-  # Apart from `rust`, whose Linux job was close to its limit with these 8 minutes in it. It builds in
-  # a target folder of its own, so it has no use for the `rust` job's cache.
+  # Apart from `rust`, whose Linux job was close to its limit with these 8 minutes in it. It runs
+  # without the `rust` job's cache; its slowest build starts fresh anyway.
   install:
     name: local install
     needs: changes
