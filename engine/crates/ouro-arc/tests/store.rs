@@ -14,6 +14,125 @@ fn item(t: &str) -> Item {
 }
 
 #[test]
+fn older_records_use_only_the_evidence_they_carried() {
+    use ouro_arc::{Place, Source};
+    let b = bundle();
+    let store = store_in(b.path());
+    for (id, body, place, by) in [
+        (
+            "known",
+            json!({"origin":{"key":"imessage:one","friendId":"pat"}}),
+            Place::Chat("imessage:one".into()),
+            Some("pat"),
+        ),
+        (
+            "v1",
+            json!({"origin":{"channel":"teams","key":"19:conversation","friendId":"pat"}}),
+            Place::Chat("teams:19:conversation".into()),
+            Some("pat"),
+        ),
+        (
+            "scoped",
+            json!({"origin":{"key":"teams:recorder","friendId":"pat"},"ask":{"decisions":[
+                {"source":{"who":"sam","session":"imessage:one","at_ms":1}},
+                {"source":{"who":"pat","session":"imessage:later","at_ms":2}}
+            ]}}),
+            Place::Chat("imessage:one".into()),
+            Some("sam"),
+        ),
+        (
+            "person",
+            json!({"origin":{"friendId":"pat"}}),
+            Place::Unknown,
+            Some("pat"),
+        ),
+        (
+            "missing",
+            json!({"owedTo":{"friendId":"pat"}}),
+            Place::Unknown,
+            None,
+        ),
+        (
+            "old-tool",
+            json!({"origin":{"friendId":"pat"},"sourceProvenance":{"source":"track_promise","ref":"teams:two"}}),
+            Place::Chat("teams:two".into()),
+            None,
+        ),
+    ] {
+        store.put_record("obligations", id, &body).unwrap();
+        let origin = store.record_source("obligations", id).unwrap();
+        assert_eq!((origin.place, origin.said_by.as_deref()), (place, by));
+        assert_eq!(
+            store.get_record("obligations", id).unwrap().unwrap().body,
+            body
+        );
+    }
+    let correction = json!({"place":"teams:one#thread","tenant":"example","at_ms":7,"applies":{"person":["pat"]}});
+    assert_eq!(
+        Source::legacy(&correction).place,
+        Place::Chat("teams:one#thread".into())
+    );
+    assert_eq!(Source::legacy(&correction).said_by.as_deref(), Some("pat"));
+}
+
+#[test]
+fn a_job_without_a_chat_never_borrows_the_delivery_target() {
+    use ouro_arc::Place;
+    let b = bundle();
+    let store = store_in(b.path());
+    let mut task = store.wake_task(
+        "independent".into(),
+        "job".into(),
+        "pack".into(),
+        "friend",
+        7,
+    );
+    task.target_sense = Some("teams".into());
+    task.target_conversation_id = Some("not-the-author".into());
+    store.create_scheduled_task(&task).unwrap();
+    let source = |id| store.source_for_session(id, Some(9)).unwrap().place;
+    assert_eq!(source("scheduled:independent"), Place::Outside);
+    assert_eq!(source("scheduled:gone"), Place::Unknown);
+    for (id, parent) in [("a", "b"), ("b", "a")] {
+        task.id = id.into();
+        task.created_by_session = Some(format!("scheduled:{parent}"));
+        store
+            .put_record("scheduled_tasks", id, &json!(task))
+            .unwrap();
+    }
+    assert_eq!(source("scheduled:a"), Place::Unknown);
+}
+
+#[test]
+fn an_older_copy_can_learn_the_first_place_but_cannot_replace_it() {
+    use ouro_arc::{KIND_SCHEDULED_TASKS, Source};
+    let b = bundle();
+    let store = store_in(b.path());
+    let task = store.wake_task("one".into(), "task".into(), "pack".into(), "friend", 1);
+    store
+        .put_record(KIND_SCHEDULED_TASKS, &task.id, &json!(task))
+        .unwrap();
+    let original = Source::session("teams:first", Some(1));
+    let later = Source::session("teams:later", Some(2));
+    store.learn_task_source(&task, &original).unwrap();
+    store.learn_task_source(&task, &later).unwrap();
+    assert_eq!(
+        store.source_for_session("scheduled:one", None).unwrap(),
+        original
+    );
+    assert_eq!(
+        store.get_scheduled_task("one").unwrap().unwrap().generation,
+        1
+    );
+    store.delete_record(KIND_SCHEDULED_TASKS, "one", 1).unwrap();
+    store.create_scheduled_task_from(&task, &later).unwrap();
+    assert_eq!(
+        store.source_for_session("scheduled:one", None).unwrap(),
+        later
+    );
+}
+
+#[test]
 fn open_sets_wal_and_schema_version_and_reopen_is_idempotent() {
     let b = bundle();
     let store = store_in(b.path());

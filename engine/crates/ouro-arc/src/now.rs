@@ -381,7 +381,7 @@ impl ArcStore {
         friend_id: &str,
         before_key: Option<&str>,
         matches: impl Fn(&str, &str, Option<&str>) -> bool,
-        found: impl Fn(u64, &Value) -> Option<T>,
+        mut found: impl FnMut(u64, &Value) -> Option<T>,
     ) -> Result<Option<T>> {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(PREVIOUS_MESSAGE_SQL)?;

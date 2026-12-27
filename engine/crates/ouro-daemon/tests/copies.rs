@@ -526,6 +526,34 @@ fn total(copies: &[&Copy], what: &str) -> usize {
 }
 
 #[test]
+fn a_job_handed_off_keeps_its_place() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let mut task = a.store.wake_task(
+        "atlas".into(),
+        "atlas".into(),
+        "pack".into(),
+        "friend",
+        T0 + 20 * MINUTE,
+    );
+    task.created_by_session = Some("scheduled:parent".into());
+    task.target_sense = Some("imessage".into());
+    task.target_conversation_id = Some("destination".into());
+    let source = ouro_arc::Source::session("teams:room#thread", Some(T0));
+    a.store.create_scheduled_task_from(&task, &source).unwrap();
+    w.pass(5 * MINUTE, &[&a, &b]);
+    let copied = b.store.get_scheduled_task("atlas").unwrap().unwrap().body;
+    assert_eq!(copied.created_by_session, task.created_by_session);
+    assert_eq!(copied.target_conversation_id, task.target_conversation_id);
+    assert_eq!(
+        b.store
+            .source_for_session("scheduled:atlas", Some(T0 + MINUTE))
+            .unwrap(),
+        source
+    );
+}
+
+#[test]
 fn copies_started_together_run_each_habit_and_task_once() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));

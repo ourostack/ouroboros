@@ -368,8 +368,12 @@ impl ScheduleTools {
             machine_id: self.store.machine(),
         };
 
+        let source = self
+            .store
+            .tool_source(ctx, now_ms)
+            .map_err(|e| e.to_string())?;
         self.store
-            .create_scheduled_task(&task)
+            .create_scheduled_task_from(&task, &source)
             .map_err(|e| e.to_string())?;
         if let Some(hook) = &self.on_arc_write {
             hook();

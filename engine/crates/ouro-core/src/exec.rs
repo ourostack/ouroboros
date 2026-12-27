@@ -1238,6 +1238,18 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// The session before a side turn or a child started, keeping the chat's own thread.
+    pub fn starting_session(&self) -> &str {
+        let started = self
+            .session_id
+            .rsplitn(self.subagent_depth as usize + 1, "/sub-")
+            .last()
+            .unwrap_or_default();
+        started
+            .strip_suffix(crate::waiting::BESIDE)
+            .unwrap_or(started)
+    }
+
     /// Refuses `tool` to a turn below Friend trust.
     pub fn needs_friend(&self, tool: &str) -> Result<(), String> {
         if self.trust >= Trust::Friend {
