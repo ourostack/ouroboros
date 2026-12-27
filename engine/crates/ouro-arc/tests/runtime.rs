@@ -440,8 +440,12 @@ fn copies_are_told_which_answers_arrived_and_which_were_another_copys() {
     s.hold_stranger("stranger", &json!({}), 103).unwrap();
     s.mark_answered_elsewhere("theirs", 104).unwrap();
 
-    s.record_inbound(&inbound("back:beside", &json!({})), 105)
+    let back = json!({"side_turn": "side:beside"});
+    s.record_inbound(&inbound("back:beside", &back), 105)
         .unwrap();
+    s.begin_side_effect(&attempt("side:beside", false, false), 105)
+        .unwrap();
+    s.record_receipt("side:beside", &json!({}), 105).unwrap();
 
     let turns = s.recent_turns(0, 20).unwrap();
     let told = keys.map(|key| {
@@ -475,6 +479,45 @@ fn copies_are_told_which_answers_arrived_and_which_were_another_copys() {
     s.begin_side_effect(&part, 107).unwrap();
     s.quarantine_side_effect("out:back:beside:1", 108).unwrap();
     assert_eq!(beside(), Some(false));
+}
+
+/// A side turn's words are sent under the key of the first message it took, and the messages come
+/// in again together, so one turn answers them all.
+#[test]
+fn copies_are_told_when_a_side_turns_words_may_be_lost() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for key in ["first", "second"] {
+        s.record_inbound(&inbound(key, &json!({})), 98).unwrap();
+        s.begin_turn(key, 1, 99).unwrap();
+        s.complete_turn(key).unwrap();
+        let back = json!({"side_turn": "side:first"});
+        s.record_inbound(&inbound(&format!("back:{key}"), &back), 100)
+            .unwrap();
+    }
+    s.begin_side_effect(&attempt("side:first", false, false), 101)
+        .unwrap();
+    s.quarantine_side_effect("side:first", 102).unwrap();
+    s.begin_turn("back:first", 1, 103).unwrap();
+    s.join_turn("back:first", "back:second", 103).unwrap();
+    s.complete_turn("back:first").unwrap();
+    s.complete_turn("back:second").unwrap();
+    let arrived = || {
+        let turns = s.recent_turns(0, 20).unwrap();
+        ["first", "second"].map(|key| turns.iter().find(|t| t.key == key).unwrap().arrived)
+    };
+    assert_eq!(arrived(), [Some(false); 2], "the side turn's words");
+
+    let receipt = json!({"external_message_id": "m1"});
+    s.begin_side_effect(&attempt("out:back:first:1", false, false), 104)
+        .unwrap();
+    s.record_receipt("out:back:first:1", &receipt, 105).unwrap();
+    assert_eq!(arrived(), [None; 2], "a later answer to both arrived");
+
+    s.begin_side_effect(&attempt("out:back:first:2", false, false), 106)
+        .unwrap();
+    s.quarantine_side_effect("out:back:first:2", 107).unwrap();
+    assert_eq!(arrived(), [Some(false); 2], "a part of that answer");
 }
 
 /// One part of an answer landed and a later one may not have: the message is still owed, and so
