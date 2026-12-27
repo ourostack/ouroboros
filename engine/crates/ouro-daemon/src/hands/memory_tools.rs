@@ -569,8 +569,8 @@ impl MemoryTools {
         };
         match keeper(&self.store, &self.bundle_root, by) {
             Keeper::Gone(why) => Err(format!(
-                "`kept_by`: {why}; give a desk card as `track/slug`, or the id of a one-time task \
-                 that sends to a chat, from list_scheduled_tasks"
+                "`kept_by`: {why}; give a desk card as `track/slug`, or the id of a job you handed \
+                 off or a one-time task that sends to a chat, from list_scheduled_tasks"
             )),
             _ => Ok(Some(by.to_string())),
         }

@@ -1173,10 +1173,10 @@ impl BackgroundScheduler {
                     .and_then(|a| a.get("tool"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                // The daemon stopped after the turn finished and before the task was settled.
                 if job.is_some() && r.status != "duplicate" {
                     wrote = Some(self.daemon.redactor().redact(&r.text));
                 }
+                // The daemon stopped after the turn finished and before the task was settled.
                 let status = match r.status.as_str() {
                     "duplicate" => "completed".into(),
                     _ => r.status,

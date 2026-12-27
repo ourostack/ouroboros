@@ -4,7 +4,7 @@
 use crate::lanes_reminders_checkpoints::{
     Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
 };
-use ouro_arc::{ArcStore, TASK_WATCHING};
+use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
@@ -325,6 +325,81 @@ fn nobody_is_woken_twice_when_a_wait_is_running() {
     assert_eq!(news, 1, "{heard:#?}");
     w.settle();
     assert_eq!(w.sent(), Vec::<String>::new());
+}
+
+#[test]
+fn a_job_told_more_before_its_result_was_heard_hands_the_result_over_then() {
+    let w = world(model(|_, _| Ok(say("Tram A it is."))));
+    let inside = open(&w.root, &w.clock, &w.model);
+    let (clock, arc) = (Arc::clone(&w.clock), w.arc());
+    let chat = ScriptedModel::new(move |step, _| {
+        Ok(match step {
+            0 => call("off", "hand_off", comparison()),
+            1 => {
+                for _ in 0..3 {
+                    clock.advance(1_000);
+                    inside.1.tick();
+                }
+                let tasks = arc.list_scheduled_tasks().unwrap();
+                let job = tasks.iter().find(|t| t.id.starts_with("handoff-")).unwrap();
+                let more = json!({"id": job.id, "say": "And tram C?"});
+                call("more", "hand_off", more)
+            }
+            _ => say("Tram A so far."),
+        })
+    });
+    let mut req = TurnRequest::new("cli", "Which tram?");
+    req.trust = Trust::Family;
+    w.daemon
+        .run_turn_arc(&req, Arc::clone(&chat) as Arc<dyn ModelExecutor>)
+        .unwrap();
+    let last = chat.requests().pop().unwrap();
+    let heard = serde_json::to_string(&last.messages).unwrap();
+    assert!(heard.contains("until_now"), "{heard}");
+    assert_eq!(heard.matches("Tram A it is.").count(), 1, "{heard}");
+}
+
+#[test]
+fn a_promise_can_rest_on_a_job_until_it_is_over() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let promise = json!({"content": "Tell Nora which tram", "status": "pending"});
+    w.arc()
+        .put_record(KIND_OBLIGATIONS, "nora-tram", &promise)
+        .unwrap();
+    let link = |id: &str| {
+        let link = json!({"action": "link", "id": "nora-tram", "kept_by": id});
+        w.tool(Trust::Family, "track_promise", &link)
+    };
+    let cancelled = w.hand_off(&comparison()).remove(0);
+    let (text, is_error) = link(&cancelled);
+    assert!(!is_error, "{text}");
+    w.tool(
+        Trust::Family,
+        "cancel_scheduled_task",
+        &json!({"id": cancelled}),
+    );
+    let (text, is_error) = link(&cancelled);
+    assert!(is_error && text.contains("was cancelled"), "{text}");
+
+    let finished = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let (text, is_error) = link(&finished);
+    assert!(is_error && text.contains("yours to give"), "{text}");
+}
+
+#[test]
+fn a_job_stays_with_the_machine_it_was_handed_off_on() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    w.arc().set_machine("mini").unwrap();
+    let id = w.hand_off(&comparison()).remove(0);
+    w.arc().set_machine("laptop").unwrap();
+    w.settle();
+    assert_eq!(w.model.requests().len(), 0);
+    let (text, is_error) = w.hand_off_as(Trust::Family, &json!({"id": id, "say": "Go on"}));
+    assert!(
+        is_error && text.contains("another of your machines"),
+        "{text}"
+    );
 }
 
 #[test]
