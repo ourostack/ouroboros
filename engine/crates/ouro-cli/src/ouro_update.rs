@@ -613,13 +613,22 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             run(home.path(), &[], &no_job, now).unwrap();
             says(kept(home.path()).as_ref(), 0, now)
         };
-        assert!(pass().ok);
-        assert!(pass().ok);
+        let first = pass();
+        let second = pass();
+        assert!(first.ok && second.ok);
         let third = pass();
         assert!(!third.ok && third.says.contains("--version timed out"));
-        assert!(third.fix.unwrap().contains("ouro-v2 update --at-lull"));
         home.install("echo 'self-update: updated: a -> b'");
-        assert!(pass().ok);
+        let recovered = pass();
+        assert!(recovered.ok);
+        let rows = [first, second, third, recovered]
+            .map(|line| crate::doctor_report::row(&line, AREA.len()));
+        assert!(rows[2].contains("ouro-v2 update --at-lull"));
+        assert!(rows[3].contains("green") && !rows[3].contains("Fix"));
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            use std::io::Write;
+            writeln!(std::io::stdout(), "{}", rows.join("\n")).unwrap();
+        }
         home.install(slow);
         assert!(pass().ok);
         assert!(pass().ok);
@@ -643,9 +652,16 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
             assert_eq!(home.run().as_deref(), Some(result));
             let line = says(kept(home.path()).as_ref(), 0, 2_000);
             assert!(!line.ok);
-            let fix = line.fix.unwrap();
-            assert!(fix.contains("newer release"), "{fix}");
-            assert!(!fix.contains("within the hour") && !fix.contains("--at-lull"));
+            let row = crate::doctor_report::row(&line, AREA.len());
+            assert!(
+                row.contains("Fix (agent-runnable): wait for a newer release"),
+                "{row}"
+            );
+            assert!(!row.contains("within the hour") && !row.contains("--at-lull"));
+            if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                use std::io::Write;
+                writeln!(std::io::stdout(), "{row}").unwrap();
+            }
         }
     }
 
