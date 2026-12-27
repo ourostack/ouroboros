@@ -14,6 +14,7 @@ use windows_spawn::Job;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
 
@@ -71,8 +72,93 @@ impl Suspended {
     }
 }
 
+/// Win32 rejects TokenIsLessPrivilegedAppContainer on some builds. Check the defining
+/// opt-out instead: an in-memory read grant to this package works, one to all apps does not.
+fn verify_package_access(token: &OwnedHandle, expected: PSID) -> io::Result<()> {
+    // SAFETY: the duplicate is for AccessCheck only. All SIDs and the two-ACE ACL live
+    // through the call; these descriptors are never applied to any Windows object.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut handle = null_mut();
+        check(DuplicateToken(
+            token.as_raw_handle(),
+            SecurityIdentification,
+            &mut handle,
+        ))?;
+        let identity = OwnedHandle::from_raw_handle(handle);
+        let well_known = |kind| -> io::Result<_> {
+            let mut sid = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u32>())];
+            let mut size = size_of_val(&sid) as u32;
+            check(CreateWellKnownSid(
+                kind,
+                null_mut(),
+                sid.as_mut_ptr().cast(),
+                &mut size,
+            ))?;
+            Ok(sid)
+        };
+        let mut system = well_known(WinLocalSystemSid)?;
+        let mut everyone = well_known(WinWorldSid)?;
+        let mut packages = well_known(WinBuiltinAnyPackageSid)?;
+        let mut read = |package| -> io::Result<bool> {
+            let mut buf = [0u32;
+                (size_of::<ACL>()
+                    + 2 * (size_of::<ACCESS_ALLOWED_ACE>() + SECURITY_MAX_SID_SIZE as usize))
+                    .div_ceil(size_of::<u32>())];
+            let acl = buf.as_mut_ptr().cast();
+            check(InitializeAcl(acl, size_of_val(&buf) as u32, ACL_REVISION))?;
+            for sid in [everyone.as_mut_ptr().cast(), package] {
+                check(AddAccessAllowedAce(acl, ACL_REVISION, 1, sid))?;
+            }
+            let mut sd = SECURITY_DESCRIPTOR::default();
+            let ptr = (&raw mut sd).cast();
+            check(InitializeSecurityDescriptor(
+                ptr,
+                SECURITY_DESCRIPTOR_REVISION,
+            ))?;
+            check(SetSecurityDescriptorOwner(
+                ptr,
+                system.as_mut_ptr().cast(),
+                0,
+            ))?;
+            check(SetSecurityDescriptorGroup(
+                ptr,
+                system.as_mut_ptr().cast(),
+                0,
+            ))?;
+            check(SetSecurityDescriptorDacl(ptr, 1, acl, 0))?;
+            let mapping = GENERIC_MAPPING {
+                GenericRead: 1,
+                GenericWrite: 2,
+                GenericExecute: 4,
+                GenericAll: 7,
+            };
+            let mut privileges = PRIVILEGE_SET::default();
+            let mut len = size_of_val(&privileges) as u32;
+            let (mut granted, mut allowed) = (0, 0);
+            check(AccessCheck(
+                ptr,
+                identity.as_raw_handle(),
+                1,
+                &mapping,
+                &mut privileges,
+                &mut len,
+                &mut granted,
+                &mut allowed,
+            ))?;
+            Ok(allowed != 0)
+        };
+        if !read(expected)? || read(packages.as_mut_ptr().cast())? {
+            return Err(io::Error::other(
+                "Windows did not isolate access to this package",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_token(process: &OwnedHandle, expected: PSID) -> io::Result<()> {
-    let token = token(process.as_raw_handle())?;
+    let token = token(process.as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE)?;
     // SAFETY: scalar flags and counts use DWORD storage; the SID query needs pointer
     // alignment and space for the largest SID. Its pointer is used only inside that buffer.
     #[allow(unsafe_code)]
@@ -86,12 +172,13 @@ fn verify_token(process: &OwnedHandle, expected: PSID) -> io::Result<()> {
                 len,
                 &mut used,
             ))
+            .map_err(|e| io::Error::other(format!("token information class {class}: {e}")))
         };
-        let mut lpac = 0u32;
+        let mut confined = 0u32;
         get(
-            TokenIsLessPrivilegedAppContainer,
-            (&raw mut lpac).cast(),
-            size_of_val(&lpac) as u32,
+            TokenIsAppContainer,
+            (&raw mut confined).cast(),
+            size_of_val(&confined) as u32,
         )?;
         let mut caps = TOKEN_GROUPS::default();
         get(
@@ -106,13 +193,13 @@ fn verify_token(process: &OwnedHandle, expected: PSID) -> io::Result<()> {
             size_of_val(&buf) as u32,
         )?;
         let sid = (*buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
-        if lpac == 0 || caps.GroupCount != 0 || sid.is_null() || EqualSid(sid, expected) == 0 {
+        if confined == 0 || caps.GroupCount != 0 || sid.is_null() || EqualSid(sid, expected) == 0 {
             return Err(io::Error::other(
                 "Windows did not give the command the requested confined token",
             ));
         }
     }
-    Ok(())
+    verify_package_access(&token, expected)
 }
 
 struct Attributes(Vec<usize>);

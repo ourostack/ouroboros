@@ -84,12 +84,12 @@ fn profile_result(hr: i32) -> io::Result<()> {
     }
 }
 
-pub(super) fn token(process: HANDLE) -> io::Result<OwnedHandle> {
+pub(super) fn token(process: HANDLE, access: TOKEN_ACCESS_MASK) -> io::Result<OwnedHandle> {
     let mut raw = null_mut();
     // SAFETY: OpenProcessToken writes one owned handle on success.
     #[allow(unsafe_code)]
     unsafe {
-        check(OpenProcessToken(process, TOKEN_QUERY, &mut raw))?;
+        check(OpenProcessToken(process, access, &mut raw))?;
         Ok(OwnedHandle::from_raw_handle(raw))
     }
 }
@@ -99,7 +99,7 @@ fn name(id: WindowsFile) -> io::Result<String> {
     // user SID is borrowed only while that buffer is live.
     #[allow(unsafe_code)]
     unsafe {
-        let token = token(GetCurrentProcess())?;
+        let token = token(GetCurrentProcess(), TOKEN_QUERY)?;
         let mut buf = [0usize;
             (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
         let mut n = 0;
@@ -224,26 +224,36 @@ impl Bundle {
 
     fn entry(&self, wanted: Option<bool>) -> io::Result<bool> {
         let handle = self.file.as_raw_handle();
-        let (mut acl, mut sd) = (null_mut(), null_mut());
-        // SAFETY: GetSecurityInfo owns the ACL inside its returned descriptor. Only inspect
-        // validated basic ACEs, whose SID starts at SidStart. Never rewrite an ambiguous ACL.
+        // SAFETY: keep the raw, aligned self-relative descriptor alive while reading its
+        // DACL. Copy existing entries byte-for-byte, including their inheritance flags.
         #[allow(unsafe_code)]
         unsafe {
-            result(GetSecurityInfo(
+            let mut len = 0;
+            GetKernelObjectSecurity(handle, DACL_SECURITY_INFORMATION, null_mut(), 0, &mut len);
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut storage = vec![0usize; (len as usize).div_ceil(size_of::<usize>())];
+            let sd = storage.as_mut_ptr().cast();
+            check(GetKernelObjectSecurity(
                 handle,
-                SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut sd,
+                sd,
+                len,
+                &mut len,
             ))?;
-            let _sd = Local(sd);
-            if acl.is_null() || IsValidAcl(acl) == 0 {
+            let (mut has_acl, mut acl, mut defaulted) = (0, null_mut(), 0);
+            check(GetSecurityDescriptorDacl(
+                sd,
+                &mut has_acl,
+                &mut acl,
+                &mut defaulted,
+            ))?;
+            if has_acl == 0 || acl.is_null() || IsValidAcl(acl) == 0 {
                 return Err(io::Error::other("bundle lacks a valid DACL"));
             }
             let mut present = false;
+            let mut others = Vec::new();
             for index in 0..u32::from((*acl).AceCount) {
                 let mut raw = null_mut();
                 check(GetAce(acl, index, &mut raw))?;
@@ -254,6 +264,7 @@ impl Bundle {
                 let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
                 let sid = (&raw mut (*ace).SidStart).cast();
                 if EqualSid(sid, self.sid()) == 0 {
+                    others.push((raw, (*ace).Header));
                     continue;
                 }
                 if present
@@ -270,19 +281,34 @@ impl Bundle {
             let Some(add) = wanted.filter(|v| *v != present) else {
                 return Ok(present);
             };
-            let access = EXPLICIT_ACCESS_W {
-                grfAccessPermissions: ACCESS,
-                grfAccessMode: if add { GRANT_ACCESS } else { REVOKE_ACCESS },
-                Trustee: TRUSTEE_W {
-                    TrusteeForm: TRUSTEE_IS_SID,
-                    ptstrName: self.sid().cast(),
-                    ..Default::default()
-                },
-                ..Default::default()
+            let revision = u32::from((*acl).AclRevision);
+            let extra = if add {
+                std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)
+                    + GetLengthSid(self.sid()) as usize
+            } else {
+                0
             };
-            let mut new_acl = null_mut();
-            result(SetEntriesInAclW(1, &access, acl, &mut new_acl))?;
-            let _acl = Local(new_acl.cast());
+            let bytes = usize::from((*acl).AclSize) + extra;
+            let mut updated = vec![0u32; bytes.div_ceil(size_of::<u32>())];
+            let new_acl = updated.as_mut_ptr().cast();
+            check(InitializeAcl(new_acl, bytes as u32, revision))?;
+            let mut insert = add;
+            for (raw, header) in others {
+                if insert && u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+                    check(AddAccessAllowedAce(new_acl, revision, ACCESS, self.sid()))?;
+                    insert = false;
+                }
+                check(AddAce(
+                    new_acl,
+                    revision,
+                    u32::MAX,
+                    raw,
+                    u32::from(header.AceSize),
+                ))?;
+            }
+            if insert {
+                check(AddAccessAllowedAce(new_acl, revision, ACCESS, self.sid()))?;
+            }
             let mut descriptor = SECURITY_DESCRIPTOR::default();
             let ptr = (&raw mut descriptor).cast();
             check(InitializeSecurityDescriptor(
@@ -295,12 +321,7 @@ impl Bundle {
                 &mut control,
                 &mut revision,
             ))?;
-            check(SetSecurityDescriptorDacl(
-                ptr,
-                1,
-                new_acl,
-                i32::from(control & SE_DACL_DEFAULTED != 0),
-            ))?;
+            check(SetSecurityDescriptorDacl(ptr, 1, new_acl, defaulted))?;
             // Preserve how NTFS treats every other entry, including inherited and
             // protected entries. A fresh descriptor otherwise resets that policy.
             let inheritance = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
