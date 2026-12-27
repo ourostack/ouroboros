@@ -4742,6 +4742,10 @@ impl Daemon {
     /// the session's lock. Never fails a turn: a record that can't be written keeps waiting for
     /// the next turn boundary, and the failure is reported as `outbound_record_failed`.
     fn drain_outbound_records(&self, session: &str) {
+        self.drain_at_boundary(session, None);
+    }
+
+    fn drain_at_boundary(&self, session: &str, finished: Option<&str>) {
         match outbound_record::has_pending_records(self.bundle().root(), session) {
             Ok(false) => return,
             Ok(true) => {}
@@ -4777,7 +4781,7 @@ impl Daemon {
             }
         };
         if let Err(error) =
-            outbound_record::drain_pending_with_store(self.bundle().root(), &shared.arc, session)
+            outbound_record::drain_at_boundary(self.bundle().root(), &shared.arc, session, finished)
         {
             self.sink.emit(
                 TelemetryEvent::new(
@@ -6607,7 +6611,7 @@ impl Daemon {
         }
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
-        let looped = TrimmingExecutor::new(
+        let mut looped = TrimmingExecutor::new(
             &model,
             budget,
             &req.session,
@@ -6623,6 +6627,9 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        // A retry adds a new opening but a refusal covers every attempt of this key.
+        let mine = own - trim.messages_dropped;
+        looped.keep_from = mine;
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
@@ -6631,8 +6638,6 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        // Trimming only drops messages from before the turn's own.
-        let mine = own - trim.messages_dropped;
         let note_ran = |history: &[Message]| {
             let tools = receipts::ran(history.get(mine..).unwrap_or_default());
             self.steering.note_ran(&req.session, tools);
@@ -6734,7 +6739,7 @@ impl Daemon {
             // A clean turn's prompt left the stored history out, so it measures none of it.
             self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         }
-        self.drain_outbound_records(&req.session);
+        self.drain_at_boundary(&req.session, Some(key));
         // The loop's own history keeps every message of the turn, trimmed or not.
         let own = own - trim.messages_dropped;
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome);
@@ -7180,7 +7185,10 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
-        looped.keep_from = opened;
+        looped.keep_from = original_key
+            .as_deref()
+            .and_then(|key| resume::span(&history, key))
+            .map_or(opened, |(first, _, _)| first);
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
         let approvals = if listing.is_some()
@@ -7375,7 +7383,7 @@ impl Daemon {
             }
         };
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
-        self.drain_outbound_records(&req.session);
+        self.drain_at_boundary(&req.session, original_key.as_deref());
         self.after_turn();
         let delivered = delivered_by(history.get(opened..).unwrap_or_default(), &outcome);
         let mut report = self.render("resume", outcome, 0);
