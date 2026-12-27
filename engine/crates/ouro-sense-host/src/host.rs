@@ -186,6 +186,8 @@ struct Job {
     bound_approval: IngressApprovalContext,
     /// The machine that took it in, when it was another one and came with its database.
     came_from: Option<String>,
+    /// The side turn that had it, when it came in again after one.
+    side_turn: Option<String>,
 }
 
 /// What the agent gets of one attachment.
@@ -1359,6 +1361,7 @@ impl Host {
             params,
             bound_approval: IngressApprovalContext::NoneOpen,
             came_from: None,
+            side_turn: None,
         };
         // The turn can't end between this look and the hand-off: ending takes the same lock.
         let mut convs = lock(&self.inner.convs);
@@ -2233,6 +2236,7 @@ impl Host {
                 None => IngressApprovalContext::NoneOpen,
             },
             came_from: None,
+            side_turn: None,
         });
         Ok(Some(seq))
     }
@@ -2258,15 +2262,15 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
-        let owed = self.owes_a_word(&job, &ck).then(|| job.clone());
+        let owed = (self.owes_a_word(&job, &ck)).then(|| (job.clone(), self.side_told(&job)));
         let (start, joined) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
                 Entry::Occupied(conv) => (conv.into_mut(), false),
                 Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
             };
-            if let Some(owed) = owed {
-                conv.unheard.owe(owed, now);
+            if let Some((owed, told)) = owed {
+                conv.unheard.owe(owed, told, now);
             }
             match first {
                 true => (Some(job), 0),
@@ -6471,8 +6475,10 @@ impl Host {
         let (sent, now) = (params.sent_at, self.now());
         let waited = (sent > 0 && !relay::is_relay(&params.transport_meta))
             .then(|| format!("[Sent {}]", owed::ago(now, sent)));
-        let back = t.payload["side_turn"].as_str();
-        let back = back.map(|side| self.handed_back(&params, side));
+        let side_turn = t.payload["side_turn"].as_str().map(String::from);
+        let back = side_turn
+            .as_deref()
+            .map(|side| self.handed_back(&params, side));
         let waited = match (back, waited) {
             (Some(back), Some(waited)) => Some(format!("{back}\n{waited}")),
             (back, waited) => back.or(waited),
@@ -6493,6 +6499,7 @@ impl Host {
             told: false,
             files: unread_files(&params),
             params,
+            side_turn,
             burst: None,
             at: Instant::now(),
             bound_approval,
