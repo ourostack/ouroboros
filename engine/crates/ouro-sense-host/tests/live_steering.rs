@@ -1223,6 +1223,33 @@ impl ouro_sense_host::transcribe::Transcriber for NewEar {
 }
 
 #[test]
+fn a_damaged_shared_model_explains_the_repair_in_the_original_turn() {
+    let texts = Arc::new(Mutex::new(Vec::new()));
+    let seen = texts.clone();
+    let runner = FnRunner::new(move |req, _| {
+        seen.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("ok".into())
+    });
+    let rig = rig_with(runner, |c| {
+        let dir = &c.media.staging_root;
+        std::fs::write(dir.join("ggml-large-v3-turbo-q5_0.bin"), "damaged").unwrap();
+        let mut ear = ouro_sense_host::transcribe::Whisper::new(vec![dir.clone()]);
+        ear.tools.dirs = vec![dir.clone()];
+        ear.tools.builds.clear();
+        c.media.transcriber = Some(Arc::new(ear));
+    });
+    let (client, _) = connected(&rig, text_caps());
+    client.send_inbound(&voice_note(&rig, "first")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let heard = texts.lock().unwrap().clone();
+    assert_eq!(heard.len(), 1);
+    assert!(heard[0].contains("checksum; move it aside"), "{heard:?}");
+    assert!(!heard[0].contains("will follow"), "{heard:?}");
+    assert!(host_events(&rig, "files_not_ready").is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn a_burst_of_voice_notes_shares_one_setup_attempt() {
     let ear = Arc::new(NewEar {
         download: Some(SlowEar(Gate::default())),

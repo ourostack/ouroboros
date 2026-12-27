@@ -303,6 +303,10 @@ fn a_changed_managed_model_is_not_used_or_overwritten() {
     for bad in ["damaged", "", "short"] {
         std::fs::write(&model, bad).unwrap();
         assert!(!ear.ready(), "accepted {bad:?}");
+        assert!(
+            !ear.needs_setup(),
+            "manual repair cannot wait on a download"
+        );
         let why = ear.transcribe(&rig.audio).unwrap_err();
         assert!(why.contains("checksum"), "{why}");
         assert_eq!(ear.waiting_for_model(), Some(Waiting::Failed(why)));
@@ -335,14 +339,16 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     );
     w.model.url = online;
 
-    // A download that was cut off goes on from where it stopped.
-    std::fs::write(models.join(format!("{}.part", w.model.sha256)), "a mo").unwrap();
+    // An unowned partial might still have a writer. It is neither resumed nor retired.
+    let other = models.join(format!("{}.part", w.model.sha256));
+    std::fs::write(&other, "other writer").unwrap();
     w.set_up().unwrap();
     assert!(w.ready());
     assert_eq!(w.transcribe(&rig.audio).unwrap(), "hello");
     let kept = models.join("ggml-large-v3-turbo-q5_0.bin");
     assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a model");
-    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "other writer");
+    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 2);
 
     // A file isn't kept that isn't the one asked for.
     std::fs::remove_file(&kept).unwrap();
@@ -352,10 +358,11 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
         err.ends_with("what came is not the file it should be"),
         "{err}"
     );
-    // Only why it failed is left, for doctor.
+    // Only why it failed is left by us, for doctor.
     let why = models.join("ggml-large-v3-turbo-q5_0.why");
     assert_eq!(std::fs::read_to_string(why).unwrap(), err);
-    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "other writer");
+    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 2);
     assert_eq!(w.waiting_for_model(), Some(Waiting::Failed(err)));
 
     // Tools someone installs by hand while the daemon runs are found by the next voice note.
