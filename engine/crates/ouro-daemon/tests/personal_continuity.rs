@@ -198,6 +198,59 @@ fn an_unconfirmed_account_is_nobody_i_know() {
 }
 
 #[test]
+fn a_promise_in_my_own_words_belongs_to_the_chat_i_made_it_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let opened = h.ok(
+        "track_promise",
+        json!({"action": "open", "friend": "Jordan", "promise": "send the plan"}),
+    );
+    let id = opened["id"].as_str().unwrap();
+    let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+    let chat = ouro_arc::Place::Chat("imessage:chat-jordan".into());
+    assert_eq!(source.place, chat);
+    assert_eq!(source.at_ms, Some(h.clock.now_ms()));
+    assert_eq!(source.said_by, None, "whom it is owed to didn't say it");
+}
+
+#[test]
+fn a_speaker_is_named_only_when_let_in_and_the_account_is_theirs_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let person = |id: &str, name: &str, state: &str| {
+        let account = json!([{"provider": "imessage", "externalId": "+15550123"}]);
+        let body = json!({"id": id, "name": name, "trustLevel": "friend",
+            "admissionState": state, "externalIds": account});
+        friend(&h.root, id, body);
+    };
+    let message = json!({"params": {
+        "transport": "imessage", "conversation_id": "home", "sender_external_id": "+15550123",
+        "content_blocks": [{"kind": "text", "text": "pack the atlas"}]
+    }});
+    let event = ouro_arc::InboundEvent {
+        idempotency_key: "one",
+        transport: "imessage",
+        payload: &message,
+    };
+    h.store.record_inbound(&event, NOW).unwrap();
+    let said_by = || {
+        let ask = json!({"action": "open", "friend": "Robin", "words": "pack the atlas"});
+        let opened = h.ok("track_promise", ask);
+        let id = opened["id"].as_str().unwrap();
+        let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+        assert_eq!(source.place, ouro_arc::Place::Chat("imessage:home".into()));
+        source.said_by
+    };
+    person("robin", "Robin", "unverified");
+    assert_eq!(said_by(), None);
+    person("robin", "Robin", "active");
+    assert_eq!(said_by().as_deref(), Some("robin"));
+    // Two people on one phone: it may have been either.
+    person("kim", "Kim", "active");
+    assert_eq!(said_by(), None);
+}
+
+#[test]
 fn a_quoted_promise_keeps_the_speaking_chat_across_a_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());

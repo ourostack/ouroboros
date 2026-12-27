@@ -1238,7 +1238,7 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
-    /// The session before a side turn or a child started, keeping the chat's own thread.
+    /// The session before a child started or, for a side turn, its chat's.
     pub fn starting_session(&self) -> &str {
         let started = self
             .session_id
