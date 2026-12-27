@@ -4,6 +4,7 @@
 
 use crate::hub::Hub;
 use crate::outbox::Outbox;
+use ouro_sense_sdk::polled::PolledStream;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -101,11 +102,12 @@ pub(crate) fn serve(stream: TcpStream, hub: &Hub) {
         }
         Ok(response)
     };
+    let stream = PolledStream::new(stream);
     let Ok(mut ws) = tungstenite::accept_hdr_with_config(stream, check_headers, Some(cfg)) else {
         return;
     };
-    let _ = ws.get_ref().set_read_timeout(Some(POLL));
-    let _ = ws.get_ref().set_write_timeout(Some(WRITE_SLICE));
+    let _ = ws.get_ref().get_ref().set_read_timeout(Some(POLL));
+    let _ = ws.get_ref().get_ref().set_write_timeout(Some(WRITE_SLICE));
     let outbox = Outbox::new();
     let conn_id = hub.register_conn(Arc::clone(&outbox));
     // Frames the socket has not taken yet stay in tungstenite's buffer; new ones wait in the
