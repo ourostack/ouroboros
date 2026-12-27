@@ -360,6 +360,35 @@ fn went_wrong(step: ExecResult) -> Option<(String, String)> {
     Some((error.problem, fix))
 }
 
+/// The text of a file, in UTF-8 or as PowerShell's `>` and `Set-Content -Encoding UTF8` save it.
+fn as_text(bytes: &[u8]) -> std::io::Result<Zeroizing<String>> {
+    let text = if let Some(utf16) = bytes.strip_prefix(b"\xff\xfe") {
+        let units = utf16.chunks(2).map(|pair| match pair {
+            [low, high] => u16::from_le_bytes([*low, *high]),
+            // Half a character, which no text ends with.
+            _ => 0xd800,
+        });
+        String::from_utf16(&Zeroizing::new(units.collect::<Vec<_>>())).ok()
+    } else {
+        let utf8 = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        std::str::from_utf8(utf8).ok().map(String::from)
+    };
+    text.map(Zeroizing::new)
+        .ok_or_else(|| std::io::Error::other("it isn't text; save it as UTF-8"))
+}
+
+/// Whether `chosen` names the computer called `here`. Windows cuts the name it gives programs to
+/// 15 characters, and `hostname` prints the whole one.
+fn same_computer(chosen: &str, here: &str, windows: bool) -> bool {
+    let short = |name: &str| {
+        let name = name.trim().to_lowercase();
+        let name = name.strip_suffix(".local").unwrap_or(&name);
+        let longest = if windows { 15 } else { usize::MAX };
+        name.chars().take(longest).collect::<String>()
+    };
+    short(chosen) == short(here)
+}
+
 /// The answers, checked against each other and this computer before anything is written; or, with
 /// no account for a model, what the person has to get.
 fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecResult>, Stop> {
@@ -371,8 +400,9 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
         )
     };
     let as_shown = || format!("write the answers as {EXAMPLE}, then run `{again}`");
-    let text = std::fs::read_to_string(file)
+    let text = std::fs::read(file)
         .map(Zeroizing::new)
+        .and_then(|bytes| as_text(&bytes))
         .map_err(|e| bad(format!("{file} could not be read: {e}"), as_shown()))?;
     // The parser's own words can quote the file, and the file holds secrets.
     let given: Value = serde_json::from_str(&text).map_err(|e| {
@@ -423,17 +453,8 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
     }
 
     let here = hands.computer;
-    let same = |a: &str| {
-        let short = |name: &str| {
-            let name = name.trim().to_lowercase();
-            name.strip_suffix(".local")
-                .map(String::from)
-                .unwrap_or(name)
-        };
-        short(a) == short(here)
-    };
     match word(&given["computer"]) {
-        Some(chosen) if same(&chosen) => {}
+        Some(chosen) if same_computer(&chosen, here, cfg!(windows)) => {}
         chosen => {
             let problem = match chosen {
                 Some(chosen) => {
