@@ -8,6 +8,7 @@
 
 use crate::ax::{OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
+use crate::undo::{self, Undo};
 use crate::{ExecResult, TOOL_NAME, failure, previous, read_descriptor, restart_cli};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::ControlClient;
@@ -232,6 +233,10 @@ fn bring_back(
     ))
 }
 
+pub(crate) fn now_ms() -> u64 {
+    SystemClock.now_ms()
+}
+
 /// `ouro-v2 mind --bundle <b>`. The job's log gets a line only when there is something to say.
 pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
     // It finds a daemon's process with `ps` and stops it with `kill`.
@@ -246,20 +251,22 @@ pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
             String::new(),
         );
     }
-    let here = Here {
-        bundle,
-        exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from(TOOL_NAME)),
-        wait: wait
-            .and_then(|w| w.parse().ok())
-            .map_or(WAIT, Duration::from_secs),
-        now: &|| SystemClock.now_ms(),
-        run: &launchd::system,
-        agents: launchd::agents_dir(),
-        pause: Duration::from_millis(250),
-        comes_back: restart_cli::COMES_BACK,
-    };
+    let wait = wait.and_then(|w| w.parse().ok());
+    let here = Here::new(bundle, wait.map_or(WAIT, Duration::from_secs));
+    let undid = undo::pass(bundle, &now_ms, &|undo| here.start_after(undo));
     let when = ouro_arc::format_iso8601_utc(here.now_ms());
-    match pass(&here) {
+    let mut did = pass(&here);
+    if let Some(undid) = undid {
+        let also = did.as_ref().map(|did| format!("; {}", did.said));
+        let said = format!("{}{}", undid.said, also.unwrap_or_default());
+        if let Some(fix) = undid.fix {
+            let out = failure("mind", "undo_failed", format!("{when} {said}"), fix);
+            return reply(out, String::new());
+        }
+        let failed = did.is_some_and(|did| did.failed);
+        did = Some(Did { said, failed });
+    }
+    match did {
         Some(Did { said, failed: true }) => {
             let fix = format!(
                 "`{TOOL_NAME} status --bundle {0}` says whether it runs; stop it with what started it, then `{TOOL_NAME} up --bundle {0}`",
@@ -297,7 +304,101 @@ struct Here<'a> {
     comes_back: Duration,
 }
 
+impl<'a> Here<'a> {
+    fn new(bundle: &'a Path, wait: Duration) -> Self {
+        Self {
+            bundle,
+            exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from(TOOL_NAME)),
+            wait,
+            now: &now_ms,
+            run: &launchd::system,
+            agents: launchd::agents_dir(),
+            pause: Duration::from_millis(250),
+            comes_back: restart_cli::COMES_BACK,
+        }
+    }
+}
+
 impl Here<'_> {
+    /// Has the daemon that ran before the change `undo` put back run without that change: starts
+    /// it when none runs, and restarts one that started while the change was in place. Says what
+    /// it had to do.
+    fn start_after(&self, undo: &Undo) -> Result<Option<&'static str>, String> {
+        let look = self.look();
+        // Not after an undo that failed: the change may still be there.
+        let read_it = undo.undone() && (undo.armed_ms + 1..undo.began).contains(&look.started);
+        let Some(starter) = &undo.starter else {
+            return Ok(None);
+        };
+        if look.started > 0 && !read_it {
+            return Ok(None);
+        }
+        let verb = if read_it { "restart" } else { "start" };
+        if let Starter::Unit(unit) = starter {
+            // systemd gives up on one that keeps failing. Only one of these knows the unit, and
+            // the wait for an answer says whether it came back.
+            let _ = (self.run)("systemctl", &["--user", verb, unit]);
+            let _ = (self.run)("systemctl", &[verb, unit]);
+        }
+        if !read_it {
+            let owed = Owed {
+                started: look.gone.max(undo.daemon),
+                starter: starter.clone(),
+            };
+            self.start_as(&owed, &undo.agent)?;
+            return Ok(Some("the daemon had stopped, and a new one answers now"));
+        }
+        let asked = if matches!(starter, Starter::Unit(_)) {
+            Ok(String::new())
+        } else {
+            let bundle = self.bundle.to_string_lossy();
+            (self.run)(
+                &self.exe.to_string_lossy(),
+                &["restart", "--bundle", &bundle],
+            )
+        };
+        let back = || restart_cli::answering_since(self.bundle) > look.started;
+        if restart_cli::wait(self.comes_back, self.pause, back) {
+            return Ok(Some(
+                "the daemon had started with the change, so it was restarted, and a new one answers now",
+            ));
+        }
+        Err(asked.err().unwrap_or_else(|| {
+            format!(
+                "it was told to restart, and no new one has answered in {} s",
+                self.comes_back.as_secs()
+            )
+        }))
+    }
+
+    /// Starts `agent`'s daemon with what started the one before, and waits until it answers.
+    fn start_as(&self, owed: &Owed, agent: &str) -> Result<(), String> {
+        let (run, bundle) = (self.run, self.bundle);
+        let who = match &owed.starter {
+            Starter::Launchd => {
+                let started = launchd::start(run, &self.agents, agent, bundle, self.pause)
+                    .map_err(|e| format!("launchd didn't start it again: {e}"))?;
+                started.ok_or("no LaunchAgent runs it any more")?;
+                "launchd".to_owned()
+            }
+            Starter::Up => {
+                let bundle = bundle.to_string_lossy();
+                run(&self.exe.to_string_lossy(), &["up", "--bundle", &bundle])
+                    .map_err(|e| format!("the new one didn't start: {e}"))?;
+                format!("`{TOOL_NAME} up`")
+            }
+            Starter::Unit(unit) => format!("systemd ({unit})"),
+        };
+        let back = || restart_cli::answering_since(bundle) > owed.started;
+        if restart_cli::wait(self.comes_back, self.pause, back) {
+            return Ok(());
+        }
+        Err(format!(
+            "the one {who} starts hasn't answered in {} s",
+            self.comes_back.as_secs()
+        ))
+    }
+
     /// The systemd unit whose main process is `pid`, when systemd starts that again after a kill.
     fn unit(&self, pid: &str) -> Option<String> {
         let groups = (self.run)("cat", &[&format!("/proc/{pid}/cgroup")]).ok()?;
@@ -423,33 +524,62 @@ impl Host for Here<'_> {
     }
 
     fn start(&self, owed: &Owed) -> Result<(), String> {
-        let (run, bundle) = (self.run, self.bundle);
-        let agent = read_descriptor(bundle).map(|desc| desc.agent);
+        let agent = read_descriptor(self.bundle).map(|desc| desc.agent);
         let agent = agent.ok_or("someone has taken it down meanwhile")?;
-        let who = match &owed.starter {
-            Starter::Launchd => {
-                let started = launchd::start(run, &self.agents, &agent, bundle, self.pause)
-                    .map_err(|e| format!("launchd didn't start it again: {e}"))?;
-                started.ok_or("no LaunchAgent runs it any more")?;
-                "launchd".to_owned()
-            }
-            Starter::Up => {
-                let bundle = bundle.to_string_lossy();
-                run(&self.exe.to_string_lossy(), &["up", "--bundle", &bundle])
-                    .map_err(|e| format!("the new one didn't start: {e}"))?;
-                format!("`{TOOL_NAME} up`")
-            }
-            Starter::Unit(unit) => format!("systemd ({unit})"),
-        };
-        let back = || restart_cli::answering_since(bundle) > owed.started;
-        if restart_cli::wait(self.comes_back, self.pause, back) {
-            return Ok(());
-        }
-        Err(format!(
-            "the one {who} starts hasn't answered in {} s",
-            self.comes_back.as_secs()
-        ))
+        self.start_as(owed, &agent)
     }
+}
+
+/// The daemon that runs now: when it started, and what would start it again, or why nothing would.
+pub(crate) type Running = (u64, Result<Starter, String>);
+
+/// Has the minder look at the agent at `bundle`, which an undo needs before the change is made.
+/// Returns the agent's name, the daemon that runs now, and what whoever sets the undo should know
+/// of the minder.
+pub(crate) fn for_undo(bundle: &Path) -> Result<(String, Option<Running>, String), String> {
+    let agent = ouro_mind::Bundle::load(bundle).map_err(|e| e.to_string())?;
+    let agent = agent.agent.name;
+    let home = crate::user_home_dir().ok_or("this user has no home folder")?;
+    let exe = std::env::current_exe().map_err(|e| format!("{TOOL_NAME} can't be found: {e}"))?;
+    // As for `up`: a throwaway agent gets no job.
+    let folders = crate::agent_folders(crate::env_agent_home().as_deref(), Some(&home));
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let lives = bundle.parent().map(real);
+    if !folders.iter().any(|folder| Some(real(folder)) == lives) {
+        let folders: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+        return Err(format!(
+            "nothing would run it, since only an agent kept in {} is looked at every minute",
+            folders.join(" or ")
+        ));
+    }
+    let mac = cfg!(target_os = "macos");
+    let run = &launchd::system;
+    let mut note = keep(run, &home, &agent, bundle, &exe, mac)
+        .map_err(|why| format!("nothing would run it: {why}"))?
+        .map_or(String::new(), |said| {
+            format!(" Its job was missing or ran another copy, so it was put in place: {said}.")
+        });
+    if !mac {
+        // One that is enabled can still be stopped.
+        let timer = format!("ouro-v2-minder-{agent}.timer");
+        run("systemctl", &["--user", "start", &timer])
+            .map_err(|why| format!("nothing would run it: {why}"))?;
+        note.push_str(only_logged_in(run));
+    }
+    let here = Here::new(bundle, WAIT);
+    let started = here.look().started;
+    let running = (started > 0).then(|| (started, here.frozen(started).map(|f| f.starter)));
+    Ok((agent, running, note))
+}
+
+/// The warning a change needs on Linux when this user's timers end with their login.
+fn only_logged_in(run: Runner<'_>) -> &'static str {
+    let lingers = run("id", &["-u"])
+        .and_then(|id| run("loginctl", &["show-user", id.trim(), "--property=Linger"]));
+    if lingers.is_ok_and(|said| said.trim() == "Linger=yes") {
+        return "";
+    }
+    " But this machine runs it only while you are logged in: if the change could end your login, such as one to the network, run `loginctl enable-linger` first."
 }
 
 /// What `up` says of the minder of the agent at `bundle`, after writing its job when it is missing.
@@ -837,6 +967,15 @@ mod tests {
                         .push(format!("{program} {}", args.join(" ")));
                     Ok(String::new())
                 }
+                ("systemctl", ["--user", verb @ ("start" | "restart"), _])
+                | (_, [verb @ "restart", ..])
+                    if program != "systemctl" || args[0] == "--user" =>
+                {
+                    self.ran.borrow_mut().push(format!("{verb} it"));
+                    self.start(self.now.get() + 1);
+                    self.answer(WELL);
+                    Ok(String::new())
+                }
                 (_, ["up", ..]) => {
                     self.ran.borrow_mut().push("up".into());
                     if self.revive.get() {
@@ -856,7 +995,11 @@ mod tests {
         }
 
         fn look_now(&self) -> Option<Did> {
-            pass(&Here {
+            self.here(|here| pass(here))
+        }
+
+        fn here<T>(&self, act: impl FnOnce(&Here<'_>) -> T) -> T {
+            act(&Here {
                 bundle: &self.bundle(),
                 exe: self
                     .bin()
@@ -899,6 +1042,57 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn after_an_undo_the_daemon_runs_without_the_change() {
+        let unit = Starter::Unit("me.service".into());
+        for (starter, starts, restarts) in [
+            (Starter::Up, "up", "restart it"),
+            (Starter::Launchd, "kickstart", "restart it"),
+            (unit, "start it", "restart it"),
+        ] {
+            let agent = || {
+                let mut agent = Agent::new(Some(PLAIN));
+                agent.launchd = starter == Starter::Launchd;
+                agent.unit =
+                    matches!(starter, Starter::Unit(_)).then_some(("me.service", "always", true));
+                agent.revive.set(true);
+                agent
+            };
+            let after = |agent: &Agent, armed, began| {
+                let undo = Undo::ran("me", 7, starter.clone(), armed, began);
+                agent.here(|here| here.start_after(&undo)).unwrap()
+            };
+            let dead = agent();
+            dead.listener.borrow_mut().take();
+            let said = after(&dead, 10, 20).unwrap();
+            assert!(said.contains("had stopped"), "{said}");
+            assert_eq!(*dead.ran.borrow(), [starts]);
+
+            // One that started before the change never read it; one that started since the undo ran
+            // read what that put back.
+            for (armed, began, did) in [(8, 20, None), (1, 6, None), (1, 20, Some(restarts))] {
+                let runs = agent();
+                runs.answer(WELL);
+                let said = after(&runs, armed, began);
+                assert_eq!(said.is_some(), did.is_some(), "{said:?}");
+                assert_eq!(runs.ran.borrow().first().map(String::as_str), did);
+            }
+        }
+    }
+
+    #[test]
+    fn a_login_that_ends_the_minder_is_warned_of() {
+        let says = |linger: &'static str| {
+            only_logged_in(&move |program, _| match program {
+                "id" => Ok("501\n".into()),
+                _ => Ok(linger.into()),
+            })
+        };
+        assert_eq!(says("Linger=yes\n"), "");
+        assert!(says("Linger=no\n").contains("loginctl enable-linger"));
+        assert!(only_logged_in(&|_, _| Err("no logind".into())).contains("enable-linger"));
     }
 
     #[test]
