@@ -29,7 +29,7 @@ const CRON_SEARCH_DAYS = 8 * 366
 /** The values a cron field allows, in order, or null when it isn't valid. */
 function parseCronField(field: string, min: number, max: number, names: string[] = []): number[] | null {
   const valueOf = (token: string): number => {
-    const named = token === "" ? -1 : names.indexOf(token.toLowerCase())
+    const named = names.indexOf(token.toLowerCase())
     if (named >= 0) return named
     return /^\d+$/.test(token) ? Number.parseInt(token, 10) : Number.NaN
   }
