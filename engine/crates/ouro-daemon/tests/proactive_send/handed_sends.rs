@@ -74,7 +74,21 @@ fn check_send(world: &World, request: &ModelRequest) {
 
 #[test]
 fn a_refusal_after_continuation_and_approval_keeps_the_send() {
+    check_refused_approval(false);
+}
+
+#[test]
+fn overflow_during_approval_keeps_the_refused_turn_masked() {
+    check_refused_approval(true);
+}
+
+fn check_refused_approval(overflow: bool) {
     let (world, clock) = World::at_send_time();
+    if overflow {
+        // One older exchange can be trimmed without losing the active opening.
+        let earlier = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
+        turn(&world, "Earlier", Trust::Family, &earlier);
+    }
     let daemon = world.daemon.clone();
     let model = ScriptedModel::new(Box::new(move |request, step| {
         if step == 0 {
@@ -99,9 +113,8 @@ fn a_refusal_after_continuation_and_approval_keeps_the_send() {
             ModelEvent::Stop(StopReason::ToolUse),
         ])
     }));
-    let card = turn(&world, "PRIVATE booking", Trust::Family, &model)
-        .approval
-        .unwrap();
+    let original = turn(&world, "PRIVATE booking", Trust::Family, &model);
+    let card = original.approval.unwrap();
     let answer = ApprovalAnswer {
         checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
         digest: card["digest"].as_str().unwrap().into(),
@@ -109,14 +122,40 @@ fn a_refusal_after_continuation_and_approval_keeps_the_send() {
         actor_trust: Trust::Family,
     };
     clock.advance(60_000);
-    let refusing = ScriptedModel::failing(ModelError::Refused("safety".into()));
+    let refusing = ScriptedModel::new(Box::new(move |request, step| {
+        if overflow {
+            match step {
+                0 => return Err(ModelError::ContextOverflow("too long".into())),
+                1 => {
+                    return Ok(vec![
+                        ModelEvent::TextDelta("PRIVATE checkpoint".into()),
+                        ModelEvent::Stop(StopReason::MaxTokens),
+                    ]);
+                }
+                2 => assert!(
+                    request
+                        .messages
+                        .last()
+                        .unwrap()
+                        .text()
+                        .starts_with(ouro_core::turn::CONTINUE_PROMPT)
+                ),
+                _ => panic!("unexpected model step {step}"),
+            }
+        }
+        Err(ModelError::Refused("safety".into()))
+    }));
     let report = world
         .daemon
         .decide_approval(&answer, None, LaneName::Outward, &refusing)
         .unwrap();
     assert_eq!(report.status, "refused");
+    assert_eq!(refusing.call_count(), if overflow { 3 } else { 1 });
+    let store = world.daemon.arc_store().unwrap();
+    assert!(store.turn_refused(&original.inbound_key).unwrap());
+    let calls = refusing.requests();
     assert!(
-        refusing.requests()[0]
+        calls[0]
             .messages
             .last()
             .unwrap()
@@ -124,9 +163,60 @@ fn a_refusal_after_continuation_and_approval_keeps_the_send() {
             .contains(&sent_by("cli:w", LINE))
     );
 
+    if overflow {
+        println!(
+            "Approval resume / retry request lengths: {} / {}",
+            calls[0].messages.len(),
+            calls[1].messages.len()
+        );
+        assert!(calls[1].messages.len() < calls[0].messages.len());
+        let snapshot = store
+            .session_history_blob_with_generation(CHAT)
+            .unwrap()
+            .unwrap();
+        let messages: Vec<ouro_core::Message> = serde_json::from_str(&snapshot.body).unwrap();
+        let key = format!("turn:{}", original.inbound_key);
+        let opening = messages.iter().any(|m| m.id.as_ref() == Some(&key));
+        let checkpoint = messages
+            .iter()
+            .any(|m| m.text().contains("PRIVATE checkpoint"));
+        println!("Refusal journaled; opening stored={opening}, checkpoint stored={checkpoint}");
+        assert!(opening && checkpoint);
+    }
+    check_refused_send(&world);
+}
+
+#[test]
+fn a_sense_refusal_records_the_send_before_the_next_turn() {
+    let (world, _) = World::at_send_time();
+    let ask = format!(r#"/tool sense_status {{"note":"{HOLD} PRIVATE"}}"#);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", &ask));
+    world.model.wait_until_held();
+    assert!(send(&world.daemon));
+    world
+        .model
+        .refuse_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    world.model.release();
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    assert_eq!(
+        world.outbox.sent().last().unwrap().1,
+        ouro_sense_host::runner::REFUSAL_REPLY
+    );
+    check_refused_send(&world);
+}
+
+fn check_refused_send(world: &World) {
+    let now = world.daemon.clock().now_ms();
+    for trust in [Trust::Family, Trust::Friend] {
+        let exchange = recent_exchange(&world.daemon, CHAT, trust, now);
+        println!("At refusal, before next turn ({trust:?}): {exchange}");
+        assert!(!exchange.contains("PRIVATE"));
+        assert_eq!(exchange.matches(LINE).count(), 1);
+    }
     let next = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
-    turn(&world, "Did you send it?", Trust::Friend, &next);
-    check_send(&world, &next.requests()[0]);
+    turn(world, "Did you send it?", Trust::Friend, &next);
+    check_send(world, &next.requests()[0]);
 }
 
 #[test]
