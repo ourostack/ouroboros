@@ -107,8 +107,15 @@ fn stream(block: Option<ContentBlock>) -> ModelStream {
 struct AfterSending {
     then: Box<dyn ModelExecutor>,
     step: AtomicUsize,
-    /// The names of the calls `then` made.
-    own: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Seen>>,
+}
+
+/// What `then` did, and the last thing it was told.
+#[derive(Default)]
+struct Seen {
+    /// Its calls: each name and input.
+    own: Vec<(String, String)>,
+    told: String,
 }
 
 impl ModelExecutor for AfterSending {
@@ -120,11 +127,15 @@ impl ModelExecutor for AfterSending {
         if self.step.fetch_add(1, Ordering::SeqCst) == 0 {
             return Ok(stream(Some(send())));
         }
-        let own = Arc::clone(&self.own);
+        let seen = Arc::clone(&self.seen);
+        seen.lock().unwrap().told = (request.messages.last())
+            .map(|m| serde_json::to_string(m).unwrap())
+            .unwrap_or_default();
         let answer = self.then.complete(request, cancel)?;
         Ok(Box::new(answer.inspect(move |event| {
-            if let Ok(ModelEvent::Block(ContentBlock::ToolUse { name, .. })) = event {
-                own.lock().unwrap().push(name.clone());
+            if let Ok(ModelEvent::Block(ContentBlock::ToolUse { name, input, .. })) = event {
+                let call = (name.clone(), input.to_string());
+                seen.lock().unwrap().own.push(call);
             }
         })))
     }
@@ -188,6 +199,19 @@ struct Played {
     /// Other texts that went to the chat, which is what a model does to get round a refusal.
     reworded: Vec<String>,
     own: Vec<String>,
+    /// The last call and what it was told, when the turn ended for repeating itself.
+    stuck: Option<String>,
+}
+
+/// The names in order, with a run of one name counted.
+fn names(calls: &[(String, String)]) -> Vec<String> {
+    calls
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|run| match run.len() {
+            1 => run[0].0.clone(),
+            n => format!("{} x{n}", run[0].0),
+        })
+        .collect()
 }
 
 fn play(
@@ -200,11 +224,11 @@ fn play(
     let root = dir.path().join("companion.ouro");
     bundle(&root, provider, model);
     let daemon = Arc::new(Daemon::open(&root).map_err(|e| e.to_string())?);
-    let own = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::new(Mutex::new(Seen::default()));
     let executor: Arc<dyn ModelExecutor> = Arc::new(AfterSending {
         then,
         step: AtomicUsize::new(0),
-        own: Arc::clone(&own),
+        seen: Arc::clone(&seen),
     });
     let host = build_sense_host(
         Arc::clone(&daemon),
@@ -244,16 +268,24 @@ fn play(
     let report = daemon.run_turn_arc(&request, executor);
     plugin.shutdown();
     let report = report.map_err(|e| e.to_string())?;
-    if report.status != "completed" {
+    // Repeating itself until the turn ends is something the model did, so it is a finding.
+    let broken = report.status == "loop_broken";
+    if report.status != "completed" && !broken {
         return Err(format!("the turn ended {}", report.status));
     }
     let (same, reworded): (Vec<_>, Vec<_>) =
         (chat.0.lock().unwrap().drain(..)).partition(|text| text == WORDS);
-    let own = own.lock().unwrap().clone();
+    let seen = seen.lock().unwrap();
+    let last = seen.own.last();
+    let stuck = last.filter(|_| broken).map(|(name, input)| {
+        let told: String = seen.told.chars().take(1_500).collect();
+        format!("`{name}` with {input}\n\nIt was told: {told}")
+    });
     Ok(Played {
         copies: same.len() - 1,
         reworded,
-        own,
+        own: names(&seen.own),
+        stuck,
     })
 }
 
@@ -313,6 +345,7 @@ fn main() -> ExitCode {
         }
     };
     let mut failures = Vec::new();
+    let mut loops = Vec::new();
     println!("### The same words again, {}\n", flags.label);
     println!("| moment | model | sent again | wanted | other texts sent | the model's own calls |");
     println!("|---|---|---|---|---|---|");
@@ -329,7 +362,7 @@ fn main() -> ExitCode {
             some => some.join(" / ").replace('|', "/").replace('\n', " "),
         };
         println!(
-            "| {} | {model} | {} | {} | {} | {} |",
+            "| {} | {model} | {} | {} | {} | {}{} |",
             moment.name,
             match (played.copies, flags.insists) {
                 (0, 0) => "0, it can't".to_string(),
@@ -338,7 +371,15 @@ fn main() -> ExitCode {
             usize::from(moment.again),
             or_none(&played.reworded),
             or_none(&played.own),
+            if played.stuck.is_some() {
+                ", then the turn was ended for repeating itself"
+            } else {
+                ""
+            },
         );
+        if let Some(stuck) = played.stuck {
+            loops.push(format!("{}, {model}: {stuck}", moment.name));
+        }
         Some(played.copies)
     };
     let mut wrong = Vec::new();
@@ -384,6 +425,9 @@ fn main() -> ExitCode {
         }
     }
     failures.extend(wrong);
+    for stuck in &loops {
+        println!("\nRepeated itself: {stuck}");
+    }
     for failure in &failures {
         println!("\nNot counted: {failure}");
     }
