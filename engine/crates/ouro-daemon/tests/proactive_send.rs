@@ -170,7 +170,7 @@ struct Hold {
 #[derive(Default)]
 struct SeeingModel {
     requests: Mutex<Vec<ModelRequest>>,
-    refuse_next: std::sync::atomic::AtomicBool,
+    after_hold: Mutex<Option<ouro_mind::testing::ScriptedModel>>,
     hold: Mutex<Hold>,
     hold_changed: Condvar,
 }
@@ -216,8 +216,8 @@ impl ModelExecutor for SeeingModel {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         self.requests.lock().unwrap().push(request.clone());
-        if self.refuse_next.swap(false, Ordering::SeqCst) {
-            return Err(ModelError::Refused("safety".into()));
+        if let Some(model) = self.after_hold.lock().unwrap().as_ref() {
+            return model.complete(request, cancel);
         }
         let held = request
             .messages
