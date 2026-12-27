@@ -152,10 +152,11 @@ describe("a private runtime inside the daemon", () => {
     child.kill()
   })
 
-  it("gets a process of its own after the daemon died during a job, until a job ends there", async () => {
+  it("gets a process of its own after the daemon died during a job, until this daemon has been up ten minutes", async () => {
     // What a daemon that died mid-job leaves behind.
     fs.mkdirSync(path.dirname(markFile()), { recursive: true })
     fs.writeFileSync(markFile(), "")
+    const uptime = vi.spyOn(process, "uptime").mockReturnValue(5)
     expect(startPrivateRuntimeInProcess("butler")).toBeNull()
 
     const { manager: processes, spawn } = manager()
@@ -164,35 +165,61 @@ describe("a private runtime inside the daemon", () => {
     expect(spawn).toHaveBeenCalledOnce()
     expect(processes.getAgentSnapshot("butler")?.pid).toBe(4321)
 
-    // The spawned worker's own handler, as agent-entry makes it.
+    // The spawned worker's own handler, as agent-entry makes it: a job that ends well there proves nothing about the next.
     const reply = vi.fn()
     const handle = createPrivateRuntimeMessageHandler({ agentName: "butler", worker: { run: vi.fn(), cancelMessage: vi.fn(), handleMessage: vi.fn(async () => undefined) }, reply })
     await handle({ type: "message", dispatchId: "one" })
     expect(reply).toHaveBeenCalledWith(expect.objectContaining({ ok: true }))
+    uptime.mockReturnValue(599)
+    expect(startPrivateRuntimeInProcess("butler")).toBeNull()
+    uptime.mockReturnValue(600)
     expect(startPrivateRuntimeInProcess("butler")).not.toBeNull()
+    uptime.mockRestore()
   })
 
-  it("keeps its mark while any job runs, and a cancel leaves none", async () => {
+  it("keeps its mark while any job runs", async () => {
     const first = gate()
-    const handleMessage = vi.fn(async (message: unknown) => { if ((message as { dispatchId: string }).dispatchId === "one") await first.opened })
-    const handle = createPrivateRuntimeMessageHandler({ agentName: "butler", worker: { run: vi.fn(), cancelMessage: vi.fn(), handleMessage }, reply: vi.fn(), insideDaemon: true })
-    const one = handle({ type: "message", dispatchId: "one" })
-    await handle({ type: "message", dispatchId: "two" })
+    const second = gate()
+    runPrivateRuntimeTurn.mockImplementationOnce(() => first.opened).mockImplementationOnce(() => second.opened)
+    const child = startPrivateRuntimeInProcess("butler")!
+    child.send({ type: "message", dispatchId: "one" })
+    child.send({ type: "message", dispatchId: "two" })
     expect(fs.existsSync(markFile())).toBe(true)
     first.open()
-    await one
+    await vi.waitFor(() => expect(runPrivateRuntimeTurn).toHaveBeenCalledTimes(2))
+    expect(fs.existsSync(markFile())).toBe(true)
+    second.open()
+    await vi.waitFor(() => expect(fs.existsSync(markFile())).toBe(false))
+    child.kill()
+  })
+
+  it("takes its mark away when stopped on purpose, even if the job outlasts the stop, and starts nothing more", async () => {
+    const started = gate()
+    const job = gate()
+    runPrivateRuntimeTurn.mockImplementation(async () => { started.open(); await job.opened })
+    const child = startPrivateRuntimeInProcess("butler")!
+    const exit = new Promise((resolve) => child.once("exit", resolve))
+    child.send({ type: "message", dispatchId: "one" })
+    child.send({ type: "message", dispatchId: "waits" })
+    await started.opened
+    child.kill()
     expect(fs.existsSync(markFile())).toBe(false)
-    await handle({ type: "ouro.privateRuntimeDispatchCancel", dispatchId: "one" })
+    child.send({ type: "message", dispatchId: "late" })
+    expect(fs.existsSync(markFile())).toBe(false)
+    job.open()
+    await exit
+    expect(runPrivateRuntimeTurn).toHaveBeenCalledOnce()
     expect(fs.existsSync(markFile())).toBe(false)
   })
 
   it("still runs a job when its mark can't be written", async () => {
     fs.mkdirSync(getAgentRoot("butler"), { recursive: true })
     fs.writeFileSync(path.dirname(markFile()), "a file where the folder should be")
-    const reply = vi.fn()
-    const handle = createPrivateRuntimeMessageHandler({ agentName: "butler", worker: { run: vi.fn(), cancelMessage: vi.fn(), handleMessage: vi.fn(async () => undefined) }, reply, insideDaemon: true })
-    await handle({ type: "message", dispatchId: "one" })
-    expect(reply).toHaveBeenCalledWith(expect.objectContaining({ ok: true }))
+    const child = startPrivateRuntimeInProcess("butler")!
+    const result = new Promise((resolve) => child.once("message", resolve))
+    child.send({ type: "message", dispatchId: "one" })
+    expect(await result).toMatchObject({ dispatchId: "one", ok: true })
+    child.kill()
   })
 
   it("exits with an error when it can't start", async () => {

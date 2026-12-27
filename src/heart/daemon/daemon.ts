@@ -2384,7 +2384,7 @@ export class OuroDaemon {
               if (!runtimeEvidenceByAgent.has(record.agent)) {
                 const snapshot = this.processManager.listAgentSnapshots().find((candidate) =>
                   candidate.name === record.agent && candidate.channel === "private-runtime"
-                    && candidate.status === "running" && candidate.pid !== null && candidate.startedAt !== null,
+                    && candidate.status === "running" && candidate.startedAt !== null,
                 )
                 runtimeEvidenceByAgent.set(record.agent, snapshot?.startedAt ? { observedAt: snapshot.startedAt } : null)
               }

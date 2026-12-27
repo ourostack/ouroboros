@@ -22,6 +22,9 @@ function safeDispatchError(error: unknown): string {
   return "private-runtime worker failed; inspect the worker's redacted runtime diagnostics"
 }
 
+/** After a daemon died during a job, jobs stay out of the daemon until it has been up this long: the span in which linux-service.ts counts crashes. */
+const APART_SECONDS = 600
+
 /** Present while a job runs inside the daemon, so one left behind means the daemon died during it. */
 const markPath = (agentName: string): string => path.join(getAgentRoot(agentName), "state", "job-in-daemon")
 
@@ -44,12 +47,10 @@ export function createPrivateRuntimeMessageHandler(options: {
   agentName: string
   worker: PrivateRuntimeWorkerController
   reply: (result: PrivateRuntimeDispatchResult) => void
-  insideDaemon?: boolean
 }): (message: unknown) => Promise<void> {
   const { agentName, worker, reply } = options
   const readinessPendingDispatchIds = new Set<string>()
   const cancelledReadinessDispatchIds = new Set<string>()
-  let jobs = 0
   return async (message: unknown): Promise<void> => {
     /* v8 ignore next -- callers pass only objects @preserve */
     const envelope = message && typeof message === "object" ? message as {
@@ -63,8 +64,6 @@ export function createPrivateRuntimeMessageHandler(options: {
       return
     }
     const dispatchId = typeof envelope?.dispatchId === "string" ? envelope.dispatchId : null
-    jobs += 1
-    if (options.insideDaemon) mark(agentName, true)
     try {
       if (typeof envelope?.externalEvent?.source === "string") {
         if (dispatchId) readinessPendingDispatchIds.add(dispatchId)
@@ -88,9 +87,6 @@ export function createPrivateRuntimeMessageHandler(options: {
         meta: { agentName, error: error instanceof Error ? error.message : String(error) },
       })
     } finally {
-      jobs -= 1
-      // They all ended, well or badly, without taking the process down.
-      if (jobs === 0) mark(agentName, false)
       if (dispatchId) {
         readinessPendingDispatchIds.delete(dispatchId)
         cancelledReadinessDispatchIds.delete(dispatchId)
@@ -107,16 +103,17 @@ export function createPrivateRuntimeMessageHandler(options: {
  * It answers to the parts of ChildProcess the process manager uses, and has no pid. Its turns keep their own agent name
  * and stay out of the daemon's turn queue, so a chat never waits for a background job.
  *
- * Null when the daemon died during its last job here. What killed it may do so again, and a service stops restarting a
- * daemon that keeps dying, so the worker then gets a process of its own until a job ends in it.
+ * Null when the last daemon died during a job here and this one is younger than APART_SECONDS. What killed it may do so
+ * again, and a service stops restarting a daemon that keeps dying, so the worker then gets a process of its own. A job
+ * that ends well there proves nothing about the next one, so only time ends it.
  */
 export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | null {
-  if (fs.existsSync(markPath(agentName))) {
+  if (process.uptime() < APART_SECONDS && fs.existsSync(markPath(agentName))) {
     emitNervesEvent({
       level: "warn",
       component: "senses",
       event: "senses.private_runtime_kept_apart",
-      message: "the daemon died during its last background job, so the next one gets a process of its own",
+      message: "the daemon died during a background job, so for now they get a process of their own",
       meta: { agentName },
     })
     return null
@@ -142,11 +139,12 @@ export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | 
       (options) => runPrivateRuntimeTurn({ ...options, signal: stop.signal }),
       /* v8 ignore next -- only a habit names its own folder; the worker's habit tests cover that @preserve */
       (pendingDir) => hasPendingMessages(pendingDir ?? getPrivateRuntimePendingDir(agentName)),
+      undefined,
+      stop.signal,
     )
     return createPrivateRuntimeMessageHandler({
       agentName,
       worker,
-      insideDaemon: true,
       reply: (result) => { if (!exited) events.emit("message", result) },
     })
   })()
@@ -165,18 +163,22 @@ export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | 
     connected: true,
     send(message: unknown, sent?: (error: Error | null) => void): boolean {
       running += 1
+      if (!stop.signal.aborted) mark(agentName, true)
       void handler
         .then((handle) => runAsAgent(agentName, () => runBesideTurnQueue(() => handle(message))))
         .catch(() => undefined) // a failed start has been reported above
         .finally(() => {
           running -= 1
-          if (stop.signal.aborted && running === 0) exit(0, null)
+          if (running > 0) return
+          if (stop.signal.aborted) exit(0, null)
+          else mark(agentName, false)
         })
       sent?.(null)
       return true
     },
     kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
       stop.abort(new Error("the daemon is stopping its private runtime"))
+      mark(agentName, false) // a stop on purpose, even if a job outlasts it
       if (signal === "SIGKILL") setImmediate(() => exit(null, "SIGKILL"))
       else if (running === 0) setImmediate(() => exit(0, null))
       return true
