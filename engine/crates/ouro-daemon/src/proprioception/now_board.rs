@@ -365,7 +365,9 @@ impl View<'_> {
         tasks.retain(|t| {
             let over = |m: &JobMonitor| m.done || monitors::kept_by(self.arc, t, m).is_some();
             if t.status == TASK_PAUSED && watches.get(&t.id).is_some_and(|m| !over(m)) {
-                board.paused_watches.push((t.id.clone(), hide_link_keys(&t.prompt)));
+                board
+                    .paused_watches
+                    .push((t.id.clone(), hide_link_keys(&t.prompt)));
             }
             t.enabled
                 && matches!(t.status.as_str(), "active" | "running" | TASK_WATCHING)
@@ -417,12 +419,12 @@ impl View<'_> {
                     }
                     // A watch's title is only its job's id.
                     let watch = watches.contains_key(&task.id);
-                    let what = if watch { &task.prompt } else { &task.title };
+                    let what = hide_link_keys(if watch { &task.prompt } else { &task.title });
                     if task.status == "running" {
-                        work.running.push(what.clone());
+                        work.running.push(what);
                     } else {
                         let at = task.next_run_ms.map(|at| at.saturating_sub(now_ms));
-                        work.wakes.push((what.clone(), at));
+                        work.wakes.push((what, at));
                     }
                 }
                 for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {

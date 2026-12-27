@@ -400,9 +400,9 @@ fn percent_decoded(part: &str) -> Cow<'_, str> {
 
 /// Whether `run` reads as drawn at random and not as words, a name or a number: it keeps changing
 /// between small letters, capitals and digits. The shares were set on 27 December 2026 by trying
-/// them on made-up keys (at 22 characters about 1 in 100 looks like a name, 1 in 20 when it is
-/// all letters; at 43, about 1 in 2,000 and 1 in 100) and on the 19,108 links in this repository and Slugger's desk (143 were hidden, most of
-/// them random ids).
+/// them on made-up keys and on the 19,108 links in this repository and Slugger's desk. At 22
+/// characters about 1 key in 100 looks like a name, 1 in 20 when it is all letters; at 43, about
+/// 1 in 2,000 and 1 in 100. Of the links, 143 were hidden, most of them random ids.
 fn looks_random(run: &str) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
