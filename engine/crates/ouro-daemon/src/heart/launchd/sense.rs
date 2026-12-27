@@ -1,6 +1,9 @@
 //! Recover one loaded sense without taking its registration away from launchd.
 
-use super::{Runner, Service, agents_dir, printed_arguments, sense_definition, sense_id, system};
+use super::{
+    Runner, Service, agents_dir, printed_arguments, sense_definition, sense_id, system,
+    unique_endpoint,
+};
 use crate::heart::copies;
 use crate::nerves::sense_checks::copy_with;
 use crate::{
@@ -69,6 +72,28 @@ struct Location {
     notes: Value,
 }
 
+fn observed(senses: &Value, id: &str, how: SenseRestart) -> Result<bool, String> {
+    let current = senses["senses"]
+        .as_array()
+        .and_then(|all| all.iter().find(|s| s["id"] == id))
+        .ok_or("the running daemon does not know this sense")?;
+    if current["enabled"] != true || current["paused"] != false || senses["paused"] != false {
+        return Err(format!(
+            "cannot confirm that sense-{id} is enabled and unpaused"
+        ));
+    }
+    if current["elsewhere"] == true {
+        return Err(format!(
+            "the daemon last heard sense-{id} on another machine"
+        ));
+    }
+    if matches!(how, SenseRestart::Reload) && current["connected"] != false {
+        return Err(format!("sense-{id} is no longer known to be disconnected"));
+    }
+    // Older daemons cannot vouch for a synced sense's ownership.
+    Ok(senses["hears_copies"] == true && current["elsewhere"] == false)
+}
+
 fn location(daemon: &Daemon, request: Option<(&str, SenseRestart)>) -> Result<Location, String> {
     let root = daemon.bundle().root();
     let desc = read_descriptor(root)
@@ -87,20 +112,7 @@ fn location(daemon: &Daemon, request: Option<(&str, SenseRestart)>) -> Result<Lo
         {
             return Err("the daemon's agent or sense socket changed".into());
         }
-        let senses = &status["senses"];
-        let current = senses["senses"]
-            .as_array()
-            .and_then(|all| all.iter().find(|s| s["id"] == id))
-            .ok_or("the running daemon does not know this sense")?;
-        if current["enabled"] != true || current["paused"] != false || senses["paused"] != false {
-            return Err(format!(
-                "cannot confirm that sense-{id} is enabled and unpaused"
-            ));
-        }
-        if matches!(how, SenseRestart::Reload) && current["connected"] != false {
-            return Err(format!("sense-{id} is no longer known to be disconnected"));
-        }
-        senses["hears_copies"] == true
+        observed(&status["senses"], id, how)?
     } else {
         if desc.pid != std::process::id() {
             return Err("another daemon now owns this bundle".into());
@@ -158,7 +170,7 @@ fn local_job(
             agent.name
         )));
     }
-    if let Some(store) = daemon.open_arc_readonly().map_err(|e| e.to_string())?
+    if let Some(store) = daemon.report_store().map_err(|e| e.to_string())?
         && (store
             .flag(crate::PAUSE_CONTROL_FLAG)
             .map_err(|e| e.to_string())?
@@ -175,19 +187,20 @@ fn local_job(
         )));
     }
     ownership(id, &here.notes, here.observing)?;
+    let ambiguous = || Block::Unknown(format!("sense-{id} has conflicting connection arguments"));
     let mut found = None;
     for file in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let path = file.map_err(|e| e.to_string())?.path();
         if !path.extension().is_some_and(|ext| ext == "plist") {
             continue;
         }
-        let Some((name, job)) = sense_definition(run, path, &here.socket)? else {
+        let Some(definition) = sense_definition(run, path, &here.socket, Some(id))? else {
             continue;
         };
-        if name != id {
-            continue;
+        if !definition.unique {
+            return Err(ambiguous());
         }
-        if found.replace(job).is_some() {
+        if found.replace(definition.job).is_some() {
             return Err(Block::Unknown(format!(
                 "more than one job defines sense-{id} for this socket"
             )));
@@ -207,11 +220,14 @@ fn local_job(
     };
     let args = printed_arguments(&loaded)
         .ok_or_else(|| Block::Unknown(format!("cannot read the arguments of {}", job.label)))?;
-    if sense_id(&args, &here.socket)? != Some(id) {
+    if sense_id(&args, &here.socket) != Some(id) {
         return Err(Block::Leave(format!(
             "cannot confirm that {} runs sense-{id} for this bundle",
             job.label
         )));
+    }
+    if !unique_endpoint(&args) {
+        return Err(ambiguous());
     }
     Ok(job)
 }
@@ -597,6 +613,65 @@ mod tests {
                 assert_eq!(wakes[0].next_run_ms, Some(450_000));
             }
         }
+    }
+
+    #[test]
+    fn both_cli_repairs_respect_the_live_daemons_remembered_owner() {
+        let mut live = json!({"paused":false, "hears_copies":true, "senses":[
+            {"id":"mail","enabled":true,"paused":false,"connected":false,"elsewhere":true}
+        ]});
+        for how in [SenseRestart::InPlace, SenseRestart::Reload] {
+            assert!(
+                observed(&live, "mail", how)
+                    .unwrap_err()
+                    .contains("another machine")
+            );
+        }
+        live["senses"][0]["elsewhere"] = Value::Null;
+        assert!(!observed(&live, "mail", SenseRestart::InPlace).unwrap());
+        live["senses"][0]["elsewhere"] = json!(false);
+        assert!(observed(&live, "mail", SenseRestart::InPlace).unwrap());
+    }
+
+    #[test]
+    fn an_ambiguous_listener_blocks_setup_but_not_recovery_of_another_sense() {
+        let mac = Mac::new();
+        let run = |p: &str, a: &[&str]| {
+            let text = mac.run(p, a)?;
+            if p == "plutil" && a[4].ends_with("voice.plist") {
+                let mut v: Value = serde_json::from_str(&text).unwrap();
+                v["ProgramArguments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .splice(1..1, [json!("--sense-socket"), json!("/other.sock")]);
+                return Ok(v.to_string());
+            }
+            Ok(text)
+        };
+        let jobs = super::super::defined_senses(&run, mac.dir.path(), mac.daemon.bundle().root());
+        assert!(jobs.iter().any(|(id, _)| id == "voice"));
+        assert!(mac.job("voice", &run).is_err());
+        assert!(mac.job("mail", &run).is_ok());
+    }
+
+    #[test]
+    fn a_refused_repair_never_upgrades_an_old_database() {
+        let mac = Mac::new();
+        let db = ouro_arc::bundle_db_path(mac.daemon.bundle().root());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE old_state (id INTEGER)")
+            .unwrap();
+        drop(conn);
+        let before = std::fs::read(&db).unwrap();
+        let result = local_job(
+            &mac.daemon,
+            "mail",
+            &|_, _| panic!("must not touch launchd"),
+            mac.dir.path(),
+            || Err("no running daemon".into()),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
     }
 
     #[test]

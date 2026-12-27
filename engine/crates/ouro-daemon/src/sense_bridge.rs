@@ -1177,6 +1177,9 @@ pub(crate) fn senses_with_pauses(
             "paused": sense_paused,
             "enabled": sc.enabled,
             "connected": connected,
+            // A copy restarting its sense may omit it from a note. The running
+            // daemon remembers where it was; a separate CLI process does not.
+            "elsewhere": daemon.copies().map(|c| c.is_elsewhere(None, name)),
             "health": health,
         }));
     }
