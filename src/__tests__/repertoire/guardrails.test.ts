@@ -1392,6 +1392,17 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["after a program's here-document", `node - <<'E'\nconst a = b ?? c\nE\nrm -rf fri*`],
       ["in a program's here-document that the shell expands", `python3 - <<E\n$(rm -rf fri*)\nE`],
       ["in a script that a shell runs", `cat > /tmp/x.py <<'E'\nrm -rf fri*\nE\nsh /tmp/x.py`],
+      ["after an empty here-document", `python3 - <<'E'\nE\nrm -rf fri*\nE`],
+      ["in a loop over words that look like a program", `for g in python3 -c 'fri*'; do rm -rf $g; done`],
+      ["among another command's arguments", `git rm -rfq --ignore-unmatch -- python3 -c 'fri*'`],
+      ["that a program prints for a shell", `python3 -c 'print("rm -rf",\n"fri*")' | sh;`],
+      ["that a program prints for a quoted shell", `python3 -c 'print("rm -rf",\n"fri*")' | "sh"`],
+      ["that a program prints for perl", `python3 -c 'print("rm -rf",\n"fri*")' | perl -ne 'system $_'`],
+      ["in a script a shell reads", `cat > x.py <<'E'\nrm -rf fri*\nE\nsh<x.py`],
+      ["in a script that runs itself", `cat > x.py <<'E'\nrm -rf fri*\nE\nchmod +x x.py; ./x.py`],
+      ["in a script a later program runs", `cat > x.py <<'E'\nrm -rf fri*\nE\npython3 -c 'import os; os.system("sh x.py")'`],
+      ["that a program prints for a loop", `python3 -c 'print(\n"fri*")' | while read f; do rm -rf $f; done`],
+      ["in a file git reads patterns from", `cat > x.py <<'E'\nfri*\nE\ngit rm -rfq --pathspec-from-file=x.py`],
     ])("still refuses a pattern %s (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1403,6 +1414,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
     it.each([
       ["from the home folder", `python3 - <<'E'\nopen("friends/p.json", "w").write("x" * 3)\nE`],
       ["after a cd", `cd notes && node -e 'fs.writeFileSync("../friends/p.json", a ?? b)'`],
+      ["before a cd elsewhere", `python3 -c 'open("friends/p.json","w").write("***")'; cd /tmp`],
     ])("still refuses a program that names a path into the store %s", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
