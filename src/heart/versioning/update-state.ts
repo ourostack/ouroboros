@@ -35,6 +35,7 @@ export interface SelfUpdateState {
   /** Older passes recorded only the queue recipient, never a wake. */
   notifiedAgent?: string
   noticeWoken?: boolean
+  wakeFailures?: number
   noticeError?: string
   /** Versions that failed their smoke test or health check; never retried. */
   failedVersions: string[]

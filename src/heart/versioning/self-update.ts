@@ -48,7 +48,7 @@ export interface SelfUpdateDeps {
   writeState: (state: SelfUpdateState) => void
   /** Return the agent whose private queue received the notice. */
   notifyDeferred?: (message: string, since: string) => string
-  wakeDeferred?: (agent: string, since: string, attempt: string) => Promise<void>
+  wakeDeferred?: (agent: string, since: string, attempt: number) => Promise<void>
   lookupLatest: () => Promise<ReleaseLookup>
   /** An earlier pass can install a version and then wait to switch to it. */
   isInstalled?: (version: string) => boolean
@@ -84,7 +84,7 @@ export interface SelfUpdateDeps {
    */
   diskSpace?: (withNpm: boolean) => { freeBytes: number; neededBytes: number } | null
   /** Keep the current release for rollback. Give up the previous one only if removing spares didn't suffice. */
-  reclaimDisk?: (preserve: string[], releasePrevious: boolean) => void
+  reclaimDisk?: (preserve: string[], releasePrevious: boolean, daemonVersion: string | null) => void
   /**
    * Memory this machine has available and the floor below which an install
    * must not start, or null when unknown or not limited. An install peaks at
@@ -142,28 +142,20 @@ async function trackWait(deps: SelfUpdateDeps, previous: SelfUpdateState | null,
   if (since === state.deferredSince && previous?.notifiedAgent) {
     state.notifiedAgent = previous.notifiedAgent
     state.noticeWoken = previous.noticeWoken
+    state.wakeFailures = previous.wakeFailures
   }
-  if (state.noticeWoken || !updateOverdue(state, now)) return
+  if (!waiting || state.notifiedAgent || !updateOverdue(state, now) || !deps.notifyDeferred) return
 
   try {
-    if (!state.notifiedAgent) {
-      if (!waiting || !deps.notifyDeferred) return
-      const running = await deps.runningDaemonVersion()
-      // Don't forward npm output or URLs from an installer into an agent's private turn.
-      const reason = state.outcome === "deferred"
-        ? (state.waitingInstalled ? state.detail : "release not served yet")
-        : (summary.startsWith("not enough free") ? summary : "installation failed; see `ouro status`")
-      state.notifiedAgent = deps.notifyDeferred(
-        `Ouro update needs attention: running ${running ?? "unknown"}, waiting for ${state.latestVersion} since ${state.deferredSince}. ${reason}. Check \`ouro status\` for a newer release before retrying: \`${retryUpdate(state)}\``,
-        state.deferredSince,
-      )
-      // A turn can drain the queue before the wake returns. Remember the recipient before dispatch.
-      deps.writeState(state)
-    }
-    if (deps.wakeDeferred) {
-      await deps.wakeDeferred(state.notifiedAgent, state.deferredSince, state.lastRunAt)
-      state.noticeWoken = true
-    }
+    const running = await deps.runningDaemonVersion()
+    // Don't forward npm output or URLs from an installer into an agent's private turn.
+    const reason = state.outcome === "deferred"
+      ? (state.waitingInstalled ? state.detail : "release not served yet")
+      : (summary.startsWith("not enough free") ? summary : "installation failed; see `ouro status`")
+    state.notifiedAgent = deps.notifyDeferred(
+      `Ouro update needs attention: running ${running ?? "unknown"}, waiting for ${state.latestVersion} since ${state.deferredSince}. ${reason}. Check \`ouro status\` for a newer release before retrying: \`${retryUpdate(state)}\``,
+      state.deferredSince,
+    )
   } catch (error) {
     state.noticeError = errorText(error)
   }
@@ -187,11 +179,39 @@ export async function runSelfUpdate(deps: SelfUpdateDeps, installedVersion?: str
   if (!release) {
     return { outcome: "busy", summary: "another ouro self-update is already running" }
   }
+  let result: SelfUpdateResult
   try {
-    return await runLocked(deps, installedVersion)
+    result = await runLocked(deps, installedVersion)
   } finally {
     release()
   }
+  // The daemon can wait for the whole turn, including the retry the note asks for.
+  const state = result.state
+  if (!state?.notifiedAgent || !state.deferredSince || state.noticeWoken || !deps.wakeDeferred) return result
+  const attempt = state.wakeFailures ?? 0
+  try {
+    await deps.wakeDeferred(state.notifiedAgent, state.deferredSince, attempt)
+    state.noticeWoken = true
+  } catch (error) {
+    state.wakeFailures = attempt + 1
+    state.noticeError = errorText(error)
+    emitNervesEvent({
+      level: "warn", component: "daemon", event: "daemon.self_update_wake_failed",
+      message: "the update note was queued but the wake failed",
+      meta: { agent: state.notifiedAgent, error: state.noticeError },
+    })
+  }
+  // A newer pass owns its own result. Its next wake check can see the worker's execution receipt.
+  const unlock = deps.acquireLock()
+  if (unlock) {
+    try {
+      const saved = deps.readState()
+      if (saved?.lastRunAt === state.lastRunAt && saved.deferredSince === state.deferredSince) deps.writeState(state)
+    } finally {
+      unlock()
+    }
+  }
+  return result
 }
 
 async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promise<SelfUpdateResult> {
@@ -421,11 +441,11 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const shortage = (withNpm: boolean): string | null => {
     let space = deps.diskSpace?.(withNpm) ?? null
     if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
-      deps.reclaimDisk(preserve, false)
+      deps.reclaimDisk(preserve, false, daemonVersion)
       space = deps.diskSpace!(withNpm)
       // Shared files don't free their blocks until the last link goes. Measure before giving up the older copy.
       if (space && space.freeBytes < space.neededBytes && currentVersion) {
-        deps.reclaimDisk(preserve, true)
+        deps.reclaimDisk(preserve, true, daemonVersion)
         space = deps.diskSpace!(withNpm)
       }
     }

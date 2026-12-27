@@ -63,6 +63,7 @@ import type { ExternalEventLeaseContext } from "../heart/external-events/router"
 import { productDelegableTools, productEventSource, productTurnContext, hasRelationshipRole, requiredRelationshipProfileId } from "../heart/product/active"
 import type { ProductTurnContext } from "../heart/product/types"
 import { getSenseSessionPath } from "./shared-turn"
+import { privateTurnExecutionPath } from "../heart/private-runtime/ledger"
 import { capabilityProfileIdOf, createRelationshipAuthorizationEvaluator, loadRelationshipCapabilityRegistry, resolveProfileScopedRelationshipAuthorization } from "../repertoire/relationship-authorization"
 import {
   createPrivateTurnRequestFingerprint,
@@ -603,13 +604,8 @@ function assertPrivateTurnDecisionAllowed(input: {
   return ledgerRow
 }
 
-function privateTurnExecutionPath(decision: PrivateTurnDecision): string {
-  const safeReceiptId = decision.receiptId.replace(/[^A-Za-z0-9_.-]/g, "_")
-  return path.join(path.dirname(decision.ledgerLocator.path), "executions", `${safeReceiptId}.json`)
-}
-
 function claimPrivateTurnExecution(decision: PrivateTurnDecision, now: () => Date): boolean {
-  const executionPath = privateTurnExecutionPath(decision)
+  const executionPath = privateTurnExecutionPath(decision.ledgerLocator.path, decision.receiptId)
   fs.mkdirSync(path.dirname(executionPath), { recursive: true, mode: 0o700 })
   try {
     fs.writeFileSync(executionPath, JSON.stringify({

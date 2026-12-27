@@ -10,6 +10,7 @@ import { emitNervesEvent } from "../../nerves/runtime"
 import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
 import { listHomeBundleAgents } from "../daemon/agent-discovery"
 import { schedulerAgentAmong } from "../product/active"
+import { privateTurnExecutionPath, privateTurnLedgerPath, readPrivateTurnLedger } from "../private-runtime/ledger"
 import { readMachineIdentity } from "../machine-identity"
 import { readLocalPresenceSettings } from "../daemon/presence"
 import { parseStatusPayload } from "../daemon/cli-render"
@@ -165,15 +166,25 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
       return agent
     },
     wakeDeferred: async (agent, since, attempt) => {
-      const answer = await sendDaemonCommand(socketPath, {
-        kind: "private.wake", agent, reason: "Ouro update needs attention", triggerSource: "self-update", budgetClass: "scheduled",
-        // The ledger records an allow before dispatch, so a failed dispatch needs a fresh attempt.
-        idempotencyKey: `self-update:${agent}:${since}:attempt:${attempt}`,
-        originRefs: [{ kind: "update-wait", id: since }, { kind: "cli-command", id: "ouro self-update" }],
-      })
-      if (!answer.ok) throw new Error(answer.error ?? "the daemon refused the wake")
-      const decision = (answer.data as { decision?: { executable?: unknown } } | undefined)?.decision
-      if (decision?.executable !== true) throw new Error(answer.message ?? "the daemon did not confirm the wake")
+      const key = `self-update:${agent}:${since}:attempt:`
+      const ledger = privateTurnLedgerPath(agent, { bundlesRoot: path.join(homeDir, "AgentBundles") })
+      // A dispatch can time out after the worker has claimed its turn. An allow alone doesn't prove it started.
+      const started = () => readPrivateTurnLedger(ledger).some(row =>
+        row.executable && row.triggerSource === "self-update" && row.idempotencyKey.startsWith(key)
+        && fs.existsSync(privateTurnExecutionPath(ledger, row.receiptId)))
+      if (started()) return
+      try {
+        const answer = await sendDaemonCommand(socketPath, {
+          kind: "private.wake", agent, reason: "Ouro update needs attention", triggerSource: "self-update", budgetClass: "scheduled",
+          idempotencyKey: `${key}${attempt}`,
+          originRefs: [{ kind: "update-wait", id: since }, { kind: "cli-command", id: "ouro self-update" }],
+        })
+        if (!answer.ok) throw new Error(answer.error ?? "the daemon refused the wake")
+        const decision = (answer.data as { decision?: { executable?: unknown } } | undefined)?.decision
+        if (decision?.executable !== true) throw new Error(answer.message ?? "the daemon did not confirm the wake")
+      } catch (error) {
+        if (!started()) throw error
+      }
     },
     lookupLatest: () => lookupLatestRelease(releaseSourceDeps),
     isInstalled: (version) => fs.existsSync(versionEntry(cliHome, version)) && validateInstalledVersionForActivation(version, { homeDir }).ok,
@@ -276,7 +287,9 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         return null
       }
     },
-    reclaimDisk: (preserve, releasePrevious) => {
+    reclaimDisk: (preserve, releasePrevious, daemonVersion) => {
+      // A silent socket can belong to a busy daemon still running the previous release.
+      if (releasePrevious && (daemonVersion === "unknown" || (!daemonVersion && fs.existsSync(socketPath)))) return
       const pruned = pruneOldVersions(0, { homeDir, preserve, releasePrevious })
       emitNervesEvent({ component: "daemon", event: "daemon.self_update_reclaimed_disk", message: "pruned unused versions to make room for an update", meta: { releasePrevious, deleted: pruned.deleted } })
     },

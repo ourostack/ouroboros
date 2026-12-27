@@ -626,13 +626,21 @@ describe("installRelease beside a version with the same dependencies", () => {
       install: (version, found, beforeNpm) => installRelease(version, found, m.cliHome, {
         ...m.deps, beforeNpm,
         execFile: async (command, args) => {
-          if (command === "npm") write(path.join(args[2]!, "node_modules", "@ouro.bot", "cli", "package.json"), pkg(version))
+          if (command === "npm") {
+            const target = path.join(args[2]!, "node_modules", "@ouro.bot", "cli")
+            const published = path.join(m.cliHome, "published", "package")
+            const manifest = JSON.parse(fs.readFileSync(path.join(published, "npm-shrinkwrap.json"), "utf8"))
+            fs.cpSync(published, target, { recursive: true })
+            write(path.join(target, "node_modules", "sqlite", "package.json"), JSON.stringify(manifest.packages["node_modules/sqlite"]))
+          }
           return m.deps.execFile(command, args)
         },
       }),
-      smokeTest: async () => {
+      smokeTest: async version => {
         expect(fs.existsSync(dir(previous))).toBe(keepsPrevious)
         expect(fs.existsSync(dir(spare))).toBe(false)
+        expect(fs.readFileSync(path.join(root(m.cliHome, version), "dist", "ouro.js"), "utf8")).toBe("new")
+        expect(JSON.parse(fs.readFileSync(path.join(root(m.cliHome, version), "node_modules", "sqlite", "package.json"), "utf8"))).toMatchObject({ version: "14.0.0" })
         return { ok: true }
       },
       restartDaemon: async version => {
