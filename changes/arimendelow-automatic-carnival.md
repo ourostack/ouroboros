@@ -1,0 +1,1 @@
+When bundle pushes keep failing, the agent hears privately what went wrong and how long it has been, once per incident and again on recovery. A refused SSH key is distinguished from a brief network outage. Sync trouble doesn't stop a turn or send anyone a message automatically.

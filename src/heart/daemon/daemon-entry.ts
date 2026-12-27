@@ -502,9 +502,11 @@ const healthMonitor = new HealthMonitor({
     await senseManager.reconcilePresence?.()
     return [...sentinels, homes.health]
   },
-  bundleSyncChecker: () => [checkBundleSyncHealth(
-    listBundleSyncRows({ bundlesRoot: getAgentBundlesRoot() }).filter((row) => managedAgents.includes(row.agent)),
-  )],
+  bundleSyncChecker: () => {
+    const bundlesRoot = getAgentBundlesRoot()
+    const rows = listBundleSyncRows({ bundlesRoot }).filter((row) => managedAgents.includes(row.agent))
+    return [checkBundleSyncHealth(rows, bundlesRoot)]
+  },
   senseProbeProvider: () => [
     ...senseManager.listHealthProbes(),
     ...managedAgents.map((agent) => createMcpStatusCanaryProbe({

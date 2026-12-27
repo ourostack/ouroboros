@@ -250,6 +250,41 @@ describe("commitLocalChanges", () => {
 })
 
 describe("postTurnPush", () => {
+  it("preserves the first refused push across a restart and clears it on success", async () => {
+    const bundle = path.join(root, `${AGENT}.ouro`)
+    fs.mkdirSync(bundle)
+    const fakeGit = path.join(root, "git")
+    fs.writeFileSync(fakeGit, `#!/bin/sh
+case "$*" in
+  *" remote") echo origin ;;
+  *" push "*) if test ! -f accepted; then echo 'Permission denied (publickey).' >&2; exit 1; fi ;;
+esac
+`, { mode: 0o755 })
+    vi.doMock("../../heart/git-binary", () => ({ resolveGitBinary: () => fakeGit, gitRuntimeEnv: () => ({}) }))
+    const restartAndPush = async () => {
+      vi.resetModules()
+      const sync = await import("../../heart/sync")
+      sync.__testHooks.syncSecretDir = path.join(root, "no-key-mount")
+      return sync.pushAsync(bundle, CONFIG, { release: vi.fn() })
+    }
+    try {
+      const firstFailedAt = "2026-12-25T08:12:00.000Z"
+      vi.setSystemTime(Date.parse(firstFailedAt))
+      expect((await restartAndPush()).ok).toBe(false)
+      vi.setSystemTime(Date.parse("2026-12-25T17:09:00.000Z"))
+      expect((await restartAndPush()).ok).toBe(false)
+      expect(pending(bundle)).toMatchObject({ firstFailedAt, classification: "auth-failed", consecutiveFailures: 2 })
+      write(bundle, "accepted", "")
+      expect((await restartAndPush()).ok).toBe(true)
+      expect(pending(bundle)).toBeNull()
+      expect(notices).toEqual([])
+    } finally {
+      vi.useRealTimers()
+      vi.doUnmock("../../heart/git-binary")
+      vi.resetModules()
+    }
+  })
+
   it("records a commit failure, counting repeats from the first one", () => {
     const bundle = localBundle()
     const lockPath = path.join(bundle, ".git", "index.lock")
