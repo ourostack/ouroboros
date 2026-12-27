@@ -1,0 +1,2 @@
+FROM ouro-standin:base
+COPY over/dist /ouro/node_modules/@ouro.bot/cli/dist
