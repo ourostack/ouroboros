@@ -14,6 +14,8 @@ export interface ProviderReadinessCacheEntry {
   checkedAt: string
   error?: string
   attempts?: number
+  /** The fallback that answered in this lane's place when its own provider failed the check. */
+  backup?: { provider: AgentProvider; model: string }
 }
 
 export interface ProviderReadinessCacheLookup {
