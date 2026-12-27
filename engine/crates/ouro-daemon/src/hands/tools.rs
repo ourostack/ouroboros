@@ -25,6 +25,7 @@ use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
+use crate::proprioception::moments;
 use crate::proprioception::now_board::{Labels, SEVERAL, is_part};
 use crate::proprioception::receipts;
 use crate::proprioception::steering::Steering;
@@ -1929,6 +1930,7 @@ pub(crate) fn action_id<'a>(ctx: &'a ToolContext, call_id: &'a str) -> &'a str {
 impl ToolExecutor for DaemonTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         vec![
+            moments::descriptor(),
             ToolDescriptor::new(
                 "desk_record_write",
                 "Append a dated entry to today's diary under `desk/_record/diary/` and return the file path. Earlier lines are kept.",
@@ -2152,6 +2154,14 @@ impl ToolExecutor for DaemonTools {
         cancel: &CancelToken,
     ) -> ToolOutcome {
         let result = match call.name.as_str() {
+            "record_feedback" => moments::record(
+                &self.bundle_root,
+                self.store.as_deref(),
+                &self.redactor,
+                self.clock.now_ms(),
+                &call.input,
+                ctx,
+            ),
             "desk_record_write" => call.input["text"]
                 .as_str()
                 .ok_or_else(|| "`text` is required".to_string())
