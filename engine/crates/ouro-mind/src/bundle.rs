@@ -750,7 +750,7 @@ fn unquote(s: &str) -> String {
 }
 
 /// Splits `---` frontmatter off a markdown document; `None` when there is none.
-fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {
+pub fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = text.split_inclusive('\n');
     let first = lines.next()?;
