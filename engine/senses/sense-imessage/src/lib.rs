@@ -21,6 +21,7 @@ pub mod event;
 pub mod find_my;
 pub mod format;
 pub mod health;
+mod late_files;
 pub mod outbound;
 pub mod server;
 pub mod webhook;
@@ -113,6 +114,7 @@ pub struct IMessageSense {
     shutdown: Arc<ShutdownSignal>,
     upkeep: Option<std::thread::JoinHandle<()>>,
     catch_up: Option<std::thread::JoinHandle<()>>,
+    late_files: Option<std::thread::JoinHandle<()>>,
 }
 
 /// The address BlueBubbles posts to: the webhook server's, on loopback when it listens on every
@@ -183,6 +185,16 @@ impl IMessageSense {
         let server =
             WebhookServer::start(&cfg.listen, Arc::clone(&webhook), Arc::clone(&send_health))?;
         handler.set_webhook_url(webhook_url(server.local_addr(), &cfg.webhook_secret));
+        // On a thread of its own, so a slow download holds up nothing else.
+        let late_files = {
+            let webhook = Arc::clone(&webhook);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                while !shutdown.wait(Duration::from_secs(1)) {
+                    webhook.fetch_late(ouro_sense_sdk::now_ms());
+                }
+            })
+        };
         let catch_up = {
             let mut catch_up = CatchUp::new(webhook);
             let shutdown = Arc::clone(&shutdown);
@@ -218,6 +230,7 @@ impl IMessageSense {
             shutdown,
             upkeep: Some(upkeep),
             catch_up: Some(catch_up),
+            late_files: Some(late_files),
         })
     }
 
@@ -249,9 +262,13 @@ impl IMessageSense {
         self.handler.stop_all_typing();
         self.handler.flush_all();
         self.shutdown.trigger();
-        for t in [self.upkeep.take(), self.catch_up.take()]
-            .into_iter()
-            .flatten()
+        for t in [
+            self.upkeep.take(),
+            self.catch_up.take(),
+            self.late_files.take(),
+        ]
+        .into_iter()
+        .flatten()
         {
             let _ = t.join();
         }
