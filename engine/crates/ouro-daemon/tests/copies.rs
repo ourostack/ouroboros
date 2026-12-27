@@ -13,7 +13,7 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, Turn, health, report,
     report_at,
 };
 use ouro_daemon::{
@@ -543,14 +543,16 @@ fn copies_started_together_run_each_habit_and_task_once() {
 fn one_live_copy_is_first_to_do_what_all_of_them_share() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
-    let first = |copy: &Copy| copy.copies.is_first("mcp-updates");
-    assert!(!first(&a) && !first(&b), "neither has read who else is up");
+    let turn = |copy: &Copy| copy.copies.turn("mcp-updates");
+    let first = |copy: &Copy| turn(copy) == Turn::First;
+    assert_eq!((turn(&a), turn(&b)), (Turn::Unsure, Turn::Unsure));
     w.pass(5 * MINUTE, &[&a, &b]);
     assert_ne!(first(&a), first(&b));
+    assert!([turn(&a), turn(&b)].contains(&Turn::Later));
     let (gone, left) = if first(&a) { (a, b) } else { (b, a) };
     drop(gone);
     w.pass(5 * MINUTE, &[&left]);
-    assert!(first(&left));
+    assert!(first(&left), "the other may still come back");
 }
 
 #[test]

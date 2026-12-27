@@ -229,6 +229,19 @@ impl Here {
     }
 }
 
+/// Where a copy stands in doing something once for all of them ([`Copies::turn`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// No other copy was heard this week.
+    Alone,
+    /// No live copy stands before this one.
+    First,
+    /// A live copy does it first. That one may be unable to, so wait for it once, not for ever.
+    Later,
+    /// It hasn't yet read who else is up.
+    Unsure,
+}
+
 /// Another copy as this one last heard it.
 pub struct Other {
     pub machine: String,
@@ -1312,14 +1325,21 @@ impl Copies {
         !state.unsure(now) && now.saturating_sub(state.read_ms) < SILENT
     }
 
-    /// Whether no live copy stands before this one in the order for `what`, as far as it knows.
-    /// The one before may be unable to do it, so a caller waits for it once and not for ever.
-    pub fn is_first(&self, what: &str) -> bool {
+    /// Where this copy stands, as far as it knows, in doing `what` once for all of them.
+    pub fn turn(&self, what: &str) -> Turn {
         let now = self.clock.now_ms();
         let own = place_in_line(&self.place.machine, what);
         let state = lock(&self.state);
         let mut up = state.peers.values().filter(|p| p.alive(now));
-        !state.unsure(now) && up.all(|p| own < place_in_line(&p.note.machine, what))
+        if state.unsure(now) {
+            Turn::Unsure
+        } else if !state.heard_within(now, FORGOTTEN) {
+            Turn::Alone
+        } else if up.all(|p| own < place_in_line(&p.note.machine, what)) {
+            Turn::First
+        } else {
+            Turn::Later
+        }
     }
 
     /// Has the note go out now.

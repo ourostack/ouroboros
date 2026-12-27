@@ -24,6 +24,7 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
+use crate::heart::copies::Turn;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::recent_exchange::recent_exchange;
@@ -692,12 +693,12 @@ impl BackgroundScheduler {
         {
             let daemon = Arc::clone(&self.daemon);
             std::thread::spawn(move || {
-                let first = daemon
+                let turn = daemon
                     .copies()
-                    .is_none_or(|copies| copies.is_first("mcp-updates"));
+                    .map_or(Turn::Alone, |copies| copies.turn("mcp-updates"));
                 daemon
                     .mcp_tools()
-                    .check_updates(hourly, first, || daemon.active_turns(None).is_empty());
+                    .check_updates(hourly, turn, || daemon.active_turns(None).is_empty());
             });
         }
         if !hourly {
