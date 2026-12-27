@@ -61,6 +61,10 @@ impl ChatHistory {
         self.edits.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn stored(&self) -> &[Message] {
+        &self.stored
+    }
+
     /// Marks in `history`, the history about to be saved, each item this turn removed or put
     /// back. An item is found where it was stored, or else (an earlier trim moved it) as the
     /// same message nearest there; one trimmed away since needs nothing.

@@ -664,6 +664,28 @@ fn steering_is_shared_by_clones_and_drained_in_order() {
 }
 
 #[test]
+fn a_late_turn_defers_live_delivery_notes_without_consuming_their_ids() {
+    let rig = Rig::new(Scripted::new(vec![say("ok")]));
+    let token = rig.cancel.clone();
+    token.steer_note("sent earlier", Some("send:earlier"));
+    {
+        let _defer = token.defer_notes("send:");
+        assert!(!token.has_steering());
+        assert!(!token.steer_note("sent later", Some("send:later")));
+        assert!(!token.claim_pending_note("send:pending"));
+        assert!(token.steer_note("still relevant", Some("note:helper:1")));
+        rig.run(&cfg(), &mut Vec::new());
+        assert_eq!(
+            texts(rig.model.requests()[0].messages.last().unwrap()),
+            ["go", "still relevant"]
+        );
+        assert_eq!(token.steer_notes().read, ["note:helper:1"]);
+    }
+    assert!(token.claim_pending_note("send:earlier"));
+    assert!(token.steer_note("sent later", Some("send:later")));
+}
+
+#[test]
 fn guidance_queued_before_the_turn_reaches_the_first_request() {
     let rig = Rig::new(Scripted::new(vec![say("ok")]));
     rig.cancel.steer("use metric units");

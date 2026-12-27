@@ -467,6 +467,7 @@ pub struct ArcStore {
     path: PathBuf,
     snapshot_read_failures: Arc<AtomicUsize>,
     pub(crate) direct_approval: Option<Arc<crate::runtime::DirectApproval>>,
+    pub(crate) later_steps: Arc<BTreeSet<String>>,
 }
 
 impl Clone for ArcStore {
@@ -477,6 +478,7 @@ impl Clone for ArcStore {
             path: self.path.clone(),
             snapshot_read_failures: Arc::clone(&self.snapshot_read_failures),
             direct_approval: self.direct_approval.clone(),
+            later_steps: Arc::clone(&self.later_steps),
         }
     }
 }
@@ -674,6 +676,7 @@ impl ArcStore {
             path: path.to_path_buf(),
             snapshot_read_failures: Arc::new(AtomicUsize::new(0)),
             direct_approval: None,
+            later_steps: Arc::default(),
         }
     }
 

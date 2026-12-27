@@ -195,11 +195,17 @@ struct Guidance {
 struct Steering {
     queued: Vec<Guidance>,
     read: Vec<String>,
+    deferred: Option<&'static str>,
 }
 
 impl Steering {
+    fn defers(&self, id: &str) -> bool {
+        self.deferred.is_some_and(|prefix| id.starts_with(prefix))
+    }
+
     fn knows(&self, id: &str) -> bool {
-        self.read.iter().any(|seen| seen == id)
+        self.defers(id)
+            || self.read.iter().any(|seen| seen == id)
             || self
                 .queued
                 .iter()
@@ -208,9 +214,10 @@ impl Steering {
 
     fn take(&mut self, count: usize) -> impl Iterator<Item = (String, Vec<ContentBlock>)> + '_ {
         let read = &mut self.read;
+        let deferred = self.deferred;
         self.queued.drain(..count).filter_map(move |piece| {
             if let Some(id) = piece.note_id {
-                if read.contains(&id) {
+                if deferred.is_some_and(|prefix| id.starts_with(prefix)) || read.contains(&id) {
                     return None;
                 }
                 read.push(id);
@@ -501,12 +508,35 @@ impl CancelToken {
 
     /// True while guidance queued with [`Self::steer`] is not yet delivered.
     pub fn has_steering(&self) -> bool {
-        self.steering().queued.iter().any(|piece| piece.urgent)
+        let steering = self.steering();
+        steering.queued.iter().any(|piece| {
+            piece.urgent
+                && !piece
+                    .note_id
+                    .as_deref()
+                    .is_some_and(|id| steering.defers(id))
+        })
     }
 
     /// How many pieces of guidance are queued and not yet delivered.
     pub fn steering_len(&self) -> usize {
         self.steering().queued.len()
+    }
+
+    /// Leave this class of durable notes for a newer turn. Keep the mailbox
+    /// positions of live pushes that raced the decision: the host tracks them by index.
+    pub fn defer_notes(&self, prefix: &'static str) -> impl Drop + '_ {
+        struct Restore<'a>(&'a CancelToken, Option<&'static str>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.steering().deferred = self.1;
+            }
+        }
+        Restore(self, self.steering().deferred.replace(prefix))
+    }
+
+    pub fn defers_note(&self, id: &str) -> bool {
+        self.steering().defers(id)
     }
 
     /// Idle notes and guidance waiting behind an approval are read from storage rather
@@ -551,7 +581,7 @@ impl CancelToken {
             if piece
                 .note_id
                 .as_ref()
-                .is_some_and(|id| steering.read.contains(id))
+                .is_some_and(|id| steering.defers(id) || steering.read.contains(id))
             {
                 continue;
             }
@@ -579,7 +609,7 @@ impl CancelToken {
             .take(count)
             .filter_map(|g| g.note_id.as_ref())
         {
-            if !ids.contains(id) {
+            if !steering.defers(id) && !ids.contains(id) {
                 ids.push(id.clone());
             }
         }
@@ -612,7 +642,9 @@ impl CancelToken {
 
     /// Closes a mailbox without treating its remaining guidance as read.
     pub fn take_unread(&self) -> (usize, SteerNotes) {
-        let Steering { queued: left, read } = std::mem::take(&mut *self.steering());
+        let Steering {
+            queued: left, read, ..
+        } = std::mem::take(&mut *self.steering());
         (
             left.len(),
             SteerNotes {
