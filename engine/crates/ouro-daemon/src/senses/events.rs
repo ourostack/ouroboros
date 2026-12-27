@@ -22,7 +22,7 @@
 //! still heard when it starts.
 
 use crate::Daemon;
-use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms};
+use ouro_arc::{ArcStore, format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -277,47 +277,36 @@ fn ask(relay: &Relay, after: u64, wait_seconds: u64) -> Result<Value, String> {
 
 const RELAY_SOURCES: [&str; 3] = ["github", "appstore", "desk"];
 
-fn leading_source(pattern: &str) -> Option<&'static str> {
-    let head = pattern
-        .strip_prefix('^')
-        .or_else(|| pattern.strip_prefix(r"\A"))
-        .unwrap_or(pattern);
-    RELAY_SOURCES.into_iter().find(|name| {
-        head.strip_prefix(name).is_some_and(|rest| {
-            rest.is_empty()
-                || rest.starts_with(' ')
-                || rest.starts_with(r"\s")
-                || rest.starts_with(r"\b")
-        })
-    })
-}
-
-/// A literal leading source shared by every branch, not a word in the subject.
+/// The relay source whose lines `pattern` is for: the one name that all it can match begins with.
+/// `desk` can also be a machine or a word in a subject, so it counts only at the line's start.
 pub(crate) fn relay_source(pattern: &str) -> Option<&'static str> {
-    if pattern.contains('|')
-        && let regex_syntax::ast::Ast::Alternation(ref branches) =
-            regex_syntax::ast::parse::Parser::new()
-                .parse(pattern)
-                .ok()?
-    {
-        let mut sources = branches.asts.iter().map(|branch| {
-            let span = branch.span();
-            leading_source(&pattern[span.start.offset..span.end.offset])
-        });
-        let source = sources.next()??;
-        return sources.all(|s| s == Some(source)).then_some(source);
-    }
-    leading_source(pattern)
+    use regex_syntax::hir::{Look, literal::Extractor};
+    let hir = regex_syntax::parse(pattern).ok()?;
+    let anchored = hir.properties().look_set_prefix().contains(Look::Start);
+    let starts = Extractor::new().extract(&hir);
+    let mut sources = starts.literals()?.iter().map(|start| {
+        let start = std::str::from_utf8(start.as_bytes()).ok()?;
+        let name = start.split(' ').next()?.to_ascii_lowercase();
+        RELAY_SOURCES.into_iter().find(|s| *s == name)
+    });
+    let source = sources.next()??;
+    (sources.all(|s| s == Some(source)) && (anchored || source != "desk")).then_some(source)
 }
 
 /// Whether the relay takes `source` webhooks for this agent. A pull doesn't say, but the webhook
 /// address does: a request with no signature is never stored, and gets 401 when the agent has a
 /// secret for that source and 404 when it has none (docs/event-relay.md in ouro-work-substrate).
 /// Any other answer settles nothing.
-pub(crate) fn takes(relay: &Relay, source: &str) -> Result<bool, &'static str> {
+pub(crate) fn takes(relay: &Relay, arc: &ArcStore, source: &str) -> Result<bool, &'static str> {
     // Watch setup, 2026-12-27: allow a round trip but don't stall a turn on a sick relay; estimate.
+    // `ureq` doesn't count the name lookup.
     const TIMEOUT: Duration = Duration::from_secs(2);
     token(relay).map_err(|_| "its events token can't be read")?;
+    // A pull that works clears this. The relay taking a source is no use to a machine it refuses.
+    let kept = arc.get_record(KIND_EVENT_RELAY, "cursor").ok().flatten();
+    if kept.is_some_and(|r| r.body["failing"].is_object()) {
+        return Err("this machine's last pull from the relay failed (`ouro-v2 doctor` says more)");
+    }
     let unsettled = "the relay check failed";
     let url = format!("{}/v1/hooks/{}/{source}", relay.url, relay.agent);
     let asked = ureq::post(&url).timeout(TIMEOUT).send_string("{}");
