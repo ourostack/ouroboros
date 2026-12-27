@@ -441,14 +441,19 @@ impl ScheduleTools {
             let kept_by = monitor
                 .as_ref()
                 .and_then(|m| monitors::kept_by(&self.store, &task, m));
+            let (mut unconfirmed, mut waking) = (None, false);
             let theirs = kept_by.map(|by| {
                 self.copies
                     .get()
                     .map_or((by.clone(), None, false), |copies| {
                         let watch = copies.watch(&by, &task.id, task.created_at_ms);
+                        unconfirmed = watch.cancelled.then(|| watch.unconfirmed());
+                        waking = watch.waking;
                         (watch.on, watch.runs, watch.paused)
                     })
             });
+            // Its time is up wherever it ran, whether or not that machine can be heard.
+            let expired = !waking && monitor.as_ref().is_some_and(|m| now_ms >= m.expires_at_ms);
             // Between two wakes a watch's task has ended and the watch goes on.
             let last = |m: &JobMonitor| m.done || m.wake.as_ref().is_some_and(|w| w.last);
             let over = task.status == "cancelled"
@@ -457,12 +462,21 @@ impl ScheduleTools {
                     "active" | "running" | TASK_WATCHING | TASK_PAUSED
                 ) && monitor.as_ref().is_some_and(last);
             let status = match &theirs {
+                _ if unconfirmed.is_some() => "cancelled",
                 // One cancelled here may still run there: an older build didn't pass it on.
                 Some((_, Some(true), true)) => TASK_PAUSED,
+                Some((_, Some(true), false)) if expired => "ended",
                 Some((_, Some(true), false)) => TASK_WATCHING,
                 Some(_) if over => task.status.as_str(),
+                Some(_) if expired => "ended",
                 Some((_, None, _)) => "unknown",
                 Some((_, Some(false), _)) => "ended",
+                None if expired
+                    && task.status == TASK_WATCHING
+                    && monitor.as_ref().is_some_and(|m| m.wake.is_none()) =>
+                {
+                    "ended"
+                }
                 None if !over
                     && monitor.is_some()
                     && !task.enabled
@@ -494,6 +508,9 @@ impl ScheduleTools {
                         "last_run_utc": task.last_run_ms.map(format_iso8601_utc),
                         "machine": machine,
                     }));
+                    if let (Some(job), Some(task)) = (&unconfirmed, scheduled_tasks.last_mut()) {
+                        task["job"] = json!(job);
+                    }
                 } else {
                     *left_out.entry(status.to_string()).or_default() += 1;
                 }
@@ -529,11 +546,13 @@ impl ScheduleTools {
                 "created_by_session": task.created_by_session,
                 "runs_as": runs_as,
                 "machine": machine,
+                "job": unconfirmed,
                 "last_receipt": last_receipt,
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
-                        monitor["done"] = json!(runs.map(|runs| !runs));
+                        let ended = (status == "ended").then_some(true);
+                        monitor["done"] = json!(ended.or(runs.map(|runs| !runs)));
                     }
                     monitor
                 }),
@@ -541,18 +560,40 @@ impl ScheduleTools {
         }
 
         let noted = |id: &str, title: &str, watch: &Watch| {
-            let runs = watch.runs == Some(true);
-            json!({
+            let status = if watch.cancelled {
+                "cancelled"
+            } else if watch.runs == Some(true) && watch.paused {
+                TASK_PAUSED
+            } else if !watch.waking && watch.expires_at_ms.is_some_and(|at| now_ms >= at) {
+                "ended"
+            } else if watch.runs == Some(true) {
+                TASK_WATCHING
+            } else {
+                "unknown"
+            };
+            let mut task = json!({
                 "id": id,
                 "title": title,
-                "status": if !runs { "unknown" } else if watch.paused { TASK_PAUSED } else { TASK_WATCHING },
+                "status": status,
                 "machine": watch.on,
-            })
+            });
+            if watch.cancelled {
+                task["job"] = json!(watch.unconfirmed());
+            }
+            task
         };
         if asked.is_none() {
-            for (id, title, watch) in &unknown_here {
-                scheduled_tasks.push(noted(id, &self.brief(title), watch));
-            }
+            unknown_here.retain(|(id, title, watch)| {
+                let task = noted(id, &self.brief(title), watch);
+                let status = task["status"].as_str().unwrap_or_default();
+                let over = matches!(status, "cancelled" | "ended");
+                if over && !include_completed {
+                    *left_out.entry(status.to_string()).or_default() += 1;
+                    return false;
+                }
+                scheduled_tasks.push(task);
+                true
+            });
         }
 
         if asked.is_some()
@@ -814,20 +855,35 @@ impl ScheduleTools {
             };
             job = (monitor.wake_on != WakeOn::Event).then(|| how.to_string());
             if let Some(by) = monitors::kept_by(&self.store, &task.body, &monitor) {
-                let copies = copies.ok_or_else(|| {
-                    "Not cancelled. This watch belongs to another machine and can't be cancelled \
-                     from this one, so its job may still be running there. Cancel it there."
-                        .to_string()
-                })?;
-                let watch = copies.watch(&by, id, task.body.created_at_ms);
-                job = Some(if watch.runs == Some(false) {
-                    format!("had already ended on {}", watch.on)
-                } else if task.body.status == "cancelled" && watch.runs.is_none() {
-                    format!("may still be running on {}", watch.on)
+                job = Some(if let Some(copies) = copies {
+                    let watch = copies.watch(&by, id, task.body.created_at_ms);
+                    if watch.runs == Some(false) {
+                        format!("had already ended on {}", watch.on)
+                    } else {
+                        match copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel) {
+                            Ok(done) => done["job"].as_str().unwrap_or_default().to_string(),
+                            Err(e) if e.unheard => copies.cancel_unheard(&watch, id)?,
+                            Err(e) => return Err(e.why),
+                        }
+                    }
+                } else if made_for_another {
+                    return Err(
+                        "Not cancelled. This watch belongs to another machine and can't be \
+                         cancelled from this one, so its job may still be running there. Cancel \
+                         it there."
+                            .into(),
+                    );
                 } else {
-                    let done =
-                        copies.cancel_watch(&watch, id, &ctx.session_id, ctx.trust, cancel)?;
-                    done["job"].as_str().unwrap_or_default().to_string()
+                    crate::heart::copies::cancels::save(&self.store, id, &by, self.clock.now_ms())?;
+                    let synced = |root: &std::path::PathBuf| Place::of(root).is_some();
+                    let told = if self.bundle_root.as_ref().is_some_and(synced) {
+                        "this turn runs without your daemon, which passes the cancel on when it runs"
+                    } else {
+                        "you aren't synced to it from here, so it isn't told"
+                    };
+                    format!(
+                        "not confirmed stopped: this watch runs on another machine, and {told}."
+                    )
                 });
             }
         }
@@ -1074,7 +1130,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there or its expiry has passed, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1099,7 +1155,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "cancel_scheduled_task",
-                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
+                "Cancel a scheduled task by id so it doesn't run again; cancelling a watch also stops its job, on whichever of your machines runs it. If that machine can't be heard, the cancel is saved for it and `job` says the job isn't confirmed stopped. To pause a watch instead, use tune_watch. Habit files under `habits/` are not touched.",
                 json!({
                     "type": "object",
                     "required": ["id"],
