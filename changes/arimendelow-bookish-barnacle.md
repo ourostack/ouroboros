@@ -1,0 +1,1 @@
+The v2 heartbeat no longer says a report has arrived just because a change in its build merged. When a card lists several repositories, a bare number like `#1447` now means the one issue or pull request the heartbeat can find, provided it can rule out every other repository. If more than one matches or a repository can't be checked, it still asks for `owner/repo#1447`.
