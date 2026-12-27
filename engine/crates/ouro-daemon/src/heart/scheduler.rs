@@ -1075,7 +1075,7 @@ impl BackgroundScheduler {
     ) -> bool {
         if claimed.task.id.starts_with(habit_pause::PREFIX) {
             self.daemon.refresh_bundle();
-            match habit_pause::retire_if_stale(arc, &claimed) {
+            match habit_pause::retire_if_stale(arc, &mut claimed) {
                 Ok(false) => {}
                 Ok(true) => return false,
                 Err(e) => {

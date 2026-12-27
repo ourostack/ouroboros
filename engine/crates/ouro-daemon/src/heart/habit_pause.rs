@@ -1,7 +1,11 @@
 //! A pause belongs to the habit file. Its question is a separate, private one-shot:
 //! asking it must neither run the habit's instructions nor advance its last run.
 
-use super::{notes, schedule_tools::text as field, scheduler::resolve_habit_trust};
+use super::{
+    notes,
+    schedule_tools::text as field,
+    scheduler::{resolve_habit_trust, resolve_task_trust},
+};
 use ouro_arc::{
     ArcError, ArcStore, ClaimedScheduledTask, KIND_HABITS, extract_habit_status,
     format_iso8601_utc, parse_iso8601_utc_ms,
@@ -128,18 +132,39 @@ pub(super) fn describe(body: &Value, out: &mut Value) {
     }
 }
 
-/// Recheck at delivery: in the meantime a different turn may have resumed or re-paused it.
+/// Recheck at delivery: another turn may have changed the pause or lowered the habit's trust.
 pub(super) fn retire_if_stale(
     arc: &ArcStore,
-    claimed: &ClaimedScheduledTask,
+    claimed: &mut ClaimedScheduledTask,
 ) -> ouro_arc::Result<bool> {
     let task = &claimed.task.id;
     let id = task.strip_suffix("-why").unwrap_or(task);
     let current = arc
         .list(KIND_HABITS)?
-        .iter()
-        .any(|rec| Pause::read(&rec.body).is_some_and(|p| p.task_id(&rec.id) == id));
-    if current && (task == id || arc.get_scheduled_task(id)?.is_none()) {
+        .into_iter()
+        .find(|rec| Pause::read(&rec.body).is_some_and(|p| p.task_id(&rec.id) == id));
+    if let Some(rec) = current
+        && (task == id || arc.get_scheduled_task(id)?.is_none())
+    {
+        let current_trust = resolve_habit_trust(&rec.body).map_err(|detail| ArcError::Invalid {
+            what: "paused habit trust",
+            detail,
+        })?;
+        let trust = current_trust.min(resolve_task_trust(&claimed.task));
+        claimed.task.trust = Some(trust.as_str().into());
+        let prompt = &mut claimed.task.prompt;
+        if trust < Trust::Family {
+            prompt.push_str(
+                " Only a Family turn can change this pause. Leave it paused for that decision.",
+            );
+        } else {
+            if task == id {
+                prompt.push_str(
+                    " Only if it is safe to resume, use `tune_habit` with status `active`.",
+                );
+            }
+            prompt.push_str(" To keep it paused, use `tune_habit` with status `paused`, `pause_reason` and a new `pause_until`. For a GitHub wait, set a new `review_at` or take the 24-hour default. Use `permanent` for no reminder.");
+        }
         return Ok(false);
     }
     // A stepped turn can resume outside the scheduler once its task ends. Settle it first.
@@ -175,7 +200,7 @@ pub(super) fn check(
         match &until {
             Some(End::Permanent) => continue,
             Some(End::Time(at)) if *at > now_ms && pause.reason.is_some() => continue,
-            Some(End::GitHub(_)) if github.is_none() => continue,
+            Some(End::GitHub(_)) if github.is_none() && pause.reason.is_some() => continue,
             _ => {}
         }
         let id = pause.task_id(&rec.id);
@@ -206,16 +231,19 @@ pub(super) fn check(
                 at,
                 format!("The pause reached {}.", pause.until.unwrap_or_default()),
             )),
-            Some(End::GitHub(name)) => match &found[name.as_str()] {
-                Ok(Some((how, at))) => Some((*at, format!("{name} {how}."))),
-                Ok(None) if pause.reason.is_none() => None,
-                Ok(None) => continue,
-                Err(e) => {
-                    errors.push(format!(
-                        "cannot check the pause of `{}` on {name}: {e}",
-                        rec.id
-                    ));
-                    continue;
+            Some(End::GitHub(name)) => match found.get(name.as_str()) {
+                Some(Ok(Some((how, at)))) => Some((*at, format!("{name} {how}."))),
+                result => {
+                    if let Some(Err(e)) = result {
+                        errors.push(format!(
+                            "cannot check the pause of `{}` on {name}: {e}",
+                            rec.id
+                        ));
+                    }
+                    if pause.reason.is_some() {
+                        continue;
+                    }
+                    None
                 }
             },
             Some(End::Permanent) => continue,
@@ -224,7 +252,7 @@ pub(super) fn check(
                     "cannot read the pause end of `{}`; {END_HELP}",
                     rec.id
                 ));
-                continue;
+                None
             }
             None => Some((now_ms, "It has no recorded pause end.".into())),
         };
@@ -236,10 +264,10 @@ pub(super) fn check(
             }
         };
         let habit = &rec.id;
-        let (at, mut prompt) = if let Some((at, why)) = &review {
+        let (at, prompt) = if let Some((at, why)) = review {
             let reason = pause.reason.unwrap_or("not recorded");
             (
-                *at,
+                at,
                 format!(
                     "Should you switch the habit `{habit}` back on? {why} Its recorded reason: {reason}\n\
                      It is still paused. Is that still needed, and who still wants it?"
@@ -251,25 +279,14 @@ pub(super) fn check(
                 continue;
             }
             let until = pause.until.unwrap_or_default();
+            let reason = pause.reason.unwrap_or("not recorded");
             (
                 now_ms,
                 format!(
-                    "Habit `{habit}` is paused until {until} with no recorded reason. Find out why it was paused."
+                    "Habit `{habit}` is paused. Recorded end: {until}. Recorded reason: {reason}. Check why and when to look again."
                 ),
             )
         };
-        if trust < Trust::Family {
-            prompt.push_str(
-                " Only a Family turn can change this pause. Leave it paused for that decision.",
-            );
-        } else {
-            if review.is_some() {
-                prompt.push_str(
-                    " Only if it is safe to resume, use `tune_habit` with status `active`.",
-                );
-            }
-            prompt.push_str(" To keep it paused, use `tune_habit` with status `paused`, `pause_reason` and a new `pause_until`. For an issue or pull request, set a new `review_at` or take the 24-hour default. Use `permanent` for no reminder.");
-        }
         // Use the actual end, not when this copy learned of it, as the task occurrence.
         let mut task = arc.wake_task(
             id,
@@ -299,8 +316,9 @@ mod tests {
     fn a_missing_reason_is_named_before_a_future_end_without_giving_a_guest_family_tools() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
-        let body = json!({"status":"paused","frontmatter":{"trust":"stranger","pause_until":"2027-01-01T00:00:00Z"}});
-        arc.put_record(KIND_HABITS, "walk", &body).unwrap();
+        let mut body =
+            json!({"status":"paused","frontmatter":{"pause_until":"2027-01-01T00:00:00Z"}});
+        let generation = arc.put_record(KIND_HABITS, "walk", &body).unwrap();
         let mut errors = Vec::new();
         for now in [100, 200] {
             check(&arc, now, None, &mut errors).unwrap();
@@ -308,9 +326,39 @@ mod tests {
         assert!(errors.is_empty());
         let tasks = arc.list_scheduled_tasks().unwrap();
         assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].trust.as_deref(), Some("stranger"));
-        assert!(tasks[0].prompt.contains("reason") && tasks[0].prompt.contains("Family"));
-        assert!(!tasks[0].prompt.contains("status `active`"));
+        assert_eq!(tasks[0].trust.as_deref(), Some("family"));
+        body["frontmatter"]["trust"] = json!("stranger");
+        arc.cas_update(KIND_HABITS, "walk", generation, &body)
+            .unwrap();
+        let mut claimed = arc
+            .claim_due_scheduled_task(200, "test", false, &[])
+            .unwrap()
+            .unwrap();
+        assert!(!retire_if_stale(&arc, &mut claimed).unwrap());
+        assert_eq!(claimed.task.trust.as_deref(), Some("stranger"));
+        assert!(claimed.task.prompt.contains("reason") && claimed.task.prompt.contains("Family"));
+        assert!(!claimed.task.prompt.contains("status `active`"));
+    }
+
+    #[test]
+    fn unexplained_pauses_are_named_once_even_if_the_end_cannot_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, until) in [("unknown", "a/tool#5"), ("invalid", "someday")] {
+            let body = json!({"status":"paused","frontmatter":{"pause_until":until, "review_at":"2027-01-01T00:00:00Z"}});
+            arc.put_record(KIND_HABITS, id, &body).unwrap();
+        }
+        let lookup = |_: &str| Err("no access".to_string());
+        let mut errors = Vec::new();
+        for _ in 0..2 {
+            check(&arc, 100, Some(&lookup), &mut errors).unwrap();
+        }
+        assert!(errors.iter().any(|e| e.contains("no access")));
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 2);
+        for task in tasks {
+            assert!(task.prompt.contains("reason") && !task.prompt.contains("closed"));
+        }
     }
 
     #[test]
