@@ -40,7 +40,7 @@ use crate::hands::tools::{
     BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
     build_base_tools_with_credentials,
 };
-use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
+use crate::heart::refused_sign_in::{Refusals, SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
 use crate::heart::scheduler::LiveHabitRunner;
 use crate::proprioception::peer_board;
@@ -984,6 +984,8 @@ pub struct Daemon {
     /// The lanes a turn starts on now. A lane edit replaces it between turns
     /// ([`Self::apply_lane_edit`]); a running turn keeps the model and executor it started on.
     live_lanes: Arc<Mutex<Arc<providers::LiveLanes>>>,
+    /// The lanes whose provider refuses the sign-in.
+    refusals: Arc<Refusals>,
     /// How the daemon's own lane looked up its credential (`--allow-env`), so a lane built later
     /// looks its credential up the same way. It never keeps an inline secret.
     lane_lookup: Mutex<Option<CredentialLookup>>,
@@ -2348,6 +2350,7 @@ impl Daemon {
         let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         Ok(Self {
             live_lanes,
+            refusals: Arc::default(),
             watcher: Arc::new(Mutex::new(BundleWatcher::new(bundle.clone()))),
             versions: Arc::new(BundleVersion::new(bundle, extensions)),
             workspace_root,
@@ -5380,6 +5383,7 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             sink: self.log_sink(),
             stopping: self.stopping.clone(),
+            refusals: Arc::clone(&self.refusals),
         }
     }
 }
@@ -5444,7 +5448,20 @@ impl SignIns {
     /// Makes `next` the lanes of the turns that start from now on.
     fn install_lanes(&self, next: providers::LiveLanes) {
         let next = Arc::new(next);
-        *self.lanes.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
+        {
+            let live = self.lanes.lock();
+            let mut live = live.unwrap_or_else(PoisonError::into_inner);
+            for lane in [LaneName::Outward, LaneName::Inner] {
+                let same = match (live.executor(lane), next.executor(lane)) {
+                    (Some(was), Some(now)) => Arc::ptr_eq(&was, &now),
+                    (was, now) => was.is_none() && now.is_none(),
+                };
+                if !same {
+                    self.refusals.replaced(lane);
+                }
+            }
+            *live = Arc::clone(&next);
+        }
         if let Some(lanes) = self
             .registry
             .lock()
@@ -5494,6 +5511,11 @@ impl Daemon {
         self.serves
             .load(Ordering::SeqCst)
             .then(|| self.lane_sign_ins())
+    }
+
+    /// Whether `lane`'s provider refused the agent's sign-in when a turn last asked it.
+    pub(crate) fn sign_in_refused(&self, lane: LaneName) -> bool {
+        self.refusals.stands(lane)
     }
 
     /// A sub-agent's model, waited for as its parent's is.

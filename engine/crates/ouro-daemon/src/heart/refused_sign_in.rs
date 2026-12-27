@@ -14,10 +14,11 @@ use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, NotYet};
 use ouro_mind::LaneName;
 use ouro_mind::bundle::BundleWatcher;
-use std::collections::BTreeSet;
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How often a waiting turn asks a model that refused it again, with nothing here changed. The
@@ -28,6 +29,62 @@ pub(crate) const ASK_AGAIN: Duration = Duration::from_secs(60);
 
 /// How soon a stop ends the wait.
 const STOP_CHECK: Duration = Duration::from_millis(50);
+
+/// Which lanes' providers refused the agent's sign-in when a turn last asked them.
+#[derive(Default)]
+pub(crate) struct Refusals(Mutex<HashMap<&'static str, Asked>>);
+
+/// How a lane stood when a turn asked its model: an answer that comes after a later refusal, or
+/// either one after a change of lanes, says nothing of the sign-in now.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    /// How many times the lane's model or credential was replaced.
+    lanes: u64,
+    refusals: u64,
+    refused: bool,
+}
+
+impl Refusals {
+    fn all(&self) -> MutexGuard<'_, HashMap<&'static str, Asked>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn asking(&self, lane: LaneName) -> Asked {
+        *self.all().entry(lane.as_str()).or_default()
+    }
+
+    fn refused(&self, lane: LaneName, asked: Asked) {
+        let mut all = self.all();
+        let now = all.entry(lane.as_str()).or_default();
+        if now.lanes == asked.lanes {
+            now.refusals += 1;
+            now.refused = true;
+        }
+    }
+
+    fn answered(&self, lane: LaneName, asked: Asked) {
+        let mut all = self.all();
+        let now = all.entry(lane.as_str()).or_default();
+        if (now.lanes, now.refusals) == (asked.lanes, asked.refusals) {
+            now.refused = false;
+        }
+    }
+
+    /// `lane` got another executor: a refusal says nothing of another credential. Called with the
+    /// live lanes locked, so nobody takes up the new executor and still counts it as the old one.
+    pub(crate) fn replaced(&self, lane: LaneName) {
+        let mut all = self.all();
+        let now = all.entry(lane.as_str()).or_default();
+        now.lanes += 1;
+        now.refused = false;
+    }
+
+    /// Whether `lane`'s provider refused the sign-in the last time a turn asked it, with nothing
+    /// changed since. No turn that asked is no refusal.
+    pub(crate) fn stands(&self, lane: LaneName) -> bool {
+        self.asking(lane).refused
+    }
+}
 
 /// What every waiting turn of the daemon looks at.
 #[derive(Clone)]
@@ -41,6 +98,7 @@ pub(crate) struct SignIns {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) sink: Arc<dyn TelemetrySink>,
     pub(crate) stopping: CancelToken,
+    pub(crate) refusals: Arc<Refusals>,
 }
 
 impl SignIns {
@@ -91,6 +149,9 @@ pub(crate) struct WaitsForSignIn<M> {
     /// The model the lane moved to during a wait, for the rest of the turn.
     moved: Mutex<Option<(Arc<dyn ModelExecutor>, String)>>,
     left: AtomicBool,
+    /// How many times the lane's executor was replaced when this turn took up the one it asks, so
+    /// what an old one says is never taken for the new one's word.
+    lanes: AtomicU64,
 }
 
 impl<'a, M> WaitsForSignIn<M>
@@ -104,7 +165,9 @@ where
         sign_ins: Option<SignIns>,
         waiter: Option<Waiter>,
     ) -> Self {
+        let lanes = (sign_ins.as_ref()).map_or(0, |s| s.refusals.asking(lane).lanes);
         Self {
+            lanes: AtomicU64::new(lanes),
             model,
             named: named.into(),
             lane,
@@ -128,7 +191,11 @@ where
 
     /// Takes up the lane's model if it isn't the one asked last.
     fn move_on(&self, sign_ins: &SignIns) -> bool {
-        let live = sign_ins.live();
+        let (live, lanes) = {
+            let live = sign_ins.lanes.lock();
+            let live = live.unwrap_or_else(PoisonError::into_inner);
+            (Arc::clone(&live), sign_ins.refusals.asking(self.lane).lanes)
+        };
         let mut moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
         let asked = moved
             .as_ref()
@@ -138,6 +205,7 @@ where
         match (live.executor(self.lane), &live.agent.lane(self.lane).model) {
             (Some(now), Some(name)) if Arc::as_ptr(&now).cast::<()>() != asked => {
                 *moved = Some((now, name.clone()));
+                self.lanes.store(lanes, Ordering::SeqCst);
                 true
             }
             _ => false,
@@ -320,11 +388,15 @@ where
         let Some(sign_ins) = &self.sign_ins else {
             return self.model.complete(request, cancel);
         };
+        // Whether the last ask got as far as the provider.
+        let reached = Cell::new(true);
         let ask = || {
+            reached.set(true);
             let Some((model, name)) = self.moved() else {
                 return self.model.complete(request, cancel);
             };
             if let Some(NotYet { provider, why }) = model.not_yet() {
+                reached.set(false);
                 let provider = Some(provider);
                 return Err(ModelError::SignInRefused { provider, why });
             }
@@ -344,7 +416,20 @@ where
         // Dropping the last look's wait only after the next one is noted keeps when it began.
         let mut waiting = None;
         loop {
-            let (provider, why) = match ask() {
+            let asked = Asked {
+                lanes: self.lanes.load(Ordering::SeqCst),
+                ..sign_ins.refusals.asking(self.lane)
+            };
+            let answer = ask();
+            match &answer {
+                Ok(_) => sign_ins.refusals.answered(self.lane, asked),
+                Err(ModelError::SignInRefused { .. }) if reached.get() => {
+                    sign_ins.refusals.refused(self.lane, asked);
+                }
+                // Any other failure says nothing of the sign-in.
+                Err(_) => {}
+            }
+            let (provider, why) = match answer {
                 Err(ModelError::SignInRefused { provider, why }) => (provider, why),
                 answered if waiting.is_none() => return answered,
                 answered => {
@@ -386,5 +471,39 @@ where
                 tell("resent_messages_unread", Level::Warn, &e.to_string());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_stands_until_the_model_answers_a_later_ask_or_the_lanes_change() {
+        let (outward, inner) = (LaneName::Outward, LaneName::Inner);
+        let refusals = Refusals::default();
+        assert!(!refusals.stands(outward));
+        let slow = refusals.asking(outward);
+        refusals.refused(outward, refusals.asking(outward));
+        assert!(refusals.stands(outward) && !refusals.stands(inner));
+        // Asked before the refusal, so its answer is older news.
+        refusals.answered(outward, slow);
+        assert!(refusals.stands(outward));
+        refusals.answered(outward, refusals.asking(outward));
+        assert!(!refusals.stands(outward));
+
+        refusals.refused(outward, refusals.asking(outward));
+        let old = refusals.asking(outward);
+        refusals.replaced(inner);
+        assert!(refusals.stands(outward), "another lane's change is no news");
+        refusals.replaced(outward);
+        assert!(!refusals.stands(outward));
+        // The old credential's refusal says nothing of the new one.
+        refusals.refused(outward, old);
+        assert!(!refusals.stands(outward));
+        // Nor does its answer.
+        refusals.refused(outward, refusals.asking(outward));
+        refusals.answered(outward, old);
+        assert!(refusals.stands(outward));
     }
 }
