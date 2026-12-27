@@ -135,7 +135,7 @@ impl ScheduleTools {
         self
     }
 
-    /// The bundle whose `habits/*.md` files `tune_habit` edits.
+    /// The bundle whose `habits/*.md` files `tune_habit` edits and `run_habit_now` rereads.
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
         self.bundle_root = Some(root);
         self
@@ -1000,6 +1000,10 @@ impl ScheduleTools {
                 "refusing recursive trigger of habit `{id}` from session `{}`",
                 ctx.session_id
             ));
+        }
+        // This turn may have just edited the habit's file, to cancel it for one.
+        if let Some(root) = &self.bundle_root {
+            sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
         }
         // A habit runs with the trust it declares (Family by default) and its summary comes back
         // to this turn, so a turn may only trigger one that runs with no more trust than it has.

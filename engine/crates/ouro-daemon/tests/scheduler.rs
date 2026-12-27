@@ -1426,6 +1426,41 @@ fn a_cancelled_habit_cannot_be_triggered_even_from_a_family_turn() {
 }
 
 #[test]
+fn a_habit_cancelled_in_its_file_cannot_be_triggered_later_in_the_same_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "just-stopped", json!({}));
+    let habit = |status: &str| format!("---\ncadence: daily\nstatus: {status}\n---\nCheck in.\n");
+    write_file(&root, "habits/checkin.md", &habit("actve"));
+    let daemon = Daemon::open(&root).unwrap();
+    let (edited, cancelled) = (root.clone(), habit("cancelled"));
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |_, call| {
+            if call > 0 {
+                return Ok(vec![
+                    ModelEvent::TextDelta("Done.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]);
+            }
+            write_file(&edited, "habits/checkin.md", &cancelled);
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::ToolUse {
+                    id: "run-1".into(),
+                    name: "run_habit_now".into(),
+                    input: json!({"id": "checkin"}),
+                }),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        },
+    )));
+    let mut req = TurnRequest::new("owner", "Stop the check-in.");
+    req.trust = Trust::Family;
+    daemon.run_turn_arc(&req, model.clone()).unwrap();
+    let (raw, err) = last_tool_result_for_session(&root, "owner");
+    assert!(err && raw.contains("cancelled"), "{raw}");
+    assert!(model.requests().iter().all(|r| r.lane != "inner"));
+}
+
+#[test]
 fn a_turn_cannot_trigger_a_habit_that_runs_with_more_trust_than_it_has() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "habit-guard-agent", json!({}));
