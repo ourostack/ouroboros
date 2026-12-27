@@ -53,10 +53,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 // How often a case is played again when a model call fails, a minute later if it was a rate limit,
-// before it is listed as not counted. 5: chosen 2026-12-27 by the #4111 trial, a guess.
+// before it is listed as not counted.
+// 5: the trial for #4111 2026-12-27, long enough for a shared rate limit to pass; guess, not measured
 const MAX_RETRIES: u32 = 5;
-// How long one turn may take before its case isn't counted. 10 min: chosen 2026-12-27 by the
-// #4111 trial, a guess well past any chat turn.
+// How long one turn may take before its case isn't counted.
+// 10 min: the trial for #4111 2026-12-27, well past any chat turn; guess, not measured
 const TURN: Duration = Duration::from_secs(600);
 
 const ARMS: [&str; 4] = ["now", "open", "listener", "both"];
