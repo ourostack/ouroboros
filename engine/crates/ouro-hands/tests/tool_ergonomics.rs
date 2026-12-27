@@ -629,6 +629,63 @@ fn grep_says_when_a_named_file_is_binary() {
 // ---- edit_file ----
 
 #[test]
+fn habit_file_tools_keep_the_first_request_and_leave_other_markdown_alone() {
+    let dir = workspace(&[("habits/old.md", "---\ntitle: Legacy\n---\nLook.\n")]);
+    let root = dir.path();
+    let place = ouro_hands::Place::new(root, root, None).with_habit_origin(Some(
+        ouro_arc::HabitOrigin::Requested {
+            by: "fixture-first".into(),
+            chat: "teams:fixture-room".into(),
+            at_ms: 123,
+        },
+    ));
+    let fs = FsTools::new(place.clone());
+    let text = "\u{feff}---\r\ntitle: Check\r\n---\r\nLook.\r\nhabit_origin: ordinary text\r\n";
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    for path in [
+        "habits/old.md",
+        "habits/check-ledger.md",
+        "docs/habits/check.md",
+    ] {
+        ok(&fs, "write_file", json!({"path":path, "content":text}));
+        assert_eq!(read(path), text);
+    }
+    let path = "habits/check.md";
+    let (start, rest) = text.split_once("Check").unwrap();
+    ok(
+        &fs,
+        "write_file",
+        json!({"path":path, "content":format!("{start}Check\r\n")}),
+    );
+    ok(
+        &fs,
+        "append_file",
+        json!({"path":path, "content":rest.trim_start()}),
+    );
+    let made = read(path);
+    assert!(made.contains("fixture-first") && made.ends_with("habit_origin: ordinary text\r\n"));
+    let other = place.with_habit_origin(Some(ouro_arc::HabitOrigin::SelfMade));
+    let fs = FsTools::new(other.clone());
+    let refused = call(
+        &fs,
+        "edit_file",
+        json!({"path":path,"old":"fixture-first","new":"fixture-second"}),
+    );
+    assert!(refused.is_error && refused.content.contains("original habit attribution"));
+    assert_eq!(read(path), made);
+    let patch_tools = PatchTools::new(other);
+    let patch = "*** Begin Patch\n*** Update File: habits/check.md\n*** Move to: habits/renamed.md\n@@\n-Look.\n+Look again.\n*** End Patch";
+    ok(&patch_tools, "apply_patch", json!({"patch":patch}));
+    assert_eq!(
+        read("habits/renamed.md"),
+        made.replace("Look.", "Look again.")
+    );
+    let patch = "*** Begin Patch\n*** Delete File: habits/renamed.md\n*** Add File: habits/renamed.md\n+---\n+title: New wording\n+---\n+Look again.\n*** End Patch";
+    ok(&patch_tools, "apply_patch", json!({"patch":patch}));
+    assert!(read("habits/renamed.md").contains("fixture-first"));
+}
+
+#[test]
 fn edit_file_and_apply_patch_change_a_file_of_any_size() {
     let mut text = ("x".repeat(1_023) + "\n").repeat(1_100);
     text.push_str("first\nlast\n");

@@ -54,8 +54,8 @@ pub use fts::{
     record_time_ms, without_forgotten,
 };
 pub use habits::{
-    HabitInput, HabitSyncReceipt, is_operational_habit_file, is_valid_habit_definition,
-    sync_bundle_habits_dir,
+    HabitInput, HabitOrigin, HabitSyncReceipt, is_operational_habit_file,
+    is_valid_habit_definition, sync_bundle_habits_dir, with_habit_origin,
 };
 pub use import::{
     Diagnostic, IMPORTER_VERSION, ImportReceipt, RECEIPT_NAME, find_v1_locks, import_v1_arc,

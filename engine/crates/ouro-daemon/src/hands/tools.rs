@@ -32,8 +32,8 @@ use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES,
-    KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
+    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, HabitOrigin,
+    KIND_CARES, KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
     MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions,
     SideEffectAttempt, Span, TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms,
     format_iso8601_utc, inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms,
@@ -2795,6 +2795,40 @@ pub fn build_base_tools_with_credentials(
     spec: BaseToolsSpec<'_>,
     credentials: Option<Arc<CredentialManager>>,
 ) -> (Arc<dyn ToolExecutor>, Arc<JobManager>) {
+    let (tools, jobs) = build_turn_tools(spec, credentials);
+    (tools.for_turn(None), jobs)
+}
+
+/// Only the file writers need the creating turn's identity. Keep it off the shared tools:
+/// several chats can be writing different habits at the same time.
+pub(crate) enum TurnTools {
+    Custom(Arc<dyn ToolExecutor>),
+    BuiltIn {
+        place: Place,
+        members: Vec<Arc<dyn ToolExecutor>>,
+    },
+}
+
+impl TurnTools {
+    pub(crate) fn for_turn(&self, origin: Option<HabitOrigin>) -> Arc<dyn ToolExecutor> {
+        let (place, shared) = match self {
+            Self::Custom(tools) => return Arc::clone(tools),
+            Self::BuiltIn { place, members } => (place, members),
+        };
+        let place = place.clone().with_habit_origin(origin);
+        let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
+            Arc::new(FsTools::new(place.clone())),
+            Arc::new(PatchTools::new(place)),
+        ];
+        members.extend(shared.iter().cloned());
+        Arc::new(CompositeTools::new(members))
+    }
+}
+
+pub(crate) fn build_turn_tools(
+    spec: BaseToolsSpec<'_>,
+    credentials: Option<Arc<CredentialManager>>,
+) -> (TurnTools, Arc<JobManager>) {
     let jobs_dir = spec.bundle_root.join("state").join("jobs");
     let overflow_dir = spec.bundle_root.join("state").join("overflow");
     let jobs = Arc::new(JobManager::new(
@@ -2832,8 +2866,6 @@ pub fn build_base_tools_with_credentials(
     );
     let skill_tools = SkillTools::new(spec.skills);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
-    let fs = FsTools::new(place.clone());
-    let patch = PatchTools::new(place.clone());
     let shell = ShellTools::new(
         place.clone(),
         SandboxSpec::locked_down("workspace"),
@@ -2857,14 +2889,12 @@ pub fn build_base_tools_with_credentials(
             provider: Mutex::new(None),
         }));
     }
-    let vision = VisionTools::new(place);
+    let vision = VisionTools::new(place.clone());
     let mut members: Vec<Arc<dyn ToolExecutor>> = vec![
         Arc::new(daemon_tools),
         Arc::new(schedule_tools),
         Arc::new(memory_tools),
         Arc::new(skill_tools),
-        Arc::new(fs),
-        Arc::new(patch),
         Arc::new(vision),
         Arc::new(shell),
         Arc::new(web),
@@ -2881,7 +2911,7 @@ pub fn build_base_tools_with_credentials(
         }));
     }
     members.extend(spec.extra);
-    (Arc::new(CompositeTools::new(members)), jobs)
+    (TurnTools::BuiltIn { place, members }, jobs)
 }
 
 /// What one turn's sub-agents run with: its model, tools, policy and config. Each turn builds

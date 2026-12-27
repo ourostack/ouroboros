@@ -1,0 +1,1 @@
+When a habit runs, the agent can see who asked for it, in which chat and when, or that it created the habit for itself. The original context follows the habit across edits and machines without changing who the agent can message. Older habits stay silent about what isn't known.
