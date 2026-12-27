@@ -162,11 +162,11 @@ impl Steering {
         &self,
         sense_host: Option<&Host>,
         session: &str,
-        guidance: &str,
+        guidance: ouro_core::GuidanceText,
         note_id: Option<&str>,
         now_ms: u64,
     ) -> Result<SteerReceipt, SteerError> {
-        if guidance.trim().is_empty() {
+        if guidance.text.trim().is_empty() {
             return Err(SteerError::Blank);
         }
         // A turn the daemon runs holds the session's lock, so a sense-host turn listed for the
@@ -176,7 +176,7 @@ impl Steering {
             .get(session)
             .filter(|turn| !turn.token.is_cancelled())
             .map(|turn| {
-                let added = turn.token.steer_note(guidance, note_id);
+                let added = turn.token.steer_note(guidance.clone(), note_id);
                 (turn.transport.clone(), added)
             });
         if let Some((transport, added)) = steered {

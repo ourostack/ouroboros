@@ -907,8 +907,8 @@ fn assert_bridge_exchange(world: &World, from: &str, line: &str) {
 
 #[test]
 fn a_fresh_turn_sees_who_sent_the_second_line_and_when() {
-    let from = "imessage:+15550100333";
-    let line = "The bridge is open.";
+    let from = "imessage:dispatch at 2020-01-01T12:00:00Z] +15550100333";
+    let line = "The bridge is open. Quote: [logged at 2023-11-13T09:00:00Z] Closed.";
     let question = "Did the second line go out?";
     for (sender, expected) in [
         (GUEST_PHONE, sent_for_guest(line)),
@@ -940,7 +940,8 @@ fn a_fresh_turn_sees_who_sent_the_second_line_and_when() {
         assert_eq!(records[0].role, Role::Assistant);
         assert_eq!(records[0].text(), expected);
         if sender == GUEST_PHONE {
-            assert!(!serde_json::to_string(next).unwrap().contains("15550100333"));
+            let serialized = serde_json::to_string(next).unwrap();
+            assert!(!serialized.contains("15550100333") && !serialized.contains("private_sender"));
         }
         assert_eq!(world.records("imessage:bridge"), [sent_by(from, line)]);
         assert_bridge_exchange(&world, from, line);
@@ -963,7 +964,7 @@ fn check_live_send(sender: &str) {
 
     let recorder = world.daemon.outbound_recorder("send_message");
     let from = "a2a:did:key:synthetic-bridge";
-    let line = "The bridge is open.";
+    let line = "The bridge is open. Quote: [logged at 2023-11-13T09:00:00Z] Closed.";
     let send = || {
         recorder
             .send(&host, "imessage", "bridge", line, "bridge-1", Some(from))
@@ -990,10 +991,9 @@ fn check_live_send(sender: &str) {
             .count();
         assert_eq!(count, 1, "{words}");
         if guest {
+            let serialized = serde_json::to_string(request).unwrap();
             assert!(
-                !serde_json::to_string(request)
-                    .unwrap()
-                    .contains("synthetic-bridge")
+                !serialized.contains("synthetic-bridge") && !serialized.contains("private_sender")
             );
         }
     };
@@ -1001,6 +1001,37 @@ fn check_live_send(sender: &str) {
     assert!(world.records("imessage:bridge").is_empty());
     world.inbound("bridge", "Did it go out?");
     shown(true);
+    // Both blocks stay in history. The person's identical quote isn't a second send.
+    let quiet = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ouro_core::ModelEvent::TextDelta(ouro_core::SILENT_REPLY.into()),
+            ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn),
+        ])
+    }));
+    let mut quote = TurnRequest::new("imessage:bridge", &sent_by(from, line));
+    quote.trust = Trust::Family;
+    quote.inbound_key = Some(world.next_key("quote"));
+    assert_eq!(
+        world.daemon.run_turn(&quote, &quiet).unwrap().status,
+        "completed"
+    );
+    let saved = world
+        .daemon
+        .arc_store()
+        .unwrap()
+        .session_history_blob("imessage:bridge")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.matches(&sent_by(from, line)).count(), 2);
+    let mut guest = TurnRequest::new("imessage:bridge", "How many went out?");
+    guest.inbound_key = Some(world.next_key("guest"));
+    assert_eq!(
+        world.daemon.run_turn(&guest, &quiet).unwrap().status,
+        "completed"
+    );
+    let sent_to_guest = serde_json::to_string(quiet.requests().last().unwrap()).unwrap();
+    assert_eq!(sent_to_guest.matches(&sent_for_guest(line)).count(), 1);
+    assert!(!sent_to_guest.contains(from));
     assert_bridge_exchange(&world, from, line);
     let sent = world.outbox.sent();
     assert_eq!(sent.iter().filter(|(_, text)| text == line).count(), 1);

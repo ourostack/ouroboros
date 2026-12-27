@@ -187,7 +187,7 @@ pub const STEP_END: &str = "\u{1e}";
 
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
-type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
+type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<crate::exec::GuidanceText>, String>;
 
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
@@ -5800,7 +5800,7 @@ fn deliver_steering(
         if count == 0 && news.is_empty() {
             return Ok(());
         }
-        push_user_blocks(history, news.into_iter().map(ContentBlock::text).collect());
+        push_user_blocks(history, news.into_iter().map(ContentBlock::from).collect());
         if let Some(opening) = history.get_mut(dctx.turn_start) {
             prior_ids = Some(std::mem::replace(
                 &mut opening.read_notes,

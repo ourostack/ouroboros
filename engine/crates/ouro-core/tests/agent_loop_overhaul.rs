@@ -688,7 +688,7 @@ fn news_is_asked_for_with_the_guidance_that_just_came() {
     let mut heard = Vec::new();
     let mut news = |history: &[Message]| {
         heard.push(texts(history.last().unwrap()).join(" "));
-        Ok(vec![format!("news {}", heard.len())])
+        Ok(vec![format!("news {}", heard.len()).into()])
     };
     let observer = TurnObserver {
         news: Some(&mut news),
@@ -976,7 +976,7 @@ fn a_running_turn_keeps_its_thinking_when_the_harness_adds_text() {
             });
         }
         let mut news = |_: &[Message]| match added {
-            "news" => Ok(vec!["news".to_string()]),
+            "news" => Ok(vec!["news".into()]),
             _ => Ok(Vec::new()),
         };
         let observer = TurnObserver {

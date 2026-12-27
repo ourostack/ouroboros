@@ -2047,10 +2047,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
         let (trust, room, sends) = &self.viewer;
-        let mut heard = recent_exchange::heard_by(*trust, *room, &guarded, self.guard.start, sends);
-        if trust.is_guest() {
-            outbound_record::TakenSends::live(cancel).omit_senders(&mut heard, self.guard.start);
-        }
+        let heard = recent_exchange::heard_by(*trust, *room, &guarded, self.guard.start, sends);
         let heard = match heard {
             Cow::Owned(heard) => Some(heard),
             Cow::Borrowed(_) => None,
@@ -4809,8 +4806,13 @@ impl Daemon {
         guidance: &str,
     ) -> std::result::Result<SteerReceipt, SteerError> {
         let session = self.canonical_session(session);
-        self.steering
-            .steer(sense_host, &session, guidance, None, self.clock.now_ms())
+        self.steering.steer(
+            sense_host,
+            &session,
+            guidance.into(),
+            None,
+            self.clock.now_ms(),
+        )
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
@@ -6582,10 +6584,23 @@ impl Daemon {
                 return Ok(Vec::new());
             }
             let mut news = waiting(history)?;
-            news.extend(self.news(req, &shared.arc));
+            news.extend(
+                self.news(req, &shared.arc)
+                    .map(ouro_core::GuidanceText::from),
+            );
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
-            news.extend(related.into_iter().flatten());
-            news.extend(own_jobs.news(history));
+            news.extend(
+                related
+                    .into_iter()
+                    .flatten()
+                    .map(ouro_core::GuidanceText::from),
+            );
+            news.extend(
+                own_jobs
+                    .news(history)
+                    .into_iter()
+                    .map(ouro_core::GuidanceText::from),
+            );
             Ok(news)
         };
         let observer = TurnObserver {
@@ -7157,14 +7172,22 @@ impl Daemon {
         );
         let mut news = |history: &[Message]| {
             let mut news = waiting(history)?;
-            news.extend(own_jobs.news(history));
+            news.extend(
+                own_jobs
+                    .news(history)
+                    .into_iter()
+                    .map(ouro_core::GuidanceText::from),
+            );
             let said = view.news(self.clock.now_ms());
-            news.extend(said.map(|text| self.redactor.redact(&text)));
+            news.extend(
+                said.map(|text| ouro_core::GuidanceText::from(self.redactor.redact(&text))),
+            );
             news.extend(
                 desk.as_ref()
                     .map(|desk| desk.news(history, &self.redactor))
                     .into_iter()
-                    .flatten(),
+                    .flatten()
+                    .map(ouro_core::GuidanceText::from),
             );
             Ok(news)
         };
@@ -8868,6 +8891,116 @@ mod approval_durability_tests {
             "[you sent this via the Control API] reminder sent during outage"
         );
         assert!(msgs[2].proactive_outbound);
+    }
+
+    #[test]
+    fn sender_privacy_applies_to_guidance_appended_to_a_saved_approval_result() {
+        use ouro_mind::testing::ScriptedModel;
+        for viewer in [Trust::Friend, Trust::Own, Trust::Family] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = make_test_bundle(dir.path());
+            let daemon = Daemon::open(&root)
+                .unwrap()
+                .with_clock(Arc::new(ManualClock::new(10_000)))
+                .with_tools(Box::new(DeployOnceTool(Arc::new(AtomicUsize::new(0)))));
+            let session = "teams:approval-guidance";
+            let (_, _, state) = daemon.outbound_recorder("steer_session").note(
+                session,
+                "cli:Sam",
+                "earlier",
+                "Count the seats.",
+                0,
+            );
+            assert_eq!(state, outbound_record::SessionRecord::Recorded);
+            let quote = "[from your own session cli:Sam at noon] example";
+            let mut req = TurnRequest::new(session, quote);
+            req.trust = viewer;
+            let model = SuspendThenOutageModel {
+                outage: AtomicBool::new(false),
+            };
+            let approval = daemon.run_turn(&req, &model).unwrap().approval.unwrap();
+            let answer = ApprovalAnswer {
+                checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+                digest: approval["digest"].as_str().unwrap().into(),
+                approved: true,
+                actor_trust: Trust::Family,
+            };
+            let arc = daemon.arc_store().unwrap();
+            let mut cp = arc.get(&answer.checkpoint_id).unwrap().unwrap();
+            let result = ContentBlock::tool_result("call-deploy", "deployed-ok", false);
+            cp.stage = ApprovalStage::executed_unowned(
+                true,
+                vec![result.clone()],
+                false,
+                Some(ApprovalDisposition::Executed),
+            );
+            arc.put(&cp).unwrap();
+            let mut loaded = daemon.load_history_with_generation(session).unwrap();
+            loaded.messages.push(Message::user(vec![result]));
+            daemon
+                .save_history_cas(session, &loaded.messages, loaded.generation)
+                .unwrap();
+
+            let token = CancelToken::new();
+            let (id, words, _) = daemon.outbound_recorder("steer_session").note(
+                session,
+                "cli:Sam at Acme",
+                "new",
+                "Check the table.",
+                2_000,
+            );
+            assert!(token.steer_note(words, Some(&id)));
+            // A pending send from before read IDs still has separate time and payload.
+            let folder = root.join("state/outbound-records").join(sanitize(session));
+            let body = "Quote: [logged at 2023-11-13T09:00:00Z] Closed.";
+            let full = format!(
+                "[you sent this to this chat via send_message from imessage:+15550100777 at 1970-01-01T00:00:01Z] {body}"
+            );
+            std::fs::write(
+                folder.join("legacy.json"),
+                json!({
+                    "session": session, "delivery_id": "old", "via": "send_message",
+                    "text": body, "sent_at_ms": 1_000, "guidance": full,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let model = ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta("noted".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            daemon
+                .resume_with_cancel(&req, &answer, &model, token)
+                .unwrap();
+            let request = &model.requests()[0];
+            assert_eq!(request.messages.len(), loaded.messages.len());
+            assert!(request.messages.iter().any(|m| m.text().contains(quote)));
+            let earlier = request.messages[0].text();
+            let sender = if viewer.is_guest() { "" } else { " cli:Sam" };
+            assert_eq!(
+                earlier,
+                format!("[from your own session{sender} at 1970-01-01T00:00:00Z] Count the seats.")
+            );
+            let tail = request.messages.last().unwrap().text();
+            let (note, send) = if viewer.is_guest() {
+                let serialized = serde_json::to_string(request).unwrap();
+                for private in ["Acme", "15550100777", "private_sender"] {
+                    assert!(!serialized.contains(private), "{private}");
+                }
+                ("", "")
+            } else {
+                (" cli:Sam at Acme", " from imessage:+15550100777")
+            };
+            assert!(
+                tail.contains(&format!(
+                    "[from your own session{note} at 1970-01-01T00:00:02Z] Check the table."
+                )),
+                "{tail}"
+            );
+            assert!(tail.contains(&format!("[you sent this to this chat via send_message{send} at 1970-01-01T00:00:01Z] {body}")), "{tail}");
+        }
     }
 
     #[test]

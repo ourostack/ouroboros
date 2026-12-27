@@ -1925,7 +1925,7 @@ impl HabitRunner for LiveHabitRunner {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
             news.extend(own_jobs.news(history));
-            Ok(news)
+            Ok(news.into_iter().map(Into::into).collect())
         };
         let observer = TurnObserver {
             on_delta: None,

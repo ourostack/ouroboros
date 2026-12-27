@@ -650,7 +650,7 @@ impl DaemonTools {
             let listed = store.record_steer(&id, &session, guidance, now);
             let running = record == SessionRecord::Deferred
                 && steering
-                    .steer(self.host().as_ref(), &session, &tap, Some(&id), now)
+                    .steer(self.host().as_ref(), &session, tap, Some(&id), now)
                     .is_ok();
             (id, running, listed)
         };
@@ -2913,7 +2913,9 @@ fn run_child(
         &mut history,
         Message::user_text(spec.task.clone()),
         TurnObserver {
-            news: Some(&mut |history| Ok(own_jobs.news(history))),
+            news: Some(&mut |history| {
+                Ok(own_jobs.news(history).into_iter().map(Into::into).collect())
+            }),
             ..TurnObserver::default()
         },
     );

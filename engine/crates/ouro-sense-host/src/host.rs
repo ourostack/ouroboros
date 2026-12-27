@@ -1203,10 +1203,11 @@ impl Host {
         &self,
         transport: &str,
         conversation_id: &str,
-        message: &str,
+        message: impl Into<ouro_core::GuidanceText>,
         note_id: Option<&str>,
     ) -> Result<SteerReceipt, SteerError> {
-        if message.trim().is_empty() {
+        let message = message.into();
+        if message.text.trim().is_empty() {
             return Err(SteerError::Blank);
         }
         let ck = conv_key(transport, conversation_id);

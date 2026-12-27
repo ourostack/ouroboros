@@ -791,6 +791,7 @@ fn ir_round_trips_thinking_cache_control_and_compaction_blocks() {
         ContentBlock::Text {
             text: "hi".into(),
             cache_control: Some(CacheControl::ephemeral()),
+            private_sender: Some(0..1),
         },
         ContentBlock::tool_use("t1", "read_file", json!({"path": "a"})),
         ContentBlock::ToolReference {
@@ -804,6 +805,12 @@ fn ir_round_trips_thinking_cache_control_and_compaction_blocks() {
     ]);
     let round: Message = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
     assert_eq!(round, msg);
+    let wire = ouro_core::message::sendable_messages(&[round]);
+    assert!(
+        !serde_json::to_string(&wire)
+            .unwrap()
+            .contains("private_sender")
+    );
     let repaired = ModelRequest::new("l", "m", vec![msg]).repaired();
     assert!(
         repaired.messages[0]

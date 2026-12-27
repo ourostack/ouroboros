@@ -178,10 +178,49 @@ mod tool_path_tests {
     }
 }
 
+/// Guidance can be appended to an existing user message. Carry its attribution with the
+/// particular block, independently of whether the delivery has a receipt.
+#[derive(Debug, Clone)]
+pub struct GuidanceText {
+    pub text: String,
+    pub private_sender: Option<std::ops::Range<usize>>,
+}
+
+impl From<String> for GuidanceText {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            private_sender: None,
+        }
+    }
+}
+
+impl From<&str> for GuidanceText {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl From<&String> for GuidanceText {
+    fn from(text: &String) -> Self {
+        text.as_str().into()
+    }
+}
+
+impl From<GuidanceText> for ContentBlock {
+    fn from(value: GuidanceText) -> Self {
+        Self::Text {
+            text: value.text,
+            private_sender: value.private_sender,
+            cache_control: None,
+        }
+    }
+}
+
 /// One piece of guidance for a running turn.
 #[derive(Debug)]
 struct Guidance {
-    text: String,
+    words: GuidanceText,
     note_id: Option<String>,
     /// The pictures that go with the words.
     pictures: Vec<ContentBlock>,
@@ -215,7 +254,7 @@ impl Steering {
                 }
                 read.push(id);
             }
-            Some((piece.text, piece.pictures))
+            Some((piece.words.text, piece.pictures))
         })
     }
 }
@@ -444,33 +483,45 @@ impl CancelToken {
 
     /// [`Self::steer`], with the pictures the words describe.
     pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
-        self.queue(text.into(), pictures, true, None, None);
+        self.queue(GuidanceText::from(text.into()), pictures, true, None, None);
     }
 
     /// [`Self::steer_with`], for a message the person the turn answers sent at `sent_ms`.
     pub fn steer_said(&self, text: impl Into<String>, pictures: Vec<ContentBlock>, sent_ms: u64) {
-        self.queue(text.into(), pictures, true, None, Some(sent_ms));
+        self.queue(
+            GuidanceText::from(text.into()),
+            pictures,
+            true,
+            None,
+            Some(sent_ms),
+        );
     }
 
     /// False when the pending-file reader or another push already took this ID.
-    pub fn steer_note(&self, text: &str, id: Option<&str>) -> bool {
+    pub fn steer_note(&self, text: impl Into<GuidanceText>, id: Option<&str>) -> bool {
         self.queue(text.into(), Vec::new(), true, id.map(str::to_owned), None)
     }
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), Vec::new(), false, None, None);
+        self.queue(
+            GuidanceText::from(text.into()),
+            Vec::new(),
+            false,
+            None,
+            None,
+        );
     }
 
     fn queue(
         &self,
-        text: String,
+        words: GuidanceText,
         pictures: Vec<ContentBlock>,
         urgent: bool,
         note_id: Option<String>,
         sent_ms: Option<u64>,
     ) -> bool {
-        if text.trim().is_empty() {
+        if words.text.trim().is_empty() {
             return false;
         }
         let mut steering = self.steering();
@@ -478,7 +529,7 @@ impl CancelToken {
             return false;
         }
         steering.queued.push(Guidance {
-            text,
+            words,
             note_id,
             pictures,
             sent_ms,
@@ -492,10 +543,10 @@ impl CancelToken {
     pub fn reword(&self, old: &str, new: &str) -> bool {
         let mut steering = self.steering();
         let mut unread = steering.queued.iter_mut();
-        let Some(piece) = unread.find(|piece| piece.text.starts_with(old)) else {
+        let Some(piece) = unread.find(|piece| piece.words.text.starts_with(old)) else {
             return false;
         };
-        piece.text.replace_range(..old.len(), new);
+        piece.words.text.replace_range(..old.len(), new);
         true
     }
 
@@ -555,7 +606,7 @@ impl CancelToken {
             {
                 continue;
             }
-            blocks.push(ContentBlock::text(&piece.text));
+            blocks.push(piece.words.clone().into());
             blocks.extend_from_slice(&piece.pictures);
         }
         (steering.queued.len(), steering.read.len(), blocks)

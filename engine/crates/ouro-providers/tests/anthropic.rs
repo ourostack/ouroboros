@@ -245,6 +245,7 @@ fn cache_control_placement() {
         Message::user(vec![ContentBlock::Text {
             text: "checkpoint".into(),
             cache_control: Some(CacheControl::ephemeral()),
+            private_sender: None,
         }]),
         Message::assistant(vec![ContentBlock::tool_use("t", "a", json!({}))]),
         Message::user(vec![ContentBlock::ToolResult {
@@ -284,6 +285,7 @@ fn breakpoints_are_capped_at_four_oldest_dropped_first() {
             Message::user(vec![ContentBlock::Text {
                 text: format!("m{i}"),
                 cache_control: Some(CacheControl::ephemeral()),
+                private_sender: None,
             }])
         })
         .collect();

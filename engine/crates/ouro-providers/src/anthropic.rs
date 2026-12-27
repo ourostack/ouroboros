@@ -239,6 +239,7 @@ fn convert_message(
             ContentBlock::Text {
                 text,
                 cache_control,
+                ..
             } => blocks.push(text_block(text, keep_cc(cache_control).as_ref())),
             ContentBlock::ToolUse { id, name, input } => {
                 blocks.push(json!({ "type": "tool_use", "id": id, "name": name, "input": input }));

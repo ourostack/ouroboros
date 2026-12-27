@@ -191,13 +191,6 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>, viewer: Trust) 
     let mut mid_reply = false;
     let sends = TakenSends::of(messages);
     // Omit the sender after verifying the original line, before combining or cutting text.
-    let send_text = |text: String| {
-        if viewer.is_guest() {
-            crate::outbound_record::guest_send(&text).unwrap_or(text)
-        } else {
-            text
-        }
-    };
     for (index, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
             continue;
@@ -208,19 +201,26 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>, viewer: Trust) 
             .content
             .iter()
             .filter_map(|b| match b {
-                ContentBlock::Text { text, .. } if m.role == Role::User && sends.holds(text) => {
-                    Some(text)
-                }
+                ContentBlock::Text {
+                    text,
+                    private_sender,
+                    ..
+                } if m.role == Role::User && sends.holds(index, b) => Some((text, private_sender)),
                 _ => None,
             })
-            .map(|text| Said {
+            .map(|(text, sender)| Said {
                 from_agent: true,
                 has_send_header: true,
                 who: "you (sent on your own)".into(),
                 at_ms: None,
                 message_id: None,
                 inbound_key: None,
-                text: send_text(text.clone()),
+                text: if viewer.is_guest() {
+                    crate::outbound_record::guest_send(text, sender.as_ref())
+                        .unwrap_or_else(|| text.clone())
+                } else {
+                    text.clone()
+                },
             });
         let skip = usize::from(context.is_some());
         if let Some(room) = reply
@@ -254,12 +254,25 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>, viewer: Trust) 
             out.extend(taken);
             continue;
         }
-        let text: Vec<&str> = m
+        let text: Vec<Cow<'_, str>> = m
             .content
             .iter()
             .skip(skip)
             .filter_map(|b| match b {
-                ContentBlock::Text { text, .. } => Some(text.as_str()),
+                ContentBlock::Text {
+                    text,
+                    private_sender,
+                    ..
+                } => {
+                    if viewer.is_guest()
+                        && m.proactive_outbound
+                        && let Some(words) =
+                            crate::outbound_record::guest_send(text, private_sender.as_ref())
+                    {
+                        return Some(Cow::Owned(words));
+                    }
+                    Some(Cow::Borrowed(text.as_str()))
+                }
                 _ => None,
             })
             .filter(|text| {
@@ -269,9 +282,6 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>, viewer: Trust) 
             })
             .collect();
         let mut words = text.join(" ");
-        if m.proactive_outbound {
-            words = send_text(words);
-        }
         if let Some(steer) = words.strip_prefix(ouro_core::waiting::NOT_SENT) {
             // The text before it reached no one.
             out.pop();
@@ -364,7 +374,7 @@ pub(crate) fn heard_by<'h>(
 ) -> Cow<'h, [Message]> {
     let mut heard = shared_history(viewer, room, history, start, sends);
     if viewer.is_guest() {
-        sends.omit_senders(&mut heard, 0);
+        sends.omit_senders(&mut heard);
     }
     heard
 }
@@ -392,7 +402,7 @@ fn shared_history<'h>(
             .unwrap_or(start);
         let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
         if of.is_none_or(|trust| trust > viewer) {
-            keep_said(&mut heard.to_mut()[from..end], room, sends);
+            keep_said(&mut heard.to_mut()[from..end], room, sends, from);
         }
         from = end;
     }
@@ -417,7 +427,7 @@ fn trust_of(block: &str) -> Option<Trust> {
 
 /// Leaves only what was said in the chat in `turn`, the messages of one turn. A turn that wrote
 /// to the chat with `send_message` said only that there ([`ouro_core::waiting`]).
-fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
+fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, start: usize) {
     let sent: Vec<Vec<String>> = (0..turn.len())
         .map(|i| match room {
             Some(room) => crate::sent_to(&turn[i..turn.len().min(i + 2)], room),
@@ -438,7 +448,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
     let back: Vec<bool> = (1..=turn.len())
         .map(|next| turn.get(next).is_some_and(handed_back))
         .collect();
-    for ((m, sent), back) in turn.iter_mut().zip(sent).zip(back) {
+    for (i, ((m, sent), back)) in turn.iter_mut().zip(sent).zip(back).enumerate() {
         // What was sent to this chat from another session.
         if m.proactive_outbound {
             continue;
@@ -460,7 +470,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
             content.drain(..usize::from(evidence.is_some()));
             content.retain_mut(|b| match b {
                 // What another session sent this chat while the turn ran was said here too.
-                ContentBlock::Text { text, .. } if sends.holds(text) => true,
+                block if sends.holds(start + i, block) => true,
                 ContentBlock::Text { text, .. } if !harness_wrote(text) => {
                     *text = without_notes(spoken(text));
                     !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
@@ -1134,6 +1144,11 @@ mod tests {
 
         // The id can be on any message: a turn that went on after an approval saves it later.
         history[3].read_notes = vec![send_id("key", line)];
+        // This second turn contains the identical line, without a receipt of its own.
+        history.push(attach_turn_context(
+            &Message::user_text(line),
+            "trust: Family (saved)",
+        ));
         let (_, sent) = heard(Trust::Friend, &history);
         assert_eq!(sent.matches("HELD").count(), 1, "{sent}");
         assert!(!sent.contains("NEWS") && !sent.contains("NOTE"), "{sent}");

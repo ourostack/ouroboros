@@ -41,6 +41,10 @@ pub enum ContentBlock {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
+        /// Byte range of the private sender annotation in a harness-written line. Kept with
+        /// the block in history, never inferred from a person's words or sent on the wire.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_sender: Option<std::ops::Range<usize>>,
     },
     /// `input` is an object, or the text that had arrived of a call the output token limit cut:
     /// that call never runs, and [`cut_off_call`] is its result.
@@ -96,6 +100,7 @@ impl ContentBlock {
         Self::Text {
             text: text.into(),
             cache_control: None,
+            private_sender: None,
         }
     }
 
@@ -308,6 +313,15 @@ fn sendable_block(block: &ContentBlock, max_px: u32) -> Option<ContentBlock> {
             None
         }
         ContentBlock::Unknown(_) => None,
+        ContentBlock::Text {
+            text,
+            cache_control,
+            ..
+        } => Some(ContentBlock::Text {
+            text: text.clone(),
+            cache_control: cache_control.clone(),
+            private_sender: None,
+        }),
         ContentBlock::Media {
             handle,
             mime_type,
