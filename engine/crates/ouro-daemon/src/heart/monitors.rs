@@ -21,6 +21,7 @@
 //! restarted daemon reads on from where the last one stopped.
 
 use crate::Daemon;
+use crate::heart::hand_off::{self, answered};
 use crate::heart::obligations;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
@@ -30,7 +31,7 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
-use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, random_hex};
+use ouro_core::{Message, OsRng, ToolCall, Trust, random_hex};
 use ouro_hands::{JobError, JobManager};
 use ouro_mind::now::NEWS_PREFIX;
 use serde::{Deserialize, Serialize};
@@ -100,6 +101,10 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
         if let Err(e) = stepped {
             scan.errors.push(format!("job watch `{}`: {e}", rec.id));
         }
+    }
+    if !daemon.is_paused() {
+        let quiet = daemon.bundle().agent.scheduler.detached_turn_idle_minutes;
+        hand_off::scan(arc, now_ms, quiet.saturating_mul(60_000), &mut scan)?;
     }
     Ok(scan)
 }
@@ -549,9 +554,12 @@ pub(super) fn scanning() -> MutexGuard<'static, ()> {
     SCANNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The turns running in this process, by their bundle's database and session, and when each began.
-fn running_turns() -> MutexGuard<'static, HashMap<(PathBuf, String), u64>> {
-    static RUNNING: OnceLock<Mutex<HashMap<(PathBuf, String), u64>>> = OnceLock::new();
+type Running = HashMap<(PathBuf, String), (u64, Trust)>;
+
+/// The turns running in this process, by their bundle's database and session: when each began, and
+/// its trust.
+fn running_turns() -> MutexGuard<'static, Running> {
+    static RUNNING: OnceLock<Mutex<Running>> = OnceLock::new();
     let running = RUNNING.get_or_init(Mutex::default);
     running.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -568,15 +576,23 @@ fn starter_still_runs(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask
         && task.target_sense.is_none()
         && task.created_by_session.as_deref().is_some_and(|session| {
             let began = running_turns().get(&turn_key(arc, session)).copied();
-            began.is_some_and(|began| task.created_at_ms.is_some_and(|at| at >= began))
+            began.is_some_and(|(began, _)| task.created_at_ms.is_some_and(|at| at >= began))
         })
 }
 
-/// A running turn's hold on the wakes of the jobs it starts, until it is dropped.
+/// Whether a turn runs in `session` that may hear what a job with `trust` says.
+pub(crate) fn turn_that_may_hear(arc: &ArcStore, session: &str, trust: Trust) -> bool {
+    let running = running_turns().get(&turn_key(arc, session)).copied();
+    running.is_some_and(|(_, turn)| turn >= trust)
+}
+
+/// A running turn's hold on the wakes of the jobs it starts, and on the news of the jobs its chat
+/// handed off, until it is dropped.
 pub(crate) struct OwnJobs<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
     key: (PathBuf, String),
+    trust: Trust,
     /// The matched lines settled at a step so far, by monitor.
     told: RefCell<Vec<(String, Vec<String>)>>,
 }
@@ -586,28 +602,30 @@ impl<'a> OwnJobs<'a> {
         arc: &'a ArcStore,
         redactor: &'a SecretRedactor,
         session: &str,
+        trust: Trust,
         now_ms: u64,
     ) -> Self {
         let key = turn_key(arc, session);
-        running_turns().insert(key.clone(), now_ms);
+        running_turns().insert(key.clone(), (now_ms, trust));
         Self {
             arc,
             redactor,
             key,
+            trust,
             told: RefCell::default(),
         }
     }
 
     /// The wakes held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
-        let mut news = Vec::new();
+        let mut news = hand_off::news(self.arc, &self.key.1, self.trust, history);
         for (id, monitor, wake, task) in self.held() {
             let head = wake_head(&id, &monitor);
             match answered(history, &head) {
                 None => {
                     let said = wake_lines(&monitor, &wake, &id);
                     let text = format!("{head}\n{said}{}", task.prompt.trim());
-                    news.push(self.redactor.redact(&text));
+                    news.push(text);
                 }
                 // Its monitor watches on, so the next match needs the place this one holds.
                 Some(true) if !wake.last => {
@@ -617,7 +635,7 @@ impl<'a> OwnJobs<'a> {
                 Some(_) => {}
             }
         }
-        news
+        news.iter().map(|text| self.redactor.redact(text)).collect()
     }
 
     /// Ends the hold. When the turn `finished` its work, the wakes the model answered after are
@@ -631,6 +649,9 @@ impl<'a> OwnJobs<'a> {
             if finished && answered(history, &wake_head(&id, &monitor)) == Some(true) {
                 self.settle(&id, monitor.wakes);
             }
+        }
+        if finished {
+            hand_off::settle(self.arc, &self.key.1, self.trust, history);
         }
     }
 
@@ -704,18 +725,6 @@ fn wake_head(id: &str, monitor: &JobMonitor) -> String {
     )
 }
 
-/// Whether the model has answered since `history` showed the news beginning with `head`; `None`
-/// when it doesn't show it.
-fn answered(history: &[Message], head: &str) -> Option<bool> {
-    let shows =
-        |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(head));
-    let mut rest = history
-        .iter()
-        .skip_while(|m| m.role != Role::User || !m.content.iter().any(shows));
-    rest.next()?;
-    Some(rest.any(|m| m.role == Role::Assistant))
-}
-
 impl Drop for OwnJobs<'_> {
     fn drop(&mut self) {
         running_turns().remove(&self.key);
@@ -748,6 +757,12 @@ pub(super) fn save(
         }
         Ok(())
     })
+}
+
+/// Whether scheduled task `id` stays with the machine it was made on: a watch, whose job runs
+/// there, or a handed-off job, which only that machine tells the asker of.
+pub(crate) fn stays(arc: &ArcStore, id: &str) -> bool {
+    of(arc, id).is_some() || hand_off::of(arc, id).is_some()
 }
 
 /// The monitor kept for scheduled task `id`, if it has one.

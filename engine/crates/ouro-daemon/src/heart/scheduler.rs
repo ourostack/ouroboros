@@ -24,6 +24,7 @@ use crate::Delivered;
 use crate::LaneExecutorRegistry;
 use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
+use crate::heart::hand_off::{self, Went};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
 use crate::recent_exchange::recent_exchange;
@@ -1089,6 +1090,9 @@ impl BackgroundScheduler {
             .as_ref()
             .and_then(|m| m.wake.as_ref())
             .map_or(0, |w| w.at_ms);
+        // So is each stretch of a handed-off job's work.
+        let job = hand_off::of(arc, &claimed.task.id);
+        let wake_ms = job.as_ref().map_or(wake_ms, |j| j.began_ms);
         let attempt = if target.is_some() || claimed.task.one_shot {
             reminder_attempt(arc, &claimed.task.id, wake_ms).unwrap_or_else(|e| {
                 report.errors.push(e);
@@ -1135,6 +1139,7 @@ impl BackgroundScheduler {
                 }
                 Some(said)
             })
+            .or_else(|| job.as_ref().map(|job| job.answers(&claimed.task.id)))
             .unwrap_or_default();
         let prompt = build_scheduled_task_prompt(
             &claimed.task,
@@ -1152,6 +1157,9 @@ impl BackgroundScheduler {
         req.inbound_key = Some(key.clone());
 
         let mut no_model = false;
+        // What a handed-off job wrote, whole: its receipt keeps only the start.
+        let mut wrote = None;
+        let mut failed = None;
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
@@ -1166,6 +1174,9 @@ impl BackgroundScheduler {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 // The daemon stopped after the turn finished and before the task was settled.
+                if job.is_some() && r.status != "duplicate" {
+                    wrote = Some(self.daemon.redactor().redact(&r.text));
+                }
                 let status = match r.status.as_str() {
                     "duplicate" => "completed".into(),
                     _ => r.status,
@@ -1180,6 +1191,7 @@ impl BackgroundScheduler {
             Err(e) => {
                 let err_msg = self.daemon.redactor().redact(&e.to_string());
                 report.errors.push(err_msg.clone());
+                failed = Some(err_msg.clone());
                 no_model = matches!(
                     &e, DaemonError::Turn(TurnError::Model(why)) if why.fails_over()
                 ) && target.is_none()
@@ -1401,6 +1413,24 @@ impl BackgroundScheduler {
                     .or(again)
                     .map(|wait_ms| finished_ms.saturating_add(wait_ms));
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
+                if let Some(job) = &job {
+                    let stopped = match (failed, waiting_on, outcome_str.as_str()) {
+                        (Some(why), ..) => Some(why),
+                        (_, Some(tool), _) => Some(format!(
+                            "it waits for approval to run `{tool}`; once that is decided, tell it to go on"
+                        )),
+                        (_, _, "completed") => None,
+                        (_, _, other) => Some(format!("its turn ended `{other}`")),
+                    };
+                    let went = Went {
+                        text: wrote.as_deref(),
+                        stopped,
+                        again: again.is_some(),
+                    };
+                    report
+                        .errors
+                        .extend(hand_off::went(arc, id, job, went).err());
+                }
                 let settled = match again {
                     Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
                     None => arc
@@ -2062,7 +2092,13 @@ impl HabitRunner for LiveHabitRunner {
                 );
             }
         };
-        let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
+        let own_jobs = OwnJobs::of_turn(
+            &self.store,
+            &self.redactor,
+            &session,
+            trust,
+            self.clock.now_ms(),
+        );
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));

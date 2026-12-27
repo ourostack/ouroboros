@@ -165,6 +165,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Before you explain an app, site, repository, service or tool, or say what you think of an idea for it, yours or theirs, look at it as it is now, from the side of everyone who uses it: notes and memory hold what people said, not how it works today. \
     Keep a note of where to look, not of how it works. \
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
+    Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
     When something is late, broken, stuck or getting out of hand, or you slipped up yourself, first change what should have noticed it, picked it up or got it right without you, before you list fixes or push it through by hand, or tell another agent to. \
@@ -6761,6 +6762,7 @@ impl Daemon {
             &shared.arc,
             &self.redactor,
             &req.session,
+            req.trust,
             self.clock.now_ms(),
         );
         let mut waiting = outbound_record::waiting_guidance(
@@ -7340,6 +7342,7 @@ impl Daemon {
             &shared.arc,
             &self.redactor,
             &req.session,
+            req.trust,
             self.clock.now_ms(),
         );
         let mut waiting = outbound_record::waiting_guidance(

@@ -10,6 +10,7 @@
 //! it ended: no promise closes because time passed. A closed one is deleted
 //! [`PRUNE_CLOSED_AFTER_MS`] after it closed, so the table never grows without bound.
 
+use crate::heart::hand_off;
 use ouro_arc::{
     ArcStore, KIND_JOB_MONITORS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, day_from_ms,
     format_iso8601_utc, lifecycle_open, parse_iso8601_utc_ms, record_time_ms,
@@ -133,6 +134,14 @@ pub(crate) fn keeper(arc: &ArcStore, bundle_root: &Path, kept_by: &str) -> Keepe
         return gone("is not a scheduled task");
     };
     let task = task.body;
+    if let Some(job) = hand_off::of(arc, kept_by) {
+        // Its result comes back to the agent, who still has to give it to them.
+        return match (task.status.as_str(), job.done) {
+            ("cancelled", _) => gone("was cancelled"),
+            (_, true) => gone("is over, so its result is yours to give"),
+            _ => Keeper::Working,
+        };
+    }
     // A run proves only that a turn ended, unless it had someone to reach.
     if task.target_sense.is_none() || task.target_conversation_id.is_none() {
         return gone("sends to no one, so its run proves nothing");
