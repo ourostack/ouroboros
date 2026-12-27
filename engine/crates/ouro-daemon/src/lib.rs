@@ -73,10 +73,9 @@ use ouro_core::{
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
+use ouro_mind::context::trim_report;
 use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
-use ouro_mind::{
-    Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity, trim_messages,
-};
+use ouro_mind::{Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity};
 use ouro_providers::wire::is_context_overflow;
 use ouro_providers::{
     HttpTransport, Sleeper, ThreadSleeper, TransportConfig, UreqTransport, model_context_window,
@@ -1984,14 +1983,18 @@ impl<'a> TrimmingExecutor<'a> {
 
     /// `history` as it should be checkpointed and saved: defused, without what a step trimmed.
     fn saved<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
-        let dropped = self.state().dropped;
-        match self.guard.apply(history) {
-            Cow::Borrowed(h) => Cow::Borrowed(h.get(dropped..).unwrap_or_default()),
+        let dropped = self.state().dropped.min(history.len());
+        let mut saved = match self.guard.apply(history) {
+            Cow::Borrowed(h) => Cow::Borrowed(&h[dropped..]),
             Cow::Owned(mut h) => {
-                h.drain(..dropped.min(h.len()));
+                h.drain(..dropped);
                 Cow::Owned(h)
             }
+        };
+        if history[..dropped].iter().any(|m| !m.read_notes.is_empty()) {
+            outbound_record::keep_send_ids(&history[..dropped], saved.to_mut());
         }
+        saved
     }
 
     /// The prompt tokens the provider measured for the turn's last request, if it reported any
@@ -2108,9 +2111,8 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
         let keep_from = self.guard.start.saturating_sub(state.dropped);
         // The cut is made in the saved history too, so it is chosen where every call is in sight.
-        let mut whole = guarded.get(state.dropped..).unwrap_or_default().to_vec();
-        let trim = trim_messages(
-            &mut whole,
+        let trim = trim_report(
+            guarded.get(state.dropped..).unwrap_or_default(),
             &self.budget,
             self.budget.context_window.saturating_mul(2),
             keep_from,
@@ -6576,8 +6578,11 @@ impl Daemon {
                 "estimate",
             ),
         };
-        let trim = trim_messages(&mut history, &budget, measured, own);
+        let trim = trim_report(&history, &budget, measured, own);
         if trim.trimmed() {
+            let (dropped, kept) = history.split_at_mut(trim.messages_dropped);
+            outbound_record::keep_send_ids(dropped, kept);
+            history.drain(..trim.messages_dropped);
             log.emit(
                 TelemetryEvent::new(
                     "daemon",
