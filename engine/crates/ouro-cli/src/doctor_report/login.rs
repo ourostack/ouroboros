@@ -435,7 +435,7 @@ mod tests {
             unknown[0]
                 .1
                 .iter()
-                .any(|l| l.says == "read from the agent's vault: model")
+                .any(|l| l.says == "`model` vault backup present; provider not tested")
         );
         let (fresh, cleared) = news(&unknown, &told);
         assert!(fresh.is_empty());
