@@ -112,6 +112,8 @@ function clip(text: string, max = 280): string {
   return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max - 3)}...`
 }
 
+class TurnNotKeptError extends Error {}
+
 export class OrcaCodingSessionManager implements RefreshableCodingSessionManagerApi {
   private readonly records = new Map<string, OrcaRecord>()
   private readonly listeners = new Map<string, Set<Listener>>()
@@ -432,25 +434,31 @@ export class OrcaCodingSessionManager implements RefreshableCodingSessionManager
 
   /**
    * Waits for the launched agent to take its task: at work or done, replied, or waiting with the task on screen.
-   * Orca's own prompt receipt only rules a launch out. An agent whose turn can't be kept doesn't count as started, since it
-   * would have the owner's access.
+   * Orca's own prompt receipt only rules a launch out. An agent whose turn can't be kept is stopped, since it would have the
+   * owner's access.
    */
   private async checkLaunch(launch: OrcaLaunch, prompt: string, turn: string | undefined): Promise<LaunchCheck> {
     const readScreen = (): Promise<string> => this.cli.readTerminal(launch.terminalHandle, 20).then((read) => read.tail, () => "")
     // buildCodingPrompt's first line is the same for every task, so it marks the task arriving, not which task.
     const taskLine = squash(prompt.trimStart().split("\n")[0])
-    const keepTurn = (paneName: string): void => {
-      if (turn !== undefined) keepOrcaPaneTurn(path.dirname(this.stateFilePath), paneName, turn)
+    const keepTurn = async (paneName: string): Promise<void> => {
+      if (turn === undefined) return
+      try {
+        keepOrcaPaneTurn(path.dirname(this.stateFilePath), paneName, turn)
+      } catch (error) {
+        const tab = await this.cli.closeTerminal(launch.terminalHandle).then(() => "its tab was closed", () => "its tab couldn't be closed, so close it by hand")
+        throw new TurnNotKeptError(`Ouro couldn't save whose turn started this session (${String(error)}), so ${tab}; the worktree stays. Once that is fixed, spawn again with workdir ${launch.worktree.path}`)
+      }
     }
     let waiting: { paneKey: string; screen: string } | null = null
     if (launch.promptDelivered !== false) {
       const deadline = this.nowMs() + this.launchStartTimeoutMs
       for (;;) {
         try {
-          keepTurn(launch.terminalHandle)
+          await keepTurn(launch.terminalHandle)
           const terminal = (await this.cli.listTerminals(launch.worktree.id)).find((item) => item.handle === launch.terminalHandle)
           const paneKey = terminal?.tabId && terminal.leafId ? `${terminal.tabId}:${terminal.leafId}` : undefined
-          if (paneKey) keepTurn(paneKey)
+          if (paneKey) await keepTurn(paneKey)
           const agent = paneKey ? (await this.cli.listAgents(launch.worktree.id)).find((item) => item.paneKey === paneKey) : undefined
           if (paneKey && agent) {
             if ((agent.state !== "waiting" && agent.state !== "blocked") || agent.lastAssistantMessage) return { started: true, paneKey }
@@ -460,8 +468,9 @@ export class OrcaCodingSessionManager implements RefreshableCodingSessionManager
           } else {
             waiting = null
           }
-        } catch {
-          // Orca busy or restarting, or the turn couldn't be written: keep looking until the deadline.
+        } catch (error) {
+          if (error instanceof TurnNotKeptError) throw error
+          // Orca busy or restarting: keep looking until the deadline.
         }
         if (this.nowMs() >= deadline) break
         await this.sleep(this.launchStartPollMs)
