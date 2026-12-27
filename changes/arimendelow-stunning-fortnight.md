@@ -1,0 +1,1 @@
+The v2 phone voice now warns when the model's transcript of a completed reply differs from the requested words, and reports when no transcript is available. The check logs counts, not speech, and never replays a reply. It cannot verify what the caller heard.
