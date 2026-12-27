@@ -150,20 +150,20 @@ impl SenseLink {
 
     fn send_stamped(
         &self,
-        build: impl FnOnce(&mut Value) -> Frame,
+        build: impl FnOnce(&mut Value) -> Result<Frame, LinkError>,
         params: Value,
     ) -> Result<(), LinkError> {
+        let mut w = lock(&self.writer);
         if !self.is_open() {
             return Err(LinkError::Disconnected);
         }
         let mut params = params;
-        let mut w = lock(&self.writer);
-        w.seq += 1;
         if let Value::Object(map) = &mut params {
             map.insert("nonce".into(), Value::from(self.nonce.clone()));
-            map.insert("seq".into(), Value::from(w.seq));
+            map.insert("seq".into(), Value::from(w.seq + 1));
         }
-        let frame = build(&mut params);
+        let frame = build(&mut params)?;
+        w.seq += 1;
         if w.out.send(&frame).is_err() {
             drop(w);
             self.close();
@@ -176,9 +176,11 @@ impl SenseLink {
         let value = serde_json::to_value(params).unwrap_or(Value::Null);
         let method = method.to_string();
         self.send_stamped(
-            |p| Frame::Notification {
-                method,
-                params: p.take(),
+            |p| {
+                Ok(Frame::Notification {
+                    method,
+                    params: p.take(),
+                })
             },
             value,
         )
@@ -297,32 +299,32 @@ impl SenseLink {
     ) -> Result<(u64, mpsc::Receiver<Reply>), LinkError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        {
-            let mut pending = lock(&self.pending);
-            // The SDK is serial. Never queue a check behind another send, recovery
-            // or lookup: its one-shot refusal could outlive the waiter.
-            if method == method::OUTBOUND_RECEIPT && pending.keys().any(|id| Some(*id) != original)
-            {
-                return Err(LinkError::Rejected(RpcError::new(
-                    code::UNCONFIRMED,
-                    "the iMessage sense is busy",
-                )));
-            }
-            pending.insert(id, PendingRequest { tx, on_ok });
-        }
         let value = serde_json::to_value(params).unwrap_or(Value::Null);
-        let method = method.to_string();
-        if let Err(e) = self.send_stamped(
-            |p| Frame::Request {
-                id,
-                method,
-                params: p.take(),
+        self.send_stamped(
+            |p| {
+                // Admit under the writer lock so another request can't jump the
+                // queue and make a one-shot refusal outlive the receipt waiter.
+                let mut pending = lock(&self.pending);
+                if !self.is_open() {
+                    return Err(LinkError::Disconnected);
+                }
+                if method == method::OUTBOUND_RECEIPT
+                    && pending.keys().any(|id| Some(*id) != original)
+                {
+                    return Err(LinkError::Rejected(RpcError::new(
+                        code::UNCONFIRMED,
+                        "the iMessage sense is busy",
+                    )));
+                }
+                pending.insert(id, PendingRequest { tx, on_ok });
+                Ok(Frame::Request {
+                    id,
+                    method: method.into(),
+                    params: p.take(),
+                })
             },
             value,
-        ) {
-            lock(&self.pending).remove(&id);
-            return Err(e);
-        }
+        )?;
         Ok((id, rx))
     }
 
@@ -374,6 +376,50 @@ impl SenseLink {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_receipt_check_rechecks_admission_at_dispatch_after_a_concurrent_upload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Delayed(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Serialize for Delayed {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                self.0.send(()).map_err(serde::ser::Error::custom)?;
+                self.1
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(serde::ser::Error::custom)?;
+                json!({}).serialize(serializer)
+            }
+        }
+        let link = SenseLink::new(
+            "imessage",
+            Capabilities::default(),
+            Limits::default(),
+            "test".into(),
+            FrameWriter::new(Box::new(std::io::sink())),
+            Arc::new(|| {}),
+        );
+        let (started, preparing) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        std::thread::scope(|scope| -> Result<(), Box<dyn std::error::Error>> {
+            let link = &link;
+            let lookup = scope.spawn(move || {
+                link.begin_request(
+                    method::OUTBOUND_RECEIPT,
+                    &Delayed(started, wait),
+                    None,
+                    None,
+                )
+            });
+            preparing.recv_timeout(Duration::from_secs(5))?;
+            let (upload, _waiter) = link.begin_request(method::OUTBOUND, &json!({}), None, None)?;
+            release.send(())?;
+            assert!(matches!(lookup.join(), Ok(Err(LinkError::Rejected(_)))));
+            link.complete(upload, Ok(json!({})));
+            assert!(lock(&link.pending).is_empty());
+            assert_eq!(lock(&link.writer).seq, 1);
+            Ok(())
+        })
+    }
 
     #[test]
     fn a_busy_imessage_connection_preserves_the_original_late_refusal()
