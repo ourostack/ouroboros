@@ -289,7 +289,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 // It repeats the promise's words, so it is from where they are. One that can't be
                 // kept leaves the line's place unknown.
                 let _ = (arc.record_source(kind, &record.id))
-                    .and_then(|source| arc.keep_line_sources(&line, &source, |_| false));
+                    .and_then(|source| arc.keep_line_sources(&line, &source));
                 swept.kept.push(line);
             }
         }
@@ -512,9 +512,11 @@ mod tests {
             arc.transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, id, &body, &room))
                 .unwrap();
         }
+        arc.set_machine("mini").unwrap();
         let swept = sweep(&arc, &root, NOW);
-        let place = arc.line_source(&swept.kept[0]).unwrap().place;
-        assert_eq!(place, ouro_arc::Place::Chat("teams:room".into()));
+        let written = diary(&root);
+        let place = arc.line_source(&swept.kept[0], written.lines()).unwrap();
+        assert_eq!(place.place, ouro_arc::Place::Chat("teams:room".into()));
         assert_eq!(
             swept.kept,
             [
