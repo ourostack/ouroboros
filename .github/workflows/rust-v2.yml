@@ -223,16 +223,32 @@ jobs:
         if: matrix.os == 'macos-latest' && matrix.part == 'daemon'
         run: cargo test -p ouro-daemon --locked sign_ins -- --ignored
 
-      - name: Check a local install and a running daemon across builds
-        if: matrix.os == 'ubuntu-latest'
-        run: python3 -u tools/test_v2_install.py -v
-
       - name: Acyclic layer & public lockfile check
         if: matrix.os == 'ubuntu-latest'
         run: |
           cargo metadata --locked --format-version 1 --no-deps > "$RUNNER_TEMP/metadata.json"
           python3 tools/check-dag.py "$RUNNER_TEMP/metadata.json"
           test -z "$(grep -E '^source =' Cargo.lock | grep -v 'registry+https://github.com/rust-lang/crates.io-index' || true)"
+
+  # Apart from `rust`, whose Linux job was close to its limit with these 8 minutes in it. It builds in
+  # a target folder of its own, so it has no use for the `rust` job's cache.
+  install:
+    name: local install
+    needs: changes
+    if: needs.changes.outputs.engine == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Check a local install and a running daemon across builds
+        run: python3 -u tools/test_v2_install.py -v
 
   # RustSec advisories against engine/Cargo.lock. cargo-audit reads the lockfile alone, so this
   # job builds nothing and runs in seconds. It fails on any vulnerability not ignored below and
@@ -286,10 +302,10 @@ jobs:
 
   # Always-reporting summary gate for required branch/merge-queue status checks.
   # Passes immediately when `changes` reports no watched paths changed; otherwise
-  # requires both the cross-OS `rust` matrix and `audit` to succeed.
+  # requires the cross-OS `rust` matrix, `install` and `audit` to succeed.
   gate:
     name: rust-v2
-    needs: [changes, rust, audit]
+    needs: [changes, rust, install, audit]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -303,9 +319,10 @@ jobs:
           CHANGES_RESULT: ${{ needs.changes.result }}
           ENGINE_CHANGED: ${{ needs.changes.outputs.engine }}
           RUST_RESULT: ${{ needs.rust.result }}
+          INSTALL_RESULT: ${{ needs.install.result }}
           AUDIT_RESULT: ${{ needs.audit.result }}
         run: |
-          echo "rust-v2 gate inputs: changes=${CHANGES_RESULT} engine=${ENGINE_CHANGED} rust=${RUST_RESULT} audit=${AUDIT_RESULT}"
+          echo "rust-v2 gate inputs: changes=${CHANGES_RESULT} engine=${ENGINE_CHANGED} rust=${RUST_RESULT} install=${INSTALL_RESULT} audit=${AUDIT_RESULT}"
 
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "::error::rust-v2 gate failed: changes job did not succeed (result=${CHANGES_RESULT})"
@@ -322,10 +339,10 @@ jobs:
             exit 1
           fi
 
-          if [ "$RUST_RESULT" = "success" ] && [ "$AUDIT_RESULT" = "success" ]; then
-            echo "rust-v2 gate passed: rust and rustsec advisories succeeded."
+          if [ "$RUST_RESULT" = "success" ] && [ "$INSTALL_RESULT" = "success" ] && [ "$AUDIT_RESULT" = "success" ]; then
+            echo "rust-v2 gate passed: rust, local install and rustsec advisories succeeded."
             exit 0
           fi
 
-          echo "::error::rust-v2 gate failed: engine changes require rust (got ${RUST_RESULT}) and audit (got ${AUDIT_RESULT}) to succeed."
+          echo "::error::rust-v2 gate failed: engine changes require rust (got ${RUST_RESULT}), install (got ${INSTALL_RESULT}) and audit (got ${AUDIT_RESULT}) to succeed."
           exit 1
