@@ -3,11 +3,12 @@
 //! each one the turn reads, and each one it delivered there once that step is saved, with when it
 //! was sent, and how it answered, in the order the agent read and wrote them.
 //!
-//! A turn that goes on after a restart or an approval tells again what it had read and written
-//! there, in the same order: each message it read is saved with when it first did. friends knows a
-//! message it has by its id, so that changes nothing for one it had heard. One case is left: if it
-//! had heard a message read late but not what the turn wrote before that, it hears the turn's
-//! message last, and from [`takes_late`] on takes the late one for answered.
+//! A turn that goes on after a restart tells again what it had read and written there, in the same
+//! order: each message it read is saved with when it first did. friends skips a message it has by
+//! its id, so the order holds only for what it hadn't heard. If it had heard only some of them, one
+//! it missed comes after those: a message the turn read late can then count as answered from
+//! [`takes_late`] on, and one it had answered as still owed. A turn that goes on after an approval
+//! tells what it had written after the reply that let it go on.
 //!
 //! friends before [`takes_late`] counts as owed only what was sent after the agent's last word. So
 //! it is told of a message read after the agent wrote or rested there, though sent before, without

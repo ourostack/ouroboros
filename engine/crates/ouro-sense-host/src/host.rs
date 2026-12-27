@@ -419,7 +419,8 @@ pub struct Said {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
     pub said: Said,
-    /// When an earlier attempt of the turn, before a restart, had read it and saved its steps.
+    /// When an earlier attempt of the turn, before a restart or a retry, had read it and saved
+    /// its steps.
     /// `None` for the message that started the turn, and for one no earlier attempt read.
     pub read_ms: Option<u64>,
 }
