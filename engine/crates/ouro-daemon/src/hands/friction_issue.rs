@@ -1,9 +1,10 @@
 //! Only the product identifier and separately written public text reach the pinned Desk filer.
 
 use super::desk;
+use crate::nerves::friction;
 use ouro_core::ouro_cli::output_fed_until;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,9 @@ pub(super) fn product<'a>(component: &'a str, builtins: &[String]) -> &'a str {
     if matches!(
         name,
         "daemon" | "doctor" | "now_board" | "now-board" | "sense-host"
+        // These tools wrap the base toolset or are attached only on a particular machine.
+        | super::chat_history::NAME | "read_chat" | "rest"
+        | "subagent_spawn" | "subagent_wait" | "subagent_cancel"
     ) || name.starts_with("sense:")
         || builtins.iter().any(|tool| tool == name)
     {
@@ -31,19 +35,33 @@ pub(super) fn local(note: &str) -> Value {
 }
 
 pub(super) fn file(
-    home: Option<&Path>,
+    bundle: &Path,
+    recorded: &Value,
+    desk_home: &impl Fn() -> Option<PathBuf>,
     product: &str,
     title: &str,
     body: &str,
-    previous: Option<&str>,
 ) -> Value {
-    let Some(root) = home.and_then(desk::pinned_root) else {
+    let (_filer, previous) = match friction::filing(bundle, recorded) {
+        Ok(guard) => guard,
+        Err(why) => return local(&format!("Check this offer before retrying: {why}.")),
+    };
+    let Some(root) = desk_home().as_deref().and_then(desk::pinned_root) else {
         return local("Enable Desk and check its installation on this machine.");
     };
     let request = json!({"product":product, "title":title, "body":body, "previous":previous});
-    run(&root, request).unwrap_or_else(|why| {
+    let mut issue = run(&root, request).unwrap_or_else(|why| {
         json!({"result":"unknown","note":format!("{why} Check the repository before retrying.")})
-    })
+    });
+    if let Some(url) = issue["url"].as_str()
+        && Some(url) != previous.as_deref()
+        && let Err(why) = friction::link_issue(bundle, recorded, url)
+    {
+        issue["link_error"] = json!(format!(
+            "Could not save the issue link: {why}. Check the issue before reporting again."
+        ));
+    }
+    issue
 }
 
 pub(super) fn check(home: Option<&Path>, url: &str) -> Value {
@@ -60,8 +78,8 @@ fn run(root: &Path, request: Value) -> Result<Value, String> {
         "--eval",
         include_str!("friction_issue.mjs"),
     ]);
-    // Route public problem reports chose this for #3712 on 2026-12-27: allow Desk's one-minute account check and one minute for
-    // filing and reading the claim. An estimate to keep an offline call bounded.
+    // Route public problem reports chose this for #3712 on 2026-12-27: Desk allows a minute
+    // for account selection and a minute per issue request. Estimate the same budget for reads.
     let deadline = Instant::now() + Duration::from_secs(120);
     let output = output_fed_until(
         &mut cmd,

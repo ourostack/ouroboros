@@ -33,21 +33,25 @@ const lapse = 7200 * 1000
 
 async function claim({ repo, number, route }) {
   try {
+    const issue = await read(route)
+    if (issue.state === "closed") return { claim: "closed" }
+    if (issue.state !== "open") return unknown
     let owner, since
     for (const comment of await read(`${route}/comments?per_page=100`, true)) {
-      const text = withoutFences(comment.body)
+      const text = withoutFences(comment.body).trimEnd().replace(/\n<!-- ouro-drain-status -->$/u, "").trimEnd()
       const from = /^Taken over by \S+ from ([\w.-]+): /u.exec(text)?.[1]
-      for (const [, released, name] of text.matchAll(/^\s*<!-- ouro-claim(-release)?: ([\w.-]+) -->\s*$/gmu)) {
-        if (released) {
-          if (owner === name) owner = undefined
-          continue
-        }
-        const at = Date.parse(comment.created_at)
-        if (!Number.isFinite(at)) return unknown
-        if (!owner || owner === name || from === owner || at - since > lapse) {
-          owner = name
-          since = at
-        }
+      const footer = /^[ \t]*<!-- ouro-claim(-release)?: ([\w.-]+) -->$/u.exec(text.split("\n").at(-1))
+      if (!footer) continue
+      const [, released, name] = footer
+      if (released) {
+        if (owner === name) owner = undefined
+        continue
+      }
+      const at = Date.parse(comment.created_at)
+      if (!Number.isFinite(at)) return unknown
+      if (!owner || owner === name || from === owner || at - since > lapse) {
+        owner = name
+        since = at
       }
     }
     if (!owner) return { claim: "unclaimed" }
@@ -72,7 +76,7 @@ async function claim({ repo, number, route }) {
 }
 
 async function report({ check, product, title, body, previous }) {
-  if (check) {
+  if (check !== undefined) {
     const issue = target(check)
     return issue ? { url: check, ...await claim(issue) } : unknown
   }
@@ -81,11 +85,12 @@ async function report({ check, product, title, body, previous }) {
   if (!isGeneric(title) || !isGeneric(body)) return local("Remove private paths, email addresses and credentials from the public text.")
   const repo = OWNED_TOOLS[tool]
   const prior = target(previous)
+  if (previous != null && !prior) return local("Check the invalid issue link on this offer before retrying.")
   if (prior) {
     if (prior.repo !== repo) return local("This report already links to a different repository. Check its fingerprint.")
     const issue = await read(prior.route).catch(() => null)
     if (issue?.state === "open") {
-      return { result: "known", url: previous, note: "Already linked. No new text sent.", ...await claim(prior) }
+      return { result: "known", url: previous, note: "Already linked. No new text sent." }
     }
     if (issue?.state !== "closed") return { result: "unknown", url: previous, ...unknown, note: "Could not check the linked issue. No new text sent." }
   }
@@ -97,7 +102,7 @@ async function report({ check, product, title, body, previous }) {
   }
   const issue = target(filed.url)
   if (issue?.repo !== repo || !["filed", "known"].includes(filed.result)) throw new Error("Invalid filing receipt")
-  return { result: filed.result, url: filed.url, ...await claim(issue) }
+  return { result: filed.result, url: filed.url }
 }
 
 const input = JSON.parse(readFileSync(0, "utf8"))

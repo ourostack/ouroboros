@@ -81,6 +81,10 @@ fn is_open(entry: &Value) -> bool {
 // Renaming a file protects readers, not two writers that read the same occurrence or offer.
 // The lock belongs to this bundle on this machine, not to its synced desk.
 fn writer(root: &Path) -> Result<File, String> {
+    lock(root, "friction.lock")
+}
+
+fn lock(root: &Path, name: &str) -> Result<File, String> {
     let state = root.join("state");
     let lock = std::fs::create_dir_all(&state)
         .and_then(|()| {
@@ -88,7 +92,7 @@ fn writer(root: &Path) -> Result<File, String> {
                 .create(true)
                 .write(true)
                 .truncate(false)
-                .open(state.join("friction.lock"))
+                .open(state.join(name))
         })
         .map_err(|e| format!("cannot open the friction queue lock: {e}"))?;
     lock.lock()
@@ -300,10 +304,7 @@ pub(crate) fn record(
     Ok(out)
 }
 
-/// Filing runs outside the queue lock. Only attach the link to the same still-open offer:
-/// a worker may have accepted or closed it while Desk was talking to the repository.
-pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
-    let _writer = writer(root)?;
+fn open_offer(root: &Path, recorded: &Value) -> Result<(String, Value), String> {
     let fp = recorded["fingerprint"]
         .as_str()
         .ok_or("missing fingerprint")?;
@@ -311,12 +312,32 @@ pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(),
     let dir = friction_dir(root);
     let name = format!("{fp}.json");
     let bytes = std::fs::read(dir.join(&name)).map_err(|e| e.to_string())?;
-    let mut entry: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let entry: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if !is_open(&entry) || offer_id(&entry) != Some(id) {
         return Err("the offer closed or changed during filing".into());
     }
+    Ok((name, entry))
+}
+
+/// Two sessions can report the same problem with different public titles. Wait only for
+/// this offer's filer, then read its link again before deciding whether to post.
+pub(crate) fn filing(root: &Path, recorded: &Value) -> Result<(File, Option<String>), String> {
+    let id = recorded["offer"].as_str().ok_or("missing offer")?;
+    let filer = lock(root, &format!("friction-issue-{id}.lock"))?;
+    let (_, entry) = open_offer(root, recorded)?;
+    let link = entry["offer"]
+        .get("issue_url")
+        .map(|link| link.as_str().map(str::to_owned).ok_or("invalid issue link"))
+        .transpose()?;
+    Ok((filer, link))
+}
+
+/// A worker may have accepted or closed it while Desk was talking to the repository.
+pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
+    let _writer = writer(root)?;
+    let (name, mut entry) = open_offer(root, recorded)?;
     entry["offer"]["issue_url"] = json!(url);
-    write_entry(&dir, &name, &entry)
+    write_entry(&friction_dir(root), &name, &entry)
 }
 
 /// An explicit worker action on one open occurrence series, never on a stale, reopened offer.

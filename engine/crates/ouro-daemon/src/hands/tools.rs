@@ -1751,9 +1751,14 @@ impl DaemonTools {
     }
 
     fn friction_receipt(&self, mut result: Value) -> String {
-        if result["issue"]["url"].is_string() && result["ownership"] == "unclaimed" {
-            result["receipt"] =
-                json!("Nobody has accepted locally. See issue.claim for the repository claim.");
+        if result["issue"]["url"].is_string() {
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("issue_url");
+            }
+            if result["ownership"] == "unclaimed" {
+                result["receipt"] =
+                    json!("Nobody has accepted locally. See issue.claim for the repository claim.");
+            }
         }
         if let Some(store) = &self.store
             && let Some(fp) = result["fingerprint"].as_str()
@@ -1849,19 +1854,13 @@ impl DaemonTools {
         };
         let mut result =
             crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)?;
-        let issue = match (text("public_title"), text("public_body")) {
+        let mut issue = match (text("public_title"), text("public_body")) {
             (Some(title), Some(body)) if result["offer"].is_string() => {
                 if self.redactor.redact(title) != title || self.redactor.redact(body) != body {
                     friction_issue::local("Remove secrets from public_title and public_body.")
                 } else {
                     let product = friction_issue::product(component, &self.builtins);
-                    friction_issue::file(
-                        desk().as_deref(),
-                        product,
-                        title,
-                        body,
-                        result["issue_url"].as_str(),
-                    )
+                    friction_issue::file(&self.bundle_root, &result, &desk, product, title, body)
                 }
             }
             (Some(_), Some(_)) => friction_issue::local(
@@ -1871,13 +1870,14 @@ impl DaemonTools {
                 friction_issue::local("To file publicly, supply both public_title and public_body.")
             }
         };
+        // A slow or failed lookup must never lose an already confirmed issue link.
         if let Some(url) = issue["url"].as_str()
-            && issue["url"] != result["issue_url"]
-            && let Err(why) = crate::nerves::friction::link_issue(&self.bundle_root, &result, url)
+            && issue["claim"].is_null()
         {
-            result["link_error"] = json!(format!(
-                "Could not save the issue link: {why}. Check the issue before reporting again."
-            ));
+            let checked = friction_issue::check(desk().as_deref(), url);
+            if let (Some(issue), Value::Object(fields)) = (issue.as_object_mut(), checked) {
+                issue.extend(fields);
+            }
         }
         result["issue"] = issue;
         Ok(self.friction_receipt(result))

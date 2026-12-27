@@ -489,7 +489,13 @@ mod tests {
             import { readFileSync } from "node:fs"
             export const ghRunner = () => async args => {
                 const route = args.find(a => a.startsWith("repos/"))
-                const data = route.includes("/comments") ? [JSON.parse(readFileSync("comments"))] : {state:"open"}
+                const status = readFileSync("status", "utf8")
+                if (status === "crash") process.exit(1)
+                if (route.includes("/pulls?")) return {code:0, stdout:JSON.stringify([[{
+                    body:"Relates to #17", head:{repo:{full_name:"test/harness"},ref:"my-branch"}
+                }]])}
+                if (route.includes("/activity?")) return {code:0, stdout:readFileSync("activity", "utf8")}
+                const data = route.includes("/comments") ? [JSON.parse(readFileSync("comments"))] : {state:status}
                 return {code:0, stdout:JSON.stringify(data)}
             }
         "#).unwrap();
@@ -523,6 +529,7 @@ mod tests {
             "evidence":"private path","board_title":"private label","suggested_fix":"private fix",
             "fingerprint":"private-key","public_title":"Reviews stop","public_body":"Restart leaves reviews pending."});
         fs::write(desk.join("comments"), "[]").unwrap();
+        fs::write(desk.join("status"), "open").unwrap();
         for (field, value) in [
             ("public_body", json!(null)),
             ("public_title", json!(" ")),
@@ -546,6 +553,13 @@ mod tests {
         let check = || call(json!({"check":offer}));
         let claim = json!({"body":"Claimed\n\n<!-- ouro-claim: queue-worker -->\n<!-- ouro-drain-status -->",
             "created_at": ouro_arc::format_iso8601_utc(daemon.clock.now_ms())});
+        let example = json!({"body":"Example:\n<!-- ouro-claim: someone -->\nNot a claim.",
+            "created_at":claim["created_at"]});
+        fs::write(desk.join("comments"), json!([example]).to_string()).unwrap();
+        assert_eq!(check()["issue"]["claim"], "unclaimed");
+        fs::write(desk.join("status"), "closed").unwrap();
+        assert_eq!(check()["issue"]["claim"], "closed");
+        fs::write(desk.join("status"), "open").unwrap();
         fs::write(desk.join("comments"), json!([claim]).to_string()).unwrap();
         let checked = check();
         assert_eq!(checked["issue"]["claimed_by"], "queue-worker", "{checked}");
@@ -563,10 +577,21 @@ mod tests {
         let release = json!({"body":"<!-- ouro-claim-release: queue-worker -->"});
         fs::write(desk.join("comments"), json!([claim, release]).to_string()).unwrap();
         assert_eq!(check()["issue"]["claim"], "unclaimed");
+        let stale = json!({"body":claim["body"],"created_at":"2020-01-01T00:00:00Z"});
+        fs::write(desk.join("comments"), json!([stale]).to_string()).unwrap();
+        fs::write(desk.join("activity"), "[]").unwrap();
+        assert_eq!(check()["issue"]["claim"], "unclaimed");
+        fs::write(
+            desk.join("activity"),
+            json!([{"timestamp":claim["created_at"]}]).to_string(),
+        )
+        .unwrap();
+        assert_eq!(check()["issue"]["claimed_by"], "queue-worker");
         fs::write(desk.join("comments"), "null").unwrap();
         let unknown = check();
         assert_eq!(unknown["issue"]["claim"], "unknown");
         assert_eq!(unknown["issue"]["url"], url);
+        fs::write(desk.join("status"), "crash").unwrap();
         let other = call(
             json!({"component":"mcp:desk","severity":"low","symptom":"private note",
             "public_title":"Cards disappear","public_body":"Archived cards vanish on reload."}),
@@ -575,6 +600,8 @@ mod tests {
             other["issue"]["url"],
             "https://github.com/test/cards/issues/17"
         );
+        assert_eq!(other["issue"]["result"], "filed");
+        assert_eq!(other["issue"]["claim"], "unknown");
         let writes = fs::read_to_string(desk.join("writes")).unwrap();
         assert_eq!(writes.lines().count(), 2, "{writes}");
         assert!(!writes.contains("private"), "{writes}");
@@ -582,6 +609,21 @@ mod tests {
             serde_json::from_str::<Value>(writes.lines().next().unwrap()).unwrap(),
             json!({"tool":"ouroboros","title":"Reviews stop","body":"Restart leaves reviews pending."})
         );
+        fs::write(desk.join("status"), "open").unwrap();
+        let concurrent = |title: &str| {
+            call(json!({"component":"tool:chat_history","severity":"high",
+            "symptom":"private concurrent problem","public_title":title,"public_body":"History stops loading."}))
+        };
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| concurrent("History stalls"));
+            let right = concurrent("History stops");
+            (left.join().unwrap(), right)
+        });
+        assert_eq!(left["issue"]["url"], url);
+        assert_eq!(right["issue"]["url"], url);
+        assert_ne!(left["issue"]["result"], right["issue"]["result"]);
+        let writes = fs::read_to_string(desk.join("writes")).unwrap();
+        assert_eq!(writes.lines().count(), 3, "{writes}");
         fs::write(
             bundle.path().join("agent.json"),
             r#"{"name":"kit","desk":false}"#,

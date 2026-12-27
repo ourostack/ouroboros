@@ -110,19 +110,23 @@ describe("the built-in Desk", () => {
       } else if (route === base + "/issues/17/comments" && args.includes("POST")) {
         fs.writeFileSync(file + "-comment", fs.readFileSync(0))
         say({})
-      } else if (route.startsWith(base + "/issues/17/comments?")) {
+      } else if (route === base + "/issues/17") say({state:"open"})
+      else if (route.startsWith(base + "/issues/17/comments?")) {
         say([[{body:"\\u0060\\u0060\\u0060\\n<!-- ouro-claim: example -->\\n\\u0060\\u0060\\u0060"}],
           [{body:"<!-- ouro-claim: shepherd-worker -->", created_at:new Date().toISOString()}]])
       } else process.exitCode = 1
     `, { mode: 0o755 })
-    const file = (body: string) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", adapter], {
+    const run = (input: Record<string, string>) => JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", adapter], {
       cwd: bundledDeskDir(), env: { HOME: home, PATH: home }, encoding: "utf8",
-      input: JSON.stringify({ product: "shepherd", title: "Review queue stalls", body }),
+      input: JSON.stringify(input),
     }))
+    const file = (body: string) => run({ product: "shepherd", title: "Review queue stalls", body })
     expect(file("See /home/kit/private")).toMatchObject({ result: "not_filed" })
+    expect(run({ product: "shepherd", title: "Already linked", body: "No repeat", previous: "https://example.org/wrong" })).toMatchObject({ result: "not_filed" })
     expect(fs.readdirSync(home)).toEqual(["gh"])
     const first = file("Pending reviews disappear after a restart.")
-    expect(first).toMatchObject({ result: "filed", url: "https://github.com/ourostack/shepherd/issues/17", claim: "claimed", claimed_by: "shepherd-worker" })
+    expect(first).toMatchObject({ result: "filed", url: "https://github.com/ourostack/shepherd/issues/17" })
+    expect(run({ check: first.url })).toMatchObject({ claim: "claimed", claimed_by: "shepherd-worker" })
     expect(JSON.parse(fs.readFileSync(path.join(home, "issue"), "utf8"))).toMatchObject({
       title: "Review queue stalls", body: expect.stringMatching(/^Pending reviews disappear after a restart\.\n\n<!-- desk-tool-issue: [a-f0-9]+ -->\n$/),
     })
