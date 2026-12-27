@@ -121,6 +121,8 @@ export interface ToolResultImage {
 }
 
 export interface ToolContext extends ProductToolContext {
+  /** The current turn's lifetime, not the lifetime of an explicitly backgrounded job. */
+  readonly signal?: AbortSignal;
   /** Set by the engine for one tool call: hands images from the result to the model. */
   attachToolImages?: (images: ToolResultImage[]) => void;
   /** Set by the engine for one tool call: called once every guard has passed, just before the handler runs. */
