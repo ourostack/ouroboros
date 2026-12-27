@@ -23,10 +23,10 @@ pub const UNHEALTHY_CONSECUTIVE_FAILURES: u32 = 2;
 /// Refusals a real peer met: a signed message sealed to this agent that failed its binding or
 /// freshness check, or one the daemon couldn't take. Junk, bad signatures and rate limits can come
 /// from anyone, so they are counted for `/health` but don't put the sense in `error`.
-const PEER_FAILURES: [&str; 4] = [
+// Backpressure is counted, but only the live host and credit window know when it clears.
+const PEER_FAILURES: [&str; 3] = [
     "binding_or_freshness_rejected",
     crate::server::FROM_THE_FUTURE,
-    "host_backpressure",
     "host_unavailable",
 ];
 
@@ -392,6 +392,28 @@ mod tests {
 
         health.record_inbound(40, "bob", "direct");
         assert_eq!(health.report(true).last_inbound_ms, Some(40));
+    }
+
+    #[test]
+    fn busy_is_not_a_latched_peer_failure_and_cannot_hide_one() {
+        let health = A2AHealth::new();
+        health.record_rejection(1, 429, "/a2a", "host_backpressure");
+        assert_eq!(health.report(true).rejected_requests, 1);
+        assert_eq!(
+            health.report(true).protocol_health(),
+            (HealthStatus::Running, None)
+        );
+        for reason in [
+            "host_unavailable",
+            "binding_or_freshness_rejected",
+            crate::server::FROM_THE_FUTURE,
+        ] {
+            health.record_rejection(2, 503, "/a2a", reason);
+            health.record_rejection(3, 429, "/a2a", "host_backpressure");
+            let (status, detail) = health.report(true).protocol_health();
+            assert_eq!(status, HealthStatus::Error);
+            assert!(detail.unwrap().contains(reason));
+        }
     }
 
     #[test]
