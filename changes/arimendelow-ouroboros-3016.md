@@ -1,0 +1,1 @@
+When a Teams or A2A message reaches two copies of an agent, the second stays quiet once it reads in their shared notes that the first one's answer arrived. If the note is missing, unreadable or late, or the first answer may have been lost, the second copy answers too, so you may get two replies rather than none.
