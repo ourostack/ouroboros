@@ -252,14 +252,15 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
   })
 
-  it("names the GitHub repository Git resolves before trying the public push", () => {
+  it.each(["git@github.com:", "https://github.com:443/", "ssh://git@ssh.github.com:443/"])("names the GitHub repository Git resolves through %s before trying the public push", (prefix) => {
     const { repo, cargo, calls } = setUp()
     git(repo, "remote", "set-url", "origin", "gh:ourostack/ouroboros.git")
-    git(repo, "config", "url.git@github.com:.insteadOf", "gh:")
+    git(repo, "config", `url.${prefix}.insteadOf`, "gh:")
     // Only file transports are allowed, so the push cannot connect.
     const run = cargo(["check"])
     expect(run.status).toBe(1)
     expect(run.stderr).toContain("public repository ourostack/ouroboros")
+    expect(run.stderr).toContain("cargo --private check")
     expect(calls()).toEqual([])
   })
 
@@ -267,7 +268,17 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     const { base, bare, builds, repo, cargo, request, api } = setUp({ privateBuild: true, dispatch: "checkout", code: 101 })
     git(repo, "config", `url.${bare}.pushInsteadOf`, privateUrl)
     const before = [git(bare, "show-ref"), git(bare, "count-objects"), git(repo, "remote", "-v")]
-    fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "edited\n")
+    // Reproduce a same-size edit within Git's index timestamp resolution.
+    const source = path.join(repo, "engine/src/lib.rs")
+    git(repo, "config", "core.checkStat", "minimal")
+    git(repo, "config", "core.trustctime", "false")
+    const when = new Date("2026-01-01T00:00:00Z")
+    fs.writeFileSync(source, "staged\n")
+    fs.utimesSync(source, when, when)
+    git(repo, "add", "engine/src/lib.rs")
+    fs.utimesSync(path.join(repo, ".git/index"), when, when)
+    fs.writeFileSync(source, "edited\n")
+    fs.utimesSync(source, when, when)
     fs.writeFileSync(path.join(repo, "engine/src/new.rs"), "new\n")
     const run = cargo(["--private", "test", "--", "--private"], undefined, { GH_HOST: "example.org" })
     expect(run.status, run.stderr).toBe(101)
