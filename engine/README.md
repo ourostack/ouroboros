@@ -99,6 +99,8 @@ Every `ouro-v2 update`, including one that finds nothing new to install, ends by
 
 While the daemon opens the store, `ouro-v2 status --json` reports `data.status: "starting"` and `data.ready: false`. Check again for live counts. A database lock alone means the store is busy. Retry `status` when the lock clears.
 
+After an unexpected stop, `ouro-v2 status` shows the last interruption (`data.last_interruption` in JSON). Reading it doesn't dismiss it. On restart the agent gets one private notice. A fatal panic records its time, not the panic text; downtime runs from that time to the next start. With no exit note, the stop time and downtime are unknown and the notice says "no reason recorded". A clean stop, restart or update sends no notice and keeps the previous interruption available.
+
 `doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.

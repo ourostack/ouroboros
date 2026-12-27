@@ -13,6 +13,7 @@ pub mod friends_living;
 pub mod hands;
 pub mod heart;
 pub mod installation;
+mod interruptions;
 pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
@@ -926,6 +927,7 @@ pub struct Daemon {
     habit_runner_slot: HabitRunnerSlot,
     /// Whether this process is the agent's daemon. A command that runs one turn itself isn't.
     serves: AtomicBool,
+    foreground: Option<Arc<interruptions::Foreground>>,
     /// Cancelled once the daemon starts to stop, so a turn waiting to start ends its wait.
     stopping: CancelToken,
     /// Whether stderr is a log ([`Self::log_provider_events`]).
@@ -2198,6 +2200,7 @@ impl Daemon {
             handed_lanes: std::sync::OnceLock::new(),
             habit_runner_slot: HabitRunnerSlot::new(),
             serves: AtomicBool::new(false),
+            foreground: None,
             stopping: CancelToken::new(),
             logs_providers: AtomicBool::new(false),
             in_doubt: Mutex::default(),
@@ -3193,6 +3196,7 @@ impl Daemon {
         if let Some(at) = last_inbound {
             status["last_inbound_ms"] = at;
         }
+        self.add_last_interruption(&mut status);
         #[cfg(windows)]
         {
             let waiting = self.foreground_exits.sessions();

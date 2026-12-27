@@ -1,0 +1,1 @@
+After an unexpected daemon stop, the agent gets one private notice on restart. `ouro-v2 status` shows the last interruption, including when a fatal panic happened and how long the daemon was down. If it left no reason, the stop time and downtime stay unknown. Clean restarts and updates stay quiet.
