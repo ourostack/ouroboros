@@ -898,8 +898,9 @@ pub(crate) fn safe_problem(why: &str) -> String {
     while let Some((before, address)) = rest.split_once("://") {
         said.push_str(before);
         said.push_str("://");
-        let host_ends = |c: char| c.is_whitespace() || "/'\"".contains(c);
-        let end = address.find(host_ends).unwrap_or(address.len());
+        // Up to the end of the address, not of its host: a sign-in can hold a `/`.
+        let ends = |c: char| c.is_whitespace() || "'\"".contains(c);
+        let end = address.find(ends).unwrap_or(address.len());
         let from = address[..end].rfind('@').map_or(0, |at| at + 1);
         said.push_str(&address[from..end]);
         rest = &address[end..];

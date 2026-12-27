@@ -475,6 +475,38 @@ fn a_copy_whose_machine_keeps_no_records_or_a_test_s_still_starts_and_answers() 
     }
 }
 
+#[test]
+fn a_signal_is_a_stop_too_and_a_moved_bundle_s_daemon_can_be_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = private_remote(dir.path());
+    let mut b = Machine::with_key(dir.path(), "signalled", "signalled", false);
+    let root = b.root();
+    let flags = ["--synthetic", "--sense-socket", "state/test.sock"];
+    let stopped = || {
+        let format = "--format=%(contents)";
+        let there = bare(&remote, &["for-each-ref", format, "refs/ouro/starts/"], "");
+        serde_json::from_str::<Value>(&there).unwrap()["stopped"].clone()
+    };
+    b.start_with(&flags);
+    let up = run(&b.home, &root, &["up", "--synthetic"]);
+    assert_eq!(up["data"]["start_warning"], Value::Null, "{up}");
+    assert_eq!(stopped(), false);
+    let mut daemon = b.daemon.take().unwrap();
+    let told = Command::new("kill").arg(daemon.id().to_string()).status();
+    assert!(told.unwrap().success());
+    daemon.wait().unwrap();
+    assert_eq!(stopped(), true);
+
+    b.start_with(&flags);
+    let moved = b.home.join("AgentBundles/moved");
+    std::fs::create_dir(&moved).unwrap();
+    let moved = moved.join("twin.ouro");
+    std::fs::rename(&root, &moved).unwrap();
+    let down = run(&b.home, &moved, &["down"]);
+    assert_eq!(down["ok"], true, "{down}");
+    b.daemon.take().unwrap().wait().unwrap();
+}
+
 fn run(home: &Path, bundle: &Path, args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(args)
