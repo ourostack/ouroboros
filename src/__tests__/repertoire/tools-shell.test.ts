@@ -362,6 +362,13 @@ describe("shell tool", () => {
       await said
     })
 
+    it("names the overflow when what overflowed could not be stopped", async () => {
+      const { child, kill, result } = await fixture()
+      kill.mockRejectedValueOnce(new Error("denied"))
+      child.stderr.write(Buffer.alloc(16 * 1024 * 1024 + 1, "a"))
+      await expect(result).rejects.toThrow(/exceeded the output buffer, but could not stop.*denied/)
+    })
+
     it("does not signal a group that emptied after its shell ended", async () => {
       const { controller, kill, child, result } = await fixture()
       child.emit("exit", 0, null)
