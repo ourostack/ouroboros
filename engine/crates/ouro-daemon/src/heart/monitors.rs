@@ -793,6 +793,38 @@ pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> 
     live.map(|t| t.id.clone()).collect()
 }
 
+/// Expiry stops waiting for a match, not work on a wake already fired.
+pub(crate) fn deadline(m: &JobMonitor) -> Option<u64> {
+    m.wake.is_none().then_some(m.expires_at_ms)
+}
+
+pub(crate) fn live_on_board(
+    task: &ScheduledTask,
+    watch: Option<&JobMonitor>,
+    paused: bool,
+) -> bool {
+    if !task.enabled
+        || (paused && task.status != "running")
+        || !matches!(task.status.as_str(), "active" | "running" | TASK_WATCHING)
+    {
+        return false;
+    }
+    let Some(m) = watch else {
+        return task.status != TASK_WATCHING;
+    };
+    if let Some(wake) = &m.wake {
+        return wake.reason != "expired";
+    }
+    m.ended.is_none() && m.wakes < m.max_wakes
+}
+
+/// Only the prompt of a task that can still do the work can speak for a step.
+pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
+    let live = !crate::heart::scheduler::will_run_as_guest(task)
+        && (task.status != "active" || task.next_run_ms.is_some());
+    obligations::step_refs(&task.prompt).filter(move |_| live)
+}
+
 /// What a watch is for, as its machine tells the agent's other copies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Watched {
@@ -803,18 +835,34 @@ pub(crate) struct Watched {
     pub what: String,
     /// The desk cards it names. One that names none may still cover some.
     pub cards: Vec<String>,
+    /// Never infer assignments from `what`: it is flattened and may be cut.
+    /// Older copies report card activity only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     /// It can wake more than once.
     pub standing: bool,
+    /// Kept there but doing no work now, so it covers nothing on the board. It is still told of,
+    /// because a machine declared lost must name every watch it had.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
 }
 
 /// What each of `tasks` that is a watch this machine keeps is for.
-pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> Vec<Watched> {
+pub(crate) fn watched(
+    arc: &ArcStore,
+    root: &Path,
+    tasks: &[ScheduledTask],
+    paused: bool,
+) -> Vec<Watched> {
     let kept = kept_here(arc, tasks);
     let kept = tasks.iter().filter(|t| kept.contains(&t.id));
     kept.filter_map(|t| {
         let monitor = of(arc, &t.id)?;
+        let live = live_on_board(t, Some(&monitor), paused);
         let words = format!("{} {}", t.prompt, monitor.command);
         let mut cards: Vec<String> = words
             .split(|c: char| !(c.is_ascii_alphanumeric() || "-_/".contains(c)))
@@ -829,6 +877,12 @@ pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> V
             id: t.id.clone(),
             what: ouro_mind::now::gist(&t.prompt),
             cards,
+            steps: assigned_steps(t)
+                .filter(|_| live)
+                .map(str::to_owned)
+                .collect(),
+            held: !live,
+            expires_at_ms: deadline(&monitor),
             standing: monitor.max_wakes > 1,
             paused: t.status == TASK_PAUSED,
         })
