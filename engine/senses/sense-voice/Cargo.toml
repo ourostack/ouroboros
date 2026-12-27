@@ -21,6 +21,7 @@ ouro-sense-sdk.workspace = true
 ouro-voice-sense.workspace = true
 base64 = "0.22"
 httparse = "1"
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustfft = "6"
 serde.workspace = true

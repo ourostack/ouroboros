@@ -3,6 +3,8 @@
 //! transcriptions). The model is the call's ears and voice; the agent's mind writes the replies.
 
 use crate::handler::{TranscriptionRecovery, VoiceHandler};
+use crate::numbers::differ_only_in_number_style;
+use icu_normalizer::ComposingNormalizerBorrowed;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
 use ouro_sense_sdk::{ContentBlock, InboundParams, SenseClient, now_ms};
 use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
@@ -106,13 +108,17 @@ impl Readback {
                 }
             }
         }
-        let expected = words(&self.expected);
-        let reported = self.parts.values().flat_map(|s| words(s));
         let available = !self.parts.is_empty() && self.parts.values().all(|s| !s.trim().is_empty());
+        let reported_text = self.parts.into_values().collect::<Vec<_>>().join(" ");
+        let expected = folded_words(&self.expected);
+        let reported = folded_words(&reported_text);
         let (result, level) = if !available {
             ("unavailable", Level::Warn)
-        } else if expected.clone().map(fold).eq(reported.clone().map(fold)) {
+        } else if expected == reported {
             ("match", Level::Info)
+        } else if differ_only_in_number_style(&self.expected, &reported_text) {
+            // Kept apart from both, so mismatches count only words added, dropped or changed.
+            ("number_style", Level::Info)
         } else {
             ("mismatch", Level::Warn)
         };
@@ -120,20 +126,21 @@ impl Readback {
             .attr("call_id", call_id)
             .attr("response_id", self.id)
             .attr("result", result)
-            .attr("expected_words", expected.count())
-            .attr("reported_words", available.then(|| reported.count()))
+            .attr("expected_words", expected.len())
+            .attr("reported_words", available.then(|| reported.len()))
     }
 }
 
-fn words(text: &str) -> impl Iterator<Item = &str> + Clone {
+/// The words of `text` in order, ignoring capitals, punctuation and how each accent is stored.
+pub(crate) fn folded_words(text: &str) -> Vec<String> {
     // A combining accent can change a word, even when it follows the last letter.
-    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '\u{0300}'..='\u{036f}'))
+    ComposingNormalizerBorrowed::new_nfc()
+        .normalize(text)
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’' | '\u{0300}'..='\u{036f}'))
         .map(|s| s.trim_matches(['\'', '’']))
         .filter(|s| !s.is_empty())
-}
-
-fn fold(word: &str) -> String {
-    word.replace('’', "'").to_lowercase()
+        .map(|s| s.replace('’', "'").to_lowercase())
+        .collect()
 }
 
 /// Carries one chunk of the caller's mu-law audio to the model.
