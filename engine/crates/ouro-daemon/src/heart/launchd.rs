@@ -228,19 +228,19 @@ impl Service {
 /// The loaded LaunchAgents that run a `sense-<id>` for the bundle at `bundle`, by id: the program
 /// is `sense-<id>` and its `--sense-socket` is the bundle's.
 pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
-    sense_jobs(run, agents_dir, bundle, true)
+    sense_jobs(run, agents_dir, bundle, |d| d.unique && d.job.loaded(run))
 }
 
 /// Setup must see even an ambiguous definition, or it might install a competing listener.
 pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
-    sense_jobs(run, agents_dir, bundle, false)
+    sense_jobs(run, agents_dir, bundle, |_| true)
 }
 
 fn sense_jobs(
     run: Runner<'_>,
     agents_dir: &Path,
     bundle: &Path,
-    loaded_only: bool,
+    include: impl Fn(&SenseDefinition) -> bool,
 ) -> Vec<(String, Service)> {
     let socket = crate::default_sense_socket_path(bundle);
     let files = std::fs::read_dir(agents_dir)
@@ -253,10 +253,7 @@ fn sense_jobs(
         .filter(|path| path.extension().is_some_and(|e| e == "plist"))
         .filter_map(|plist| {
             let definition = sense_definition(run, plist, &socket, None).ok()??;
-            if loaded_only && (!definition.unique || !definition.job.loaded(run)) {
-                return None;
-            }
-            Some((definition.id, definition.job))
+            include(&definition).then_some((definition.id, definition.job))
         })
         .collect()
 }
@@ -484,7 +481,7 @@ fn end_restarts_whole(
 ) -> Result<bool, String> {
     let any = end_restarts(run, agent, pause)?;
     if any {
-        for (_, sense) in defined_senses(run, agents_dir, bundle) {
+        for (_, sense) in sense_jobs(run, agents_dir, bundle, |d| d.unique) {
             if !sense.loaded(run) && sense.loadable(run).is_ok() {
                 let _ = sense.load(run, pause, true);
             }
@@ -947,6 +944,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sense = dir.path().join("teams.plist");
         std::fs::write(&sense, "").unwrap();
+        let ambiguous = dir.path().join("telegram.plist");
+        std::fs::write(&ambiguous, "").unwrap();
         let job = "bot.ouro.v2.slugger.restart.100";
         let (restarting, bootstraps) = (std::cell::Cell::new(true), RefCell::new(Vec::new()));
         let run = |program: &str, args: &[&str]| -> Result<String, String> {
@@ -958,6 +957,13 @@ mod tests {
                     "--sense-socket".into(),
                     format!("{BUNDLE}/state/sense.sock"),
                 ],
+                "plutil" if last.ends_with("telegram.plist") => {
+                    assert_eq!(args[0], "-convert", "never edit the ambiguous job");
+                    return Ok(json!({"Label":"ouro.telegram", "ProgramArguments":[
+                        "/bin/sense-telegram", "--sense-socket", format!("{BUNDLE}/state/sense.sock"),
+                        "--sense-socket", "/b/other.ouro/state/sense.sock"
+                    ]}).to_string());
+                }
                 "plutil" if last.ends_with("bot.ouro.v2.slugger.plist") => {
                     UP.map(str::to_string).to_vec()
                 }
@@ -981,6 +987,12 @@ mod tests {
             Ok(json!({"Label": "ouro.teams", "ProgramArguments": words}).to_string())
         };
         let bundle = Path::new(BUNDLE);
+        assert!(
+            defined_senses(&run, dir.path(), bundle)
+                .iter()
+                .any(|(_, job)| job.plist == ambiguous),
+            "setup must still see the competing listener"
+        );
         assert_eq!(
             super::stop(&run, dir.path(), "slugger", bundle, Duration::ZERO),
             Ok(None)
