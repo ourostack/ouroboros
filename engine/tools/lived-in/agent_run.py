@@ -226,10 +226,16 @@ class _Group:
     """Keep an unreaped group leader of our own even after the program exits."""
 
     def __init__(self, command: List[str], env: Dict[str, str], **streams: Any) -> None:
-        self.anchor = subprocess.Popen(
-            [sys.executable, "-B", "-c", "import sys; sys.stdin.buffer.read()"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            **_group_args(0))
+        # The leader inherits an ignored SIGTERM, so it runs until the final SIGKILL. macOS
+        # answers EPERM for a group whose members have all exited but aren't reaped yet.
+        restore = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            self.anchor = subprocess.Popen(
+                [sys.executable, "-B", "-c", "import sys; sys.stdin.buffer.read()"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                **_group_args(0))
+        finally:
+            signal.signal(signal.SIGTERM, restore)
         try:
             self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL, env=env,
                                           **streams, **_group_args(self.anchor.pid))
@@ -355,7 +361,7 @@ def _serve(pipe: Connection, caller: int) -> None:
                     elif action == "stop":
                         answer = children[args[0]].stop()
                     elif action == "kill":
-                        answer = children[args[0]].signal(signal.SIGKILL)
+                        answer = children[args[0]].child.kill()
                     elif action == "check":
                         answer = files.check()
                     elif action == "mkdir":
