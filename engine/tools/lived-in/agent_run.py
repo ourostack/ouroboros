@@ -19,7 +19,7 @@ from contextlib import ExitStack
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional
+from typing import Any, BinaryIO, Callable, Dict, List, Optional
 from weakref import WeakSet
 
 
@@ -178,6 +178,17 @@ class _Files:
                     if entry.is_dir(follow_symlinks=False) and relative not in self.dirs:
                         raise OSError(f"unowned directory: {location / relative}")
 
+    def _restore(self, fd: int, stage: Path) -> None:
+        # A swap just before detachment may have moved someone else's tree.
+        # Restore it without ever overwriting a second arrival at the old name.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "darwin":
+            rename, exclusive = libc.renameatx_np, 4  # RENAME_EXCL
+        else:
+            rename, exclusive = libc.renameat2, 1  # RENAME_NOREPLACE
+        if rename(fd, b"tree", self.parent, os.fsencode(self.root.name), exclusive):
+            raise OSError(ctypes.get_errno(), f"could not restore {self.root}; preserved {stage / 'tree'}")
+
     def remove(self) -> None:
         self._check_tree(self.root)
         # Detach once, then verify the moved tree before touching its contents.
@@ -185,17 +196,23 @@ class _Files:
         stage = Path(tempfile.mkdtemp(dir=self.root.parent))
         fd = self._open(stage.name, self.parent)
         os.rename(self.root.name, "tree", src_dir_fd=self.parent, dst_dir_fd=fd)
-        os.fchdir(fd)
         try:
-            self._check_tree(Path("tree"))
-            shutil.rmtree("tree")
-        except OSError as err:
-            raise OSError(f"could not remove {stage / 'tree'}: {err}") from err
+            os.fchdir(fd)
+            try:
+                self._check_tree(Path("tree"))
+            except OSError:
+                self._restore(fd, stage)
+                raise
+            try:
+                shutil.rmtree("tree")
+            except OSError as err:
+                raise OSError(f"could not remove {stage / 'tree'}: {err}") from err
         finally:
             os.fchdir(self.parent)
-        if not os.path.samestat(os.fstat(fd), stage.lstat()):
-            raise OSError(f"{stage} was replaced; leaving it untouched")
-        os.rmdir(stage.name, dir_fd=self.parent)
+            if not os.listdir(fd):
+                if not os.path.samestat(os.fstat(fd), stage.lstat()):
+                    raise OSError(f"{stage} was replaced; leaving it untouched")
+                os.rmdir(stage.name, dir_fd=self.parent)
 
 
 def _group_args(group: int) -> Dict[str, Any]:
@@ -277,13 +294,21 @@ def _command(pipe: Connection, caller: int, command: List[str], env: Dict[str, s
             group.stop()
 
 
-def _receive(pipe: Connection, caller: int) -> Any:
-    # A non-Python fork can retain a descriptor without running _after_fork.
-    # Check actual parentage at the runner's wait_until cadence as well as EOF.
-    while os.getppid() == caller:
-        if pipe.poll(0.1):
-            return pipe.recv()
-    raise EOFError
+def _transfer(caller: int, operation: Callable[..., Any], *args: Any) -> Any:
+    # Readability doesn't guarantee a whole frame. Interrupt even a blocked
+    # recv/send when a non-Python fork retains the dead caller's socket.
+    def check_parent(*_: Any) -> None:
+        if os.getppid() != caller:
+            raise EOFError
+
+    check_parent()
+    signal.signal(signal.SIGALRM, check_parent)
+    # Use the runner's wait_until cadence, only in the private owner's IPC.
+    signal.setitimer(signal.ITIMER_REAL, 0.1, 0.1)
+    try:
+        return operation(*args)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def _serve(pipe: Connection, caller: int) -> None:
@@ -291,7 +316,7 @@ def _serve(pipe: Connection, caller: int) -> None:
     keep = False
     with ExitStack() as handles, ExitStack() as processes:
         try:
-            _, label, bundle, limit, keep = _receive(pipe, caller)
+            _, label, bundle, limit, keep = _transfer(caller, pipe.recv)
         except (EOFError, OSError):
             return  # The caller disappeared before requesting a directory.
         try:
@@ -304,12 +329,12 @@ def _serve(pipe: Connection, caller: int) -> None:
             files = _Files(root, handles)
             files.mkdir(Path(bundle))
         except (OSError, ValueError) as err:
-            pipe.send(err)
+            _transfer(caller, pipe.send, err)
             return
         try:
-            pipe.send(root)
+            _transfer(caller, pipe.send, root)
             while True:
-                action, *args = _receive(pipe, caller)
+                action, *args = _transfer(caller, pipe.recv)
                 try:
                     if action == "spawn":
                         command, env, log = args
@@ -343,7 +368,7 @@ def _serve(pipe: Connection, caller: int) -> None:
                         raise ValueError(f"unknown operation: {action}")
                 except (OSError, ValueError, subprocess.TimeoutExpired) as err:
                     answer = err
-                pipe.send(answer)
+                _transfer(caller, pipe.send, answer)
         except (EOFError, OSError):
             # A caller killed partway through a message gives recv() a short
             # read (OSError), not a clean EOF. Both end this private run.

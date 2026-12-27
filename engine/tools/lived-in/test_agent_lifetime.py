@@ -57,7 +57,7 @@ with http.server.HTTPServer(("127.0.0.1", 0), Health) as server:
 
 
 CALLER = """
-import json, subprocess, sys
+import json, os, struct, subprocess, sys
 from pathlib import Path
 import run_lived_in as li
 
@@ -68,6 +68,12 @@ with li.World("A", li.Context(Path(sys.argv[1]), keep_artifacts="keep" in sys.ar
         observer = subprocess.Popen([sys.executable, "-c", sys.argv[-1], str(w.root), sys.argv[1]],
                                     pass_fds=(w._run.pipe.fileno(),), stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if "partial" in sys.argv:
+            os.write(w._run.pipe.fileno(), struct.pack("!i", 100) + b"x")
+        if "reply" in sys.argv:
+            command = [sys.executable, "-c", "print('x' * 2000000)"]
+            w._run.pipe.send(("run", command, w.env, 5))
+            assert w._run.pipe.poll(5)
     desc = w.descriptor()
     print(json.dumps([str(w.root), [desc["pid"], desc["worker"]] if desc else []]), flush=True)
     sys.stdin.readline()
@@ -151,10 +157,10 @@ while root.exists() and time.monotonic() < deadline:
 if not root.exists():
     (base / (root.name + ".observed")).write_text(str(os.getpid()))
 """
-        for interruption in (None, signal.SIGKILL):
-            with self.subTest(interruption=interruption):
+        for mode in ("normal", "idle", "partial", "reply"):
+            with self.subTest(mode=mode):
                 before = set(self.base.glob("*.observed"))
-                self.caller("inherit", observer, interrupt=interruption)
+                self.caller("inherit", mode, observer, interrupt=None if mode == "normal" else signal.SIGKILL)
                 self.assertTrue(li.wait_until(lambda: set(self.base.glob("*.observed")) - before, 5))
                 [report] = set(self.base.glob("*.observed")) - before
                 self.assertTrue(li.wait_until(lambda: report.stat().st_size, 5))
@@ -253,6 +259,27 @@ if not root.exists():
                 files.remove()
         self.assertEqual((root / "new").read_text(), "not ours")
 
+    def test_swap_during_detach_restores_the_replacement_without_deleting_it(self):
+        root = self.base / "fresh"
+        root.mkdir()
+        original = self.base / "original"
+        rename = os.rename
+
+        def replace_before_detach(*args, **kwargs):
+            rename(root, original)
+            root.mkdir()
+            (root / "new").write_text("not ours")
+            rename(*args, **kwargs)
+
+        with contextlib.ExitStack() as handles:
+            handles.callback(os.chdir, Path.cwd())
+            files = agent_run._Files(root, handles)
+            files.mkdir(Path("logs"))
+            with mock.patch.object(os, "rename", replace_before_detach), self.assertRaisesRegex(OSError, "replaced"):
+                files.remove()
+        self.assertEqual((root / "new").read_text(), "not ours")
+        self.assertTrue((original / "logs").is_dir())
+
     def test_evidence_does_not_overwrite_a_substituted_file(self):
         target = self.earlier / "note"
         for name in ("artifacts.json", "logs/ouro-v2.log"):
@@ -288,6 +315,17 @@ echo result
                 world.stop_daemon()
                 request.assert_not_called()
             self.assertFalse(li.pid_alive(pid))
+
+    def test_a_health_response_is_not_authority_to_send_shutdown(self):
+        with li.World("A", li.Context(self.base)) as world:
+            child = world.daemon = mock.Mock(pid=123, **{"poll.return_value": None})
+            desc = {"pid": child.pid, "addr": "127.0.0.1:1", "token": "fixture"}
+            with mock.patch.object(world, "descriptor", return_value=desc), \
+                    mock.patch.object(li, "http_request", return_value=(200, {"ok": True})) as request:
+                self.assertTrue(world._daemon_ready())
+                world.stop_daemon()
+                self.assertEqual([call.args[0] for call in request.call_args_list], ["GET"])
+                child.stop.assert_called_once()
 
     def test_an_earlier_artifact_directory_is_never_replaced(self):
         out = self.base / "out"

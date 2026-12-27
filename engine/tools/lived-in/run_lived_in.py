@@ -1778,7 +1778,6 @@ class World:
                                              self.a2a_port, self._run.mkdir)
         self.credential_file = secrets / "copilot-credential.json"
         self.daemon: Optional[Child] = None
-        self._healthy_daemon: Optional[Dict[str, Any]] = None
         self.sense: Optional[Child] = None
         self.second: Optional[Child] = None
         self.a2a: Optional[Child] = None
@@ -1906,7 +1905,6 @@ class World:
         self.start()
 
     def start_daemon(self, timeout: float = START_SECONDS) -> None:
-        self._healthy_daemon = None
         self.daemon = self._spawn("ouro-v2", ["up", "--foreground", "--bundle", str(self.bundle),
                                                "--credential-file", str(self.credential_file)])
         if not wait_until(self._daemon_ready, timeout):
@@ -1925,10 +1923,7 @@ class World:
             status, body = self._request(desc, "GET", "/v1/health", None, 2)
         except OSError:
             return False
-        if status == 200 and isinstance(body, dict) and body.get("ok") is True:
-            self._healthy_daemon = desc
-            return True
-        return False
+        return status == 200 and isinstance(body, dict) and body.get("ok") is True
 
     def start_sense(self, timeout: float = START_SECONDS) -> None:
         self.sense = self._spawn("sense-imessage", [
@@ -2134,17 +2129,8 @@ class World:
     def stop_daemon(self) -> None:
         if self.daemon is None:
             return
-        # A replacement descriptor is not authority to shut anything down.
-        # Fall back to stopping the owned group if the original identity changed.
-        started = self._healthy_daemon
-        self._healthy_daemon = None
-        if (started and started["pid"] == self.daemon.pid and started == self.descriptor()
-                and self.daemon.poll() is None):
-            try:
-                self._request(started, "POST", "/v1/actions/shutdown", {}, 5)
-                self.daemon.wait(timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+        # A health response can't prove a mutable descriptor belongs to our
+        # child. Stop only the process group the owner actually launched.
         self.daemon.stop()
         self.daemon = None
 
@@ -4609,6 +4595,8 @@ def scenario_v(ctx: Context) -> ScenarioResult:
         key = base64.b64encode(os.urandom(32)).decode()
         copy_of_the_agent(first, remote, key, "first-copy")
         copy_of_the_agent(second, remote, key, "second-copy")
+        for w in (first, second):
+            w._run.mkdir(w.bundle / "habits")
         try:
             # 1. The first copy ran on its machine before, alone, and left its note on the remote.
             first.start_daemon()
@@ -4619,7 +4607,6 @@ def scenario_v(ctx: Context) -> ScenarioResult:
             # goes down. Each time the model is asked, it names a new file.
             habit = habit_note("Copies pulse", "1h", "active")
             for w, machine in ((first, "first-copy"), (second, "second-copy")):
-                (w.bundle / "habits").mkdir(exist_ok=True)
                 (w.bundle / "habits" / f"{COPIES_HABIT_ID}.md").write_text(habit, encoding="utf-8")
                 w.model.add_sequence("pulse", prompt, [Reply(
                     tool_name="write_file",
