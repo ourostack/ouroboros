@@ -5812,7 +5812,9 @@ impl Host {
                 waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
                 continue;
             }
-            match self.may_resend(key) {
+            // Another sweep can claim the send while we ask the other copies. Only the
+            // attempt we saw is old enough to retry or retire.
+            match self.may_resend_attempt(key, Some(rec.attempts)) {
                 Say::Act => {}
                 Say::Wait => {
                     waiting = true;
@@ -5823,29 +5825,34 @@ impl Host {
                     continue;
                 }
             }
-            handled += 1;
             let why = self.too_late_to_resend(rec, now).or_else(|| {
                 (!rec.supports_idempotency).then_some("the sense cannot confirm a resend")
             });
-            if let Some(why) = why {
-                let _ = store.quarantine_side_effect(key, now);
-                self.alert("outbound_unknown", key, why);
-                self.tell_agent(&params, why);
-            } else if self
-                .verified_side_effect_retry_pair(key, &rec.digest)
-                .is_some()
-                && let Ok(attempt) = store.retry_with_same_key(key, now)
+            if why.is_none()
+                && self
+                    .verified_side_effect_retry_pair(key, &rec.digest)
+                    .is_some()
             {
+                let Ok(attempt) = store.retry_planned_attempt(key, rec.attempts, now) else {
+                    waiting = true;
+                    continue;
+                };
                 let approval = self.outbound_approval_identity(key, &params);
                 waiting |= !self.send_and_settle(link, &params, approval, Some(attempt));
+            } else if !matches!(store.expire_attempt(key, rec.attempts, now), Ok(true)) {
+                waiting = true;
+                continue;
+            } else if let Some(why) = why {
+                self.alert("outbound_unknown", key, why);
+                self.tell_agent(&params, why);
             } else {
-                let _ = store.quarantine_side_effect(key, now);
                 self.alert(
                     "outbound_digest_mismatch",
                     key,
                     "journaled outbound digest does not match stored payload; quarantined without resending",
                 );
             }
+            handled += 1;
         }
         self.inner.replays.end_sweep(requests, waiting);
         if handled > 0 {
