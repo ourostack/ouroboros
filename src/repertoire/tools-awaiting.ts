@@ -26,8 +26,7 @@ import { advanceExternalEventFromAwait, externalEventAwaitRecordPath, getExterna
 import { advanceObligation, createObligation, fulfillObligation, readVerifiedObligations, readVerifiedPendingObligations } from "../arc/obligations"
 import { parseCadenceToMs } from "../heart/daemon/cadence"
 import { hasRelationshipRole } from "../heart/product/active"
-import { isReplayIdentity } from "../a2a/replay-harness"
-import { awaitDoneFilePath, awaitFilePath, awaitFiler, readAwaitDefinition, readAwaitDoneDefinition, tickedReplayFriend } from "../heart/awaiting/await-files"
+import { awaitDoneFilePath, awaitFilePath, readAwaitDefinition, readAwaitDoneDefinition, tickedReplayFriend } from "../heart/awaiting/await-files"
 import { awaitGuest, guestById } from "./guest-tools"
 
 /**
