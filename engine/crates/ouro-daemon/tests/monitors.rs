@@ -344,6 +344,52 @@ fn a_line_monitor_whose_job_exits_without_a_match_says_so() {
 }
 
 #[test]
+fn a_line_monitor_whose_job_ends_well_says_no_line_matched_before_its_prompt() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "echo delivered",
+        json!({"wake_on": "line", "match": "^UNDELIVERED", "prompt": "Find out why it failed."}),
+    ) else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    assert_eq!(w.scheduler.tick().monitors_fired, vec![id.clone()]);
+    let prompt = w.model.all().pop().unwrap();
+    let at = |part: &str| {
+        prompt
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}: {prompt}"))
+    };
+    let unmatched = at("No line matched `^UNDELIVERED`, and the watch is over.");
+    assert!(unmatched < at("it exited with code 0"), "{prompt}");
+    assert!(unmatched < at("Find out why it failed."), "{prompt}");
+}
+
+#[test]
+fn a_line_monitor_that_matched_never_says_nothing_did_until_it_ends_without_another() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "echo hit; while [ ! -f go ]; do sleep 0.1; done",
+        json!({"wake_on": "line", "match": "hit", "max_wakes": 5}),
+    ) else {
+        return;
+    };
+    w.wait_output(&id, "hit");
+    assert_eq!(w.scheduler.tick().monitors_fired, vec![id.clone()]);
+    let matched = w.model.all().pop().unwrap();
+    assert!(matched.contains("a line matched"), "{matched}");
+    assert!(!matched.contains("No line matched"), "{matched}");
+    w.touch("go");
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    assert_eq!(w.scheduler.tick().monitors_fired, vec![id.clone()]);
+    let ended = w.model.all().pop().unwrap();
+    assert!(
+        ended.contains("No line matched `hit` since it last woke you"),
+        "{ended}"
+    );
+}
+
+#[test]
 fn a_monitor_still_running_at_its_expiry_is_stopped_and_says_it_expired() {
     let w = world();
     let Some(id) = w.monitor(
