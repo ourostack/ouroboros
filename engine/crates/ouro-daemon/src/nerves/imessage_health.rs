@@ -883,9 +883,14 @@ fn failed_turns_sql(cutoff_ms: u64) -> String {
     )
 }
 
+/// The rows of `inbound_journal` that are an iMessage somebody wrote. An edit carries its first
+/// text's sent time, and a tapback is no text, so neither is one.
+const A_TEXT: &str = "transport = 'imessage' \
+    AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1 \
+    AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL";
+
 /// How late iMessages received since `since_ms` came in, and how many of them another machine
-/// handed over, which say nothing of how late the text itself is. An edit carries its first text's
-/// sent time, so it is left out.
+/// handed over, which say nothing of how late the text itself is.
 fn arrived_texts_sql(since_ms: u64, late_after_ms: u64) -> String {
     format!(
         "SELECT COUNT(*) - COUNT(brought_by) AS total, COUNT(brought_by) AS handed_over, \
@@ -896,8 +901,7 @@ fn arrived_texts_sql(since_ms: u64, late_after_ms: u64) -> String {
              THEN received_at_ms - sent_at END AS late_ms \
            FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at, \
                json_extract(payload, '$.params.transport_meta.brought_by') AS brought_by \
-             FROM inbound_journal WHERE received_at_ms >= {since_ms} AND transport = 'imessage' \
-               AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1) \
+             FROM inbound_journal WHERE received_at_ms >= {since_ms} AND {A_TEXT}) \
            WHERE sent_at > 0)"
     )
 }
@@ -910,8 +914,7 @@ fn shown_elsewhere_sql(since_ms: u64, late_after_ms: u64) -> String {
              AS wait_there_ms, json_extract(s.body, '$.on') AS machine \
          FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at, \
              json_extract(payload, '$.params.transport_meta.message_id') AS message_id \
-           FROM inbound_journal WHERE received_at_ms >= {since_ms} AND transport = 'imessage' \
-             AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1) \
+           FROM inbound_journal WHERE received_at_ms >= {since_ms} AND {A_TEXT}) \
          JOIN arc_records s ON s.kind = '{KIND_SHOWN_ELSEWHERE}' AND s.id = message_id \
          WHERE sent_at > 0 AND received_at_ms - sent_at > {late_after_ms} \
          ORDER BY wait_here_ms DESC LIMIT 1"
@@ -2141,11 +2144,29 @@ mod tests {
         assert_eq!(scorecard.late_texts().as_deref(), Some(says));
         assert!(scorecard.healthy());
 
+        // A tapback, as the iMessage sense records it, changes none of it, here or below.
+        let reaction = json!({"name": "love", "target": {"message_id": "prompt"}});
+        let params = json!({"sent_at": NOW - 24 * MIN, "transport_meta":
+            {"message_id": "a tapback", "reaction": reaction}});
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: "bb:reaction:a tapback",
+            payload: &json!({"params": params}),
+        };
+        arc.record_inbound(&event, NOW - MIN).unwrap();
+        assert_eq!(
+            self_healing_scorecard(&daemon, None)
+                .late_texts()
+                .as_deref(),
+            Some(says)
+        );
+
         // Another Mac timed some of them too: the prompt one there is no news.
         for (id, sent, waited) in [
             ("prompt", 5 * MIN + 2_000, 1_000),
             ("late", 191 * MIN, 2_000),
             ("later", 23 * MIN, 3 * MIN),
+            ("a tapback", 24 * MIN, 1_000),
         ] {
             let sent_ms = NOW - sent;
             let body = json!({"sent_ms": sent_ms, "shown_ms": sent_ms + waited, "on": "studio"});
@@ -2191,6 +2212,9 @@ mod tests {
 
         text("two", 20_000, json!({"brought_by": "studio"}));
         text("late", 3 * MIN, json!({}));
+        let reaction = json!({"name": "love", "target": {"message_id": "came"}});
+        let brought = json!({"brought_by": "studio", "reaction": reaction});
+        text("a tapback", 9 * MIN, brought);
         let says = self_healing_scorecard(&daemon, None).late_texts().unwrap();
         assert!(
             says.starts_with("1 of 2 iMessages in the last 24 h"),
