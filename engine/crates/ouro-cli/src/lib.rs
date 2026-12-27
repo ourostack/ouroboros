@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -3790,15 +3790,19 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
     Some((name, is_library))
 }
 
-/// How long a starting daemon waits for Node and its Desk.
-const DESK_AT_START: Duration = Duration::from_secs(10);
-/// How long `up` waits for the daemon it started: those, then 15 seconds to start.
-const UP_ANSWERS: Duration = DESK_AT_START.saturating_add(Duration::from_secs(15));
+/// 10 s: Copilot 2026-12-27, keep the old wait for Node, which only runs servers; derived.
+const NODE_AT_START: Duration = Duration::from_secs(10);
+/// 60 s: Copilot 2026-12-27, give a cold `up` the same deadline as a restart; derived.
+const UP_ANSWERS: Duration = restart_cli::COMES_BACK;
+/// 45 s: Copilot 2026-12-27, reserve the usual 15 seconds for the rest of startup; derived.
+const DESK_AT_START: Duration = UP_ANSWERS.saturating_sub(Duration::from_secs(15));
 
 /// Gets Node, which Desk and many tool servers run on, if this computer lacks it, makes the agent's
-/// own desk, and fetches the Desk this build pins and the plugins the agent names, before a daemon starts. The daemon starts without
-/// them when that takes longer than `limit` or fails. Node is tried until it comes, and the servers
-/// that wait for it then start; Desk's own servers get it if it isn't there when they start.
+/// own desk, and fetches the Desk this build pins and the plugins the agent names, before a daemon
+/// starts, so its first turn has their skills. The daemon starts without them when that takes longer
+/// than `limit` or fails: an agent on a slow line still answers, and gets the skills once they come.
+/// Node is tried until it comes, and the servers that wait for it then start; Desk's own servers get
+/// it if it isn't there when they start.
 fn prepare_desk(daemon: &Daemon, limit: Duration) {
     /// As long as a voice note's or a video's tools wait (`MediaPolicy::set_up_retry`).
     const TRY_AGAIN: Duration = Duration::from_secs(60);
@@ -3806,8 +3810,9 @@ fn prepare_desk(daemon: &Daemon, limit: Duration) {
     let agent = &daemon.bundle().agent;
     let (desk, plugins) = (agent.desk, agent.plugins.clone());
     let own = daemon.bundle().root().join("desk");
-    let (done, fetched) = std::sync::mpsc::channel();
-    let node_done = done.clone();
+    let (node_done, node) = mpsc::channel();
+    let (done, fetched) = mpsc::channel();
+    let start = Instant::now();
     std::thread::spawn(move || {
         let tools = ouro_core::tools::Tools::of_this_computer();
         while tools.can_get("node") {
@@ -3822,32 +3827,65 @@ fn prepare_desk(daemon: &Daemon, limit: Duration) {
         let _ = node_done.send(Ok(()));
     });
     std::thread::spawn(move || {
-        let _ = done.send(home.map_or(Ok(()), |home| {
-            use ouro_daemon::hands::desk;
-            if desk {
-                std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
-            }
-            desk::fetch(&home, desk, &plugins)
-        }));
+        let Some(home) = home else {
+            let _ = done.send(Ok(()));
+            return;
+        };
+        if desk && let Err(e) = std::fs::create_dir_all(&own) {
+            let _ = done.send(Err(format!("{}: {e}", own.display())));
+            return;
+        }
+        ouro_daemon::hands::desk::fetch(&home, desk, &plugins, |result| {
+            let _ = done.send(result);
+        });
     });
-    let until = Instant::now() + limit;
-    // Node and Desk, whichever comes first.
-    let both =
-        [(); 2].map(|()| fetched.recv_timeout(until.saturating_duration_since(Instant::now())));
-    let why = both.into_iter().find_map(|got| match got {
-        Ok(got) => got.err(),
-        Err(_) => Some("the download is slow and goes on in the background".into()),
-    });
-    let Some(why) = why else { return };
-    daemon.telemetry_sink().emit(
-        ouro_core::telemetry::TelemetryEvent::new(
-            "daemon",
-            "desk_not_ready",
-            ouro_core::telemetry::Level::Warn,
-            daemon.clock().now_ms(),
-        )
-        .attr("error", why),
+    use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
+    let log = RedactingSink::new(
+        EchoSink::stderr(daemon.telemetry_sink(), Level::Warn),
+        daemon.redactor(),
     );
+    finish_desk(node, fetched, start, limit, |why| {
+        log.emit(
+            TelemetryEvent::new(
+                "daemon",
+                "desk_not_ready",
+                Level::Warn,
+                daemon.clock().now_ms(),
+            )
+            .attr("error", why),
+        );
+    });
+}
+
+/// Waits for Node a little, and for Desk and the plugins up to `limit`. `warn` hears of each that
+/// didn't come.
+fn finish_desk(
+    node: mpsc::Receiver<Result<(), String>>,
+    fetched: mpsc::Receiver<Result<(), String>>,
+    start: Instant,
+    limit: Duration,
+    mut warn: impl FnMut(String),
+) {
+    match node.recv_timeout(NODE_AT_START.min(limit).saturating_sub(start.elapsed())) {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => warn(why),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            warn("Node is still downloading in the background".into());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            warn("Node setup stopped without reporting a result".into());
+        }
+    }
+    match fetched.recv_timeout(limit.saturating_sub(start.elapsed())) {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => warn(why),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            warn("the download is slow and goes on in the background".into());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            warn("Desk and plugin setup stopped without reporting a result".into());
+        }
+    }
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
@@ -6366,6 +6404,50 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_does_not_stand_in_for_desk_and_a_slow_desk_does_not_stop_the_daemon() {
+        let (node_done, node) = mpsc::channel();
+        let (_held, fetched) = mpsc::channel();
+        node_done.send(Err("Node unavailable".into())).unwrap();
+        node_done.send(Ok(())).unwrap();
+        let mut warnings = Vec::new();
+        finish_desk(node, fetched, Instant::now(), Duration::ZERO, |why| {
+            warnings.push(why);
+        });
+        assert_eq!(warnings[0], "Node unavailable");
+        assert!(warnings[1].contains("in the background"), "{warnings:?}");
+    }
+
+    #[test]
+    fn lost_setup_workers_are_not_reported_as_a_successful_fetch() {
+        let (_, node) = mpsc::channel();
+        let (_, fetched) = mpsc::channel();
+        let mut warnings = Vec::new();
+        finish_desk(node, fetched, Instant::now(), DESK_AT_START, |why| {
+            warnings.push(why);
+        });
+        assert!(warnings[0].contains("Node setup stopped"));
+        assert!(warnings[1].contains("Desk and plugin setup stopped"));
+    }
+
+    #[test]
+    fn desk_can_arrive_after_nodes_deadline_and_a_finished_failure_allows_offline_work() {
+        for result in [Ok(()), Err("offline".to_string())] {
+            let (_held, node) = mpsc::channel();
+            let (done, fetched) = mpsc::channel();
+            let mut warnings = Vec::new();
+            let start = Instant::now() - NODE_AT_START;
+            finish_desk(node, fetched, start, DESK_AT_START, |why| {
+                if warnings.is_empty() {
+                    done.send(result.clone()).unwrap();
+                }
+                warnings.push(why);
+            });
+            assert!(warnings[0].contains("Node"));
+            assert_eq!(warnings.get(1), result.as_ref().err());
+        }
+    }
 
     #[test]
     fn an_update_names_an_agent_whose_daemon_did_not_answer() {

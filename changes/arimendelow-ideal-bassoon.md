@@ -1,0 +1,1 @@
+On a cold start, `ouro-v2` now waits up to 45 seconds for Desk and the plugins you named, so its first answer already has their skills. Before, it waited 10 seconds, and Node's download used up the same time. If they take longer or can't be downloaded, the agent still starts, and gets the skills once they come.
