@@ -45,6 +45,7 @@ fn add_updates(
     daemon: &Daemon,
     home: Option<&Path>,
     status: Option<&Value>,
+    update_job: crate::launchd_check::UpdateJob,
     launchctl: launchd::Runner<'_>,
     data: &mut Value,
 ) {
@@ -63,6 +64,7 @@ fn add_updates(
     };
     let update = crate::auto_update::line(
         auto_update,
+        update_job,
         installed.as_deref(),
         &crate::auto_update::read_state(home),
         crate::updater::default_install_dir()
@@ -115,14 +117,21 @@ pub(super) fn report_with(
         data["database"] = json!({"pid": pid, "locked": true});
     }
     imessage_health::extend_doctor(daemon, status.as_ref(), &mut data);
-    crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    let update_job = crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
             data["ok"] = json!(false);
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
-    add_updates(daemon, home, status.as_ref(), &launchd::system, &mut data);
+    add_updates(
+        daemon,
+        home,
+        status.as_ref(),
+        update_job,
+        &launchd::system,
+        &mut data,
+    );
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = offers(daemon)
@@ -3016,7 +3025,21 @@ mod tests {
         let read = |home: &Path| {
             let mut data = json!({"ok": true});
             let no_job = |_: &str, _: &[&str]| Err("no such job".to_string());
-            add_updates(&daemon, Some(home), None, &no_job, &mut data);
+            add_updates(
+                &daemon,
+                Some(home),
+                None,
+                crate::launchd_check::UpdateJob::Missing,
+                &no_job,
+                &mut data,
+            );
+            assert_eq!(data["auto_update"]["unread"], true);
+            assert!(
+                data["auto_update"]["says"]
+                    .as_str()
+                    .unwrap()
+                    .contains("no LaunchAgent plist")
+            );
             (data["ok"].clone(), data["auto_update_ouro"]["ok"].clone())
         };
         assert_eq!(read(failed.path()), (json!(false), json!(false)));
