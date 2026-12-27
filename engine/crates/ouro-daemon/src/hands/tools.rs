@@ -926,7 +926,9 @@ impl DaemonTools {
             &person.id,
             &person.name,
             required_str(input, "time_zone")?,
-            input["source"].as_str().unwrap_or("agent"),
+            (input["source"].as_str().map(str::trim))
+                .filter(|source| !source.is_empty())
+                .unwrap_or("agent"),
             self.clock.now_ms(),
         )?;
         Ok(out.to_string())
@@ -2484,7 +2486,8 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
         .unwrap_or(conversation_id);
     let in_reply_to = match &input["in_reply_to"] {
         Value::Null => None,
-        Value::String(id) if !id.trim().is_empty() => Some(id.trim()),
+        // Some models fill every field, so a blank one names no message.
+        Value::String(id) => Some(id.trim()).filter(|id| !id.is_empty()),
         _ => {
             return Err(
                 "`in_reply_to` must be a message id from that conversation (`message_id` in \
@@ -2738,11 +2741,7 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.redactor),
     );
     let skill_tools = SkillTools::new(spec.skills);
-    let place = Place {
-        root: spec.workspace_root.into(),
-        bundle: spec.bundle_root.into(),
-        store: Some(spec.store),
-    };
+    let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
     let shell = ShellTools::new(

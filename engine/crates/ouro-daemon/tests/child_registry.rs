@@ -517,6 +517,15 @@ fn a_child_spawned_without_allowed_tools_gets_the_read_only_tools() {
     assert_eq!(spawned["tools"], json!(read_only), "{spawned}");
     let id = spawned["id"].as_str().unwrap();
     assert_eq!(record(&daemon, id)["tools"], json!(read_only));
+    // Some models fill every field: blank ones ask for nothing else.
+    let filled = call(
+        &daemon,
+        &model,
+        "chat-1",
+        "subagent_spawn",
+        json!({"task": "/tool sense_status {}", "allowed_tools": [""], "sandbox_profile": ""}),
+    );
+    assert_eq!(filled["tools"], json!(read_only), "{filled}");
     let waited = call(
         &daemon,
         &model,

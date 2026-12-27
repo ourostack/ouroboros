@@ -219,6 +219,19 @@ describe("provider visibility", () => {
     expect(rows[0]).toMatchObject({ readiness: "failed", detail: "provider down" })
   })
 
+  it("names the backup that answers beside the provider that failed", async () => {
+    const agentRoot = path.join(makeTempDir("provider-visibility-backup"), "slugger.ouro")
+    writeAgentConfig(agentRoot)
+    recordProviderLaneReadiness({
+      agentRoot, agentName: "slugger", lane: "outward", provider: "minimax", model: "MiniMax-M2.5", credentialRevision: "vault_minimax_1",
+      status: "failed", checkedAt: "2026-04-13T12:00:00.000Z", error: "out of credit", backup: { provider: "anthropic", model: "opus" },
+    })
+    const { buildAgentProviderVisibility, formatAgentProviderVisibilityForPrompt, providerVisibilityStatusRows } = await import("../../heart/provider-visibility")
+    const visibility = buildAgentProviderVisibility({ agentName: "slugger", agentRoot })
+    expect(formatAgentProviderVisibilityForPrompt(visibility)).toContain("failed: out of credit; answering on the backup anthropic / opus")
+    expect(providerVisibilityStatusRows(visibility)[0]).toMatchObject({ readiness: "failed", detail: "out of credit; answering on the backup anthropic / opus" })
+  })
+
   it("formats readiness and credential edge states without exposing credentials", async () => {
     const {
       formatProviderVisibilityLine,

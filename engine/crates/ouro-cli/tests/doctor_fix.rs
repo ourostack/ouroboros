@@ -574,6 +574,7 @@ fn habit_files_fix_cannot_edit_without_guessing_are_left_byte_for_byte_and_named
         ("latin1.md", latin1),
         ("read-only.md", read_only),
         ("daily-ledger.md", ledger),
+        ("heartbeat.md", b"What I look at each round.\n"),
     ] {
         write_bytes(&root, &format!("habits/{file}"), bytes);
     }
@@ -616,13 +617,14 @@ fn habit_files_fix_cannot_edit_without_guessing_are_left_byte_for_byte_and_named
     assert!(why("habits/latin1.md").contains("UTF-8"));
     assert!(why("habits/read-only.md").contains("read-only"));
     assert!(why("habits/daily-ledger.md").contains("never runs"));
+    assert!(why("habits/heartbeat.md").contains("built-in heartbeat"));
     if cfg!(unix) {
         assert!(why("habits/linked.md").contains("link"));
     }
     // Every one of them is still a finding doctor reports.
     let report = doctor(&root).1;
     let left = diagnostics(&report, "habit_frontmatter_missing");
-    assert_eq!(left.len(), if cfg!(unix) { 6 } else { 5 }, "{report}");
+    assert_eq!(left.len(), if cfg!(unix) { 7 } else { 6 }, "{report}");
 
     let mut perms = std::fs::metadata(&protected).unwrap().permissions();
     #[allow(clippy::permissions_set_readonly_false)]

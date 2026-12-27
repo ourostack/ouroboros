@@ -126,11 +126,11 @@ fn parse_kinds(input: &Value) -> Result<Vec<String>, String> {
             .iter()
             .map(|item| {
                 item.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .ok_or_else(|| "`kinds` entries must be non-empty strings".to_string())
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| "`kinds` entries must be strings".to_string())
             })
+            // Some models fill every field, so a blank entry names no kind.
+            .filter(|kind| kind.as_ref().map_or(true, |kind| !kind.is_empty()))
             .collect(),
         Some(_) => Err("`kinds` must be an array of strings".into()),
     }
@@ -861,11 +861,10 @@ fn steps(input: &Value) -> Result<Vec<Value>, String> {
         Value::Array(steps) => steps,
         _ => return Err("`steps` is a list of strings".into()),
     };
-    let step = |s: &Value| {
-        let s = s.as_str().map(str::trim).filter(|s| !s.is_empty())?;
-        Some(json!({"step": bounded_text(s), "done": null}))
-    };
-    let steps = given.iter().map(step).collect::<Option<_>>();
+    let step = |s: &Value| Some(json!({"step": bounded_text(s.as_str()?.trim()), "done": null}));
+    // Some models fill every field, so a blank entry is no step.
+    let named = |s: &&Value| s.as_str().is_none_or(|s| !s.trim().is_empty());
+    let steps = given.iter().filter(named).map(step).collect::<Option<_>>();
     steps.ok_or_else(|| "each of `steps` is a few words".into())
 }
 

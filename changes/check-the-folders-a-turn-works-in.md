@@ -1,0 +1,1 @@
+A turn below Family checks that the folders it works in are the ones it was given before it runs a command or opens a file. On a Mac, a command can change what is in such a folder but can't remove or rename the folder itself.

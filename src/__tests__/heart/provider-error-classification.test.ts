@@ -210,6 +210,14 @@ describe("classifyAzureError", () => {
 })
 
 describe("classifyMinimaxError", () => {
+  it("reads a spent balance as spent credit, whatever HTTP status carries it", async () => {
+    const { classifyMinimaxError } = await import("../../heart/providers/minimax")
+    for (const [message, status] of [["insufficient balance (1008)", 429], ["insufficient_balance_error", 500], ["insufficient credit (2053)", 402], ["Insufficient account balance", undefined]] as const) {
+      expect(classifyMinimaxError(Object.assign(new Error(message), status ? { status } : {}))).toBe("usage-limit")
+    }
+    expect(classifyMinimaxError(Object.assign(new Error("rate limit triggered (1002)"), { status: 429 }))).toBe("rate-limit")
+  })
+
   it("classifies 401 as auth-failure", async () => {
     const mod = await import("../../heart/providers/minimax")
     const classify = (mod as any).classifyMinimaxError
