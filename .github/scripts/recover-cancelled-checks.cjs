@@ -1,5 +1,45 @@
 const FAILED = new Set(["failure", "timed_out", "action_required", "startup_failure"])
 
+// The coverage-gate steps that only repeat what the jobs before them said. When one of those was cancelled, the gate
+// says "failure" though nothing failed. Each is named in coverage.yml, and a test holds the two together.
+const GATE_STEPS = {
+  coverage: "Stop when the pre-pass or a shard failed",
+  integration: "Require both integration lanes",
+  "package-e2e": "Require the package end-to-end lane",
+}
+
+function reallyFailed(job) {
+  const failedSteps = (job.steps ?? []).filter((step) => FAILED.has(step.conclusion))
+  if (job.conclusion === "failure" && failedSteps.length === 1 && failedSteps[0].name === GATE_STEPS[job.name]) return false
+  return FAILED.has(job.conclusion) || failedSteps.length > 0
+}
+
+// The queue rebuilds an entry only when something ahead of it leaves. Until then a job that lost its machine or ran
+// out of time holds up every entry built on top of it, though none of them failed. Rerunning just that job lets
+// GitHub take the entry back, and the ones behind it keep their work. A run the queue has already replaced is left alone.
+async function recoverQueueRun({ github, context, core, skip, run, readRun }) {
+  const repo = context.repo
+  const eligible = (candidate) =>
+    candidate.repository?.full_name === `${repo.owner}/${repo.repo}` && candidate.event === "merge_group" &&
+    candidate.status === "completed" && candidate.conclusion === "cancelled" && candidate.run_attempt === 1
+  if (!eligible(run)) return skip("not an original cancelled merge queue run in this repository")
+  const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRunAttempt, {
+    ...repo, run_id: run.id, attempt_number: run.run_attempt, per_page: 100,
+  })
+  if (jobs.some(reallyFailed)) return skip("failed gate in the cancelled run")
+  if (!jobs.some((job) => job.conclusion === "cancelled")) return skip("missing job evidence")
+  const { repository } = await github.graphql(`query($owner: String!, $repo: String!) {
+    repository(owner: $owner, name: $repo) { mergeQueue { entries(first: 100) { nodes { headCommit { oid } } } } }
+  }`, repo)
+  if (!repository.mergeQueue?.entries.nodes.some((entry) => entry.headCommit?.oid === run.head_sha)) {
+    return skip("the merge queue no longer tests this commit")
+  }
+  if (!eligible(await readRun())) return skip("run changed during inspection")
+  await github.rest.actions.reRunWorkflowFailedJobs({ ...repo, run_id: run.id })
+  core.info(`Cancellation recovery requested for the lost jobs of merge queue run ${run.id}; later attempts are ineligible`)
+  return { outcome: "rerun", runId: run.id }
+}
+
 async function recoverCancelledChecks({ github, context, core }) {
   const repo = context.repo
   const skip = (reason) => {
@@ -10,6 +50,7 @@ async function recoverCancelledChecks({ github, context, core }) {
   const runId = context.payload.workflow_run.id
   const readRun = async () => (await github.rest.actions.getWorkflowRun({ ...repo, run_id: runId })).data
   const run = await readRun()
+  if (run.event === "merge_group") return recoverQueueRun({ github, context, core, skip, run, readRun })
   const runEligible = (candidate) =>
     candidate.id === runId &&
     candidate.repository?.full_name === `${repo.owner}/${repo.repo}` &&
@@ -81,4 +122,4 @@ async function recoverCancelledChecks({ github, context, core }) {
   return { outcome: "rerun", runId: run.id }
 }
 
-module.exports = { recoverCancelledChecks }
+module.exports = { recoverCancelledChecks, GATE_STEPS }

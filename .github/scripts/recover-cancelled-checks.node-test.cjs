@@ -3,7 +3,7 @@ const { readFileSync } = require("node:fs")
 const { join } = require("node:path")
 const { test } = require("node:test")
 const { runInNewContext } = require("node:vm")
-const { recoverCancelledChecks } = require("./recover-cancelled-checks.cjs")
+const { recoverCancelledChecks, GATE_STEPS } = require("./recover-cancelled-checks.cjs")
 
 function fixture() {
   const run = {
@@ -71,7 +71,6 @@ for (const [name, change] of [
   ["old head", (s) => { s.pr.head.sha = "new" }],
   ["previous recovery or manual rerun", (s) => { s.run.run_attempt = 2 }],
   ["non-PR run", (s) => { s.run.event = "push" }],
-  ["merge queue run, which the queue rebuilds itself", (s) => { s.run.event = "merge_group" }],
   ["foreign repository", (s) => { s.run.repository.full_name = "elsewhere/repo" }],
   ["unassociated PR", (s) => { s.run.pull_requests = [] }],
   ["ambiguous PR association", (s) => { s.run.pull_requests.push({ number: 1389 }) }],
@@ -104,6 +103,55 @@ for (const [name, change] of [
     assert.deepEqual(input.state.reruns, [])
   })
 }
+
+function queueFixture() {
+  const input = fixture()
+  Object.assign(input.state.run, { event: "merge_group", pull_requests: [] })
+  input.state.jobs = [
+    { name: "coverage-shard (13)", conclusion: "success", steps: [{ name: "Run Coverage Shard", conclusion: "success" }] },
+    { name: "coverage-shard (14)", conclusion: "cancelled", steps: [{ name: "Run Coverage Shard", conclusion: null }] },
+    { name: "coverage", conclusion: "failure", steps: [{ name: GATE_STEPS.coverage, conclusion: "failure" }] },
+  ]
+  input.state.queue = { entries: { nodes: [{ headCommit: null }, { headCommit: { oid: "current" } }] } }
+  input.github.graphql = async () => ({ repository: { mergeQueue: input.state.queue } })
+  input.github.rest.actions.reRunWorkflow = async () => assert.fail("reran the jobs that passed too")
+  input.github.rest.actions.reRunWorkflowFailedJobs = async (params) => { input.state.reruns.push(params) }
+  return input
+}
+
+test("reruns only the lost job of a merge queue run, though the gate after it says it failed", async () => {
+  const input = queueFixture()
+  assert.equal((await recoverCancelledChecks(input)).outcome, "rerun")
+  assert.deepEqual(input.state.reruns, [{ owner: "ourostack", repo: "ouroboros", run_id: 50 }])
+})
+
+for (const [name, change] of [
+  ["one the queue has replaced", (s) => { s.queue.entries.nodes.pop() }],
+  ["one left after the queue emptied", (s) => { s.queue = null }],
+  ["one already rerun", (s) => { s.run.run_attempt = 2 }],
+  ["one rerun during inspection", (s) => { s.nextRun = { ...s.run, run_attempt: 2 } }],
+  ["one from another repository", (s) => { s.run.repository.full_name = "elsewhere/repo" }],
+  ["one with a failed test", (s) => { s.jobs[0].conclusion = "failure" }],
+  ["one cancelled after a step failed", (s) => { s.jobs[1].steps[0].conclusion = "failure" }],
+  ["one whose merged coverage fell short", (s) => { s.jobs[2].steps[0].name = "Run Coverage Gate" }],
+  ["one whose jobs list is empty", (s) => { s.jobs = [] }],
+  ["one whose jobs carry no steps", (s) => { s.jobs = [{ name: "coverage", conclusion: "failure" }] }],
+]) {
+  test(`does not rerun a merge queue run: ${name}`, async () => {
+    const input = queueFixture()
+    change(input.state)
+    assert.equal((await recoverCancelledChecks(input)).outcome, "skipped")
+    assert.deepEqual(input.state.reruns, [])
+  })
+}
+
+test("the gate steps are the ones coverage.yml has", () => {
+  const workflow = readFileSync(join(__dirname, "../workflows/coverage.yml"), "utf8")
+  for (const [job, step] of Object.entries(GATE_STEPS)) {
+    const body = workflow.split(new RegExp(`^  ${job}:$`, "m"))[1].split(/^  [\w-]+:$/m)[0]
+    assert.match(body, new RegExp(`- name: ${step}\n`))
+  }
+})
 
 test("does not mistake a failed preflight's self-cancelled jobs for a recoverable cancellation", async () => {
   const input = fixture()
