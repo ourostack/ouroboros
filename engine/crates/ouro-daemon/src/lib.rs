@@ -2418,7 +2418,7 @@ impl Daemon {
 
     pub fn with_credentials(mut self, credentials: Arc<CredentialManager>) -> Self {
         self.credentials = credentials;
-        let (entries, diagnostics) = self.mcp_entries();
+        let (entries, diagnostics, _) = self.configured_mcp(self.bundle());
         self.with_configured_mcp(entries, diagnostics)
     }
 
@@ -2498,7 +2498,10 @@ impl Daemon {
     /// The MCP servers `agent.json` configures, then Desk's, and what is wrong with the former.
     /// A server the agent configured under one of Desk's names is the one it gets.
     pub fn mcp_entries(&self) -> (Vec<McpServerEntry>, Vec<String>) {
-        let (entries, diagnostics, _) = self.configured_mcp(self.bundle());
+        // As the file is now: an edit may not have met a turn yet.
+        let current = Bundle::load(self.bundle().root());
+        let bundle = current.as_ref().unwrap_or_else(|_| self.bundle());
+        let (entries, diagnostics, _) = self.configured_mcp(bundle);
         (entries, diagnostics)
     }
 
