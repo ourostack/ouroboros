@@ -85,6 +85,7 @@ use ouro_sandbox::Sandbox;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::{StagedMedia, magic_matches, read_vlm_image_bytes};
 pub use ouro_sense_host::runner::REFUSAL_REPLY;
+use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_host::runner::refusal_notice;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
 use proprioception::steering::Steering;
@@ -116,8 +117,8 @@ pub use heart::schedule_tools::{
     ScheduleTools,
 };
 pub use heart::scheduler::{
-    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, SchedulerConfig, SchedulerHandle, TickReport,
-    resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
+    BackgroundScheduler, DEFAULT_SCHEDULER_TICK, HABIT_CANNOT_RUN, SchedulerConfig,
+    SchedulerHandle, TickReport, resolve_habit_trust, run_habit_now_on_daemon, scheduler_lane,
 };
 pub use mcp_bridge::{
     DaemonMcpDriver, bind_mcp_http, build_mcp_server, serve_acp_stdio, serve_mcp_stdio,
@@ -298,24 +299,29 @@ impl DaemonError {
 
 pub type Result<T> = std::result::Result<T, DaemonError>;
 
-/// The habit every agent has unless its bundle defines `habits/ax-review.md`: a weekly review of
-/// its own surfaces' usage that ships fixes ([`surface_usage`]). `counting_since` (a UTC day)
-/// stands as its last run, so the first review comes a week after counting began.
+/// Every agent has these two habits unless its bundle defines its own `habits/<id>.md`: a round
+/// every 30 minutes, and a weekly review of its own surfaces' usage that ships fixes
+/// ([`surface_usage`]).
+const HEARTBEAT_FILE: &str = "heartbeat.md";
 const AX_REVIEW_FILE: &str = "ax-review.md";
 
-fn ax_review_habit(agent: &str, counting_since: &str) -> HabitInput {
-    let frontmatter: BTreeMap<String, String> = [("title", "AX review"), ("cadence", "weekly")]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
+fn built_in_habit(
+    file: &str,
+    title: &str,
+    (key, rhythm): (&str, &str),
+    last_run: Option<String>,
+    body: String,
+) -> HabitInput {
     HabitInput {
-        file: AX_REVIEW_FILE.into(),
-        title: "AX review".into(),
-        cadence: Some("weekly".into()),
-        last_run: Some(format!("{counting_since}T00:00:00Z")),
+        file: file.into(),
+        title: title.into(),
+        cadence: (key == "cadence").then(|| rhythm.into()),
+        last_run,
         status: None,
-        frontmatter,
-        body: include_str!("ax_review.md").replace("{agent}", agent),
+        frontmatter: [("title", title), (key, rhythm)]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .into(),
+        body,
     }
 }
 
@@ -377,7 +383,7 @@ pub struct TurnRequest {
     pub group: Option<ouro_sense_host::identity::GroupChat>,
     /// Where `send_message` reaches this conversation mid-turn, rendered into `<turn_context>` as
     /// `reply_to:`.
-    pub reply_to: Option<ouro_sense_host::runner::ReplyTo>,
+    pub reply_to: Option<ReplyTo>,
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
@@ -531,6 +537,27 @@ fn deliveries(turn: &[Message]) -> Vec<Delivered> {
         .filter(|(_, _, error)| !error)
         .filter_map(|(input, content, _)| {
             Delivered::from_receipt(input, &serde_json::from_str(content).ok()?)
+        })
+        .collect()
+}
+
+/// What the `send_message` calls in `turn` said in `room`. A file is only mentioned: its name may
+/// be private.
+fn sent_to(turn: &[Message], room: &ReplyTo) -> Vec<String> {
+    send_results(turn)
+        .filter(|(_, _, error)| !error)
+        .filter(|(input, content, _)| {
+            serde_json::from_str(content)
+                .ok()
+                .and_then(|receipt| Delivered::from_receipt(input, &receipt))
+                .is_some_and(|sent| sent.is_to(&room.sense, &room.conversation_id))
+        })
+        .map(|(input, ..)| {
+            let text = input["text"].as_str().unwrap_or_default().trim();
+            let files = input["attachments"].as_array().map_or(0, Vec::len);
+            let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
+            said.extend(std::iter::repeat_n("[you sent a file here]", files));
+            said.join("\n")
         })
         .collect()
 }
@@ -736,6 +763,10 @@ fn turn_sense(req: &TurnRequest) -> &str {
 fn account_idle_notes(cancel: &CancelToken, before: &[Message]) {
     for item in before.iter().rev() {
         if item.proactive_outbound {
+            // The opening drain may have appended a send also queued as live guidance.
+            if let Some(id) = item.id.as_deref() {
+                cancel.read_note(id);
+            }
             continue;
         }
         let Some(id) = item.id.as_deref().filter(|id| id.starts_with("note:")) else {
@@ -1873,6 +1904,10 @@ struct TrimmingExecutor<'a> {
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     guard: TurnGuard,
+    /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
+    /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
+    /// The sends come from the stored history: a request's messages don't hold their ids.
+    viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
     state: Mutex<TrimState>,
 }
 
@@ -1883,6 +1918,8 @@ struct TrimState {
     overflow_retries: u32,
     /// The prompt tokens the provider measured for the latest request (0 until one reports).
     last_prompt_tokens: Arc<AtomicU64>,
+    /// Whether the latest request left out some of the history, so that measures only a part.
+    partial: bool,
     /// The message the latest request's refusal pointed at, and where it is in the loop's
     /// history.
     refused: Option<(Message, usize)>,
@@ -1896,6 +1933,7 @@ impl<'a> TrimmingExecutor<'a> {
         sink: &'a dyn TelemetrySink,
         clock: &'a dyn Clock,
         guard: TurnGuard,
+        viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
     ) -> Self {
         Self {
             inner,
@@ -1904,6 +1942,7 @@ impl<'a> TrimmingExecutor<'a> {
             sink,
             clock,
             guard,
+            viewer,
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -1924,9 +1963,12 @@ impl<'a> TrimmingExecutor<'a> {
         }
     }
 
-    /// The prompt tokens the provider measured for the turn's last request, if it reported any.
+    /// The prompt tokens the provider measured for the turn's last request, if it reported any
+    /// and the request held the whole history.
     fn measured_prompt_tokens(&self) -> Option<u64> {
-        Some(self.state().last_prompt_tokens.load(Ordering::SeqCst)).filter(|n| *n > 0)
+        let state = self.state();
+        let measured = state.last_prompt_tokens.load(Ordering::SeqCst);
+        (measured > 0 && !state.partial).then_some(measured)
     }
 
     /// The message the turn's last request was refused for, if the provider pointed at one,
@@ -1935,17 +1977,22 @@ impl<'a> TrimmingExecutor<'a> {
         self.state().refused.clone()
     }
 
-    /// Notes which of `sent` (the loop's history from `first` on) a refusal points at.
+    /// Notes which of `sent` (the loop's history from `first` on) a refusal points at, as `stored`,
+    /// the whole history, holds it when what was sent leaves some of it out.
     fn note_refusal(
         state: &mut TrimState,
         sent: &[Message],
+        stored: Option<&[Message]>,
         first: usize,
         result: std::result::Result<ModelStream, ModelError>,
     ) -> std::result::Result<ModelStream, ModelError> {
         state.refused = match &result {
             Err(ModelError::InvalidRequest(detail)) => ouro_core::message::pointed_message(detail)
                 .and_then(|n| ouro_core::message::sendable_with_sources(sent).get(n)?.0)
-                .map(|i| (sent[i].clone(), first + i)),
+                .map(|i| {
+                    let whole = stored.and_then(|h| h.get(first + i));
+                    (whole.unwrap_or(&sent[i]).clone(), first + i)
+                }),
             _ => None,
         };
         result
@@ -2003,8 +2050,19 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let mut state = self.state();
         // The loop's history with the sender's look-alike tags defused and what an earlier step
         // trimmed left out; sent in place of the request's own messages when that changed them.
-        let history = self.guard.apply(&request.messages);
-        let session = (state.dropped > 0 || matches!(history, Cow::Owned(_))).then(|| {
+        let guarded = self.guard.apply(&request.messages);
+        let (trust, room, sends) = &self.viewer;
+        let heard =
+            match recent_exchange::heard_by(*trust, *room, &guarded, self.guard.start, sends) {
+                Cow::Owned(heard) => Some(heard),
+                Cow::Borrowed(_) => None,
+            };
+        state.partial = heard.is_some();
+        let differs = heard.is_some() || matches!(guarded, Cow::Owned(_));
+        // A refused item is looked up in the stored history, which holds it whole.
+        let stored = heard.is_some().then_some(&*guarded);
+        let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
+        let session = (state.dropped > 0 || differs).then(|| {
             without_cache_marks(history.get(state.dropped..).unwrap_or_default().to_vec())
         });
         let measured = Arc::clone(&state.last_prompt_tokens);
@@ -2013,13 +2071,15 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
                 let first = state.dropped;
-                return Self::note_refusal(&mut state, sent, first, other);
+                return Self::note_refusal(&mut state, sent, stored, first, other);
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
         let keep_from = self.guard.start.saturating_sub(state.dropped);
+        // The cut is made in the saved history too, so it is chosen where every call is in sight.
+        let mut whole = guarded.get(state.dropped..).unwrap_or_default().to_vec();
         let trim = trim_messages(
-            &mut working,
+            &mut whole,
             &self.budget,
             self.budget.context_window.saturating_mul(2),
             keep_from,
@@ -2027,6 +2087,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         if !trim.trimmed() {
             return Err(overflow);
         }
+        working.drain(..trim.messages_dropped);
         state.dropped += trim.messages_dropped;
         state.overflow_retries += 1;
         self.sink.emit(
@@ -2043,7 +2104,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         );
         let sent = self.send(request, Some(&working), cancel, &measured);
         let first = state.dropped;
-        Self::note_refusal(&mut state, &working, first, sent)
+        Self::note_refusal(&mut state, &working, stored, first, sent)
     }
 }
 
@@ -2624,8 +2685,8 @@ impl Daemon {
             .ok_or_else(|| DaemonError::ControlApi("daemon state initialization race".into()))
     }
 
-    /// Copies the bundle's valid `habits/*.md` definitions, and the built-in AX review unless the
-    /// bundle has its own `habits/ax-review.md` (and, with a `friends` server, friends' reflect
+    /// Copies the bundle's valid `habits/*.md` definitions, and the built-in heartbeat and AX review
+    /// unless the bundle has its own (and, with a `friends` server, friends' reflect
     /// habits, [`friends_living::HABITS`]), into the store the scheduler reads, and
     /// retires each habit synced from a file that is gone or no longer defines a habit
     /// ([`heart::scheduler::retire_removed_habits`]), so it stops running. Habits saved any other way
@@ -2645,13 +2706,43 @@ impl Daemon {
                 body: h.body.clone(),
             })
             .collect();
+        let stored = |file: &str| {
+            let id = file.trim_end_matches(".md");
+            store.get_record(ouro_arc::KIND_HABITS, id).ok().flatten()
+        };
+        // A built-in habit first runs one rhythm after it was first stored, so keep that time.
+        let since = |file: &str, now: String| {
+            stored(file)
+                .and_then(|r| r.body.get("lastRun")?.as_str().map(String::from))
+                .unwrap_or(now)
+        };
+        // A `heartbeat.md` with no frontmatter sets no rhythm, so the built-in one stands.
+        habits.retain(|h| h.file != HEARTBEAT_FILE || !h.frontmatter.is_empty());
+        let saved_its_own = stored(HEARTBEAT_FILE)
+            .is_some_and(|r| heart::scheduler::synced_habit_file(&r).is_none());
+        if !saved_its_own && !habits.iter().any(|h| h.file == HEARTBEAT_FILE) {
+            let now = format_utc_iso8601(self.clock.now_ms());
+            habits.push(built_in_habit(
+                HEARTBEAT_FILE,
+                "Heartbeat",
+                ("cadence", "30m"),
+                Some(since(HEARTBEAT_FILE, now)),
+                include_str!("heartbeat.md").into(),
+            ));
+        }
         if !habits.iter().any(|h| h.file == AX_REVIEW_FILE) {
             // Its first review falls a week after the ledger started counting.
             let counting_since = surface_usage::ledger_since(store)
                 .ok()
                 .flatten()
                 .unwrap_or_else(|| ouro_arc::day_from_ms(self.clock.now_ms()));
-            habits.push(ax_review_habit(&bundle.agent.name, &counting_since));
+            habits.push(built_in_habit(
+                AX_REVIEW_FILE,
+                "AX review",
+                ("cadence", "weekly"),
+                Some(format!("{counting_since}T00:00:00Z")),
+                include_str!("ax_review.md").replace("{agent}", &bundle.agent.name),
+            ));
         }
         if self.mcp_tools.has_server(friends_living::FRIENDS_SERVER) {
             let today = ouro_arc::day_from_ms(self.clock.now_ms());
@@ -2659,28 +2750,15 @@ impl Daemon {
                 if habits.iter().any(|h| h.file == file) {
                     continue;
                 }
-                let frontmatter: BTreeMap<String, String> = [("title", title), (key, rhythm)]
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect();
-                habits.push(HabitInput {
-                    file: file.into(),
-                    title: title.into(),
-                    cadence: (key == "cadence").then(|| rhythm.into()),
-                    // The first dream comes a day after friends was set up, not at once, so
-                    // keep the day it was first stored.
-                    last_run: (key == "cadence").then(|| {
-                        store
-                            .get_record(ouro_arc::KIND_HABITS, file.trim_end_matches(".md"))
-                            .ok()
-                            .flatten()
-                            .and_then(|r| r.body.get("lastRun")?.as_str().map(String::from))
-                            .unwrap_or_else(|| format!("{today}T00:00:00Z"))
-                    }),
-                    status: None,
-                    frontmatter,
-                    body: body.into(),
-                });
+                let last_run =
+                    (key == "cadence").then(|| since(file, format!("{today}T00:00:00Z")));
+                habits.push(built_in_habit(
+                    file,
+                    title,
+                    (key, rhythm),
+                    last_run,
+                    body.into(),
+                ));
             }
         }
         let failed = |e: ouro_arc::ArcError| {
@@ -3194,9 +3272,20 @@ impl Daemon {
             None
         };
 
+        let store = self.report_store().ok().flatten();
+        let (cannot_run, heartbeat) = store
+            .as_ref()
+            .and_then(|arc| {
+                heart::scheduler::check_habits(arc, self.bundle().root(), self.clock.now_ms()).ok()
+            })
+            .unwrap_or_default();
+        checks.push(json!({"check": "habits_can_run", "ok": cannot_run.is_empty()}));
+        diagnostics.extend(cannot_run);
+
         let ok = checks.iter().all(|c| c["ok"] == json!(true));
         let mut out = json!({
             "ok": ok,
+            "heartbeat": heartbeat,
             "checks": checks,
             "diagnostics": diagnostics,
             "plugin_diagnostics": plugin_problems,
@@ -3209,7 +3298,6 @@ impl Daemon {
         if let Some(health) = imessage_health_json {
             out["imessage_health"] = health;
         }
-        let store = self.report_store().ok().flatten();
         let tasks = store.and_then(|arc| arc.list_scheduled_tasks().ok());
         let mut tasks = tasks.unwrap_or_default();
         tasks.retain(heart::scheduler::will_run_as_guest);
@@ -4598,10 +4686,12 @@ impl Daemon {
     }
 
     /// Leaves what `turn` said and did for the next turn on `session`, as its save was refused.
-    fn keep_unsaved(&self, arc: &ArcStore, session: &str, turn: &[Message]) {
+    fn keep_unsaved(&self, arc: &ArcStore, req: &TurnRequest, turn: &[Message]) {
+        let session = req.session.as_str();
         let now = self.clock.now_ms();
         let root = self.bundle().root();
-        if let Err(error) = outbound_record::keep_unsaved(root, arc, session, turn, now) {
+        if let Err(error) = outbound_record::keep_unsaved(root, arc, session, req.trust, turn, now)
+        {
             self.sink.emit(
                 TelemetryEvent::new("daemon", "outbound_record_failed", Level::Warn, now)
                     .attr("session_id", session)
@@ -5269,13 +5359,9 @@ impl Daemon {
         }
         if let Some(to) = &req.reply_to {
             // The exact `send_message` arguments for a word where this turn's message was written.
-            let mut args = json!({"sense": to.sense, "conversation_id": to.conversation_id});
-            if let Some(id) = &to.in_reply_to {
-                args["in_reply_to"] = json!(id);
-            }
             lines.push(format!(
                 "reply_to: {}",
-                neutralize_turn_context_tags(&args.to_string())
+                neutralize_turn_context_tags(&to.arguments().to_string())
             ));
             if let Some(id) = &to.message_id {
                 // What `in_reply_to` takes to answer this message inline.
@@ -5422,7 +5508,9 @@ impl Daemon {
         if let Some(text) = self.newer_model_notice(req) {
             push_line(&mut evidence, &text);
         }
-        if let Some(text) = self.social_picture(req) {
+        // Part of the agent's own turns.
+        let picture = (!req.trust.is_guest()).then(|| self.social_picture(req));
+        if let Some(text) = picture.flatten() {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
         if let Some(arc) = arc_ref {
@@ -5621,6 +5709,7 @@ impl Daemon {
             &[],
             self.budget(&cfg.model),
         )
+        .for_trust(cfg.trust)
     }
 
     /// The config a conversation turn runs with. Its one system block is cached and the same on
@@ -5641,7 +5730,7 @@ impl Daemon {
                 .then(|| json!({"sense":sense,"conversation_id":id,"thread_id":thread}))
         });
         let now = self.clock.now_ms();
-        for (section, bytes) in self.prompt_sections() {
+        for (section, bytes) in self.prompt_sections(req.trust) {
             self.sink.emit(
                 TelemetryEvent::new("daemon", "surface_use", Level::Debug, now)
                     .attr("kind", "prompt")
@@ -5654,14 +5743,13 @@ impl Daemon {
         cfg
     }
 
-    /// The sections of a conversation turn's system prompt and their sizes in bytes, as
-    /// `ax usage` names them: each psyche file, the instructions, the skills and the turn-context
-    /// contract.
-    pub fn prompt_sections(&self) -> Vec<(String, usize)> {
+    /// The sections of the system prompt a conversation turn of `trust` gets and their sizes in
+    /// bytes, as `ax usage` names them: each psyche file it is shown, the instructions, the skills
+    /// and the turn-context contract.
+    pub fn prompt_sections(&self, trust: Trust) -> Vec<(String, usize)> {
         let mut sections: Vec<(String, usize)> = self
             .bundle()
-            .psyche
-            .iter()
+            .psyche_for(trust)
             .map(|f| (format!("psyche/{}", f.name), f.content.len()))
             .collect();
         sections.push(("instructions".into(), self.instructions.len()));
@@ -6268,7 +6356,8 @@ impl Daemon {
             .then(|| Desk::seen_by(&view, now_ms))
             .flatten();
         let view = view.for_board(req);
-        let inner_model = (!private_notice && req.inner_habit()).then_some(model);
+        let inner_model =
+            (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         if !private_notice
             && inner_model.is_none()
             && let Some(text) = view.board(now_ms, desk.as_ref()).render()
@@ -6287,6 +6376,8 @@ impl Daemon {
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
+            req.trust,
+            req.reply_to.as_ref(),
         ));
         // A clean turn runs on nothing stored and is saved after it.
         let kept = if req.clean_context {
@@ -6436,6 +6527,7 @@ impl Daemon {
             );
         }
         let turn_start = history.len();
+        let answers = recent_exchange::room_of(req);
         let looped = TrimmingExecutor::new(
             &model,
             budget,
@@ -6446,6 +6538,11 @@ impl Daemon {
                 start: turn_start,
                 evidence_first: true,
             },
+            (
+                req.trust,
+                answers.as_ref(),
+                outbound_record::TakenSends::of(&history),
+            ),
         );
         let deps = self.deps(
             &looped,
@@ -6502,6 +6599,7 @@ impl Daemon {
             self.bundle().root(),
             &shared.arc,
             &req.session,
+            req.trust,
             &cancel,
         );
         let mut news = |history: &[Message]| {
@@ -6547,7 +6645,7 @@ impl Daemon {
             .save_history_cas(&req.session, &saved, history_gen.get())
             .inspect_err(|_| {
                 let turn = history.get(own - trim.messages_dropped..);
-                self.keep_unsaved(&shared.arc, &req.session, turn.unwrap_or_default());
+                self.keep_unsaved(&shared.arc, req, turn.unwrap_or_default());
             })?;
         history_gen.set(new_gen);
         self.view(req, &shared.arc, &req.session)
@@ -6985,6 +7083,7 @@ impl Daemon {
         );
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
+        let answers = recent_exchange::room_of(req);
         let looped = TrimmingExecutor::new(
             &model,
             self.budget(&cfg.model),
@@ -6995,6 +7094,11 @@ impl Daemon {
                 start: turn_start,
                 evidence_first: false,
             },
+            (
+                req.trust,
+                answers.as_ref(),
+                outbound_record::TakenSends::of(&history),
+            ),
         );
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
@@ -7073,6 +7177,7 @@ impl Daemon {
             self.bundle().root(),
             &shared.arc,
             &req.session,
+            req.trust,
             &cancel,
         );
         let mut news = |history: &[Message]| {
@@ -8354,7 +8459,8 @@ mod approval_durability_tests {
             approved: true,
             actor_trust: Trust::Family,
         };
-        let resume_req = TurnRequest::new(session, "");
+        let mut resume_req = TurnRequest::new(session, "");
+        resume_req.trust = Trust::Family;
         let outcome =
             daemon.resume_with_cancel_arc_detailed(&resume_req, &answer, model, CancelToken::new());
         assert!(outcome.checkpoint_retired);
@@ -8877,7 +8983,8 @@ mod approval_durability_tests {
             approved: true,
             actor_trust: Trust::Family,
         };
-        let resume_req = TurnRequest::new(session, "");
+        let mut resume_req = TurnRequest::new(session, "");
+        resume_req.trust = Trust::Family;
         let resumed = daemon_a.resume_with_cancel_arc_detailed(
             &resume_req,
             &answer,
@@ -8956,7 +9063,6 @@ mod approval_durability_tests {
 mod waiting_tests {
     use super::*;
     use ouro_sense_host::identity::GroupChat;
-    use ouro_sense_host::runner::ReplyTo;
 
     fn dm(sense: &str) -> TurnRequest {
         let mut req = TurnRequest::new(&format!("{sense}:chat-1"), "hi");
@@ -9124,11 +9230,22 @@ mod skill_usage_tests {
             Some((1, Some(STATIC_INSTRUCTIONS.len() as u64)))
         );
         assert!(prompt("turn-context").is_some());
-        let names: Vec<String> = daemon.prompt_sections().into_iter().map(|s| s.0).collect();
+        let names: Vec<String> = daemon
+            .prompt_sections(Trust::Friend)
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
         assert_eq!(
             names,
             ["psyche/SOUL.md", "instructions", "skills", "turn-context"]
         );
+        std::fs::write(root.join("psyche/TACIT.md"), "Mine alone.").unwrap();
+        let daemon = Daemon::open(&root).unwrap();
+        for (trust, told) in [(Trust::Friend, false), (Trust::Own, true)] {
+            let sections = daemon.prompt_sections(trust);
+            let named = sections.iter().any(|(name, _)| name == "psyche/TACIT.md");
+            assert_eq!(named, told, "{trust:?}");
+        }
     }
 }
 

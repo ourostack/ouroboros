@@ -83,7 +83,7 @@ Check daemon logs for the counts-only events `daemon.state_retention_session_arc
 
 ## A rollback unexpectedly advances on restart
 
-After an update broke something, `ouro rollback` takes both programs back: `ouro` and `ouro-v2` each return to the version they had before. `ouro rollback 0.1.0-alpha.N` takes back `ouro` alone, and `ouro rollback v2-alpha.N` takes back `ouro-v2` alone. What went back stays there for seven days or until `ouro update`, and a second `ouro rollback` puts both programs back where they were. `ouro version` shows what is installed, what a rollback returns to, and until when updates wait.
+After an update broke something, `ouro rollback` takes both programs back: `ouro` and `ouro-v2` each return to the version they had before. `ouro rollback 0.1.0-alpha.N` takes back `ouro` alone, and `ouro rollback v2-2.0.N` takes back `ouro-v2` alone. What went back stays there for seven days or until `ouro update`, and a second `ouro rollback` puts both programs back where they were. `ouro version` shows what is installed, what a rollback returns to, and until when updates wait.
 
 For `ouro` itself, exact rollback intent is persistent. The standard Ouro bootstrap installs/verifies the stable recovery launcher before version intent is first committed. `ouro rollback <version>` installs and validates the selected runtime, then atomically pins and activates it. Ordinary `ouro up` preserves that pin. To leave the pin, run `ouro update`, or `ouro up --latest`, which changes the intent only after the latest version passes preflight. If an update is interrupted, rerun `ouro up` and the installed recovery launcher reconciles the installed link to the last committed intent.
 

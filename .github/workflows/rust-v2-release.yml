@@ -1,29 +1,42 @@
 name: rust-v2-release
 
 # Cross-platform release packaging for Ouroboros v2 (ouro-v2):
-# - Tag pushes (`v2-*`): builds stripped binaries across macOS (arm64 + x86_64),
+# - A push to main that changes what the binaries are built from, or this gate, releases itself. Nobody types
+#   a version or pushes a tag: `resolve-version` takes the number after the highest v2-X.Y.Z tag,
+#   and `release` creates that tag with the GitHub Release, once everything below has passed.
+#   One release runs at a time. Merges that land meanwhile share the next one, which GitHub keeps
+#   waiting for the newest commit (the waiting runs it replaces show as cancelled). A failed release
+#   makes no tag; the next one carries its changes. A manual run on main releases main as it is.
+# - It builds stripped binaries across macOS (arm64 + x86_64),
 #   Linux (x86_64 + native arm64), and Windows (x86_64), signs the macOS ones, runs the lived-in release gate
 #   (engine/tools/lived-in, strict) on the macOS arm64 and Linux x86_64 binaries before
 #   they are packaged, verifies engine/Dockerfile.v2 on native linux/amd64 and linux/arm64,
 #   emits deterministic archives + SHA256SUMS.txt, attests SLSA build provenance, and
 #   publishes a GitHub Release. `release` needs every build, so a failing gate stops it.
-# - Manual `workflow_dispatch` (optional `version` input): runs the full cross-platform
-#   build + lived-in gate + packaging + checksum verification without publishing a
-#   GitHub Release.
+# - A manual run on another branch does all of that except publish.
 # - Pull requests touching release packaging, Dockerfile.v2 or the lived-in gate: runs a
 #   lightweight Linux packaging + lived-in gate + Dockerfile.v2 dry-run without publishing.
 
 on:
   push:
-    tags:
-      - "v2-*"
+    branches: [main]
+    paths:
+      # What the binaries are built from: INPUTS in engine/crates/ouro-cli/src/build_source.rs.
+      - "engine/Cargo.toml"
+      - "engine/Cargo.lock"
+      - "engine/rust-toolchain.toml"
+      - "engine/build-commit.rs"
+      - "engine/crates/**"
+      - "engine/senses/**"
+      - "engine/.cargo/**"
+      - ".cargo/**"
+      # What can fail a release, so its fix lets out the change it held up.
+      - "engine/Dockerfile.v2"
+      - "engine/.dockerignore"
+      - "engine/tools/package-release.py"
+      - "engine/tools/lived-in/**"
+      - ".github/workflows/rust-v2-release.yml"
   workflow_dispatch:
-    inputs:
-      version:
-        description: "Optional version label (e.g. v2-0.1.0); defaults to v2-0.0.0-<short-sha>"
-        required: false
-        default: ""
-        type: string
   pull_request:
     paths:
       - ".github/workflows/rust-v2-release.yml"
@@ -189,36 +202,41 @@ jobs:
 
   resolve-version:
     name: resolve release version
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       version: ${{ steps.resolve.outputs.version }}
-      is_tag: ${{ steps.resolve.outputs.is_tag }}
+      previous: ${{ steps.resolve.outputs.previous }}
+      publish: ${{ steps.resolve.outputs.publish }}
     steps:
-      - name: Resolve version and release mode
+      - name: Checkout every tag, without file contents
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: .github
+
+      - name: Take the number after the highest v2 release
         id: resolve
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            VERSION="$GITHUB_REF_NAME"
-            IS_TAG="true"
+          PREVIOUS="$(git tag --merged HEAD --list 'v2-*' | grep -xE 'v2-[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1 || true)"
+          if [ -n "$PREVIOUS" ]; then
+            VERSION="${PREVIOUS%.*}.$((${PREVIOUS##*.} + 1))"
           else
-            IS_TAG="false"
-            if [ -n "$INPUT_VERSION" ]; then
-              VERSION="$INPUT_VERSION"
-            else
-              VERSION="v2-0.0.0-${GITHUB_SHA::7}"
-            fi
+            # The first after v2-alpha.N, which the updater ranks below every v2-X.Y.Z.
+            PREVIOUS="$(git describe --tags --abbrev=0 --match 'v2-*' HEAD)"
+            VERSION="v2-2.0.0"
           fi
-          if ! [[ "$VERSION" =~ ^v2-[0-9A-Za-z._-]+$ ]]; then
-            echo "::error::Release version '$VERSION' must match ^v2-[0-9A-Za-z._-]+$"
+          PUBLISH=true
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            PUBLISH=false
+            echo "On main this would release $VERSION, after $PREVIOUS."
+            VERSION="v2-0.0.0-${GITHUB_SHA::7}"
+          elif git rev-parse --quiet --verify "refs/tags/$VERSION" >/dev/null; then
+            echo "::error::$VERSION is already tagged on a commit this one doesn't contain, so releasing this one would take that change back off every Mac. If this is a re-run, start a new run on main instead. If someone tagged $VERSION by hand, delete that tag."
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
-          echo "Resolved release version: $VERSION (is_tag=$IS_TAG)"
+          printf '%s\n' "version=$VERSION" "previous=$PREVIOUS" "publish=$PUBLISH" | tee -a "$GITHUB_OUTPUT"
 
   build-binaries:
     name: build (${{ matrix.target }})
@@ -264,15 +282,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          # A release tag may point behind main. Fetch the graph, not historical file contents.
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '1' }}
+          # A release records that its commit is on main. Fetch the graph, not old file contents.
+          # A branch build leaves that unknown, or the lived-in gate's doctor calls it red.
+          fetch-depth: ${{ needs.resolve-version.outputs.publish == 'true' && '0' || '1' }}
           filter: blob:none
-
-      - name: Verify the release tag points to a commit on main
-        if: github.event_name == 'push'
-        run: |
-          test "$(git rev-parse HEAD)" = "$(git rev-parse --verify "${GITHUB_REF}^{commit}")"
-          git merge-base --is-ancestor HEAD refs/remotes/origin/main
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -344,13 +357,15 @@ jobs:
         working-directory: engine
         env:
           TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          PUBLISH: ${{ needs.resolve-version.outputs.publish }}
         run: |
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
           # Only the Intel Mac binary built on Apple Silicon is non-native.
-          if [[ "$GITHUB_EVENT_NAME" == push && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
+          if [[ "$PUBLISH" == true && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
             "./$BIN" --version --json | jq -e \
-              --arg tag "$GITHUB_REF_NAME" --arg commit "$(git rev-parse HEAD)" \
+              --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
               --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \
               '.data | if .version == $tag and .commit == $commit and .main == $main and .on_main == true
                        then . else error("release identity or main ancestry mismatch: \(.)") end'
@@ -358,7 +373,7 @@ jobs:
           if [ "${{ matrix.smoke }}" = "true" ]; then
             OUT=$("./$BIN" --version | tr -d '\r')
             echo "Version output: $OUT"
-            test "$OUT" = "ouro-v2 ${{ needs.resolve-version.outputs.version }} ($(git rev-parse HEAD))"
+            test "$OUT" = "ouro-v2 $VERSION ($(git rev-parse HEAD))"
             "./$BIN" help --json | python -c 'import json,sys; d=json.load(sys.stdin); assert d["tool"]=="ouro-v2"'
             for b in "${BINS[@]}"; do
               test -f "target/$TARGET/release/${b}${{ matrix.ext }}"
@@ -499,8 +514,8 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Attest build provenance (tag releases)
-        if: needs.resolve-version.outputs.is_tag == 'true'
+      - name: Attest build provenance
+        if: needs.resolve-version.outputs.publish == 'true'
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
@@ -508,23 +523,18 @@ jobs:
             ${{ runner.temp }}/release-dist/ouro-v2-*.zip
             ${{ runner.temp }}/release-dist/SHA256SUMS.txt
 
-      - name: Publish GitHub Release (tag releases)
-        if: needs.resolve-version.outputs.is_tag == 'true'
+      - name: Publish GitHub Release
+        if: needs.resolve-version.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.resolve-version.outputs.version }}
+          PREVIOUS: ${{ needs.resolve-version.outputs.previous }}
         run: |
           DIST="${{ runner.temp }}/release-dist"
-          EXTRA_FLAGS=()
-          if [[ "$VERSION" == *-alpha* || "$VERSION" == *-beta* || "$VERSION" == *-rc* ]]; then
-            EXTRA_FLAGS+=(--prerelease)
-          fi
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release upload "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" --clobber
-          else
-            gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
-              --title "Ouroboros v2 $VERSION" \
-              --generate-notes \
-              --verify-tag \
-              "${EXTRA_FLAGS[@]}"
-          fi
+          # This creates the tag. Never "Latest": that is v1's npm release, which coverage.yml reads.
+          gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
+            --target "$GITHUB_SHA" \
+            --title "Ouroboros $VERSION" \
+            --generate-notes \
+            --notes-start-tag "$PREVIOUS" \
+            --latest=false

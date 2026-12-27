@@ -534,3 +534,213 @@ fn approving_one_call_does_not_open_the_rest_of_the_turn() {
     assert!(model.requests().iter().any(helped), "{heard}");
     assert!(!heard.contains(PRIVATE), "{heard}");
 }
+
+#[test]
+fn an_approval_needs_the_trust_of_the_turn_that_asked() {
+    let w = world();
+    let model = Arc::new(ScriptedModel::new(Box::new(|_, _| {
+        let pay = ContentBlock::tool_use("pay", "send_money", json!({}));
+        Ok(vec![
+            ModelEvent::Block(pay),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    })));
+    let mut turn = TurnRequest::new("chat:orchard", "Pay Robin");
+    turn.trust = Trust::Family;
+    let card = w.daemon.run_turn(&turn, &*model).unwrap().approval.unwrap();
+    assert_eq!(card["min_approver_trust"], "family", "{card}");
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Friend,
+    };
+    turn.trust = Trust::Friend;
+    let went = w
+        .daemon
+        .resume_with_cancel_arc(&turn, &answer, model.clone(), CancelToken::new());
+    assert!(went.is_err(), "{went:?}");
+    assert_eq!(model.requests().len(), 1, "the turn did not go on");
+}
+
+#[test]
+fn the_social_picture_is_for_the_agents_own_turns() {
+    let mut w = world();
+    let path = w.root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["mcpServers"] = json!({"friends": {
+        "command": std::env::current_exe().unwrap(),
+        "args": ["--ignored", "--exact", "restart_resumes_turns::serve_friends", "--nocapture"],
+    }});
+    std::fs::write(&path, agent.to_string()).unwrap();
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
+    for (trust, told) in [(Trust::Friend, false), (Trust::Family, true)] {
+        let model = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("Hi.")),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut turn = TurnRequest::new(SAM, "Hello");
+        (turn.trust, turn.transport) = (trust, Some("chat".into()));
+        turn.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+            sense: "chat".into(),
+            conversation_id: "sam".into(),
+            message_id: None,
+            in_reply_to: None,
+        });
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap();
+        let heard = format!("{:?}", model.requests());
+        assert_eq!(heard.contains("owed by you: "), told, "{trust:?}: {heard}");
+    }
+}
+
+/// A guest's request leaves some of the chat's history out, and the saved history stays as it was.
+#[test]
+fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
+    let w = world();
+    let group = |trust, asked: &str, model: &ScriptedModel| {
+        let mut turn = TurnRequest::new("chat:orchard-group", asked);
+        turn.trust = trust;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, model).unwrap()
+    };
+    // Says its answer, and that the request was `tokens` long.
+    let measured = |tokens: u64, refuse_first: bool| {
+        ScriptedModel::new(Box::new(move |_, n| {
+            if refuse_first && n == 0 {
+                return Err(ModelError::ContextOverflow("too long".into()));
+            }
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("Yes.")),
+                ModelEvent::Usage(ouro_core::Usage {
+                    input_tokens: tokens,
+                    ..Default::default()
+                }),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }))
+    };
+    let kept = || {
+        let dir = std::fs::read_dir(w.root.join("state/session-usage")).unwrap();
+        let of_group = |p: &PathBuf| p.to_string_lossy().contains("orchard-group");
+        let path = dir.map(|e| e.unwrap().path()).find(of_group).unwrap();
+        std::fs::read_to_string(path).unwrap()
+    };
+    group(Trust::Friend, "Open?", &measured(300, false));
+    assert!(kept().contains("300"), "a whole request counts: {}", kept());
+    group(Trust::Family, "Still open?", &measured(700, false));
+    let note = Some("desk/_record/diary/2026-12-09.md");
+    in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
+    // Nine messages, of which six are to go. The sixth is the call that read the note, so its
+    // result, the seventh, goes with it.
+    let cut = group(Trust::Friend, "And today?", &measured(20, true));
+    assert_eq!((cut.overflow_retries, cut.trimmed_messages), (1, 7));
+    assert!(kept().contains("700"), "a part does not count: {}", kept());
+}
+
+/// One turn in the group chat, whose model reads `path` if it is given one and then says `answer`.
+/// Returns all that the model was sent.
+fn in_the_group(
+    w: &World,
+    trust: Trust,
+    asked: &str,
+    path: Option<&'static str>,
+    answer: &'static str,
+) -> String {
+    let model = ScriptedModel::new(Box::new(move |request, _| {
+        let last = serde_json::to_string(request.messages.last().unwrap()).unwrap();
+        let (block, stop) = match path.filter(|_| !last.contains("tool_result")) {
+            Some(path) => {
+                let input = json!({"path": path});
+                (
+                    ContentBlock::tool_use("look", "read_file", input),
+                    StopReason::ToolUse,
+                )
+            }
+            None => (ContentBlock::text(answer), StopReason::EndTurn),
+        };
+        Ok(vec![ModelEvent::Block(block), ModelEvent::Stop(stop)])
+    }));
+    let mut turn = TurnRequest::new("chat:orchard-group", asked);
+    turn.trust = trust;
+    w.clock.advance(10);
+    w.daemon.run_turn(&turn, &model).unwrap();
+    format!("{:?}", model.requests())
+}
+
+#[test]
+fn each_turn_in_a_group_keeps_its_own_steps() {
+    let w = world();
+    let note = Some("desk/_record/diary/2026-12-09.md");
+    let family = in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
+    assert!(family.contains(PRIVATE), "{family}");
+    in_the_group(
+        &w,
+        Trust::Acquaintance,
+        "When does it open?",
+        Some("skills/orchard/SKILL.md"),
+        "At nine.",
+    );
+    for trust in GUESTS {
+        let heard = in_the_group(&w, trust, "And today?", None, "At nine.");
+        assert!(
+            heard.contains("Is Robin's order in?") && heard.contains("It is in."),
+            "{heard}"
+        );
+        assert!(
+            heard.contains("name: orchard"),
+            "a guest's own steps: {heard}"
+        );
+        assert!(!heard.contains(PRIVATE), "{trust:?}: {heard}");
+    }
+    // Nothing was taken out of the history itself.
+    for trust in [Trust::Own, Trust::Family] {
+        let heard = in_the_group(&w, trust, "And now?", None, "Still in.");
+        assert!(heard.contains(PRIVATE), "{trust:?}: {heard}");
+    }
+}
+
+#[test]
+fn a_guests_turn_is_told_who_the_agent_is_and_not_its_private_notes() {
+    let w = world();
+    let tacit = format!("Robin orders {PRIVATE}.");
+    write(&w.root, "psyche/TACIT.md", &tacit);
+    for (trust, told) in [
+        (Trust::Acquaintance, false),
+        (Trust::Friend, false),
+        (Trust::Own, true),
+        (Trust::Family, true),
+    ] {
+        let heard = in_the_group(&w, trust, "Hello", None, "Hi.");
+        assert!(heard.contains("Keep promises."), "{heard}");
+        assert_eq!(heard.contains(&tacit), told, "{trust:?}: {heard}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_is_told_whose_turn_it_is() {
+    let w = world();
+    let log = w.root.join("seen.jsonl");
+    let hooks: Vec<_> = ["turnStart", "preToolUse", "postToolUse", "turnEnd"]
+        .iter()
+        .map(|event| {
+            let script = r#"cat >> "$0"; echo >> "$0""#;
+            json!({"event": event, "action": {"command": "/bin/sh", "args": ["-c", script, log]}})
+        })
+        .collect();
+    write(&w.root, "hooks.json", &json!({"hooks": hooks}).to_string());
+    for trust in [Trust::Friend, Trust::Family] {
+        let _ = std::fs::write(&log, "");
+        let skill = Some("skills/orchard/SKILL.md");
+        in_the_group(&w, trust, "When do you open?", skill, "At nine.");
+        let seen = std::fs::read_to_string(&log).unwrap();
+        let told: Vec<serde_json::Value> = (seen.lines().filter(|l| !l.is_empty()))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(told.len(), 4, "{seen}");
+        assert!(told.iter().all(|t| t["trust"] == trust.as_str()), "{seen}");
+    }
+}

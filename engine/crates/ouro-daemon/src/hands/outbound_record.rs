@@ -5,9 +5,10 @@
 //! written into that conversation's history, the next turn there has no idea the agent said
 //! anything, and a reply to the agent's own message arrives with no context. So a delivered send is
 //! appended to the `{transport}:{conversation_id}` session, the one the sense host runs that
-//! conversation's inbound turns in, as the agent's message `[you sent this via <how>] <text>`. A
-//! send with files names each one first, `[sent attachment: <name>]`; the record never holds a
-//! file's bytes.
+//! conversation's inbound turns in, as the agent's message
+//! `[you sent this to this chat via <how> from <session> at <time>] <text>`. The sender is left
+//! out when there is no sending session. A send with files names each one first,
+//! `[sent attachment: <name>]`; the record never holds a file's bytes.
 //!
 //! Each record is first written to `state/outbound-records/<session>/`, then appended by
 //! [`drain_pending_with_store`] under that session's lock, oldest first, so history keeps the order
@@ -16,9 +17,8 @@
 //! - `recorded`: appended now.
 //! - `deferred`: a turn holds that conversation, or its history ends in a tool call waiting for
 //!   approval. The turn boundary appends it: when the running turn (or the approval) ends, and
-//!   again before the next turn starts. A turn running there now is also handed the send as live
-//!   guidance (`[you sent this to this chat via <how> from <session> at <time>] <text>`) so it
-//!   knows what the person has already seen before it answers; the receipt then says
+//!   again before the next turn starts. A turn running there now gets that same line as live
+//!   guidance so it knows what the person has already seen before it answers; the receipt says
 //!   `steered_running_turn`. When the turn took that guidance, its history already holds the
 //!   send, so the boundary appends nothing more.
 //! - `already_recorded`: a retry of a delivery that already went out under the same idempotency
@@ -36,13 +36,14 @@ use crate::{
     session_history_path, write_session_history_raw,
 };
 use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
-use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, random_hex};
+use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, TryLockError};
 
@@ -111,8 +112,7 @@ struct PendingRecord {
     via: String,
     text: String,
     sent_at_ms: u64,
-    /// The guidance a running turn there was handed for this send. When the session's history
-    /// holds it, the turn took it and the record is not appended again.
+    /// The same words for live guidance and for history, fixed at delivery, not at drain time.
     #[serde(default)]
     guidance: Option<String>,
     /// `text` is a note from another of the agent's sessions, not something the chat was sent.
@@ -126,7 +126,24 @@ struct PendingRecord {
 /// How a note from another of the agent's sessions starts.
 pub(crate) const NOTE_PREFIX: &str = "[from your own session ";
 
-/// The agent's message a recorded send leaves in its conversation.
+/// How the private line about a send starts, in the chat's history and in a turn running there.
+pub(crate) const SENT_PREFIX: &str = "[you sent this to this chat via ";
+
+/// How the note for a turn whose history could not be saved starts.
+pub(crate) const UNSAVED_PREFIX: &str = "[an earlier turn here ended at ";
+
+/// Whose words the note `id` holds, `None` when `id` is no note's. A note another session left was
+/// written for this chat, so any turn here may read it. One about an unsaved turn is that turn's
+/// (`unsaved:<trust>:…`), and `Some(None)` when its trust isn't on record.
+pub(crate) fn note_trust(id: &str) -> Option<Option<Trust>> {
+    if id.starts_with("note:") {
+        return Some(Some(Trust::Stranger));
+    }
+    let of = id.strip_prefix("unsaved:")?.split(':').next();
+    Some(Trust::ALL.into_iter().find(|t| of == Some(t.as_str())))
+}
+
+/// The original format for pending files that predate live guidance.
 pub fn recorded_text(via: &str, text: &str) -> String {
     format!("[you sent this via {via}] {text}")
 }
@@ -170,12 +187,14 @@ pub(crate) fn note_read(
     }))
 }
 
-/// The guidance a turn running in the conversation gets for a send, written as the turn's history
-/// keeps steered text ([`neutralize_turn_context_tags`]), so the drain can find it there.
+/// The private record, never the payload sent to the person.
 fn live_guidance(via: &str, from: Option<&str>, sent_at_ms: u64, text: &str) -> String {
-    let from = from.map(|s| format!(" from {s}")).unwrap_or_default();
+    let from = from
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!(" from {s}"))
+        .unwrap_or_default();
     let at = crate::format_utc_iso8601(sent_at_ms);
-    let guidance = format!("[you sent this to this chat via {via}{from} at {at}] {text}");
+    let guidance = format!("{SENT_PREFIX}{via}{from} at {at}] {text}");
     neutralize_turn_context_tags(&guidance).into_owned()
 }
 
@@ -291,19 +310,18 @@ impl OutboundRecorder {
                 } else if current_session == Some(target) {
                     SessionRecord::SkippedCurrentSession
                 } else {
-                    let guidance = live_guidance(
-                        &self.via,
-                        current_session,
-                        self.clock.now_ms(),
-                        &delivered.said,
-                    );
-                    let record =
-                        self.record(target, idempotency_key, &delivered.said, Some(&guidance));
+                    let (guidance, record) =
+                        self.record(target, idempotency_key, &delivered.said, current_session);
                     // Only a turn holding the conversation defers the record; a turn waiting on
                     // an approval runs nothing, so the steer finds none.
                     steered = record == SessionRecord::Deferred
                         && host
-                            .steer_active_turn(transport, conversation_id, &guidance)
+                            .steer_active_note(
+                                transport,
+                                conversation_id,
+                                &guidance,
+                                Some(&send_id(idempotency_key, &guidance)),
+                            )
                             .is_ok();
                     record
                 }
@@ -326,18 +344,21 @@ impl OutboundRecorder {
         session: &str,
         delivery_id: &str,
         text: &str,
-        guidance: Option<&str>,
-    ) -> SessionRecord {
-        self.keep(PendingRecord {
+        from: Option<&str>,
+    ) -> (String, SessionRecord) {
+        let sent_at_ms = self.clock.now_ms();
+        let guidance = live_guidance(&self.via, from, sent_at_ms, text);
+        let record = self.keep(PendingRecord {
             session: session.to_string(),
             delivery_id: delivery_id.to_string(),
             via: self.via.clone(),
             text: text.to_string(),
-            sent_at_ms: self.clock.now_ms(),
-            guidance: guidance.map(str::to_string),
+            sent_at_ms,
+            guidance: Some(guidance.clone()),
             note: false,
-            tracks_note_id: false,
-        })
+            tracks_note_id: true,
+        });
+        (guidance, record)
     }
 
     /// Leaves `guidance` from the agent's session `from` for `session`, as its note `nth`, and
@@ -433,19 +454,94 @@ fn holds_note(message: &Message, id: &str) -> bool {
     message.id.as_deref() == Some(id) || message.read_notes.iter().any(|read| read == id)
 }
 
+/// How the id of a recorded send starts.
+const SEND_MARK: &str = "send:";
+
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+/// The id of the send `key`, whose private line is `line`. It names both, so a line in the
+/// history counts as the harness's only when an id saved there names it: a person can type one.
+// A caller's idempotency key is private and can itself look like a turn or note ID.
+pub(crate) fn send_id(key: &str, line: &str) -> String {
+    format!("{SEND_MARK}{}:{}", digest(key), digest(line))
+}
+
+/// The lines about sends to a chat that its running turns were handed, by digest.
+#[derive(Debug, Default)]
+pub(crate) struct TakenSends(HashSet<String>);
+
+impl TakenSends {
+    /// Read from a chat's stored `history`. A model's request no longer holds the ids.
+    pub(crate) fn of(history: &[Message]) -> Self {
+        Self(
+            history
+                .iter()
+                .flat_map(|m| &m.read_notes)
+                .filter_map(|id| id.strip_prefix(SEND_MARK)?.split_once(':'))
+                .map(|(_, line)| line.to_string())
+                .collect(),
+        )
+    }
+
+    pub(crate) fn holds(&self, text: &str) -> bool {
+        !self.0.is_empty() && text.starts_with(SENT_PREFIX) && self.0.contains(&digest(text))
+    }
+}
+
 impl PendingRecord {
-    fn already_in(&self, history: &[Message]) -> bool {
+    fn history_id(&self) -> String {
         if self.note {
-            let matched = history.iter().any(|m| holds_note(m, &self.delivery_id));
-            // A resumed opening may acquire other IDs after upgrade. Only the
-            // pending writer tells us whether this note could be text-only.
-            if matched || self.tracks_note_id {
-                return matched;
-            }
+            self.delivery_id.clone()
+        } else {
+            send_id(&self.delivery_id, &self.words())
+        }
+    }
+
+    /// The line the chat's history keeps for this record.
+    fn words(&self) -> String {
+        if self.note {
+            return self.text.clone();
         }
         self.guidance
-            .as_deref()
-            .is_some_and(|text| holds_guidance(history, text))
+            .clone()
+            .unwrap_or_else(|| recorded_text(&self.via, &self.text))
+    }
+
+    fn settled(&self, arc: &ArcStore, history: &[Message]) -> ouro_arc::Result<bool> {
+        let id = self.history_id();
+        if self.note && arc.refused_steer_read(&id)?.is_some() {
+            return Ok(true);
+        }
+        for message in history.iter().rev().filter(|m| holds_note(m, &id)) {
+            // A refused turn disappears from later prompts. Its guidance cannot stand
+            // in for a delivered send, which remains visible independently of the turn.
+            if !self.note
+                && let Some(key) = crate::resume::turn_key(message)
+                && arc.turn_refused(key)?
+            {
+                continue;
+            }
+            return Ok(true);
+        }
+        // Only pre-ID writers could have checkpointed the words alone. A person
+        // quoting the notice is not evidence that a turn took a new delivery.
+        Ok(!self.tracks_note_id
+            && self
+                .guidance
+                .as_deref()
+                .is_some_and(|text| holds_guidance(history, text)))
+    }
+
+    fn message(&self) -> Message {
+        if self.note {
+            return Message::user_text(&self.text).with_id(&self.delivery_id);
+        }
+        // The file can survive a crash between the history commit and its removal.
+        Message::assistant_text(self.words())
+            .with_proactive_outbound()
+            .with_id(self.history_id())
     }
 }
 
@@ -476,6 +572,7 @@ pub(crate) fn keep_unsaved(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
+    trust: Trust,
     turn: &[Message],
     now_ms: u64,
 ) -> Result<(), String> {
@@ -503,7 +600,7 @@ pub(crate) fn keep_unsaved(
     }
     let at = crate::format_utc_iso8601(now_ms);
     let text = neutralize_turn_context_tags(&format!(
-        "[an earlier turn here ended at {at}, but its history could not be saved. People may \
+        "{UNSAVED_PREFIX}{at}, but its history could not be saved. People may \
          have seen what it wrote, and its calls may have taken effect: check before you repeat \
          any of it]\n{}",
         lines.join("\n")
@@ -513,7 +610,7 @@ pub(crate) fn keep_unsaved(
         bundle_root,
         &PendingRecord {
             session: session.to_string(),
-            delivery_id: format!("unsaved:{}", random_hex(&OsRng, 8)),
+            delivery_id: format!("unsaved:{}:{}", trust.as_str(), random_hex(&OsRng, 8)),
             via: String::new(),
             guidance: Some(text.clone()),
             text,
@@ -580,6 +677,7 @@ pub(crate) fn waiting_guidance(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
+    viewer: Trust,
     cancel: &CancelToken,
 ) -> impl FnMut(&[Message]) -> Result<Vec<String>, String> {
     let mut waiting = Some(bundle_root);
@@ -590,19 +688,19 @@ pub(crate) fn waiting_guidance(
         let pending = load_pending(root, session)?;
         let mut ready = Vec::new();
         for (_, record) in pending {
-            if record.already_in(history) {
+            if record.settled(arc, history).map_err(|e| e.to_string())? {
                 continue;
             }
-            if record.note
-                && arc
-                    .refused_steer_read(&record.delivery_id)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
+            let id = record.history_id();
+            // Left in the queue: the history keeps it once the turn is over.
+            if viewer.is_guest()
+                && note_trust(&id).is_some_and(|of| of.is_none_or(|trust| trust > viewer))
             {
                 continue;
             }
+            let id = (record.note || record.tracks_note_id).then_some(id);
             if let Some(words) = record.guidance {
-                ready.push((record.note.then_some(record.delivery_id), words));
+                ready.push((id, words));
             }
         }
         // Finish every fallible read before claiming anything. A live producer
@@ -652,23 +750,13 @@ pub(crate) fn drain_pending_with_store(
         }
         let before = history.len();
         for (_, record) in &pending {
-            if record.note
-                && arc
-                    .refused_steer_read(&record.delivery_id)
-                    .map_err(|e| e.to_string())?
-                    .is_some()
+            if record
+                .settled(arc, &history[..before])
+                .map_err(|e| e.to_string())?
             {
                 continue;
             }
-            if record.already_in(&history[..before]) {
-                continue;
-            }
-            history.push(if record.note {
-                Message::user_text(&record.text).with_id(&record.delivery_id)
-            } else {
-                Message::assistant_text(recorded_text(&record.via, &record.text))
-                    .with_proactive_outbound()
-            });
+            history.push(record.message());
         }
         if history.len() == before {
             committed = true;
@@ -770,7 +858,7 @@ mod tests {
             .unwrap()
             .messages;
         let cancel = CancelToken::new();
-        let mut waiting = waiting_guidance(root, &arc, session, &cancel);
+        let mut waiting = waiting_guidance(root, &arc, session, Trust::Own, &cancel);
         assert_eq!(waiting(&history).unwrap(), [words]);
         assert_eq!(cancel.steer_notes().read, [id.as_str()]);
 
@@ -780,7 +868,7 @@ mod tests {
         resumed[0].content.push(ContentBlock::text(words));
         let next = CancelToken::new();
         assert!(
-            waiting_guidance(root, &arc, session, &next)(&resumed)
+            waiting_guidance(root, &arc, session, Trust::Own, &next)(&resumed)
                 .unwrap()
                 .is_empty()
         );
@@ -825,9 +913,32 @@ mod tests {
             .unwrap();
         let steer = arc.steers().unwrap().pop().unwrap();
         assert!(!note_read(dir.path(), &arc, "helper", &steer).unwrap());
-        let mut waiting = waiting_guidance(dir.path(), &arc, "s", &cancel);
+        let mut waiting = waiting_guidance(dir.path(), &arc, "s", Trust::Own, &cancel);
         assert_eq!(waiting(&history).unwrap(), [words]);
         assert_eq!(cancel.steer_notes().read, ["note:helper:new"]);
+    }
+
+    #[test]
+    fn an_unsaved_turns_note_keeps_its_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (trust, said) in [(Trust::Family, "PLUMS"), (Trust::Friend, "PEARS")] {
+            let turn = [Message::assistant_text(said)];
+            keep_unsaved(dir.path(), &arc, "s", trust, &turn, 1).unwrap();
+        }
+        let handed = |viewer| {
+            let cancel = CancelToken::new();
+            waiting_guidance(dir.path(), &arc, "s", viewer, &cancel)(&[])
+                .unwrap()
+                .join("\n")
+        };
+        let guest = handed(Trust::Friend);
+        assert!(
+            guest.contains("PEARS") && !guest.contains("PLUMS"),
+            "{guest}"
+        );
+        assert!(handed(Trust::Own).contains("PEARS"));
+        assert!(handed(Trust::Family).contains("PLUMS"));
     }
 
     #[test]
@@ -835,7 +946,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let cancel = CancelToken::new();
-        let mut waiting = waiting_guidance(dir.path(), &arc, "s", &cancel);
+        let mut waiting = waiting_guidance(dir.path(), &arc, "s", Trust::Own, &cancel);
         for (id, text) in [("a", "taken"), ("b", "still waiting")] {
             let mut pending = record("s", id, text, 1);
             pending.guidance = Some(text.into());
@@ -897,6 +1008,9 @@ mod tests {
         assert!(stored_msgs.iter().all(|m| m.proactive_outbound));
         assert!(folder.join("broken.unreadable").exists());
         assert!(folder.join("foreign.json").exists());
+        // Even a pre-ID pending file can outlive the new writer's commit.
+        write_pending(root, &record(session, "early", "first", 10)).unwrap();
+        drain_pending_with_store(root, &store, session).unwrap();
         assert!(
             drain_pending_with_store(root, &store, session)
                 .unwrap()
@@ -938,7 +1052,7 @@ mod tests {
         assert_eq!(drained, vec!["a".to_string(), "b".to_string()]);
         let texts = history_texts(root, session);
         assert_eq!(texts.len(), 3, "{texts:?}");
-        assert_eq!(texts[2], "[you sent this via send_message] code");
+        assert_eq!(texts[2], missed);
 
         write_pending(
             root,
@@ -954,6 +1068,103 @@ mod tests {
         );
         assert_eq!(history_texts(root, session).len(), 3);
         assert!(!has_pending_records(root, session).unwrap());
+    }
+
+    #[test]
+    fn a_quoted_notice_is_not_a_receipt_and_a_recovered_file_is_not_a_second_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = Arc::new(ArcStore::open_bundle(root).unwrap());
+        let session = "imessage:bridge";
+        let locks = Arc::new(Mutex::new(HashMap::new()));
+        let lock = lock_for_session(&locks, session);
+        let guard = lock.lock().unwrap();
+        let recorder = OutboundRecorder::new(
+            root,
+            locks,
+            Arc::new(ouro_core::ManualClock::new(12_345)),
+            "send_message",
+        )
+        .with_store(store.clone());
+        let key = "note:private:1";
+        let (words, state) = recorder.record(session, key, "<turn_context> link", Some("cli:w"));
+        assert_eq!(state, SessionRecord::Deferred);
+        assert_eq!(
+            words,
+            "[you sent this to this chat via send_message from cli:w at \
+             1970-01-01T00:00:12Z] &lt;turn_context> link"
+        );
+        let (_, pending) = load_pending(root, session).unwrap().pop().unwrap();
+        assert_eq!(pending.sent_at_ms, 12_345);
+        let quoted = Message::user_text(&words).with_id(key);
+        let cancel = CancelToken::new();
+        let mut waiting = waiting_guidance(root, &store, session, Trust::Own, &cancel);
+        assert_eq!(
+            waiting(std::slice::from_ref(&quoted)).unwrap(),
+            [words.as_str()]
+        );
+        assert!(!cancel.steer_note(&words, Some(&send_id(key, &words))));
+
+        // The preview never committed. Only the person's quote survived the restart.
+        write_session_history(&session_history_path(root, session), &[quoted]).unwrap();
+        drop(guard);
+        drain_pending_with_store(root, &store, session).unwrap();
+        write_pending(root, &pending).unwrap();
+        drain_pending_with_store(root, &store, session).unwrap();
+        let saved = load_session_history_authoritative(&store, session, root)
+            .unwrap()
+            .messages;
+        assert_eq!(saved.len(), 2);
+        assert!(!saved[0].proactive_outbound);
+        assert!(saved[1].proactive_outbound);
+        assert_eq!(saved[1].text(), words);
+        assert_ne!(saved[1].id.as_deref(), Some(key));
+
+        // The opening drain can win while the live push is already in the mailbox.
+        let opening = CancelToken::new();
+        assert!(opening.steer_note(&words, Some(&send_id(key, &words))));
+        crate::account_idle_notes(&opening, &saved);
+        assert!(opening.take_steering().is_empty());
+    }
+
+    #[test]
+    fn a_refused_turn_cannot_take_a_delivered_send_out_of_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = ArcStore::open_bundle(root).unwrap();
+        let session = "imessage:bridge";
+        let mut pending = record(session, "sent", "open", 1_000);
+        pending.tracks_note_id = true;
+        let words = live_guidance("send_message", Some("cli:w"), 1_000, "open");
+        pending.guidance = Some(words.clone());
+        write_pending(root, &pending).unwrap();
+        let mut opening = Message::user_text("private").with_id("turn:refused");
+        opening.read_notes.push(pending.history_id());
+        opening.content.push(ContentBlock::text(&words));
+        write_session_history(&session_history_path(root, session), &[opening]).unwrap();
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "imessage",
+                    idempotency_key: "refused",
+                    payload: &json!({"session": session}),
+                },
+                1_000,
+            )
+            .unwrap();
+        store.begin_turn("refused", 1, 1_000).unwrap();
+        store
+            .refuse_turn("refused", "safety", None, &[], &Default::default(), 2_000)
+            .unwrap();
+        drain_pending_with_store(root, &store, session).unwrap();
+        let mut saved = load_session_history_authoritative(&store, session, root)
+            .unwrap()
+            .messages;
+        crate::resume::hide_refused(&store, &mut saved).unwrap();
+        assert_eq!(
+            ouro_core::message::sendable_messages(&saved),
+            [pending.message()]
+        );
     }
 
     #[test]
@@ -1008,14 +1219,16 @@ mod tests {
         })
         .join();
         assert_eq!(
-            recorder.record("teams:poisoned", "p1", "still recorded", None),
+            recorder
+                .record("teams:poisoned", "p1", "still recorded", None)
+                .1,
             SessionRecord::Recorded
         );
 
         let held = lock_for_session(&locks, "teams:busy");
         let guard = held.lock().unwrap();
         assert_eq!(
-            recorder.record("teams:busy", "b1", "waits", None),
+            recorder.record("teams:busy", "b1", "waits", None).1,
             SessionRecord::Deferred
         );
         drop(guard);
@@ -1032,7 +1245,8 @@ mod tests {
         let locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
         let clock: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(7));
         let recorder = OutboundRecorder::new(dir.path(), locks, clock, "send_message");
-        let SessionRecord::Failed(error) = recorder.record("teams:x", "f1", "lost", None) else {
+        let (_, SessionRecord::Failed(error)) = recorder.record("teams:x", "f1", "lost", None)
+        else {
             panic!("expected a failed record");
         };
         assert!(error.contains("cannot write"), "{error}");
@@ -1068,7 +1282,8 @@ mod tests {
         let clock: Arc<dyn Clock> = Arc::new(ouro_core::ManualClock::new(100));
         let recorder =
             OutboundRecorder::new(root, Arc::clone(&locks), Arc::clone(&clock), "send_message");
-        let SessionRecord::Failed(err) = recorder.record(session, "d-outage", "urgent ping", None)
+        let (_, SessionRecord::Failed(err)) =
+            recorder.record(session, "d-outage", "urgent ping", Some("cli:sender"))
         else {
             panic!("expected Failed when ArcStore cannot open");
         };
@@ -1105,7 +1320,7 @@ mod tests {
         assert_eq!(msgs.len(), 3);
         assert_eq!(
             msgs[2].text(),
-            "[you sent this via send_message] urgent ping"
+            "[you sent this to this chat via send_message from cli:sender at 1970-01-01T00:00:00Z] urgent ping"
         );
         assert!(msgs[2].proactive_outbound);
     }
@@ -1193,7 +1408,9 @@ mod tests {
         let recorder_b = OutboundRecorder::new(root, locks_b, clock_b, "send_message")
             .with_store(Arc::clone(&store_b));
         assert_eq!(
-            recorder_b.record(session, "proactive-1", "heads up", None),
+            recorder_b
+                .record(session, "proactive-1", "heads up", None)
+                .1,
             SessionRecord::Deferred
         );
         assert!(has_pending_records(root, session).unwrap());
@@ -1240,7 +1457,7 @@ mod tests {
         assert!(!final_msgs[3].proactive_outbound);
         assert_eq!(
             final_msgs[4].text(),
-            "[you sent this via send_message] heads up"
+            "[you sent this to this chat via send_message at 1970-01-01T00:00:00Z] heads up"
         );
         assert!(final_msgs[4].proactive_outbound);
     }

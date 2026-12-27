@@ -926,7 +926,9 @@ impl DaemonTools {
             &person.id,
             &person.name,
             required_str(input, "time_zone")?,
-            input["source"].as_str().unwrap_or("agent"),
+            (input["source"].as_str().map(str::trim))
+                .filter(|source| !source.is_empty())
+                .unwrap_or("agent"),
             self.clock.now_ms(),
         )?;
         Ok(out.to_string())
@@ -1720,8 +1722,58 @@ impl DaemonTools {
         Ok(self.redactor.redact(&scrubbed.to_string()))
     }
 
+    fn friction_receipt(&self, mut result: Value) -> String {
+        if let Some(store) = &self.store
+            && let Some(fp) = result["fingerprint"].as_str()
+            && let Some(since) = result["open_since_ms"].as_u64()
+        {
+            match crate::proprioception::inner::fix::friction_repair(store, fp, since) {
+                Ok(Some(action)) => result["diagnosis"] = json!(action),
+                Ok(None) => {}
+                Err(_) => {
+                    result["diagnosis"] = json!(
+                        "Could not check for a prior diagnosis. Check habit_receipts before starting work."
+                    )
+                }
+            }
+        }
+        self.redactor.redact_value(&result).to_string()
+    }
+
     fn report_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         ctx.needs_friend("report_friction")?;
+        let whole = ctx.trust == Trust::Family
+            && ctx.subagent_depth == 0
+            && !ctx.session_id.trim().is_empty()
+            && self
+                .steering
+                .as_ref()
+                .is_some_and(|s| s.whole(&ctx.session_id));
+        let machine = self
+            .store
+            .as_ref()
+            .filter(|_| whole)
+            .and_then(|s| s.machine());
+        let now = self.clock.now_ms();
+        if input.get("check").is_some() || input.get("accept").is_some() {
+            let machine = machine.ok_or("Check or accept on the original machine in a top-level session where only Family reads the now board.")?;
+            if !input.as_object().is_some_and(|args| args.len() == 1) {
+                return Err(
+                    "Send only `check` or `accept` with the offer id, separate from a new report."
+                        .into(),
+                );
+            }
+            let taking = input.get("accept").is_some();
+            let id = required_str(input, if taking { "accept" } else { "check" })?;
+            let result = crate::nerves::friction::respond(
+                &self.bundle_root,
+                &machine,
+                id,
+                taking.then_some(ctx.session_id.as_str()),
+                now,
+            )?;
+            return Ok(self.friction_receipt(result));
+        }
         let text = |key: &str| {
             input
                 .get(key)
@@ -1740,16 +1792,27 @@ impl DaemonTools {
             symptom: self
                 .redactor
                 .redact(text("symptom").ok_or("`symptom` (non-empty string) is required")?),
-            fingerprint: input
-                .get("fingerprint")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            fingerprint: text("fingerprint").map(|s| self.redactor.redact(s)),
             evidence: text("evidence").map(|s| self.redactor.redact(s)),
             suggested_fix: text("suggested_fix").map(|s| self.redactor.redact(s)),
+            board: machine.map(|machine| crate::nerves::friction::BoardOffer {
+                machine,
+                title: match text("board_title") {
+                    Some(title) => ouro_mind::now::gist(&self.redactor.redact(title)),
+                    None => match component.split(':').next() {
+                        Some("tool") => "Tool problem",
+                        Some("mcp") => "MCP problem",
+                        Some("sense") => "Sense problem",
+                        Some("skill") => "Skill problem",
+                        Some("env") => "Environment problem",
+                        _ => "Reported problem",
+                    }
+                    .into(),
+                },
+            }),
         };
-        let now = self.clock.now_ms();
         crate::nerves::friction::record(&self.bundle_root, report, &ctx.session_id, now)
-            .map(|v| v.to_string())
+            .map(|v| self.friction_receipt(v))
     }
 
     fn resolve_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -1934,11 +1997,13 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "report_friction",
-                "Record a friction report under `desk/_friction/` when a tool, sense, MCP server, skill or sandbox gets in the way. A report with the same fingerprint adds an occurrence, keeps the higher severity, merges evidence and reopens a closed record. Close it with resolve_friction.",
+                "Report a problem with component, severity and symptom. Repeats count once more or reopen the same record. A top-level Family-only session also offers it on this machine's private now board. The receipt says who accepted, if anyone. Send just `check` with the offer id to find existing work, or just `accept` with that id to take it yourself. Close with resolve_friction.",
                 json!({
                     "type": "object",
-                    "required": ["component", "severity", "symptom"],
                     "properties": {
+                        "check": {"type": "string", "description": "Offer id from the now board or receipt. Returns the local file and ownership without adding an occurrence."},
+                        "accept": {"type": "string", "description": "Offer id you are taking responsibility for in this session. Does not replace another worker."},
+                        "board_title": {"type": "string", "description": "Optional short, non-private name to show on the Family board. Otherwise only the type of problem is shown."},
                         "component": {"type": "string", "description": "Affected subsystem or tool (for example `tool:shell`, `mcp:browser`, `sense:teams`, `skill:triage`, or `env:sandbox`)."},
                         "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"], "description": "Operational impact level of the defect."},
                         "symptom": {"type": "string", "description": "Concrete, observable failure or unexpected behavior."},
@@ -1951,7 +2016,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "resolve_friction",
-                "Close friction records in `desk/_friction/` so the queue stays honest. Accepts the records' fingerprints, a status (`resolved` when it is fixed or no longer happens, `drained` when tracked work such as an issue, pull request or task now owns it), and a resolution naming the fix or linking the tracked work. Returns what it closed, any fingerprints it couldn't find, and the open backlog that remains; requires Friend or Family trust. Close records that share a root cause in one call; a record reported again later reopens on its own.",
+                "Close friction records in `desk/_friction/` so the queue stays honest. Accepts the records' fingerprints, a status (`resolved` when it is fixed or no longer happens, `drained` when handed to tracked work), and a resolution naming the fix or linking the tracked work. An issue or queued message is not a worker's acceptance. Returns what it closed, any fingerprints it couldn't find, and the open backlog that remains; requires Friend or Family trust. Close records that share a root cause in one call; a record reported again later reopens on its own.",
                 json!({
                     "type": "object",
                     "required": ["fingerprints", "status", "resolution"],
@@ -2484,7 +2549,8 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
         .unwrap_or(conversation_id);
     let in_reply_to = match &input["in_reply_to"] {
         Value::Null => None,
-        Value::String(id) if !id.trim().is_empty() => Some(id.trim()),
+        // Some models fill every field, so a blank one names no message.
+        Value::String(id) => Some(id.trim()).filter(|id| !id.is_empty()),
         _ => {
             return Err(
                 "`in_reply_to` must be a message id from that conversation (`message_id` in \
@@ -2738,11 +2804,7 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.redactor),
     );
     let skill_tools = SkillTools::new(spec.skills);
-    let place = Place {
-        root: spec.workspace_root.into(),
-        bundle: spec.bundle_root.into(),
-        store: Some(spec.store),
-    };
+    let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
     let shell = ShellTools::new(

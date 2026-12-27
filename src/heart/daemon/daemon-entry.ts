@@ -781,8 +781,19 @@ function setProviderFailed(agent: string, reason: string, fix: string | undefine
   else degradedComponents.push({ component, reason: fullReason, since: new Date().toISOString() })
 }
 
+// Turns work on the backup, so this is its own component: `provider:` fails the container's healthcheck.
+function setOnBackup(agent: string, reason: string, fix: string | undefined, backup: { provider: string; model: string }): void {
+  const since = degradedComponents.find((entry) => entry.component === `backup:${agent}`)?.since ?? new Date().toISOString()
+  clearVaultDegraded(agent)
+  degradedComponents.push({
+    component: `backup:${agent}`,
+    reason: `${reason}. Answering on the backup, ${backup.provider} / ${backup.model}, and trying the main provider again every hour. Fix: ${fix ?? "run 'ouro doctor'"}`,
+    since,
+  })
+}
+
 function clearVaultDegraded(agent: string): void {
-  for (const component of [`vault:${agent}`, `provider:${agent}`]) {
+  for (const component of [`vault:${agent}`, `provider:${agent}`, `backup:${agent}`]) {
     const index = degradedComponents.findIndex((entry) => entry.component === component)
     if (index >= 0) degradedComponents.splice(index, 1)
   }
@@ -797,7 +808,7 @@ async function checkProviderRuntime(agent: string): Promise<ConfigCheckResult> {
     // daemon then knows, and its bootstrap spares each worker and sense a vault CLI run.
     await refreshMachineRuntimeCredentialConfig(agent, daemonMachineId, { preserveCachedOnFailure: true })
     // The ping runs in a child process, so the provider SDK it loads doesn't stay in the daemon.
-    return await checkAgentConfigWithProviderHealth(agent, getAgentBundlesRoot(), { pingProvider: pingProviderInChild })
+    return await checkAgentConfigWithProviderHealth(agent, getAgentBundlesRoot(), { pingProvider: pingProviderInChild, tryBackups: true })
   } catch {
     emitNervesEvent({
       level: "warn",
@@ -816,6 +827,7 @@ async function prepareProviderRuntime(): Promise<void> {
     onDegraded: setVaultDegraded,
     onRecovered: clearVaultDegraded,
     onProviderFailed: setProviderFailed,
+    onBackup: setOnBackup,
   })
   if (failures.length > 0) {
     throw createProviderReadinessPreparationFailure(failures)
