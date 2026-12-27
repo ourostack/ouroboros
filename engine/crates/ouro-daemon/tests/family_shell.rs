@@ -146,7 +146,7 @@ fn a_family_turn_creates_a_keychain_item_and_a_friend_turn_cannot() {
 }
 
 /// Electron and other apps abort when macOS won't register them. This registers one that shows
-/// nothing, and macOS answers -1 for one it left out.
+/// nothing, and macOS answers -1 when it won't. A guest's shell may not start it at all.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_family_turn_starts_apps_and_a_friend_turn_cannot() {

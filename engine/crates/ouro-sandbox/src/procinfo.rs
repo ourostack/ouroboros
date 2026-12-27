@@ -259,16 +259,33 @@ pub(crate) fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
     Err(std::io::Error::last_os_error())
 }
 
-/// Sends `signal` to the process group `pid` leads. A group with nothing left to signal is fine.
+/// Sends `signal` to the process group made for `pid`, and to `pid` itself, which may have moved to
+/// another group. Having nothing left to signal is fine.
 #[cfg(unix)]
 pub(crate) fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
     let Ok(pid @ 2..) = i32::try_from(pid) else {
         return Err(std::io::ErrorKind::InvalidInput.into());
     };
-    // SAFETY: `kill` takes plain integers and no pointers; a negative pid signals the process
-    // group, and pid <= 1 is excluded above so this can never signal every process.
+    let group = send(-pid, signal);
+    // Twice would tell a command that is cleaning up to hurry; twice is harmless when it kills.
+    // SAFETY: `getpgid` takes and returns plain integers.
     #[allow(unsafe_code)]
-    if unsafe { libc::kill(-pid, signal) } == 0 {
+    let moved = unsafe { libc::getpgid(pid) } != pid;
+    let itself = if moved || signal == libc::SIGKILL {
+        send(pid, signal)
+    } else {
+        Ok(())
+    };
+    group.and(itself)
+}
+
+/// Signals the process `to`, or the group `-to` when it is negative.
+#[cfg(unix)]
+fn send(to: i32, signal: i32) -> std::io::Result<()> {
+    // SAFETY: `kill` takes plain integers and no pointers, and the one caller passes neither 0,
+    // 1 nor -1, so this can never signal every process.
+    #[allow(unsafe_code)]
+    if unsafe { libc::kill(to, signal) } == 0 {
         return Ok(());
     }
     let e = std::io::Error::last_os_error();
@@ -276,7 +293,7 @@ pub(crate) fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
         Some(libc::ESRCH) => Ok(()),
         // macOS also says this of a group whose processes have all ended but aren't reaped.
         #[cfg(target_os = "macos")]
-        Some(libc::EPERM) if !group_runs(pid) => Ok(()),
+        Some(libc::EPERM) if to < 0 && !group_runs(-to) => Ok(()),
         _ => Err(e),
     }
 }

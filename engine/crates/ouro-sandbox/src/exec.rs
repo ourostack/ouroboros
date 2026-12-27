@@ -302,6 +302,41 @@ mod tests {
         run(launch, false, &limits, turn, None).unwrap()
     }
 
+    /// Whether `pid` ends soon: its output closes a moment before it is gone.
+    fn ends(pid: &str) -> bool {
+        let pid = pid.trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !crate::is_alive(pid)
+    }
+
+    /// A command can join another group of its session, which stopping its own group misses.
+    #[test]
+    fn a_command_that_moved_to_another_group_is_still_stopped() {
+        // SAFETY: `getpgrp` takes nothing and returns a plain integer.
+        #[allow(unsafe_code)]
+        let group = unsafe { libc::getpgrp() };
+        let script = format!("$|=1; setpgrp(0, {group}) or die $!; print $$; sleep 20");
+        let mut command = Command::new("/usr/bin/perl");
+        command.args(["-e", &script]);
+        let launch = Launch {
+            command,
+            backend: BackendKind::Unsandboxed,
+            container: None,
+        };
+        let limits = Limits {
+            timeout_ms: 2_000,
+            ..Limits::default()
+        };
+        let start = Instant::now();
+        let out = run(launch, false, &limits, &CancelToken::new(), None).unwrap();
+        assert!(out.timed_out, "{out:?}");
+        assert!(start.elapsed() < Duration::from_secs(15), "{out:?}");
+        assert!(ends(&out.stdout), "{out:?}");
+    }
+
     #[test]
     fn cancelling_a_session_lets_its_worker_clean_up_and_leaves_a_sibling_alone() {
         // This unrelated child of the test runner exits on EOF, even if the test fails.
@@ -329,10 +364,7 @@ mod tests {
         assert!(out.cancelled, "{out:?}");
         let mut lines = out.stdout.lines();
         for pid in lines.next().unwrap().split_whitespace() {
-            assert!(
-                !crate::is_alive(pid.parse().unwrap()),
-                "{pid} survived: {out:?}"
-            );
+            assert!(ends(pid), "{pid} survived: {out:?}");
         }
         assert_eq!(lines.next(), Some("cleaned"), "{out:?}");
     }
@@ -347,7 +379,7 @@ mod tests {
         let out = worker(script, &CancelToken::new(), 10_000);
         assert_eq!(out.exit_code, Some(3), "{out:?}");
         assert!(out.stderr.lines().any(|l| l == "cleaned"), "{out:?}");
-        assert!(!crate::is_alive(out.stdout.trim().parse().unwrap()));
+        assert!(ends(&out.stdout), "{out:?}");
     }
 
     #[test]
@@ -356,10 +388,10 @@ mod tests {
         let out = worker(
             "trap '' TERM; echo $$; exec sleep 8",
             &CancelToken::new(),
-            500,
+            2_000,
         );
         assert!(out.timed_out, "{out:?}");
-        assert!(start.elapsed() < Duration::from_secs(5));
-        assert!(!crate::is_alive(out.stdout.trim().parse().unwrap()));
+        assert!(start.elapsed() < Duration::from_secs(7));
+        assert!(ends(&out.stdout), "{out:?}");
     }
 }
