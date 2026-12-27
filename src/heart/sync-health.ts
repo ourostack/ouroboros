@@ -105,8 +105,13 @@ export function parseBundleSyncSkippedFiles(value: unknown): BundleSyncSkippedFi
   })
 }
 
+/** Keep the original fields, including the repair ref, when updating only the push state. */
+export function readPendingSyncRecord(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): Record<string, unknown> | null {
+  return asRecord(readJson(path.join(agentRoot, "state", "pending-sync.json"), deps.readFileSync ?? fs.readFileSync))
+}
+
 export function readBundleSyncFailure(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): BundleSyncFailure | null {
-  return parseBundleSyncFailure(readJson(path.join(agentRoot, "state", "pending-sync.json"), deps.readFileSync ?? fs.readFileSync))
+  return parseBundleSyncFailure(readPendingSyncRecord(agentRoot, deps))
 }
 
 export function readBundleSyncHealth(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): BundleSyncHealth {
@@ -205,10 +210,11 @@ export function pushStreak(failure: BundleSyncFailure | null): PushStreak | unde
   }
 }
 
-export function pushReason(push: PushStreak): string {
+export function pushReason(push: PushStreak, showsPushError = true): string {
   if (push.cause !== "unknown") return PUSH_REASONS[push.cause]
   const code = push.exitCode === undefined ? "" : ` (exit code ${push.exitCode})`
-  return `${PUSH_REASONS.unknown}${code}. While it is pending, ouro status shows the first line.`
+  const hint = showsPushError ? " While it is pending, ouro status shows the first line." : ""
+  return `${PUSH_REASONS.unknown}${code}.${hint}`
 }
 
 /** Advisory files live below the private inbox, never among the work files that trigger a heartbeat. */
