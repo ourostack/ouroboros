@@ -22,6 +22,7 @@ import {
   type SyncOwnerNotice,
   type SyncResult,
 } from "../../heart/sync"
+import { readBundleSyncHealth } from "../../heart/sync-health"
 import { tryAcquireSyncLockSync, type SyncLockHandle } from "../../heart/sync-lock"
 
 // Real git throughout. The scenarios the M1c brief names live in
@@ -592,25 +593,39 @@ describe("owner notices", () => {
 })
 
 describe("fix round 1", () => {
-  // #3660 (2026-12-25): local timings put most of the cost in staging and unstaging
-  // 50 MiB on pull two. Allow twice the 7.45 s CI run for this case alone.
-  it("a global merge.autoStash=true has no effect", { timeout: 15_000 }, async () => {
+  // #3660 (2026-12-25): allow twice the 7.45 s CI run for this two-pull case alone.
+  it("a global merge.autoStash=true has no effect", { timeout: 15_000 }, async ({ onTestFailed }) => {
+    const started = Date.now()
+    onTestFailed(() => {
+      const timeline = events.filter(({ event }) => event.startsWith("heart.sync_"))
+        .map(({ event, ts }) => `${event} at ${Date.parse(ts) - started}ms`)
+      process.stderr.write(`autoStash sync events since test start: ${timeline.join(", ") || "none"}\n`)
+    })
+
     const { bundle, owner } = bundleWithRemote()
     ownerPush(owner, "big.jsonl", "{}\n")
     expect(await preTurnPull(bundle, CONFIG)).toEqual({ ok: true })
+    expect(git(bundle, ["show", "HEAD:big.jsonl"])).toBe("{}")
+
     ownerPush(owner, "big.jsonl", "{\"owner\":1}\n")
     sparse(bundle, "big.jsonl", SYNC_FILE_SIZE_LIMIT_BYTES + 1)
+    // Still stage the full blob. On filesystems that track the executable bit,
+    // Git can spot the dirty path by mode instead of rehashing it on each refresh.
+    const file = path.join(bundle, "big.jsonl")
+    fs.chmodSync(file, 0o700)
     const global = path.join(root, "global.gitconfig")
     fs.writeFileSync(global, `[user]\n\tname = T\n\temail = t@example.invalid\n[merge]\n\tautoStash = true\n`)
     process.env.GIT_CONFIG_GLOBAL = global
+    expect(git(bundle, ["config", "--bool", "merge.autoStash"])).toBe("true")
 
     const result = await preTurnPull(bundle, CONFIG)
     expect(result.ok).toBe(false)
     expect(result.error).toContain("would be overwritten")
     expect(pending(bundle)).toMatchObject({ error: result.error })
+    expect(readBundleSyncHealth(bundle).skippedFiles).toEqual([{ path: "big.jsonl", bytes: SYNC_FILE_SIZE_LIMIT_BYTES + 1 }])
     expect(git(bundle, ["stash", "list"])).toBe("")
     expect(fs.existsSync(path.join(bundle, ".git", "MERGE_AUTOSTASH"))).toBe(false)
-    expect(fs.statSync(path.join(bundle, "big.jsonl")).size).toBe(SYNC_FILE_SIZE_LIMIT_BYTES + 1)
+    expect(fs.statSync(file).size).toBe(SYNC_FILE_SIZE_LIMIT_BYTES + 1)
   })
 
   it("repository hooks do not run during sync", () => {
