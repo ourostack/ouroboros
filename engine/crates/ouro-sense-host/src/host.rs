@@ -1765,6 +1765,38 @@ impl Host {
         spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
     }
 
+    /// Old AHP follow-ups kept the chat and item but not whether it was a turn or a
+    /// pending message. If both carried this file, the first in the queue claimed it.
+    fn legacy_ahp_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
+        let p = &job.params;
+        let Some(item) = p.transport_meta["ahp"]["item_id"].as_str() else {
+            return Ok(false);
+        };
+        let chat = &p.conversation_id;
+        let prefix = format!("{}:{}", job.sense_id, p.transport);
+        let sql = "SELECT json_quote(original.idempotency_key) FROM inbound_journal AS late \
+             JOIN inbound_journal AS original ON original.seq < late.seq \
+             WHERE late.idempotency_key = ?1 \
+             AND json_extract(late.payload, '$.params.conversation_id') = ?2 \
+             AND json_extract(late.payload, '$.params.transport_meta.ahp.item_id') = ?3 \
+             AND original.idempotency_key IN (?4, ?5) \
+             AND EXISTS (SELECT 1 FROM json_each(original.payload, '$.params.attachments') AS file \
+                         WHERE json_extract(file.value, '$.handle') = ?6) \
+             ORDER BY original.seq LIMIT 1";
+        let original = self.inner.store.find_payload(
+            sql,
+            &[
+                &format!("{prefix}:heard:{}", att.handle),
+                chat,
+                item,
+                &format!("{prefix}:ahp:{chat}:{item}"),
+                &format!("{prefix}:ahp:{chat}:pending:{item}"),
+                &att.handle,
+            ],
+        )?;
+        Ok(original.as_ref().and_then(Value::as_str) == Some(job.key.as_str()))
+    }
+
     /// While what opens a file is still being set up, its message goes ahead without what is in
     /// it. That follows as an inbound of its own, journaled so that a restart loses nothing.
     /// The line that says so.
@@ -1772,32 +1804,34 @@ impl Host {
         if job.is_late_file() {
             return None;
         }
-        let row = |key: &str| format!("{}:{}:{key}", job.sense_id, job.params.transport);
+        let video = m.mime.starts_with("video/");
+        let what = if video { "video" } else { "voice note" };
         let mut key = format!("heard:{}", att.handle);
         if job.params.transport == "ahp" && spoken(&m.mime).is_some() {
-            // AHP reuses the handle for identical bytes. An older file-only row belongs to
-            // the chat and item that sent it, even if the delivery sequence changed.
-            let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1 \
-                 AND json_extract(payload, '$.params.conversation_id') = ?2 \
-                 AND json_extract(payload, '$.params.transport_meta.ahp.item_id') = ?3";
-            let item = job.params.transport_meta["ahp"]["item_id"].as_str();
-            let legacy = item.is_some_and(|id| {
-                self.recall_payload(sql, &[&row(&key), &job.params.conversation_id, id])
-                    .is_some()
-            });
-            if !legacy {
-                key = format!("heard:{}:{}", job.params.idempotency_key, att.handle);
+            // AHP reuses the same handle for identical bytes in different messages.
+            match self.legacy_ahp_follow_up(job, att) {
+                Ok(true) => {}
+                Ok(false) => key = format!("heard:{}:{}", job.params.idempotency_key, att.handle),
+                Err(e) => {
+                    self.emit(
+                        "media_follow_up_failed",
+                        Level::Warn,
+                        &[("error", json!(e.to_string()))],
+                    );
+                    return Some(format!(
+                        "[{what}: not opened, could not check the earlier follow-up]"
+                    ));
+                }
             }
         }
         let follows = || {
+            let row = format!("{}:{}:{key}", job.sense_id, job.params.transport);
             let sql = "SELECT payload FROM inbound_journal WHERE idempotency_key = ?1";
-            self.recall_payload(sql, &[&row(&key)]).is_some()
+            self.recall_payload(sql, &[&row]).is_some()
         };
         if !self.no_ffmpeg_yet(m) && !self.no_ear_yet(m) && !follows() {
             return None;
         }
-        let video = m.mime.starts_with("video/");
-        let what = if video { "video" } else { "voice note" };
         let mut p = job.params.clone();
         p.idempotency_key = key;
         p.content_blocks = vec![ContentBlock::Text {
