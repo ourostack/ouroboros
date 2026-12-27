@@ -5906,6 +5906,7 @@ fn drive(
         let mut req_messages = history.clone();
         for message in &mut req_messages {
             message.read_notes.clear();
+            message.pending_trim = None;
             message.wait = None;
         }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's

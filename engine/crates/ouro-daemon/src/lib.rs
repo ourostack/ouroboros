@@ -55,7 +55,7 @@ use ouro_arc::{
     import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::Hooks;
-use ouro_core::message::media_note;
+use ouro_core::message::{PendingTrim, media_note};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
@@ -6618,6 +6618,15 @@ impl Daemon {
         );
         // Trimming only drops messages from before the turn's own.
         let mine = own - trim.messages_dropped;
+        if let Some(pending) = history[mine..]
+            .iter_mut()
+            .rfind(|m| resume::turn_key(m) == Some(key))
+            .and_then(|opening| opening.pending_trim.take())
+        {
+            looped.state().notice = Some(TrimNotice {
+                times: pending.times.filter(|_| req.trust >= pending.trust),
+            });
+        }
         if trim.trimmed() {
             looped
                 .state()
@@ -6630,7 +6639,18 @@ impl Daemon {
         note_ran(&history);
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
-            if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
+            let mut saved = stored(looped.saved(history));
+            // Guidance can checkpoint the cut before the first model call. Only that saved
+            // copy needs a receipt: a checkpoint after output replaces it with the plain turn.
+            if let Some(notice) = &looped.state().notice
+                && let Some(opening) = saved.iter_mut().rfind(|m| resume::turn_key(m) == Some(key))
+            {
+                opening.pending_trim = Some(PendingTrim {
+                    times: notice.times,
+                    trust: req.trust,
+                });
+            }
+            if self.checkpoint_history(&req.session, &saved, &history_gen) {
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
