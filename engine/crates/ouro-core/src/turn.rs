@@ -187,7 +187,15 @@ pub const STEP_END: &str = "\u{1e}";
 
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
-type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
+type News<'a> = &'a mut dyn FnMut(&[Message], &mut NewsStep) -> Result<Vec<String>, String>;
+
+/// What is arriving with this step, not what is still queued for the next one.
+pub struct NewsStep {
+    pub guided: bool,
+    pub tool_result: bool,
+    /// Advance only when showing a reading. It is committed with the news.
+    pub clock: Option<crate::TurnClock>,
+}
 
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
@@ -5773,6 +5781,7 @@ fn deliver_steering(
     history: &mut Vec<Message>,
     dctx: &mut DriveContext<'_, '_, '_>,
     wait: &mut Option<Wait>,
+    tool_result: bool,
 ) -> Result<(), TurnError> {
     let (count, read_before, blocks) = deps.cancel.preview_guidance();
     let mut waits = *wait;
@@ -5790,11 +5799,18 @@ fn deliver_steering(
     let before = history.len();
     let tail = history.last().map_or(0, |m| m.content.len());
     let waited = history.last().and_then(|m| m.wait);
+    let mut step = NewsStep {
+        guided: !blocks.is_empty(),
+        tool_result,
+        clock: history
+            .get(dctx.turn_start)
+            .and_then(|m| m.turn_clock.clone()),
+    };
     push_user_blocks(history, blocks);
-    let mut prior_ids = None;
+    let mut prior = None;
     let result = (|| {
         let news = match dctx.observer.news.as_deref_mut() {
-            Some(news) => news(history).map_err(TurnError::HistoryPersist)?,
+            Some(news) => news(history, &mut step).map_err(TurnError::HistoryPersist)?,
             None => Vec::new(),
         };
         if count == 0 && news.is_empty() {
@@ -5802,9 +5818,9 @@ fn deliver_steering(
         }
         push_user_blocks(history, news.into_iter().map(ContentBlock::text).collect());
         if let Some(opening) = history.get_mut(dctx.turn_start) {
-            prior_ids = Some(std::mem::replace(
-                &mut opening.read_notes,
-                deps.cancel.step_note_ids(count),
+            prior = Some((
+                std::mem::replace(&mut opening.read_notes, deps.cancel.step_note_ids(count)),
+                std::mem::replace(&mut opening.turn_clock, step.clock),
             ));
         }
         if let Some(last) = history.last_mut() {
@@ -5819,8 +5835,9 @@ fn deliver_steering(
     })();
     if let Err(error) = result {
         deps.cancel.finish_guidance(count, read_before, false);
-        if let Some(ids) = prior_ids {
+        if let Some((ids, clock)) = prior {
             history[dctx.turn_start].read_notes = ids;
+            history[dctx.turn_start].turn_clock = clock;
         }
         history.truncate(before);
         if let Some(last) = history.last_mut() {
@@ -5860,6 +5877,7 @@ fn drive(
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
+    let mut sent_len = 0;
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
@@ -5899,13 +5917,18 @@ fn drive(
         }
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
-        deliver_steering(deps, cfg, history, dctx, &mut wait)?;
+        // Retrying a blank reply sends the same history, not a new tool result.
+        let tool_result =
+            history.len() > sent_len && history.last().is_some_and(is_tool_result_message);
+        deliver_steering(deps, cfg, history, dctx, &mut wait, tool_result)?;
+        sent_len = history.len();
         // The reply this step goes on with, when the output token limit cut it.
         let so_far = mid_reply(history).0;
         let continuing = so_far.is_some();
         let mut req_messages = history.clone();
         for message in &mut req_messages {
             message.read_notes.clear();
+            message.turn_clock = None;
             message.wait = None;
         }
         // A provider needs all of the running turn's thinking to go on with it. An earlier turn's
