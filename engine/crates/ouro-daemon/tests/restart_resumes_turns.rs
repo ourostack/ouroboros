@@ -760,6 +760,14 @@ fn a_chat_turn_that_goes_on_counts_the_wait_from_the_message_not_answered_yet() 
     host.shutdown();
 }
 
+/// The finished lines of a file another process is adding to: its last one can be half written.
+fn finished_lines(path: &Path) -> Vec<String> {
+    let text = std::fs::read(path).unwrap_or_default();
+    let end = text.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
+    let text = std::str::from_utf8(&text[..end]).unwrap();
+    text.lines().map(str::to_string).collect()
+}
+
 /// The friends server of a test's bundle: keeps the events it is told of in a file beside it.
 struct Listener;
 
@@ -777,10 +785,8 @@ impl ServerBackend for Listener {
         if name == "perceive" {
             // As friends counts it: what people said since the agent last did, in order of time.
             // An event without one has the time it was heard.
-            let heard = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
-            let events = heard
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap());
+            let heard = finished_lines(Path::new("heard.jsonl"));
+            let events = heard.iter().map(|line| serde_json::from_str(line).unwrap());
             let mut events: Vec<Value> = events.collect();
             let time = |event: &Value| {
                 let at = event["at"].as_str().or(event["heard"].as_str());
@@ -839,8 +845,8 @@ fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> {
     std::fs::write(&path, agent.to_string()).unwrap();
     let heard = root.join("heard.jsonl");
     move || {
-        let heard = std::fs::read_to_string(&heard).unwrap_or_default();
-        let heard = heard.lines().map(|line| {
+        let heard = finished_lines(&heard);
+        let heard = heard.iter().map(|line| {
             let event: Value = serde_json::from_str(line).unwrap();
             let part = |name: &str| event[name].as_str().unwrap_or_default().to_string();
             (part("from"), part("messageId"), part("text"))
