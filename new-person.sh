@@ -15,8 +15,8 @@ echo "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unset}"
 
 step "1. Download and unpack $tag"
 cd "$(mktemp -d)" || exit 1
-file="ouro-v2-${tag#v2-}-x86_64-unknown-linux-gnu.tar.gz"
-curl -fsSLO "https://github.com/ourostack/ouroboros/releases/download/$tag/$file" || curl -fsSLO "https://github.com/ourostack/ouroboros/releases/download/$tag/ouro-v2-x86_64-unknown-linux-gnu.tar.gz"
+file="ouro-v2-$tag-x86_64-unknown-linux-gnu.tar.gz"
+curl -fsSLO "https://github.com/ourostack/ouroboros/releases/download/$tag/$file" || exit 1
 ls -l; tar xzf ./*.tar.gz; cd ./*/ || exit 1
 
 step "2. ouro-v2 update --install-dir ~/.local/bin"
