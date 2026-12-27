@@ -282,8 +282,9 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          # The build records where its commit sits on main. Fetch the graph, not old file contents.
-          fetch-depth: 0
+          # A release records that its commit is on main. Fetch the graph, not old file contents.
+          # A branch build leaves that unknown, or the lived-in gate's doctor calls it red.
+          fetch-depth: ${{ needs.resolve-version.outputs.publish == 'true' && '0' || '1' }}
           filter: blob:none
 
       - name: Setup Python
