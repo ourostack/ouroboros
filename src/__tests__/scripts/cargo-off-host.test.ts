@@ -151,7 +151,10 @@ case "$*" in
     record status
     read -r status attempt < "${base}/answers"
     if [ -n "$status" ]; then sed -i.bak 1d "${base}/answers"; fi
-    if [[ "$status" == gh:* ]]; then
+    if [[ "$status" == HTTP/* ]]; then
+      printf '%s %s\\r\\n\\r\\n' "$status" "$attempt"
+      exit 1
+    elif [[ "$status" == gh:* ]]; then
       echo "$status $attempt" >&2
       exit 1
     fi
@@ -649,12 +652,16 @@ setTimeout(() => process.exit(1), ${watchdogMs})
     expect(trace().slice(-2)).toEqual(["jobs 30 unbounded", "log 30 unbounded"])
   })
 
-  it("waits for a run GitHub doesn't show yet, and gives up on one that is gone", () => {
-    const missing = "gh: Not Found (HTTP 404)"
-    expect(setUp({ answers: [missing, "queued"] }).cargo(["test"]).status).toBe(0)
-    const gone = setUp({ answers: ["queued", missing] }).cargo(["test"])
-    expect(gone.status).toBe(1)
-    expect(gone.stderr).toContain("can't follow")
+  it("waits for a run GitHub doesn't show yet", () => {
+    expect(setUp({ answers: ["gh: Not Found (HTTP 404)", "queued"] }).cargo(["test"]).status).toBe(0)
+  })
+
+  it.each(["401 Unauthorized", "404 Not Found"])("stops when an attempt returns HTTP %s", (error) => {
+    const { cargo, calls } = setUp({ answers: ["queued", `HTTP/2.0 ${error}`] })
+    const run = cargo(["test"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain(`can't follow https://github.com/acme/widgets/actions/runs/7: HTTP ${error.slice(0, 3)}`)
+    expect(calls()).toEqual(["dispatch", "cancel repos/acme/widgets/actions/runs/7/cancel"])
   })
 
   it.each(["refuses colours", "is older"])("reads the runner's output with a gh that %s", (ghLogs) => {
