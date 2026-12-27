@@ -198,11 +198,7 @@ pub(super) fn report_with(
     }
     let mut copies =
         ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms());
-    // Its last note outlives a daemon that died.
-    let here = copies.as_array_mut().into_iter().flatten();
-    for c in here.filter(|c| c["here"] == true && status.is_none()) {
-        c["alive"] = json!(false);
-    }
+    check_here(&mut copies, status.as_ref());
     if !copies_line(&copies).ok {
         data["ok"] = json!(false);
     }
@@ -1262,12 +1258,42 @@ fn waiting_line(waiting: &Value) -> Option<Line> {
     })
 }
 
+/// A local death, pause or disconnect can be newer than the last published note.
+/// Live status can rule out a copy, not vouch for what it hasn't told its peers.
+fn check_here(copies: &mut Value, status: Option<&Value>) {
+    let here = copies.as_array_mut().into_iter().flatten();
+    for c in here.filter(|c| c["here"] == true) {
+        let Some(status) = status else {
+            c["alive"] = json!(false);
+            continue;
+        };
+        if status["paused"] == true || status["senses"]["paused"] == true {
+            c["paused"] = json!(true);
+        }
+        if let Some(senses) = status["senses"]["senses"].as_array()
+            && let Some(ready) = c["people_senses"].as_array_mut()
+        {
+            ready.retain(|id| {
+                senses.iter().any(|s| {
+                    s["id"] == *id
+                        && s["enabled"] == true
+                        && s["connected"] == true
+                        && s["paused"] == false
+                        && !matches!(
+                            s["health"]["status"].as_str(),
+                            Some("error" | "needs_config")
+                        )
+                })
+            });
+        }
+    }
+}
+
 /// The `copies` line: when each copy of the agent was last heard from and last started a turn,
 /// and whether the agent outlives the loss of a machine ([`ouro_daemon::heart::copies::health`]).
-/// A silent copy is no fault while two others are alive on two machines, since they do its work.
-/// It is red when fewer than two copies are alive (sync off counts as one), when nothing shows
-/// the live ones run on two machines, or when this one can't tell the others what it does.
+/// A silent copy is no fault while two others can answer people on separate machines.
 fn copies_line(copies: &Value) -> Line {
+    use of::Readiness;
     use ouro_daemon::heart::copies as of;
     let empty = Vec::new();
     let ago = |s: &Value| {
@@ -1281,21 +1307,58 @@ fn copies_line(copies: &Value) -> Line {
     };
     let known = copies.as_array().unwrap_or(&empty);
     let mut says: Vec<String> = Vec::new();
+    let mut repairs = Vec::new();
+    let mut choice = false;
     for c in known {
         let (here, seen) = (c["here"] == true, ago(&c["seen_s_ago"]));
+        let name = text(&c["name"]);
         let state = if c["unreadable"] == true {
             format!("wrote {seen}, and this copy can't read it")
         } else if c["alive"] == true {
-            let acted = c["acted_s_ago"].is_u64().then(|| ago(&c["acted_s_ago"]));
-            acted.map_or("alive, no turn yet today".into(), |a| {
-                format!("alive, last turn {a}")
-            })
+            match of::readiness(c) {
+                Readiness::Ready => {
+                    let acted = c["acted_s_ago"].is_u64().then(|| ago(&c["acted_s_ago"]));
+                    acted.map_or("alive, no turn yet today".into(), |a| {
+                        format!("alive, last turn {a}")
+                    })
+                }
+                Readiness::Paused => {
+                    choice = true;
+                    repairs.push(format!(
+                        "on {name}, run `ouro-v2 senses --resume` when the pause should end"
+                    ));
+                    "paused, so it can't answer".into()
+                }
+                Readiness::NoSense => {
+                    choice = true;
+                    repairs.push(format!("on {name}, run `ouro-v2 senses` and check which sense should take people's messages there"));
+                    "no sense can reach people".into()
+                }
+                Readiness::Unknown => {
+                    repairs.push(format!(
+                        "on {name}, run `ouro-v2 update` and check `ouro-v2 doctor`"
+                    ));
+                    "can't tell whether it can answer (its note doesn't say)".into()
+                }
+                Readiness::Stale => {
+                    if c["clock_ahead"] == true {
+                        repairs.push(format!(
+                            "check both clocks and run `ouro-v2 doctor` on {name}"
+                        ));
+                        "can't tell whether it can answer (note dated in the future)".into()
+                    } else {
+                        repairs.push(format!(
+                            "check `ouro-v2 doctor` on {name} and that it can publish its notes"
+                        ));
+                        format!("last heard from {seen}, can't tell whether it can still answer")
+                    }
+                }
+            }
         } else if c["stopped"] == true {
             format!("stopped {seen}")
         } else {
             format!("last heard from {seen}")
         };
-        let name = text(&c["name"]);
         let gave_up: String = c["given_up"].as_array().into_iter().flatten().fold(
             String::new(),
             |said, g| {
@@ -1315,10 +1378,9 @@ fn copies_line(copies: &Value) -> Line {
     let health = of::health(copies);
     let add = "add a copy on another machine: clone the bundle there, update `ouro`, unlock the agent's vault and run `ouro-v2 up` there (the engine README's \"One agent on several machines\")";
     let Some(problem) = health.problem else {
-        let (live, hosts) = (health.live.len(), health.hosts.len());
         return Line::green(
             "copies",
-            format!("{says}; {live} live copies, on {hosts} machines"),
+            format!("{says}; {} machines can answer people", health.ready_hosts),
         );
     };
     let unseen = "The copies can't all see what the others do, so work may be done twice";
@@ -1376,6 +1438,11 @@ fn copies_line(copies: &Value) -> Line {
                 )
             }
         }
+        (of::COPIES_NOT_READY, _) => (
+            format!("{says}. Can't count on two machines to answer people"),
+            repairs.join("; "),
+            if choice { "human-choice" } else { "agent-runnable" },
+        ),
         _ if !health.unplaced.is_empty() => (
             format!(
                 "{says}. {} can't tell which machine {} on, so nothing shows that the copies run on two",
@@ -3373,13 +3440,73 @@ mod tests {
     }
 
     #[test]
+    fn copy_readiness_names_what_keeps_a_live_machine_from_answering() {
+        let here = json!({"name": "mini", "here": true, "alive": true, "seen_s_ago": 5,
+            "host": "h1", "paused": false, "people_senses": ["mail"]});
+        let mut peer = json!({"name": "studio", "host": "h2", "alive": true, "seen_s_ago": 5});
+        let check = |peer: &Value, reason: &str, next: &str| {
+            let line = copies_line(&json!([here, peer]));
+            eprintln!(
+                "{}: {}. {}",
+                line.area,
+                line.says,
+                line.fix.as_deref().unwrap()
+            );
+            assert!(!line.ok, "{}", line.says);
+            assert!(
+                line.says.contains(&format!("studio: {reason}")),
+                "{}",
+                line.says
+            );
+            assert!(line.fix.unwrap().contains(next));
+        };
+        check(&peer, "can't tell", "ouro-v2 update");
+        let mut stale = here.clone();
+        stale["here"] = json!(false);
+        stale["name"] = json!("studio");
+        stale["host"] = json!("h2");
+        stale["seen_s_ago"] = json!(ouro_daemon::heart::copies::SILENT / 1000);
+        check(&stale, "last heard from 3 min ago", "ouro-v2 doctor");
+        stale["seen_s_ago"] = json!(0);
+        stale["clock_ahead"] = json!(true);
+        check(&stale, "can't tell", "both clocks");
+        peer["paused"] = json!(false);
+        check(&peer, "can't tell", "ouro-v2 update");
+        peer["people_senses"] = json!([]);
+        check(&peer, "no sense", "ouro-v2 senses");
+        peer["paused"] = json!(true);
+        check(&peer, "paused", "ouro-v2 senses --resume");
+        let mut third = here.clone();
+        third["here"] = json!(false);
+        third["name"] = json!("laptop");
+        assert!(!copies_line(&json!([here, peer, third])).ok);
+        third["host"] = json!("h3");
+        let line = copies_line(&json!([here, peer, third]));
+        assert!(
+            line.ok && line.says.contains("studio: paused"),
+            "{}",
+            line.says
+        );
+        let mut paused = json!([here, third]);
+        check_here(&mut paused, Some(&json!({"paused": true})));
+        let line = copies_line(&paused);
+        assert!(!line.ok && line.says.contains("mini (here): paused"));
+        let mut disconnected = json!([here, third]);
+        check_here(&mut disconnected, Some(&json!({"senses": {"senses": []}})));
+        let line = copies_line(&disconnected);
+        assert!(!line.ok && line.says.contains("mini (here): no sense"));
+    }
+
+    #[test]
     fn the_copies_line_is_green_only_for_two_live_copies_on_two_machines() {
         let mut d = data();
         let here = json!({"name": "mini", "host": "h1", "here": true, "alive": true,
+            "paused": false, "people_senses": ["imessage"],
             "stopped": false, "seen_s_ago": 5, "acted_s_ago": 120});
         d["copies"] = json!([
             here,
-            {"name": "studio", "host": "h2", "alive": true, "seen_s_ago": 9, "acted_s_ago": null},
+            {"name": "studio", "host": "h2", "alive": true, "seen_s_ago": 9, "acted_s_ago": null,
+             "paused": false, "people_senses": ["mail"]},
             {"name": "attic", "host": "h3", "alive": false, "stopped": true, "seen_s_ago": 7_200},
             {"name": "shed", "host": "h4", "alive": false, "stopped": false,
                 "seen_s_ago": 259_200},
@@ -3389,7 +3516,7 @@ mod tests {
         assert_eq!(
             line.says,
             "mini (here): alive, last turn 2 min ago; studio: alive, no turn yet today; \
-             attic: stopped 2 h ago; shed: last heard from 3 days ago; 2 live copies, on 2 machines"
+             attic: stopped 2 h ago; shed: last heard from 3 days ago; 2 machines can answer people"
         );
         assert!(lines(&d).iter().any(|l| l.area == "copies"));
         d["copies"][0]["given_up"] =

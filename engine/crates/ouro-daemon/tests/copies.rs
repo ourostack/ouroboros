@@ -1511,6 +1511,186 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
     assert_eq!(studio["senses"], json!(["imessage"]));
 }
 
+#[test]
+fn copy_readiness_requires_a_way_to_answer_on_each_machine() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let check = |paused: bool, ready: bool| {
+        w.clock.advance(SECOND);
+        b.copies.beat();
+        a.copies.beat();
+        b.copies.beat();
+        for machine in ["mini", "studio"] {
+            let seen = report_at(&w.place(machine, machine, machine), w.clock.now_ms());
+            assert_eq!(health(&seen).problem.is_none(), ready, "{seen}");
+            let studio = seen
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "studio")
+                .unwrap();
+            assert_eq!(studio["paused"], paused, "{studio}");
+        }
+    };
+    b.daemon.set_paused(true).unwrap();
+    check(true, false);
+    b.daemon.set_paused(false).unwrap();
+    check(false, true);
+    b.daemon.set_sense_paused("imessage", true).unwrap();
+    check(false, false);
+    b.daemon.set_sense_paused("imessage", false).unwrap();
+    check(false, true);
+    b.sense.stop();
+    until_gone(&b, "imessage");
+    check(false, false);
+}
+
+#[test]
+fn copy_readiness_warns_about_promises_without_sharing_them_or_stopping_answers() {
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    #[derive(Default)]
+    struct Capture(Mutex<String>);
+    impl ModelExecutor for Capture {
+        fn complete(
+            &self,
+            request: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            *self.0.lock().unwrap() = format!("{:?}", request.messages);
+            let current = request
+                .messages
+                .last()
+                .and_then(ouro_mind::prompt::turn_context_of);
+            for line in current
+                .into_iter()
+                .flat_map(str::lines)
+                .filter(|l| l.contains("ouro-v2 obligations"))
+            {
+                eprintln!("{line}");
+            }
+            SyntheticModel.complete(request, cancel)
+        }
+    }
+
+    let w = World::new();
+    std::fs::write(
+        w.root("studio").join("friends/owner.json"),
+        json!({"id":"owner","name":"Owner","trustLevel":"family","externalIds":[]}).to_string(),
+    )
+    .unwrap();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let kind = ouro_arc::KIND_OBLIGATIONS;
+    let inner = ouro_arc::KIND_OBLIGATIONS_INNER;
+    let put = |copy: &Copy, lane, id, status: &str| {
+        let body =
+            json!({"status": status, "words": "private words", "origin": {"friendId": "somebody"}});
+        if let Some(old) = copy.store.get_record(lane, id).unwrap() {
+            copy.store
+                .cas_update(lane, id, old.generation, &body)
+                .unwrap();
+        } else {
+            copy.store.put_record(lane, id, &body).unwrap();
+        }
+    };
+    let publish = || {
+        w.clock.advance(SECOND);
+        b.copies.beat();
+        a.copies.beat();
+        b.copies.beat();
+        // Each advertises a closure after hearing the other's open promise.
+        w.clock.advance(SECOND);
+        a.copies.beat();
+        b.copies.beat();
+    };
+    let board = |mixed: bool| {
+        w.clock.advance(1);
+        let mut req = TurnRequest::new("teams:group", "anything outstanding?");
+        req.inbound_key = Some(format!("teams:group:{}", w.clock.now_ms()));
+        req.trust = Trust::Family;
+        req.transport = Some("teams".into());
+        let mut participants = vec![Participant {
+            handle: "owner".into(),
+            friend: Some(("Owner".into(), "owner".into())),
+        }];
+        if mixed {
+            participants.push(Participant {
+                handle: "guest".into(),
+                friend: None,
+            });
+        }
+        req.group = Some(GroupChat {
+            name: Some("Group".into()),
+            participants,
+        });
+        let model = Arc::new(Capture::default());
+        let answer = b.daemon.run_turn_arc(&req, model.clone()).unwrap();
+        assert_eq!(answer.status, "completed");
+        assert!(!answer.text.is_empty());
+        model.0.lock().unwrap().clone()
+    };
+    for (lane, id, status) in [
+        (kind, "private-one", "asked"),
+        (kind, "private-two", "pending"),
+        (inner, "private-three", "pending"),
+    ] {
+        put(&a, lane, id, status);
+    }
+    publish();
+    let seen = board(false);
+    assert!(
+        seen.contains("mini: 3 open promises missing here"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("ouro-v2 obligations --status all --agent twin"),
+        "{seen}"
+    );
+    assert!(
+        !seen.contains("private-") && !seen.contains("private words"),
+        "{seen}"
+    );
+    let report = report_at(&w.place("studio", "studio", "studio"), w.clock.now_ms());
+    assert!(
+        report
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|copy| copy.get("promises").is_none())
+    );
+    let limited = board(true);
+    assert!(
+        !limited.contains("mini")
+            && !limited.contains("private")
+            && !limited.contains("obligations --status"),
+        "{limited}"
+    );
+
+    put(&b, kind, "private-one", "kept");
+    put(&b, kind, "private-two", "pending");
+    put(&b, inner, "private-three", "pending");
+    put(&b, kind, "four", "pending");
+    put(&a, kind, "four", "kept");
+    publish();
+    let seen = board(false);
+    assert!(seen.contains("1 open there but closed here"), "{seen}");
+    assert!(seen.contains("1 open here but closed there"), "{seen}");
+    assert!(!seen.contains("missing here"), "{seen}");
+    assert_eq!(seen.matches("ouro-v2 obligations --status all").count(), 1);
+
+    put(&b, kind, "private-one", "asked");
+    put(&b, kind, "four", "kept");
+    publish();
+    let seen = board(false);
+    assert!(!seen.contains("ouro-v2 obligations --status all"), "{seen}");
+    w.clock.advance(ouro_daemon::heart::copies::SILENT);
+    b.copies.beat();
+    let stale = board(false);
+    assert!(
+        stale.contains("mini") && stale.contains("can't tell") && stale.contains("last heard"),
+        "{stale}"
+    );
+}
+
 /// The read it cuts off itself doesn't mean that its last note can't get through.
 #[test]
 fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {

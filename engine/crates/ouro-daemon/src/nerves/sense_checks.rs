@@ -54,6 +54,11 @@ const CHAT_SENSES: [&str; 4] = ["teams", "imessage", "bluebubbles", "telegram"];
 /// Senses with no process of their own to connect.
 const IN_PROCESS_SENSES: [&str; 2] = ["cli", "events"];
 
+/// A local console or a connection to other agents alone can't take people's messages.
+pub(crate) fn reaches_people(id: &str) -> bool {
+    CHAT_SENSES.contains(&id) || matches!(id, "mail" | "voice" | "pstn")
+}
+
 /// What `state/ouro.db` records about one sense.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SenseActivity {

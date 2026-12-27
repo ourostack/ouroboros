@@ -162,7 +162,14 @@ impl View<'_> {
                 }
             };
             board.cards_unknown = open.partial;
-            board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
+            if let Some(copies) = self.copies {
+                board.remote_unknown = !copies.observing();
+                let agent = ouro_core::ouro_cli::agent_word(bundle_root);
+                board.promise_gaps = copies.promise_gaps().into_iter().map(|(machine, gap)| {
+                    format!("{machine}: {gap}. Check `ouro-v2 obligations --status all --agent {agent}` there \
+                        (narrow by `--friend` or `--status`) before saying nothing is outstanding or repeating work.")
+                }).collect();
+            }
             let work = running.and_then(|rows| self.work(since, open, &active, &rows, now_ms));
             match work {
                 Ok((work, unnamed)) => {

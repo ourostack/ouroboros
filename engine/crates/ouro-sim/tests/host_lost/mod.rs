@@ -28,7 +28,8 @@ use ouro_core::{
     ModelRequest, ModelStream, StopReason,
 };
 use ouro_daemon::heart::copies::{
-    COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, Health, Here, Place, health, report_at,
+    COPIES_NOT_READY, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, Health, Here, Place, health,
+    report_at,
 };
 use ouro_daemon::{
     BackgroundScheduler, DEFAULT_SCHEDULER_TICK, Daemon, SchedulerConfig, SyntheticModel,
@@ -481,8 +482,13 @@ pub struct Proof {
 /// Two live copies, on two machines or on one as the seed set them up.
 fn check_both_live(w: &World, view: &Twin, same_host: bool, now: u64) -> Result<(), String> {
     let (verdict, seen) = view.health(now);
-    let want = same_host.then_some(COPIES_ONE_MACHINE);
-    if verdict.live.len() != 2 || verdict.problem != want {
+    // These twins run habits without any connected senses.
+    let want = if same_host {
+        COPIES_ONE_MACHINE
+    } else {
+        COPIES_NOT_READY
+    };
+    if verdict.live.len() != 2 || verdict.problem != Some(want) {
         return Err(w.fail(format!("with both up, doctor said {verdict:?} of {seen}")));
     }
     Ok(())

@@ -215,6 +215,8 @@ impl World {
             ArcStore::open_bundle(&root).unwrap(),
             clock,
             Box::new(move || Here {
+                senses: vec!["teams".into()],
+                people_senses: vec!["teams".into()],
                 teams: says.word(),
                 ..Here::default()
             }),
@@ -304,6 +306,15 @@ fn a_lost_holder_is_named_with_the_first_in_line_and_the_bot_stays_where_it_poin
     assert_eq!(w.says(&laptop)["verdict"]["kind"], "held");
     // The notes carry digests and codes: no address, no Azure name.
     let notes = w.notes(&laptop);
+    let copies: Vec<Value> = serde_json::from_str(&notes).unwrap();
+    for copy in &copies {
+        let receives = copy["name"] == "mini";
+        assert_eq!(
+            copy["people_senses"].as_array().unwrap().len(),
+            usize::from(receives),
+            "{copy}"
+        );
+    }
     for secret in ["example.test", "sub-1", "twin-bot", BOT_A, "\"rg\""] {
         assert!(!notes.contains(secret), "{secret} in {notes}");
     }

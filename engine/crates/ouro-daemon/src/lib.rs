@@ -6352,11 +6352,23 @@ impl Daemon {
         let view = view.for_board(req);
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
-        if !private_notice
-            && inner_model.is_none()
-            && let Some(text) = view.board(now_ms, desk.as_ref()).render()
-        {
-            push_line(&mut evidence, &self.redactor.redact(&text));
+        let mut replay = None;
+        if !private_notice && inner_model.is_none() {
+            let mut board = view.board(now_ms, desk.as_ref());
+            if let Some(text) = board.render() {
+                let before = evidence.len();
+                push_line(&mut evidence, &self.redactor.redact(&text));
+                // This comparison expires with the turn. A later reader of the same chat
+                // may not be Family, and a later list may already agree.
+                if !board.promise_gaps.is_empty() {
+                    board.promise_gaps.clear();
+                    let mut kept = evidence[..before].to_owned();
+                    if let Some(text) = board.render() {
+                        push_line(&mut kept, &self.redactor.redact(&text));
+                    }
+                    replay = Some((kept, evidence.len()));
+                }
+            }
         }
         let rest = Arc::new(rest::Rest::new(
             self,
@@ -6381,12 +6393,6 @@ impl Daemon {
         };
         // Where the turn's own messages start: at its first step when it goes on from one.
         let own = cut_off.as_ref().map_or(history.len(), |(start, _)| *start);
-        let stored = |turn: Cow<'_, [Message]>| -> Vec<Message> {
-            let mut saved: Vec<Message> =
-                kept.iter().cloned().chain(turn.iter().cloned()).collect();
-            chat_history.apply(&mut saved);
-            saved
-        };
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none());
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
@@ -6480,10 +6486,29 @@ impl Daemon {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
-        // The evidence rides on the turn's own user message and is saved with it, so `system`
-        // stays byte-identical and every earlier turn goes out again exactly as it was cached.
+        // The evidence rides on the turn's own user message so `system` stays byte-identical.
+        // Only the audience-specific comparison is left out of the saved opening.
         self.append_caller_claims(req, &mut evidence);
         let user_message = attach_turn_context(&user_message, &evidence);
+        let replay = replay.and_then(|(mut kept, end)| {
+            kept.push_str(&evidence[end..]);
+            ouro_mind::prompt::render_turn_context(&kept)
+        });
+        let stored = |turn: Cow<'_, [Message]>| -> Vec<Message> {
+            let mut saved: Vec<Message> =
+                kept.iter().cloned().chain(turn.iter().cloned()).collect();
+            if let Some(context) = &replay
+                && let Some(opening) = saved
+                    .iter_mut()
+                    .rev()
+                    .find(|m| resume::turn_key(m) == Some(key))
+                && let Some(ContentBlock::Text { text, .. }) = opening.content.first_mut()
+            {
+                text.clone_from(context);
+            }
+            chat_history.apply(&mut saved);
+            saved
+        };
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.

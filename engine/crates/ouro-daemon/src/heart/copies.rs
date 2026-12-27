@@ -20,7 +20,7 @@
 //! `agent.json`, or no remote, there are no copies and none of this runs.
 //!
 //! Doctor lists the copies from their notes ([`report`]) and judges them ([`health`]): the agent
-//! is safe from losing a machine only while two copies are alive on two hosts.
+//! needs copies that can answer people on two different hosts.
 
 use crate::Daemon;
 use crate::canonical_session;
@@ -39,6 +39,7 @@ use ouro_arc::{
 use ouro_core::exec::{Clock, Progress};
 use ouro_core::telemetry::{EchoSink, Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::{Copies as OtherCopies, Host, Say};
+use ouro_sense_sdk::HealthStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -51,6 +52,7 @@ use zeroize::Zeroizing;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+mod promises;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 
@@ -111,6 +113,15 @@ struct Note {
     /// It stopped on purpose, so nobody needs to wait for it.
     #[serde(default)]
     stopped: bool,
+    /// Separate from `senses`: a paused sense is still connected, including for routing.
+    /// A build that doesn't say is not evidence of a working second copy.
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    people_senses: Option<Vec<String>>,
+    /// Missing from older builds or when the store couldn't be read. Never in doctor's report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promises: Option<promises::States>,
     #[serde(default)]
     senses: Vec<String>,
     /// How long each sense every copy hears ([`HEARD_BY_EVERY_COPY`]) has not been connected
@@ -181,6 +192,8 @@ struct GivenUp {
 pub struct Here {
     /// The connected senses.
     pub senses: Vec<String>,
+    /// Enabled senses for people that aren't paused or reporting a fault.
+    pub people_senses: Vec<String>,
     /// Whether it can phone someone.
     pub phones: bool,
     /// The tools whose source it has: `whereabouts` its Find My, `read_chat` its person's Messages,
@@ -211,8 +224,20 @@ impl Here {
         if messages_home.is_some() {
             answers.push(For::ReadChat.tool().into());
         }
+        let mut people_senses = daemon.bundle().agent.enabled_senses();
+        people_senses.retain(|id| {
+            crate::nerves::sense_checks::reaches_people(id)
+                && host.is_some_and(|h| {
+                    h.is_connected(id)
+                        && !daemon.is_sense_paused(id)
+                        && !h.health(id).is_some_and(|r| {
+                            matches!(r.status, HealthStatus::NeedsConfig | HealthStatus::Error)
+                        })
+                })
+        });
         Self {
             senses: Vec::new(),
+            people_senses: people_senses.into_iter().map(str::to_owned).collect(),
             phones: host.is_some_and(crate::hands::tools::phones),
             answers,
             sessions: host.map(Host::running_sessions).unwrap_or_default(),
@@ -226,6 +251,20 @@ impl Here {
                 .unwrap_or_default(),
             messages_home,
         }
+    }
+
+    fn answering(&self) -> Vec<String> {
+        self.people_senses
+            .iter()
+            .filter(|id| {
+                self.senses.contains(id)
+                    && (id.as_str() != "teams"
+                        || self.teams.as_ref().is_some_and(|word| {
+                            word.ready() && word.verdict == teams_endpoint::Verdict::Here
+                        }))
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -254,6 +293,8 @@ struct Trail {
 
 struct Peer {
     note: Note,
+    /// Taken from the note so a turn can compare it outside the routing lock.
+    promises: Option<Arc<promises::States>>,
     /// When this machine last saw its note change, by this machine's own clock.
     moved_ms: u64,
     /// Each run under way there.
@@ -265,7 +306,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn new(note: Note, moved_ms: u64, before: Option<&Self>) -> Self {
+    fn new(mut note: Note, moved_ms: u64, before: Option<&Self>) -> Self {
         let running = note.turns.iter().filter(|t| t.state == "running");
         let trails = running.map(|t| {
             let known = before.and_then(|b| b.trails.get(&t.key));
@@ -286,6 +327,7 @@ impl Peer {
             trails: trails.collect(),
             senses,
             met_ms: before.map_or(moved_ms, |b| b.met_ms),
+            promises: note.promises.take().map(Arc::new),
             note,
             moved_ms,
         }
@@ -968,6 +1010,9 @@ impl Copies {
             at_ms: now,
             acted_ms,
             stopped,
+            paused: store.flag(crate::PAUSE_CONTROL_FLAG).ok(),
+            people_senses: Some(here.answering()),
+            promises: self.promises_to_publish(now),
             senses: here.senses,
             without,
             asking: here.asking,
@@ -1802,7 +1847,10 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                 "here": here,
                 "alive": !n.stopped && now.saturating_sub(n.at_ms) < late,
                 "stopped": n.stopped,
+                "paused": n.paused,
+                "people_senses": n.people_senses,
                 "seen_s_ago": ago(n.at_ms),
+                "clock_ahead": n.at_ms > now,
                 "acted_s_ago": n.acted_ms.map(ago),
                 "senses": n.senses,
                 "answers": n.answers,
@@ -1852,6 +1900,37 @@ pub const COPY_NOT_HEARD: &str = "copy_not_heard";
 pub const COPIES_TOO_FEW: &str = "copies_too_few";
 /// The live copies can't be told to run on two machines, so losing one may leave it dark.
 pub const COPIES_ONE_MACHINE: &str = "copies_one_machine";
+/// Two machines are alive, but fewer than two can be counted on to answer people.
+pub const COPIES_NOT_READY: &str = "copies_not_ready";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Ready,
+    Paused,
+    NoSense,
+    Unknown,
+    Stale,
+}
+
+/// Liveness has a grace period for a machine that writes seldom. Its last word about
+/// being able to answer is only as good as a peer's word during a turn.
+pub fn readiness(copy: &Value) -> Readiness {
+    if copy["clock_ahead"] == true {
+        return Readiness::Stale;
+    }
+    let Some(age) = copy["seen_s_ago"].as_u64() else {
+        return Readiness::Unknown;
+    };
+    if copy["alive"] != true || age >= SILENT / 1000 {
+        return Readiness::Stale;
+    }
+    match (copy["paused"].as_bool(), copy["people_senses"].as_array()) {
+        (Some(true), _) => Readiness::Paused,
+        (Some(false), Some(senses)) if senses.is_empty() => Readiness::NoSense,
+        (Some(false), Some(_)) => Readiness::Ready,
+        _ => Readiness::Unknown,
+    }
+}
 
 /// Whether the agent outlives the loss of any one machine, judged from [`report`] alone, so a
 /// report fetched from another machine gets the same verdict.
@@ -1862,6 +1941,8 @@ pub struct Health {
     pub live: Vec<String>,
     /// The machines those run on ([`host_id`]), each once.
     pub hosts: Vec<String>,
+    /// How many distinct machines can answer people.
+    pub ready_hosts: usize,
     /// Live copies that don't say which machine they run on: none counts as a machine of its
     /// own.
     pub unplaced: Vec<String>,
@@ -1869,8 +1950,7 @@ pub struct Health {
     /// or [`NO_MACHINE_ID`].
     pub off: Option<String>,
     /// What is wrong, the most pressing first: [`COPY_UNREADABLE`], [`COPY_NOT_HEARD`],
-    /// [`COPIES_TOO_FEW`] or [`COPIES_ONE_MACHINE`]. `None` only for two live copies on two
-    /// machines that say so.
+    /// [`COPIES_TOO_FEW`], [`COPIES_ONE_MACHINE`] or [`COPIES_NOT_READY`].
     pub problem: Option<&'static str>,
 }
 
@@ -1899,6 +1979,12 @@ pub fn health(copies: &Value) -> Health {
     let mut hosts: Vec<String> = live.iter().filter_map(|c| host(c)).collect();
     hosts.sort();
     hosts.dedup();
+    let ready_hosts = live
+        .iter()
+        .filter(|c| readiness(c) == Readiness::Ready)
+        .filter_map(|c| host(c))
+        .collect::<HashSet<_>>()
+        .len();
     let unplaced = live.iter().filter(|c| host(c).is_none()).map(|c| name(c));
     let heard = live.iter().any(|c| c["here"] == true);
     let problem = if known.iter().any(|c| c["unreadable"] == true) {
@@ -1909,12 +1995,15 @@ pub fn health(copies: &Value) -> Health {
         Some(COPIES_TOO_FEW)
     } else if hosts.len() < 2 {
         Some(COPIES_ONE_MACHINE)
+    } else if ready_hosts < 2 {
+        Some(COPIES_NOT_READY)
     } else {
         None
     };
     Health {
         live: live.iter().map(|c| name(c)).collect(),
         hosts,
+        ready_hosts,
         unplaced: unplaced.collect(),
         problem,
         ..Health::default()

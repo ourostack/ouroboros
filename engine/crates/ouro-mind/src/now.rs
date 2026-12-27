@@ -178,6 +178,8 @@ pub struct NowBoard {
     pub cards_unknown: bool,
     pub work_unknown: bool,
     pub remote_unknown: bool,
+    /// Machine and counts only, and only where Family reads.
+    pub promise_gaps: Vec<String>,
     /// The standing watches that name no card, so may cover any in `work`.
     pub unnamed: Vec<String>,
     pub due: Vec<Due>,
@@ -209,7 +211,10 @@ impl NowBoard {
             && self.asked.is_empty()
             && self.untold.is_empty()
             && (!self.all_family
-                || (self.work.is_empty() && !self.cards_unknown && !self.work_unknown))
+                || (self.work.is_empty()
+                    && !self.cards_unknown
+                    && !self.work_unknown
+                    && self.promise_gaps.is_empty()))
             && self.due.is_empty()
             && self.waiting.is_empty()
     }
@@ -248,6 +253,9 @@ impl NowBoard {
             out.push(line);
         }
         out.extend(self.said());
+        for gap in self.promise_gaps.iter().filter(|_| self.all_family) {
+            out.push(format!("- {}", clean(gap)));
+        }
         for a in self
             .asked
             .iter()
