@@ -50,6 +50,15 @@ check "running daemon" "$(running)" $NEW
 new status 2>&1 | tee /tmp/after.txt | head -25
 grep -q "Version mismatch" /tmp/after.txt; check "no mismatch left" "$?" 1
 cat $H/update-state.json
+
+echo "== the installed ouro command, with the record on the old release"
+for c in "status" "doctor" "version"; do
+  ln -sfn $H/versions/$NEW $H/CurrentVersion
+  printf '{"schemaVersion":1,"mode":"latest","targetVersion":"%s"}\n' $OLD > $H/version-intent.json
+  $H/bin/ouro $c </dev/null > /tmp/cmd.txt 2>&1; echo "ouro $c exit $?"; grep "Version mismatch" /tmp/cmd.txt
+  check "installed ouro $c left CurrentVersion" "$(current)" $NEW
+  check "installed ouro $c left the record" "$(intent)" $OLD
+done
 grep -m1 oom_kill /sys/fs/cgroup/memory.events
 [ $fail = 0 ] && echo "ACCEPTANCE PASSED"
 exit $fail
