@@ -6,6 +6,7 @@ use crate::heart::notes::{self, Past};
 use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
 use crate::proprioception::now_board::View;
 use crate::proprioception::related::Desk;
+use crate::senses::peers;
 use ouro_arc::{
     ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open,
     record_due_ms, record_time_ms,
@@ -258,11 +259,36 @@ fn read_body(
         past: if heartbeat { past() } else { Vec::new() },
         disk,
         expires,
+        ends: if mine {
+            sign_ins_ending(root, now)
+        } else {
+            Vec::new()
+        },
         now,
         heartbeat,
     };
     let changes = arc.observe_body(session, |last| reading.compare(last))?;
     Ok(changes.render(arc, heartbeat))
+}
+
+/// The agent's own sign-ins that end soon, as its doctor last told: each name, its end, and whether
+/// another of its copies was told instead. One that waits for another copy to be told isn't said.
+fn sign_ins_ending(root: &Path, now: u64) -> Vec<(String, u64, bool)> {
+    let agent = root.file_stem().unwrap_or_default().to_string_lossy();
+    let own = format!("{agent} copilot: {}", peers::SIGN_IN_ENDS);
+    let ending = |end: peers::Ending| {
+        let name = end.key.strip_prefix(&own)?.to_string();
+        let elsewhere = match end.quiet.as_deref() {
+            None => false,
+            Some(peers::ELSEWHERE) => true,
+            Some(_) => return None,
+        };
+        Some((name, end.ends_ms, elsewhere))
+    };
+    peers::endings(root, now)
+        .into_iter()
+        .filter_map(ending)
+        .collect()
 }
 
 struct Reading {
@@ -277,6 +303,8 @@ struct Reading {
     past: Vec<Past>,
     disk: Option<Disk>,
     expires: Option<u64>,
+    /// The sign-ins that end soon ([`sign_ins_ending`]).
+    ends: Vec<(String, u64, bool)>,
     now: u64,
     heartbeat: bool,
 }
@@ -293,6 +321,7 @@ impl Reading {
             past,
             disk,
             expires,
+            ends,
             now,
             heartbeat,
         } = self;
@@ -434,6 +463,28 @@ impl Reading {
                 };
                 changes.add("token", 1, format!("inner token {when}"),
                         format!("coming due: inner provider token {when} — check automatic renewal on the next request; use sense_status if it fails"));
+            }
+        }
+        for (name, at, elsewhere) in &ends {
+            let what = format!(
+                "the `{}` sign-in ends on {}",
+                label(name),
+                ouro_arc::format_iso8601_utc(*at)
+            );
+            let who = if *elsewhere {
+                "another of your copies was told and has it, so don't ask your person too"
+            } else {
+                "replace it while it still works, and ask your person only once; `ouro-v2 doctor` says how"
+            };
+            if fresh(key(&["sign_in", name, &at.to_string()])) {
+                changes.add(
+                    "sign_in",
+                    1,
+                    "a sign-in ends soon".into(),
+                    format!("coming due: {what} — {who}"),
+                );
+            } else {
+                changes.obligations.push(format!("{what}: {who}"));
             }
         }
         if let Some(disk) = disk.filter(|d| d.total_bytes > 0) {
@@ -617,6 +668,47 @@ mod tests {
         read(day + 5);
         let body = read(day + 6);
         assert!(body.contains("1 unconfirmed sends in 24h"), "{body}");
+    }
+
+    #[test]
+    fn a_sign_in_that_ends_soon_stays_in_view_and_only_the_copy_that_was_told_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("nora.ouro");
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let arc = ArcStore::open_bundle(&root).unwrap();
+        let read = |quiet: Option<&str>, now| {
+            let mut told = serde_json::json!({"says": "s", "at_ms": 1, "probe": true, "ends_ms": 20 * HOUR_MS});
+            told["quiet"] = serde_json::json!(quiet);
+            let other = serde_json::json!({"says": "s", "ends_ms": 20 * HOUR_MS});
+            let said = serde_json::json!({"nora copilot: sign_in_ends github-copilot": told,
+                "kit copilot: sign_in_ends github-copilot-second": other});
+            std::fs::write(peers::doctor_said(&root), said.to_string()).unwrap();
+            sense(
+                &arc,
+                &root,
+                &[],
+                "habit:heartbeat",
+                None,
+                None,
+                &Vec::new,
+                now,
+            )
+        };
+        assert!(read(Some(peers::HELD), 1).contains("call rest"));
+        let first = read(None, 2);
+        assert!(
+            first.contains("coming due: the `github-copilot` sign-in ends on 1970-01-01T20:00:00")
+                && first.contains("ask your person only once")
+                && !first.contains("second"),
+            "{first}"
+        );
+        let again = read(Some(peers::ELSEWHERE), 3);
+        assert!(
+            again.starts_with("body: steady — the `github-copilot` sign-in ends on")
+                && again.contains("don't ask your person too"),
+            "{again}"
+        );
+        assert!(read(None, 20 * HOUR_MS).contains("call rest"));
     }
 
     #[test]

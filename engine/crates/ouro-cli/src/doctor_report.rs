@@ -9,7 +9,9 @@
 
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
+use ouro_daemon::providers::SIGN_IN_ENDS_SOON_MS;
 use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
+use ouro_daemon::senses::peers::SIGN_IN_ENDS;
 use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
@@ -311,6 +313,7 @@ pub(super) fn report_with(
         data["ok"] = json!(false);
     }
     data["sign_in_ends"] = json!(ends);
+    data["sign_ins_undated"] = json!(checked.undated);
     if data["build"]["ok"] == json!(false) {
         data["ok"] = json!(false);
     }
@@ -768,6 +771,8 @@ pub(crate) struct Line {
     /// there. Such a line that is `ok` prints as `unproven`, not `green`.
     /// With a `problem` too, a line that is `ok` says that only for the problem.
     pub unread: bool,
+    /// When a sign-in that a red line is about ends. The agent is told each such date once.
+    pub ends_ms: Option<u64>,
     pub owner: Option<crate::doctor_fleet::Owner>,
 }
 
@@ -805,6 +810,9 @@ impl Line {
         let mut line = json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem, "unread": self.unread});
         if let Some(owner) = &self.owner {
             line["owner"] = json!(owner);
+        }
+        if let Some(ends) = self.ends_ms {
+            line["ends_ms"] = json!(ends);
         }
         line
     }
@@ -1017,11 +1025,7 @@ fn copilot_lines(sign_ins: &Value) -> Vec<Line> {
     lines
 }
 
-// 14 days: second-sign-in lane 2026-12-25, about half of the 30 days GitHub gives a token by
-// default, so there is time to make another; guess.
-const SIGN_IN_ENDS_SOON_MS: u64 = 14 * 24 * 60 * 60_000;
-
-/// When a sign-in that is a personal access token ends. Red well before, since it then stops.
+/// When a sign-in that is a personal access token ends. Red in the last days, while it still works.
 fn sign_in_end_line(end: &Value) -> Line {
     let name = text(&end["credential"]);
     let left = end["left_ms"].as_u64();
@@ -1047,15 +1051,44 @@ fn sign_in_end_line(end: &Value) -> Line {
         fix: (!ok).then(|| {
             let agent = shell_word(&text(&end["agent"]));
             format!(
-                "replace it before then: {}. If the new one is a personal access token, choose its expiry yourself",
+                "it works until then, so replace it now: {}. Only a person can approve a sign-in or make a new token on GitHub, so ask yours for that once. Once it is in your vault, your other machines take it from there. If the new one is a personal access token, choose its expiry yourself",
                 ouro_daemon::providers::sign_in(&agent, &name)
             )
         }),
         actor: (!ok).then(|| "agent-runnable".into()),
-        problem: Some(format!("sign_in_ends {name}")),
+        problem: Some(format!("{SIGN_IN_ENDS}{name}")),
         unread: left.is_none(),
+        ends_ms: end["ends_ms"].as_u64().filter(|_| !ok),
         ..Line::default()
     }
+}
+
+/// The credentials whose end can't be read, in one line: those that have none, and those for which
+/// it isn't known. `None` when there are none of either.
+fn undated_line(undated: &Value) -> Option<Line> {
+    let empty = Vec::new();
+    let all = undated.as_array().unwrap_or(&empty);
+    let (none, unknown): (Vec<&Value>, Vec<&Value>) =
+        all.iter().partition(|one| one["none"] == true);
+    let list = |ones: &[&Value]| {
+        let said = |one: &&Value| format!("`{}` ({})", text(&one["credential"]), text(&one["why"]));
+        ones.iter().map(said).collect::<Vec<_>>().join(", ")
+    };
+    let mut says = Vec::new();
+    if !unknown.is_empty() {
+        says.push(format!("not known when these end: {}", list(&unknown)));
+    }
+    if !none.is_empty() {
+        says.push(format!("no end date: {}", list(&none)));
+    }
+    (!says.is_empty()).then(|| Line {
+        area: "sign-ins".into(),
+        ok: true,
+        says: says.join("; "),
+        problem: Some("sign_ins_undated".into()),
+        unread: !unknown.is_empty(),
+        ..Line::default()
+    })
 }
 
 /// One line per turn whose client has gone: how long it has run and when it last made progress.
@@ -2155,6 +2188,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     out.extend(copilot_lines(&data["copilot_sign_ins"]));
     let ends = data["sign_in_ends"].as_array().unwrap_or(&empty);
     out.extend(ends.iter().map(sign_in_end_line));
+    out.extend(undated_line(&data["sign_ins_undated"]));
 
     // A send with no receipt is already red on its sense's line; one problem, one red line.
     let sends_on_a_sense = sense_codes.contains(&"sense_sends_unconfirmed");
@@ -2956,7 +2990,7 @@ mod tests {
     }
 
     #[test]
-    fn a_token_that_ends_soon_is_red_well_before_it_does() {
+    fn a_login_that_ends_this_week_is_said_before_it_ends() {
         const DAY: u64 = 24 * 60 * 60_000;
         // 2027-01-20 08:00 UTC.
         let line = |left: Option<u64>| {
@@ -2973,10 +3007,20 @@ mod tests {
             "{}",
             far.says
         );
-        let soon = line(Some(13 * DAY));
+        assert!(line(Some(8 * DAY)).ok);
+        // The first look can find it hours before its end.
+        let late = line(Some(20 * DAY / 24));
+        assert!(!late.ok && late.says.contains("in 20 h"), "{}", late.says);
+        let soon = line(Some(6 * DAY));
         assert!(!soon.ok);
+        assert_eq!(soon.to_json()["ends_ms"], 1_800_432_000_000u64);
         let fix = soon.fix.unwrap();
-        assert!(fix.contains("--second --credential-stdin`") && fix.contains("choose its expiry"));
+        assert!(
+            fix.contains("--second --credential-stdin`")
+                && fix.contains("choose its expiry")
+                && fix.contains("ask yours for that once"),
+            "{fix}"
+        );
         assert_eq!(
             soon.problem.unwrap(),
             format!("sign_in_ends {SECOND_COPILOT}")
@@ -2988,6 +3032,21 @@ mod tests {
             "{}",
             unknown.says
         );
+    }
+
+    #[test]
+    fn an_unknown_end_is_not_called_fine() {
+        let one = |name: &str, none: bool| json!({"credential": name, "none": none, "why": "w"});
+        let both = [one("github-copilot", true), one("anthropic", false)];
+        let says = |data: Value| undated_line(&data);
+        assert_eq!(says(json!([])), None);
+        let line = says(json!(both)).unwrap();
+        assert!(line.ok && line.unread);
+        assert_eq!(
+            line.says,
+            "not known when these end: `anthropic` (w); no end date: `github-copilot` (w)"
+        );
+        assert!(!says(json!([both[0]])).unwrap().unread);
     }
 
     #[test]

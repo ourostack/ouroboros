@@ -1,7 +1,8 @@
 //! `ouro-v2 doctor --tell <agent>`: tells one agent what is red. Each red line is sent when it
 //! first turns red. Reminders after [`peers::SAY_AGAIN`] skip lines needing a person or owned by
-//! open work, and a habit that can't run is said once. When a line is green again the agent hears
-//! that it cleared.
+//! open work, and a habit that can't run is said once. A sign-in that ends soon is said once for
+//! each date, to one of the agent's copies ([`copies::end_left_to_another`]), so its person is asked
+//! once. When a line is green again the agent hears that it cleared.
 //!
 //! Each agent's daemon runs this for its own doctor ([`peers::watch_own`]). With `--all`, run on a
 //! schedule, it tells the agent about the whole fleet. Both keep what was told in one file, the
@@ -17,6 +18,7 @@
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
 use crate::doctor_report::{HABITS, Line, PEER_DARK};
 use crate::{ControlClient, Reached};
+use ouro_daemon::heart::copies;
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -56,6 +58,8 @@ pub(crate) struct Run {
     pub read_ms: u64,
     /// When this Mac started, for a run that may find services still starting.
     pub booted_ms: Option<u64>,
+    /// The agent's copies, as [`copies::report`] lists them.
+    pub copies: Value,
 }
 
 /// The member to tell: a v2 agent on this machine.
@@ -153,8 +157,9 @@ fn to_say<'a>(
 ) -> Vec<(String, &'a Member, &'a Line)> {
     let (mut red, _) = news(results, &BTreeMap::new());
     red.retain(|(k, _, l)| {
+        let once = l.area == HABITS || l.ends_ms.is_some();
         at.get(k)
-            .is_none_or(|&at| l.area != HABITS && actionable(l) && peers::say_again(at, now))
+            .is_none_or(|&at| !once && actionable(l) && peers::say_again(at, now))
     });
     red
 }
@@ -281,6 +286,47 @@ pub(crate) fn tell(
             told.insert(k, format!("{target} peers: {}", l.says));
         }
     }
+    // The date each sign-in's end was told with, and why this copy wasn't told of it.
+    let mut ends: BTreeMap<String, (u64, Option<String>)> = kept
+        .iter()
+        .filter_map(|(k, v)| {
+            let quiet = v["quiet"].as_str().map(str::to_string);
+            Some((k.clone(), (v["ends_ms"].as_u64()?, quiet)))
+        })
+        .collect();
+    for (k, m, l) in news(results, &BTreeMap::new()).0 {
+        let Some(date) = l.ends_ms else { continue };
+        let was = ends.get(&k).filter(|(told, _)| *told == date);
+        if let Some((_, None)) = was {
+            continue;
+        }
+        let held = was.is_some_and(|(_, quiet)| quiet.as_deref() == Some(peers::HELD));
+        // The copy before this one in line has had its turn to be told.
+        let waited = held
+            && at
+                .get(&k)
+                .is_some_and(|&at| now.saturating_sub(at) >= peers::READ_EVERY.as_millis() as u64);
+        // Another agent's own doctor tells that agent.
+        let left = if m.agent == target {
+            copies::end_left_to_another(&run.copies, &k, date, was.is_some() && !held)
+                .filter(|quiet| !(waited && *quiet == peers::HELD))
+        } else {
+            Some(peers::ELSEWHERE)
+        };
+        let Some(quiet) = left else {
+            at.remove(&k);
+            probed.remove(&k);
+            told.remove(&k);
+            ends.remove(&k);
+            continue;
+        };
+        if !held {
+            at.insert(k.clone(), now);
+        }
+        probed.insert(k.clone(), run.probe);
+        told.insert(k.clone(), format!("{} {}: {}", m.agent, l.area, l.says));
+        ends.insert(k, (date, Some(quiet.into())));
+    }
     let was_red: Vec<(Member, String)> = to_say(results, &at, now)
         .into_iter()
         .map(|(_, m, l)| (m.clone(), l.area.clone()))
@@ -312,6 +358,11 @@ pub(crate) fn tell(
     let mut cleared = news(results, &told).1;
     // Another run may have told of a failure since this one read that line as green.
     cleared.retain(|k| (run.probe || !probed[k]) && at[k] <= run.read_ms);
+    // What this copy wasn't told it doesn't hear cleared.
+    let quiet = |k: &String| ends.get(k).is_some_and(|(_, quiet)| quiet.is_some());
+    for k in cleared.extract_if(.., |k| quiet(k)) {
+        told.remove(&k);
+    }
     // Red both times, though a fault may word itself anew. A first look that got no report
     // (`doctor`) can't say which of these it would have seen.
     fresh.retain(|(_, m, l)| {
@@ -331,14 +382,17 @@ pub(crate) fn tell(
         .collect();
     let record = |told: &BTreeMap<String, String>,
                   at: &BTreeMap<String, u64>,
-                  probed: &BTreeMap<String, bool>| {
+                  probed: &BTreeMap<String, bool>,
+                  ends: &BTreeMap<String, (u64, Option<String>)>| {
         let kept: BTreeMap<&String, Value> = told
             .iter()
             .map(|(k, says)| {
-                (
-                    k,
-                    json!({"says": says, "at_ms": at.get(k), "probe": probed.get(k)}),
-                )
+                let mut kept = json!({"says": says, "at_ms": at.get(k), "probe": probed.get(k)});
+                if let Some((date, quiet)) = ends.get(k) {
+                    kept["ends_ms"] = json!(date);
+                    kept["quiet"] = json!(quiet);
+                }
+                (k, kept)
             })
             .collect();
         std::fs::create_dir_all(path.parent().unwrap_or(&own))
@@ -362,7 +416,7 @@ pub(crate) fn tell(
     }
     if fresh.is_empty() && cleared.is_empty() && starting.is_empty() && repaired.is_empty() {
         heard();
-        let recorded = record(&told, &at, &probed);
+        let recorded = record(&told, &at, &probed, &ends);
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0,
             "recorded": recorded});
     }
@@ -384,10 +438,13 @@ pub(crate) fn tell(
         at.insert(k.clone(), now);
         probed.insert(k.clone(), run.probe);
         next.insert(k.clone(), format!("{} {}: {}", m.agent, l.area, l.says));
+        if let Some(date) = l.ends_ms {
+            ends.insert(k.clone(), (date, None));
+        }
     }
     // Written before the agent's turn, which can take minutes, so a run that starts meanwhile
     // doesn't say it too.
-    let recorded = record(&next, &at, &probed);
+    let recorded = record(&next, &at, &probed, &ends);
     if let Err(error) = send(&text) {
         // As it was, and as old: when it was written says when the agent last heard.
         let _ = match (before, recorded_at) {
@@ -792,6 +849,8 @@ mod tests {
         probe: std::cell::Cell<bool>,
         /// When the run began to read, if not just now.
         read_ms: std::cell::Cell<Option<u64>>,
+        /// The agent's copies as this machine reads them.
+        copies: std::cell::RefCell<Value>,
     }
 
     impl Runs {
@@ -820,11 +879,129 @@ mod tests {
                     probe: self.probe.get(),
                     read_ms: self.read_ms.get().unwrap_or_else(now_ms),
                     booted_ms,
+                    copies: self.copies.borrow().clone(),
                 },
                 &again,
                 &send,
             )
         }
+    }
+
+    const ENDS: &str = "slugger copilot: sign_in_ends github-copilot";
+
+    /// The lanes answer, and the first Copilot sign-in ends at `ends_ms`.
+    fn ending(ends_ms: u64) -> Vec<(Member, Vec<Line>)> {
+        let mut end = line("copilot", false, "the sign-in ends");
+        end.problem = Some(format!("{}github-copilot", peers::SIGN_IN_ENDS));
+        end.actor = Some("agent-runnable".into());
+        end.ends_ms = Some(ends_ms);
+        vec![(member("slugger"), vec![line("lanes", true, "ok"), end])]
+    }
+
+    /// Makes everything told so far older by `by`.
+    fn age(runs: &Runs, by: u64) {
+        let path = said(runs.home.path());
+        let mut kept: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for told in kept.as_object_mut().unwrap().values_mut() {
+            told["at_ms"] = json!(told["at_ms"].as_u64().unwrap() - by);
+        }
+        std::fs::write(&path, kept.to_string()).unwrap();
+    }
+
+    #[test]
+    fn one_that_needs_a_person_is_asked_for_once() {
+        let runs = runs();
+        let day = 24 * 60 * 60_000;
+        let ends = now_ms() + 6 * day;
+        let new_red = |ends: u64| runs.run(None, &ending(ends), &ending(ends))["new_red"].clone();
+        assert_eq!(new_red(ends), 1);
+        age(&runs, 2 * peers::SAY_AGAIN.as_millis() as u64);
+        assert_eq!(new_red(ends), 0);
+        // Its replacement ends too.
+        assert_eq!(new_red(ends + day), 1);
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        assert_eq!(runs.run(None, &green, &green)["cleared"], 1);
+        assert_eq!(runs.sent.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_sign_in_that_two_copies_see_end_is_told_to_one_of_them() {
+        let ends = now_ms() + 20 * 60 * 60_000;
+        let copy = |machine: &str, here: bool, told: Value| json!({"machine": machine, "here": here, "alive": true, "ends_told": told});
+        let copies = |here: &str, other: &str, told: Value| {
+            json!([copy(here, true, json!([])), copy(other, false, told)])
+        };
+        let told = || json!([{"key": ENDS, "ends_ms": ends}]);
+        let look = |runs: &Runs| runs.run(None, &ending(ends), &ending(ends))["sent"] == true;
+        let (first, second) = (runs(), runs());
+        *first.copies.borrow_mut() = copies("nora-one", "nora-two", json!([]));
+        *second.copies.borrow_mut() = copies("nora-two", "nora-one", json!([]));
+        let sent = (look(&first), look(&second));
+        assert!(sent.0 != sent.1, "{sent:?}");
+        let quiet = if sent.0 { &second } else { &first };
+        // The one that was told says so in its note, so the other never asks.
+        *quiet.copies.borrow_mut() = copies("nora-two", "nora-one", told());
+        assert!(!look(quiet));
+        *quiet.copies.borrow_mut() = Value::Null;
+        age(quiet, 2 * peers::SAY_AGAIN.as_millis() as u64);
+        assert!(!look(quiet));
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(said(quiet.home.path())).unwrap()).unwrap();
+        assert_eq!(kept[ENDS]["quiet"], peers::ELSEWHERE);
+        let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
+        assert_eq!(quiet.run(None, &green, &green)["sent"], false);
+        assert_eq!(
+            std::fs::read_to_string(said(quiet.home.path())).unwrap(),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn a_copy_tells_of_the_end_itself_when_the_one_before_it_never_does() {
+        let runs = runs();
+        let ends = now_ms() + 20 * 60 * 60_000;
+        let look = || runs.run(None, &ending(ends), &ending(ends))["sent"] == true;
+        // Whichever of the two machines is second in line.
+        let pair = |here: &str, other: &str| json!([{"machine": here, "here": true, "alive": true}, {"machine": other, "here": false, "alive": true}]);
+        let one = pair("nora-one", "nora-two");
+        let held = copies::end_left_to_another(&one, ENDS, ends, false).is_some();
+        *runs.copies.borrow_mut() = if held {
+            one
+        } else {
+            pair("nora-two", "nora-one")
+        };
+        assert!(!look());
+        assert!(!look());
+        age(&runs, peers::READ_EVERY.as_millis() as u64);
+        assert!(look());
+        assert!(!look());
+    }
+
+    #[test]
+    fn a_copy_that_went_down_as_it_was_told_of_the_end_is_not_left_to_ask() {
+        let runs = runs();
+        let ends = now_ms() + 20 * 60 * 60_000;
+        let look = || runs.run(None, &ending(ends), &ending(ends))["sent"] == true;
+        let copies = |alive: bool| {
+            json!([{"machine": "nora-one", "here": true, "alive": true},
+                {"machine": "nora-two", "here": false, "alive": alive,
+                 "ends_told": [{"key": ENDS, "ends_ms": ends, "cut_off": !alive}]}])
+        };
+        *runs.copies.borrow_mut() = copies(true);
+        assert!(!look());
+        *runs.copies.borrow_mut() = copies(false);
+        assert!(look());
+        assert!(!look());
+    }
+
+    #[test]
+    fn another_agents_sign_in_that_ends_is_left_to_that_agent() {
+        let runs = runs();
+        let ends = now_ms() + 20 * 60 * 60_000;
+        let mut found = ending(ends);
+        found[0].0 = member("kit");
+        assert_eq!(runs.run(None, &found, &found)["sent"], false);
+        assert_eq!(runs.run(None, &ending(ends), &ending(ends))["sent"], true);
     }
 
     #[test]
@@ -1217,6 +1394,7 @@ mod tests {
             sent: Default::default(),
             probe: Default::default(),
             read_ms: Default::default(),
+            copies: Default::default(),
         }
     }
 

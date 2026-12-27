@@ -953,6 +953,64 @@ pub struct CheckedSignIns {
     pub both: Option<Vec<Value>>,
     /// When each personal access token among them ends, for an agent with one too.
     pub ends: Vec<Value>,
+    /// The others, for which no date can be read.
+    pub undated: Vec<Value>,
+}
+
+/// How long before a sign-in ends doctor says so and looks for a newer one. 7 days: the author of
+/// #4127, 2026-12-25; guess.
+pub const SIGN_IN_ENDS_SOON_MS: u64 = 7 * 24 * 60 * 60_000;
+
+/// Takes the newer token the agent's vault holds for a Copilot sign-in that ends soon, once GitHub
+/// has answered it. Without `take` it only says which it would take.
+pub fn renew_sign_ins(
+    creds: &Arc<CredentialManager>,
+    ctx: &BuildContext,
+    take: bool,
+) -> Vec<Value> {
+    let Ok(signed_in) = asked_with("github-copilot", creds, ctx) else {
+        return Vec::new();
+    };
+    let transport = ctx.transport.as_ref();
+    let renewed = signed_in.renew(transport, SIGN_IN_ENDS_SOON_MS, take, |settings| {
+        model_catalog(settings.clone(), ctx)?.offered()?;
+        Ok(())
+    });
+    for one in renewed.iter().filter(|_| take) {
+        let (event, level) = if one["ok"] == json!(true) {
+            ("sign_in_renewed", Level::Info)
+        } else {
+            ("sign_in_not_renewed", Level::Warn)
+        };
+        ctx.sink.emit(
+            TelemetryEvent::new("daemon", event, level, ctx.clock.now_ms())
+                .attr("credential", one["credential"].as_str().unwrap_or_default())
+                .attr("did", one["did"].as_str().unwrap_or_default()),
+        );
+    }
+    renewed
+}
+
+/// The providers other than Copilot that `agent`'s models use, as [`CheckedSignIns::undated`].
+pub(crate) fn undated_keys(agent: &AgentConfig) -> Vec<Value> {
+    let lanes = [LaneName::Outward, LaneName::Inner];
+    let used = lanes.into_iter().flat_map(|lane| {
+        let fallbacks = parse_lane_fallbacks(agent, lane)
+            .into_iter()
+            .map(|f| f.provider);
+        agent
+            .lane(lane)
+            .provider
+            .clone()
+            .into_iter()
+            .chain(fallbacks)
+    });
+    let used: BTreeSet<String> = used
+        .filter(|name| name != SYNTHETIC_PROVIDER && !credentials::is_copilot(name))
+        .collect();
+    used.into_iter()
+        .map(|name| json!({"credential": name, "none": false, "why": "the provider doesn't say"}))
+        .collect()
 }
 
 /// Has GitHub list its models for each of the agent's two Copilot sign-ins, so that one it no
@@ -969,6 +1027,7 @@ pub fn check_sign_ins(creds: &Arc<CredentialManager>, ctx: &BuildContext) -> Che
     CheckedSignIns {
         both,
         ends: signed_in.ends(ctx.transport.as_ref()),
+        undated: signed_in.undated(),
     }
 }
 

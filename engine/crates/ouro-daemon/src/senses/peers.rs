@@ -201,7 +201,8 @@ pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String
             text("area").unwrap_or_default(),
             text("says").unwrap_or_default(),
         );
-        if !concerns_a_peer(area, text("actor")) {
+        // A sign-in that has yet to end works still, and its own agent is told of it.
+        if !concerns_a_peer(area, text("actor")) || line["ends_ms"].is_u64() {
             continue;
         }
         let key = problem(area, text("problem"), says);
@@ -492,6 +493,42 @@ pub fn doctor_said(root: &Path) -> PathBuf {
     root.join("state/doctor-said.json")
 }
 
+/// A sign-in that ends soon, as [`doctor_said`] holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ending {
+    /// The agent whose it is, and the line's [`problem`].
+    pub key: String,
+    pub ends_ms: u64,
+    /// When this copy was told of it, or left it to another.
+    pub at_ms: u64,
+    /// Why this copy wasn't told of it: [`HELD`] or [`ELSEWHERE`].
+    pub quiet: Option<String>,
+}
+
+/// A sign-in's end that another copy is first in line to be told.
+pub const HELD: &str = "held";
+/// A sign-in's end that another copy was told.
+pub const ELSEWHERE: &str = "elsewhere";
+/// What the [`problem`] of a sign-in that ends starts with, before the sign-in's name.
+pub const SIGN_IN_ENDS: &str = "sign_in_ends ";
+
+/// The sign-ins of [`doctor_said`] that end after `now_ms`.
+pub fn endings(root: &Path, now_ms: u64) -> Vec<Ending> {
+    let said = std::fs::read_to_string(doctor_said(root)).unwrap_or_default();
+    let said: BTreeMap<String, Value> = serde_json::from_str(&said).unwrap_or_default();
+    let ending = |(key, told): (String, Value)| {
+        let ends_ms = told["ends_ms"].as_u64().filter(|at| *at > now_ms)?;
+        let quiet = told["quiet"].as_str().map(str::to_string);
+        Some(Ending {
+            key,
+            ends_ms,
+            at_ms: told["at_ms"].as_u64().unwrap_or(now_ms),
+            quiet,
+        })
+    };
+    said.into_iter().filter_map(ending).collect()
+}
+
 /// Runs `tell` when nothing has run the agent's own doctor for [`READ_EVERY`], looking every
 /// `check` until `stop` is set. It waits for [`STAND_BACK`] such looks in a row, and as many again
 /// after a run that couldn't tell what it had.
@@ -706,6 +743,17 @@ mod tests {
             [first[0].clone()]
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_peers_sign_in_that_ends_is_left_to_that_peer_until_it_has_ended() {
+        let mut line = json!({"area": "copilot", "ok": false, "actor": "agent-runnable",
+            "says": "the token ends", "problem": format!("{SIGN_IN_ENDS}github-copilot"),
+            "ends_ms": 9});
+        let mut seen = Doctor::default();
+        assert!(turned_red(&mut seen, std::slice::from_ref(&line), 0).is_empty());
+        line["ends_ms"] = Value::Null;
+        assert_eq!(turned_red(&mut seen, &[line], 1).len(), 1);
     }
 
     #[test]

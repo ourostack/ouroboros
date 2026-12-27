@@ -1622,6 +1622,62 @@ fn doctor_counts_one_machine_once_whatever_its_copies_are_called() {
     }
 }
 
+/// Two copies hold the same sign-in: once one was told it ends, the other's doctor leaves it.
+#[test]
+fn a_sign_in_that_ends_is_left_to_the_copy_that_was_told() {
+    use ouro_daemon::heart::copies::end_left_to_another;
+    use ouro_daemon::senses::peers::{ELSEWHERE, HELD, doctor_said};
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let key = "twin copilot: sign_in_ends github-copilot";
+    let ends = w.clock.now_ms() + 20 * 60 * MINUTE;
+    let left = |machine: &str, ends| {
+        let place = w.place(machine, machine, &format!("host-{machine}"));
+        end_left_to_another(&report_at(&place, w.clock.now_ms()), key, ends, false)
+    };
+    // Exactly one of them is first in line for it.
+    let mut line = [left("mini", ends), left("studio", ends)];
+    line.sort();
+    assert_eq!(line, [None, Some(HELD)]);
+
+    let said = |quiet: Option<&str>| {
+        let told = json!({key: {"says": "it ends", "at_ms": w.clock.now_ms(), "probe": true, "ends_ms": ends, "quiet": quiet}});
+        std::fs::write(doctor_said(&w.root("mini")), told.to_string()).unwrap();
+        w.pass(3 * MINUTE, &[&a, &b]);
+        left("studio", ends)
+    };
+    // One that was itself left out says nothing of it.
+    assert_ne!(said(Some(ELSEWHERE)), Some(ELSEWHERE));
+    assert_eq!(said(None), Some(ELSEWHERE));
+    // A later date is another matter.
+    assert_ne!(left("studio", ends + 1), Some(ELSEWHERE));
+    // It went down minutes after it was told, so it may not have asked.
+    w.pass(10 * MINUTE, &[&b]);
+    assert_eq!(left("studio", ends), None);
+}
+
+#[test]
+fn a_copy_that_had_time_to_ask_about_a_sign_in_is_not_asked_over_when_it_goes_down() {
+    use ouro_daemon::heart::copies::end_left_to_another;
+    use ouro_daemon::senses::peers::{ELSEWHERE, doctor_said};
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let key = "twin copilot: sign_in_ends github-copilot";
+    let ends = w.clock.now_ms() + 20 * 60 * MINUTE;
+    let told = json!({key: {"says": "it ends", "at_ms": w.clock.now_ms(), "ends_ms": ends}});
+    std::fs::write(doctor_said(&w.root("mini")), told.to_string()).unwrap();
+    w.pass(40 * MINUTE, &[&a, &b]);
+    w.pass(10 * MINUTE, &[&b]);
+    let place = w.place("studio", "studio", "host-studio");
+    let copies = report_at(&place, w.clock.now_ms());
+    assert_eq!(
+        end_left_to_another(&copies, key, ends, false),
+        Some(ELSEWHERE)
+    );
+}
+
 #[test]
 fn a_run_cut_off_here_and_finished_by_another_copy_is_not_gone_on_with() {
     let w = World::new();
