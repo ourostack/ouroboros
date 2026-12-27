@@ -1,0 +1,231 @@
+//! What the model actually hears after the running engine changes.
+
+use ouro_core::{ContentBlock, ModelError, ModelEvent, ModelRequest, StopReason, Trust};
+use ouro_daemon::{Daemon, ENGINE_VERSION, TurnRequest};
+use ouro_mind::{prompt::turn_context_of, testing::ScriptedModel};
+use serde_json::json;
+use std::fs;
+use std::sync::{Condvar, Mutex};
+
+fn bundle(previous: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("reader.ouro");
+    fs::create_dir_all(root.join("psyche")).unwrap();
+    fs::write(root.join("psyche/SOUL.md"), "I keep promises.").unwrap();
+    fs::write(
+        root.join("agent.json"),
+        json!({
+            "name": "reader",
+            "outward": {"provider": "synthetic", "model": "synthetic-1"},
+            "inner": {"provider": "synthetic", "model": "synthetic-1"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    if let Some(previous) = previous {
+        fs::write(
+            root.join("bundle-meta.json"),
+            json!({"runtimeVersion": previous}).to_string(),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+fn turn(session: &str) -> TurnRequest {
+    let mut req = TurnRequest::new(session, "What changed?");
+    req.trust = Trust::Family;
+    req
+}
+
+fn answer() -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::TextDelta("Hello".into()),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ]
+}
+
+fn notice(request: &ModelRequest) -> Option<&str> {
+    let context = turn_context_of(request.messages.last().unwrap()).unwrap();
+    let start = context.find("\nOuroboros ")? + 1;
+    let text = context[start..].strip_suffix("\n</turn_context>").unwrap();
+    println!("{text}");
+    Some(text)
+}
+
+#[test]
+fn only_the_first_eligible_turn_gets_the_change_even_across_restarts() {
+    let dir = bundle(Some("v2-alpha.9"));
+    let root = dir.path().join("reader.ouro");
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+    let daemon = Daemon::open(&root).unwrap();
+    let mut friend = turn("friend");
+    friend.trust = Trust::Friend;
+    daemon.run_turn(&friend, &model).unwrap();
+    let mut child = turn("child");
+    child.transport = Some("subagent".into());
+    daemon.run_turn(&child, &model).unwrap();
+    let mut private = turn("scheduled:refusal-1");
+    private.transport = Some("scheduler".into());
+    daemon.run_turn(&private, &model).unwrap();
+    fs::write(
+        root.join("hooks.json"),
+        json!({"hooks": [{"event": "turnStart",
+        "action": {"decision": "block", "reason": "not admitted"}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let blocked = daemon.run_turn(&turn("blocked"), &model).unwrap();
+    assert_eq!(blocked.text, "blocked by hook: not admitted");
+    fs::write(root.join("hooks.json"), r#"{"hooks":[]}"#).unwrap();
+    drop(daemon);
+
+    let daemon = Daemon::open(&root).unwrap();
+    let mut opening = turn("first");
+    opening.inbound_key = Some("opening".into());
+    daemon.run_turn(&opening, &model).unwrap();
+    daemon.run_turn(&turn("first"), &model).unwrap();
+    drop(daemon);
+    Daemon::open(&root)
+        .unwrap()
+        .run_turn(&turn("second"), &model)
+        .unwrap();
+    let requests = model.requests();
+    let expected = format!("Ouroboros updated from v2-alpha.9 to {ENGINE_VERSION}.");
+    assert_eq!(
+        requests.iter().map(notice).collect::<Vec<_>>(),
+        [None, None, None, Some(expected.as_str()), None, None]
+    );
+    assert_eq!(requests[3].system, requests[4].system);
+    assert_eq!(
+        requests[4]
+            .messages
+            .iter()
+            .filter_map(turn_context_of)
+            .filter(|text| text.contains(&expected))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn no_change_on_a_fresh_install_or_the_same_version_and_a_rollback_says_both_versions() {
+    for previous in [None, Some(ENGINE_VERSION), Some("v2-99.0.0")] {
+        let dir = bundle(previous);
+        let daemon = Daemon::open(dir.path().join("reader.ouro")).unwrap();
+        let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+        daemon.run_turn(&turn("one"), &model).unwrap();
+        daemon.run_turn(&turn("two"), &model).unwrap();
+        let expected = (previous == Some("v2-99.0.0"))
+            .then(|| format!("Ouroboros went back from v2-99.0.0 to {ENGINE_VERSION}."));
+        let requests = model.requests();
+        assert_eq!(notice(&requests[0]), expected.as_deref());
+        assert_eq!(notice(&requests[1]), None);
+    }
+}
+
+#[test]
+fn simultaneous_sessions_do_not_wait_for_each_other_or_both_announce_the_update() {
+    let dir = bundle(Some("v2-alpha.9"));
+    let root = dir.path().join("reader.ouro");
+    let a = Daemon::open(&root).unwrap();
+    let b = Daemon::open(&root).unwrap();
+    a.arc_store().unwrap();
+    b.arc_store().unwrap();
+    let arrived = Mutex::new(0);
+    let both = Condvar::new();
+    let model = ScriptedModel::new(Box::new(move |_, _| {
+        let mut count = arrived.lock().unwrap();
+        *count += 1;
+        both.notify_all();
+        let (_count, wait) = both
+            .wait_timeout_while(count, crate::turn_watchdog::DEADLINE, |n| *n < 2)
+            .unwrap();
+        assert!(
+            !wait.timed_out(),
+            "the other session never reached the model"
+        );
+        Ok(answer())
+    }));
+    std::thread::scope(|scope| {
+        scope.spawn(|| a.run_turn(&turn("a"), &model).unwrap());
+        scope.spawn(|| b.run_turn(&turn("b"), &model).unwrap());
+    });
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.iter().filter_map(notice).count(), 1);
+}
+
+#[test]
+fn an_outage_before_the_first_step_retries_but_a_saved_step_is_already_a_receipt() {
+    let dir = bundle(Some("v2-alpha.9"));
+    let root = dir.path().join("reader.ouro");
+    let daemon = Daemon::open(&root).unwrap();
+    let outage = ScriptedModel::failing(ModelError::Unavailable("offline".into()));
+    assert!(daemon.run_turn(&turn("before"), &outage).is_err());
+    assert!(notice(&outage.requests()[0]).is_some());
+    drop(daemon);
+
+    let daemon = Daemon::open(&root).unwrap();
+    let interrupted = ScriptedModel::new(Box::new(|_, step| {
+        if step == 0 {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use("call", "sense_status", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        } else {
+            Err(ModelError::Unavailable("second step cut off".into()))
+        }
+    }));
+    assert!(daemon.run_turn(&turn("during"), &interrupted).is_err());
+    assert!(notice(&interrupted.requests()[0]).is_some());
+    assert_eq!(interrupted.call_count(), 2);
+    drop(daemon);
+
+    let daemon = Daemon::open(&root).unwrap();
+    let saved = daemon
+        .arc_store()
+        .unwrap()
+        .session_history_blob("during")
+        .unwrap()
+        .unwrap();
+    assert!(saved.contains("Ouroboros updated from"));
+    assert!(saved.contains("sense_status"));
+    let next = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+    daemon.run_turn(&turn("after"), &next).unwrap();
+    assert_eq!(notice(&next.requests()[0]), None);
+}
+
+#[test]
+fn interrupting_the_receipt_cannot_leave_a_saved_step_without_it() {
+    let dir = bundle(Some("v2-alpha.9"));
+    let root = dir.path().join("reader.ouro");
+    let daemon = Daemon::open(&root).unwrap();
+    let arc = daemon.arc_store().unwrap();
+    // Interrupt the receipt after SQLite has written the assistant step, before commit.
+    rusqlite::Connection::open(arc.path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER interrupt_receipt BEFORE UPDATE ON runtime_blobs
+         WHEN OLD.key = 'runtime_version_told' AND EXISTS (
+            SELECT 1 FROM runtime_blobs WHERE key = 'session_history:interrupted'
+         ) BEGIN SELECT RAISE(ABORT, 'receipt interrupted'); END;",
+        )
+        .unwrap();
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+    let error = daemon.run_turn(&turn("interrupted"), &model).unwrap_err();
+    assert!(error.to_string().contains("receipt interrupted"), "{error}");
+    assert!(arc.session_history_blob("interrupted").unwrap().is_none());
+    assert_eq!(
+        arc.told_runtime_version().unwrap().as_deref(),
+        Some("v2-alpha.9")
+    );
+    drop(arc);
+    drop(daemon);
+    let daemon = Daemon::open(&root).unwrap();
+    daemon.run_turn(&turn("retry"), &model).unwrap();
+    daemon.run_turn(&turn("later"), &model).unwrap();
+    let requests = model.requests();
+    assert!(notice(&requests[1]).is_some());
+    assert_eq!(notice(&requests[2]), None);
+}
