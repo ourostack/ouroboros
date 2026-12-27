@@ -3658,6 +3658,7 @@ fn a_tapback_made_before_takeover_is_not_toggled_by_the_other_copy() {
         if text {
             input["text"] = json!("At seven.");
             input["react_to"] = json!("map");
+            input["conversation_id"] = json!("teams:chat-ari");
         }
         let local = tapback_from(&first, &input).join().unwrap();
         assert!(!local.is_error, "{}", local.content);
@@ -3670,6 +3671,7 @@ fn a_tapback_made_before_takeover_is_not_toggled_by_the_other_copy() {
         assert!(!again.is_error, "{}", again.content);
         let receipt: Value = serde_json::from_str(&again.content).unwrap();
         assert_eq!(receipt["via"], "mini");
+        assert_eq!(receipt["conversation_id"], "chat-ari");
         assert_eq!(receipt["reacted"], true);
         assert_eq!(receipt["react_to"], input["react_to"]);
         assert_eq!(receipt["delivered"] == true, text);
@@ -3685,6 +3687,102 @@ fn a_tapback_made_before_takeover_is_not_toggled_by_the_other_copy() {
     assert_eq!(receipt["reacted"], true);
     assert_eq!(receipt["message_id"], "sent");
     assert_eq!(sent_by(&moved), 0);
+}
+
+#[test]
+fn a_tapback_is_not_repeated_when_the_sense_moves_before_takeover() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input =
+        json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+    let mut req = TurnRequest::new("desk", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("same-work".into());
+    let run = |copy: &Copy| copy.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    let original = run(&first);
+    assert_eq!(
+        *teams.sent.lock().unwrap(),
+        ["heart on photo"],
+        "{}",
+        original.text
+    );
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let moved = w.teams_on(&second);
+    w.pass(MINUTE, &[&first, &second]);
+    let retry = run(&second);
+    println!(
+        "Moved before takeover: {}; new posts: {}",
+        retry.text,
+        sent_by(&moved)
+    );
+    assert_eq!(sent_by(&moved), 0);
+    assert!(retry.text.contains("unconfirmed") && retry.delivered.is_empty());
+}
+
+#[test]
+fn a_tapback_with_handed_text_survives_interruption_without_delivery_credit() {
+    use ouro_core::{ContentBlock as Block, Message};
+    let (w, first, _second, teams) = teams_on_the_first();
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = json!({"sense":"teams","conversation_id":"a:chat","react":"heart","react_to":"photo","text":"At seven."});
+    let mut req = TurnRequest::new("session-1", "Answer and react.");
+    req.trust = Trust::Family;
+    req.inbound_key = Some("handoff".into());
+    let saved = json!([
+        Message::user_text(&req.message).with_id("turn:handoff"),
+        Message::assistant(vec![Block::tool_use(
+            "call_0",
+            "send_message",
+            input.clone()
+        )])
+        .with_id("step_1"),
+    ]);
+    first
+        .store
+        .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
+        .unwrap();
+    let out = tapback_from(&first, &input).join().unwrap();
+    let report = first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    let resumed = first
+        .store
+        .session_history_blob(&req.session)
+        .unwrap()
+        .unwrap();
+    let steps: Vec<Message> = serde_json::from_str(&resumed).unwrap();
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.content).unwrap()["handed"],
+        true
+    );
+    let Block::ToolResult {
+        content, is_error, ..
+    } = &steps[2].content[0]
+    else {
+        panic!("missing result")
+    };
+    println!("Interrupted handoff: {content}");
+    assert!(!is_error);
+    let receipt: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(receipt["handed"], true);
+    assert_eq!(receipt["reacted"], true);
+    assert!(receipt.get("delivered").is_none() && report.delivered.is_empty());
+    assert_eq!(
+        teams
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == "heart on photo")
+            .count(),
+        1
+    );
 }
 
 #[test]

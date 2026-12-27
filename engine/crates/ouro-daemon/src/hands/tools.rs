@@ -1282,7 +1282,7 @@ impl DaemonTools {
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
         // Keep this separate from the iMessage binding: a tapback never owns a text send.
-        if tap.is_some()
+        let turn = if tap.is_some()
             && made_here
             && ctx.subagent_depth == 0
             && !ctx.approved
@@ -1296,8 +1296,10 @@ impl DaemonTools {
                 &idempotency_key,
                 TAPBACK_BINDING,
             )
-            .map_err(|e| format!("could not save the tapback before sending: {e}"))?;
-        }
+            .map_err(|e| format!("could not save the tapback before sending: {e}"))?
+        } else {
+            None
+        };
         // Only after the text went out or was handed over. A tapback failure must not
         // turn that receipt into a failed send and invite a second copy of the text.
         let finish = |host: &Host, mut receipt: Value| -> Result<String, String> {
@@ -1313,9 +1315,26 @@ impl DaemonTools {
                     message_id: Some(tap.target.clone()),
                     in_reply_to: None,
                 };
-                let result = host.react_to_message(&on, tap.name, &tap.action(&dispatch));
+                let taken_over = turn.as_deref().is_some_and(|turn| {
+                    self.copies
+                        .get()
+                        .is_some_and(|copies| copies.started_elsewhere(turn))
+                });
+                let result = if taken_over {
+                    match tap.confirmed(host.store(), &dispatch) {
+                        Ok(Some(true)) => Ok(()),
+                        Ok(_) => Err(TAPBACK_UNCONFIRMED.into()),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    host.react_to_message(&on, tap.name, &tap.action(&dispatch))
+                };
                 if !message && let Err(why) = &result {
-                    return Err(format!("Tapback to {}: {why}", tap.target));
+                    return Err(if taken_over {
+                        why.clone()
+                    } else {
+                        format!("Tapback to {}: {why}", tap.target)
+                    });
                 }
                 tap.note(&mut receipt, result);
             }
@@ -2499,24 +2518,24 @@ fn bind_send_call(
     input: &Value,
     key: &str,
     prefix: &str,
-) -> ouro_arc::Result<()> {
+) -> ouro_arc::Result<Option<String>> {
     let Some(saved) = store.session_history_blob(session)? else {
         // Direct tool calls outside a turn have no saved step to resume.
-        return Ok(());
+        return Ok(None);
     };
     let history: Vec<Message> = serde_json::from_str(&saved)?;
     let Some(last) = history.iter().rev().find(|m| !m.proactive_outbound) else {
-        return Ok(());
+        return Ok(None);
     };
     let (Some(turn), Some(step)) = (
         history.iter().rev().find_map(crate::resume::turn_key),
         last.id.as_deref(),
     ) else {
-        return Ok(());
+        return Ok(None);
     };
     let calls = last.tool_uses();
     if !calls.contains(&(id, "send_message", input)) {
-        return Ok(());
+        return Ok(None);
     }
     if calls.iter().filter(|c| c.0 == id).count() != 1 {
         return Err(ouro_arc::ArcError::Invalid {
@@ -2525,7 +2544,8 @@ fn bind_send_call(
         });
     }
     let binding = send_binding(session, turn, step, id, input);
-    store.bind_send(&format!("{prefix}{binding}"), key)
+    store.bind_send(&format!("{prefix}{binding}"), key)?;
+    Ok(Some(turn.into()))
 }
 
 /// The result of a call that went out before the turn was cut off. A saved iMessage
@@ -2566,18 +2586,44 @@ pub(crate) fn sent_receipt(
         receipt["replayed"] = json!(true);
         return Ok(Some(receipt.to_string()));
     }
-    let confirmed = tap.confirmed(store, &Copies::call_id(session_id, &key))? == Some(true);
+    let confirmed = tap.confirmed(store, &Copies::call_id(session_id, &key))?;
     let mut receipt = if ouro_core::waiting::sends_message(input) {
-        let Some(text) = text_receipt(store, input, &to, Some(&binding), Some(&key))? else {
-            return Ok(None);
-        };
-        text
-    } else if confirmed {
+        if let Some(text) = text_receipt(store, input, &to, Some(&binding), Some(&key))? {
+            text
+        } else {
+            // A busy chat journals the handoff as an inbound, not a text delivery.
+            let handed = Handed {
+                from: session_id,
+                text: input["text"].as_str().unwrap_or_default(),
+                in_reply_to: to.in_reply_to,
+                key: &key,
+            };
+            let sql = "SELECT 'true' FROM inbound_journal
+                       WHERE idempotency_key = ?1 || ':' || transport || ':' || ?2
+                       AND json_extract(payload,'$.params.conversation_id') = ?3
+                       AND json_extract(payload,'$.params.transport_meta.relay.from') = ?4";
+            if store
+                .find_payload(
+                    sql,
+                    &[
+                        to.sense,
+                        &handed.journal_key(),
+                        to.conversation_id,
+                        session_id,
+                    ],
+                )?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            handed_over(to.sense, to.conversation_id, ALREADY_HANDED)
+        }
+    } else if confirmed == Some(true) {
         json!({"sense": to.sense, "conversation_id": to.conversation_id})
     } else {
         return Ok(None);
     };
-    tap.replay(&mut receipt, confirmed);
+    tap.replay(&mut receipt, confirmed == Some(true));
     Ok(Some(receipt.to_string()))
 }
 

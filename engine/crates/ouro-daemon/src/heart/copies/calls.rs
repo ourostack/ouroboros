@@ -955,6 +955,12 @@ impl Copies {
         id[..16].iter().map(|b| format!("{b:02x}")).collect()
     }
 
+    /// Another copy can have started this turn before the sense moved here. Its note
+    /// proves it had the turn, not which tapbacks it made.
+    pub(crate) fn started_elsewhere(&self, turn: &str) -> bool {
+        lock(&self.state).any_says(turn, |t| t.started_ms.is_some())
+    }
+
     /// The call to leave, and whether another machine had left it before.
     #[allow(clippy::too_many_arguments)]
     fn new_call(
@@ -1221,10 +1227,11 @@ impl Copies {
             Ok(status) => status,
             Err(e) => return Some(Err(e.to_string())),
         };
+        let target = json!({"sense":to.sense,"conversation_id":to.conversation_id});
         let mut receipt = if ouro_core::waiting::sends_message(input) {
-            said_receipt(input, primary?.receipt.as_ref()?)
+            said_receipt(&target, primary?.receipt.as_ref()?)
         } else if confirmed? {
-            json!({"sense":to.sense,"conversation_id":to.conversation_id})
+            target
         } else {
             return Some(Err(TAPBACK_UNCONFIRMED.into()));
         };
