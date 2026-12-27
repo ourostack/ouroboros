@@ -118,6 +118,8 @@ fn groups(
                     .unwrap_or_else(|| json!("Older copy: check the original condition, then use shell with wake_on or schedule_task with on_event.")),
                 remote_only: true,
             });
+            // The backup may be from before the pause.
+            orphan.paused |= watch.is_some_and(|w| w.paused);
             for turn in note
                 .turns
                 .iter()
@@ -214,11 +216,16 @@ pub(crate) fn declare(
     if let Some(work) = ended.get(&id) {
         result.include(work);
     }
+    // Its last note may say that one in the backup had finished: nothing to start again.
+    result
+        .watches
+        .retain(|key, _| group.watches.contains_key(key));
     for (key, watch) in group.watches {
         if watch.remote_only {
             result.watches.insert(key, watch);
         } else if let Some(local) = result.watches.get_mut(&key) {
             local.turns.extend(watch.turns);
+            local.paused |= watch.paused;
         }
     }
     let mut warnings = vec![match group.ago {
@@ -226,6 +233,9 @@ pub(crate) fn declare(
         None => format!("{}: last contact unknown.", label(&id)),
     }];
     warnings.push("If it is running but cut off, its old watches carry on until it reconnects, so one you restart can act twice.".into());
+    if before != now {
+        warnings.push("It was already declared lost and has told of no new work since, so nothing changed. If it came back unheard, declare it again once doctor names its work.".into());
+    }
     if id == UNKNOWN_MACHINE {
         warnings.push(
             "Only this backup's unknown group was changed; there is no machine id to notify."
@@ -256,7 +266,11 @@ impl Note {
         self.watching
             .retain(|w| w.created_at_ms.unwrap_or(self.at_ms) >= before);
         if let Some(ids) = &mut self.watches {
-            ids.retain(|id| self.watching.iter().any(|w| w.id == *id));
+            // An older build says what its watches are for without their ids.
+            ids.retain(|id| {
+                let mut told = self.watching.iter();
+                told.any(|w| w.id == *id || w.id.is_empty())
+            });
         }
     }
 }
