@@ -6,6 +6,7 @@ use super::{
     Startup, Status, parse_entries,
 };
 use crate::agent_json::{McpEdit, edit_mcp};
+use crate::heart::copies::Turn;
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -61,6 +62,13 @@ fn needs_newer_ouro(next: &Version, needs: Option<&str>, ouro: &str) -> Option<S
     (!met).then(|| format!("{next} needs ouro-v2 {needs} and this is {ouro}, so update Ouro first"))
 }
 
+/// Whether the move from `now` to `next` crosses alpha.60, which moves the records into files that
+/// an older Friends on another machine can't read (#3850).
+fn splits_records(now: &Version, next: &Version) -> bool {
+    let new_form = Version::parse("0.1.0-alpha.60").expect("a valid version");
+    now.cmp_precedence(&new_form).is_lt() && next.cmp_precedence(&new_form).is_ge()
+}
+
 /// Records the owner's choice for just this entry. Neither the server nor npm runs here.
 pub fn set_updates(root: &Path, server: &str, enabled: bool) -> Result<String, String> {
     let (text, config) = read_config(root)?;
@@ -99,6 +107,8 @@ pub(super) struct Package {
     /// take it first has had its hour.
     overdue: bool,
     check_error: Option<String>,
+    /// Why an update that is on waits, for more than a quiet moment.
+    held: Option<String>,
     rollback: Option<(Version, String)>,
 }
 
@@ -132,7 +142,7 @@ impl Package {
             "running": running.as_ref().map(Version::to_string),
             "published": self.published.as_ref().map(Version::to_string),
             "behind": behind,
-            "check_error": self.check_error,
+            "check_error": self.check_error.as_ref().or(self.held.as_ref().filter(|_| choice == Some("auto"))),
             "rollback": self.rollback.as_ref().filter(|_| choice == Some("auto")).map(|(v, why)| json!({"version": v.to_string(), "why": why})),
         })
     }
@@ -170,6 +180,7 @@ pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
                 needs: None,
                 overdue: false,
                 check_error: None,
+                held: None,
                 rollback: None,
             });
         }
@@ -218,10 +229,11 @@ impl ServerSlot {
         &mut self,
         latest: Option<&Result<Release, String>>,
         config: Result<(String, Value), String>,
-        first: bool,
+        turn: Turn,
     ) -> Option<Candidate> {
         let package = self.package.as_mut()?;
         package.pending = false;
+        package.held = None;
         if let Some(result) = latest {
             let release = result.as_ref().ok();
             let version = release.map(|r| r.version.clone());
@@ -252,43 +264,51 @@ impl ServerSlot {
             && let Some(why) =
                 needs_newer_ouro(newest, package.needs.as_deref(), ouro_core::build::VERSION)
         {
-            package.check_error = Some(why);
+            package.held = Some(why);
             return None;
         }
         if !ahead.is_gt() {
             return None;
         }
-        // Another machine that shares this bundle may have saved a version first, but never one
-        // that the registry doesn't have.
         let entries = parse_entries(&config).0;
         let ours = entries.iter().find(|e| same_launch(&self.entry, e));
-        let Some(saved) = ours
-            .and_then(version)
-            .filter(|v| v.cmp_precedence(newest).is_le())
-        else {
-            package.check_error = Some("server settings changed; run `ouro-v2 restart`".into());
+        let Some(saved) = ours.and_then(version) else {
+            package.held = Some("server settings changed; run `ouro-v2 restart`".into());
             return None;
         };
+        // Another machine that shares this bundle saved a release this one hasn't looked up yet.
+        if saved.cmp_precedence(newest).is_gt() {
+            package.held = Some(format!(
+                "agent.json names {saved}, which this machine takes once an hourly check finds it on npm"
+            ));
+            return None;
+        }
         package.pending = true;
         // Two machines that each save their own choice leave the bundle's sync a conflict, so
         // one takes a new release and the others follow the file, or take it an hour later.
-        let next = if first || package.overdue {
-            newest.clone()
-        } else if saved.cmp_precedence(&package.launch).is_gt() {
+        let moved = saved.cmp_precedence(&package.launch).is_gt();
+        let next = if moved && turn != Turn::Alone {
             saved
-        } else {
-            package.check_error = Some(format!(
+        } else if turn == Turn::Unsure {
+            return None;
+        } else if turn != Turn::Alone && splits_records(&package.launch, newest) {
+            package.held = Some(format!(
+                "{newest} keeps its records in a form that older Friends can't read, and other machines share this bundle. With all of them on, put {newest} in agent.json; each one follows"
+            ));
+            return None;
+        } else if turn == Turn::Later && !package.overdue {
+            package.held = Some(format!(
                 "another of the agent's machines takes {newest} first; this one follows within about an hour"
             ));
             return None;
+        } else {
+            newest.clone()
         };
-        package.check_error = None;
         let previous = match &self.state {
             ServerState::Connected { client, .. } if client.gone().is_none() => {
                 if running(client, &package.launch).as_ref() != Some(&package.launch) {
                     package.pending = false;
-                    package.check_error =
-                        Some("cannot verify the launch version; updates held".into());
+                    package.held = Some("cannot verify the launch version; updates held".into());
                     return None;
                 }
                 Some(Arc::downgrade(client))
@@ -333,9 +353,9 @@ impl McpClientTools {
             })
     }
 
-    /// `first` is whether this machine is the one to take a new release before the agent's others.
-    pub(crate) fn check_updates(&self, hourly: bool, first: bool, idle: impl Fn() -> bool) {
-        self.check_registry(hourly.then_some(REGISTRY), first, idle);
+    /// `turn` is where this machine stands among the agent's others in taking a new release.
+    pub(crate) fn check_updates(&self, hourly: bool, turn: Turn, idle: impl Fn() -> bool) {
+        self.check_registry(hourly.then_some(REGISTRY), turn, idle);
     }
 
     /// Exercise the production check against a synthetic registry in CLI tests.
@@ -343,12 +363,12 @@ impl McpClientTools {
     pub fn check_updates_on_loopback(
         &self,
         port: Option<u16>,
-        first: bool,
+        turn: Turn,
         idle: impl Fn() -> bool,
     ) {
         if self.update_due(port.is_some()) {
             let url = port.map(|port| format!("http://127.0.0.1:{port}"));
-            self.check_registry(url.as_deref(), first, idle);
+            self.check_registry(url.as_deref(), turn, idle);
         }
     }
 
@@ -370,7 +390,7 @@ impl McpClientTools {
         Ok(conn)
     }
 
-    fn check_registry(&self, url: Option<&str>, first: bool, idle: impl Fn() -> bool) {
+    fn check_registry(&self, url: Option<&str>, turn: Turn, idle: impl Fn() -> bool) {
         let Ok(_checking) = self.update_lock.try_lock() else {
             return;
         };
@@ -388,8 +408,7 @@ impl McpClientTools {
             })
             .collect();
         for idx in indices {
-            // A call that restarts a server that is down waits for the new release's answer.
-            let Ok(_restarting) = self.restart_locks[idx].try_lock() else {
+            let Ok(restarting) = self.restart_locks[idx].try_lock() else {
                 continue;
             };
             let config = read_config(&self.bundle_root);
@@ -398,9 +417,12 @@ impl McpClientTools {
                 if inner.closed {
                     return;
                 }
-                inner.slots[idx].candidate(latest.as_ref(), config, first)
+                inner.slots[idx].candidate(latest.as_ref(), config, turn)
             };
             let Some(candidate) = candidate else { continue };
+            // A call to a server that is down waits for the new release's answer. One to a server
+            // that is up never waits for the trial.
+            let _restarting = candidate.previous.is_none().then_some(restarting);
             if !idle() {
                 continue;
             }
