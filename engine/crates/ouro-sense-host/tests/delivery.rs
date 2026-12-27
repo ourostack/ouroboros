@@ -340,6 +340,88 @@ fn boundary_cleared_peer_keys_cannot_reopen_without_a_refusal_proof() {
 }
 
 #[test]
+fn boundary_a_cleared_legacy_answer_does_not_restart_the_original_turn() {
+    let clock = Arc::new(ouro_core::ManualClock::new(100_000));
+    let ran = Arc::new(AtomicBool::new(false));
+    let seen = ran.clone();
+    let rig = rig_on(
+        clock,
+        FnRunner::new(move |_, _| {
+            seen.store(true, Ordering::SeqCst);
+            TurnReply::Text("not another send".into())
+        }),
+        manual_peers,
+    );
+    let turn = "a2a:a2a:interrupted";
+    let key = "out:a2a:a2a:interrupted:1";
+    let mut p = from_peer("interrupted", "are you there?");
+    p.conversation_id = "c1".into();
+    rig.store.record_inbound(&ouro_arc::InboundEvent {
+        transport:"a2a", idempotency_key:turn,
+        payload:&serde_json::json!({"key":turn,"sense_id":"a2a","params":p,"bound_approval":null})
+    }, 98_000).unwrap();
+    rig.store.begin_turn(turn, 3, 98_000).unwrap();
+    stuck_on(&rig, "a2a", key, 99_000);
+    rig.store.quarantine_side_effect(key, 99_001).unwrap();
+    rig.store.clear_side_effect(key, 99_002).unwrap();
+    let peer = Scripted::new(|_, _| Ok(()));
+    let client = connect_as(&rig, "a2a", peer.clone());
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    rig.host.shutdown();
+    assert!(!ran.load(Ordering::SeqCst));
+    assert!(peer.kinds().is_empty());
+    assert_eq!(rig.store.get_side_effect(key).unwrap().unwrap().attempts, 1);
+}
+
+#[test]
+fn boundary_a_replaced_busy_approval_is_never_dispatched_or_credited() {
+    use ouro_sense_host::runner::ApprovalPrompt;
+    let clock = Arc::new(ouro_core::ManualClock::new(100_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(|req, _| {
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: format!("cp-{}", req.text),
+                digest: format!("digest-{}", req.text),
+                summary: format!("private-card-{}", req.text),
+                min_trust: ouro_core::Trust::Friend,
+                expires_at_ms: 101_000,
+            })
+        }),
+        manual_peers,
+    );
+    let peer = Scripted::new(|_, n| if n == 1 { Err(peer_busy()) } else { Ok(()) });
+    let client = connect_as(&rig, "a2a", peer.clone());
+    for key in ["original", "replacement"] {
+        client.send_inbound(&from_peer(key, key)).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    clock.advance(20);
+    rig.host.sweep_stuck_outbound();
+    clock.advance(1_000);
+    rig.host.sweep_stuck_outbound();
+    client.shutdown();
+    rig.host.shutdown();
+    assert_eq!(peer.kinds().len(), 2);
+    assert!(
+        rig.store
+            .side_effect_payload("decisions:delivered:cp-original")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        rig.store
+            .side_effect_payload("decisions:delivered:cp-replacement")
+            .unwrap()
+            .is_some()
+    );
+    let tasks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert!(!tasks[0].prompt.contains("private-card-original"));
+}
+
+#[test]
 fn boundary_two_busy_turn_replies_are_paced_not_abandoned() {
     let clock = Arc::new(ouro_core::ManualClock::new(100_000));
     let rig = rig_on(clock.clone(), echo_runner(), manual_peers);
