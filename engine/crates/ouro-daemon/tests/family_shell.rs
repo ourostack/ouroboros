@@ -145,6 +145,22 @@ fn a_family_turn_creates_a_keychain_item_and_a_friend_turn_cannot() {
     assert!(deleted);
 }
 
+/// Electron and other apps abort when macOS won't register them. This registers one that shows
+/// nothing, and macOS answers -1 for one it left out.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_family_turn_starts_apps_and_a_friend_turn_cannot() {
+    let app = "osascript -l JavaScript -e 'ObjC.import(\"AppKit\"); \
+        $.NSApplication.sharedApplication.setActivationPolicy(2); \
+        \"app \" + $.NSRunningApplication.currentApplication.processIdentifier'";
+    let (family, friend) = at_each_trust(app, false);
+    assert_ran_as_the_owner(&family);
+    let said = family.0["stdout"].as_str().unwrap();
+    let pid = said.trim().strip_prefix("app ").unwrap();
+    assert!(pid.parse::<i32>().unwrap() > 0, "{said}");
+    assert_blocked(&friend.expect("macOS always has Seatbelt"));
+}
+
 /// A guest's shell can't leave anything that later acts for the owner, or open the agent's private
 /// folders, by any route.
 #[cfg(unix)]
