@@ -12,7 +12,7 @@
 //! - The owner's turns are told of any chat that has owed a message for more than
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
-use super::{Ctx, Host, conv_key, lock, sense_pause_flag};
+use super::{Ctx, Host, conv_key, lock, outside, sense_pause_flag};
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     ReplayTurn,
@@ -168,8 +168,12 @@ impl Host {
             let when = ago(now, m.received_at_ms);
             out.push_str(&format!("- {when}, {who}{replied}:\n"));
             let heading = InboundParams::deserialize(params).ok();
-            let heading = heading.and_then(|p| self.heading(&p, false));
             let words = clip(&message_text(&m.payload), OWED_QUOTE_CHARS);
+            let words = match &heading {
+                Some(p) => outside::marked(p, words),
+                None => words,
+            };
+            let heading = heading.and_then(|p| self.heading(&p, false));
             for line in heading.iter().map(String::as_str).chain(words.lines()) {
                 out.push_str(&format!("  > {line}\n"));
             }
@@ -283,7 +287,8 @@ impl Host {
         if is_owed_replay(&ctx.job.key)
             && let Some(newest) = owed.pop()
         {
-            return (message_text(&newest.payload), owed, check_first);
+            let words = outside::marked(&ctx.job.params, message_text(&newest.payload));
+            return (words, owed, check_first);
         }
         (ctx.asked.clone(), owed, check_first)
     }

@@ -854,6 +854,10 @@ pub struct ToolDescriptor {
     /// the owner uses, so [`crate::exec::offered_tools`] keeps it from the guests it would refuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refuses_guests: bool,
+    /// Where its results' words come from, when nobody in the chat and not the agent wrote
+    /// them: each result is marked with it, or with the exact place the result names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<String>,
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -887,12 +891,19 @@ impl ToolDescriptor {
             defer_loading: false,
             takes_repeatable: false,
             refuses_guests: false,
+            outside: None,
         }
     }
 
     /// Lets a call of this tool say it is [`REPEATABLE`].
     pub fn with_repeatable(mut self) -> Self {
         self.takes_repeatable = true;
+        self
+    }
+
+    /// Says its results hold words `from` outside the chat (see [`crate::outside`]).
+    pub fn with_outside(mut self, from: impl Into<String>) -> Self {
+        self.outside = Some(from.into());
         self
     }
 
