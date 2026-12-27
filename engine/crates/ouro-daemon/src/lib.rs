@@ -2213,11 +2213,7 @@ impl Daemon {
         let workspace_root = bundle.root().to_path_buf();
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let redactor = Arc::new(SecretRedactor::new());
-        let extensions = Arc::new(BundleExtensions::load(
-            bundle.root(),
-            Vec::new(),
-            &ouro_hands::plugins::Lockfile::default(),
-        ));
+        let extensions = Arc::new(BundleExtensions::load(bundle.root(), Vec::new(), None));
         let credentials = CredentialManager::new(bundle.agent.name.clone(), Arc::clone(&redactor));
         let credentials = match ouro_vault::AgentVault::of(bundle.root()) {
             Some(vault) => {
@@ -2457,7 +2453,7 @@ impl Daemon {
         }
         let latest = self.versions.latest();
         let mut extensions =
-            BundleExtensions::load(bundle.root(), plugins, &latest.extensions.pins);
+            BundleExtensions::load(bundle.root(), plugins, Some(&latest.extensions));
         extensions.absent = absent;
         extensions.broken.append(&mut broken);
         Arc::new(extensions)
