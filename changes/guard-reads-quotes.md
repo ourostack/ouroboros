@@ -1,0 +1,1 @@
+An agent's shell commands are no longer refused for brackets or stars that can't match its friends store, such as `python3 -c 'print(d["x"])'`. When a command is refused because it could change that store, the refusal now names the word it stopped on and what that word reaches.

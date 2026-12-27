@@ -424,7 +424,8 @@ impl Rest {
             return Err("a tapback needs Friend trust".into());
         }
         let mut to = self.reply.clone().ok_or("no message to react to")?;
-        if !on.is_null() {
+        // Some models fill every field, so a blank one names no message.
+        if !on.is_null() && on.as_str().is_none_or(|id| !id.trim().is_empty()) {
             // A Telegram id can come as a number.
             let id = on.as_str().map(str::trim);
             to.message_id = Some(id.map_or_else(|| on.to_string(), Into::into));
@@ -482,12 +483,9 @@ impl ToolExecutor for Rest {
             why => format!("rested: {why}"),
         };
         let mut receipt = json!({"session":ctx.session_id, "reason":reason});
-        if let Some(value) = call.input.get("react") {
-            let Some(name) = value
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 64)
-            else {
+        let react = &call.input["react"];
+        if !react.is_null() && react.as_str().is_none_or(|name| !name.trim().is_empty()) {
+            let Some(name) = react.as_str().map(str::trim).filter(|s| s.len() <= 64) else {
                 return ToolOutcome::error(
                     "Use a short reaction name such as heart, or omit react.",
                 );

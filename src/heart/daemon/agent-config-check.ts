@@ -11,6 +11,7 @@ import {
   type ProviderCredentialPool,
   type ProviderCredentialRecord,
 } from "../provider-credentials"
+import type { ProviderChainEntry } from "../provider-fallback"
 import { recordProviderLaneReadiness } from "../provider-readiness-cache"
 import { isCredentialVaultNotConfiguredError, vaultCreateRecoverFix, vaultUnlockReplaceRecoverFix } from "../../repertoire/vault-unlock"
 import {
@@ -35,6 +36,10 @@ export interface ConfigCheckResult {
   vaultUnlockRejected?: boolean
   /** The vault answered; the provider itself failed its live check. */
   providerFailure?: boolean
+  /** With `tryBackups`: a main provider failed, and this entry of the agent's own fallback chain answered in its place. */
+  backup?: ProviderChainEntry
+  /** With `tryBackups`: a main provider failed in a way turns fall back on, and no backup answered either. */
+  backupsFailed?: boolean
 }
 
 export type ProviderPing = (
@@ -49,6 +54,8 @@ export interface LiveConfigCheckDeps {
   onProgress?: (message: string) => void
   providerPingOptions?: Pick<ProviderPingOptions, "attemptPolicy" | "timeoutMs">
   recordReadiness?: boolean
+  /** When a main provider fails, ask the agent's `providerFallback` chain too, as a turn would. */
+  tryBackups?: boolean
 }
 
 type FacingName = "humanFacing" | "agentFacing"
@@ -196,7 +203,7 @@ function readAgentConfigForProviderCheck(
 }
 
 type ProviderSelectionResult =
-  | { ok: true; disabled: false; agentRoot: string; bindings: ProviderBindings }
+  | { ok: true; disabled: false; agentRoot: string; bindings: ProviderBindings; fallbacks: ProviderChainEntry[] }
   | { ok: true; disabled: true }
   | { ok: false; result: ConfigCheckResult }
 
@@ -220,7 +227,17 @@ function readProviderSelectionForCheck(
     disabled: false,
     agentRoot: agentRootFor(agentName, bundlesRoot),
     bindings,
+    fallbacks: readFallbacks(configResult.parsed.providerFallback),
   }
+}
+
+/** The usable `providerFallback` entries. Loading the agent's config reports the others; here they are only not asked. */
+function readFallbacks(raw: unknown): ProviderChainEntry[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((entry: { provider?: unknown; model?: unknown } | null) =>
+    typeof entry?.provider === "string" && isAgentProvider(entry.provider) && typeof entry.model === "string"
+      ? [{ provider: entry.provider, model: entry.model }]
+      : [])
 }
 
 function providerCredentialConfig(record: ProviderCredentialRecord): Record<string, unknown> {
@@ -445,6 +462,46 @@ function providerPingSubject(agentName: string, lanes: ProviderLane[]): string {
   return `${agentName} (${laneList})`
 }
 
+type FailedLane = { lane: ProviderLane; group: { provider: AgentProvider; model: string }; result: Exclude<PingResult, { ok: true }> }
+
+/**
+ * Which entry of its own chain each failed lane would be answered by, asked in the order a turn tries them. A failure turns
+ * don't fall back on (a malformed request, say) has no backup, whatever else would answer.
+ */
+async function findBackups(
+  agentName: string,
+  bindings: ProviderBindings,
+  fallbacks: ProviderChainEntry[],
+  failures: FailedLane[],
+  asked: Array<{ group: { provider: AgentProvider; model: string }; result: PingResult }>,
+  ping: ProviderPing,
+  pingOptions: LiveConfigCheckDeps["providerPingOptions"],
+): Promise<Map<ProviderLane, ProviderChainEntry>> {
+  const key = (entry: ProviderChainEntry): string => `${entry.provider}\0${entry.model}`
+  const answers = new Map(asked.map(({ group, result }) => [key(group), result.ok]))
+  const backups = new Map<ProviderLane, ProviderChainEntry>()
+  // Loaded only once a provider has failed: this file is part of every `ouro` start (lean-startup.test.ts).
+  const { fallsBackOn, providerFallbackChain } = await import("../provider-fallback")
+  for (const { lane, result } of failures) {
+    if (!fallsBackOn(result.classification)) continue
+    const chain = providerFallbackChain({ humanFacing: bindings.outward, agentFacing: bindings.inner, providerFallback: fallbacks }, lane)
+    for (const entry of chain.slice(1)) {
+      if (!answers.has(key(entry))) {
+        // Read only now, and on its own: a missing backup key must not fail the read of the main providers' keys.
+        const read = await refreshProviderCredentialPool(agentName, { providers: [entry.provider], skipCache: true })
+        const record = read.ok ? credentialRecordForLane(read.pool, entry.provider) : undefined
+        answers.set(key(entry), record !== undefined
+          && (await ping(entry.provider, providerCredentialConfig(record), { model: entry.model, ...pingOptions })).ok)
+      }
+      if (answers.get(key(entry))) {
+        backups.set(lane, entry)
+        break
+      }
+    }
+  }
+  return backups
+}
+
 /**
  * Structural validation only. Live provider credential validation belongs to
  * checkAgentConfigWithProviderHealth(), which reads the agent vault and pings.
@@ -483,6 +540,7 @@ export async function checkAgentConfigWithProviderHealth(
   deps.onProgress?.(selectedProviderPlan(agentName, selectionResult.bindings))
 
   const ping = deps.pingProvider ?? ((await import("../provider-ping")).pingProvider as unknown as ProviderPing)
+  const fallbacks = deps.tryBackups ? selectionResult.fallbacks : []
   const providers = selectedProvidersForBindings(selectionResult.bindings)
   const poolResult = await refreshProviderCredentialPool(
     agentName,
@@ -547,6 +605,11 @@ export async function checkAgentConfigWithProviderHealth(
     return { group, result }
   }))
 
+  const failures = pingResults.flatMap(({ group, result }) => result.ok ? [] : group.lanes.map((lane) => ({ lane, group, result })))
+  const backups = fallbacks.length > 0 && failures.length > 0
+    ? await findBackups(agentName, selectionResult.bindings, fallbacks, failures, pingResults, ping, deps.providerPingOptions)
+    : null
+
   let firstFailure: ConfigCheckResult | null = null
   for (const { group, result } of pingResults) {
     if (!result.ok) {
@@ -563,6 +626,7 @@ export async function checkAgentConfigWithProviderHealth(
             checkedAt: new Date().toISOString(),
             error: result.message,
             attempts: pingAttemptCount(result),
+            ...(backups?.get(lane) ? { backup: backups.get(lane) } : {}),
           })
         }
       }
@@ -586,7 +650,13 @@ export async function checkAgentConfigWithProviderHealth(
     }
   }
 
-  if (firstFailure) return firstFailure
+  if (firstFailure) {
+    if (!backups) return firstFailure
+    const backup = failures.every(({ lane }) => backups.get(lane)) ? backups.get(failures[0].lane) : undefined
+    if (backup) return { ...firstFailure, backup }
+    const { fallsBackOn } = await import("../provider-fallback")
+    return failures.every(({ result }) => fallsBackOn(result.classification)) ? { ...firstFailure, backupsFailed: true } : firstFailure
+  }
 
   emitNervesEvent({
     component: "daemon",

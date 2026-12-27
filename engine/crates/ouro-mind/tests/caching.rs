@@ -2,7 +2,7 @@
 
 use crate::common::*;
 use ouro_core::{
-    CompactionKind, ContentBlock, Message, SystemBlock, ToolDescriptor,
+    CompactionKind, ContentBlock, Message, SystemBlock, ToolDescriptor, Trust,
     apply_conversation_cache_checkpoint,
 };
 use ouro_mind::prompt::{
@@ -124,7 +124,11 @@ fn turn_two_resends_everything_turn_one_sent_byte_for_byte() {
     }
     assert_eq!(
         turn2.system,
-        vec![SystemBlock::cached(cache_friendly_system_text(&b, RULES))]
+        vec![SystemBlock::cached(cache_friendly_system_text(
+            &b,
+            RULES,
+            Trust::Own
+        ))]
     );
     assert!(turn2.system[0].text.ends_with(TURN_CONTEXT_CONTRACT));
     assert!(!turn2.system[0].text.contains("time_utc"));
@@ -210,7 +214,7 @@ fn the_default_layout_is_unchanged_and_changes_the_system_prompt_every_turn() {
     assert_eq!(
         t1.system,
         vec![
-            SystemBlock::cached(stable_system_text(&b, RULES)),
+            SystemBlock::cached(stable_system_text(&b, RULES, Trust::Own)),
             SystemBlock::plain("time_utc: 2026-12-13T10:00:00Z"),
         ]
     );
@@ -298,7 +302,7 @@ fn with_no_user_turn_to_carry_it_the_evidence_becomes_a_trailing_system_block() 
     assert_eq!(p.system.len(), 2);
     assert_eq!(
         p.system[0],
-        SystemBlock::cached(cache_friendly_system_text(&b, RULES))
+        SystemBlock::cached(cache_friendly_system_text(&b, RULES, Trust::Own))
     );
     assert_eq!(p.system[1].cache_control, None);
     assert_eq!(

@@ -7,7 +7,7 @@
 - **Native Ouro HX Companions:** [macOS SwiftUI](apps/apple/README.md) · [Windows WinUI 3](apps/windows/README.md)
 - **Pinned Agent Plugins 1.0:** [`plugins/`](../plugins/README.md) · [`plugins/marketplace.json`](../plugins/marketplace.json)
 
-> **Status:** Preview on `main` (`ouro-v2`, `v2-*` GitHub prereleases). The shipping npm release (`npx ouro.bot@latest`) continues to serve v1 (`@ouro.bot/cli`) until live shadow/replay cutover gates complete.
+> **Status:** Preview on `main` (`ouro-v2`, `v2-*` GitHub releases). The shipping npm release (`npx ouro.bot@latest`) continues to serve v1 (`@ouro.bot/cli`) until live shadow/replay cutover gates complete.
 
 ## Verified Resource Budgets & Engineering Bar
 
@@ -320,4 +320,6 @@ cargo run --release --locked -p ouro-eval -- run --json
 cargo run --release --locked -p ouro-eval -- bench --iterations 7 --settle-ms 500
 ```
 
-Cross-platform release archives (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`) are packaged deterministically with [`tools/package-release.py`](tools/package-release.py) and published on `v2-*` tags with `SHA256SUMS.txt` and SLSA build provenance via [`.github/workflows/rust-v2-release.yml`](../.github/workflows/rust-v2-release.yml).
+Cross-platform release archives (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`) are packaged deterministically with [`tools/package-release.py`](tools/package-release.py) and published with `SHA256SUMS.txt` and SLSA build provenance via [`.github/workflows/rust-v2-release.yml`](../.github/workflows/rust-v2-release.yml).
+
+Each merge to `main` that changes the engine's source is released by that workflow as the next `v2-X.Y.Z`. Merges that land while a release is running share the next one. Never push a `v2-*` tag by hand: it releases nothing, and the numbering skips past it. To withdraw a release, delete the release but keep its tag, so its number isn't used again.

@@ -6563,7 +6563,7 @@ describe("specialist integration (zero agents -> serpent guide)", () => {
       "sk-ant-oat01-test-token",
     ], deps)
 
-    expect(mockHealthCheck).toHaveBeenCalledWith("ExplicitBot", "/tmp/AgentBundles")
+    expect(mockHealthCheck).toHaveBeenCalledWith("ExplicitBot", "/tmp/AgentBundles", { tryBackups: true })
     expect(startChat).toHaveBeenCalledWith("ExplicitBot")
     expect(result).toBe("")
   })
@@ -6608,7 +6608,7 @@ describe("specialist integration (zero agents -> serpent guide)", () => {
     ], deps)
 
     expect(runHatchFlow).toHaveBeenCalled()
-    expect(mockHealthCheck).toHaveBeenCalledWith("ExplicitBot", "/tmp/AgentBundles")
+    expect(mockHealthCheck).toHaveBeenCalledWith("ExplicitBot", "/tmp/AgentBundles", { tryBackups: true })
     expect(startChat).not.toHaveBeenCalled()
     expect(result).toContain("provider token expired")
     expect(result).toContain("run ouro auth --agent ExplicitBot --provider anthropic")
@@ -9137,8 +9137,11 @@ describe("chat provider health check", () => {
     expect(result).toContain("azure token expired")
   })
 
-  it("ouro chat proceeds when provider health check passes", async () => {
-    mockHealthCheck.mockResolvedValueOnce({ ok: true })
+  it.each([
+    ["when provider health check passes", { ok: true }, null],
+    ["on the backup, saying why, when the main provider fails and a fallback answers", { ok: false, error: "credit balance is too low", backup: { provider: "minimax", model: "MiniMax-M3" } }, "answering on the backup: minimax / MiniMax-M3"],
+  ])("ouro chat proceeds %s", async (_when, health, says) => {
+    mockHealthCheck.mockResolvedValueOnce(health)
     const startChat = vi.fn(async () => {})
     const deps = {
       socketPath: "/tmp/ouro-test.sock",
@@ -9158,6 +9161,7 @@ describe("chat provider health check", () => {
     await runOuroCli(["chat", "slugger"], deps)
 
     expect(startChat).toHaveBeenCalledWith("slugger")
+    if (says) expect(deps.writeStdout).toHaveBeenCalledWith(expect.stringContaining(says))
   })
 
   it("bare ouro with single agent bails when provider health check fails", async () => {

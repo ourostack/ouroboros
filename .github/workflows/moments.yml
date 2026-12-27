@@ -30,6 +30,8 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
+      # Chosen 2026-12-27 by ax-and-harness-show: six at once hit the model account's rate limit.
+      max-parallel: 2
       matrix:
         include:
           # `insists` is how many restarts, or copies, go out when a model makes the same call again.

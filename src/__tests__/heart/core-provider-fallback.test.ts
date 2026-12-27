@@ -278,7 +278,9 @@ describe("automatic provider fallback within a turn", () => {
     expect(result.errorClassification).toBe("auth-failure")
     expect(callbacks.errors.filter((error) => error.severity === "terminal")).toHaveLength(1)
     expect(eventsNamed("engine.provider_served")).toEqual([])
-    expect(notices).toEqual([])
+    // Nobody got an answer, and waiting won't fix credit or a key, so the owner hears it without a model.
+    expect(eventsNamed("engine.provider_chain_failed")).toHaveLength(1)
+    expect(notices).toEqual([expect.objectContaining({ text: expect.stringContaining("I can't answer anyone right now: Claude is out of credit or over its usage limit, and MiniMax is") })])
   })
 
   it("skips a fallback entry with no credentials", async () => {

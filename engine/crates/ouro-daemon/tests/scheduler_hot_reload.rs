@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 const MINUTE_MS: u64 = 60_000;
 const HEARTBEAT: &str = "Check the owner's open loops.";
+const CHECKIN: &str = "Ask how the week is going.";
 const STANDUP: &str = "Draft the standup notes.";
 const SAM_PHONE: &str = "+15550100002";
 
@@ -67,6 +68,15 @@ fn habit(status: &str, cadence: &str, body: &str) -> String {
     format!(
         "---\ncadence: {cadence}\nstatus: {status}\nlastRun: 2026-12-10T08:00:00Z\n---\n{body}\n"
     )
+}
+
+/// Leaves only the test's own habits to run.
+fn pause_heartbeat(root: &Path) {
+    write_file(
+        root,
+        "habits/heartbeat.md",
+        &habit("paused", "30m", HEARTBEAT),
+    );
 }
 
 fn open(root: &Path, now_ms: u64) -> (Arc<ManualClock>, Arc<Daemon>) {
@@ -219,11 +229,8 @@ fn a_habit_paused_on_disk_does_not_run_at_the_next_tick_with_no_turn_between() {
 fn a_habit_deleted_on_disk_is_retired_at_the_next_tick_and_never_runs_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path());
-    write_file(
-        &root,
-        "habits/heartbeat.md",
-        &habit("active", "30m", HEARTBEAT),
-    );
+    pause_heartbeat(&root);
+    write_file(&root, "habits/checkin.md", &habit("active", "30m", CHECKIN));
     write_file(&root, "habits/standup.md", &habit("active", "30m", STANDUP));
     let (clock, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
     // A habit the agent saved itself, with no file behind it.
@@ -246,37 +253,37 @@ fn a_habit_deleted_on_disk_is_retired_at_the_next_tick_and_never_runs_again() {
     let scheduler = scheduler_for(&daemon, &model);
     assert_eq!(
         sorted(scheduler.tick().habits_ran),
-        ["heartbeat", "standup", "stretch"]
+        ["checkin", "standup", "stretch"]
     );
 
-    // The owner deletes heartbeat's file. No chat turn runs before the next tick.
-    std::fs::remove_file(root.join("habits/heartbeat.md")).unwrap();
+    // The owner deletes checkin's file. No chat turn runs before the next tick.
+    std::fs::remove_file(root.join("habits/checkin.md")).unwrap();
     clock.advance(30 * MINUTE_MS);
     let report = scheduler.tick();
     assert_eq!(sorted(report.habits_ran.clone()), ["standup", "stretch"]);
     assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(model.saw(HEARTBEAT), 1, "the deleted habit ran again");
+    assert_eq!(model.saw(CHECKIN), 1, "the deleted habit ran again");
 
     // Retired from the store, saying which file went; the agent's own habit is untouched.
-    assert_eq!(stored_habit(&daemon, "heartbeat"), None);
+    assert_eq!(stored_habit(&daemon, "checkin"), None);
     assert_eq!(
         stored_habit(&daemon, "stretch").unwrap()["body"],
         "Remind the owner to stretch."
     );
     let retired = events(&daemon, "daemon", "habit_retired");
     assert_eq!(retired.len(), 1, "{retired:?}");
-    assert_eq!(retired[0].attrs["habit_id"], "heartbeat");
-    assert_eq!(retired[0].attrs["source"], "habits/heartbeat.md");
+    assert_eq!(retired[0].attrs["habit_id"], "checkin");
+    assert_eq!(retired[0].attrs["source"], "habits/checkin.md");
     assert_eq!(retired[0].attrs["reason"], "file_removed");
     // Its runs stay on record.
     let store = daemon.arc_store().unwrap();
-    assert!(store.latest_habit_receipt("heartbeat").unwrap().is_some());
+    assert!(store.latest_habit_receipt("checkin").unwrap().is_some());
 
     // Asked to run it now, the daemon says it is gone.
     let refused = run_habit_now_on_daemon(
         &daemon,
         Arc::clone(&model) as Arc<dyn ModelExecutor>,
-        "heartbeat",
+        "checkin",
     )
     .unwrap_err();
     assert!(refused.to_string().contains("not found"), "{refused}");
@@ -284,19 +291,15 @@ fn a_habit_deleted_on_disk_is_retired_at_the_next_tick_and_never_runs_again() {
     // It never runs again, and nothing more is retired.
     clock.advance(30 * MINUTE_MS);
     assert_eq!(sorted(scheduler.tick().habits_ran), ["standup", "stretch"]);
-    assert_eq!(model.saw(HEARTBEAT), 1);
+    assert_eq!(model.saw(CHECKIN), 1);
     assert_eq!(events(&daemon, "daemon", "habit_retired").len(), 1);
 
     // Put back, it is a habit again.
-    write_file(
-        &root,
-        "habits/heartbeat.md",
-        &habit("active", "30m", HEARTBEAT),
-    );
+    write_file(&root, "habits/checkin.md", &habit("active", "30m", CHECKIN));
     clock.advance(30 * MINUTE_MS);
     assert_eq!(
         sorted(scheduler.tick().habits_ran),
-        ["heartbeat", "standup", "stretch"]
+        ["checkin", "standup", "stretch"]
     );
 }
 
@@ -304,6 +307,7 @@ fn a_habit_deleted_on_disk_is_retired_at_the_next_tick_and_never_runs_again() {
 fn a_habit_file_that_stops_defining_a_habit_is_retired_until_it_does_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path());
+    pause_heartbeat(&root);
     write_file(&root, "habits/standup.md", &habit("active", "30m", STANDUP));
     let (clock, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
     let model = Recorder::new();
@@ -390,24 +394,21 @@ fn a_habit_paused_while_an_earlier_run_in_the_same_tick_takes_its_time_does_not_
 fn a_habit_file_deleted_while_the_daemon_was_stopped_is_retired_as_it_starts() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path());
-    write_file(
-        &root,
-        "habits/heartbeat.md",
-        &habit("active", "30m", HEARTBEAT),
-    );
+    pause_heartbeat(&root);
+    write_file(&root, "habits/checkin.md", &habit("active", "30m", CHECKIN));
     {
         let (_, daemon) = open(&root, at("2026-12-10T08:30:00Z"));
         let scheduler = scheduler_for(&daemon, &Recorder::new());
-        assert_eq!(scheduler.tick().habits_ran, ["heartbeat"]);
+        assert_eq!(scheduler.tick().habits_ran, ["checkin"]);
     }
 
-    std::fs::remove_file(root.join("habits/heartbeat.md")).unwrap();
+    std::fs::remove_file(root.join("habits/checkin.md")).unwrap();
     let (_, daemon) = open(&root, at("2026-12-10T09:00:00Z"));
     let model = Recorder::new();
     let report = scheduler_for(&daemon, &model).tick();
     assert!(report.habits_ran.is_empty(), "{report:?}");
     assert_eq!(model.count(), 0);
-    assert_eq!(stored_habit(&daemon, "heartbeat"), None);
+    assert_eq!(stored_habit(&daemon, "checkin"), None);
     assert_eq!(events(&daemon, "daemon", "habit_retired").len(), 1);
 }
 
@@ -437,4 +438,171 @@ fn every_agent_reviews_its_surfaces_weekly_unless_its_bundle_says_otherwise() {
     let review = stored_habit(&daemon, "ax-review").unwrap();
     assert_eq!(extract_habit_status(&review), "paused");
     assert_eq!(review["body"].as_str().unwrap().trim(), "My review.");
+}
+
+/// What doctor says of the heartbeat, and the message and repair of each habit that can't run.
+fn doctor_habits(daemon: &Daemon) -> (String, Vec<(String, String)>) {
+    let report = daemon.doctor();
+    let faults = report["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "habit_cannot_run")
+        .map(|d| {
+            assert_eq!(d["severity"], "error", "{d}");
+            assert_eq!(report["ok"], false, "{report}");
+            let text = |key: &str| d[key].as_str().unwrap().to_string();
+            (text("message"), text("repair"))
+        })
+        .collect();
+    let says = report["heartbeat"].as_str().unwrap_or_default();
+    (says.to_string(), faults)
+}
+
+#[test]
+fn an_agent_with_other_habits_and_no_heartbeat_file_has_a_heartbeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    write_file(&root, "habits/standup.md", &habit("paused", "30m", STANDUP));
+    let (_, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    assert!(
+        scheduler_for(&daemon, &Recorder::new())
+            .tick()
+            .habits_ran
+            .is_empty()
+    );
+    drop(daemon);
+
+    // A restart doesn't move the first beat.
+    let (clock, daemon) = open(&root, at("2026-12-10T08:20:00Z"));
+    let model = Recorder::new();
+    let scheduler = scheduler_for(&daemon, &model);
+    assert!(scheduler.tick().habits_ran.is_empty());
+    clock.advance(10 * MINUTE_MS);
+    assert_eq!(scheduler.tick().habits_ran, ["heartbeat"]);
+    clock.advance(30 * MINUTE_MS);
+    assert_eq!(scheduler.tick().habits_ran, ["heartbeat"]);
+    let (says, faults) = doctor_habits(&daemon);
+    assert_eq!(says, "the heartbeat's rhythm is 30m");
+    assert!(faults.is_empty(), "{faults:?}");
+    assert!(!root.join("habits/heartbeat.md").exists());
+
+    // The agent's own file wins.
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        &habit("active", "30m", HEARTBEAT),
+    );
+    clock.advance(30 * MINUTE_MS);
+    assert_eq!(scheduler.tick().habits_ran, ["heartbeat"]);
+    assert_eq!(model.saw(HEARTBEAT), 1);
+
+    // Deleted, or no longer a habit, it gives way to the built-in one.
+    std::fs::remove_file(root.join("habits/heartbeat.md")).unwrap();
+    clock.advance(30 * MINUTE_MS);
+    assert_eq!(scheduler.tick().habits_ran, ["heartbeat"]);
+    write_file(&root, "habits/heartbeat.md", "Some notes.\n");
+    clock.advance(30 * MINUTE_MS);
+    assert_eq!(scheduler.tick().habits_ran, ["heartbeat"]);
+    assert_eq!(model.saw(HEARTBEAT), 1);
+    assert!(events(&daemon, "daemon", "habit_retired").is_empty());
+}
+
+#[test]
+fn a_paused_heartbeat_stays_paused_and_doctor_says_what_still_wakes_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    pause_heartbeat(&root);
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    let model = Recorder::new();
+    let scheduler = scheduler_for(&daemon, &model);
+    clock.advance(24 * 60 * MINUTE_MS);
+    assert!(scheduler.tick().habits_ran.is_empty());
+    assert_eq!(model.count(), 0);
+    let (says, faults) = doctor_habits(&daemon);
+    assert_eq!(
+        says,
+        "the heartbeat is paused, so nothing else wakes the agent by itself except tasks it saved and `ax-review` (weekly); `status: active` in habits/heartbeat.md starts it"
+    );
+    assert!(faults.is_empty(), "{faults:?}");
+}
+
+#[test]
+fn a_heartbeat_the_agent_saved_without_a_file_is_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    pause_heartbeat(&root);
+    let saved = json!({"title": "Mine", "cadence": "30m", "status": "paused"});
+    {
+        let (_, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+        let store = daemon.arc_store().unwrap();
+        let synced = store.get_record(KIND_HABITS, "heartbeat").unwrap().unwrap();
+        store
+            .cas_update(KIND_HABITS, "heartbeat", synced.generation, &saved)
+            .unwrap();
+    }
+    std::fs::remove_file(root.join("habits/heartbeat.md")).unwrap();
+    let (_, daemon) = open(&root, at("2026-12-10T09:00:00Z"));
+    assert_eq!(stored_habit(&daemon, "heartbeat").unwrap()["title"], "Mine");
+}
+
+#[test]
+fn doctor_names_each_habit_that_cannot_run_and_the_line_to_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    for (id, line) in [
+        ("heartbeat", "cadence: evry 30m"),
+        ("quiet", "after_activity: a bit"),
+        ("standup", "trust: famly"),
+        ("tidy", "status: actve"),
+    ] {
+        let text = format!("---\ntitle: {id}\n{line}\n---\nDo it.\n");
+        write_file(&root, &format!("habits/{id}.md"), &text);
+    }
+    // One that is paused isn't meant to run.
+    write_file(
+        &root,
+        "habits/later.md",
+        &habit("paused", "whenever", STANDUP),
+    );
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    let model = Recorder::new();
+    let scheduler = scheduler_for(&daemon, &model);
+    assert!(scheduler.tick().habits_ran.is_empty());
+    let (says, faults) = doctor_habits(&daemon);
+    assert_eq!(says, "");
+    let line = |id: &str, rest: &str| {
+        (
+            format!("the habit `{id}` isn't running as written: {rest}"),
+            format!("change line 3 of habits/{id}.md"),
+        )
+    };
+    let want = [
+        line("heartbeat", "`cadence: evry 30m` isn't a rhythm"),
+        line("quiet", "`after_activity: a bit` isn't a duration"),
+        line("standup", "`trust: famly` isn't a trust level"),
+        line("tidy", "`status: actve` isn't a status"),
+    ];
+    assert_eq!(faults.len(), want.len(), "{faults:?}");
+    for ((says, fix), (want_says, want_fix)) in faults.iter().zip(&want) {
+        assert_eq!(says, want_says);
+        assert!(fix.starts_with(want_fix), "{fix}");
+    }
+
+    // Fixed, doctor has nothing left to name, even before the daemon reads the files again.
+    for id in ["heartbeat", "quiet", "standup", "tidy"] {
+        write_file(
+            &root,
+            &format!("habits/{id}.md"),
+            &habit("active", "30m", STANDUP),
+        );
+    }
+    assert!(doctor_habits(&daemon).1.is_empty());
+    clock.advance(30 * MINUTE_MS);
+    let mut ran = scheduler.tick().habits_ran;
+    ran.extend(scheduler.tick().habits_ran);
+    assert_eq!(ran.len(), 4, "{ran:?}");
+    let (says, faults) = doctor_habits(&daemon);
+    assert_eq!(says, "the heartbeat's rhythm is 30m");
+    assert!(faults.is_empty(), "{faults:?}");
 }

@@ -272,7 +272,9 @@ fn run_hooked(
     execute: impl Fn(&ToolCall) -> ToolOutcome,
 ) -> Result<String, String> {
     let name = request.name.clone();
-    let run = |event, input: &Value| hooks.run_in_session(CLI_SESSION, event, &name, input);
+    let run = |event, input: &Value| {
+        hooks.run_in_session(CLI_SESSION, Trust::Family, event, &name, input)
+    };
     let before = run(HookEvent::PreToolUse, &request.input);
     if let Some(reason) = before.blocked {
         return Err(format!("`{tool}` did not run, blocked by hook: {reason}"));

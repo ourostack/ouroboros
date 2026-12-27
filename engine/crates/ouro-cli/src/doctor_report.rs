@@ -10,7 +10,7 @@
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
 use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
-use ouro_daemon::{Daemon, nerves::imessage_health};
+use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 
@@ -1955,6 +1955,9 @@ fn text(v: &Value) -> String {
 /// failure 13 hours old still read as a fault; 3 is this lane's reading of that, not measured.
 const FAILED_TURN_RED_MS: u64 = 3 * 60 * 60 * 1_000;
 
+/// The area of the heartbeat, and of each habit that can't run, which the agent is told of once.
+pub(crate) const HABITS: &str = "habits";
+
 const RUNTIME_CODES: [&str; 5] = [
     imessage_health::codes::TURN_STUCK,
     imessage_health::codes::TURN_FAILED_RECENTLY,
@@ -2237,6 +2240,24 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
     }));
 
+    // A pause is somebody's choice, so it is said and is no fault.
+    if let Some(says) = data["heartbeat"].as_str() {
+        out.push(Line::green(HABITS, says));
+    }
+    let cannot_run = |d: &&Value| d["code"] == HABIT_CANNOT_RUN;
+    let cannot = diagnostics.iter().filter(cannot_run);
+    out.extend(cannot.map(|d| {
+        // Its habit and setting: another bad value there is the same problem.
+        let says = text(&d["message"]);
+        let mut quoted = says.split('`').skip(1).step_by(2);
+        let habit = quoted.next().unwrap_or_default();
+        let setting = quoted.next().and_then(|line| line.split(':').next());
+        Line {
+            problem: Some(format!("{habit} {}", setting.unwrap_or_default())),
+            ..Line::red(HABITS, d)
+        }
+    }));
+
     let guests = data["guest_tasks"].as_array().unwrap_or(&empty);
     if !guests.is_empty() {
         let ids: Vec<String> = guests.iter().map(|id| format!("`{}`", text(id))).collect();
@@ -2259,6 +2280,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             && code != "outbound_send_unresolved"
             && !lane_red.iter().any(|l| l["code"] == d["code"])
             && !behind_builds(d)
+            && !cannot_run(d)
     };
     let errors: Vec<&Value> = diagnostics
         .iter()
@@ -2281,6 +2303,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 *c,
                 "senses_answering"
                     | "runtime_self_healing"
+                    | "habits_can_run"
                     | "outward_lane_complete"
                     | "inner_lane_complete"
             ) && !c.starts_with("imessage")
@@ -2609,6 +2632,30 @@ mod tests {
                 {"severity": "info", "code": "skill_note", "message": "m", "actor": "agent-runnable", "repair": ""},
             ],
         })
+    }
+
+    #[test]
+    fn a_habit_that_cannot_run_is_one_red_line_and_the_heartbeat_is_said() {
+        let mut data = data();
+        data["heartbeat"] = json!("the heartbeat is paused");
+        data["checks"] = json!([{"check": "habits_can_run", "ok": false}]);
+        data["diagnostics"] = json!([{"severity": "error", "code": HABIT_CANNOT_RUN,
+            "message": "the habit `q1-standup` isn't running as written: `trust: famly` isn't a trust level", "actor": "agent-runnable",
+            "repair": "change line 3 of habits/standup.md"}]);
+        let lines = lines(&data);
+        let red: Vec<&Line> = lines
+            .iter()
+            .filter(|l| !l.ok && l.area != "teams")
+            .collect();
+        assert_eq!(red.len(), 1, "{red:?}");
+        assert_eq!(red[0].area, HABITS);
+        assert_eq!(red[0].problem.as_deref(), Some("q1-standup trust"));
+        assert_eq!(
+            red[0].fix.as_deref(),
+            Some("change line 3 of habits/standup.md")
+        );
+        let beat = lines.iter().find(|l| l.ok && l.area == HABITS).unwrap();
+        assert_eq!(beat.says, "the heartbeat is paused");
     }
 
     #[test]
