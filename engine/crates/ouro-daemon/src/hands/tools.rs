@@ -1980,7 +1980,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
@@ -2074,7 +2074,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, newest first, and whether a turn runs there now. One on another of your machines is read there (`on`; `also_on` lists more). `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived (reading here rechecks it); `not_sent` reached nobody; `received` came in, `by` whom; `rested` is why you said nothing; guidance is `steer_pending`, `steer_delivered` (read) or `steer_undelivered` (never). `since`, `until` and `limit` have no maximum; `older` calls the next page. To pass one on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read what happened in a session, newest first, and whether a turn runs there now. One on another of your machines is read there (`on`; `also_on` lists more). `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived (naming its chat rechecks it); `not_sent` reached nobody; `received` came in, `by` whom; `rested` is why you said nothing; guidance is `steer_pending`, `steer_delivered` (read) or `steer_undelivered` (never). `since`, `until` and `limit` have no maximum; `older` calls the next page. To pass one on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
