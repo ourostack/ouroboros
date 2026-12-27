@@ -312,13 +312,13 @@ fn github_repository(starts: &[regex_syntax::hir::literal::Literal]) -> Option<S
 fn joined_fields(hir: &Hir, whitespace: &Hir) -> Hir {
     let join = |part: &Hir| joined_fields(part, whitespace);
     match hir.kind() {
-        HirKind::Class(_) if hir == whitespace => Hir::literal([b' ']),
+        HirKind::Class(_) if hir == whitespace => Hir::literal(*b" "),
         HirKind::Capture(group) => join(&group.sub),
         HirKind::Concat(parts) => Hir::concat(parts.iter().map(join).collect()),
         HirKind::Alternation(parts) => Hir::alternation(parts.iter().map(join).collect()),
         HirKind::Repetition(rep) if rep.min == 1 => {
             let unit = join(&rep.sub);
-            if unit == Hir::literal([b' ']) {
+            if unit == Hir::literal(*b" ") {
                 unit
             } else {
                 Hir::repetition(rep.with(unit))
