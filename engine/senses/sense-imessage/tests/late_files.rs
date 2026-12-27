@@ -109,27 +109,45 @@ fn a_late_photo_survives_a_restart_and_comes_once() {
     let host = Arc::new(Host::default());
     let dir = tempfile::tempdir().unwrap();
     let before = sense(bb, &host, dir.path());
-    // The host is away: the message is brought again once it is back, and its file is not lost.
-    host.down.store(true, Ordering::SeqCst);
-    assert_eq!(before.post(&photo("")), 503);
-    host.down.store(false, Ordering::SeqCst);
-    assert_eq!(wanted(dir.path()).as_array().unwrap().len(), 1);
+    assert_eq!(before.post(&photo("")), 200);
     drop(before);
 
     let after = sense(bb, &host, dir.path());
     let now = now_ms();
     host.down.store(true, Ordering::SeqCst);
-    after.webhook.fetch_late(now + MINUTE_MS);
-    assert!(host.got.lock().unwrap().is_empty());
+    assert!(after.webhook.fetch_late(now + MINUTE_MS));
+    assert_eq!(host.texts().len(), 1);
     host.down.store(false, Ordering::SeqCst);
     // Not due again yet.
-    after.webhook.fetch_late(now + MINUTE_MS + 1);
+    assert!(!after.webhook.fetch_late(now + MINUTE_MS + 1));
     assert_eq!(asks.load(Ordering::SeqCst), 2);
-    after.webhook.fetch_late(now + 2 * MINUTE_MS + 1);
-    after.webhook.fetch_late(now + 60 * MINUTE_MS);
+    assert!(after.webhook.fetch_late(now + 2 * MINUTE_MS + 1));
+    assert!(!after.webhook.fetch_late(now + 60 * MINUTE_MS));
     let got = host.got.lock().unwrap();
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].attachments.len(), 1);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[1].attachments.len(), 1);
+    assert_eq!(wanted(dir.path()), json!([]));
+}
+
+#[test]
+fn a_photo_waits_for_its_message_and_comes_with_it_once() {
+    let (bb, asks) = bluebubbles(1);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    let rig = sense(bb, &host, dir.path());
+    // The host is away, so the message will be brought again.
+    host.down.store(true, Ordering::SeqCst);
+    assert_eq!(rig.post(&photo("look")), 503);
+    host.down.store(false, Ordering::SeqCst);
+    let now = now_ms();
+    assert!(!rig.webhook.fetch_late(now + MINUTE_MS));
+    assert_eq!(asks.load(Ordering::SeqCst), 1);
+
+    // By then its photo is here, and goes with it.
+    assert_eq!(rig.post(&photo("look")), 200);
+    assert!(!rig.webhook.fetch_late(now + 60 * MINUTE_MS));
+    assert_eq!(host.texts(), ["look"]);
+    assert_eq!(host.got.lock().unwrap()[0].attachments.len(), 1);
     assert_eq!(wanted(dir.path()), json!([]));
 }
 
@@ -142,11 +160,13 @@ fn only_a_photo_that_never_comes_is_reported_missing() {
     assert_eq!(rig.post(&photo("")), 200);
     assert_eq!(host.texts(), ["[a file that is still on its way]"]);
     let now = now_ms();
-    rig.webhook.fetch_late(now + MINUTE_MS);
-    assert_eq!(host.texts().len(), 1);
-
-    rig.webhook.fetch_late(now + 16 * MINUTE_MS);
-    rig.webhook.fetch_late(now + 60 * MINUTE_MS);
+    for minute in 1..=15 {
+        assert!(rig.webhook.fetch_late(now + minute * MINUTE_MS));
+        assert_eq!(host.texts().len(), 1, "told after {minute} minutes");
+    }
+    for minute in 16..=20 {
+        rig.webhook.fetch_late(now + minute * MINUTE_MS);
+    }
     assert_eq!(host.texts().len(), 2);
     let told = host.got.lock().unwrap()[1].clone();
     assert!(words(&told).contains("never came"));
@@ -161,6 +181,30 @@ fn only_a_photo_that_never_comes_is_reported_missing() {
     let again = sense(bb, &host, dir.path());
     assert_eq!(again.post(&photo("")), 200);
     assert_eq!(wanted(dir.path()), json!([]));
+}
+
+#[test]
+fn a_photo_is_not_given_up_while_this_mac_or_bluebubbles_was_off() {
+    let (bb, _) = bluebubbles(2);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(sense(bb, &host, dir.path()).post(&photo("look")), 200);
+
+    // Back a day later, before BlueBubbles is.
+    let day = now_ms() + 24 * 60 * MINUTE_MS;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let early = sense(closed, &host, dir.path());
+    for minute in 0..20 {
+        assert!(early.webhook.fetch_late(day + minute * MINUTE_MS));
+    }
+    let after = sense(bb, &host, dir.path());
+    assert!(after.webhook.fetch_late(day + 20 * MINUTE_MS));
+    assert_eq!(host.texts(), ["look"]);
+    assert!(after.webhook.fetch_late(day + 21 * MINUTE_MS));
+    assert_eq!(host.got.lock().unwrap()[1].attachments.len(), 1);
 }
 
 #[test]

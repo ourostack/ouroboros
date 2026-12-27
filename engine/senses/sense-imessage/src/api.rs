@@ -648,7 +648,9 @@ impl BlueBubblesApi {
             Err(ureq::Error::Status(s, r)) => {
                 let detail =
                     error_body(r).and_then(|body| extract_json_error_detail(&body, &self.password));
-                return Err(classify_status(&path, s, detail.as_deref()));
+                let mut refused = classify_status(&path, s, detail.as_deref());
+                refused.data = Some(json!({"http_status": s}));
+                return Err(refused);
             }
             Err(ureq::Error::Transport(t)) => return Err(classify_transport(&path, &t)),
         };
@@ -1282,6 +1284,11 @@ fn classify_transport_kind(path: &str, t: &ureq::Transport) -> RpcError {
             format!("BlueBubbles request failed on {path}"),
         ),
     }
+}
+
+/// Whether BlueBubbles itself refused a download, as opposed to not being reached.
+pub(crate) fn answered(e: &RpcError) -> bool {
+    e.data.as_ref().is_some_and(|d| d["http_status"].is_u64())
 }
 
 fn classify_status(path: &str, status: u16, detail: Option<&str>) -> RpcError {

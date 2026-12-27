@@ -8,15 +8,17 @@
 use crate::event::AttachmentDescriptor;
 use crate::outbound::lock;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_sense_sdk::{AttachmentRef, InboundParams, OffsetFile, now_ms};
+use ouro_sense_sdk::{AttachmentRef, InboundAck, InboundParams, OffsetFile, now_ms};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// How long a file is asked for before its sender is told it never came. Chosen by the agent
-/// fixing #4077 on 2026-12-27, a guess with room to spare: the one photo timed came within about
-/// a minute, a long video on a slow line takes longer, and by then its sender should hear of it.
-const ASK_FOR_MS: u64 = 15 * 60 * 1000;
+/// How long BlueBubbles may answer that it doesn't have a file before its sender is told it never
+/// came. Only time spent being refused counts: not the hours this Mac was off, nor BlueBubbles.
+/// Chosen by the agent fixing #4077 on 2026-12-27, a guess with room to spare: the one photo
+/// timed came within about a minute, a long video on a slow line takes longer, and by then its
+/// sender should hear of it.
+const REFUSED_FOR_MS: u64 = 15 * 60 * 1000;
 /// The shortest and longest wait between two asks; in between, it is as long as the file has
 /// been wanted. Same author and date: soon enough to join the turn on its message, and rare
 /// enough not to fill BlueBubbles' log. A guess.
@@ -28,14 +30,14 @@ pub(crate) struct LateFile {
     pub(crate) params: InboundParams,
     pub(crate) desc: AttachmentDescriptor,
     pub(crate) slot: AttachmentRef,
+    /// Whether the host has the message. Until it does the file waits: the message comes again,
+    /// perhaps with the file.
+    handed: bool,
     since_ms: u64,
     next_ms: u64,
-}
-
-impl LateFile {
-    pub(crate) fn is_over(&self, now: u64) -> bool {
-        now.saturating_sub(self.since_ms) >= ASK_FOR_MS
-    }
+    /// The wait before the next ask, and all of those that ended in a refusal.
+    wait_ms: u64,
+    refused_ms: u64,
 }
 
 pub(crate) struct LateFiles {
@@ -44,24 +46,38 @@ pub(crate) struct LateFiles {
     telemetry: Arc<dyn TelemetrySink>,
 }
 
-/// Files booked for a message on its way to the host. While it is held nothing else is booked, so
-/// the same message brought twice at once books its files once.
+/// The late files while one message goes to the host. Nothing else is booked or sent meanwhile, so
+/// a file goes with its message or after it, never both.
 pub(crate) struct Booked<'a> {
     late: &'a LateFiles,
     wanted: MutexGuard<'a, Vec<LateFile>>,
-    /// Those this message added; the rest were wanted already.
+    /// The keys this message added; its other files were wanted already.
     added: Vec<String>,
 }
 
 impl Booked<'_> {
-    /// Forgets the files this message added.
-    pub(crate) fn drop_added(mut self) {
-        let added = std::mem::take(&mut self.added);
-        if !added.is_empty() {
-            self.wanted
-                .retain(|f| !added.contains(&f.params.idempotency_key));
-            self.late.save(&self.wanted);
+    /// Settles the message's files, `guids`, by the host's answer. `carried` went with it.
+    pub(crate) fn settle(mut self, ack: &InboundAck, guids: &[&str], carried: &[&str]) {
+        if self.wanted.is_empty() {
+            return;
         }
+        let added = std::mem::take(&mut self.added);
+        self.wanted.retain(|f| {
+            let guid = f.desc.guid.as_str();
+            if !ack.accepted {
+                // No turn answers this person, so none needs the file.
+                !guids.contains(&guid)
+            } else if ack.duplicate {
+                // The first time, the message came whole or booked its files itself.
+                !added.contains(&f.params.idempotency_key)
+            } else {
+                !carried.contains(&guid)
+            }
+        });
+        for f in self.wanted.iter_mut() {
+            f.handed |= guids.contains(&f.desc.guid.as_str());
+        }
+        self.late.save(&self.wanted);
     }
 }
 
@@ -83,7 +99,7 @@ impl LateFiles {
         late
     }
 
-    /// Books `files`, which came with the message `params`.
+    /// Books `files`, which are late for the message `params`, about to go to the host.
     pub(crate) fn book(
         &self,
         params: &InboundParams,
@@ -93,10 +109,10 @@ impl LateFiles {
         let mut wanted = lock(&self.wanted);
         let mut added = Vec::new();
         for (desc, slot) in files {
-            let key = format!("late-file:{}", desc.guid);
-            if wanted.iter().any(|f| f.params.idempotency_key == key) {
+            if wanted.iter().any(|f| f.desc.guid == desc.guid) {
                 continue;
             }
+            let key = format!("late-file:{}:{}", params.idempotency_key, desc.guid);
             let mut params = params.clone();
             params.idempotency_key.clone_from(&key);
             params.content_blocks.clear();
@@ -109,8 +125,11 @@ impl LateFiles {
                 params,
                 desc,
                 slot,
+                handed: false,
                 since_ms: now,
                 next_ms: now + ASK_EVERY_MS.0,
+                wait_ms: ASK_EVERY_MS.0,
+                refused_ms: 0,
             });
         }
         if !added.is_empty() {
@@ -123,23 +142,42 @@ impl LateFiles {
         }
     }
 
-    /// The files to ask for by `now`, each put off until its next turn. That isn't saved: after a
-    /// restart a file may be asked for early, which does no harm.
-    pub(crate) fn due(&self, now: u64) -> Vec<LateFile> {
+    /// The file to ask for next, if one is due by `now`, put off until its next turn. That isn't
+    /// saved: after a restart a file may be asked for early, which does no harm.
+    pub(crate) fn next_due(&self, now: u64) -> Option<LateFile> {
         let mut wanted = lock(&self.wanted);
-        (wanted.iter_mut().filter(|f| f.next_ms <= now))
-            .map(|f| {
-                let waited = now.saturating_sub(f.since_ms);
-                f.next_ms = now + waited.clamp(ASK_EVERY_MS.0, ASK_EVERY_MS.1);
-                f.clone()
-            })
-            .collect()
+        let due = wanted
+            .iter_mut()
+            .filter(|f| f.handed && f.next_ms <= now)
+            .min_by_key(|f| f.next_ms)?;
+        let asked = due.clone();
+        let waited = now.saturating_sub(due.since_ms);
+        due.wait_ms = waited.clamp(ASK_EVERY_MS.0, ASK_EVERY_MS.1);
+        due.next_ms = now + due.wait_ms;
+        Some(asked)
     }
 
-    pub(crate) fn done(&self, key: &str) {
+    /// Notes that BlueBubbles answered it doesn't have `file`, and says whether to give it up.
+    pub(crate) fn refused(&self, file: &LateFile) -> bool {
         let mut wanted = lock(&self.wanted);
-        wanted.retain(|f| f.params.idempotency_key != key);
+        let key = &file.params.idempotency_key;
+        let Some(f) = (wanted.iter_mut()).find(|f| f.params.idempotency_key == *key) else {
+            return false;
+        };
+        f.refused_ms += file.wait_ms;
+        let over = f.refused_ms >= REFUSED_FOR_MS;
         self.save(&wanted);
+        over
+    }
+
+    /// Sends a file under `key`, unless its message has since brought it. It stays wanted until
+    /// the host takes it.
+    pub(crate) fn send(&self, key: &str, send: impl FnOnce() -> bool) {
+        let mut wanted = lock(&self.wanted);
+        if wanted.iter().any(|f| f.params.idempotency_key == key) && send() {
+            wanted.retain(|f| f.params.idempotency_key != key);
+            self.save(&wanted);
+        }
     }
 
     /// A list that can't be saved still works until the sense stops.

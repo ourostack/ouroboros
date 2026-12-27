@@ -1,7 +1,7 @@
 //! Authenticated BlueBubbles webhook processor: verifies shared secret in constant time,
 //! deduplicates deliveries, stages attachments safely to disk, and forwards `InboundParams`.
 
-use crate::api::{BlueBubblesApi, ChatInfo, verdict_of};
+use crate::api::{BlueBubblesApi, ChatInfo, answered, verdict_of};
 use crate::event::{AttachmentDescriptor, ParsedEvent, parse_webhook_event};
 use crate::late_files::LateFiles;
 use crate::outbound::lock;
@@ -229,12 +229,16 @@ impl Webhook {
             return Reply::text(200, "duplicate");
         }
         let mut late = Vec::new();
+        let mut carried = Vec::new();
         if !pending_attachments.is_empty() {
             let mut staged = Vec::new();
             let mut errors = Vec::new();
             for (desc, slot) in pending_attachments.iter().zip(params.attachments.drain(..)) {
                 match self.stage(desc, slot.clone()) {
-                    Ok(file) => staged.push(file),
+                    Ok(file) => {
+                        staged.push(file);
+                        carried.push(desc.guid.as_str());
+                    }
                     Err(e) => {
                         let follows = e.code == code::RETRYABLE;
                         errors.push(lost(desc, &e.message, follows));
@@ -268,15 +272,17 @@ impl Webhook {
                 }
             }
         }
-        // Booked before the message goes, so a crash in between loses no file.
-        let booked = (!late.is_empty()).then(|| self.late.book(&params, late, now_ms()));
+        // Booked before the message goes, so a crash in between loses no file. One the host may not
+        // have got comes again, and its files wait for it.
+        let booked =
+            (!pending_attachments.is_empty()).then(|| self.late.book(&params, late, now_ms()));
         let outcome = self.sink.send_inbound(&params);
-        // A message the host already has came whole, or booked its files, the first time; one it
-        // won't answer needs none. One it may not have got comes again, and finds them booked.
-        if let (Some(booked), Ok(ack)) = (booked, &outcome)
-            && (ack.duplicate || !ack.accepted)
-        {
-            booked.drop_added();
+        if let (Some(booked), Ok(ack)) = (booked, &outcome) {
+            let guids: Vec<&str> = pending_attachments
+                .iter()
+                .map(|d| d.guid.as_str())
+                .collect();
+            booked.settle(ack, &guids, &carried);
         }
         match outcome {
             Ok(ack) => {
@@ -301,28 +307,33 @@ impl Webhook {
 }
 
 impl Webhook {
-    /// Asks again for each late file that is due by `now`. One that came starts a turn of its
-    /// own, or joins the one running. One that never will is told, so the person hears of it.
-    pub fn fetch_late(&self, now: u64) {
-        for file in self.late.due(now) {
-            let mut params = file.params.clone();
-            let text = match self.stage(&file.desc, file.slot.clone()) {
-                Ok(staged) => {
-                    params.attachments = vec![staged];
-                    "[the file from their earlier message, here now]"
-                }
-                Err(e) if e.code == code::RETRYABLE && !file.is_over(now) => continue,
-                Err(e) => {
-                    set_errors(&mut params, vec![lost(&file.desc, &e.message, false)]);
-                    "[the file from their earlier message never came; tell them, so they can send it again]"
-                }
-            };
-            params.content_blocks = vec![ContentBlock::Text { text: text.into() }];
-            // The host can't take it now: it stays booked, and is fetched again.
-            if self.sink.send_inbound(&params).is_ok() {
-                self.late.done(&params.idempotency_key);
+    /// Asks again for the late file due next by `now`, and says whether there was one. A file that
+    /// came starts a turn of its own, or joins the one running. One that never will is told, so
+    /// the person hears of it.
+    pub fn fetch_late(&self, now: u64) -> bool {
+        let Some(file) = self.late.next_due(now) else {
+            return false;
+        };
+        let mut params = file.params.clone();
+        let text = match self.stage(&file.desc, file.slot.clone()) {
+            Ok(staged) => {
+                params.attachments = vec![staged];
+                "[the file from their earlier message, here now]"
             }
-        }
+            // Only BlueBubbles can say a file is missing: one that can't be reached says nothing.
+            Err(e) if e.code == code::RETRYABLE && !(answered(&e) && self.late.refused(&file)) => {
+                return true;
+            }
+            Err(e) => {
+                set_errors(&mut params, vec![lost(&file.desc, &e.message, false)]);
+                "[the file from their earlier message never came; tell them, so they can send it again]"
+            }
+        };
+        params.content_blocks = vec![ContentBlock::Text { text: text.into() }];
+        self.late.send(&params.idempotency_key, || {
+            self.sink.send_inbound(&params).is_ok()
+        });
+        true
     }
 
     /// Fetches one file into the staging folder. A `RETRYABLE` error may pass: BlueBubbles answers
