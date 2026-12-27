@@ -2038,6 +2038,7 @@ impl HabitRunner for LiveHabitRunner {
             history,
             &session,
             history_gen.get(),
+            None,
             self.sink.as_ref(),
             self.clock.as_ref(),
         ) {
@@ -2100,6 +2101,7 @@ impl HabitRunner for LiveHabitRunner {
             &history,
             &session,
             history_gen.get(),
+            None,
             self.sink.as_ref(),
             self.clock.as_ref(),
         )
