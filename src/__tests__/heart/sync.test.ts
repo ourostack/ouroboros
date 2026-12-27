@@ -24,7 +24,8 @@ import {
 } from "../../heart/sync"
 import { tryAcquireSyncLockSync, type SyncLockHandle } from "../../heart/sync-lock"
 import { claimPending, getPrivateRuntimePendingDir } from "../../mind/pending"
-import { checkBundleSyncHealth, readBundleSyncFailure, syncNoticeDir } from "../../heart/sync-health"
+import { checkBundleSyncHealth, readBundleSyncFailure } from "../../heart/sync-health"
+import { queueBundleSyncNotices, syncNoticeDir } from "../../heart/sync-notices"
 
 // Real git throughout. The scenarios the M1c brief names live in
 // sync-integrate.test.ts; this file covers the edges: failure records, the
@@ -290,9 +291,13 @@ esac
       claim.settle()
       return claim.messages.map((message) => message.content)
     }
-    const check = () => checkBundleSyncHealth([{
-      agent: AGENT, enabled: true, gitInitialized: true, remoteUrl: "fake", failure: readBundleSyncFailure(bundle) ?? undefined,
-    }], root)
+    const check = () => {
+      const rows = [{
+        agent: AGENT, enabled: true, gitInitialized: true, remoteUrl: "fake", failure: readBundleSyncFailure(bundle) ?? undefined,
+      }]
+      queueBundleSyncNotices(rows, root)
+      return checkBundleSyncHealth(rows)
+    }
     return { bundle, restartAndPush, check, read }
   }
 

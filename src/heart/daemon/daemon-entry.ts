@@ -73,6 +73,7 @@ import type { HabitRunTrigger } from "../../arc/flight-recorder"
 import { consumeSchedulerFire, schedulerCrontabPath, verifySchedulerFireCommand } from "./scheduler-attestation"
 import { readOrCreateTelegramIdentityKey } from "../../senses/telegram-identity-key"
 import { checkBundleSyncHealth } from "../sync-health"
+import { queueBundleSyncNotices } from "../sync-notices"
 import { abortInFlightSync, syncNow } from "../sync"
 import { PresenceTicker } from "./presence-daemon"
 import { leavePresence, readLocalPresenceSettings } from "./presence"
@@ -505,7 +506,8 @@ const healthMonitor = new HealthMonitor({
   bundleSyncChecker: () => {
     const bundlesRoot = getAgentBundlesRoot()
     const rows = listBundleSyncRows({ bundlesRoot }).filter((row) => managedAgents.includes(row.agent))
-    return [checkBundleSyncHealth(rows, bundlesRoot)]
+    queueBundleSyncNotices(rows, bundlesRoot)
+    return [checkBundleSyncHealth(rows)]
   },
   senseProbeProvider: () => [
     ...senseManager.listHealthProbes(),

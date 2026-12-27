@@ -13,9 +13,9 @@ import {
   parseBundleSyncSkippedFiles,
   readBundleSyncHealth,
   summarizeSyncError,
-  syncNoticeDir,
   type BundleSyncHealthRow,
 } from "../../heart/sync-health"
+import { queueBundleSyncNotices, syncNoticeDir } from "../../heart/sync-notices"
 
 function makeBundles(records: Record<string, { pending?: unknown; skipped?: unknown }>): string {
   const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sync-health-"))
@@ -191,7 +191,8 @@ describe("checkBundleSyncHealth", () => {
         for (const current of rows) {
           if (current.failure) fs.writeFileSync(path.join(root, `${current.agent}.ouro`, "state", "pending-sync.json"), JSON.stringify(current.failure))
         }
-        return checkBundleSyncHealth(rows, root)
+        queueBundleSyncNotices(rows, root)
+        return checkBundleSyncHealth(rows)
       }
       return { root, state, pending, row, failure, read, check }
     }
@@ -267,7 +268,7 @@ describe("checkBundleSyncHealth", () => {
       } finally {
         lock.release()
       }
-      checkBundleSyncHealth([stale], root)
+      queueBundleSyncNotices([stale], root)
       expect(read()).toEqual([])
     })
 
@@ -280,23 +281,23 @@ describe("checkBundleSyncHealth", () => {
       expect(check(down).status).toBe("warn")
       fs.unlinkSync(pending)
       vi.resetModules()
-      const restarted = await import("../../heart/sync-health")
-      restarted.checkBundleSyncHealth([down], root)
+      const restarted = await import("../../heart/sync-notices")
+      restarted.queueBundleSyncNotices([down], root)
       const [file] = fs.readdirSync(pending)
       fs.renameSync(path.join(pending, file), path.join(pending, `${file}.claimed`))
-      restarted.checkBundleSyncHealth([down], root)
+      restarted.queueBundleSyncNotices([down], root)
       expect(read()).toEqual([expect.stringContaining("SSH key")])
       // A directory in the queue prevents only the final rename, after the recovery cursor is durable.
       const blocked = path.join(pending, `${now + 1}-bundle-sync.json`)
       fs.mkdirSync(blocked)
       fs.renameSync(path.join(state, "pending-sync.json"), path.join(state, "cleared"))
-      restarted.checkBundleSyncHealth([row], root)
+      restarted.queueBundleSyncNotices([row], root)
       fs.rmdirSync(blocked)
       vi.resetModules()
-      const again = await import("../../heart/sync-health")
-      again.checkBundleSyncHealth([row], root)
+      const again = await import("../../heart/sync-notices")
+      again.queueBundleSyncNotices([row], root)
       expect(read()).toEqual([expect.stringContaining("recovered")])
-      again.checkBundleSyncHealth([row], root)
+      again.queueBundleSyncNotices([row], root)
       expect(read()).toEqual([])
     })
   })
