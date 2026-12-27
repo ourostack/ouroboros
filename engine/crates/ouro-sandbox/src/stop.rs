@@ -207,7 +207,9 @@ impl Foreground {
         #[cfg(unix)]
         if self.0.container.is_none() {
             if interrupted || output_open() {
-                procinfo::signal_group(self.0.pid, libc::SIGTERM)?;
+                // A refusal counts only if the kill below is refused too: Linux also refuses to
+                // signal a root command that has just ended and whose output is still being read.
+                let _ = procinfo::signal_group(self.0.pid, libc::SIGTERM);
                 // 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops,
                 // enough for a short handler without making a cancelled turn wait (an estimate).
                 // Tests give a busy runner longer.
