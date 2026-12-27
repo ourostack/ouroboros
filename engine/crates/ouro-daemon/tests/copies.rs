@@ -488,9 +488,13 @@ impl World {
 impl Copy {
     fn asked(&self, what: &str) -> usize {
         let asked = self.model.asked.lock().unwrap();
-        // A later prompt may quote the reply, which repeats the question.
+        // A later prompt, such as an hourly habit's board, may quote the reply, which repeats the
+        // question and what it answered.
         let reply = format!("synthetic reply: {what}");
-        let asks = asked.iter().map(|a| a.replace(&reply, ""));
+        let inline = format!("synthetic reply: [replying to message root] {what}");
+        let asks = asked
+            .iter()
+            .map(|a| a.replace(&reply, "").replace(&inline, ""));
         asks.filter(|a| a.contains(what)).count()
     }
 
