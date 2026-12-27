@@ -1105,22 +1105,29 @@ fn loopback_http_defaults_true_and_proactive_outbound_sends_to_existing_chat_gui
     let resp = host.recv(wait);
     let elapsed = ouro_sense_sdk::now_ms().saturating_sub(submitted);
     let observation = observed.try_recv();
-    let resp = resp.unwrap_or_else(|| {
-        let missing = attempt.missing(wait);
-        panic!(
-            "{missing}; submitted at {submitted} ms; at text POST: {observation:?}; delivery log after wait: {:?}",
-            first_text_progress(&log)
-        );
-    });
-    match resp {
-        Frame::Response {
+    let receipt = match resp {
+        Some(Frame::Response {
             id: 77,
             outcome: Ok(v),
-        } => {
-            assert_eq!(v["external_message_id"], "bb-sent-1");
+        }) => v,
+        other => {
+            let failure = match other {
+                None => attempt.missing(wait),
+                Some(Frame::Request { id, .. }) => format!("got request {id}"),
+                Some(Frame::Notification { .. }) => "got a notification".into(),
+                Some(Frame::Response { id, outcome }) => match outcome {
+                    Ok(_) => format!("got success for request {id}"),
+                    Err(e) => format!("got error {} for request {id}", e.code),
+                },
+            };
+            panic!(
+                "expected success for request 77, {failure}; submitted at {submitted} ms; \
+                 at text POST: {observation:?}; delivery log after {elapsed} ms: {:?}",
+                first_text_progress(&log)
+            );
         }
-        _ => panic!("expected success for request 77 as the next frame"),
-    }
+    };
+    assert_eq!(receipt["external_message_id"], "bb-sent-1");
     let (posted, progress) = observation.expect("text POST before receipt");
     let Ok(FirstText::Reserved { since_ms }) = progress else {
         panic!("expected a committed reservation at the text POST, saw {progress:?}");
