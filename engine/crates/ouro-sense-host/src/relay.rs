@@ -29,7 +29,7 @@ pub const RELAY_META: &str = "relay";
 const KEY_PREFIX: &str = "relay:";
 
 /// What a turn reads first of a handed message.
-const HEAD: &str = "[from your session ";
+pub const HEAD: &str = "[from your session ";
 
 /// How the id of a task starts that wakes the agent about a message it may have said already: one
 /// held by a reply that may not have arrived, or left out after that. What its session hands to
