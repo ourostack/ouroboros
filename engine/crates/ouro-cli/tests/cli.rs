@@ -185,7 +185,7 @@ fn status_doctor_inspect_and_migrate_work_against_a_synthetic_bundle() {
     assert!(text.stdout.starts_with("agent synthetic: ready"));
 }
 
-fn status_process(root: &Path, json: bool) -> (i32, String) {
+pub(super) fn status_process(root: &Path, json: bool) -> (i32, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
     cmd.args(["status", "--bundle"])
         .arg(root)
