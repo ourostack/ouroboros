@@ -106,7 +106,7 @@ WITH moments AS (
          json_extract(p.payload, '$.thread_id') AS thread,
          NULL AS sender,
          CASE WHEN check_note.key IS NOT NULL THEN
-              iif(j.status = 'unknown', json_extract(check_note.body, '$') || char(10), '') ||
+              iif(j.status = 'unknown', json_extract(check_note.body, '$.detail') || char(10), '') ||
               coalesce((SELECT group_concat('[' || json_extract(a.value, '$.name') || ']', char(10))
                         FROM json_each(p.payload, '$.attachments') a) || char(10), '') ||
               coalesce(json_extract(p.payload, '$.text'), '')

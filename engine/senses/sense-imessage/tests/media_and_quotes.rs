@@ -405,7 +405,9 @@ fn a_retry_after_a_failed_upload_sends_only_what_did_not_go_out() {
     let message = message_with("k-retry", "both", &[("a.png", &a), ("b.png", &b)]);
 
     bb.uploads.lock().unwrap().extend([200, 500]);
-    assert!(handler.outbound(message.clone()).is_err());
+    let mixed = handler.outbound(message.clone()).unwrap_err();
+    assert!(mixed.message.contains("Accepted: file 1. Not sent: file 2"));
+    assert_eq!(mixed.data.unwrap()["partial"], true);
     assert_eq!((bb.uploads_of("a.png"), bb.uploads_of("b.png")), (1, 1));
     // A receipt check, unlike crash recovery, cannot retry the refused file or start the caption.
     let before = bb.calls().len();

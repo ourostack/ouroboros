@@ -989,6 +989,13 @@ fn incomplete_or_ambiguous_imessage_evidence_can_be_settled_without_posting() {
             assert_eq!(
                 again
                     .iter()
+                    .filter(|m| m.text().contains("Map attached."))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                again
+                    .iter()
                     .filter(|m| m.text().contains("now confirmed (message message-2)"))
                     .count(),
                 1

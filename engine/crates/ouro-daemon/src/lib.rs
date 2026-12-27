@@ -6278,17 +6278,29 @@ impl Daemon {
                         ouro_sense_host::host::CHECK_IMESSAGE
                     ),
                 };
-                let line = self.redactor.redact(&format!(
-                    "[iMessage here from {from} at {at}: {status}] {}",
-                    send.text
-                ));
-                let line = neutralize_turn_context_tags(&line);
-                if !history
-                    .iter()
-                    .filter_map(turn_context_of)
-                    .any(|text| text.contains(line.as_ref()))
-                {
-                    push_line(&mut evidence, &line);
+                let clean =
+                    |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
+                let attempt = clean(&format!("[Outgoing iMessage from {from} at {at}: "));
+                let header = format!("{attempt}{}]", clean(&status));
+                let words = clean(&send.text);
+                let seen = |prefix: &str| {
+                    history
+                        .iter()
+                        .filter_map(turn_context_of)
+                        .any(|text| text.contains(prefix) && text.contains(&words))
+                };
+                if send.message_id.is_some() && seen(&attempt) {
+                    // The earlier turn already holds the actual words. Only add
+                    // the change of verdict, not another copy of the message.
+                    if !history
+                        .iter()
+                        .filter_map(turn_context_of)
+                        .any(|text| text.contains(&header))
+                    {
+                        push_line(&mut evidence, &header);
+                    }
+                } else if !seen(&header) {
+                    push_line(&mut evidence, &format!("{header} {words}"));
                 }
             }
         }
