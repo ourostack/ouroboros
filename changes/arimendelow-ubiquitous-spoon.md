@@ -1,0 +1,1 @@
+After a restore, `ouro-v2 doctor` names watches and cut-off turns waiting for another machine. In a Family turn, `declare_machine_lost` ends that machine's earlier watches and lists how to start them again. Silence alone never ends them.
