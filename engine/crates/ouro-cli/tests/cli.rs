@@ -2045,4 +2045,22 @@ fn the_undo_runs_with_the_daemon_dead() {
             .any(|t| t.prompt.contains("\"a new setting\"") && t.prompt.contains("undone at")),
         "{told:?}"
     );
+
+    std::fs::write(&state, "{").unwrap();
+    let broken = ouro(&["mind", "--json"]);
+    assert!(broken.contains("undo_failed"), "{broken}");
+
+    // Nothing looks at an agent kept elsewhere, so no undo is promised for one.
+    let elsewhere = bundle(&home.join("elsewhere"), "synthetic");
+    let out = Command::new(exe)
+        .args(["undo-later", "true", "--what", "x", "--bundle"])
+        .arg(&elsewhere)
+        .env("HOME", &home)
+        .env_remove("OURO_AGENT_HOME")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "{said}");
+    assert!(said.contains("nothing would run it"), "{said}");
+    assert!(!elsewhere.join("state/undo.json").exists());
 }
