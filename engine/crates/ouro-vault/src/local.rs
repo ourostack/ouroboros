@@ -218,7 +218,7 @@ impl WindowsCredentials {
             .map(Some)
             .map_err(|e| {
                 VaultError::failed(format!(
-                    "{} can't be opened: {e}. Only the Windows account that saved it can open it; if this is that account, save the credential again",
+                    "{} can't be opened: {e}. Only the Windows account that saved it can open it; if this is that account, save the credential again, or delete the file if nothing needs it",
                     file.display()
                 ))
             })

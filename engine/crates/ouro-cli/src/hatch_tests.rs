@@ -371,6 +371,35 @@ fn nothing_is_installed_where_nobody_asked() {
 }
 
 #[test]
+fn a_long_windows_name_is_still_that_computer() {
+    let (whole, cut) = ("noras-writing-desktop", "NORAS-WRITING-D");
+    assert!(same_computer(whole, cut, true));
+    assert!(!same_computer(
+        "noras-writing-laptop-2",
+        "NORAS-READING-D",
+        true
+    ));
+    assert!(!same_computer(whole, cut, false));
+}
+
+#[test]
+fn answers_saved_by_powershell_are_read() {
+    let text = "{\"humanName\": \"Zo\u{eb}\"}";
+    let utf16: Vec<u8> = std::iter::once(0xfeff)
+        .chain(text.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let marked = [b"\xef\xbb\xbf".as_slice(), text.as_bytes()].concat();
+    for bytes in [text.as_bytes(), &marked, &utf16] {
+        assert_eq!(as_text(bytes).unwrap().as_str(), text);
+    }
+    for bytes in [&utf16[..utf16.len() - 1], b"{\xff}"] {
+        let said = as_text(bytes).unwrap_err().to_string();
+        assert!(said.contains("save it as UTF-8"), "{said}");
+    }
+}
+
+#[test]
 fn a_wrong_answer_is_named_before_anything_is_made() {
     let here = Here::new();
     for (change, says) in [
