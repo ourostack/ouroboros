@@ -677,6 +677,18 @@ fn view_image_validates_formats_magic_bytes_confinement_and_size_cap() {
         json!({"path": "shots/ui.png", "mime_type": "image/png"}),
     );
     assert!(!ok_explicit.is_error);
+    let blank = run(
+        &vision,
+        "view_image",
+        json!({"path": "shots/ui.png", "mime_type": ""}),
+    );
+    assert!(!blank.is_error);
+    let not_text = run(
+        &vision,
+        "view_image",
+        json!({"path": "shots/ui.png", "mime_type": 7}),
+    );
+    assert!(not_text.is_error);
     let bad_explicit = run(
         &vision,
         "view_image",

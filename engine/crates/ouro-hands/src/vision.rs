@@ -37,12 +37,13 @@ impl VisionTools {
 
         let claimed_mime = match input.get("mime_type") {
             None | Some(Value::Null) => None,
+            // Some models fill every field, so a blank one says nothing about the image.
+            Some(Value::String(s)) if s.trim().is_empty() => None,
             Some(v) => {
                 let raw = v
                     .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "`mime_type` must be a non-empty string".to_string())?
+                    .ok_or_else(|| "`mime_type` must be a string".to_string())?
+                    .trim()
                     .to_ascii_lowercase();
                 if !is_supported_mime(&raw) {
                     return Err(format!(
