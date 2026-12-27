@@ -8,7 +8,7 @@
 use super::related::{Desk, split};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Message};
-use ouro_mind::bundle::desk_roots;
+use ouro_mind::bundle::{desk_roots, expand_tilde, user_home_dir};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -87,18 +87,45 @@ fn record(bundle_root: &Path, peers: &[(String, Vec<String>)]) -> Vec<Lesson> {
     record
 }
 
-/// The lines a tool call wrote into the agent's notes as lessons.
-fn written<'a>(name: &str, input: &'a Value) -> Vec<&'a str> {
+/// Lines a tool call wrote into the agent's notes as lessons, and the lines they took the place of.
+#[derive(Default)]
+struct Written<'a> {
+    new: Vec<&'a str>,
+    old: Vec<&'a str>,
+}
+
+fn written<'a>(name: &str, input: &'a Value, bundle_root: &Path) -> Written<'a> {
     let text = |field: &str| input[field].as_str().unwrap_or_default();
     let shelf = ["TACIT.md", "LESSONS.md"]
         .iter()
         .any(|file| text("path").ends_with(file));
-    match name {
+    let new = match name {
         "write_file" | "append_file" if shelf => lines(text("content")).collect(),
-        "edit_file" if shelf => lines(text("new")).collect(),
+        "edit_file" if shelf => return edited(text("old"), text("new"), text("path"), bundle_root),
         "desk_record_write" => lines(text("text")).filter(|l| corrects(l)).collect(),
         _ => Vec::new(),
+    };
+    Written {
+        new,
+        ..Written::default()
     }
+}
+
+/// What an edit wrote as lines of their own. A changed part of a line is no new lesson, and
+/// neither is a line the edit left as it was.
+fn edited<'a>(old: &'a str, new: &'a str, path: &str, bundle_root: &Path) -> Written<'a> {
+    let path = expand_tilde(path, user_home_dir().as_deref()).unwrap_or_default();
+    let file = std::fs::read_to_string(bundle_root.join(path)).unwrap_or_default();
+    let whole = |line: &str| file.lines().any(|l| l.trim() == line);
+    let mut old: Vec<&str> = lines(old).collect();
+    let mut added = Vec::new();
+    for line in lines(new).filter(|l| whole(l)) {
+        match old.iter().position(|was| *was == line) {
+            Some(at) => drop(old.remove(at)),
+            None => added.push(line),
+        }
+    }
+    Written { new: added, old }
 }
 
 /// The lesson on record that the last step wrote down again, for the turn's next step. A line this
@@ -112,8 +139,11 @@ pub(super) fn again(desk: &Desk, history: &[Message], redactor: &SecretRedactor)
         uses.collect()
     };
     let last: Vec<_> = history.iter().rev().take(2).flat_map(uses).collect();
-    let new: Vec<&str> = last.iter().flat_map(|(n, i)| written(n, i)).collect();
-    if new.is_empty() {
+    let writes: Vec<_> = last
+        .iter()
+        .map(|(name, input)| written(name, input, &desk.bundle_root))
+        .collect();
+    if writes.iter().all(|w| w.new.is_empty()) {
         return None;
     }
     let mut mine = String::new();
@@ -132,12 +162,24 @@ pub(super) fn again(desk: &Desk, history: &[Message], redactor: &SecretRedactor)
     // A word every lesson uses says nothing about which one is meant.
     let worth = |word: &str| (count / used_by.get(word).copied().unwrap_or(1) as f64).ln();
     let size = |words: &HashSet<String>| words.iter().map(|w| worth(w).powi(2)).sum::<f64>();
-    let new: Vec<HashSet<String>> = new.into_iter().map(|l| split(l).collect()).collect();
+    let likeness = |a: &HashSet<String>, b: &HashSet<String>| {
+        let shared: f64 = a.intersection(b).map(|w| worth(w).powi(2)).sum();
+        shared / (size(a) * size(b)).sqrt().max(1.0)
+    };
+    let mut new: Vec<HashSet<String>> = Vec::new();
+    for write in writes {
+        let words = |l: &str| split(l).collect::<HashSet<String>>();
+        let mut old: Vec<_> = write.old.into_iter().map(words).collect();
+        for line in write.new.into_iter().map(words) {
+            // The same lesson in other words, where it was: an update.
+            match old.iter().position(|was| likeness(&line, was) >= SAME) {
+                Some(at) => drop(old.remove(at)),
+                None => new.push(line),
+            }
+        }
+    }
     let alike = |old: &Lesson| {
-        let pairs = new.iter().map(|new| {
-            let shared: f64 = new.intersection(&old.words).map(|w| worth(w).powi(2)).sum();
-            shared / (size(new) * size(&old.words)).sqrt().max(1.0)
-        });
+        let pairs = new.iter().map(|new| likeness(new, &old.words));
         pairs.fold(0.0, f64::max)
     };
     let (_, old) = record
