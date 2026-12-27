@@ -482,6 +482,7 @@ pub fn sendable_with_sources(messages: &[Message]) -> Vec<(Option<usize>, Messag
                     content,
                     id: m.id.clone(),
                     read_notes: Vec::new(),
+                    pending_trim: None,
                     wait: None,
                     proactive_outbound: m.proactive_outbound,
                     removed: None,
@@ -602,6 +603,13 @@ pub fn may_become_silent(text: &str) -> bool {
             .is_some_and(|head| head.eq_ignore_ascii_case(t))
 }
 
+/// A cut checkpointed before the model answered. Its dates belong to the original viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTrim {
+    pub times: Option<(u64, u64)>,
+    pub trust: crate::Trust,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
@@ -614,6 +622,9 @@ pub struct Message {
     /// Internal note IDs checkpointed with this turn's opening, never sent to a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
+    /// Only the same inbound turn may pick this up. Never sent on provider wires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_trim: Option<PendingTrim>,
     /// How long the person this turn answers had waited as of this step, never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::waiting::Wait>,
@@ -636,6 +647,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            pending_trim: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -648,6 +660,7 @@ impl Message {
             content: vec![ContentBlock::text(text)],
             id: None,
             read_notes: Vec::new(),
+            pending_trim: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -660,6 +673,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            pending_trim: None,
             wait: None,
             proactive_outbound: false,
             removed: None,
@@ -672,6 +686,7 @@ impl Message {
             content,
             id: None,
             read_notes: Vec::new(),
+            pending_trim: None,
             wait: None,
             proactive_outbound: false,
             removed: None,

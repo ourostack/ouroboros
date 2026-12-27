@@ -634,6 +634,103 @@ fn a_pre_turn_cut_and_overflow_give_one_combined_notice_until_the_step_gets_thro
 }
 
 #[test]
+fn a_cut_before_a_guidance_checkpoint_reaches_the_same_key_retry_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    let mut earlier = earlier_turns(200);
+    earlier[1] = Message::assistant_text("Progress. ".repeat(11_000));
+    seed_history(&root, "ledger", &earlier);
+    let req = turn("ledger", "Which store did we choose?", "k1");
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(ModelError::Unavailable("synthetic outage".into())),
+        _ => reply("Checked.", usage(900, 12, 0, 0)),
+    });
+    let open = || {
+        daemon(&root)
+            .0
+            .with_tools(Box::new(ReportTool { len: 200 }))
+    };
+    let cancel = CancelToken::new();
+    cancel.steer("Check the decision first.");
+    let failed = open()
+        .run_turn_unjournaled(&req, model.as_ref(), cancel)
+        .unwrap_err();
+    assert!(failed.to_string().contains("synthetic outage"), "{failed}");
+    let checkpoint = saved_history(&root, "ledger");
+    assert!(checkpoint.len() < earlier.len() + 1);
+    assert!(spoken(checkpoint.last().unwrap()).contains("Check the decision first."));
+    assert!(!unmarked(&checkpoint).contains(CUT));
+    assert!(checkpoint.last().unwrap().pending_trim.is_some());
+    assert!(
+        !unmarked(&ouro_core::message::sendable_messages(&checkpoint)).contains("pending_trim")
+    );
+
+    // Reopen the bundle: only the checkpoint can tell this fresh executor about the cut.
+    let d = open();
+    let retry = d
+        .run_turn_unjournaled(&req, model.as_ref(), CancelToken::new())
+        .unwrap();
+    assert_completed(&retry);
+    assert_eq!(retry.trimmed_messages, 0);
+    let next = d
+        .run_turn(&turn("ledger", "Next batch?", "k2"), model.as_ref())
+        .unwrap();
+    assert_completed(&next);
+    assert_eq!(next.trimmed_messages, 0);
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(cut_notice(&calls[0]), cut_notice(&calls[1]));
+    assert_eq!(
+        unmarked(&calls[1].messages[..checkpoint.len()]),
+        unmarked(&ouro_core::message::sendable_messages(&checkpoint))
+    );
+    assert_eq!(calls[0].system, calls[1].system);
+    assert_eq!(calls[0].tools, calls[1].tools);
+    assert!(
+        calls
+            .iter()
+            .flat_map(|call| &call.messages)
+            .all(|m| m.pending_trim.is_none())
+    );
+    assert!(!unmarked(&calls[2].messages).contains(CUT));
+    let saved = saved_history(&root, "ledger");
+    assert!(!unmarked(&saved).contains(CUT));
+    assert!(saved.iter().all(|m| m.pending_trim.is_none()));
+}
+
+#[test]
+fn an_unrelated_turn_cannot_consume_a_pending_cut_and_a_lower_trust_retry_gets_no_dates() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut opening = attach_turn_context(
+        &Message::user_text("Which store did we choose?"),
+        "time_utc: 2025-12-31T12:00:00Z\ntrust: Family",
+    )
+    .with_id("turn:waiting");
+    opening.pending_trim = Some(ouro_core::message::PendingTrim {
+        times: Some((NEW_YEAR_MS - 86_400_000, NEW_YEAR_MS - 43_200_000)),
+        trust: Trust::Family,
+    });
+    seed_history(&root, "ledger", &[opening]);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("Checked.", usage(900, 12, 0, 0)));
+    assert_completed(
+        &d.run_turn(&turn("ledger", "Next batch?", "other"), model.as_ref())
+            .unwrap(),
+    );
+    let mut retry = turn("ledger", "Which store did we choose?", "waiting");
+    retry.trust = Trust::Friend;
+    assert_completed(
+        &d.run_turn_unjournaled(&retry, model.as_ref(), CancelToken::new())
+            .unwrap(),
+    );
+    let calls = model.requests(Call::Loop);
+    assert!(!unmarked(&calls[0].messages).contains(CUT));
+    assert!(calls[0].messages.iter().all(|m| m.pending_trim.is_none()));
+    assert_eq!(cut_notice(&calls[1]), format!("{CUT} Turn times unknown."));
+}
+
+#[test]
 fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
