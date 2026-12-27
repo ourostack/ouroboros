@@ -17,6 +17,7 @@ import {
   setSyncOwnerNotifier,
   skippedSyncFilesPath,
   STALE_INDEX_LOCK_MS,
+  queueBundleSyncNotices,
   SYNC_FILE_SIZE_LIMIT_BYTES,
   syncNow,
   type SyncOwnerNotice,
@@ -25,8 +26,7 @@ import {
 import { readBundleSyncHealth } from "../../heart/sync-health"
 import { tryAcquireSyncLockSync, type SyncLockHandle } from "../../heart/sync-lock"
 import { claimPending, getPrivateRuntimePendingDir } from "../../mind/pending"
-import { checkBundleSyncHealth, readBundleSyncFailure } from "../../heart/sync-health"
-import { queueBundleSyncNotices, syncNoticeDir } from "../../heart/sync-notices"
+import { checkBundleSyncHealth, readBundleSyncFailure, syncNoticeDir } from "../../heart/sync-health"
 
 // Real git throughout. The scenarios the M1c brief names live in
 // sync-integrate.test.ts; this file covers the edges: failure records, the
