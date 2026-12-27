@@ -127,7 +127,7 @@ impl Readback {
             .attr("response_id", self.id)
             .attr("result", result)
             .attr("expected_words", expected.len())
-            .attr("reported_words", available.then(|| reported.len()))
+            .attr("reported_words", available.then_some(reported.len()))
     }
 }
 
