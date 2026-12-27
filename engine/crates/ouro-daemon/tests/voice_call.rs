@@ -221,7 +221,7 @@ pub fn tool_results(v: &Value, out: &mut Vec<(bool, String)>) {
 fn a_reply_after_hangup_is_resolved_without_a_receipt_or_a_resend() {
     let w = World::new(&[]);
     let host = w.daemon.sense_host().unwrap();
-    let live = json!({"senses": [{"id": "voice", "connected": true}]});
+    let live = json!({"senses": {"senses": [{"id": "voice", "connected": true}]}});
     let reply = |id: &str, refusal: RpcError| {
         *w.phone.refusal.lock().unwrap() = refusal;
         w.plugin

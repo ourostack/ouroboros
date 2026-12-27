@@ -108,9 +108,11 @@ fn snapshot(rig: &Rig) -> Vec<ActiveTurn> {
         .map(|t| {
             assert!(t.started_ms > 0, "a listed turn says when it started");
             assert!(t.still_ms < 60_000, "it is moving: {t:?}");
+            assert!(t.since_progress_ms >= t.still_ms, "{t:?}");
             ActiveTurn {
                 started_ms: 0,
                 still_ms: 0,
+                since_progress_ms: 0,
                 ..t
             }
         })
@@ -133,6 +135,7 @@ fn turn(
         attempt,
         started_ms: 0,
         still_ms: 0,
+        since_progress_ms: 0,
         queued_count,
         steerable,
     }
