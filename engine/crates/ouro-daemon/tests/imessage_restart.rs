@@ -1081,6 +1081,38 @@ fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
 }
 
 #[test]
+fn an_imessage_given_up_on_after_a_day_is_still_unconfirmed() {
+    live_send(Some(History::MissingLast), 2, |daemon, _, error, _, _| {
+        assert!(error);
+        let before = peek(daemon, "before");
+        assert_eq!(before["kind"], "unconfirmed");
+        next_turn_as(daemon, "family", Trust::Family);
+
+        let store = daemon.arc_store().unwrap();
+        let tomorrow = std::time::SystemTime::now() + Duration::from_secs(25 * 60 * 60);
+        let tomorrow = tomorrow
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(store.give_up_unknown(tomorrow, tomorrow).unwrap(), 1);
+
+        assert_eq!(peek(daemon, "after"), before);
+        // One turn was told while it was still being checked; the other never was.
+        for (id, trust) in [("family-2", Trust::Family), ("friend", Trust::Friend)] {
+            let context = next_turn_as(daemon, id, trust);
+            let told: Vec<_> = context.iter().map(|m| m.text()).collect();
+            assert!(
+                !told.iter().any(|t| t.contains("reached nobody")),
+                "{told:?}"
+            );
+            let warned =
+                |t: &&String| t.contains("delivery unconfirmed") && t.contains("Map attached.");
+            assert_eq!(told.iter().filter(warned).count(), 1, "{told:?}");
+        }
+    });
+}
+
+#[test]
 fn incomplete_or_ambiguous_imessage_evidence_can_be_settled_without_posting() {
     for missing in [
         History::MissingLast,

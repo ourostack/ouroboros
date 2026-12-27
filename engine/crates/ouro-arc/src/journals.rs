@@ -1729,7 +1729,8 @@ impl ArcStore {
 
     /// Gives up on every send whose delivery has been `unknown` since before `before_ms`: no
     /// receipt came and nothing reconciles it, so it is cleared and flown as
-    /// `side_effect.given_up`. Returns how many. A phone call stays unknown, since a cleared one
+    /// `side_effect.given_up`. Returns how many. It may still have arrived, so the timeline goes on
+    /// calling a checked one unconfirmed. A phone call stays unknown, since a cleared one
     /// may be dialed again.
     pub fn give_up_unknown(&self, before_ms: u64, now_ms: u64) -> Result<usize> {
         let before = to_i64(before_ms, "before_ms")?;
