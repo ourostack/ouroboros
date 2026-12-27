@@ -2,13 +2,25 @@
 //! a machine that goes dark is noticed within minutes by an agent on another machine, not only
 //! by checks that run on the dark machine itself.
 //!
-//! Each minute it asks every peer with a `url` for its agent card. A peer that misses
-//! [`DARK_AFTER`] checks in a row is dark: the events log gets `a2a <peer> dark <machine>`, and the
-//! agent is woken at once by a one-shot scheduled task that names the machine and how to bring
-//! it back. While an upgrade is running on the peer's machine it isn't called dark yet, for up to
+//! Each minute it asks every peer with a `url` for its agent card. A peer that misses [`DARK_AFTER`]
+//! checks in a row can be at fault, or this machine can (a proxy, a VPN, a wrong address), so from
+//! the check before that its machine is asked over ssh whether its daemon runs ([`daemon_there`]):
+//!
+//! - It runs, twice in a row: only the link is broken. The events log gets `a2a <peer> link-broken
+//!   <machine>`, and the agent is woken to mend it and leave the peer and its work alone.
+//! - It doesn't, or the machine can't say: the peer is dark. The log gets `a2a <peer> dark
+//!   <machine>`, and the agent is woken by a one-shot scheduled task that names the machine and
+//!   how to bring it back. If the machine couldn't say, the wake says so and starts with this side.
+//!
+//! The machine is asked at every check until the card answers, so either verdict is corrected: a
+//! peer that goes down behind a broken link is dark within minutes, and a dark one whose daemon
+//! has run for [`DARK_AFTER`] checks has only lost its link.
+//!
+//! While an upgrade is running on the peer's machine it isn't called dark yet, for up to
 //! [`READ_EVERY`], so a planned ship wakes nobody and one that hangs still does. When the peer
 //! answers again the log gets `a2a <peer> back <machine>`, and a wake that hasn't started is
-//! cancelled. What it last saw is kept in `state/events/a2a-peers.json`, so a restart neither repeats a wake nor misses one.
+//! cancelled. What it last saw is kept in `state/events/a2a-peers.json`, so a restart neither
+//! repeats a wake nor misses one.
 //!
 //! A peer can also answer and still be half alive: a sense down, a lane without its credential. So
 //! each peer's own doctor is read too, on its machine over ssh, by the agent and machine its card
@@ -56,6 +68,15 @@ const STAND_BACK: u32 = 10;
 const TELL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a peer's doctor gets to answer, as `ouro-v2 doctor --all` gives one.
 const READ_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a peer's machine gets to say whether its daemon runs. The agent fixing
+/// ourostack/ouroboros#3824 chose it on 2026-12-27, a guess: `status` gives its daemon 2 seconds and
+/// ssh 10 to connect, a loaded machine needs more, and the other peers wait meanwhile.
+const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
+/// Answers in a row that settle whether a peer's daemon runs, so one taken during a restart
+/// doesn't. Chosen with [`STATUS_TIMEOUT`], also a guess.
+const SETTLED: u32 = 2;
+/// [`probe_card`]'s error for a card whose sense says that it can't reach its daemon.
+const SENSE_ALONE: &str = "its a2a sense answers there, and its daemon does not";
 /// When this machine's `ouro-v2 doctor --all --tell` last told the agent about each peer, by name.
 const TOLD: &str = "doctor-told";
 
@@ -77,11 +98,59 @@ pub struct Seen {
     /// The task that woke the agent for it.
     #[serde(default)]
     pub wake: Option<String>,
-    /// The machine its last good card named.
+    /// The machine its last good card named, and the agent.
     pub machine: Option<String>,
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// The agent was told that only the link to it is broken: its daemon runs.
+    #[serde(default)]
+    pub link_broken: bool,
+    /// How many checks it had missed when its machine last said its daemon runs.
+    #[serde(default)]
+    pub ran_at_miss: u32,
+    /// Checks in a row at which its machine said that its daemon runs.
+    #[serde(default)]
+    pub ran: u32,
+    /// Checks at which it said that none runs, since it last ran for [`DARK_AFTER`] in a row.
+    #[serde(default)]
+    pub down: u32,
+    /// Times it went from dark to a broken link since its card last answered. Each doubles how long
+    /// the next change has to hold, so a machine that comes and goes doesn't wake the agent for ever.
+    #[serde(default)]
+    pub flips: u32,
+    /// Its a2a sense answered the last check, without its daemon: the link works.
+    #[serde(default)]
+    pub sense_alone: bool,
+    /// It is dark, and its machine said that its daemon doesn't run.
+    #[serde(default)]
+    pub daemon_down: bool,
     /// What was last read of its own doctor.
     #[serde(default)]
     pub doctor: Doctor,
+}
+
+impl Seen {
+    fn fault(&self) -> Fault {
+        match self {
+            s if s.daemon_down => Fault::Daemon,
+            s if s.sense_alone => Fault::Sense,
+            s if s.link_broken => Fault::Link,
+            _ => Fault::Unknown,
+        }
+    }
+}
+
+/// Where the fault is when a peer's card gives no good answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Its machine says that its daemon runs, so it is the way there.
+    Link,
+    /// Its a2a sense answers, and can't reach its daemon.
+    Sense,
+    /// Its machine says that its daemon doesn't run.
+    Daemon,
+    /// Its machine couldn't say, so it can be on either side.
+    Unknown,
 }
 
 /// What the watch last read of a peer's own doctor.
@@ -162,18 +231,42 @@ pub fn names_an_upgrade(commands: &str) -> bool {
     })
 }
 
-/// Runs `agent`'s own doctor on `host` over ssh and answers its lines.
-pub fn read_doctor(host: &str, agent: &str) -> Result<Vec<Value>, String> {
+/// Runs `ouro-v2 <command>` for `agent` on `host` over ssh and answers its report, which it also
+/// prints when it exits with an error.
+fn ask_there(host: &str, agent: &str, command: &str, wait: Duration) -> Result<Value, String> {
     let mut cmd = Command::new("ssh");
     cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host])
         .arg(format!(
-            "~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro --json"
+            "~/.local/bin/ouro-v2 {command} --bundle ~/AgentBundles/{agent}.ouro --json"
         ));
-    let out = crate::credentials::output_by(&mut cmd, Some(Instant::now() + READ_TIMEOUT))
+    let out = crate::credentials::output_by(&mut cmd, Some(Instant::now() + wait))
         .map_err(|e| format!("ssh {host}: {e}"))?;
-    // It exits 3 when a line is red, which is an answer.
-    let report: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| format!("`ssh {host}` got no doctor report ({})", out.status))?;
+    serde_json::from_slice(&out.stdout)
+        .map_err(|_| format!("`ssh {host}` got no {command} report ({})", out.status))
+}
+
+/// Whether `agent`'s daemon on `host` runs and answers there, asked over ssh, which doesn't use
+/// the peer's `url`. `None` when the machine can't say.
+pub fn daemon_there(host: &str, agent: &str) -> Option<bool> {
+    daemon_answers(
+        &ask_there(host, agent, "status", STATUS_TIMEOUT).ok()?,
+        agent,
+    )
+}
+
+/// What an `ouro-v2 status --json` report says of `agent`'s daemon: `Some(false)` when none runs,
+/// `None` when it doesn't say or one runs that didn't answer in time, which a loaded machine's
+/// healthy daemon does too.
+pub fn daemon_answers(report: &Value, agent: &str) -> Option<bool> {
+    let data = &report["data"];
+    let same = data["agent"].as_str()?.eq_ignore_ascii_case(agent);
+    let runs = data["daemon_running"].as_bool()?;
+    (same && data["daemon_silent"].is_null()).then_some(runs)
+}
+
+/// Runs `agent`'s own doctor on `host` over ssh and answers its lines.
+pub fn read_doctor(host: &str, agent: &str) -> Result<Vec<Value>, String> {
+    let report = ask_there(host, agent, "doctor", READ_TIMEOUT)?;
     let lines = report["data"]["lines"].as_array();
     lines
         .cloned()
@@ -296,26 +389,75 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
         .collect()
 }
 
-/// The event line for one check of `peer`, if its state flipped, updating `seen`. `upgrading`
-/// says whether an upgrade is running there, which is asked only when the peer would go dark.
+/// The event line for one check of `peer`, if its state flipped, updating `seen`. From the check
+/// before it can be called dark, `daemon` asks its machine whether its daemon runs ([`daemon_there`]) and
+/// `upgrading` whether an upgrade is running there.
 pub fn observe(
     seen: &mut Seen,
     peer: &Peer,
     answered: bool,
+    daemon: &dyn Fn() -> Option<bool>,
     upgrading: &dyn Fn(&str) -> bool,
 ) -> Option<String> {
+    let line = |what: &str| Some(format!("a2a {} {what} {}", peer.name, peer.host));
     if answered {
-        seen.misses = 0;
-        return std::mem::take(&mut seen.dark)
-            .then(|| format!("a2a {} back {}", peer.name, peer.host));
+        let told = seen.dark || seen.link_broken;
+        (seen.misses, seen.ran_at_miss, seen.ran) = (0, 0, 0);
+        (seen.down, seen.flips) = (0, 0);
+        (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
+        return told.then(|| line("back")).flatten();
     }
     seen.misses = seen.misses.saturating_add(1);
-    let long = CHECK_EVERY * seen.misses >= READ_EVERY;
-    if seen.misses >= DARK_AFTER && !seen.dark && (long || !upgrading(&peer.host)) {
-        seen.dark = true;
-        return Some(format!("a2a {} dark {}", peer.name, peer.host));
+    if seen.misses + 1 < DARK_AFTER {
+        return None;
     }
-    None
+    let runs = daemon();
+    match runs {
+        Some(true) => {
+            (seen.ran, seen.ran_at_miss) = (seen.ran.saturating_add(1), seen.misses);
+            if seen.ran >= DARK_AFTER {
+                seen.down = 0;
+            }
+        }
+        Some(false) => (seen.ran, seen.down) = (0, seen.down.saturating_add(1)),
+        None => seen.ran = 0,
+    }
+    if seen.misses < DARK_AFTER {
+        return None;
+    }
+    let shipping = |misses: u32| CHECK_EVERY * misses < READ_EVERY && upgrading(&peer.host);
+    let hold = DARK_AFTER << seen.flips.min(8);
+    // One that was down comes back daemon first, so its senses get time to follow.
+    let up = if seen.dark { hold } else { SETTLED };
+    if seen.ran >= up {
+        if seen.link_broken || shipping(seen.misses) {
+            return None;
+        }
+        // Told already where to look, which the daemon's answer doesn't change.
+        let known = seen.dark && seen.fault() == Fault::Sense;
+        seen.flips += u32::from(seen.dark);
+        (seen.dark, seen.link_broken, seen.daemon_down) = (false, true, false);
+        return if known { None } else { line("link-broken") };
+    }
+    let down = seen.down >= SETTLED;
+    if seen.dark {
+        seen.daemon_down |= down;
+        return None;
+    }
+    let silent = seen.misses.saturating_sub(seen.ran_at_miss);
+    // A daemon that keeps crashing is caught running now and then, so how often it was down counts
+    // too, and a peer nothing was said of yet isn't left in doubt for long.
+    let (gone, waited) = if seen.link_broken {
+        (silent >= hold || seen.down >= hold, silent)
+    } else {
+        let unsettled = seen.misses >= 2 * DARK_AFTER;
+        (silent >= DARK_AFTER || down || unsettled, seen.misses)
+    };
+    if runs == Some(true) || !gone || shipping(waited) {
+        return None;
+    }
+    (seen.dark, seen.link_broken, seen.daemon_down) = (true, false, down);
+    line("dark")
 }
 
 /// Whether Housesitter keeps a KVM for `host`, asked of `housesitter` itself: it refuses a machine
@@ -342,25 +484,73 @@ pub fn this_kvm() -> Option<String> {
     machine_name(&host).filter(|name| kvm_here(name))
 }
 
-/// How to bring back an agent on `host`, for the wake and doctor alike. `tailnet` is what the
-/// tailnet watch last saw of the machine (`None` without one), which tells a dead agent from a
-/// machine that is gone; `kvm` says whether Housesitter keeps a KVM for it.
-pub fn recovery(host: &str, tailnet: Option<bool>, kvm: &dyn Fn(&str) -> bool) -> String {
+/// What to do about a `peer` that doesn't answer, for the wake and doctor alike. `fault` is where
+/// the fault is and `tailnet` what the tailnet watch last saw of its machine (`None` without one);
+/// `kvm` says whether Housesitter keeps a KVM for it.
+pub fn recovery(
+    peer: &Peer,
+    fault: Fault,
+    tailnet: Option<bool>,
+    kvm: &dyn Fn(&str) -> bool,
+) -> String {
+    let host = &peer.host;
     let url = "its `url` in `state/senses/a2a/peers.json`";
-    if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
-        return format!("Check the agent, or the proxy to it, behind {url}.");
+    let own_side = format!(
+        "check that {url} is right (`curl {}` shows what answers there), then the proxy or VPN \
+         this machine goes through to reach it, and whether your other peers answer",
+        peer.card_url
+    );
+    // Known only by a `url` that goes through this machine.
+    let unnamed = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    match fault {
+        Fault::Link => {
+            return format!(
+                "Its daemon on {host} is running, so don't restart it or take over its work. Start \
+                 on your own side: {own_side}. If your side is right, its a2a sense may be off: its \
+                 own doctor says (`ouro-v2 doctor` on {host}, over ssh)."
+            );
+        }
+        Fault::Sense => {
+            let there = if unnamed {
+                "its own machine"
+            } else {
+                host.as_str()
+            };
+            return format!(
+                "Your link to it works: its a2a sense answers, and says it can't reach the agent's \
+                 daemon. So look on {there}: `ouro-v2 status` and `ouro-v2 doctor` there say what is \
+                 wrong. If an upgrade or restart of the agent is running, let it finish and check \
+                 again. If its daemon runs, leave that and its work alone and mend the a2a sense; \
+                 restart the daemon only if it isn't running."
+            );
+        }
+        Fault::Daemon => {
+            return format!(
+                "{host} answered ssh and said the agent's daemon isn't running. If an upgrade or \
+                 restart of the agent is running there, let it finish and check again; if not, \
+                 restart the agent's daemon."
+            );
+        }
+        Fault::Unknown if unnamed => {
+            return format!(
+                "Whether the fault is on your side or the peer's isn't known, and neither is its \
+                 machine: {url} goes through this one. Start on your own side: {own_side}. Only if \
+                 your side is right, turn to the agent itself."
+            );
+        }
+        Fault::Unknown => {}
     }
     let state = match tailnet {
         Some(true) => format!(
-            "{host} is still on the tailnet, so the machine is up and its agent is not: ssh in. \
+            "{host} is still on the tailnet, so the machine is up: ssh in and run `ouro-v2 status`. \
              If an upgrade or restart of the agent is running there, let it finish and check \
-             again; if not, restart the agent's daemon."
+             again; restart the agent's daemon only if it isn't running, or runs and stays silent."
         ),
         Some(false) => format!(
             "{host} is off the tailnet too, so the machine is down or frozen, unless \
              `tailscale ping {host}` or ssh reaches it now."
         ),
-        None => format!("Check whether {host} is up (`tailscale ping {host}`, ssh)."),
+        None => format!("check whether {host} is up (`tailscale ping {host}`, ssh)."),
     };
     let next = if kvm(host) {
         format!(
@@ -371,38 +561,59 @@ pub fn recovery(host: &str, tailnet: Option<bool>, kvm: &dyn Fn(&str) -> bool) -
         "it needs someone at the machine: no KVM for it is set up here.".into()
     };
     format!(
-        "{state} If ssh doesn't answer, {next} If {host} and its agent are both up, check that \
-         {url} still reaches them. If it won't again, and both agents use a relay, take the \
+        "Whether the fault is on your side or on {host} isn't known: this machine couldn't find out \
+         whether the agent's daemon runs there. Start on your own side: {own_side}. Only if your \
+         side is right, turn to {host}: {state} If ssh doesn't answer, {next} If {host} and its \
+         agent are both up and {url} won't reach them again, and both agents use a relay, take the \
          `url` out and restart this agent: messages then go straight to the relay, and nothing \
          watches whether that peer is up."
     )
 }
 
-/// What the agent is told when `peer` goes dark, with how to bring it back ([`recovery`]).
-pub fn dark_prompt(peer: &Peer, misses: u32, why: &str, recovery: &str) -> String {
+/// What the agent is told when `peer` stops answering, with what to do ([`recovery`]).
+pub fn dark_prompt(peer: &Peer, misses: u32, why: &str, fault: Fault, recovery: &str) -> String {
+    let (name, host) = (&peer.name, &peer.host);
+    let mins = u64::from(misses) * CHECK_EVERY.as_secs() / 60;
+    let take_over = "take the unfinished ones over here (`gh pr list --author @me --state open` \
+                     and the open desk cards), each in a new worktree on its branch with a lane \
+                     given its card";
+    let lanes =
+        format!("Its lanes' work lives on their pushed branches and desk cards, not on {host}");
+    let state = match fault {
+        Fault::Sense => "has an a2a sense that lost its daemon",
+        _ => "can't be reached from here",
+    };
+    let rest = match fault {
+        Fault::Link => format!(
+            "{recovery} If you can't mend the link, tell your owner what you tried. You are woken \
+             again if its daemon stops."
+        ),
+        Fault::Daemon => format!(
+            "You are on another machine, so bringing it back may be yours. {recovery} {lanes}: if \
+             it stays down, {take_over}. If you can't bring it back, tell your owner what you tried."
+        ),
+        Fault::Sense | Fault::Unknown => format!(
+            "{recovery} {lanes}: once you have seen that {host} or its agent is down, and it stays \
+             down, {take_over}. If you can't settle it, tell your owner what you tried."
+        ),
+    };
     format!(
-        "{name}, your A2A peer on {host}, has not answered for {mins} minutes ({url}: {why}). \
-         You are on another machine, so bringing it back may be yours. {recovery} Its lanes' work \
-         lives on their pushed branches and desk cards, not on {host}: if it stays dark, take \
-         the unfinished ones over here (`gh pr list --author @me --state open` and the open desk \
-         cards), each in a new worktree on its branch with a lane given its card. If you can't \
-         bring {host} back, tell your owner what you tried. `a2a {name} back {host}` lands in the \
-         events log when it answers again.",
-        name = peer.name,
-        host = peer.host,
-        mins = u64::from(misses) * CHECK_EVERY.as_secs() / 60,
+        "{name}, your A2A peer on {host}, {state}: its agent card has given no \
+         good answer for at least {mins} minutes ({url}: {why}). {rest} `a2a {name} back {host}` \
+         lands in the events log when it answers again.",
         url = peer.card_url,
     )
 }
 
 /// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
-/// those that flipped, wakes the agent for each that went dark (`upgrading` as in [`observe`],
-/// `kvm` as in [`recovery`]), cancels that wake if the peer is back before it starts, wakes it for
-/// each whose own `doctor`, by its machine and agent, has a line that turned red, and keeps
+/// those that flipped, wakes the agent for each that went dark or whose link broke (`runs` is
+/// [`daemon_there`], `upgrading` as in [`observe`], `kvm` as in [`recovery`]), cancels that wake if
+/// the peer is back, or turns out to have the other fault, before it starts, wakes it for each whose own `doctor`, by its machine and agent, has a line that turned red, and keeps
 /// what it saw. Returns the lines written.
 pub fn check(
     daemon: &Daemon,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
+    runs: &dyn Fn(&str, &str) -> Option<bool>,
     upgrading: &dyn Fn(&str) -> bool,
     kvm: &dyn Fn(&str) -> bool,
     doctor: ReadDoctor<'_>,
@@ -425,6 +636,7 @@ pub fn check(
                 !n.is_empty() && chars.all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
             };
             let agent = card["name"].as_str().filter(plain);
+            seen.agent = agent.map(str::to_string);
             let due = |at: Option<u64>| {
                 at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
             };
@@ -448,21 +660,25 @@ pub fn check(
                 }
             }
         }
+        seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
         let on = |host: &str| tailnet.get(host) != Some(&false) && upgrading(host);
-        let Some(line) = observe(seen, &peer, result.is_ok(), &on) else {
+        // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
+        let there = seen.machine.clone().zip(seen.agent.clone());
+        let daemon_runs = || there.as_ref().and_then(|(host, agent)| runs(host, agent));
+        let Some(line) = observe(seen, &peer, result.is_ok(), &daemon_runs, &on) else {
             continue;
         };
-        if seen.dark {
-            let why = result.err().unwrap_or_default();
-            let how = recovery(&peer.host, tailnet.get(&peer.host).copied(), kvm);
-            seen.wake = Some(wake(daemon, &peer, seen.misses, &why, &how)?);
-        } else if let Some(id) = seen.wake.take() {
+        if let Some(id) = seen.wake.take() {
             let arc = daemon.arc_store().map_err(std::io::Error::other)?;
             let task = arc.get_scheduled_task(&id).map_err(std::io::Error::other)?;
             if task.is_some_and(|t| t.body.status == "active") {
                 arc.cancel_scheduled_task(&id)
                     .map_err(std::io::Error::other)?;
             }
+        }
+        if let Err(why) = &result {
+            let how = recovery(&peer, seen.fault(), tailnet.get(&peer.host).copied(), kvm);
+            seen.wake = Some(wake(daemon, &peer, seen, why, &how)?);
         }
         lines.push(line);
     }
@@ -538,22 +754,36 @@ fn tell_own(root: &Path) -> Result<(), String> {
 fn wake(
     daemon: &Daemon,
     peer: &Peer,
-    misses: u32,
+    seen: &Seen,
     why: &str,
     how: &str,
 ) -> std::io::Result<String> {
+    let (name, host, fault) = (&peer.name, &peer.host, seen.fault());
+    let title = match fault {
+        Fault::Link => format!("Your link to {name} on {host} is broken"),
+        Fault::Sense => format!("{name}'s a2a sense on {host} can't reach its daemon"),
+        Fault::Daemon => format!("{name} on {host} is dark"),
+        Fault::Unknown => format!("{name} on {host} can't be reached from here"),
+    };
+    let prompt = dark_prompt(
+        peer,
+        seen.misses,
+        &daemon.redactor().redact(why),
+        fault,
+        how,
+    );
     let id = daemon
-        .wake_agent(
-            format!("{} on {} is dark", peer.name, peer.host),
-            dark_prompt(peer, misses, &daemon.redactor().redact(why), how),
-        )
+        .wake_agent(title, prompt)
         .map_err(std::io::Error::other)?;
     let now_ms = daemon.clock().now_ms();
-    daemon.telemetry_sink().emit(
+    let event = if seen.link_broken {
+        TelemetryEvent::new("senses", "a2a_peer_link_broken", Level::Warn, now_ms)
+    } else {
         TelemetryEvent::new("senses", "a2a_peer_dark", Level::Warn, now_ms)
-            .attr("peer", peer.name.clone())
-            .attr("host", peer.host.clone()),
-    );
+    };
+    daemon
+        .telemetry_sink()
+        .emit(event.attr("peer", name.clone()).attr("host", host.clone()));
     Ok(id)
 }
 
@@ -566,9 +796,7 @@ pub fn probe_card(peer: &Peer) -> Result<Value, String> {
         .map_err(|e| format!("its agent card is not JSON: {e}"))?;
     match card["did"].as_str() {
         Some(did) if did != peer.did => Err(format!("another agent answers there ({did})")),
-        _ if card["metadata"]["ouro"]["daemonAnswers"] == false => {
-            Err("its a2a sense answers there, and its daemon does not".into())
-        }
+        _ if card["metadata"]["ouro"]["daemonAnswers"] == false => Err(SENSE_ALONE.into()),
         _ => Ok(card),
     }
 }
@@ -595,8 +823,14 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         .name("ouro-peer-watch".into())
         .spawn(move || {
             while !crate::senses::events::wait_stopped(&stop, CHECK_EVERY) {
-                if let Err(error) = check(&daemon, &probe_card, &upgrading, &kvm_here, &read_doctor)
-                {
+                if let Err(error) = check(
+                    &daemon,
+                    &probe_card,
+                    &daemon_there,
+                    &upgrading,
+                    &kvm_here,
+                    &read_doctor,
+                ) {
                     let now_ms = daemon.clock().now_ms();
                     daemon.telemetry_sink().emit(
                         TelemetryEvent::new("senses", "a2a_peer_watch_failed", Level::Warn, now_ms)
@@ -607,10 +841,11 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
         });
 }
 
-/// What doctor shows: each watched peer, whether the watch has it dark, and from its card,
+/// What doctor shows: each watched peer, whether the watch has it dark or `link_broken` (its
+/// daemon runs and only the way to it is broken), and from its card,
 /// fetched now, whether its machine is another than `here` (this machine's id). `elsewhere` is
-/// null when the card can't settle that, `error` says why a peer didn't answer, `fix` how to
-/// bring back a dark one ([`recovery`]), `doctor_read_ago_ms` how long ago its doctor was last read and
+/// null when the card can't settle that, `error` says why a peer didn't answer, `fix` what to
+/// do about one the watch can't reach ([`recovery`]), `doctor_read_ago_ms` how long ago its doctor was last read and
 /// `doctor_error` why the last try to failed. `relay_only` counts the peers with no `url`, which
 /// nothing watches. `None` when the A2A sense is off, since then there are no
 /// peers to watch.
@@ -635,15 +870,16 @@ pub fn report(
         .into_iter()
         .map(|p| {
             let seen = known.get(&p.name).cloned().unwrap_or_default();
-            let (dark, doctor) = (seen.dark, seen.doctor);
+            let (dark, link_broken, fault) = (seen.dark, seen.link_broken, seen.fault());
+            let (out, doctor) = (dark || link_broken, seen.doctor);
             let told_ms = told.get(&p.name.to_lowercase()).copied();
-            let card = if dark { Ok(Value::Null) } else { probe(&p) };
+            let card = if out { Ok(Value::Null) } else { probe(&p) };
             let there = card.as_ref().ok();
             let there = there.and_then(|c| c["metadata"]["ouro"]["machineId"].as_str());
             serde_json::json!({
-                "name": p.name, "host": p.host, "dark": dark,
+                "name": p.name, "host": p.host, "dark": dark, "link_broken": link_broken,
                 "elsewhere": there.zip(here).map(|(there, here)| there != here),
-                "fix": dark.then(|| recovery(&p.host, tailnet.get(&p.host).copied(), kvm)),
+                "fix": out.then(|| recovery(&p, fault, tailnet.get(&p.host).copied(), kvm)),
                 "error": card.err().map(|e| daemon.redactor().redact(&e)),
                 "doctor_read_ago_ms": doctor.read_ms.max(told_ms).map(|at| now_ms.saturating_sub(at)),
                 "doctor_error": doctor.error.filter(|_| told_ms <= doctor.tried_ms),

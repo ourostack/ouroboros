@@ -1119,12 +1119,12 @@ fn detached_line(turn: &Value) -> Line {
     }
 }
 
-/// The `peers` line's problem when a peer is dark, however many and whichever they are: the peer
-/// watch wakes the agent for each.
+/// The `peers` line's problem when a peer is dark or the link to it is broken, however many and
+/// whichever they are: the peer watch wakes the agent for each.
 pub(crate) const PEER_DARK: &str = "peer_dark";
 
-/// The `peers` line: the A2A peers this agent watches on other machines. Red when one is dark,
-/// or when none is known to be on another machine, since then nobody elsewhere may notice this
+/// The `peers` line: the A2A peers this agent watches on other machines. Red when one is dark or
+/// the link to it is broken, or when none is known to be on another machine, since then nobody elsewhere may notice this
 /// one go dark. A peer's card says which machine it is on; its URL can be a local proxy.
 fn peers_line(peers: &Value) -> Line {
     let empty = Vec::new();
@@ -1163,15 +1163,25 @@ fn peers_line(peers: &Value) -> Line {
         actor: Some("agent-runnable".into()),
         ..Line::default()
     };
-    let dark: Vec<&Value> = list.iter().filter(|p| p["dark"] == json!(true)).collect();
-    if let Some(first) = dark.first() {
-        let mut line = red(
-            format!(
-                "dark: {}; its agent card hasn't answered for 3 minutes or more",
-                join(dark.iter().map(|p| named(p)).collect())
-            ),
-            text(&first["fix"]),
-        );
+    let told =
+        |key: &str| -> Vec<&Value> { list.iter().filter(|p| p[key] == json!(true)).collect() };
+    let (dark, cut_off) = (told("dark"), told("link_broken"));
+    if let Some(first) = dark.first().or(cut_off.first()) {
+        let names = |l: &[&Value]| join(l.iter().map(|p| named(p)).collect());
+        let mut says = Vec::new();
+        if !dark.is_empty() {
+            says.push(format!(
+                "dark: {}; its agent card hasn't answered here for 3 minutes or more",
+                names(&dark)
+            ));
+        }
+        if !cut_off.is_empty() {
+            says.push(format!(
+                "link broken: {}; its daemon runs, but its agent card gives no good answer here",
+                names(&cut_off)
+            ));
+        }
+        let mut line = red(says.join("; "), text(&first["fix"]));
         line.problem = Some(PEER_DARK.into());
         return line;
     }
@@ -5109,6 +5119,19 @@ for line in sys.stdin:
         assert!(dark.says.starts_with("dark: Ouroboros on aris-mac-mini;"));
         assert_eq!(dark.fix.as_deref(), Some("ssh in"));
         assert_eq!(dark.actor.as_deref(), Some("agent-runnable"));
+
+        let cut_off = with(json!([
+            {"name": "Ouroboros", "host": "aris-mac-mini", "dark": false, "link_broken": true,
+             "fix": "check the proxy"},
+        ]));
+        assert!(!cut_off.ok);
+        assert!(
+            cut_off
+                .says
+                .starts_with("link broken: Ouroboros on aris-mac-mini; its daemon runs")
+        );
+        assert_eq!(cut_off.fix.as_deref(), Some("check the proxy"));
+        assert_eq!(cut_off.problem.as_deref(), Some(PEER_DARK));
 
         let one = |elsewhere: Value, error: Value| {
             with(
