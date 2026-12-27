@@ -356,6 +356,8 @@ The copies tell each other what they did in small encrypted notes on the bundle'
 
 **Don't start a second copy whose iMessage or mail sense is on** until someone has checked, on two real Macs, that both give one message the same id. The copies tell a message by its id, so if the ids differ, both answer it.
 
+**After a move to a new machine**, run `ouro-v2 doctor --moved` there once the agent is up. Each copy's note says which senses, tool servers and Mac-only readers last worked on its machine, and keeps saying it after that machine stops, for as long as the bundle's remote keeps the note. The command tries each of them on this machine, with the models, and lists what works here, what doesn't and how to bring it, what another machine does for this one while it is up, and what couldn't be tried. A tool server that can't say whether it is signed in counts as untried, and so do the tools' sign-ins and the programs off a Mac, and your own Messages chats read through another Mac. What only a person can give, such as a macOS permission, comes together at the end. A reader that needs a Mac can't come to Linux: the list says to keep a copy running on a Mac. It exits 3 unless everything works, here or through another machine that is up, and the other machines' records could be read, and says so when it had none to compare with or when the old machine's build was too old to say which tool servers worked.
+
 **If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts, when each turn ran and the text and files of messages sent through another machine. Whoever has the key and can push to the remote can also have the agent send a message or phone someone. Then run this on one machine:
 
 ```bash

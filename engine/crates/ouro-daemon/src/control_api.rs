@@ -1293,7 +1293,15 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
         },
         ("POST", ["v1", "mcp", "sign-ins"]) => {
-            HttpResp::json(200, "OK", &state.daemon.mcp_tools().sign_ins())
+            let servers = state.daemon.mcp_tools();
+            let ask: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            if ask["start"] == true {
+                servers.ensure_connected();
+                if let Some(copies) = state.daemon.copies() {
+                    copies.kick();
+                }
+            }
+            HttpResp::json(200, "OK", &servers.sign_ins())
         }
         ("GET", ["v1", "senses"]) => HttpResp::json(
             200,
@@ -2719,6 +2727,12 @@ impl ControlClient {
     pub fn mcp_sign_ins(&self) -> std::result::Result<Value, String> {
         // A server that has just stopped is started again first.
         expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({})))
+    }
+
+    /// Starts the MCP servers that no turn has started yet, for `doctor --moved`, and waits for
+    /// them. A daemon from before this starts none.
+    pub fn start_mcp_servers(&self) -> std::result::Result<(), String> {
+        expect_200(self.post_turn("/v1/mcp/sign-ins", &json!({"start": true}))).map(|_| ())
     }
 
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair
