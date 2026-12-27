@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { existsSync, mkdtempSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { getEventListeners } from "node:events"
@@ -22,10 +22,18 @@ const shell = shellToolDefinitions.find(entry => entry.tool.function.name === "s
 const nodeCommand = (source: string) => `exec ${JSON.stringify(process.execPath)} -e '${source}'`
 
 describe("foreground shell process boundary", () => {
-  it.skipIf(process.platform === "win32")("Stop frees the same chat for its next turn and ends the shell and its child", async () => {
+  it("Stop frees the same chat for its next turn and ends the command, its child and a child in a session of its own", async () => {
     const home = mkdtempSync(join(tmpdir(), "shell-turn-"))
     const owner = { agentName: "shell-fixture", agentRoot: home, signin: async () => undefined }
-    const command = 'printf started; sleep 6 & echo "$$ $!" > ready; wait'
+    // `detached` is setsid on macOS and Linux, and a process group of its own on Windows.
+    writeFileSync(join(home, "long.cjs"), `
+      const { spawn } = require("node:child_process")
+      const start = (detached) => spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached, stdio: "inherit" }).pid
+      process.stdout.write("started")
+      require("node:fs").writeFileSync("ready", [process.pid, start(false), start(true)].join(" ") + ".")
+      setTimeout(() => {}, 60000)
+    `)
+    const command = `"${process.execPath}" long.cjs`
     const call = (id: string, name: string, args: Record<string, string>) => ({
       content: "", outputItems: [], toolCalls: [{ id, name, arguments: JSON.stringify(args) }],
     })
@@ -34,7 +42,7 @@ describe("foreground shell process boundary", () => {
       id: "minimax", model: "shell-fixture", client: {}, capabilities: new Set(),
       streamTurn: vi.fn()
         .mockResolvedValueOnce(call("long", "shell", { command }))
-        .mockResolvedValueOnce(call("next", "shell", { command: "printf ready" }))
+        .mockResolvedValueOnce(call("next", "shell", { command: "echo ready" }))
         .mockResolvedValueOnce(call("answer", "settle", { answer: "ready", intent: "complete" })),
       appendToolOutput: output, resetTurnState: vi.fn(), ping: vi.fn(), classifyError: () => "unknown",
     }
@@ -51,21 +59,21 @@ describe("foreground shell process boundary", () => {
     const first = service.runTurn({ ...chat, turnId: "first", message: "Run the long command" })
     const pids = await vi.waitFor(() => {
       const ready = readFileSync(join(home, "ready"), "utf8").trim()
-      expect(ready).toMatch(/^[1-9]\d* [1-9]\d*$/)
-      return ready.split(" ").map(Number)
-    }, { timeout: 3000 })
+      expect(ready).toMatch(/^[1-9]\d* [1-9]\d* [1-9]\d*\.$/)
+      return ready.slice(0, -1).split(" ").map(Number)
+    }, { timeout: 10000 })
     for (const pid of pids) expect(process.kill(pid, 0)).toBe(true)
     const stoppedAt = performance.now()
     expect(service.cancelTurn("first")).toBe(true)
     expect((await first).outcome).toBe("aborted")
     expect(performance.now() - stoppedAt).toBeLessThan(2000)
     expect((await service.runTurn({ ...chat, turnId: "second", message: "Check again" })).outcome).toBe("settled")
-    expect(output).toHaveBeenCalledWith("next", "ready")
+    expect(output).toHaveBeenCalledWith("next", expect.stringMatching(/^ready\s*$/))
     expect(output).toHaveBeenCalledWith("long", expect.stringContaining("(code: command-cancelled)\nstdout:\nstarted"))
     await vi.waitFor(() => {
       for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
-    })
-  }, 10000)
+    }, { timeout: 3000 })
+  }, 30000)
 
   it("does not launch a foreground command if the turn stopped before dispatch", async () => {
     const home = mkdtempSync(join(tmpdir(), "shell-before-dispatch-"))

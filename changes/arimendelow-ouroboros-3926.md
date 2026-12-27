@@ -1,0 +1,1 @@
+Cancelling a chat turn stops its foreground shell command and what that command started, on macOS, Linux and Windows, so you can use the chat again without waiting for a timeout. That includes a program that moved to a session of its own, as `setsid` does. The result says the command was cancelled, not that it timed out. Commands started with `background: true` keep running.

@@ -6,6 +6,7 @@ import { spawnBackgroundShell, getShellSession, listShellSessions, tailShellSess
 import { getAgentName, getAgentRoot, loadAgentConfig } from "../heart/identity";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ToolContext, ToolDefinition } from "./tools-base";
+import { endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
 import { withCode } from "./tool-error-code";
 import { assertRelationshipToolOwner } from "./tool-arguments";
 import { TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice } from "./tool-limits";
@@ -32,7 +33,10 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
   }
   const grouped = process.platform !== "win32"
   const child = spawn(command, { shell: true, cwd, detached: grouped, stdio: ["ignore", "pipe", "pipe"] })
+  const ended = grouped && child.pid ? endWithUs(child.pid) : undefined
   let failure: (Error & ShellFailure) | undefined
+  let orphaned = false
+  child.once("exit", () => { orphaned = grouped && !groupRemains(child.pid!) })
   const closePipes = () => {
     child.stdout.destroy()
     child.stderr.destroy()
@@ -59,13 +63,14 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
       })
       return
     }
+    // With the shell and its group both gone, its number may already be another program's.
+    if (orphaned) return stopFailed("the shell has already exited, but something it started still holds its output open")
     try {
-      process.kill(-pid, "SIGKILL")
+      stopProcessTree(pid)
     } catch (error) {
-      // The group may have exited between the stop request and delivery.
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return stopFailed(error)
+      return stopFailed(error)
     }
-    // An inherited pipe must not hold the session after the group has been stopped.
+    // An inherited pipe must not hold the session after the command has been stopped.
     closePipes()
   }
   const cancel = () => stop("ABORT_ERR")
@@ -88,6 +93,7 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
   child.once("error", (error) => { failure = error })
   function closed(code: number | null, exitSignal: NodeJS.Signals | null) {
     clearTimeout(timer)
+    ended?.()
     signal.removeEventListener("abort", cancel)
     if (code !== 0) failure ??= Object.assign(new Error(), { code, signal: exitSignal })
     finish(failure ?? null, stdout(), stderr())
