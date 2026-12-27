@@ -50,6 +50,8 @@ describe("a Telegram watch resolved on its own private tick (2026-10-28: the boo
     telegram.status = "delivered_now"
     agentRoot = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-tick-"))
     resetAwaitToolDeps()
+    fs.mkdirSync(path.join(agentRoot, "friends"))
+    fs.writeFileSync(path.join(agentRoot, "friends", "owner.json"), JSON.stringify({ id: "owner", name: "Ari", trustLevel: "family" }))
     // Filed from the owner's Telegram chat, so the await is bound to that request.
     await fileAwaitDef.handler({ name: NAME, condition: "the book app's log is clean", cadence: "2h" }, { currentSession: OWNER_CHAT } as any)
     const filed = fs.readFileSync(path.join(agentRoot, "awaiting", `${NAME}.md`), "utf8")
