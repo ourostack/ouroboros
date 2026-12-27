@@ -1,4 +1,4 @@
 FROM ouro-standin:base
-COPY probe.cjs run.mjs /t/
+COPY probe.cjs run.mjs variant.sh /t/
 COPY desk /desk
 RUN cp -a /ouro/node_modules/@ouro.bot/cli/vendor/desk /vd
