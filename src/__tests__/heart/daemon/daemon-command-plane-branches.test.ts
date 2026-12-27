@@ -2540,7 +2540,7 @@ describe("daemon command plane branches", () => {
       await (daemon as any).reconcileExternalEvents()
       expect(readExternalEventRecord(dead.recordPath).executionState).toBe("dead_letter")
 
-      processManager.listAgentSnapshots.mockReturnValue([{ ...registeredSnapshot(), startedAt: "2026-08-29T17:00:03.000Z" }])
+      processManager.listAgentSnapshots.mockReturnValue([{ ...registeredSnapshot(), pid: null, startedAt: "2026-08-29T17:00:03.000Z" }]) // one inside the daemon has no pid
       await (daemon as any).reconcileExternalEvents()
       expect(readExternalEventRecord(dead.recordPath)).toMatchObject({
         executionState: "running",

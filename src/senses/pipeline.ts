@@ -64,7 +64,7 @@ import type { StructuredOutput } from "../heart/structured-output"
 import { readFlightRecorderResume, recordFlightRecorderEvent } from "../arc/flight-recorder"
 import { refreshContextLossSentinel } from "../heart/context-loss-sentinel"
 import { projectCareEvidence, type CareRecord } from "../arc/cares"
-import { withTurnExecutionLease } from "../heart/turn-execution-lease"
+import { JobCrashedError, withTurnExecutionLease } from "../heart/turn-execution-lease"
 import { beginTurnInFlight, isWatchedSense, watchTurnCallbacks } from "./turn-watch"
 import { parseLinkCode, redeemLinkCode } from "../mind/friend-link-codes"
 import { appendGatedObserve, askReplyGate, readReplyGateConfig, type ReplyGateVerdict } from "./reply-gate"
@@ -1625,6 +1625,10 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     ...(result.error ? { errorName: result.error.name } : {}),
     ...(result.errorClassification ? { errorCode: result.errorClassification } : {}),
   }))
+
+  // Stopped for its own stray error: end as if the process had died. Saving the turn would put the message that caused it
+  // into the agent's history, and every later turn would read it again.
+  if (result.outcome === "aborted" && input.signal?.reason instanceof JobCrashedError) throw input.signal.reason
 
   // The turn reached its end: once postTurn has run, its pending messages are handled. A turn that errored, was
   // aborted or was superseded (a provider outage, a shutdown, a newer message) never got to them unless it acted.

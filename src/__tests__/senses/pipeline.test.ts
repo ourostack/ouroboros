@@ -1,3 +1,4 @@
+import { JobCrashedError } from "../../heart/turn-execution-lease"
 import { afterEach, beforeEach, describe, expect, it, onTestFailed, onTestFinished, vi } from "vitest"
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions"
 import * as fs from "fs"
@@ -628,6 +629,17 @@ describe("handleInboundTurn", () => {
 
       expect(claim.settle).not.toHaveBeenCalledWith()
       expect(claim.release).toHaveBeenCalledWith({ failed: false })
+    })
+
+    it("saves nothing and counts the try when the turn was stopped for a stray error of its own", async () => {
+      const claim = claimOf()
+      const signal = AbortSignal.abort(new JobCrashedError("stray"))
+      const input = makeInput({ claimPending: vi.fn().mockReturnValue(claim), signal, runAgent: vi.fn().mockResolvedValue({ usage: usageData, outcome: "aborted" }) })
+
+      await expect(handleInboundTurn(input)).rejects.toThrow("stray")
+
+      expect(input.postTurn).not.toHaveBeenCalled()
+      expect(claim.release).toHaveBeenCalledWith({ failed: true })
     })
 
     it("puts claimed pending messages back, counting the try, when the turn throws before it acts", async () => {
