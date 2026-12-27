@@ -183,6 +183,12 @@ impl Place {
         &self.bundle
     }
 
+    /// Whether this is an editor's session in a folder other than the bundle itself, where one works
+    /// as a chat does.
+    pub(crate) fn is_editors(&self) -> bool {
+        self.real != self.bundle()
+    }
+
     /// What in the bundle's top folder `path`, an absolute one, is or is inside.
     fn top(&self, path: &Path) -> Option<String> {
         let real = path.canonicalize().unwrap_or_else(|_| path.into());
@@ -337,7 +343,12 @@ impl Place {
 
     /// What a sandboxed command in a turn at `trust` may write: the workspace, less the bundle's
     /// [`OWNERS`]. What it may write it may also read, so a guest's is less its private files too.
+    /// In an editor's session the workspace is the owner's, and a sandbox can't tell a repository's
+    /// own files from the rest, so a command writes nothing there: the file tools do.
     pub(crate) fn writable(&self, trust: Trust) -> Vec<PathBuf> {
+        if self.is_editors() {
+            return Vec::new();
+        }
         self.less(|p| self.is_owners(p) || trust.is_guest() && self.is_private(p))
     }
 
@@ -376,11 +387,46 @@ pub(crate) enum Access {
     Write,
 }
 
+/// Whether Git could take `path` for a repository's `HEAD`, which is a link, a branch or a commit.
+fn is_head(path: &Path) -> bool {
+    if !path.symlink_metadata().is_ok_and(|at| !at.is_dir()) {
+        return false;
+    }
+    let mut held = Vec::new();
+    let read = ouro_sandbox::open_plain(path).and_then(|f| f.take(40).read_to_end(&mut held));
+    let commit = held.len() == 40 && held.iter().all(u8::is_ascii_hexdigit);
+    read.is_err() || held.starts_with(b"ref:") || commit
+}
+
+/// Whether `path`, an absolute one, is a repository's own: a `HEAD`, or in a `.git` or a folder with
+/// Git's `HEAD`, but for a checkout kept in there.
+fn is_repositorys(path: &Path) -> bool {
+    // Windows drops a name's last dots and spaces, and what follows a colon.
+    let is = |path: &Path, name: &str| {
+        let own = path.file_name().unwrap_or_default().to_string_lossy();
+        let own = own.split(':').next().unwrap_or_default();
+        own.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(name)
+    };
+    if is(path, "HEAD") {
+        return true;
+    }
+    for at in path.ancestors() {
+        let at = at.canonicalize().unwrap_or_else(|_| at.into());
+        if is(&at, ".git") || is_head(&at.join("HEAD")) {
+            return true;
+        }
+        if at.join(".git").symlink_metadata().is_ok() {
+            return false;
+        }
+    }
+    false
+}
+
 /// The file `requested` names for `ctx`'s turn: anywhere on the machine for Family, whose turns act
 /// as the owner. Everyone else stays inside the workspace, and writes nothing in the bundle's
-/// [`OWNERS`], but for its [`Place::temp`]. A guest opens nothing private but that and the files
-/// sent in its chat, and isn't told what is there. Nobody reaches the running database. A leading
-/// `~/` is the home folder.
+/// [`OWNERS`], but for its [`Place::temp`], nor in an editor's session a repository's own files. A guest opens nothing
+/// private but that and the files sent in its chat, and isn't told what is there. Nobody reaches the
+/// running database. A leading `~/` is the home folder.
 pub(crate) fn reach(
     place: &Place,
     requested: &str,
@@ -430,6 +476,16 @@ pub(crate) fn reach(
             Err(format!(
                 "`{requested}` can't be changed in a {trust:?}-trust turn: it decides trust, runs as code or instructs the agent in the owner's turns. Fix: write in `{}`, use `schedule_task` for work that repeats, or have the owner ask in their own chat.",
                 place.temp(ctx).display()
+            ))
+        }
+        Ok(path)
+            if trust < Trust::Family
+                && access == Access::Write
+                && place.is_editors()
+                && is_repositorys(&path) =>
+        {
+            Err(format!(
+                "`{requested}` can't be changed in a {trust:?}-trust turn: a repository's own files (all of `.git`, and any folder with Git's `HEAD` file) are read-only below Family trust, so an editor's session can't commit then. Fix: change the project's other files and leave the commit to the owner, who can also start the session with `ouro-v2 acp-serve --trust family`."
             ))
         }
         found => found,
