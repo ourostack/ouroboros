@@ -241,7 +241,10 @@ pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
             "`{TOOL_NAME} status --bundle {}` says whether the daemon answers",
             bundle.display()
         );
-        return reply(failure("mind", "unsupported_target", what, fix), String::new());
+        return reply(
+            failure("mind", "unsupported_target", what, fix),
+            String::new(),
+        );
     }
     let here = Here {
         bundle,
