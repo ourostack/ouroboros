@@ -120,6 +120,49 @@ impl Chat {
 }
 
 #[test]
+fn a_busy_side_turn_counts_towards_capacity_and_hands_its_slot_to_a_waiting_chat() {
+    let gate = Arc::new(Gate::default());
+    let side = Arc::new(Gate::default());
+    let held = gate.clone();
+    let beside = side.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == "chat-dm:c1" {
+            held.pass();
+            return TurnReply::Silent;
+        }
+        if req.session_id == SIDE {
+            beside.pass();
+            return TurnReply::Silent;
+        }
+        TurnReply::Text(req.text.clone())
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |cfg| {
+        cfg.max_queued_turns = 2;
+        cfg.settle_ms = 0;
+    });
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    client
+        .send_inbound(&inbound("chat-dm", "c1", "alice-ext", "a", "first"))
+        .unwrap();
+    gate.wait_reached(1);
+    clock.advance(45 * SEC);
+    side.wait_reached(1);
+    client
+        .send_inbound(&inbound("chat-dm", "c2", "bob-ext", "b", "second"))
+        .unwrap();
+    let load = rig.host.intake_snapshot();
+    assert_eq!(load["running"], 2);
+    assert_eq!(load["waiting"], 1);
+    side.release();
+    wait_for("the next chat", || rec.texts() == ["second"]);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+#[test]
 fn a_side_strand_answers_after_45_seconds_of_silence() {
     let gate = Arc::new(Gate::default());
     let chat = Chat::stuck(&gate);
