@@ -3382,18 +3382,33 @@ impl Daemon {
         )
     }
 
-    /// Checks the agent's Copilot sign-ins ([`providers::check_sign_ins`]).
+    /// Checks the agent's Copilot sign-ins ([`providers::check_sign_ins`]), and names the other
+    /// credentials its models use, whose end nothing says.
     pub fn check_sign_ins(&self) -> providers::CheckedSignIns {
-        let ctx = ouro_providers::BuildContext {
+        let sink = Arc::new(ouro_core::telemetry::NullSink);
+        let ctx = self.asking_github(sink);
+        let mut checked = providers::check_sign_ins(&self.credentials, &ctx);
+        let others = providers::undated_keys(&self.bundle().agent);
+        checked.undated.extend(others);
+        checked
+    }
+
+    /// Takes the vault's newer token for a sign-in that ends soon ([`providers::renew_sign_ins`]).
+    pub fn renew_sign_ins(&self, take: bool) -> Vec<Value> {
+        let ctx = self.asking_github(self.telemetry_sink());
+        providers::renew_sign_ins(&self.credentials, &ctx, take)
+    }
+
+    fn asking_github(&self, sink: Arc<dyn TelemetrySink>) -> ouro_providers::BuildContext {
+        ouro_providers::BuildContext {
             transport: Arc::new(UreqTransport::new(&TransportConfig {
                 connect_timeout_ms: 5_000,
                 read_timeout_ms: 10_000,
                 ..TransportConfig::default()
             })),
             clock: self.clock(),
-            sink: Arc::new(ouro_core::telemetry::NullSink),
-        };
-        providers::check_sign_ins(&self.credentials, &ctx)
+            sink,
+        }
     }
 
     /// Asks the agent's Copilot models with its second sign-in ([`providers::test_second_sign_in`]).
