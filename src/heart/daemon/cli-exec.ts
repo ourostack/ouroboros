@@ -7444,7 +7444,7 @@ async function keepOnV2(agent: string, provider: AgentProvider, credentials: Hat
   // Take an already saved credential from the vault without writing its shared record twice.
   let refused = false
   if (vault === "saved") {
-    await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), "the credential is only in the agent's vault", { ...deps, setExitCode: () => { refused = true } })
+    await runOnV2(agent, "auth", v2AuthArgs(provider, "new-in-vault"), "the credential is only in the agent's vault", { ...deps, setExitCode: () => { refused = true } })
     // ouro opens vaults that ouro-v2 can't, such as one with two-step login, and an older ouro-v2 reads only Copilot's there.
     if (refused) deps.writeStdout(`ouro-v2 couldn't use the copy in ${agent}'s vault, so ouro is giving it the credential directly.`)
   }
