@@ -1,0 +1,187 @@
+diff --git a/engine/crates/ouro-daemon/src/control_api.rs b/engine/crates/ouro-daemon/src/control_api.rs
+index 9c7d80254..fef52902a 100644
+--- a/engine/crates/ouro-daemon/src/control_api.rs
++++ b/engine/crates/ouro-daemon/src/control_api.rs
+@@ -26,6 +26,7 @@ use ouro_core::{
+ use ouro_mind::LaneName;
+ use ouro_sense_host::host::Host;
+ use ouro_sense_host::steer::SteerError;
++use ouro_sense_sdk::polled::PolledStream;
+ use serde::{Deserialize, Serialize};
+ use serde_json::{Value, json};
+ use sha1::{Digest, Sha1};
+@@ -567,7 +568,7 @@ fn write_http(stream: &mut TcpStream, resp: &HttpResp) -> std::io::Result<()> {
+     stream.flush()
+ }
+ 
+-fn read_line_capped(reader: &mut BufReader<TcpStream>) -> std::result::Result<String, HttpResp> {
++fn read_line_capped(reader: &mut BufReader<PolledStream>) -> std::result::Result<String, HttpResp> {
+     let mut line = String::new();
+     let n = reader
+         .by_ref()
+@@ -593,7 +594,9 @@ fn read_line_capped(reader: &mut BufReader<TcpStream>) -> std::result::Result<St
+     Ok(line.trim_end_matches(['\r', '\n']).to_string())
+ }
+ 
+-fn read_http_request(reader: &mut BufReader<TcpStream>) -> std::result::Result<HttpReq, HttpResp> {
++fn read_http_request(
++    reader: &mut BufReader<PolledStream>,
++) -> std::result::Result<HttpReq, HttpResp> {
+     let req_line = read_line_capped(reader)?;
+     let mut parts = req_line.split_whitespace();
+     let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
+@@ -777,7 +780,7 @@ fn handle_connection(state: &Arc<ServerState>, mut stream: TcpStream) {
+     let Ok(clone) = stream.try_clone() else {
+         return;
+     };
+-    let mut reader = BufReader::new(clone);
++    let mut reader = BufReader::new(PolledStream::new(clone));
+     let req = match read_http_request(&mut reader) {
+         Ok(r) => r,
+         Err(resp) => {
+@@ -2223,7 +2226,7 @@ fn encode_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+     frame
+ }
+ 
+-fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u8, Vec<u8>)>> {
++fn read_ws_frame(reader: &mut BufReader<PolledStream>) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+     let mut first = [0u8; 1];
+     match reader.read(&mut first) {
+         Ok(0) => {
+@@ -2244,7 +2247,8 @@ fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u
+     // Once a frame has started, give the rest of the frame a real deadline so a timeout
+     // mid-frame closes the connection instead of desyncing the stream.
+     let _ = reader
+-        .get_mut()
++        .get_ref()
++        .get_ref()
+         .set_read_timeout(Some(Duration::from_secs(5)));
+     let res = (|| -> std::io::Result<(u8, Vec<u8>)> {
+         let mut second = [0u8; 1];
+@@ -2284,7 +2288,8 @@ fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u
+         Ok((opcode, payload))
+     })();
+     let _ = reader
+-        .get_mut()
++        .get_ref()
++        .get_ref()
+         .set_read_timeout(Some(Duration::from_millis(500)));
+     res.map(Some)
+ }
+@@ -2292,7 +2297,7 @@ fn read_ws_frame(reader: &mut BufReader<TcpStream>) -> std::io::Result<Option<(u
+ fn handle_websocket(
+     state: &Arc<ServerState>,
+     req: &HttpReq,
+-    mut reader: BufReader<TcpStream>,
++    mut reader: BufReader<PolledStream>,
+     mut stream: TcpStream,
+ ) {
+     let Some(key) = req.header("sec-websocket-key") else {
+@@ -2320,7 +2325,8 @@ fn handle_websocket(
+     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+     let _ = reader
+-        .get_mut()
++        .get_ref()
++        .get_ref()
+         .set_read_timeout(Some(Duration::from_millis(500)));
+ 
+     let hello = json!({
+@@ -3997,7 +4003,12 @@ mod tests {
+             };
+             peer.set_nonblocking(false).unwrap();
+             peer.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+-            assert!(read_http_request(&mut BufReader::new(peer.try_clone().unwrap())).is_ok());
++            assert!(
++                read_http_request(&mut BufReader::new(PolledStream::new(
++                    peer.try_clone().unwrap()
++                )))
++                .is_ok()
++            );
+             peer.write_all(sent).unwrap();
+             if end < wire.len() {
+                 peer.shutdown(std::net::Shutdown::Write).unwrap();
+diff --git a/engine/crates/ouro-daemon/src/control_api/turns.rs b/engine/crates/ouro-daemon/src/control_api/turns.rs
+index 9f5c67a38..e252a25b9 100644
+--- a/engine/crates/ouro-daemon/src/control_api/turns.rs
++++ b/engine/crates/ouro-daemon/src/control_api/turns.rs
+@@ -14,6 +14,7 @@ use crate::hands::tools::child_registry::{ChildRegistry, IdleMeter};
+ use crate::imessage_health::{STOOD_STILL, STOPPED_ON_REQUEST};
+ use ouro_core::CancelToken;
+ use ouro_core::telemetry::{Level, TelemetryEvent};
++use ouro_sense_sdk::polled;
+ use serde_json::{Value, json};
+ use std::io::ErrorKind;
+ use std::net::TcpStream;
+@@ -233,8 +234,8 @@ impl Running {
+             // Its request is read, so the read timeout is free to use; a non-blocking socket
+             // would break the reply's writes, which share it.
+             let _ = client.set_read_timeout(Some(Duration::from_millis(1)));
+-            match client.peek(&mut [0]) {
+-                Ok(read) => read == 0,
++            match polled::wait(client) {
++                Ok(more) => !more,
+                 Err(e) => !matches!(
+                     e.kind(),
+                     ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+diff --git a/engine/crates/ouro-sense-sdk/src/polled.rs b/engine/crates/ouro-sense-sdk/src/polled.rs
+index 352e9eb66..69edbad3b 100644
+--- a/engine/crates/ouro-sense-sdk/src/polled.rs
++++ b/engine/crates/ouro-sense-sdk/src/polled.rs
+@@ -21,9 +21,15 @@ impl PolledStream {
+     }
+ }
+ 
++/// Waits, for as long as the stream's read timeout, until it has something to read: `true` for
++/// data, `false` for its end. It takes nothing. "Nothing yet" is `WouldBlock` or `TimedOut`.
++pub fn wait(stream: &TcpStream) -> Result<bool> {
++    stream.peek(&mut [0]).map(|n| n > 0).map_err(quiet)
++}
++
+ impl Read for PolledStream {
+     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+-        self.0.peek(&mut [0]).map_err(quiet)?;
++        wait(&self.0)?;
+         self.0.read(buf)
+     }
+ }
+@@ -71,10 +77,12 @@ mod tests {
+ 
+         stream.get_ref().set_read_timeout(None).unwrap();
+         peer.write_all(b"hello").unwrap();
++        assert!(wait(stream.get_ref()).unwrap());
+         peer.shutdown(Shutdown::Write).unwrap();
+         let mut heard = vec![];
+         stream.read_to_end(&mut heard).unwrap();
+         assert_eq!(heard, b"hello");
++        assert!(!wait(stream.get_ref()).unwrap());
+ 
+         stream.write_all(b"bye").unwrap();
+         stream.flush().unwrap();
+diff --git a/engine/senses/sense-ahp/src/conn.rs b/engine/senses/sense-ahp/src/conn.rs
+index 954b57b30..a3086dec6 100644
+--- a/engine/senses/sense-ahp/src/conn.rs
++++ b/engine/senses/sense-ahp/src/conn.rs
+@@ -4,6 +4,7 @@
+ 
+ use crate::hub::Hub;
+ use crate::outbox::Outbox;
++use ouro_sense_sdk::polled::PolledStream;
+ use std::net::TcpStream;
+ use std::sync::Arc;
+ use std::time::Duration;
+@@ -101,11 +102,12 @@ pub(crate) fn serve(stream: TcpStream, hub: &Hub) {
+         }
+         Ok(response)
+     };
++    let stream = PolledStream::new(stream);
+     let Ok(mut ws) = tungstenite::accept_hdr_with_config(stream, check_headers, Some(cfg)) else {
+         return;
+     };
+-    let _ = ws.get_ref().set_read_timeout(Some(POLL));
+-    let _ = ws.get_ref().set_write_timeout(Some(WRITE_SLICE));
++    let _ = ws.get_ref().get_ref().set_read_timeout(Some(POLL));
++    let _ = ws.get_ref().get_ref().set_write_timeout(Some(WRITE_SLICE));
+     let outbox = Outbox::new();
+     let conn_id = hub.register_conn(Arc::clone(&outbox));
+     // Frames the socket has not taken yet stay in tungstenite's buffer; new ones wait in the

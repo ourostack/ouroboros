@@ -21,9 +21,15 @@ impl PolledStream {
     }
 }
 
+/// Waits, for as long as the stream's read timeout, until it has something to read: `true` for
+/// data, `false` for its end. It takes nothing. "Nothing yet" is `WouldBlock` or `TimedOut`.
+pub fn wait(stream: &TcpStream) -> Result<bool> {
+    stream.peek(&mut [0]).map(|n| n > 0).map_err(quiet)
+}
+
 impl Read for PolledStream {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        self.0.peek(&mut [0]).map_err(quiet)?;
+        wait(&self.0)?;
         self.0.read(buf)
     }
 }
@@ -71,10 +77,12 @@ mod tests {
 
         stream.get_ref().set_read_timeout(None).unwrap();
         peer.write_all(b"hello").unwrap();
+        assert!(wait(stream.get_ref()).unwrap());
         peer.shutdown(Shutdown::Write).unwrap();
         let mut heard = vec![];
         stream.read_to_end(&mut heard).unwrap();
         assert_eq!(heard, b"hello");
+        assert!(!wait(stream.get_ref()).unwrap());
 
         stream.write_all(b"bye").unwrap();
         stream.flush().unwrap();

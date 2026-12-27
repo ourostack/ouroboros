@@ -1,0 +1,38 @@
+name: windows-probe-race-3931
+on:
+  push:
+    branches: ['arimendelow/windows-probe-3931']
+permissions:
+  contents: read
+jobs:
+  race:
+    runs-on: ${{ matrix.os }}
+    continue-on-error: true
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+        code: [before, after]
+    defaults:
+      run:
+        shell: bash
+        working-directory: engine
+    env:
+      RACE_SECS: 420
+    steps:
+      - run: git config --global core.autocrlf false
+        working-directory: .
+      - uses: actions/checkout@v6
+      - if: matrix.code == 'before'
+        working-directory: .
+        run: git apply -R fix.patch
+      - run: git diff --stat
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo test --locked -p sense-ahp -p ouro-daemon --no-run
+      - run: cargo test --locked -p sense-ahp --test main race -- --ignored --nocapture
+        if: always()
+      - run: cargo test --locked -p ouro-daemon --test main race::race -- --ignored --nocapture
+        if: always()
+      - run: cargo test --locked -p ouro-daemon --lib race_detached -- --ignored --nocapture
+        if: always()

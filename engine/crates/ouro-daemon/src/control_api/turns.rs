@@ -14,6 +14,7 @@ use crate::hands::tools::child_registry::{ChildRegistry, IdleMeter};
 use crate::imessage_health::{STOOD_STILL, STOPPED_ON_REQUEST};
 use ouro_core::CancelToken;
 use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_sense_sdk::polled;
 use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::net::TcpStream;
@@ -233,8 +234,8 @@ impl Running {
             // Its request is read, so the read timeout is free to use; a non-blocking socket
             // would break the reply's writes, which share it.
             let _ = client.set_read_timeout(Some(Duration::from_millis(1)));
-            match client.peek(&mut [0]) {
-                Ok(read) => read == 0,
+            match polled::wait(client) {
+                Ok(more) => !more,
                 Err(e) => !matches!(
                     e.kind(),
                     ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
@@ -360,4 +361,52 @@ impl TurnHandle {
     pub(super) fn asked_for(&self, tool: &str) {
         lock(&self.0.state).tool = Some(tool.to_string());
     }
+}
+
+#[cfg(test)]
+#[path = "../../../../probe_race.rs"]
+mod probe;
+
+#[cfg(test)]
+#[test]
+#[ignore = "race"]
+fn race_detached() {
+    use std::io::{Read, Write};
+    use std::sync::Barrier;
+    use std::time::Instant;
+    let real = probe::real(Duration::from_millis(1));
+    let (tries, bad) = (AtomicU64::new(0), AtomicU64::new(0));
+    let end = Instant::now() + Duration::from_secs(probe::secs());
+    std::thread::scope(|sc| {
+        for c in 0..200u64 {
+            let (tries, bad) = (&tries, &bad);
+            sc.spawn(move || {
+                let (mut server, mut peer) = probe::pair();
+                let turns = ApiTurns::default();
+                let turn = turns.register("s", None, None, Some(server.try_clone().unwrap()), 0);
+                let gate = Barrier::new(2);
+                let mut rng = probe::Rng(0x9E37_79B9 + (c + 1) * 7919);
+                while Instant::now() < end {
+                    let after = probe::aim(real, &mut rng);
+                    std::thread::scope(|two| {
+                        two.spawn(|| {
+                            gate.wait();
+                            std::thread::sleep(after);
+                            peer.write_all(b"x").unwrap();
+                        });
+                        gate.wait();
+                        tries.fetch_add(1, Ordering::Relaxed);
+                        if turn.run.detached() {
+                            bad.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                    server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    server.read_exact(&mut [0]).unwrap();
+                }
+            });
+        }
+    });
+    let (tries, bad) = (tries.into_inner(), bad.into_inner());
+    eprintln!("RACE detached: {bad} wrongly gone of {tries}");
+    assert!(tries > 0 && bad == 0, "{bad} wrongly gone of {tries}");
 }

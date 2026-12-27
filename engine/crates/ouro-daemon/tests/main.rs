@@ -46,3 +46,4 @@ mod voice_call;
 mod waits_for_a_credential;
 mod what_only_a_person_can_do;
 mod whereabouts;
+mod race;
