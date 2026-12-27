@@ -938,14 +938,14 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
     let line = "- Pat asked: \"book the boat, then tell Sam\"";
-    // Weeks on it is still there, with no date and no lapse, and only where Family reads.
+    // Weeks on it is still there for the requester, with no date and no lapse.
     clock.advance(40 * 86_400_000);
     ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
     let seen = board(OWNER_CHAT, "friend-owner");
-    let whole = format!("{line}; 0 done; nothing is set to keep it [");
+    let whole =
+        format!("{line}; 0 done, left: book the boat; tell Sam; nothing is set to keep it [");
     assert!(seen.contains(&whole), "{seen}");
-    assert!(seen.contains("#1 book the boat: no row; nobody"), "{seen}");
-    assert!(seen.contains("#2 tell Sam: no row; nobody"), "{seen}");
+    assert!(!seen.contains("nobody linked"), "{seen}");
     assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
     assert!(!board("chat-sam", "friend-sam").contains(line));
 
@@ -960,10 +960,15 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert_eq!(step(&id, "book the boat").unwrap()["left"], 1);
     let seen = board(OWNER_CHAT, "friend-owner");
     assert!(
-        seen.contains(&format!("{line}; 1 done; nothing is set to keep it ["))
-            && seen.contains("#2 tell Sam: no row; nobody")
-            && !seen.contains("#1 book the boat"),
+        seen.contains(&format!(
+            "{line}; 1 done, left: tell Sam; nothing is set to keep it ["
+        )),
         "{seen}"
+    );
+    let full = turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    assert!(
+        full.contains("#2 tell Sam: no row; nobody") && !full.contains("#1 book the boat"),
+        "{full}"
     );
     let last = step(&id, "tell Sam").unwrap();
     assert_eq!(
@@ -1016,7 +1021,10 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
         }),
     )
     .unwrap();
-    let board = || turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0]);
+    let board = || {
+        clock.advance(1);
+        turn_context(&asked(&d, "cli:board", Trust::Family, "hi")[0])
+    };
     let seen = board();
     for expected in [
         "trips/boat#book: delivered",
