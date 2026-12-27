@@ -505,12 +505,11 @@ impl TurnRunner for DaemonTurnRunner {
     fn refusal_settled(&self, session: &str) {
         let session = self.daemon.canonical_session(session);
         let lock = self.daemon.session_lock(&session);
-        let _guard = match lock.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-            // Another turn already owns the next drain.
-            Err(std::sync::TryLockError::WouldBlock) => return,
-        };
+        // The runner and host have dropped their locks. A competing approval
+        // can return without draining, so take our own turn at the boundary.
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.daemon.drain_outbound_records(&session);
     }
 
