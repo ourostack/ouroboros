@@ -4,6 +4,7 @@
 //! The daemon that dies is a real second process: this test binary, run again on its own helper.
 
 use ouro_arc::{ArcStore, InboundEvent, ScheduledTask, TurnStatus};
+use ouro_core::exec::Alive;
 use ouro_core::policy::ApprovalStore;
 use ouro_core::telemetry::MemorySink;
 use ouro_core::{
@@ -377,12 +378,32 @@ fn connected(
     Arc<Outbox>,
     Arc<ManualClock>,
 ) {
+    let tool = Arc::new(NoteTool(root.join("notes.txt"), stuck));
+    connected_with(root, tool, model, now, None)
+}
+
+/// [`connected`], with `tools`, and a chat turn that dies after `stall` instead of three minutes.
+fn connected_with(
+    root: &Path,
+    tools: Arc<dyn ToolExecutor>,
+    model: Arc<dyn ModelExecutor>,
+    now: u64,
+    stall: Option<Duration>,
+) -> (
+    Arc<Daemon>,
+    Host,
+    SenseClient,
+    Arc<Outbox>,
+    Arc<ManualClock>,
+) {
     let clock = Arc::new(ManualClock::new(now));
-    let tool = NoteTool(root.join("notes.txt"), stuck);
-    let daemon = Daemon::open(root).unwrap().with_extra_tools(Arc::new(tool));
+    let daemon = Daemon::open(root).unwrap().with_extra_tools(tools);
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
     let mut config = host_config_from_daemon(&daemon, vec![]);
     config.typing_renew_ms = 20;
+    if let Some(stall) = stall {
+        config.stall_ms = stall.as_millis() as u64;
+    }
     let host = Host::new(HostParts {
         config,
         store: daemon.arc_store().unwrap(),
@@ -2465,4 +2486,338 @@ fn a_failed_turn_that_read_several_messages_names_each_of_them() {
     for key in ["`zero`", "- `one`", "- `two`"] {
         assert!(told[0].contains(key), "{key}: {}", told[0]);
     }
+}
+
+/// Stands in for the three minutes a chat turn may stand still with nothing alive in it.
+const STALL: Duration = Duration::from_secs(2);
+/// Long past it.
+const QUIET: Duration = Duration::from_secs(7);
+
+/// What a [`Scene`] answers a request with.
+#[derive(Clone)]
+enum Act {
+    Call(&'static str, Value),
+    Say(&'static str),
+    /// Sends this much of a reply, then nothing more.
+    Halfway(&'static str),
+    /// Says nothing for [`QUIET`], then answers.
+    Think(&'static str),
+}
+
+/// Answers its requests in turn, and any more with the last.
+struct Scene(Vec<Act>, Mutex<Vec<String>>);
+
+impl Scene {
+    fn new(acts: Vec<Act>) -> Arc<Self> {
+        Arc::new(Self(acts, Mutex::default()))
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.1.lock().unwrap().clone()
+    }
+}
+
+impl ModelExecutor for Scene {
+    fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let nth = {
+            let mut asked = self.1.lock().unwrap();
+            asked.push(serde_json::to_string(&req.messages).unwrap());
+            asked.len() - 1
+        };
+        let act = self.0.get(nth).or(self.0.last()).unwrap().clone();
+        let said = |words: &str| {
+            vec![
+                ModelEvent::TextDelta(words.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        };
+        let events = match act {
+            Act::Call(name, input) => vec![
+                ModelEvent::Block(ContentBlock::tool_use(format!("call_{nth}"), name, input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            Act::Say(words) => said(words),
+            Act::Think(words) => {
+                std::thread::sleep(QUIET);
+                said(words)
+            }
+            Act::Halfway(words) => {
+                let sent = std::iter::once(Ok(ModelEvent::TextDelta(words.into())));
+                return Ok(Box::new(sent.chain(std::iter::from_fn(|| {
+                    std::thread::sleep(PATIENCE);
+                    None
+                }))));
+            }
+        };
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+/// Tools that say nothing and ignore a cancel. Each notes that it ran and that it returned.
+struct QuietTools {
+    notes: PathBuf,
+    /// Set to let `hang` return.
+    released: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl QuietTools {
+    fn new(root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            notes: root.join("notes.txt"),
+            released: Mutex::default(),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn release(&self) {
+        *self.released.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+
+    fn note(&self, line: &str) {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.notes)
+            .unwrap();
+        file.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    fn noted(&self) -> Vec<String> {
+        let notes = std::fs::read_to_string(&self.notes).unwrap_or_default();
+        notes.lines().map(String::from).collect()
+    }
+}
+
+impl ToolExecutor for QuietTools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        ["note", "hang", "command", "elsewhere"]
+            .map(|name| {
+                ToolDescriptor::new(name, "Takes its time.", json!({"type": "object"}))
+                    .with_effect(Effect::Write, false)
+            })
+            .into()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        _: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
+        self.note(&call.name);
+        let quietly = |what| {
+            let _alive = cancel.within(PATIENCE, what);
+            std::thread::sleep(QUIET);
+        };
+        match call.name.as_str() {
+            "hang" => {
+                let released = self.released.lock().unwrap();
+                drop(self.changed.wait_while(released, |let_go| !*let_go));
+                self.note("hang returned");
+            }
+            "command" => quietly(Alive::Command),
+            "elsewhere" => quietly(Alive::WaitingFor("another machine")),
+            _ => {}
+        }
+        ToolOutcome::ok(format!("{} is done", call.name))
+    }
+}
+
+/// Runs Sam's message through `acts` and says how the turn went: what was sent, what the model
+/// was asked, what ran and how often the turn started.
+fn played(acts: Vec<Act>) -> (Vec<String>, Vec<String>, Vec<String>, u32) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let (tools, model) = (QuietTools::new(&root), Scene::new(acts));
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    say(&sense, "m1", "note it", NOON);
+    until("a reply", &root, || !outbox.0.lock().unwrap().is_empty());
+    assert!(host.wait_idle(PATIENCE));
+    let turn = daemon.arc_store().unwrap().turn_attempt(CHAT);
+    let sent = outbox.0.lock().unwrap().clone();
+    sense.shutdown();
+    host.shutdown();
+    let starts = turn.unwrap().unwrap().attempts;
+    (sent, model.asked(), tools.noted(), starts)
+}
+
+/// A turn stuck in a call that ignored its cancel was never picked up, and held its chat for good
+/// (ouroboros#3801).
+#[test]
+fn a_chat_turn_with_nothing_alive_for_three_minutes_goes_on_from_its_last_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let tools = QuietTools::new(&root);
+    let model = Scene::new(vec![
+        Act::Call("note", json!({})),
+        Act::Call("hang", json!({})),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    say(&sense, "m1", "note it", NOON);
+    let store = daemon.arc_store().unwrap();
+    until("a reply", &root, || !outbox.0.lock().unwrap().is_empty());
+    until_over(&store, &[CHAT]);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(tools.noted(), ["note", "hang"], "neither ran again");
+    let asked = model.asked();
+    assert_eq!(asked.len(), 3);
+    assert!(asked[2].contains("note is done"), "{}", asked[2]);
+    assert_eq!(store.turn_attempt(CHAT).unwrap().unwrap().attempts, 2);
+
+    // The call returns after all: nothing of the turn it belonged to is saved, sent or asked.
+    let history = || store.session_history_blob("imessage:sam").unwrap().unwrap();
+    let before = history();
+    tools.release();
+    until("the late return", &root, || tools.noted().len() == 3);
+    std::thread::sleep(STALL);
+    assert_eq!(history(), before);
+    assert_eq!(model.asked().len(), 3);
+    say(&sense, "m2", "thanks", NOON);
+    until("another reply", &root, || {
+        outbox.0.lock().unwrap().len() == 2
+    });
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY, REPLY]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn a_reply_that_stops_halfway_goes_on_with_the_texts_that_waited() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let tools = QuietTools::new(&root);
+    let model = Scene::new(vec![
+        Act::Call("command", json!({})),
+        Act::Call("note", json!({})),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    say(&sense, "m1", "note it", NOON);
+    until("the command", &root, || tools.noted().len() == 1);
+    // One the turn reads before it dies, and one it never sees.
+    say(&sense, "m2", READ[0], NOON);
+    until("the reply to start", &root, || model.asked().len() == 3);
+    say(&sense, "m3", READ[1], NOON);
+    let store = daemon.arc_store().unwrap();
+    until("every text to be over", &root, || {
+        ["m1", "m2", "m3"].iter().all(|m| {
+            let turn = store.turn_attempt(&format!("imessage:imessage:{m}"));
+            turn.unwrap()
+                .is_some_and(|t| t.status == TurnStatus::Completed)
+        })
+    });
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.asked();
+    assert_eq!(asked.len(), 4);
+    assert!(asked[2].contains(READ[0]), "{}", asked[2]);
+    for words in READ {
+        assert_eq!(asked[3].matches(words).count(), 1, "{words}: {}", asked[3]);
+    }
+    assert_eq!(tools.noted(), ["command", "note"]);
+    assert_eq!(
+        *outbox.0.lock().unwrap(),
+        [REPLY],
+        "one answer for all three"
+    );
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![
+        Act::Call("sign", json!({})),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::new(NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let sent = || outbox.0.lock().unwrap().clone();
+    say(&sense, "m1", "note it", NOON);
+    until("a card", &root, || sent().len() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("a reply", &root, || sent().len() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(sent()[1..], [REPLY]);
+    assert_eq!(model.asked().len(), 3);
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(
+        notes.lines().count(),
+        1,
+        "what they approved ran once: {notes}"
+    );
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn a_running_command_is_never_stopped_however_quiet() {
+    let (sent, asked, ran, starts) = played(vec![Act::Call("command", json!({})), Act::Say(REPLY)]);
+    assert_eq!((sent, ran), (vec![REPLY.into()], vec!["command".into()]));
+    assert_eq!((asked.len(), starts), (2, 1));
+}
+
+#[test]
+fn a_wait_on_another_machine_is_left_alone() {
+    let (sent, asked, ran, starts) =
+        played(vec![Act::Call("elsewhere", json!({})), Act::Say(REPLY)]);
+    assert_eq!((sent, ran), (vec![REPLY.into()], vec!["elsewhere".into()]));
+    assert_eq!((asked.len(), starts), (2, 1));
+}
+
+#[test]
+fn a_model_thinking_without_sending_is_left_alone() {
+    let (sent, asked, _, starts) = played(vec![Act::Think(REPLY)]);
+    assert_eq!(sent, [REPLY]);
+    assert_eq!((asked.len(), starts), (1, 1));
+}
+
+#[test]
+fn the_new_strand_is_told_which_files_the_old_one_had_changed() {
+    let (sent, asked, _, starts) = played(vec![
+        Act::Call("write_file", json!({"path": "plan.md", "content": "one"})),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    assert_eq!((sent, starts), (vec![REPLY.into()], 2));
+    let told = "Files those steps changed. Read one again before you change it, \
+                so you build on what is there:\\nplan.md";
+    assert!(!asked[1].contains(told), "{}", asked[1]);
+    assert!(asked[2].contains(told), "{}", asked[2]);
+}
+
+#[test]
+fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
+    let (sent, asked, _, _) = played(vec![
+        Act::Halfway("It is"),
+        Act::Halfway("It is"),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    assert_eq!(sent, [REPLY]);
+    assert_eq!(asked.len(), 4);
+    assert!(!asked[2].contains("stood still"), "{}", asked[2]);
+    assert!(
+        asked[3].contains("the turn stood still for"),
+        "{}",
+        asked[3]
+    );
 }

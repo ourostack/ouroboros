@@ -64,12 +64,13 @@ impl DaemonTurnRunner {
     }
 }
 
-/// Ends the telling of a turn's messages when the turn returns or panics.
-struct AllSaid<'a>(Option<&'a Host>, &'a str);
+/// Ends the telling of a turn's messages when the turn returns or panics. One left behind has
+/// none left to end: the attempt in its place has the same key.
+struct AllSaid<'a>(Option<&'a Host>, &'a str, &'a CancelToken);
 
 impl Drop for AllSaid<'_> {
     fn drop(&mut self) {
-        if let Some(host) = self.0 {
+        if let Some(host) = self.0.filter(|_| !self.2.is_abandoned()) {
             host.all_said(self.1);
         }
     }
@@ -215,14 +216,18 @@ impl DaemonTurnRunner {
         let turn = &turn;
         // A side turn opens with the host's words. The messages it is about were told by theirs.
         let opened = (turn.beside.is_none()).then(|| friends_living::opening(turn));
-        let (ran, so_far) = self.telling(turn, key, opened.into_iter().collect(), || {
-            self.daemon.run_turn_unjournaled_arc_streaming(
-                turn,
-                Arc::clone(&self.model),
-                req.cancel.clone(),
-                on_delta,
-            )
-        });
+        let (ran, so_far) =
+            self.telling(turn, key, &req.cancel, opened.into_iter().collect(), || {
+                self.daemon.run_turn_unjournaled_arc_streaming(
+                    turn,
+                    Arc::clone(&self.model),
+                    req.cancel.clone(),
+                    on_delta,
+                )
+            });
+        if req.cancel.is_abandoned() {
+            return TurnReply::Silent;
+        }
         match ran {
             Ok(report) => {
                 self.tell_answer(turn, &report, &so_far);
@@ -250,6 +255,7 @@ impl DaemonTurnRunner {
         &self,
         turn: &TurnRequest,
         key: &str,
+        cancel: &CancelToken,
         opened: Vec<Said>,
         run: impl FnOnce() -> T,
     ) -> (T, ToldSoFar) {
@@ -293,7 +299,7 @@ impl DaemonTurnRunner {
                 so_far
             });
             let ran = {
-                let _end = AllSaid(host.as_ref(), key);
+                let _end = AllSaid(host.as_ref(), key, cancel);
                 run()
             };
             (ran, telling.join().unwrap_or_default())
@@ -347,6 +353,10 @@ impl TurnRunner for DaemonTurnRunner {
 
     fn wait_ready(&self) -> bool {
         self.daemon.wait_for_model(self.lane, self.model.as_ref())
+    }
+
+    fn abandon(&self, session: &str) {
+        self.daemon.leave_turn_behind(session);
     }
 
     fn already_sent(&self, session: &str, key: &str, to: &ReplyTo) -> Result<bool, String> {
@@ -426,7 +436,7 @@ impl TurnRunner for DaemonTurnRunner {
         let host = self.daemon.sense_host();
         let key = host.and_then(|host| host.mailbox_turn(cancel));
         let key = key.unwrap_or_default();
-        let (outcome, so_far) = self.telling(&told, &key, Vec::new(), || {
+        let (outcome, so_far) = self.telling(&told, &key, cancel, Vec::new(), || {
             self.daemon.resume_with_cancel_arc_detailed(
                 &req,
                 &answer,
@@ -449,6 +459,7 @@ impl TurnRunner for DaemonTurnRunner {
             ))
         );
         let reply = match outcome.result {
+            Ok(_) if cancel.is_abandoned() => TurnReply::Silent,
             Ok(report) => {
                 self.tell_answer(&told, &report, &so_far);
                 self.reply(report, &req)

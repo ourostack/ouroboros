@@ -530,7 +530,7 @@ mod tests {
         // A call that may say nothing for an hour has its hour.
         let slow = CancelToken::new();
         registry.start("sub-slow", "s", slow.clone(), json!({"id": "sub-slow"}));
-        let _hour = slow.within(Duration::from_secs(3600));
+        let _hour = slow.within(Duration::from_secs(3600), ouro_core::Alive::Command);
         let stopped = |minute| {
             registry
                 .stop_idle(15, minute * MINUTE)

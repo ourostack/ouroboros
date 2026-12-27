@@ -65,9 +65,9 @@ use ouro_core::turn::{
     TurnError, TurnObserver, TurnOutcome, resume_turn_durable, run_turn_observed,
 };
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock, ToolContext,
-    ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
+    Alive, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent,
+    ModelExecutor, ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock,
+    ToolContext, ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
     estimate_tokens, random_hex, sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
@@ -4760,6 +4760,33 @@ impl Daemon {
         }
     }
 
+    /// Shuts a turn that died out of `session`: nothing it may still save lands, and the next
+    /// turn doesn't wait for the lock it holds.
+    pub(crate) fn leave_turn_behind(&self, session: &str) {
+        let session = self.canonical_session(session);
+        // Saves only what is there: every save by the old turn expects the generation before it.
+        // It loses to a step the old turn saves meanwhile, which then counts as its last.
+        let shut_out = || {
+            let saved = self.load_history_with_generation(&session)?;
+            self.save_history_cas(&session, &saved.messages, saved.generation)
+        };
+        let shut = shut_out().or_else(|_| shut_out()).or_else(|_| shut_out());
+        if let Err(error) = shut {
+            self.sink.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "stalled_turn_not_shut_out",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("session_id", &*session)
+                .attr("error", error.to_string()),
+            );
+        }
+        let mut locks = (self.session_locks.lock()).unwrap_or_else(PoisonError::into_inner);
+        locks.remove(&*session);
+    }
+
     /// Leaves what `turn` said and did for the next turn on `session`, as its save was refused.
     fn keep_unsaved(&self, arc: &ArcStore, req: &TurnRequest, turn: &[Message]) {
         let session = req.session.as_str();
@@ -6002,8 +6029,19 @@ impl Daemon {
         if let Some(ref m) = child_model {
             self.adopt_turn_executor(req.lane, m);
         }
-        let session_lock = self.session_lock(&req.session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let waits = cancel.alive_while(Alive::WaitingFor("the chat's other turn"));
+        let mut session_lock = self.session_lock(&req.session);
+        let _guard = loop {
+            let guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            // A turn left behind took its lock with it ([`Self::leave_turn_behind`]).
+            let current = self.session_lock(&req.session);
+            if Arc::ptr_eq(&session_lock, &current) {
+                break guard;
+            }
+            drop(guard);
+            session_lock = current;
+        };
+        drop(waits);
         let key = req.inbound_key.clone().unwrap_or_else(|| {
             format!(
                 "sense:{}:{}",
@@ -6460,6 +6498,12 @@ impl Daemon {
                 let Some(host) = self.sense_host() else {
                     return Ok(report(key, "in_progress", ""));
                 };
+                let _waits = match &mailbox {
+                    TurnMailbox::Caller(cancel) => {
+                        Some(cancel.alive_while(Alive::WaitingFor("word of what became of a text")))
+                    }
+                    TurnMailbox::Own { .. } => None,
+                };
                 if !host.wait_for_imessage_recovery(&send, &self.stopping)? {
                     return Ok(report(key, "in_progress", ""));
                 }
@@ -6840,6 +6884,10 @@ impl Daemon {
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        // Another attempt has this turn now, and settles whatever is left of it.
+        if cancel.is_abandoned() {
+            return Ok(report(key, "cancelled", ""));
+        }
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
                 Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
@@ -7203,6 +7251,13 @@ impl Daemon {
         if let Err(error) = self.admit_foreground(&req.session, Some(mailbox.cancel_token())) {
             return early_err(error);
         }
+        // Until it has the model and the chat to itself.
+        let on_hold = match &mailbox {
+            TurnMailbox::Caller(cancel) => {
+                Some(cancel.alive_while(Alive::WaitingFor("its model and its chat")))
+            }
+            TurnMailbox::Own { .. } => None,
+        };
         // Before the answer is used up: the tool it allows runs only when the turn can go on. A
         // turn its caller already stopped only records the answer, and asks no model.
         let already_stopped =
@@ -7228,8 +7283,18 @@ impl Daemon {
             Ok(shared) => shared,
             Err(err) => return early_err(err),
         };
-        let session_lock = self.session_lock(&req.session);
-        let _guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut session_lock = self.session_lock(&req.session);
+        let _guard = loop {
+            let guard = session_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            // A turn left behind took its lock with it ([`Self::leave_turn_behind`]).
+            let current = self.session_lock(&req.session);
+            if Arc::ptr_eq(&session_lock, &current) {
+                break guard;
+            }
+            drop(guard);
+            session_lock = current;
+        };
+        drop(on_hold);
         let loaded = match self.load_history_with_generation(&req.session) {
             Ok(loaded) => loaded,
             Err(err) => return early_err(err),

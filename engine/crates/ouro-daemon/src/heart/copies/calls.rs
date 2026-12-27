@@ -16,7 +16,7 @@ use super::*;
 use crate::hands::tools::{phone_key, said_receipt, sent_key};
 use crate::heart::monitors::ANOTHER_MACHINE;
 use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
-use ouro_core::{CancelToken, OsRng, Trust, random_hex};
+use ouro_core::{Alive, CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
 use std::collections::{HashMap, HashSet};
@@ -534,7 +534,8 @@ impl Copies {
         cancel: &CancelToken,
     ) -> Result<String, NoReceipt> {
         let going_up = FILES_LIMIT * u32::from(!files.is_empty());
-        let _within = cancel.within(going_up + Duration::from_millis(WAIT) + GIT_LIMIT);
+        let limit = going_up + Duration::from_millis(WAIT) + GIT_LIMIT;
+        let _within = cancel.within(limit, Alive::WaitingFor("another machine"));
         let sent = self.store.get_side_effect(key).ok().flatten();
         if let Some(receipt) = sent.and_then(|s| s.receipt) {
             return Ok(receipt.to_string());
@@ -784,7 +785,8 @@ impl Copies {
         cancel: &CancelToken,
     ) -> End {
         let coming_down = FILES_LIMIT * u32::from(wants_files(tool, input));
-        let _within = cancel.within(coming_down + Duration::from_millis(WAIT) + GIT_LIMIT);
+        let limit = coming_down + Duration::from_millis(WAIT) + GIT_LIMIT;
+        let _within = cancel.within(limit, Alive::WaitingFor("another machine"));
         let now = self.clock.now_ms();
         let mut call = Call {
             id: random_hex(&OsRng, 16),

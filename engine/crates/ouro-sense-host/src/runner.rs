@@ -334,6 +334,11 @@ pub trait TurnRunner: Send + Sync {
         }
     }
 
+    /// The host walked away from the turn it had running in `session`, which may never end. The
+    /// runner keeps whatever that turn still does out of the session's history, and lets the
+    /// next one start without waiting for it.
+    fn abandon(&self, _session: &str) {}
+
     /// `sense` is about to be handed a message to send; what goes with it can be readied here.
     fn sending(&self, _sense: &str) {}
 

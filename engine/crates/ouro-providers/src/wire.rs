@@ -5,8 +5,8 @@ use crate::catalog;
 use crate::sse::{SseEvent, SseParser};
 use crate::transport::{HttpRequest, HttpResponse, HttpTransport, TransportError, find_header};
 use ouro_core::exec::{
-    CancelToken, Clock, Effort, ModelError, ModelEvent, ModelRequest, ModelStream, SystemClock,
-    ThinkingConfig, Usage,
+    Alive, AliveWhile, CancelToken, Clock, Effort, ModelError, ModelEvent, ModelRequest,
+    ModelStream, SystemClock, ThinkingConfig, Usage,
 };
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -738,6 +738,9 @@ pub struct DecodedStream<D: Decoder> {
     decoder: D,
     pending: VecDeque<Result<ModelEvent, ModelError>>,
     cancel: CancelToken,
+    /// Held unless the last thing sent was part of the reply's text. Between passages a healthy
+    /// model can think for minutes and send nothing, so only a reply that stops halfway is dead.
+    thinking: Option<AliveWhile>,
     finished: bool,
     started: bool,
 }
@@ -750,6 +753,7 @@ impl<D: Decoder + 'static> DecodedStream<D> {
             decoder,
             pending: VecDeque::new(),
             cancel,
+            thinking: None,
             finished: false,
             started: false,
         })
@@ -758,7 +762,14 @@ impl<D: Decoder + 'static> DecodedStream<D> {
     fn decode(&mut self, events: Vec<SseEvent>) {
         for ev in events {
             match self.decoder.on_event(&ev) {
-                Ok(out) => self.pending.extend(out.into_iter().map(Ok)),
+                Ok(out) => {
+                    if matches!(out.last(), Some(ModelEvent::TextDelta(_))) {
+                        self.thinking = None;
+                    } else if self.thinking.is_none() {
+                        self.thinking = Some(self.cancel.alive_while(Alive::ModelOpen));
+                    }
+                    self.pending.extend(out.into_iter().map(Ok));
+                }
                 Err(e) => {
                     self.pending.push_back(Err(e));
                     self.finished = true;
@@ -899,6 +910,45 @@ pub fn parse_json(data: &str) -> Result<Value, ModelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sends one frame a read, noting what was alive in the turn as the stream asked for it.
+    struct Frames(
+        std::vec::IntoIter<&'static str>,
+        CancelToken,
+        std::sync::Arc<std::sync::Mutex<Vec<Alive>>>,
+    );
+
+    impl Read for Frames {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.2.lock().unwrap().push(self.1.alive_inside());
+            let frame = self.0.next().unwrap_or_default().as_bytes();
+            buf[..frame.len()].copy_from_slice(frame);
+            Ok(frame.len())
+        }
+    }
+
+    #[test]
+    fn a_silence_is_only_dead_while_the_reply_is_being_written() {
+        let cancel = CancelToken::new();
+        let seen = std::sync::Arc::default();
+        let frames = vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"It is\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ];
+        let reader = Frames(
+            frames.into_iter(),
+            cancel.clone(),
+            std::sync::Arc::clone(&seen),
+        );
+        let decoder = crate::chat::ChatDecoder::default();
+        let events: Vec<_> =
+            DecodedStream::boxed(Box::new(reader), decoder, cancel.clone()).collect();
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[1..3], [Alive::Nothing, Alive::ModelOpen]);
+        assert_eq!(cancel.alive_inside(), Alive::Nothing);
+    }
 
     fn h(k: &str, v: &str) -> Vec<(String, String)> {
         vec![(k.into(), v.into())]

@@ -1906,7 +1906,7 @@ fn a_wait_names_its_limit_once_and_grows_with_the_childs_steps() {
         let waiting = turn.progress();
         assert_eq!(waiting.limit, Duration::from_secs(400));
         // A longer call beside it counts while it lasts.
-        let longer = turn.within(Duration::from_secs(500));
+        let longer = turn.within(Duration::from_secs(500), Alive::Command);
         assert_ne!(turn.progress().call, waiting.call);
         drop(longer);
         assert_eq!(turn.progress().call, waiting.call);
