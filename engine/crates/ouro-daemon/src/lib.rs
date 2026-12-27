@@ -2693,6 +2693,7 @@ impl Daemon {
         let (built_tools, jobs) = build_base_tools_with_credentials(
             BaseToolsSpec {
                 bundle_root: self.bundle().root(),
+                event_relay: senses::events::Relay::of(self),
                 workspace_root: &self.workspace_root,
                 store: Arc::clone(&arc),
                 sandbox: Arc::clone(self.sandbox()),

@@ -1,0 +1,1 @@
+When you set a v2 `on_event` watch for GitHub, App Store or Desk, the reply now warns if the relay can't deliver that source or its configuration can't be verified. It keeps the watch for local events and explains how to poll the service directly with `shell` and `wake_on: line` instead.

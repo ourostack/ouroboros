@@ -414,6 +414,222 @@ fn github_event(seq: u64, id: &str) -> Value {
            "payload": {"repository": {"full_name": "ourostack/ouroboros"}}})
 }
 
+fn watch(w: &World, pattern: &str) -> Value {
+    let (reply, error) = w.call(
+        "schedule_task",
+        json!({"title": "Watch", "prompt": "Tell me.", "on_event": pattern}),
+    );
+    assert!(!error && reply["watch_id"].is_string(), "{reply}");
+    reply
+}
+
+fn source_report(configured: Value) -> (u16, Value) {
+    (
+        200,
+        json!({"configured": configured, "events": [], "cursor": 9_007_199_254_740_991_u64}),
+    )
+}
+
+#[test]
+fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "test").unwrap();
+    let closed = json!({
+        "seq": 1, "id": "closure", "source": "github", "type": "pull_request",
+        "received_at_ms": parse_iso8601_utc_ms("2026-12-21T18:00:02Z").unwrap(),
+        "payload": {"repository": {"full_name": "example/project"}, "number": 42,
+                    "action": "closed", "pull_request": {"merged": true, "title": "Ship"}}
+    });
+    let (url, seen) = relay_server(vec![
+        source_report(json!(["github"])),
+        (200, json!({"events": [closed], "cursor": 1})),
+    ]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let reply = watch(&w, "^github example/project#42 pull_request closed");
+    assert!(reply.get("warning").is_none(), "{reply}");
+    assert!(
+        reply["note"]
+            .as_str()
+            .unwrap()
+            .contains("can't confirm which repositories"),
+        "{reply}"
+    );
+    let id = reply["watch_id"].as_str().unwrap();
+    assert_eq!(w.status(id), TASK_WATCHING);
+    assert!(!events_log_path(&w.root).exists());
+    assert!(
+        w.daemon
+            .arc_store()
+            .unwrap()
+            .get_record("event_relay", "cursor")
+            .unwrap()
+            .is_none()
+    );
+    assert!(scan(&w.daemon, w.daemon.clock().now_ms()).fired.is_empty());
+
+    w.clock.advance(1_000);
+    assert_eq!(
+        pull(&w.daemon, &Relay::of(&w.daemon).unwrap(), 0).unwrap(),
+        1
+    );
+    let requests = seen.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("GET /v1/events/watcher?after=9007199254740991&wait=0 "));
+    assert!(requests[0].ends_with("Bearer test"));
+    assert!(requests[1].starts_with("GET /v1/events/watcher?after=0&wait=0 "));
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    assert_eq!(
+        w.record(id).wake.unwrap().lines,
+        ["github example/project#42 pull_request closed merged \"Ship\""]
+    );
+    let ran = BackgroundScheduler::new(
+        Arc::clone(&w.daemon),
+        Arc::new(SyntheticModel),
+        SchedulerConfig::default(),
+    )
+    .tick();
+    assert_eq!(ran.tasks_ran, [id]);
+    assert_eq!(w.status(id), "completed");
+}
+
+#[test]
+fn an_unverified_watch_still_hears_an_edit_to_an_existing_comment() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "test").unwrap();
+    let edited = json!({
+        "seq": 1, "id": "edit", "source": "github", "type": "issue_comment",
+        "received_at_ms": parse_iso8601_utc_ms("2026-12-21T18:00:02Z").unwrap(),
+        "payload": {"repository": {"full_name": "example/project"}, "issue": {"number": 7},
+                    "action": "edited", "sender": {"login": "reviewer"}}
+    });
+    let (url, _) = relay_server(vec![
+        (
+            200,
+            json!({"events": [], "cursor": 9_007_199_254_740_991_u64}),
+        ),
+        (200, json!({"events": [edited], "cursor": 1})),
+    ]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let reply = watch(&w, "^github example/project#7 issue_comment");
+    let warning = reply["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("couldn't verify") && warning.contains("updated_at"),
+        "{warning}"
+    );
+    w.clock.advance(1_000);
+    pull(&w.daemon, &Relay::of(&w.daemon).unwrap(), 0).unwrap();
+    let id = reply["watch_id"].as_str().unwrap();
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    assert_eq!(
+        w.record(id).wake.unwrap().lines,
+        ["github example/project#7 issue_comment edited by reviewer"]
+    );
+}
+
+#[test]
+fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "test").unwrap();
+    let (status, mut another_agent) = source_report(json!([]));
+    another_agent["agent"] = json!("somebody-else");
+    let (url, seen) = relay_server(vec![
+        source_report(json!(["appstore"])),
+        source_report(json!([])),
+        (status, another_agent),
+        source_report(json!(["desk", null])),
+        (401, json!({"error": "private diagnostic"})),
+    ]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    for pattern in [
+        "^a2a ",
+        "^tailscale host online",
+        "pull_request closed",
+        "github-actions",
+        "^github x|^desk y",
+    ] {
+        let reply = watch(&w, pattern);
+        assert!(reply.get("warning").is_none(), "{reply}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    w.hear(&["github example/project#1 pull_request closed"]);
+    let reply = watch(&w, "github example/project#(42|43) pull_request closed");
+    let warning = reply["warning"].as_str().unwrap();
+    for part in ["github", "won't fire", "`shell`", "wake_on: line"] {
+        assert!(warning.contains(part), "{warning}");
+    }
+    assert_eq!(w.status(reply["watch_id"].as_str().unwrap()), TASK_WATCHING);
+    assert!(
+        watch(&w, r"^desk\s+news")["warning"]
+            .as_str()
+            .unwrap()
+            .contains("won't fire")
+    );
+    for pattern in ["^github ping", "appstore Example", "desk news"] {
+        let reply = watch(&w, pattern);
+        let warning = reply["warning"].as_str().unwrap();
+        assert!(
+            warning.contains("couldn't verify") && warning.contains("wake_on: line"),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains("won't fire") && !warning.contains("private diagnostic"),
+            "{warning}"
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn no_relay_is_different_from_an_unreadable_pull_token() {
+    let w = world(None);
+    let reply = watch(&w, "^github ping");
+    assert!(
+        reply["warning"].as_str().unwrap().contains("won't fire"),
+        "{reply}"
+    );
+    // A local adapter can still supply the line.
+    w.hear(&["github ping"]);
+    assert_eq!(
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+        [reply["watch_id"].as_str().unwrap()]
+    );
+
+    let mixed = watch(
+        &w,
+        "^github example/project#42 issue_comment edited|^github example/project#42 pull_request closed",
+    );
+    let warning = mixed["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("wake_on: line") && !warning.contains("gh pr view"),
+        "{warning}"
+    );
+    let merged = watch(&w, "^github example/project#42 pull_request closed merged");
+    let warning = merged["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("match: ^MERGED$") && !warning.contains("CLOSED"),
+        "{warning}"
+    );
+
+    let w = world(Some(
+        json!({"enabled": true, "relay": "http://127.0.0.1:1", "tokenFile": w.root.join("missing")}),
+    ));
+    let reply = watch(&w, "^github ping");
+    let warning = reply["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("couldn't verify") && !warning.contains("missing"),
+        "{warning}"
+    );
+}
+
 #[test]
 fn pulled_events_are_written_once_and_the_cursor_kept() {
     let dir = tempfile::tempdir().unwrap();
@@ -475,10 +691,11 @@ fn a_late_event_wakes_only_monitors_set_before_the_relay_got_it() {
         event["received_at_ms"] = json!(start + minutes * 60_000);
         event
     };
-    let (url, _) = relay_server(vec![(
-        200,
-        json!({"events": [at(1, 10), at(2, 119)], "cursor": 2}),
-    )]);
+    let (url, _) = relay_server(vec![
+        source_report(json!(["github"])),
+        source_report(json!(["github"])),
+        (200, json!({"events": [at(1, 10), at(2, 119)], "cursor": 2})),
+    ]);
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
     ));
