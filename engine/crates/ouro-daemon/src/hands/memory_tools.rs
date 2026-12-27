@@ -10,7 +10,8 @@ use crate::friend_context::{
     FriendIdentity, FriendRoster, cite, cite_tag, kind_from_label, kind_label,
 };
 use crate::heart::obligations::{
-    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title, unkept,
+    ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, rows, steps_left, title,
+    unfinished_ask, unkept,
 };
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
@@ -453,7 +454,7 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
 
-        let payload = json!({
+        let mut payload = json!({
             "opened": cite_tag(KIND_OBLIGATIONS, &id, Some(status), Some(true), now_ms),
             "id": id,
             "friend": friend_json(&friend),
@@ -463,7 +464,21 @@ impl MemoryTools {
                 "nothing yet, so it is on every turn's now board until I `link` the card or task doing it or `close` it"
             ),
         });
+        self.card_updates(&mut payload, &body);
         Ok(self.redacted_json(&payload))
+    }
+
+    fn card_updates(&self, reply: &mut Value, body: &Value) {
+        if !unfinished_ask(body) {
+            return;
+        }
+        let updates = rows::Cards::default().updates(&self.bundle_root, body);
+        if !updates.is_empty() {
+            reply["next"] = json!(
+                "Run the card_updates below through Desk so the person working from the card knows to tell the requester. The card hasn't changed yet."
+            );
+        }
+        reply["card_updates"] = json!(updates);
     }
 
     /// Whether the friend `id` wrote `words` to me, in any chat; what another agent says they said
@@ -524,21 +539,11 @@ impl MemoryTools {
                 "`{id}` is not an open promise in a person's `words`, so it has no steps"
             ));
         }
-        let wanted = required_str(input, "step", "which step, as the now board words it")?;
+        let number = step_number(input, &body)?;
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
         let left = |s: &Value| s["done"].is_null();
-        let fits = |s: &&mut Value| left(s) && s["step"].as_str() == Some(wanted);
-        let Some(step) = steps.iter_mut().find(fits) else {
-            let open: Vec<&str> = steps
-                .iter()
-                .filter(|s| left(s))
-                .filter_map(|s| s["step"].as_str())
-                .collect();
-            return Err(format!(
-                "no step left is called `{wanted}`; left: {}",
-                open.join("; ")
-            ));
-        };
+        let step = &mut steps[number - 1];
+        let wanted = step["step"].clone();
         step["done"] = json!(bounded_text(done));
         let open = steps.iter().filter(|s| left(s)).count();
         let now = format_iso8601_utc(self.clock.now_ms());
@@ -558,7 +563,7 @@ impl MemoryTools {
             .map_err(|e| e.to_string())?;
         self.after_write();
         Ok(self.redacted_json(&json!({
-            "done": wanted, "left": open, "status": body["status"], "id": id, "told": told,
+            "done": wanted, "step_number": number, "left": open, "status": body["status"], "id": id, "told": told,
         })))
     }
 
@@ -576,10 +581,9 @@ impl MemoryTools {
         }
     }
 
-    /// Names what keeps an open promise, and closes it at once when that has already told them.
+    /// Names the work keeping a promise or one of its steps.
     fn link_promise(&self, input: &Value) -> Result<String, String> {
-        required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
-        let kept_by = self.kept_by(input)?.unwrap_or_default();
+        let kept_by = required_str(input, "kept_by", "the desk card or scheduled task doing it")?;
         let (kind, record) = self.find_promise(input)?;
         let id = record.id;
         if ouro_arc::lifecycle_open(kind, &record.body) != Some(true) {
@@ -587,20 +591,45 @@ impl MemoryTools {
                 "promise `{id}` is closed, and `link` is for open ones; `close` corrects its outcome"
             ));
         }
-        if let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, &kept_by) {
-            return self.close_promise(&json!({
-                "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
-            }));
-        }
         let mut body = record.body;
-        body["keptBy"] = json!(kept_by);
+        let mut reply = json!({"linked": id, "kept_by": kept_by});
+        if !input["step_number"].is_null()
+            || optional_str(input, "step")?.is_some()
+            || (kept_by.contains('/') && kept_by.contains('#'))
+        {
+            let number = step_number(input, &body)?;
+            let Some((card, _)) = kept_by
+                .split_once('#')
+                .filter(|(card, row)| card.contains('/') && rows::row_id(row))
+            else {
+                return Err("link a step with `kept_by` as track/slug#row, using the card's kebab-case row id".into());
+            };
+            if let Keeper::Gone(why) = keeper(&self.store, &self.bundle_root, card) {
+                return Err(format!(
+                    "`kept_by`: {why}; link a row on an existing card as track/slug#row"
+                ));
+            }
+            body["steps"][number - 1]["keptBy"] = json!(kept_by);
+            reply["step_number"] = json!(number);
+        } else {
+            self.kept_by(input)?;
+            if !unfinished_ask(&body)
+                && let Keeper::Told(evidence) = keeper(&self.store, &self.bundle_root, kept_by)
+            {
+                return self.close_promise(&json!({
+                    "id": id, "outcome": "kept", "note": evidence, "told": NOT_NEEDED
+                }));
+            }
+            body["keptBy"] = json!(kept_by);
+            reply["next"] = json!(unkept(&self.store, &self.bundle_root, &body));
+        }
         body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
         self.store
             .cas_update(kind, &id, record.generation, &body)
             .map_err(|e| e.to_string())?;
         self.after_write();
-        let next = unkept(&self.store, &self.bundle_root, &body);
-        Ok(self.redacted_json(&json!({"linked": id, "kept_by": kept_by, "next": next})))
+        self.card_updates(&mut reply, &body);
+        Ok(self.redacted_json(&reply))
     }
 
     /// The promise `id` names. Outward and inner promises close the same way; an id names one in
@@ -854,6 +883,48 @@ impl MemoryTools {
     }
 }
 
+/// Use the original position, even after earlier steps are ticked. A repeated label is ambiguous.
+fn step_number(input: &Value, body: &Value) -> Result<usize, String> {
+    let steps = body["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    let label = optional_str(input, "step")?;
+    if !input["step_number"].is_null() {
+        let number = input["step_number"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=steps.len()).contains(n))
+            .ok_or("give the original `step_number` from the now board")?;
+        let step = &steps[number - 1];
+        if !step["done"].is_null()
+            || !step["step"].is_string()
+            || label.is_some_and(|s| step["step"] != s)
+        {
+            return Err(format!(
+                "step #{number} is done or doesn't match; check the now board"
+            ));
+        }
+        return Ok(number);
+    }
+    let wanted = label.ok_or("give `step_number` from the now board or a unique `step`")?;
+    let mut matches = steps
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s["step"] == wanted);
+    if let Some((i, step)) = matches.next() {
+        if matches.next().is_some() {
+            return Err(format!(
+                "more than one step is called `{wanted}`; give `step_number`"
+            ));
+        }
+        if step["done"].is_null() {
+            return Ok(i + 1);
+        }
+    }
+    Err(format!(
+        "no step left is called `{wanted}`; left: {}",
+        steps_left(body).join("; ")
+    ))
+}
+
 /// The `steps` in `input`, none of them done.
 fn steps(input: &Value) -> Result<Vec<Value>, String> {
     let given = match &input["steps"] {
@@ -914,7 +985,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise I made to a friend: `open` it with `friend`, `promise` and `due`. For a person's ask that will outlast this turn, `open` it with their exact `words` and its `steps`; it closes once each `step` is done. `kept_by`, or `link` later, names the card or task that keeps it. A task closes it once delivered; when a card is done, tell them, then `close` it. One nothing is keeping is on every turn's now board. `close` needs the true `outcome`; unless `kept`, a `note` says why; closing again corrects it. To move a date, close as `moot` and open again. Needs Friend or Family trust.",
+                "Track a promise with `friend`, `promise` and `due`. For a person's ask that outlasts this turn, `open` with their exact `words` and its `steps`. Use the card's row ids and run any returned `card_updates` through Desk. Check the actual result before marking a `step` done. The last step closes the ask; delivery alone never ticks a step. A delivered task closes a promise with no steps left. Tell them, then `close` with the true `outcome` and a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],
@@ -923,10 +994,11 @@ impl ToolExecutor for MemoryTools {
                         "friend": {"type": "string", "description": "For `open`: who the promise is to, as a friend id, a `transport:handle`, or a name only one friend has."},
                         "promise": {"type": "string", "description": "For `open`: what I promised, in a sentence; optional with `words`."},
                         "words": {"type": "string", "description": "For `open`: what the person asked, copied exactly from a message they sent me."},
-                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: each thing they asked for, in a few words."},
-                        "step": {"type": "string", "description": "For `step`: the step that is done, as the now board words it."},
+                        "steps": {"type": "array", "items": {"type": "string"}, "description": "For `open` with `words`: one item per part. With a card in `kept_by`, use its exact Steps row ids, e.g. [\"book-boat\", \"tell-sam\"]. Otherwise give a few words and `link` each row later."},
+                        "step_number": {"type": "integer", "minimum": 1, "description": "For `step` or `link`: the original number from the now board, starting at 1."},
+                        "step": {"type": "string", "description": "Instead of `step_number`, the exact words of a uniquely named step."},
                         "due": {"type": "string", "description": "For `open`: when it is due, as an ISO date or UTC date-time (default 14 days from now; none with `words`)."},
-                        "kept_by": {"type": "string", "description": "For `open` and `link`: what keeps it, as a desk card's `track/slug` or the id of the one-time scheduled task that tells them."},
+                        "kept_by": {"type": "string", "description": "For `open` or `link`: a desk card's track/slug or the id of a one-time task that tells them. To `link` one step, give `step_number` and track/slug#row. Name that exact row in the worker's brief or watch prompt."},
                         "id": {"type": "string", "description": "For `step`, `link` and `close`: the promise id or its citation, `[obligation:<id> ...]` or, for your own inner promises, `[inner-obligation:<id> ...]`."},
                         "told": {"type": "string", "description": "For `close` as `kept`, and the last `step`: the id of the message that told them, or `not needed`. Without it the promise still closes, and the now board shows it as done, not told."},
                         "outcome": {"type": "string", "enum": OUTCOMES, "description": "For `close`: `kept`, `not_kept`, `moot` (it stopped mattering) or `unknown` (I cannot tell whether it was kept)."},
