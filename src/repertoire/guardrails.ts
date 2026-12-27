@@ -292,7 +292,7 @@ function shellHomeExpanded(word: string): string {
  * closed `[…]` or a `{a,b}`. Code handed to `node -e` (`{if`, `{length:2}`) isn't one.
  */
 function isShellGlob(word: string): boolean {
-  return /^[\w.~/*?[\]{},!@+-]+$/u.test(word) && (/[*?]/u.test(word) || /\[[^\]]*\]/u.test(word) || /\{[^}]*,[^}]*\}/u.test(word))
+  return /^[\w.~/*?[\]{},!@+-]+$/u.test(word) && (/[*?]/u.test(word) || /\[[^\]]+\]/u.test(word) || /\{[^}]*,[^}]*\}/u.test(word))
 }
 const SHELL_GLOB = /[*?[{]/
 /** Programs that change files in every folder they're given, so naming the agent's home with one reaches the store too. */
@@ -304,16 +304,22 @@ function holdsAgentFolder(dir: string, agentRoot: string): boolean {
   return [dir, canonicalize(dir)].some((target) => roots.some((root) => root === target || root.startsWith(`${target === path.sep ? "" : target}${path.sep}`)))
 }
 
+/** A substitution, a variable or an extended glob: the shell can join a glob to more text than the word the guard sees. */
+const GLOB_MAY_GROW = /[`$]|[@?*+!]\(/
+
 /**
- * Whether a glob that starts in the agent's home could match `folder` there. `d[sonarr]`, left over from quoted code, can't, and
- * `fri*` can. This asks what the glob matches and never whether the shell would expand it: quotes, here-documents, variables and
- * programs with globs of their own make that a question no reading of the text answers safely. A `[…]` counts as any character.
+ * Whether a glob that starts in the agent's home could match a way into `folder`: the folder, a link to it or a link to the home.
+ * `d[sonarr]`, left over from quoted code, can't, and `fri*` can. This asks what the glob matches and never whether the shell
+ * would expand it, because no reading of the text answers that safely. A `[…]` counts as any character, and a `*` or `?` that
+ * could mean more than it says (git's crosses folders) counts as matching.
  */
-function globCouldMatch(parts: readonly string[], folder: string): boolean {
+function globCouldMatch(word: string, home: string, folder: "psyche" | "friends", command: string, program: string): boolean {
+  const parts = word.split("/")
   const rest = parts.slice(parts.findIndex((part) => SHELL_GLOB.test(part)))
-  if (rest.includes("..") || rest.some((part) => part.includes("{"))) return true
-  const pattern = rest[0]!.replace(/\[!?\]?[^\]]*\]|[*?]|[^\w]/gu, (piece) => piece === "*" ? ".*" : piece === "?" || piece.length > 1 ? "." : `\\${piece}`)
-  return new RegExp(`^${pattern}$`, "iu").test(folder)
+  if (/[*?]/.test(word) && (program === "git" || GLOB_MAY_GROW.test(command))) return true
+  if (word.includes("{") || rest.includes("..") || word.split("[").length !== word.split("]").length) return true
+  const pattern = new RegExp(`^${rest[0]!.replace(/\[[^\]]*\]|[*?.+]/g, (piece) => piece === "*" ? ".*" : piece === "." || piece === "+" ? `\\${piece}` : ".")}$`, "i")
+  return fs.readdirSync(home).some((name) => pattern.test(name) && (insideAgentFolder(path.join(home, name), home, folder) || holdsAgentFolder(path.join(home, name), home)))
 }
 
 /** What in a command reaches the friends store: the word, or null when its landing place can't be read, and how it gets there. */
@@ -345,7 +351,7 @@ function shellReachesFriendsStore(command: string, agentRoot: string): StoreReac
           const literal = parts.slice(0, parts.findIndex((part) => SHELL_GLOB.test(part))).join("/")
           const start = path.resolve(base, word.startsWith("/") && literal === "" ? "/" : literal || ".")
           const inHome = canonicalize(start) === canonicalize(path.resolve(agentRoot))
-          if (inHome ? globCouldMatch(parts, folder) : holdsAgentFolder(start, agentRoot) || insideAgentFolder(start, agentRoot, folder)) return { word, how: "is a pattern that could match it" }
+          if (inHome ? globCouldMatch(word, agentRoot, folder, command, program) : holdsAgentFolder(start, agentRoot) || insideAgentFolder(start, agentRoot, folder)) return { word, how: "is a pattern that could match it" }
         }
         if (wholeFolders && index > 0 && !raw.startsWith("-") && holdsAgentFolder(path.resolve(base, word), agentRoot)) return { word, how: "is a folder that holds it" }
         const inside = [...shellFolderCandidates(word, folder)].find((candidate) => (!prose || candidate.includes("/")) && insideAgentFolder(path.resolve(base, candidate), agentRoot, folder))
