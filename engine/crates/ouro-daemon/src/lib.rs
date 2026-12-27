@@ -1979,7 +1979,7 @@ struct TrimState {
     /// Messages dropped from the front of the loop's history.
     dropped: usize,
     overflow_retries: u32,
-    /// Cuts not yet seen by the model, including any made before the loop started.
+    /// What this turn tells of cuts, including any made before the loop started.
     notice: Option<TrimNotice>,
     /// The prompt tokens the provider measured for the latest request (0 until one reports).
     last_prompt_tokens: Arc<AtomicU64>,
@@ -1993,11 +1993,14 @@ struct TrimState {
 #[derive(Default)]
 struct TrimNotice {
     times: Option<(u64, u64)>,
+    /// The last message of the first request that told it, in the loop's history.
+    told_at: Option<usize>,
 }
 
 impl TrimState {
     fn note_cut(&mut self, dropped: &[Message]) {
         let notice = self.notice.get_or_insert_default();
+        notice.told_at = None;
         // Only the harness's opening clock dates a turn, never a timestamp in someone's words.
         for at in dropped
             .iter()
@@ -2014,13 +2017,14 @@ impl TrimState {
 
 impl TrimNotice {
     /// Takes the cuts `history` holds that no model has seen, whichever turn they were saved
-    /// with: its sender may write again instead of retrying it. A viewer with less trust than
-    /// that turn's gets no dates.
+    /// with: its sender may write again instead of retrying it. A guest gets no dates from a
+    /// turn with more trust.
     fn unseen(history: &mut [Message], viewer: Trust) -> Option<Self> {
         let mut unseen: Option<Self> = None;
         for pending in history.iter_mut().filter_map(|m| m.pending_trim.take()) {
             let notice = unseen.get_or_insert_default();
-            if let Some(times) = pending.times.filter(|_| viewer >= pending.trust) {
+            let may_know = !viewer.is_guest() || viewer >= pending.trust;
+            if let Some(times) = pending.times.filter(|_| may_know) {
                 notice.widen(times);
             }
         }
@@ -2103,6 +2107,23 @@ impl<'a> TrimmingExecutor<'a> {
         }
     }
 
+    /// Marks the opening of turn `key` in `saved` with a cut that no model has answered since,
+    /// for the next turn to tell. `history` is the loop's own.
+    fn keep_untold(&self, history: &[Message], saved: &mut [Message], key: &str) {
+        let state = self.state();
+        let Some(notice) = &state.notice else { return };
+        let since = notice.told_at.and_then(|at| history.get(at..));
+        if since.is_some_and(|since| since.iter().any(|m| m.role == Role::Assistant)) {
+            return;
+        }
+        if let Some(opening) = saved.iter_mut().rfind(|m| resume::turn_key(m) == Some(key)) {
+            opening.pending_trim = Some(PendingTrim {
+                times: notice.times,
+                trust: self.viewer.0,
+            });
+        }
+    }
+
     /// The prompt tokens the provider measured for the turn's last request, if it reported any
     /// and the request held the whole history.
     fn measured_prompt_tokens(&self) -> Option<u64> {
@@ -2153,11 +2174,13 @@ impl<'a> TrimmingExecutor<'a> {
         cancel: &CancelToken,
         state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
-        let stream = match (messages, &state.notice) {
+        let stream = match (messages, &mut state.notice) {
             (None, None) => self.inner.complete(request, cancel)?,
             (messages, notice) => {
                 let mut messages = messages.unwrap_or(&request.messages).to_vec();
                 if let Some(notice) = notice {
+                    let last = state.dropped + messages.len().saturating_sub(1);
+                    notice.told_at.get_or_insert(last);
                     let can_peek = self.viewer.0 == Trust::Family
                         && request.tools.iter().any(|tool| tool.name == "peek_session");
                     notice.attach(&mut messages, can_peek);
@@ -2182,10 +2205,7 @@ impl<'a> TrimmingExecutor<'a> {
                 measured.fetch_max(prompt, Ordering::SeqCst);
             }
         }));
-        // A refused request hasn't delivered the notice. Its retry may extend the same cut.
-        let stream = until_first_output(stream)?;
-        state.notice = None;
-        Ok(stream)
+        until_first_output(stream)
     }
 }
 
@@ -6876,16 +6896,7 @@ impl Daemon {
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             let mut saved = stored(looped.saved(history));
-            // Guidance can checkpoint the cut before the first model call. Only that saved
-            // copy needs a receipt: a checkpoint after output replaces it with the plain turn.
-            if let Some(notice) = &looped.state().notice
-                && let Some(opening) = saved.iter_mut().rfind(|m| resume::turn_key(m) == Some(key))
-            {
-                opening.pending_trim = Some(PendingTrim {
-                    times: notice.times,
-                    trust: req.trust,
-                });
-            }
+            looped.keep_untold(history, &mut saved, key);
             if self.checkpoint_history(&req.session, &saved, &history_gen) {
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
@@ -6965,7 +6976,8 @@ impl Daemon {
         let before = kept.len() + trim.messages_dropped;
         let outcome =
             outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
-        let saved = stored(looped.saved(&history));
+        let mut saved = stored(looped.saved(&history));
+        looped.keep_untold(&history, &mut saved, key);
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get())
             .inspect_err(|_| {
