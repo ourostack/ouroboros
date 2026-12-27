@@ -1154,6 +1154,17 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
         world.outbox.sent(),
         [("chat-9".to_string(), UPDATE_TEXT.to_string())]
     );
+    let store = world.daemon.arc_store().unwrap();
+    assert!(
+        store
+            .echoes_imessage("imessage:imessage:inbound-0", "chat-9", UPDATE_TEXT)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .echoes_imessage("imessage:imessage:inbound-1", "chat-9", UPDATE_TEXT)
+            .unwrap()
+    );
     let history = world.history("imessage:chat-9");
     let note = history
         .iter()
@@ -1176,6 +1187,105 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
         .unwrap();
     let shown = serde_json::to_string(&next.messages).unwrap();
     assert_eq!(shown.matches(UPDATE_TEXT).count(), 1, "{shown}");
+}
+
+#[test]
+fn resuming_an_imessage_turn_does_not_borrow_an_intervening_successful_send() {
+    use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+    use ouro_mind::testing::ScriptedModel;
+
+    let world = World::new();
+    let mut req = TurnRequest::new("imessage:table", "What time?");
+    req.transport = Some("imessage".into());
+    req.inbound_key = Some("turn-a".into());
+    req.trust = Trust::Family;
+    let stop = ScriptedModel::new(Box::new(|_, step| {
+        if step != 0 {
+            return Err(ModelError::Unavailable("interrupted".into()));
+        }
+        Ok(vec![
+            ModelEvent::Block(Block::tool_use("look", "sense_status", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    }));
+    let run = |model: &dyn ModelExecutor| {
+        world
+            .daemon
+            .run_turn_unjournaled(&req, model, CancelToken::new())
+    };
+    assert!(run(&stop).is_err());
+    assert_eq!(
+        world.send_message("imessage:table", "table", "Yes.")["delivered"],
+        true
+    );
+    let report = run(&SyntheticModel).unwrap();
+    assert_eq!(report.status, "completed");
+    assert!(report.delivered.is_empty(), "{:?}", report.delivered);
+    eprintln!(
+        "resumed turn: {} intervening receipts",
+        report.delivered.len()
+    );
+}
+
+#[test]
+fn an_imessage_approval_continuation_does_not_echo_an_unconfirmed_tool_send() {
+    use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_extra_tools(Arc::new(Book)),
+    );
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        |_, step| {
+            let call = match step {
+                0 => Block::tool_use("book", "book", json!({})),
+                1 => Block::tool_use(
+                    "write",
+                    "send_message",
+                    json!({"sense":"imessage","conversation_id":"table","text":NO_ANSWER}),
+                ),
+                2 => {
+                    return Ok(vec![
+                        ModelEvent::TextDelta(NO_ANSWER.into()),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ]);
+                }
+                _ => panic!("unexpected step {step}"),
+            };
+            Ok(vec![
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        },
+    )));
+    let host = build_sense_host(daemon.clone(), model, LaneName::Outward, vec![]).unwrap();
+    daemon.attach_sense_host(host.clone());
+    let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
+    let outbox = Arc::new(Outbox::default());
+    let client = connect(&host, "imessage", &token, outbox.clone());
+    for (id, text) in [("ask", "Book it."), ("decision", "1")] {
+        let message = json!({"idempotency_key":id,"transport":"imessage","conversation_id":"table",
+            "sender_external_id":FAMILY_PHONE,"sent_at":1000,
+            "content_blocks":[{"kind":"text","text":text}],"attachments":[]});
+        assert!(
+            client
+                .send_inbound(&serde_json::from_value(message).unwrap())
+                .unwrap()
+                .accepted
+        );
+        assert!(host.wait_idle(WAIT));
+    }
+    let posts = outbox
+        .sent()
+        .iter()
+        .filter(|(_, text)| text == NO_ANSWER)
+        .count();
+    assert_eq!(posts, 1);
+    eprintln!("approval continuation: {posts} copy");
+    client.shutdown();
+    host.shutdown();
 }
 
 #[test]
@@ -1544,6 +1654,58 @@ fn words_that_already_went_are_pointed_out_once_and_then_sent_again() {
     assert!(
         told.contains("not sent yet") && told.contains(newest),
         "{told}"
+    );
+}
+
+#[test]
+fn a_running_imessage_turn_is_not_handed_a_copy_of_an_in_flight_send() {
+    use sha2::{Digest, Sha256};
+
+    let world = World::new();
+    let chat = "chat-16";
+    let text = "Dinner is at 7.";
+    world.deliver_from(FAMILY_PHONE, chat, &format!("{HOLD} Dinner plans?"));
+    world.model.wait_until_held();
+    let host = world.daemon.sense_host().unwrap();
+    let key = "tool:send_message:one:call:digest";
+    let payload = json!({
+        "nonce":"", "seq":0, "idempotency_key":key, "kind":"message",
+        "transport":"imessage", "conversation_id":chat, "text":text, "attachments":[]
+    });
+    let digest = Sha256::digest(ouro_sense_sdk::canonical_json(&payload));
+    host.store()
+        .begin_side_effect_with_payload(
+            &ouro_arc::SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: &format!("{digest:x}"),
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &payload,
+            None,
+            world.daemon.clock().now_ms(),
+        )
+        .unwrap();
+    let result = world.send_message_text("two", chat, text);
+    world.model.release();
+    assert!(host.wait_idle(WAIT));
+    eprintln!("send_message: {result}; outbox: {:?}", world.outbox.sent());
+    assert!(
+        result.contains("Do not resend") && !result.contains(key),
+        "{result}"
+    );
+    assert!(!world.outbox.sent().iter().any(|(_, sent)| sent == text));
+    assert!(
+        !world
+            .model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.messages.iter().any(|m| {
+                m.role == Role::User && m.text().contains("[from your session two, for this chat;")
+            }))
     );
 }
 

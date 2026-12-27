@@ -1227,6 +1227,49 @@ fn friends_hears_what_a_turn_delivered_before_it_waited_for_an_approval() {
     host.shutdown();
 }
 
+/// The other turn's send counted as this one's, so friends never heard what this one said.
+#[test]
+fn friends_hears_a_resumed_turn_after_another_turn_wrote_in_its_chat() {
+    let asks = vec![sends("sam", REPLY), ("sign", json!({}))];
+    for (how, steps, end) in [
+        ("replied", vec![], REPLY),
+        ("waits for an approval", vec![asks], "NO_REPLY"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        let _heard = listened(&root);
+        let result =
+            |text: String| Message::user(vec![ContentBlock::tool_result("call_0", text, false)]);
+        let (send, input) = sends("sam", ANSWER);
+        let receipt = json!({"delivered": true, "message_id": "other-1", "delivered_at": NOON});
+        let history = [
+            asked(CHAT),
+            call("note", json!({})),
+            result("noted".into()),
+            asked("imessage:imessage:other"),
+            call(send, input),
+            result(receipt.to_string()),
+            Message::assistant_text("NO_REPLY"),
+        ];
+        save(
+            &ArcStore::open_bundle(&root).unwrap(),
+            "imessage:sam",
+            &history,
+        );
+
+        let model = Script::new(steps, Ok(end));
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (host, sense, _outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+        say(&sense, "m1", "note it", NOON);
+        until(how, &root, || model.asked.load(Ordering::SeqCst) == 1);
+        assert!(host.wait_idle(PATIENCE));
+        let told: Vec<_> = ours(&root).into_iter().map(|[_, text, _]| text).collect();
+        assert_eq!(told, [REPLY], "{how}");
+        sense.shutdown();
+        host.shutdown();
+    }
+}
+
 /// One message to Sam that arrives, one that may not have, and one to another chat.
 fn some_sends() -> Vec<(&'static str, Value)> {
     vec![

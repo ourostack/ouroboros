@@ -358,9 +358,7 @@ impl IMessageHandler {
                 self.emit("attachment_unreadable", Level::Warn, &name);
                 let mut error = RpcError::new(
                     code::TERMINAL,
-                    format!(
-                        "attachment `{name}` can't be read where it was staged; nothing was sent"
-                    ),
+                    format!("attachment `{name}` can't be read where it was staged"),
                 );
                 error.data = Some(json!({"nothing_sent": true}));
                 error
@@ -431,19 +429,18 @@ impl IMessageHandler {
                     (mode != SendMode::Check).then_some(post),
                 )
                 .map_err(|mut error| {
-                    if slot == 0 && error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
-                        error.data = Some(json!({"not_sent": true, "nothing_sent": true}));
-                    } else if slot > 0 {
-                        let accepted = parts[..slot]
+                    let refused = error.data.as_ref().is_some_and(|d| d["not_sent"] == true);
+                    let (went, unsure) = delivery
+                        .progress()
+                        .unwrap_or_else(|_| ((0..slot).collect(), true));
+                    if !went.is_empty() {
+                        let accepted = went
                             .iter()
+                            .filter_map(|&slot| parts.get(slot))
                             .map(Part::label)
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let status = if error.data.as_ref().is_some_and(|d| d["not_sent"] == true) {
-                            "Not sent"
-                        } else {
-                            "Unconfirmed"
-                        };
+                        let status = if refused { "Not sent" } else { "Unconfirmed" };
                         error.message = format!(
                             "Accepted: {accepted}. {status}: {}. {}",
                             part.label(),
@@ -451,6 +448,10 @@ impl IMessageHandler {
                         );
                         // A refusal here applies to this part, not the whole message.
                         error.data = Some(json!({"partial": true}));
+                    } else if refused && !unsure {
+                        // Without `not_sent`: a host reads the two together as an older sense's
+                        // answer, which spoke for the first part alone.
+                        error.data = Some(json!({"nothing_sent": true}));
                     }
                     error
                 })?;
@@ -478,10 +479,11 @@ impl IMessageHandler {
         if let Some(ui) = &p.composed_ui {
             text = format_composed_ui(ui);
         }
-        let (mut parts, undelivered) = self.files(p).map_err(|e| {
+        let (mut parts, undelivered) = self.files(p).map_err(|mut e| {
             if mode != SendMode::New {
                 uncertain("an interrupted upload can no longer be checked")
             } else {
+                e.message += "; nothing was sent";
                 e
             }
         })?;
@@ -695,7 +697,15 @@ impl IMessageHandler {
         {
             return Err(uncertain("the stream's chat or reply target changed"));
         }
-        let (parts, undelivered) = self.files(p)?;
+        // The stream's opening message is in the chat already, whatever becomes of its files.
+        let opened = |mut e: RpcError| {
+            if e.data.as_ref().is_some_and(|d| d["nothing_sent"] == true) {
+                e.message += "; the message it goes with was already sent";
+                e.data = Some(json!({"partial": true}));
+            }
+            e
+        };
+        let (parts, undelivered) = self.files(p).map_err(opened)?;
         let files = if parts.is_empty() {
             Vec::new()
         } else {
@@ -703,7 +713,8 @@ impl IMessageHandler {
             let book = self.delivery_book(&mut books)?;
             let mut delivery = book.lookup(&self.api, p, false)?;
             delivery.reply_to = s.reply_to.clone();
-            self.post_parts(p, &mut delivery, &parts, started, SendMode::New)?
+            self.post_parts(p, &mut delivery, &parts, started, SendMode::New)
+                .map_err(opened)?
         };
         s.files = files;
         let now = now_ms();
