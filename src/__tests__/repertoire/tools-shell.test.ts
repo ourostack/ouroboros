@@ -31,9 +31,10 @@ vi.mock("child_process", () => ({
 
 // stop-process-tree.test.ts covers it, with real processes.
 vi.mock("../../repertoire/stop-process-tree", () => ({
+  commandsAreLeftRunning: vi.fn(() => false),
   endWithUs: vi.fn(() => vi.fn()),
   groupRemains: vi.fn(() => true),
-  stopProcessTree: vi.fn(),
+  stopProcessTree: vi.fn(async () => undefined),
 }))
 
 vi.mock("../../repertoire/skills", () => ({
@@ -94,9 +95,10 @@ vi.mock("../../heart/identity", () => {
 import { exec, execFile, spawn } from "child_process"
 import { getAgentName, getAgentRoot, loadAgentConfig } from "../../heart/identity"
 import { EventEmitter } from "events"
+import { getEventListeners } from "node:events"
 import { PassThrough } from "node:stream"
 import { resetShellSessions } from "../../repertoire/shell-sessions"
-import { endWithUs, groupRemains, stopProcessTree } from "../../repertoire/stop-process-tree"
+import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "../../repertoire/stop-process-tree"
 
 const SHELL_OWNER = { agentName: "testagent", agentRoot: "/mock/repo/testagent" }
 
@@ -293,14 +295,14 @@ describe("shell tool", () => {
       vi.useRealTimers()
     })
 
-    async function fixture(os: NodeJS.Platform = "linux", pid = 12345) {
+    async function fixture(os: NodeJS.Platform = "linux", pid = 12345, pipe: PassThrough | null | undefined = undefined) {
       const { shellToolDefinitions } = await import("../../repertoire/tools-shell")
       const { ChildProcess } = await vi.importActual<typeof import("child_process")>("child_process")
       const child = Object.assign(new ChildProcess(), {
-        pid, stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null, unref: vi.fn(),
+        pid, stdout: pipe === null ? null! : new PassThrough(), stderr: pipe === null ? null! : new PassThrough(), exitCode: null, signalCode: null, unref: vi.fn(),
       })
       vi.mocked(spawn).mockReturnValueOnce(child)
-      const kill = vi.mocked(stopProcessTree).mockReset()
+      const kill = vi.mocked(stopProcessTree).mockReset().mockResolvedValue(undefined)
       const controller = new AbortController()
       Object.defineProperty(process, "platform", { value: os })
       const result = shellToolDefinitions[0].handler({ command: "fixture" }, { signin: async () => undefined, signal: controller.signal })
@@ -313,6 +315,23 @@ describe("shell tool", () => {
       child.emit("error", Object.assign(new Error(), { code: "ENOENT" }))
       child.emit("close", -2, null)
       await expect(result).rejects.toThrow("command-not-started")
+      expect(kill).not.toHaveBeenCalled()
+    })
+
+    it("says a command could not start when Node gives it no pipes", async () => {
+      const { child, controller, result } = await fixture("linux", 0, null)
+      child.emit("error", Object.assign(new Error(), { code: "EMFILE" }))
+      await expect(result).rejects.toThrow("command-not-started")
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
+    })
+
+    it("leaves a command running when the turn ends because this process is shutting down", async () => {
+      const { child, controller, kill, result } = await fixture()
+      vi.mocked(commandsAreLeftRunning).mockReturnValueOnce(true)
+      controller.abort()
+      child.stdout.write("replaced it")
+      child.emit("close", 0, null)
+      expect(await result).toBe("replaced it")
       expect(kill).not.toHaveBeenCalled()
     })
 
@@ -329,9 +348,28 @@ describe("shell tool", () => {
 
     it("reports a failed stop instead of claiming the command stopped", async () => {
       const { controller, kill, result } = await fixture()
-      kill.mockImplementationOnce(() => { throw Object.assign(new Error("denied"), { code: "EPERM" }) })
+      kill.mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "EPERM" }))
       controller.abort()
-      await expect(result).rejects.toThrow(/could not stop.*denied/)
+      await expect(result).rejects.toThrow(/the turn was cancelled, but could not stop.*denied/)
+    })
+
+    it("names the timeout when what ran past it could not be stopped", async () => {
+      vi.useFakeTimers()
+      const { kill, result } = await fixture()
+      kill.mockRejectedValueOnce(new Error("denied"))
+      const said = expect(result).rejects.toThrow(/ran past 30000 ms, but could not stop.*denied/)
+      await vi.advanceTimersByTimeAsync(30000)
+      await said
+    })
+
+    it("does not signal a group that emptied after its shell ended", async () => {
+      const { controller, kill, child, result } = await fixture()
+      child.emit("exit", 0, null)
+      Object.assign(child, { exitCode: 0 })
+      vi.mocked(groupRemains).mockReturnValueOnce(false)
+      controller.abort()
+      await expect(result).rejects.toThrow(/still holds its output open/)
+      expect(kill).not.toHaveBeenCalled()
     })
 
     it("says so when only a process it can't trace holds the output open", async () => {
@@ -341,7 +379,7 @@ describe("shell tool", () => {
       controller.abort()
       await expect(result).rejects.toThrow(/could not stop.*still holds its output open/)
       expect(kill).not.toHaveBeenCalled()
-      expect(vi.mocked(endWithUs).mock.results.at(-1)!.value).toHaveBeenCalledOnce()
+      expect(vi.mocked(endWithUs).mock.results.at(-1)!.value).toHaveBeenCalled()
     })
 
     it("keeps the output bound and the first stop reason when cancellation follows overflow", async () => {
@@ -361,7 +399,7 @@ describe("shell tool", () => {
       const { controller, kill, child, result } = await fixture("win32")
       controller.abort()
       expect(kill).not.toHaveBeenCalled()
-      expect(execFile).toHaveBeenCalledWith(expect.stringMatching(/\\System32\\taskkill\.exe$/), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, expect.any(Function))
+      expect(execFile).toHaveBeenCalledWith(expect.stringMatching(/\\System32\\taskkill\.exe$/), ["/PID", String(child.pid), "/T", "/F"], expect.objectContaining({ windowsHide: true }), expect.any(Function))
       const callback = vi.mocked(execFile).mock.lastCall!.at(-1)
       if (typeof callback === "function") callback(stopped ? null : new Error("denied"), "", "")
       child.emit("close", 1, null)

@@ -37,6 +37,7 @@ import {
 import { getAlwaysOnSenseNames } from "@ouro.bot/friends"
 import { getSharedMcpManager, shutdownSharedMcpManager } from "../../repertoire/mcp-manager"
 import { mcpToolsAsDefinitions } from "../../repertoire/mcp-tools"
+import { leaveCommandsRunning } from "../../repertoire/stop-process-tree"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { buildAgentProviderVisibility, providerVisibilityStatusRows, type ProviderStatusRow } from "../provider-visibility"
 import { resolveEffectiveProviderBinding } from "../provider-binding-resolver"
@@ -1590,6 +1591,7 @@ export class OuroDaemon {
       meta: { socketPath: this.socketPath },
     })
 
+    leaveCommandsRunning()
     this.frontendSessionService.cancelAllTurns()
     if (this.frontendSocketServer) {
       await this.frontendSocketServer.stop()

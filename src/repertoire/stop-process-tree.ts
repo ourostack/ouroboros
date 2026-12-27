@@ -1,5 +1,6 @@
 import { execFileSync } from "child_process"
 import * as fs from "fs"
+import { DAEMON_PLIST_LABEL } from "../heart/daemon/launchd"
 import { emitNervesEvent } from "../nerves/runtime"
 
 export interface ProcessRow {
@@ -46,13 +47,28 @@ function refusal(target: number, signal: NodeJS.Signals): unknown {
   return undefined
 }
 
-/** Whether anything is left in the process group `group`. */
-export function groupRemains(group: number): boolean {
+/** Whether a process, or anything in a group when negative, is still there. */
+function remains(target: number): boolean {
   try {
-    return process.kill(-group, 0)
+    return process.kill(target, 0)
   } catch (error) {
     return (error as NodeJS.ErrnoException).code !== "ESRCH"
   }
+}
+
+/** Whether anything is left in the process group `group`. */
+export function groupRemains(group: number): boolean {
+  return remains(-group)
+}
+
+let hostStopping = false
+/** Called as this process shuts down, because a command that is running may be the `ouro up` replacing it. */
+export function leaveCommandsRunning(): void {
+  hostStopping = true
+}
+/** Whether turns now end because this process does, rather than because somebody stopped them. */
+export function commandsAreLeftRunning(): boolean {
+  return hostStopping
 }
 
 const groups = new Set<number>()
@@ -61,10 +77,11 @@ function killGroups(): void {
 }
 
 /**
- * Kills `group` when this process exits. A group of its own is missed by whatever ends ours, such as launchd stopping
- * the daemon. Call what it returns once the command has ended.
+ * Under the daemon's launchd job, kills `group` when this process exits: launchd ends what is left in the job's own
+ * group, and would miss a command in a group of its own. Call what it returns once the command has ended.
  */
 export function endWithUs(group: number): () => void {
+  if (process.env.XPC_SERVICE_NAME !== DAEMON_PLIST_LABEL) return () => undefined
   if (groups.size === 0) process.on("exit", killGroups)
   groups.add(group)
   return () => {
@@ -73,35 +90,66 @@ export function endWithUs(group: number): () => void {
   }
 }
 
-/**
- * Kills the process group `root` leads and everything below `root`, including what moved to a session of its own
- * (`setsid`, Node's `detached`), which a signal to the group misses. Each process is paused as it is found, so none
- * can start another while we look. Throws when something is left running.
- *
- * One kind gets away: a process in its own session whose parent has already ended, which nothing ties to the command.
- */
-export function stopProcessTree(root: number, list: () => ProcessRow[] = listProcesses): void {
-  const found = new Set<number>()
-  let listed = true
-  refusal(-root, "SIGSTOP")
+/** Pauses `known`, the process group `group` and everything below them, looking until nothing is new. */
+function pause(group: number | undefined, known: number[], list: () => ProcessRow[]): { found: Set<number>; listed: boolean } {
+  const found = new Set(known)
+  if (group) refusal(-group, "SIGSTOP")
+  for (const pid of found) refusal(pid, "SIGSTOP")
   try {
     for (let grew = true; grew;) {
       grew = false
-      for (const { pid, parent, group, ended } of list()) {
-        if (ended || found.has(pid) || !(pid === root || group === root || found.has(parent) || found.has(group))) continue
-        found.add(pid)
+      for (const row of list()) {
+        if (row.ended || found.has(row.pid) || !(row.group === group || found.has(row.parent) || found.has(row.group))) continue
+        found.add(row.pid)
         grew = true
-        refusal(pid, "SIGSTOP")
+        refusal(row.pid, "SIGSTOP")
       }
     }
+    return { found, listed: true }
   } catch (error) {
-    listed = false
     emitNervesEvent({
       level: "warn", component: "repertoire", event: "repertoire.shell.tree_unread",
-      message: "could not list processes, so only the command's own process group is stopped", meta: { root, error: String(error) },
+      message: "could not list processes, so only the command's own process group is stopped", meta: { group, error: String(error) },
     })
+    return { found, listed: false }
   }
-  const groupRefused = refusal(-root, "SIGKILL")
+}
+
+// 1 s: Claude 2026-12-27, room to remove a lock file while Stop still feels immediate; guess, not measured
+const TIDY_UP_MS = 1_000
+// 25 ms: Claude 2026-12-27, a wait nobody notices; guess, not measured
+const LOOK_AGAIN_MS = 25
+
+/**
+ * Stops the process group `root` leads and everything below `root`, including what moved to a session of its own
+ * (`setsid`, Node's `detached`), which a signal to the group misses. Each process is paused as it is found, so none
+ * can start another while we look. All are asked to end, so they can tidy up, and what is left after a second is
+ * killed. Rejects when something is left running.
+ *
+ * One kind gets away: a process in its own session whose parent has already ended, which nothing ties to the command.
+ */
+export async function stopProcessTree(root: number, list: () => ProcessRow[] = listProcesses): Promise<void> {
+  const asked = [...pause(root, [root], list).found]
+  for (const signal of ["SIGTERM", "SIGCONT"] as const) {
+    refusal(-root, signal)
+    for (const pid of asked) refusal(pid, signal)
+  }
+  // Once a number is seen gone it is not signalled again, because it may become another program's.
+  let left = asked
+  let group: number | undefined = root
+  for (let waited = 0; waited < TIDY_UP_MS; waited += LOOK_AGAIN_MS) {
+    await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS))
+    left = left.filter(remains)
+    if (group && !groupRemains(group)) group = undefined
+    if (left.length === 0 && !group) break
+  }
+  if (left.length > 0 || group) kill(group, left, list)
+  emitNervesEvent({ component: "repertoire", event: "repertoire.shell.tree_stopped", message: "stopped a command and what it started", meta: { root, asked: asked.length, killed: left.length } })
+}
+
+function kill(group: number | undefined, known: number[], list: () => ProcessRow[]): void {
+  const { found, listed } = pause(group, known, list)
+  const groupRefused = group && refusal(-group, "SIGKILL")
   if (groupRefused && !listed) throw groupRefused
   const refused = new Map<number, unknown>()
   for (const pid of found) {
@@ -109,7 +157,6 @@ export function stopProcessTree(root: number, list: () => ProcessRow[] = listPro
     if (why) refused.set(pid, why)
   }
   // macOS also refuses a signal to a process that has ended and waits to be collected. That one needs no stopping.
-  const left = refused.size === 0 ? undefined : list().find(({ pid, ended }) => !ended && refused.has(pid))
-  if (left) throw refused.get(left.pid)
-  emitNervesEvent({ component: "repertoire", event: "repertoire.shell.tree_stopped", message: "stopped a command and what it started", meta: { root, processes: found.size } })
+  const running = refused.size === 0 ? undefined : list().find(({ pid, ended }) => !ended && refused.has(pid))
+  if (running) throw refused.get(running.pid)
 }
