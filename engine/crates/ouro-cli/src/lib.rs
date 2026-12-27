@@ -972,7 +972,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "mcp call",
         aliases: &[],
-        summary: "Run one tool on one of the agent's MCP servers and print its answer; a tool that needs the person's approval is refused",
+        summary: "Run one tool on one of the agent's MCP servers and print its answer, with the trust of the turn whose shell it runs in; a tool that needs the person's approval is refused",
         effect: AxEffect::Others,
         read_only: false,
         protocol: false,
@@ -1003,6 +1003,7 @@ const COMMANDS: &[Command] = &[
         refusals: &[
             "agent_not_found",
             "bundle_unreadable",
+            "trust_needed",
             "mcp_arguments_invalid",
             "mcp_server_unknown",
             "mcp_server_failed",
@@ -2879,6 +2880,7 @@ fn windows_quote_args(args: &[String]) -> String {
 /// PowerShell `Start-Process` creates the daemon with `bInheritHandles = FALSE` and exits at once.
 /// When a stdin credential must also be piped on Windows, a current-user-ACL-only named pipe
 /// hands the bytes across the `Start-Process` handle-isolation boundary into the child's stdin.
+/// The daemon outlives the shell it was started from, so it doesn't get that shell's turn.
 fn spawn_detached_daemon(
     exe: &Path,
     args: &[String],
@@ -2936,6 +2938,7 @@ fn spawn_detached_daemon(
                  [Array]::Clear($bytes, 0, $bytes.Length)"
             );
             let mut child = ProcessCommand::new("powershell")
+                .env_remove(ouro_core::Trust::SHELL_ENV)
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -2976,6 +2979,7 @@ fn spawn_detached_daemon(
             arg_items.join(", ")
         );
         let status = ProcessCommand::new("powershell")
+            .env_remove(ouro_core::Trust::SHELL_ENV)
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2994,6 +2998,7 @@ fn spawn_detached_daemon(
         let mut daemon = ProcessCommand::new(exe);
         daemon
             .args(args)
+            .env_remove(ouro_core::Trust::SHELL_ENV)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         // A terminal that closes, or Ctrl-C in it, ends everything in the group of what it runs.

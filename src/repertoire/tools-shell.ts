@@ -6,6 +6,7 @@ import { spawnBackgroundShell, getShellSession, listShellSessions, tailShellSess
 import { getAgentName, getAgentRoot, loadAgentConfig } from "../heart/identity";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ToolContext, ToolDefinition } from "./tools-base";
+import { turnEnv } from "./mcp-write-guard";
 import { withCode } from "./tool-error-code";
 import { assertRelationshipToolOwner } from "./tool-arguments";
 import { TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice } from "./tool-limits";
@@ -123,7 +124,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
 
       // Background mode: spawn and return immediately
       if ((a as { background?: boolean }).background === true) {
-        const session = spawnBackgroundShell(a.command, shellOwner(ctx), runIn)
+        const session = spawnBackgroundShell(a.command, shellOwner(ctx), turnEnv(ctx), runIn)
         return JSON.stringify({ id: session.id, command: session.command, status: session.status })
       }
 
@@ -145,7 +146,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
       const timeout = Math.min(baseTimeout, MAX_TIMEOUT)
       const home = shellHome(ctx)
       const raw = await new Promise<string>((resolve, reject) => {
-        const child = exec(a.command, { encoding: "utf-8", timeout, cwd: runIn ?? home, maxBuffer: MAX_BUFFER }, (error, stdout, stderr) => {
+        const child = exec(a.command, { encoding: "utf-8", timeout, cwd: runIn ?? home, env: turnEnv(ctx, timeout), maxBuffer: MAX_BUFFER }, (error, stdout, stderr) => {
           if (error) {
             // A failing command's output gets the same tail cap and saved file, and the agent sees all of it: how it ended,
             // what it printed and what it complained about. Node's own message keeps only stderr.

@@ -8,7 +8,7 @@ import type { McpContentPart, McpToolInfo } from "./mcp-client"
 import type { ToolDefinition, ToolDoorCard, ToolResultImage } from "./tools-base"
 import { emitNervesEvent } from "../nerves/runtime"
 import { digestJson } from "./tool-arguments"
-import { guardMcpArgs } from "./mcp-write-guard"
+import { declaresDryRun, guardMcpArgs } from "./mcp-write-guard"
 import { declaredRiskProfile, type DeclaredTool } from "./mcp-declared-tools"
 
 export class McpCallRejectedError extends Error {
@@ -142,7 +142,7 @@ export function mcpToolsAsDefinitions(view: McpTurnView): ToolDefinition[] {
             meta: { server: entry.server, tool: tool.name },
           })
 
-          const guarded = guardMcpArgs({ toolName: tool.name, declaresDryRun: Object.hasOwn((tool.inputSchema?.properties ?? {}) as object, "dry_run"), args, ctx })
+          const guarded = guardMcpArgs({ toolName: tool.name, declaresDryRun: declaresDryRun(tool.inputSchema), args, ctx })
           if (guarded.rejected !== undefined) throw new McpCallRejectedError(guarded.rejected)
 
           try {

@@ -42,6 +42,8 @@ const readUnlockSecretFromEscrow: VaultEscrowModule["readUnlockSecretFromEscrow"
 const resealEscrowAfterUnlockChange: VaultEscrowModule["resealEscrowAfterUnlockChange"] = async (...args) => (await import("./vault-escrow-command")).resealEscrowAfterUnlockChange(...args)
 import { shareSecret } from "../../repertoire/shared-logins"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
+import { mcpToolSchema } from "../../repertoire/mcp-tools"
+import { TURN_ENV, guardShellMcpCall } from "../../repertoire/mcp-write-guard"
 import { createVaultAccount } from "../../repertoire/vault-setup"
 import type { HatchCredentialsInput } from "../hatch/hatch-flow"
 import { getVaultUnlockStatus, promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockSecretName, vaultUnlockReplaceRecoverFix, type VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
@@ -1265,6 +1267,19 @@ async function mcpFromV2(agent: string, command: McpCommand, deps: OuroCliDeps):
   const call = command.kind === "desk"
     ? { server: deskServer(command), tool: command.tool, args: JSON.stringify(command.toolArgs) }
     : command.kind === "mcp.call" ? command : undefined
+  // ouro-v2 reads how far the turn is trusted, and nothing else about it, so the rest is checked before it goes there.
+  const turn = process.env[TURN_ENV]
+  if (call && turn !== undefined) {
+    let args: Record<string, unknown> = {}
+    try { args = JSON.parse(call.args ?? "{}") as Record<string, unknown> } catch { /* ouro-v2 says what is wrong with them */ }
+    const surfacedName = mcpToolSchema({ server: call.server }, { name: call.tool, description: "", inputSchema: {} }).function.name
+    const { rejected } = guardShellMcpCall({ turn, server: call.server, tool: call.tool, surfacedName, inputSchema: undefined, args })
+    if (rejected !== undefined) {
+      deps.writeStdout(rejected)
+      deps.setExitCode?.(1)
+      return rejected
+    }
+  }
   const words = call ? ["mcp", "call", call.server, call.tool] : ["mcp", "list"]
   const given = call?.args ? ["--args", call.args] : []
   const json = command.kind !== "desk" && command.json ? ["--json"] : []
@@ -2485,6 +2500,7 @@ function toDaemonCommand(command: Exclude<ResolvedOuroCliCommand, import("../she
   }
   if (command.kind === "habit.poke") return createSchedulerFireCommand(command) ?? command
   if (command.kind === "daemon.stop") return { kind: "daemon.stop" }
+  if (command.kind === "mcp.call") return { ...command, turn: process.env[TURN_ENV] }
   return command
 }
 
@@ -9473,7 +9489,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const devEntry = path.join(repoCwd, "dist", "heart", "daemon", "daemon-entry.js")
     const startDevDaemon = deps.startDaemonProcess === (await import("./cli-defaults")).defaultStartDaemonProcess
       ? async (sp: string) => {
-          const child = spawn("node", [devEntry, "--socket", sp], { detached: true, stdio: "ignore" })
+          const child = spawn("node", [devEntry, "--socket", sp], { detached: true, stdio: "ignore", env: { ...process.env, [TURN_ENV]: undefined } })
           child.unref()
           return { pid: child.pid ?? null }
         }

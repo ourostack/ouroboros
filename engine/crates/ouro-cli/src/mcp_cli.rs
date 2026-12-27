@@ -217,15 +217,14 @@ fn desk_is_starting(server: &str, answer: &str) -> bool {
 /// it answers. `Err` is why it did not run or what went wrong.
 fn run_hooked(
     hooks: &Hooks,
+    trust: Trust,
     mut request: ToolCall,
     tool: &str,
     redact: impl Fn(&str) -> String,
     execute: impl Fn(&ToolCall) -> ToolOutcome,
 ) -> Result<String, String> {
     let name = request.name.clone();
-    let run = |event, input: &Value| {
-        hooks.run_in_session(CLI_SESSION, Trust::Family, event, &name, input)
-    };
+    let run = |event, input: &Value| hooks.run_in_session(CLI_SESSION, trust, event, &name, input);
     let before = run(HookEvent::PreToolUse, &request.input);
     if let Some(reason) = before.blocked {
         return Err(format!("`{tool}` did not run, blocked by hook: {reason}"));
@@ -256,14 +255,50 @@ fn run_hooked(
     }
 }
 
-/// Runs one tool as the agent's family would have it run. A tool that needs the person's
-/// approval is refused: only a conversation can ask for it.
+/// Whose trust a call has: that of the turn whose shell it is typed in (`turn`), else Family's,
+/// since a person at a terminal is asking. `Err` says why the turn may not use the agent's servers.
+fn caller_trust(turn: Option<&str>, now_ms: u64) -> Result<Trust, (String, String)> {
+    let (trust, stale) = match turn.map(|turn| Trust::of_shell(turn, now_ms)) {
+        None => (Trust::Family, false),
+        Some(Ok(trust)) => (trust, false),
+        Some(Err(trust)) => (trust, true),
+    };
+    if !trust.is_guest() {
+        return Ok(trust);
+    }
+    let env = Trust::SHELL_ENV;
+    Err(if stale {
+        (
+            format!(
+                "nothing ran, because the details of whose turn this shell belongs to ({env}) are broken or out of date, so the call counts as a friend's, and a friend's turn can't use the agent's MCP servers"
+            ),
+            "run it in a new shell call, which has its turn's own trust. A person whose terminal an agent opened can quit it, open it again themselves and run this there".into(),
+        )
+    } else {
+        (
+            format!(
+                "nothing ran, because a call from a turn's shell has that turn's trust, here {}, and a guest's turn can't use the agent's MCP servers: they can show other people's messages or private notes",
+                trust.as_str()
+            ),
+            "answer from this chat and its files, or have the owner ask in their own chat".into(),
+        )
+    })
+}
+
+/// Runs one tool with the trust [`caller_trust`] gives. A tool that needs the person's approval is
+/// refused: only a conversation can ask for it.
 pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let redactor = daemon.redactor();
     let server = arg(p, "server").unwrap_or_default();
     let tool = arg(p, "tool").unwrap_or_default();
     let list = format!("ouro mcp list{}", on_agent(daemon));
     let no = |out: OutcomeBuilder| finish(out, "", &redactor);
+    let turn = std::env::var_os(Trust::SHELL_ENV);
+    let turn = turn.as_ref().map(|turn| turn.to_string_lossy());
+    let trust = match caller_trust(turn.as_deref(), daemon.clock().now_ms()) {
+        Ok(trust) => trust,
+        Err((problem, fix)) => return no(failure(CALL, "trust_needed", problem, fix)),
+    };
 
     let input = match call_input(p) {
         Ok(input) => input,
@@ -359,7 +394,7 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let context = ToolContext {
         bundle_id: daemon.bundle().agent.name.clone(),
         session_id: CLI_SESSION.into(),
-        trust: Trust::Family,
+        trust,
         approved: false,
         subagent_depth: 0,
         action_key: None,
@@ -374,7 +409,7 @@ pub(crate) fn call(p: &Parsed, daemon: &Daemon) -> ExecResult {
         outcome
     };
     let redact = |text: &str| redactor.redact(text);
-    let answer = match run_hooked(&hooks, request, tool, redact, execute) {
+    let answer = match run_hooked(&hooks, context.trust, request, tool, redact, execute) {
         Ok(answer) => answer,
         Err(problem) => {
             let fix = format!(

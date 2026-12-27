@@ -289,6 +289,50 @@ fn shell_session_id_identifies_the_caller_even_with_a_stale_parent() {
     assert_eq!(std::env::var("OURO_SESSION_ID").unwrap(), STALE);
 }
 
+#[test]
+fn a_shell_passes_on_its_turns_trust_until_its_time_limit() {
+    let work = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    let jobs = manager(state.path(), sandbox.clone());
+    let shell = ShellTools::new(work.path(), spec(), sandbox, jobs.clone());
+    let command = if cfg!(windows) {
+        "echo %OURO_TURN%"
+    } else {
+        r#"echo "$OURO_TURN""#
+    };
+    let turn = |trust: Trust, background: bool| -> Value {
+        let call = ToolCall {
+            id: "call".into(),
+            name: "shell".into(),
+            input: json!({"command": command, "background": background}),
+        };
+        let out = shell.execute(&call, &ToolContext { trust, ..ctx() });
+        assert!(!out.is_error, "{}", out.content);
+        let body: Value = serde_json::from_str(&out.content).unwrap();
+        let printed = if background {
+            let id = body["job_id"].as_str().unwrap();
+            let job = || jobs.store().get_job(id).unwrap().unwrap();
+            assert!(wait_for(|| job().status == JobStatus::Exited));
+            jobs.log_tail(&job(), 4000)
+        } else {
+            body["stdout"].as_str().unwrap().to_string()
+        };
+        serde_json::from_str(printed.trim()).unwrap()
+    };
+    let mut levels = vec![Trust::Family];
+    if can_sandbox(work.path()) {
+        levels.push(Trust::Friend);
+    }
+    for trust in levels {
+        let given = turn(trust, false);
+        assert_eq!(given["trust"], trust.as_str());
+        assert!(given["until"].as_u64().unwrap() > SystemClock.now_ms());
+        // Nothing stops a background job on time, so its details have no end.
+        assert_eq!(turn(trust, true), json!({"trust": trust.as_str()}));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn shell_commands_get_normal_modes_but_state_stays_private() {
@@ -469,10 +513,10 @@ fn background_jobs_survive_a_restart_and_can_be_killed() {
     let first = manager(state.path(), sandbox.clone());
     let spec = spec().reads(work.path()).writes(work.path());
     let long = first
-        .start(&spec, "echo started; sleep 60", work.path(), "s")
+        .start(&spec, "echo started; sleep 60", work.path(), &ctx())
         .unwrap();
     let quick = first
-        .start(&spec, "echo quick; exit 3", work.path(), "s")
+        .start(&spec, "echo quick; exit 3", work.path(), &ctx())
         .unwrap();
     assert!(wait_for(
         || first.status(&quick).unwrap().status == JobStatus::Exited
@@ -779,7 +823,7 @@ fn real_host_jobs_redirects_reach_its_log() {
     let bundle = base.join("bundle");
     let command = "echo one > /dev/stderr; echo two | tee /dev/stderr; exit 3";
     let id = jobs
-        .start(&spec().writes(&bundle), command, &bundle, "s1")
+        .start(&spec().writes(&bundle), command, &bundle, &ctx())
         .unwrap();
     let ended = (0..300).find_map(|_| {
         std::thread::sleep(std::time::Duration::from_millis(100));
