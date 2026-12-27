@@ -2265,6 +2265,7 @@ describe("daemon CLI default dependency branches", () => {
     const question = vi.fn(async () => "  yes  ")
     const close = vi.fn()
     const createInterface = vi.fn(() => ({
+      once: vi.fn(),
       question,
       close,
     }))
@@ -2307,6 +2308,7 @@ describe("daemon CLI default dependency branches", () => {
     let iface!: {
       question: ReturnType<typeof vi.fn>
       close: ReturnType<typeof vi.fn>
+      once: ReturnType<typeof vi.fn>
       _writeToOutput: (text: string) => void
     }
     const question = vi.fn((prompt: string, callback: (answer: string) => void) => {
@@ -2318,6 +2320,7 @@ describe("daemon CLI default dependency branches", () => {
     })
     const createInterface = vi.fn(() => {
       iface = {
+        once: vi.fn(),
         question,
         close,
         _writeToOutput: originalWriteToOutput,
@@ -2364,6 +2367,7 @@ describe("daemon CLI default dependency branches", () => {
     })
     const close = vi.fn()
     const createInterface = vi.fn(() => ({
+      once: vi.fn(),
       question,
       close,
     }))
