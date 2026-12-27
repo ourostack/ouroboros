@@ -365,13 +365,13 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "undo-later",
         aliases: &[],
-        summary: "Before a change that could cut you off, such as a setting, a restart or the network, set how to undo it. Unless `undo-later keep` confirms the change in time, the undo runs, even with the daemon down or after the machine restarted, and you are told",
+        summary: "Before a change that could cut you off, such as a setting, a restart or the network, set how to undo it. Unless `undo-later keep` confirms the change in time, the undo runs, even with the daemon down, and you are told. After the machine restarts, that waits until its user is logged in",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
         args: &[Arg {
             name: "command",
-            description: "The shell command that puts things back, quoted as one word. It runs in this folder with this PATH, and again each minute while it fails, so it must be safe to repeat. End it with `ouro-v2 restart` for a setting the daemon reads only at start. A daemon the change stopped is started again without that",
+            description: "The shell command that puts things back, quoted as one word. It runs in this folder with this PATH, and again while it fails, so it must be safe to repeat. Leave the daemon out of it: one the change stopped is started again, and one that started with the change is restarted",
             required: true,
             rest: false,
             listed_by: None,
@@ -391,7 +391,7 @@ const COMMANDS: &[Command] = &[
             ),
         ],
         refusals: &["bundle_unreadable", "undo_not_set", "unsupported_target"],
-        example: "ouro-v2 undo-later \"cp agent.json.saved agent.json && ouro-v2 restart\" --what \"a new model\"",
+        example: "ouro-v2 undo-later \"cp state/agent.json.saved agent.json\" --what \"a new model\"",
     },
     Command {
         name: "undo-later keep",
@@ -3074,6 +3074,7 @@ fn after(sentence: &str) -> String {
 
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
+    undo::stays_down(root);
     let agent = &daemon.bundle().agent.name;
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
     // First, because launchd starts a daemon that only stops again within seconds.

@@ -1990,15 +1990,16 @@ fn the_undo_runs_with_the_daemon_dead() {
     assert!(up.contains("\"ok\":true"), "{up}");
     let before = ouro_daemon::read_descriptor(&root).unwrap();
 
-    std::fs::copy(root.join("agent.json"), root.join("saved.json")).unwrap();
+    let saved = root.join("state/agent.json.saved");
+    std::fs::copy(root.join("agent.json"), saved).unwrap();
     let set = ouro(&[
         "undo-later",
-        "cp saved.json agent.json",
+        "cp state/agent.json.saved agent.json",
         "--what",
         "a new setting",
     ]);
     assert!(set.starts_with("Undo 1 is set."), "{set}");
-    assert!(!set.contains("won't start it again"), "{set}");
+    assert!(!set.contains("won't start or restart"), "{set}");
     assert_eq!(ouro(&["mind"]), "", "it isn't due yet");
     write(&root, "agent.json", "{\"name\":");
     let pid = before.pid.to_string();
