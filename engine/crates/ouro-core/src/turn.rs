@@ -510,8 +510,11 @@ pub fn is_os_pid_alive(pid: u32) -> bool {
     }
 }
 
-fn active_claims() -> &'static Mutex<HashMap<String, usize>> {
-    static CLAIMS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+/// The claims turns in this process hold: how many times over, and the turn that holds each.
+type ActiveClaims = Mutex<HashMap<String, (usize, CancelToken)>>;
+
+fn active_claims() -> &'static ActiveClaims {
+    static CLAIMS: OnceLock<ActiveClaims> = OnceLock::new();
     CLAIMS.get_or_init(Mutex::default)
 }
 
@@ -521,15 +524,14 @@ fn next_claim_id(rng: &dyn Rng) -> String {
     format!("claim-{seq}-{}", random_hex(rng, 8))
 }
 
+/// A turn left behind for dead may never return to let go of its claim, so it holds none.
 fn is_claim_active_in_process(claim_id: &str) -> bool {
     !claim_id.is_empty()
         && active_claims()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(claim_id)
-            .copied()
-            .unwrap_or(0)
-            > 0
+            .is_some_and(|(_, turn)| !turn.is_abandoned())
 }
 
 struct ActiveClaimGuard {
@@ -537,11 +539,12 @@ struct ActiveClaimGuard {
 }
 
 impl ActiveClaimGuard {
-    fn enter(claim_id: String) -> Self {
+    fn enter(claim_id: String, turn: &CancelToken) -> Self {
         let mut claims = active_claims()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *claims.entry(claim_id.clone()).or_insert(0) += 1;
+        let held = claims.entry(claim_id.clone());
+        held.or_insert_with(|| (0, turn.clone())).0 += 1;
         Self { claim_id }
     }
 }
@@ -551,7 +554,7 @@ impl Drop for ActiveClaimGuard {
         let mut claims = active_claims()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = claims.get_mut(&self.claim_id) {
+        if let Some((count, _)) = claims.get_mut(&self.claim_id) {
             if *count <= 1 {
                 claims.remove(&self.claim_id);
             } else {
@@ -1482,7 +1485,7 @@ pub fn resume_turn_durable_with_liveness(
             let claim_id = next_claim_id(deps.rng);
             let lease_ms = cfg.execution_lease_ms.max(100);
             let lease_expires_at_ms = deps.clock.now_ms().saturating_add(lease_ms);
-            let executing_guard = ActiveClaimGuard::enter(claim_id.clone());
+            let executing_guard = ActiveClaimGuard::enter(claim_id.clone(), deps.cancel);
             let executing_stage = ApprovalStage::executing(
                 answer.approved,
                 owner_pid,
@@ -2842,6 +2845,10 @@ fn with_checkpoint_heartbeat<T>(
                 if stopped || lost_ref.load(Ordering::Acquire) {
                     break;
                 }
+                if cancel_ref.is_abandoned() {
+                    mark_lost();
+                    break;
+                }
                 let mut state = gen_ref.lock().unwrap_or_else(PoisonError::into_inner);
                 if *lock.lock().unwrap_or_else(PoisonError::into_inner) {
                     break;
@@ -3094,6 +3101,10 @@ fn with_dual_checkpoint_heartbeat<T>(
                     *guard
                 };
                 if stopped || lost_ref.load(Ordering::Acquire) {
+                    break;
+                }
+                if cancel_ref.is_abandoned() {
+                    mark_lost();
                     break;
                 }
                 let mut state = gen_ref.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3573,7 +3584,7 @@ fn reserve_expiring_ownership(
     let claim_id = next_claim_id(deps.rng);
     let lease_ms = cfg.execution_lease_ms.max(100);
     let lease_expires_at_ms = now_ms.saturating_add(lease_ms);
-    let claim_guard = ActiveClaimGuard::enter(claim_id.clone());
+    let claim_guard = ActiveClaimGuard::enter(claim_id.clone(), deps.cancel);
     let next_stage = ApprovalStage::Expiring {
         owner_pid,
         owner_host,
@@ -3694,7 +3705,7 @@ fn reserve_executed_ownership(
     let claim_id = next_claim_id(deps.rng);
     let lease_ms = cfg.execution_lease_ms.max(100);
     let lease_expires_at_ms = now_ms.saturating_add(lease_ms);
-    let claim_guard = ActiveClaimGuard::enter(claim_id.clone());
+    let claim_guard = ActiveClaimGuard::enter(claim_id.clone(), deps.cancel);
     let next_stage = ApprovalStage::executed(
         approved,
         results,
@@ -4692,7 +4703,7 @@ fn execute_live_successor_pair_recovery(
     // (`Pending` with recoverable `pending_hold: Some(owner)`) in ONE `compare_and_swap_many`
     // transaction so neither a competing approval of B (even reading B's fresh generation!) nor
     // a concurrent expired-successor recovery can mutate or execute B until A atomically retires.
-    let claim_guard = ActiveClaimGuard::enter(claim_id.clone());
+    let claim_guard = ActiveClaimGuard::enter(claim_id.clone(), deps.cancel);
     let mut next_pred = predecessor.clone();
     next_pred.stage = next_stage.clone();
     next_pred.pending_hold = None;
@@ -5043,7 +5054,7 @@ fn reserve_dual_expiring_ownership(
     let claim_id = next_claim_id(deps.rng);
     let lease_ms = cfg.execution_lease_ms.max(100);
     let lease_expires_at_ms = now_ms.saturating_add(lease_ms);
-    let claim_guard = ActiveClaimGuard::enter(claim_id.clone());
+    let claim_guard = ActiveClaimGuard::enter(claim_id.clone(), deps.cancel);
     let next_succ_stage = ApprovalStage::expiring_successor(
         owner_pid,
         owner_host.clone(),
