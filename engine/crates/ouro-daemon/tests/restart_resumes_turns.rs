@@ -763,9 +763,13 @@ fn a_chat_turn_that_goes_on_counts_the_wait_from_the_message_not_answered_yet() 
 /// The friends server of a test's bundle: keeps the events it is told of in a file beside it.
 struct Listener;
 
+/// The first friends that counts what is owed by what it was told.
+const TAKES_LATE: &str = "@ouro.bot/friends@0.1.0-alpha.62";
+
 impl ServerBackend for Listener {
     fn server_info(&self) -> (String, String) {
-        ("friends".into(), "1.0.0".into())
+        // As every alpha does.
+        ("friends-mcp-server".into(), "0.1.0".into())
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
@@ -775,8 +779,8 @@ impl ServerBackend for Listener {
 
     fn call_tool(&self, name: &str, args: Value, _: &CallContext) -> ToolCallResult {
         if name == "perceive" {
-            // As friends counts it: what people said since the agent last did, in order of time.
-            // An event without one has the time it was heard.
+            // As friends counts it: what people said since the agent last did. Up to alpha.61 that
+            // goes by time, or when it was heard for an event without one; then by what was told.
             let heard = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
             let events = heard
                 .lines()
@@ -786,7 +790,10 @@ impl ServerBackend for Listener {
                 let at = event["at"].as_str().or(event["heard"].as_str());
                 at.unwrap().to_string()
             };
-            events.sort_by_key(time);
+            let started = std::fs::read_to_string("version").unwrap_or_default();
+            if started.trim() != TAKES_LATE {
+                events.sort_by_key(time);
+            }
             let mut owed = Vec::new();
             for event in events {
                 match event["from"].as_str() {
@@ -847,6 +854,28 @@ fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> {
         });
         heard.collect()
     }
+}
+
+/// [`listened`], its friends server started as npm's `version` of it.
+#[cfg(unix)]
+fn listened_on(root: &Path, version: &str) -> impl Fn() -> Vec<(String, String, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    let heard = listened(root);
+    let path = root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let friends = &mut agent["mcpServers"]["friends"];
+    let mut serve = format!("exec {}", friends["command"]);
+    for arg in friends["args"].as_array().unwrap() {
+        serve += &format!(" {arg}");
+    }
+    let npx = root.join("npx");
+    let script = format!("#!/bin/sh\necho \"$2\" > version\n{serve}\n");
+    std::fs::write(&npx, script).unwrap();
+    std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    *friends = json!({"command": "npx", "env": {"PATH": format!("{}:/usr/bin:/bin", root.display())},
+        "args": ["-y", format!("@ouro.bot/friends@{version}"), "--dir", "friends"]});
+    std::fs::write(&path, agent.to_string()).unwrap();
+    heard
 }
 
 /// friends heard only the message a chat turn opened with, and none that joined it while it ran
@@ -1063,13 +1092,26 @@ fn say_in_club(sense: &SenseClient, id: &str, from: &str, text: &str, sent_at: u
 }
 
 /// friends heard that a turn wrote, but not what or when (ouroboros#3603). What Jo wrote between
-/// two of its messages waits for a turn of its own, and is still owed an answer then.
+/// two of its messages waits for a turn of its own, and is still owed an answer then. friends
+/// before alpha.62 would take it for answered if it were told when Jo wrote it.
 #[test]
+#[cfg(unix)]
 fn friends_hears_the_words_and_times_of_two_messages_around_another_persons() {
+    for (version, jo_at) in [
+        ("0.1.0-alpha.61", ""),
+        ("0.1.0-alpha.62", "2026-12-24T12:02:00.000Z"),
+        ("latest", ""),
+    ] {
+        two_messages_around_another_persons(version, jo_at);
+    }
+}
+
+#[cfg(unix)]
+fn two_messages_around_another_persons(version: &str, jo_at: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = chat_bundle(dir.path());
     befriend_jo(&root);
-    let heard = listened(&root);
+    let heard = listened_on(&root, version);
     let steps = vec![
         vec![sends("club", ANSWER)],
         vec![sends("club", "the red one too")],
@@ -1099,9 +1141,10 @@ fn friends_hears_the_words_and_times_of_two_messages_around_another_persons() {
 
     let [sam, one] = first;
     let two = event("agent", "the red one too", "12:05:00.000");
-    let jo = ["jo", UNREAD, ""].map(str::to_string);
-    assert_eq!(kept(&root)[..4], [sam, one, two, jo]);
-    assert_eq!(model.owed.lock().unwrap().last().unwrap(), "\"m2\"");
+    let jo = ["jo", UNREAD, jo_at].map(str::to_string);
+    assert_eq!(kept(&root)[..4], [sam, one, two, jo], "{version}");
+    let owed = model.owed.lock().unwrap().last().unwrap().clone();
+    assert_eq!(owed, "\"m2\"", "{version}");
     sense.shutdown();
     host.shutdown();
 }

@@ -5623,14 +5623,23 @@ impl Daemon {
         else {
             return;
         };
-        // Asked once, so of all it ever sent there: a message told later may be older.
-        let last_word = self.last_words.in_room(&room, || {
-            let chat = &req.reply_to.as_ref()?.conversation_id;
-            self.arc_store().ok()?.last_sent(chat, 0).ok()?
+        let running = (self.mcp_tools).running_version(
+            friends_living::FRIENDS_SERVER,
+            friends_living::FRIENDS_PACKAGE,
+        );
+        let last_word = (!friends_living::takes_late(running.as_ref())).then(|| {
+            // Asked once, so of all it ever sent there: a message told later may be older.
+            self.last_words.in_room(&room, || {
+                let chat = &req.reply_to.as_ref()?.conversation_id;
+                self.arc_store().ok()?.last_sent(chat, 0).ok()?
+            })
         });
         let now_ms = self.clock.now_ms();
         self.observe(friends_living::inbound_observation(
-            req, said, &last_word, now_ms,
+            req,
+            said,
+            last_word.as_deref(),
+            now_ms,
         ));
     }
 

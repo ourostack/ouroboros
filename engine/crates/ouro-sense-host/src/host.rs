@@ -281,7 +281,9 @@ impl Job {
         let lines: Vec<String> = words.chain(self.file_notes()).collect();
         let text = lines.join("\n").trim().to_string();
         (!text.is_empty()).then(|| Said {
-            message_id: (self.params.transport_meta.get("message_id")).and_then(id_text),
+            message_id: (self.params.transport_meta.get("message_id"))
+                .and_then(id_text)
+                .or_else(|| Some(self.key.clone())),
             text,
             at_ms: Some(self.params.sent_at).filter(|at| *at > 0),
         })
@@ -341,7 +343,7 @@ struct Turn {
 /// One message a turn was given or wrote, in its sender's own words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
-    /// Its platform id, when its sense gives one.
+    /// Its platform id. One a turn was given goes by its key when its sense gives none.
     pub message_id: Option<String>,
     pub text: String,
     /// When it was sent, or for one a turn wrote, delivered.
