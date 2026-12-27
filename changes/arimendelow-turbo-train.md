@@ -1,0 +1,1 @@
+When a Teams or A2A message reaches two copies of an agent, a copy that sees the other's answer in their shared notes stays quiet. If the note is missing, unreadable or late, both may still reply rather than leave the message unanswered.

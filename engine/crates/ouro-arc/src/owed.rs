@@ -14,6 +14,7 @@
 //! This is the one definition the sense host's replay, its recovery brief and the owner's turn
 //! context all read.
 
+use crate::backoff::set_flag;
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
@@ -100,8 +101,8 @@ impl OwedChat {
     }
 }
 
-/// Every turn received since `?1`, with what decides whether it is owed or answers what is.
-const OWED_SQL: &str = "\
+/// Both owed messages and copies' notes need the delivery of the turn the message joined.
+pub(crate) const TURNS_WITH_ANSWERER: &str = "\
 WITH turns AS (
   -- The flag is sought by its name (see `joined_flag`): a join would walk every one for each turn.
   SELECT t.*, CASE WHEN t.attempts = 0 THEN coalesce(
@@ -110,7 +111,12 @@ WITH turns AS (
        AND f.name < 'joined:' || t.inbound_key || char(11)),
       t.inbound_key) ELSE t.inbound_key END AS answerer
   FROM turn_attempts t
-),
+)";
+
+/// Every turn received since `?1`, with what decides whether it is owed or answers what is.
+fn owed_sql() -> String {
+    format!(
+        "{TURNS_WITH_ANSWERER},
 chat AS (
   SELECT i.seq, i.idempotency_key AS k, i.transport AS tr,
          json_extract(i.payload, '$.params.conversation_id') AS conv,
@@ -145,10 +151,10 @@ chat AS (
 ),
 answered AS (
   SELECT tr, conv, max(seq) AS s FROM chat
-  WHERE settled OR (NOT lost AND (replied
-     OR (status = 'completed' AND last_error IS NULL AND attempts > 0
-         AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
-         AND (words OR substr(k, 1, 5) = 'owed:'))))
+  WHERE (NOT lost AND replied)
+     OR ((settled OR (NOT lost AND status = 'completed' AND last_error IS NULL AND attempts > 0
+                      AND (words OR substr(k, 1, 5) = 'owed:')))
+         AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1))
   GROUP BY tr, conv
 )
 SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END, c.machine_id
@@ -158,7 +164,9 @@ WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
   AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
   AND NOT c.settled AND (c.lost OR NOT c.replied)
   AND c.seq > coalesce(a.s, 0)
-ORDER BY c.seq";
+ORDER BY c.seq"
+    )
+}
 
 impl ArcStore {
     /// The chats with owed messages among turns received since `since_ms`, in the order their
@@ -178,7 +186,7 @@ impl ArcStore {
         let since = to_i64(since_ms, "since_ms")?;
         let elsewhere = self.elsewhere();
         self.read_transaction(|tx| {
-            let mut stmt = tx.conn().prepare(OWED_SQL)?;
+            let mut stmt = tx.conn().prepare(&owed_sql())?;
             let rows = stmt
                 .query_map(params![since, REPLY_UNCONFIRMED], |r| {
                     Ok((
@@ -301,6 +309,15 @@ impl ArcStore {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
     }
 
+    /// A peer settled this message, including a failed attempt here. Unlike a reply
+    /// written here, it didn't see and can't settle this chat's earlier owed messages.
+    pub fn mark_answered_elsewhere(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            set_flag(tx, &settled_flag(inbound_key), true, now_ms)?;
+            set_flag(tx, &format!("unanswered:{inbound_key}"), true, now_ms)
+        })
+    }
+
     /// Marks the failed turn `inbound_key` as settled by its recovery turn's answer.
     pub fn settle_owed(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
         self.set_flag(&settled_flag(inbound_key), true, now_ms)
@@ -366,7 +383,7 @@ mod tests {
             store.set_flag(&flag, true, 1_000).unwrap();
         }
         let conn = store.lock_conn();
-        let mut stmt = conn.prepare(OWED_SQL).unwrap();
+        let mut stmt = conn.prepare(&owed_sql()).unwrap();
         let mut rows = stmt.query(params![0, REPLY_UNCONFIRMED]).unwrap();
         assert!(rows.next().unwrap().is_none(), "nothing failed");
         drop(rows);

@@ -52,7 +52,7 @@ pub const HANDED_BACK: [&str; 2] = [
 pub const BRIEF: &str = "[You are answering beside yourself.";
 
 /// Starts the journal key of a message a side turn took, followed by the message's own.
-const BACK: &str = "back:";
+pub(super) const BACK: &str = "back:";
 
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
@@ -321,6 +321,9 @@ impl Host {
                 conv.unheard.held_ms = now;
             }
             conv.unheard.due().filter(|due| *due <= now)?;
+            conv.unheard
+                .waiting
+                .retain(|(_, job)| !self.answered_retry(job));
             let (came, job) = conv.unheard.waiting.first()?;
             Some((*came, job.params.clone()))
         });
@@ -388,7 +391,9 @@ impl Host {
             _ => return "failed",
         };
         // The busy turn had these too, and has spoken: a second answer would only repeat it.
-        if !errand.takes() && self.reached(p, began).is_some() {
+        if (!errand.takes() && self.reached(p, began).is_some())
+            || errand.jobs.iter().all(|job| self.answered_retry(job))
+        {
             return "overtaken";
         }
         let handed = Handed {
