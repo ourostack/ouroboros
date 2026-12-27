@@ -1326,6 +1326,47 @@ fn busy_review_queued_reminder_does_not_book_a_second_send() {
 }
 
 #[test]
+fn downgrade_notice_is_private_and_cannot_send_the_message_it_quotes() {
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Busy::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let key = "synthetic-downgrade";
+    host.send_peer_message(PEER, None, "private synthetic text", key, None)
+        .unwrap();
+    host.store()
+        .quarantine_side_effect(key, world.daemon.clock().now_ms())
+        .unwrap();
+    host.sweep_stuck_outbound();
+    let scheduler = BackgroundScheduler::new(
+        world.daemon.clone(),
+        world.model.clone(),
+        SchedulerConfig::default(),
+    );
+    let report = scheduler.tick();
+    assert_eq!(report.tasks_ran.len(), 1, "{report:?}");
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    plugin.shutdown();
+    host.shutdown();
+    let requests = world.model.requests.lock().unwrap();
+    let notice = requests
+        .iter()
+        .find(|req| {
+            req.messages
+                .iter()
+                .any(|m| m.text().contains("private synthetic text"))
+        })
+        .unwrap();
+    assert!(
+        notice.tools.iter().all(|t| t.name == "rest"),
+        "a notice must have no outbound tools"
+    );
+    assert_eq!(peer.0.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn busy_peer_control_api_returns_the_same_wait_not_a_delivery() {
     let world = World::new();
     let host = world.daemon.sense_host().unwrap();

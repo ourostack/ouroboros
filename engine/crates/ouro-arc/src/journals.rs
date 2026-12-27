@@ -278,6 +278,58 @@ pub struct PeerWait {
 
 const PEER_WAITS: &str = "busy_peer_sends";
 
+impl PeerWait {
+    /// Existing schedulers give `refusal-` notices a clean context and only `rest`.
+    /// A quoted message must never give this wake a way to send itself.
+    pub fn notice_id(digest: &str) -> String {
+        format!("refusal-peer-{digest}")
+    }
+}
+
+// Only a still-unclaimed fallback belongs to the retry loop. Once a scheduler has
+// taken it, even an older scheduler, never re-arm it or overwrite its result.
+fn pending_peer_notice(record: &crate::Record, digest: &str) -> bool {
+    record.body["peer_wait"] == digest
+        && record.body["status"] == "active"
+        && record.body["enabled"] == true
+        && record.body["claim_token"].is_null()
+        && record.body["last_run_ms"].is_null()
+}
+
+fn reserve_peer_notice(tx: &Tx<'_>, wait: &PeerWait, notice: &crate::ScheduledTask) -> Result<()> {
+    let id = PeerWait::notice_id(&wait.digest);
+    if notice.id != id
+        || notice.next_run_ms != Some(wait.until_ms)
+        || !notice.one_shot
+        || notice.target_sense.is_some()
+        || notice.target_conversation_id.is_some()
+        || notice.machine_id != wait.machine
+        || notice.trust.as_deref() != Some("friend")
+    {
+        return Err(ArcError::Invalid {
+            what: "peer notice",
+            detail: "expected a private check at the original deadline".into(),
+        });
+    }
+    match tx.get_record(crate::KIND_SCHEDULED_TASKS, &id)? {
+        None => {
+            let mut body = serde_json::to_value(notice)?;
+            body["peer_wait"] = json!(wait.digest);
+            tx.put_record(crate::KIND_SCHEDULED_TASKS, &id, &body)?;
+        }
+        Some(record)
+            if pending_peer_notice(&record, &wait.digest)
+                && record.body["next_run_ms"] == wait.until_ms => {}
+        Some(_) => {
+            return Err(ArcError::Invalid {
+                what: "peer notice",
+                detail: "the private check is no longer available".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl SideEffectRecord {
     pub fn is_peer_send(&self) -> bool {
         self.action == "sense.outbound" && !self.supports_idempotency && self.can_reconcile
@@ -1509,7 +1561,12 @@ impl ArcStore {
 
     /// Old readers see an unresolved, non-replayable send, never a cleared key that a
     /// takeover could send a second way. Only this attempt's explicit refusal can arm it.
-    pub fn wait_for_peer(&self, wait: &PeerWait, now: u64) -> Result<()> {
+    pub fn wait_for_peer(
+        &self,
+        wait: &PeerWait,
+        notice: &crate::ScheduledTask,
+        now: u64,
+    ) -> Result<()> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, &wait.key)?;
             if !rec.is_peer_send()
@@ -1524,6 +1581,9 @@ impl ArcStore {
                     "peer refusal is not for this attempt",
                 ));
             }
+            // A downgraded daemon understands a scheduled one-shot even though its
+            // connected sweep may quarantine the send and never look at peer waits.
+            reserve_peer_notice(tx, wait, notice)?;
             tx.put_record(PEER_WAITS, &wait.digest, &serde_json::to_value(wait)?)?;
             flight(tx, now, "side_effect.peer_busy", &rec)
         })
@@ -1542,6 +1602,21 @@ impl ArcStore {
             .collect()
     }
 
+    /// A different reader may have retired the attempt, not the grant. A matching
+    /// grant then owns only the notice; it never authorizes another write.
+    pub fn interrupted_peer_waits(&self) -> Result<Vec<PeerWait>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT w.body FROM arc_records w JOIN side_effect_journal j \
+                 ON j.idempotency_key = json_extract(w.body, '$.key') \
+                 WHERE w.kind = ?1 AND j.digest = w.id AND j.status IN ('unknown', 'cleared')",
+            )?;
+            stmt.query_map([PEER_WAITS], |row| row.get::<_, String>(0))?
+                .map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect()
+        })
+    }
+
     /// Consume the refusal and advance the attempt *before* writing. A crash from here
     /// until another refusal or a receipt is ambiguous, not permission to retry.
     pub fn claim_peer_retry(
@@ -1557,8 +1632,13 @@ impl ArcStore {
             let rec = require_side_effect(tx, &wait.key)?;
             // Acquiring the SQLite writer can itself outlast the retry window.
             let now = clock.now_ms();
+            let notice = tx.get_record(
+                crate::KIND_SCHEDULED_TASKS,
+                &PeerWait::notice_id(&wait.digest),
+            )?;
             if now < wait.due_ms
                 || now >= wait.until_ms
+                || notice.is_some_and(|r| !pending_peer_notice(&r, &wait.digest))
                 || flag_in(tx, "paused")?
                 || flag_in(tx, "paused:a2a")?
                 || remembered(tx)? != wait.machine
@@ -1598,32 +1678,56 @@ impl ArcStore {
         self.transaction(|tx| {
             let key = &rec.idempotency_key;
             if !rec.is_peer_send()
-                || rec.status != SideEffectStatus::Attempted
+                || rec.receipt.is_some()
+                || notice.id != PeerWait::notice_id(&rec.digest)
                 || require_side_effect(tx, key)? != *rec
             {
                 return Ok(false);
             }
+            let interrupted = matches!(
+                rec.status,
+                SideEffectStatus::Unknown | SideEffectStatus::Cleared
+            );
             let event = if let Some(proof) = tx.get_record(PEER_WAITS, &rec.digest)? {
                 let wait: PeerWait = serde_json::from_value(proof.body)?;
                 if wait.key != *key
                     || wait.attempt != rec.attempts
-                    || now < wait.until_ms
+                    || wait.digest != rec.digest
+                    || (!interrupted && now < wait.until_ms)
                     || wait.machine != remembered(tx)?
                 {
                     return Ok(false);
                 }
                 tx.delete_record(PEER_WAITS, &rec.digest, proof.generation)?;
-                set_flag(tx, &format!("refused:{key}"), true, now)?;
-                "side_effect.peer_expired"
+                if interrupted {
+                    "side_effect.peer_wait_interrupted"
+                } else {
+                    set_flag(tx, &format!("refused:{key}"), true, now)?;
+                    "side_effect.peer_expired"
+                }
+            } else if interrupted {
+                return Ok(false);
             } else {
                 "side_effect.unknown"
             };
-            set_side_effect(tx, key, SideEffectStatus::Unknown, None, now)?;
-            tx.put_record(
-                crate::KIND_SCHEDULED_TASKS,
-                &notice.id,
-                &serde_json::to_value(notice)?,
-            )?;
+            if !interrupted {
+                set_side_effect(tx, key, SideEffectStatus::Unknown, None, now)?;
+            }
+            let kind = crate::KIND_SCHEDULED_TASKS;
+            match tx.get_record(kind, &notice.id)? {
+                Some(record) if pending_peer_notice(&record, &rec.digest) => {
+                    tx.cas_update(
+                        kind,
+                        &notice.id,
+                        record.generation,
+                        &serde_json::to_value(notice)?,
+                    )?;
+                }
+                Some(_) => {}
+                None => {
+                    tx.put_record(kind, &notice.id, &serde_json::to_value(notice)?)?;
+                }
+            }
             flight(tx, now, event, rec)?;
             Ok(true)
         })
@@ -1803,6 +1907,24 @@ impl ArcStore {
                 SideEffectStatus::Receipt => Ok(()),
                 SideEffectStatus::Attempted | SideEffectStatus::Unknown => {
                     set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
+                    if rec.is_peer_send()
+                        && let Some(mut check) = tx.get_record(
+                            crate::KIND_SCHEDULED_TASKS,
+                            &PeerWait::notice_id(&rec.digest),
+                        )?
+                        && pending_peer_notice(&check, &rec.digest)
+                    {
+                        check.body["enabled"] = json!(false);
+                        check.body["status"] = json!("cancelled");
+                        check.body["next_run_ms"] = Value::Null;
+                        check.body["prompt"] = json!("Peer delivery confirmed.");
+                        tx.cas_update(
+                            crate::KIND_SCHEDULED_TASKS,
+                            &check.id,
+                            check.generation,
+                            &check.body,
+                        )?;
+                    }
                     flight(
                         tx,
                         now_ms,

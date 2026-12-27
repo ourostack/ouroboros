@@ -595,7 +595,20 @@ fn busy_review_automatic_retries_leave_room_for_new_traffic_across_restart() {
         .list_side_effects(Some(SideEffectStatus::Unknown))
         .unwrap()
         .len();
-    let notices = rig.store.list_scheduled_tasks().unwrap().len();
+    let due_notices = || {
+        rig.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .into_iter()
+            .filter(|task| {
+                task.enabled
+                    && task
+                        .next_run_ms
+                        .is_some_and(|at| at <= ouro_core::Clock::now_ms(clock.as_ref()))
+            })
+            .count()
+    };
+    let notices = due_notices();
     assert_eq!(
         ambiguous, notices,
         "every interrupted retry needs a private notice"
@@ -614,7 +627,7 @@ fn busy_review_automatic_retries_leave_room_for_new_traffic_across_restart() {
         "not a whole window's retries at once"
     );
     assert_eq!(
-        rig.store.list_scheduled_tasks().unwrap().len(),
+        due_notices(),
         1,
         "an ambiguous retry needs a private notice"
     );
@@ -683,6 +696,84 @@ fn busy_review_sqlite_wait_cannot_authorize_a_late_dispatch() {
 }
 
 #[test]
+fn downgrade_quarantine_leaves_one_private_check_and_never_a_retry() {
+    use ouro_core::ManualClock;
+    for old_claims_first in [false, true] {
+        let clock = Arc::new(ManualClock::new(100_000));
+        let rig = rig_on(clock.clone(), echo_runner(), manual_peers);
+        let peer = Scripted::new(|_, n| if n == 1 { Err(peer_busy()) } else { Ok(()) });
+        let client = connect_as(&rig, "a2a", peer.clone());
+        let ouro_sense_host::host::PeerDelivery::Retrying { until_ms } = send_peer(&rig).unwrap()
+        else {
+            panic!("no retry was booked");
+        };
+        client.shutdown();
+        rig.host.shutdown();
+        let Rig { dir, .. } = rig;
+        // Synthetic old reader: it understands the old journal and one-shot task formats,
+        // not peer waits. Its connected sweep quarantines a non-idempotent interrupted send.
+        let old = ouro_arc::ArcStore::open_bundle(dir.path()).unwrap();
+        let recovery = old.recover_side_effects(180_000).unwrap();
+        assert_eq!(
+            recovery[0].decision,
+            ouro_arc::RecoveryDecision::NeedsReconcile
+        );
+        let row = old.get_side_effect("same-key").unwrap().unwrap();
+        assert!(!row.supports_idempotency);
+        old.quarantine_side_effect("same-key", 180_000).unwrap();
+        let claim = |arc: &ouro_arc::ArcStore, when| {
+            arc.claim_due_scheduled_task(when, "notice-claim", true, &[])
+                .unwrap()
+        };
+        assert!(claim(&old, until_ms - 1).is_none());
+        if old_claims_first {
+            let task = claim(&old, until_ms)
+                .expect("the old scheduler must be able to deliver the notice")
+                .task;
+            assert!(task.target_sense.is_none() && task.target_conversation_id.is_none());
+            assert_eq!(task.trust.as_deref(), Some("friend"));
+            assert!(
+                task.prompt.contains("private test words")
+                    && task.prompt.contains("may have arrived")
+            );
+            old.complete_scheduled_task(&task.id, "notice-claim", "completed")
+                .unwrap();
+            // The legacy daily cleanup is not a refusal either.
+            old.clear_side_effect("same-key", until_ms + 1).unwrap();
+        }
+        drop(old);
+        clock.advance(until_ms);
+        let rig = rig_in(dir, echo_runner(), manual_peers, friends(), clock);
+        let client = connect_as(&rig, "a2a", peer.clone());
+        assert!(rig.host.wait_idle(T));
+        for _ in 0..2 {
+            rig.host.sweep_stuck_outbound();
+        }
+        let row = rig.store.get_side_effect("same-key").unwrap().unwrap();
+        assert_eq!(
+            row.status,
+            if old_claims_first {
+                SideEffectStatus::Cleared
+            } else {
+                SideEffectStatus::Unknown
+            }
+        );
+        assert_eq!(row.attempts, 1);
+        assert!(rig.store.peer_waits().unwrap().is_empty());
+        assert!(send_peer(&rig).is_err());
+        assert_eq!(peer.kinds().len(), 1);
+        assert_eq!(rig.store.list_scheduled_tasks().unwrap().len(), 1);
+        if !old_claims_first {
+            let task = claim(&rig.store, until_ms + 100_000).unwrap().task;
+            assert!(task.prompt.contains("may have arrived"));
+        }
+        assert!(claim(&rig.store, until_ms + 100_000).is_none());
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
+#[test]
 fn busy_peer_refuses_twice_then_gets_one_message_without_another_call() {
     let rig = rig_with(echo_runner(), peers);
     let peer = Scripted::new(|_, n| if n <= 2 { Err(peer_busy()) } else { Ok(()) });
@@ -708,7 +799,16 @@ fn busy_peer_refuses_twice_then_gets_one_message_without_another_call() {
         seen.iter()
             .all(|p| p.idempotency_key == "same-key" && p.text == "private test words")
     );
-    assert!(rig.store.list_scheduled_tasks().unwrap().is_empty());
+    let checks = rig.store.list_scheduled_tasks().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert!(!checks[0].enabled && checks[0].status == "cancelled");
+    assert!(!checks[0].prompt.contains("private test words"));
+    assert!(
+        rig.store
+            .claim_due_scheduled_task(i64::MAX as u64, "late", true, &[])
+            .unwrap()
+            .is_none()
+    );
     client.shutdown();
     rig.host.shutdown();
 }
@@ -749,7 +849,11 @@ fn busy_peer_reopens_one_wait_and_never_extends_its_deadline() {
         if expires {
             clock.advance(50);
             wait_for("one private expiry notice", || {
-                !rig.store.list_scheduled_tasks().unwrap().is_empty()
+                rig.store
+                    .list_scheduled_tasks()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.prompt.contains("not delivered"))
             });
             let tasks = rig.store.list_scheduled_tasks().unwrap();
             assert_eq!(tasks.len(), 1);
