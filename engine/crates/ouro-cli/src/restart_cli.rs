@@ -9,7 +9,7 @@ use crate::{
     ControlClient, ExecResult, Parsed, TOOL_NAME, failure, flag, live_client_for, next_step,
     read_descriptor,
 };
-use ouro_core::ouro_cli::agent_word;
+use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::Daemon;
 use ouro_daemon::heart::launchd::{self, Runner};
@@ -161,6 +161,11 @@ pub(crate) fn wait(limit: Duration, pause: Duration, mut done: impl FnMut() -> b
 pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     let bundle = daemon.bundle().root();
     let agent = daemon.bundle().agent.name.as_str();
+    if let Some(id) = flag(p, "sense") {
+        let selected = crate::shortest_name(bundle);
+        let check = format!("{TOOL_NAME} doctor {selected} --sense {}", shell_word(id));
+        return one_sense(agent, id, check, launchd::restart_sense(daemon, id));
+    }
     let here = Restart {
         run: &launchd::system,
         old: last_started(bundle),
@@ -181,6 +186,33 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
         Some(old) => here.replace(old),
         None => here.ask(),
     }
+}
+
+fn one_sense(agent: &str, id: &str, check: String, result: Result<String, String>) -> ExecResult {
+    if let Err(why) = result {
+        return reply(
+            failure("restart", "restart_failed", why, format!("run `{check}`")),
+            String::new(),
+        );
+    }
+    let summary = format!("Requested a restart of sense-{id} only for `{agent}`.");
+    let mut out = OutcomeBuilder::done("restart", &summary);
+    out.target = Some(AxRef {
+        kind: "sense".into(),
+        id: id.into(),
+        name: Some(agent.into()),
+    });
+    out.state = OutcomeState::Queued;
+    out.postcondition = Postcondition {
+        checked: false,
+        holds: None,
+        how: "launchd accepted the restart; reconnection has not been checked".into(),
+    };
+    out.next = vec![next_step(&check, "check that the sense reconnected")];
+    reply(
+        out,
+        format!("{summary} Check the connection with `{check}`."),
+    )
 }
 
 /// Starts a restart of `agent`'s daemon and senses and returns once launchd has it, without
@@ -642,6 +674,43 @@ mod tests {
             panic!("restart answers an outcome")
         };
         (outcome.state.as_str(), text.clone())
+    }
+
+    #[test]
+    fn one_sense_cannot_be_combined_with_replacing_the_daemon() {
+        let args = [
+            "restart",
+            "--sense",
+            "mail",
+            "--replacing",
+            "100",
+            "--agent",
+            "sample",
+        ];
+        let result = crate::run(&args.map(String::from), &mut std::io::empty());
+        assert_eq!(result.exit, crate::ax::EXIT_USAGE);
+        assert!(
+            result.stderr.contains("leave out `--replacing`"),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn one_sense_reports_the_request_not_a_daemon_restart_or_a_reconnection() {
+        let check = "ouro-v2 doctor --agent slugger --sense mail";
+        let one = |result| one_sense("slugger", "mail", check.into(), result);
+        let ExecResult::Outcome { outcome, text } = one(Ok("requested".into())) else {
+            panic!("expected a restart receipt")
+        };
+        assert_eq!(outcome.state.as_str(), "queued");
+        assert_eq!(outcome.target.as_ref().unwrap().id, "mail");
+        assert!(!outcome.postcondition.checked);
+        assert_eq!(outcome.next[0].command, check);
+        assert!(text.contains(check) && !text.contains("daemon"));
+        let refusal = one(Err("not loaded".into()));
+        let (state, text) = said(&refusal);
+        assert_eq!(state, "failed");
+        assert!(text.contains("not loaded") && text.contains(check));
     }
 
     #[test]

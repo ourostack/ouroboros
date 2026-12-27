@@ -11,6 +11,8 @@
 // launchd is macOS only; elsewhere the parsing and findings run only under test.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(any(test, target_os = "macos"))]
+use ouro_daemon::heart::launchd::printed_arguments;
 use ouro_daemon::heart::launchd::{self, V1_LABEL, label_for, runs_this_agent};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
@@ -24,19 +26,6 @@ pub(crate) struct Job {
     pub loaded: Option<Vec<String>>,
     /// `ProgramArguments` of the plist on disk; `None` when there is no readable file.
     pub on_disk: Option<Vec<String>>,
-}
-
-/// The program arguments in `launchctl print` output.
-pub(crate) fn printed_arguments(print: &str) -> Option<Vec<String>> {
-    let mut lines = print.lines().skip_while(|l| l.trim() != "arguments = {");
-    lines.next()?;
-    Some(
-        lines
-            .take_while(|l| l.trim() != "}")
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect(),
-    )
 }
 
 /// What `launchctl print` calls the way it runs a job, such as `daemon` or `interactive`.
@@ -177,16 +166,6 @@ pub(crate) fn merge(report: &mut Value, ran: bool, found: &[Diagnostic]) {
     if !ok {
         obj.insert("ok".into(), json!(false));
     }
-}
-
-/// Restarts the launchd job that runs `sense-<id>` for `bundle` and names it.
-pub(crate) fn restart_sense(bundle: &Path, id: &str) -> Result<String, String> {
-    let (_, service) = launchd::senses(&launchd::system, &launchd::agents_dir(), bundle)
-        .into_iter()
-        .find(|(sense, _)| sense == id)
-        .ok_or_else(|| format!("no launchd job runs sense-{id} for this bundle"))?;
-    service.reload(&launchd::system, std::time::Duration::from_secs(1))?;
-    Ok(format!("restarted its launchd job {}", service.label))
 }
 
 /// Reads this Mac's launchd jobs for `agent` and adds what is wrong to `report`.
@@ -377,12 +356,6 @@ mod tests {
             "{}",
             found.repair
         );
-    }
-
-    #[test]
-    fn a_sense_with_no_job_here_is_not_restarted() {
-        let e = restart_sense(Path::new("/no/such.ouro"), "teams").unwrap_err();
-        assert_eq!(e, "no launchd job runs sense-teams for this bundle");
     }
 
     #[test]

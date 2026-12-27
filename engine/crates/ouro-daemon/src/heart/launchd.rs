@@ -2,7 +2,8 @@
 //!
 //! A reload is always `bootout` then `bootstrap`, which reads the plist and the program afresh.
 //! `kickstart -k` keeps what launchd first loaded, and on a binary replaced since then it can
-//! leave the job refusing to start.
+//! leave the job refusing to start. Only a single-sense repair keeps the loaded definition:
+//! a failed start must not remove the job that the next attempt needs.
 //!
 //! A daemon cannot reload the job it runs in, because the `bootout` ends it first. So
 //! [`submit_restart`] hands the reload to a launchd job of its own. The daemon submits it
@@ -12,6 +13,10 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+
+mod sense;
+pub(crate) use sense::recover_silent;
+pub use sense::restart_sense;
 
 /// Tries at each launchd step: a `bootstrap` right after a `bootout` often fails once.
 pub const TRIES: u32 = 30;
@@ -42,6 +47,19 @@ pub fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
         .iter()
         .map(|v| v.as_str().map(str::to_string))
         .collect()
+}
+
+/// The program arguments in `launchctl print` output.
+pub fn printed_arguments(print: &str) -> Option<Vec<String>> {
+    let mut lines = print.lines().skip_while(|l| l.trim() != "arguments = {");
+    lines.next()?;
+    Some(
+        lines
+            .take_while(|l| l.trim() != "}")
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    )
 }
 
 /// Whether `args` run `ouro-v2` for the bundle at `bundle`.
@@ -184,17 +202,11 @@ pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String,
 
 /// [`senses`], loaded or not.
 pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
-    let socket = bundle.join("state/sense.sock");
     let sense = |plist: PathBuf| {
         let args = ["-convert", "json", "-o", "-", &plist.to_string_lossy()];
         let text = run("plutil", &args).ok()?;
         let args = plist_arguments(&text)?;
-        let id = Path::new(args.first()?)
-            .file_name()?
-            .to_str()?
-            .strip_prefix("sense-")?;
-        args.windows(2)
-            .find(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)?;
+        let id = sense_id(&args, bundle)?;
         let label = serde_json::from_str::<Value>(&text).ok()?["Label"]
             .as_str()?
             .to_string();
@@ -211,6 +223,16 @@ pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<
         .filter(|path| path.extension().is_some_and(|e| e == "plist"))
         .filter_map(sense)
         .collect()
+}
+
+fn sense_id<'a>(args: &'a [String], bundle: &Path) -> Option<&'a str> {
+    let socket = bundle.join("state/sense.sock");
+    args.windows(2)
+        .find(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)?;
+    Path::new(args.first()?)
+        .file_name()?
+        .to_str()?
+        .strip_prefix("sense-")
 }
 
 /// The daemons running on `bundle`, whoever started them, by pid with their command lines: the
