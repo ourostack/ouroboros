@@ -466,6 +466,41 @@ fn real_host_starts_only_everyday_programs_for_a_guest() {
     assert_eq!(out.stdout, "a\n1\nho\n42\n", "{out:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn real_host_reads_only_the_devices_it_names() {
+    use std::io::{Read, Write};
+    // SAFETY: opens a new terminal pair, owned by the file below.
+    #[allow(unsafe_code)]
+    let mut near = unsafe {
+        use std::os::fd::FromRawFd;
+        let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(fd >= 0 && libc::grantpt(fd) == 0 && libc::unlockpt(fd) == 0);
+        std::fs::File::from_raw_fd(fd)
+    };
+    // SAFETY: `ptsname` returns a C string that lasts until its next call.
+    #[allow(unsafe_code)]
+    let device = unsafe {
+        use std::os::fd::AsRawFd;
+        std::ffi::CStr::from_ptr(libc::ptsname(near.as_raw_fd()))
+            .to_str()
+            .unwrap()
+            .to_string()
+    };
+    let work = tempfile::tempdir().unwrap();
+    let mut far = std::fs::File::open(&device).unwrap();
+    near.write_all(b"marmalade\n").unwrap();
+    let spec = SandboxSpec::locked_down("devices").writes(work.path());
+    let read = format!("dd if={device} bs=64 count=1; head -c 4 /dev/zero | wc -c");
+    let Some(sb) = real(&spec) else { return };
+    let out = run(&sb, &spec, work.path(), &["sh", "-c", &read]);
+    assert_eq!(out.stdout.trim(), "4", "{out:?}");
+    // It was there to be read.
+    let mut typed = [0; 9];
+    far.read_exact(&mut typed).unwrap();
+    assert_eq!(&typed, b"marmalade");
+}
+
 #[test]
 fn devices_are_named_one_by_one_and_the_everyday_ones_work() {
     assert!(!system_read_paths().contains(&PathBuf::from("/dev")));
