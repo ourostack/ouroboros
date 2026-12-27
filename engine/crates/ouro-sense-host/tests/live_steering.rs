@@ -1246,7 +1246,10 @@ fn files_join_the_running_turn_with_their_content_and_the_text_after_them() {
 
 /// Hears "call me back", once the test puts it online. Until then setting it up fails.
 #[derive(Debug, Default)]
-struct NewEar(AtomicBool);
+struct NewEar {
+    online: AtomicBool,
+    tried: AtomicBool,
+}
 
 impl ouro_sense_host::transcribe::Transcriber for NewEar {
     fn transcribe(&self, _: &std::path::Path) -> Result<String, String> {
@@ -1255,10 +1258,11 @@ impl ouro_sense_host::transcribe::Transcriber for NewEar {
     }
 
     fn ready(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.online.load(Ordering::SeqCst)
     }
 
     fn set_up(&self) -> Result<(), String> {
+        self.tried.store(true, Ordering::SeqCst);
         self.ready().then_some(()).ok_or("no network".into())
     }
 }
@@ -1280,14 +1284,21 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     });
     let (client, _rec) = connected(&rig, text_caps());
     rig.host.get_ready_for_files();
-    wait_for("the first try to fail", || {
-        !host_events(&rig, "files_not_ready").is_empty()
-    });
+    client.send_inbound(&dm("hello", "hello")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(
+        !ear.tried.load(Ordering::SeqCst),
+        "text needs no speech model"
+    );
+    texts.lock().unwrap().clear();
 
     // Neither the voice note nor what is sent after it waits.
     let mut v1 = voice_note(&rig, "v1");
     v1.transport_meta = json!({"message_guid": "guid-v1"});
     client.send_inbound(&v1).unwrap();
+    wait_for("the first try to fail", || {
+        !host_events(&rig, "files_not_ready").is_empty()
+    });
     wait_for("the voice note's turn", || texts.lock().unwrap().len() == 1);
     assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("t1", "you there?")).unwrap();
@@ -1296,12 +1307,12 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     let first = texts.lock().unwrap()[0].clone();
     assert!(first.contains("v1.m4a"), "{first}");
     assert!(
-        first.contains("open it (no network; trying again); what is in it will follow by itself]"),
+        first.contains("open it; what is in it will follow by itself]"),
         "{first}"
     );
 
     // However many tries it takes, the transcript comes once.
-    ear.0.store(true, Ordering::SeqCst);
+    ear.online.store(true, Ordering::SeqCst);
     wait_for("the transcript's turn", || texts.lock().unwrap().len() == 3);
     assert!(rig.host.wait_idle(T));
     let late = texts.lock().unwrap()[2].clone();

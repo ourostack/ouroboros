@@ -273,6 +273,21 @@ fn download(file: &Path) -> Download {
 }
 
 #[test]
+fn reading_a_saved_voice_note_can_be_the_first_use_of_the_model() {
+    let rig = Rig::new();
+    let d = rig.dir.path();
+    script(d, "ffmpeg", CONVERT);
+    script(d, "whisper-cli", r#"cat "$2""#);
+    std::fs::write(d.join("source"), "first note").unwrap();
+    let mut ear = Whisper::new(vec![d.join("models")]);
+    ear.tools.dirs = vec![d.into()];
+    ear.model = download(&d.join("source"));
+    assert!(!ear.ready());
+    assert!(!d.join("models").exists());
+    assert_eq!(ear.transcribe(&rig.audio).unwrap(), "first note");
+}
+
+#[test]
 fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     let (rig, server) = (Rig::new(), tempfile::tempdir().unwrap());
     let bin = rig.dir.path().join("bin");
