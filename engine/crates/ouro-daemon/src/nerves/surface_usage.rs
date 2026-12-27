@@ -11,11 +11,13 @@
 //! never recovered is abandoned (failures opened minus recoveries).
 
 use ouro_arc::{ArcStore, day_from_ms};
-use ouro_core::telemetry::{MemorySink, TelemetryEvent, TelemetrySink};
+use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Write;
+use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 const PREFIX: &str = "use:";
 /// Days of usage the ledger keeps; older day buckets are deleted as new days arrive.
@@ -247,55 +249,159 @@ pub fn ledger_since(store: &ArcStore) -> ouro_arc::Result<Option<String>> {
         .and_then(|(name, _)| name[PREFIX.len()..].split(':').next().map(str::to_string)))
 }
 
-/// The daemon's telemetry sink: keeps every event in memory, as before, and records each
-/// surface use in the ledger once the arc store is open ([`LedgerSink::attach`]).
-///
-/// It reads two events: the turn loop's `tool_call` (`tool`, `is_error`, `session_id`) and
-/// `surface_use` (`kind`, `surface`, `ok`, `session_id`, optional `bytes`), which every
-/// other door emits.
+// 256 events: Copilot 2026-12-27, a few hundred for turn reports and startup diagnostics; guess.
+const RECENT_EVENTS: usize = 256;
+
+fn remember(queue: &mut VecDeque<TelemetryEvent>, event: TelemetryEvent) {
+    if queue.len() == RECENT_EVENTS {
+        queue.pop_front();
+    }
+    queue.push_back(event);
+}
+
+fn label<'a>(s: &'a str, redactor: &SecretRedactor) -> &'a str {
+    // 64 bytes: Copilot 2026-12-27, match ouro-eval's telemetry signature bound; derived.
+    if (1..=64).contains(&s.len())
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-' | b':')
+        })
+        && !redactor.contains_secret(s)
+    {
+        s
+    } else {
+        "unknown"
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    recent: VecDeque<TelemetryEvent>,
+    // Only diagnostics wait for the store. Debug traffic cannot displace startup warnings.
+    pending: VecDeque<TelemetryEvent>,
+    #[cfg(feature = "test-telemetry")]
+    probe: Option<VecDeque<TelemetryEvent>>,
+}
+
+/// The daemon keeps recent event names for turn reports. Only warnings, errors and
+/// engine turn boundaries go to the database, separately from the usage counters.
 #[derive(Default)]
 pub struct LedgerSink {
-    memory: MemorySink,
+    capture: Mutex<Capture>,
     ledger: OnceLock<UsageLedger>,
+    write_error: Once,
+    redactor: Arc<SecretRedactor>,
 }
 
 impl LedgerSink {
+    pub(crate) fn new(redactor: Arc<SecretRedactor>) -> Self {
+        Self {
+            redactor,
+            capture: Mutex::default(),
+            ledger: OnceLock::new(),
+            write_error: Once::new(),
+        }
+    }
+
+    #[cfg(feature = "test-telemetry")]
+    pub(crate) fn capture_test_telemetry(&self) {
+        let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+        capture.probe = Some(VecDeque::new());
+    }
+
     pub fn attach(&self, ledger: UsageLedger) {
-        let _ = self.ledger.set(ledger);
+        let pending = {
+            let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.ledger.set(ledger).is_err() {
+                return;
+            }
+            std::mem::take(&mut capture.pending)
+        };
+        if let Some(ledger) = self.ledger.get() {
+            for event in pending {
+                self.record(&ledger.store, &event);
+            }
+        }
+    }
+
+    fn record(&self, store: &ArcStore, event: &TelemetryEvent) {
+        if let Err(error) = store.record_daemon_event(event) {
+            self.write_error.call_once(|| {
+                // Never send a diagnostic about the sink back through the sink.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "could not write daemon_events in state/ouro.db: {error}"
+                );
+            });
+        }
     }
 
     pub fn events(&self) -> Vec<TelemetryEvent> {
-        self.memory.events()
+        let capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(feature = "test-telemetry")]
+        if let Some(probe) = &capture.probe {
+            return probe.iter().cloned().collect();
+        }
+        capture.recent.iter().cloned().collect()
     }
 
     pub fn names(&self) -> Vec<String> {
-        self.memory.names()
+        let capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+        capture.recent.iter().map(|e| e.name.clone()).collect()
     }
 }
 
 impl TelemetrySink for LedgerSink {
     fn emit(&self, event: TelemetryEvent) {
-        if let Some(ledger) = self.ledger.get()
-            && let Some((surface, session, ok)) = surface_use(&event)
-        {
+        let boundary =
+            event.component == "engine" && matches!(event.name.as_str(), "turn_start" | "turn_end");
+        let persist = boundary || event.level >= Level::Warn;
+        let mut summary = TelemetryEvent::new(
+            label(&event.component, &self.redactor),
+            label(&event.name, &self.redactor),
+            event.level,
+            event.ts_ms,
+        );
+        if boundary && let Some(id) = event.attrs.get("turn_id").and_then(Value::as_i64) {
+            summary = summary.attr("turn_id", id);
+        }
+        let diagnostic = persist.then(|| summary.clone());
+        let ledger = {
+            let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+            let ledger = self.ledger.get();
+            #[cfg(feature = "test-telemetry")]
+            if let Some(probe) = &mut capture.probe {
+                remember(probe, event.clone());
+            }
+            remember(&mut capture.recent, summary);
+            let Some(ledger) = ledger else {
+                if let Some(diagnostic) = diagnostic {
+                    remember(&mut capture.pending, diagnostic);
+                }
+                return;
+            };
+            ledger
+        };
+        if let Some(diagnostic) = diagnostic {
+            self.record(&ledger.store, &diagnostic);
+        }
+        if let Some((surface, session, ok)) = surface_use(&event) {
             let bytes = event.attrs.get("bytes").and_then(Value::as_u64);
             ledger.record_sized(event.ts_ms, &surface, &session, ok, bytes);
         }
-        self.memory.emit(event);
     }
 }
 
 fn surface_use(event: &TelemetryEvent) -> Option<(Surface, String, bool)> {
     let text = |k: &str| event.attrs.get(k).and_then(Value::as_str);
     let flag = |k: &str| event.attrs.get(k).and_then(Value::as_bool);
-    let session = text("session_id").unwrap_or("").to_string();
+    let session = || text("session_id").unwrap_or("").to_string();
     match event.name.as_str() {
         "tool_call" => Some((
             Surface {
                 kind: "tool".into(),
                 name: text("tool")?.into(),
             },
-            session,
+            session(),
             !flag("is_error")?,
         )),
         "surface_use" => Some((
@@ -303,7 +409,7 @@ fn surface_use(event: &TelemetryEvent) -> Option<(Surface, String, bool)> {
                 kind: text("kind")?.into(),
                 name: text("surface")?.into(),
             },
-            session,
+            session(),
             flag("ok")?,
         )),
         _ => None,

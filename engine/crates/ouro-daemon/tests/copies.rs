@@ -1881,6 +1881,8 @@ fn a_recurring_task_cut_off_long_ago_waits_for_its_next_time() {
 fn a_copy_that_acts_without_the_remote_logs_it_once_each_time() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
+    a.daemon.capture_test_telemetry();
+    b.daemon.capture_test_telemetry();
     w.pass(3 * MINUTE, &[&a, &b]);
     let (remote, away) = (w.dir.path().join("remote.git"), w.dir.path().join("away"));
     for times in 1..=2 {

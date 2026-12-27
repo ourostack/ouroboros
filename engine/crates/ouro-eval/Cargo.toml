@@ -24,6 +24,9 @@ serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+ouro-daemon = { workspace = true, features = ["test-telemetry"] }
+
 [lints]
 workspace = true
 

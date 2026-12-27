@@ -418,6 +418,7 @@ fn a_lane_model_edit_applies_from_the_next_turn_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
+    d.capture_test_telemetry();
     let model = Capturing::default();
     d.run_turn(&TurnRequest::new("s", "hello"), &model).unwrap();
 

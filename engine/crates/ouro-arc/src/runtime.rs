@@ -6,6 +6,7 @@ use crate::util::{from_i64, to_i64};
 use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
 };
+use ouro_core::telemetry::{Level, TelemetryEvent};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::sync::Arc;
 
@@ -1325,6 +1326,30 @@ impl ArcStore {
             )?;
             Ok(n as u64)
         })
+    }
+
+    /// Record only the daemon's diagnostic metadata, never the event's attribute map.
+    pub fn record_daemon_event(&self, event: &TelemetryEvent) -> Result<()> {
+        let level = match event.level {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        };
+        let turn_id = event.attrs.get("turn_id").and_then(|id| id.as_i64());
+        self.lock_conn()
+            .prepare_cached(
+                "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                to_i64(event.ts_ms, "ts_ms")?,
+                level,
+                event.component,
+                event.name,
+                turn_id
+            ])?;
+        Ok(())
     }
 
     /// Counts-only telemetry. Names are short identifiers, never content.

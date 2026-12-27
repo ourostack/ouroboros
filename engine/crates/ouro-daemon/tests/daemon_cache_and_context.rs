@@ -66,6 +66,7 @@ fn daemon(root: &Path) -> (Daemon, Arc<ManualClock>) {
     let d = Daemon::open(root)
         .unwrap()
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    d.capture_test_telemetry();
     (d, clock)
 }
 

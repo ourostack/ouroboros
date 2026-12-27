@@ -2225,7 +2225,7 @@ impl Daemon {
         };
         let credentials = Arc::new(credentials);
         let lanes = Arc::new(Mutex::new(None));
-        let sink = Arc::new(surface_usage::LedgerSink::default());
+        let sink = Arc::new(surface_usage::LedgerSink::new(Arc::clone(&redactor)));
         let mcp_tools = Arc::new(
             McpClientTools::from_bundle(
                 bundle.root(),
@@ -2622,6 +2622,13 @@ impl Daemon {
         ))
     }
 
+    /// Opt a synthetic fixture into observing attributes in memory, never on disk.
+    #[cfg(feature = "test-telemetry")]
+    pub fn capture_test_telemetry(&self) {
+        self.sink.capture_test_telemetry();
+    }
+
+    /// Recent event summaries, or the bounded fixture probe when explicitly enabled.
     pub fn telemetry(&self) -> Vec<TelemetryEvent> {
         self.sink.events()
     }
