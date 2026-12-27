@@ -258,10 +258,10 @@ impl Running {
     fn dropped(&self) -> Option<String> {
         let key = self.key.as_deref()?;
         Some(format!(
-            "A message from {} waiting for session `{}` was dropped, unanswered, when the turn ahead \
-             of it was cancelled. Whoever sent it may not be the one who cancelled. It is in \
-             `inbound_journal` under `{key}`: read it with `arc_query` and do what still matters.",
-            self.transport, self.session
+            include!("../../../../words/turn/dropped.inc"),
+            self.transport,
+            self.session,
+            key = key,
         ))
     }
 
@@ -273,13 +273,11 @@ impl Running {
             .as_ref()
             .map_or_else(String::new, |tool| format!(" and last called `{tool}`"));
         format!(
-            "Your turn in session `{session}` (from {transport}) was stopped. The client that asked \
-             for it had gone, and it made no tool call or model step for {minutes} minutes. It ran \
-             for {ran} minutes, took {steps} model step{s}{last}. The steps it finished are saved in \
-             that session's history, so check what they changed before you repeat any. Finish what \
-             still matters, or tell whoever asked that it stopped.",
+            include!("../../../../words/turn/stopped.inc"),
             session = self.session,
             transport = self.transport,
+            minutes = minutes,
+            last = last,
             ran = now_ms.saturating_sub(self.started_ms) / MINUTE_MS,
             steps = state.steps,
             s = if state.steps == 1 { "" } else { "s" },

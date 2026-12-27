@@ -188,6 +188,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Check the case beside each line of harness wording
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 tools/test_words.py
+
       # engine/rust-toolchain.toml pins the exact toolchain and its components.
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install

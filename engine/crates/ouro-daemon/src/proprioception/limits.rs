@@ -151,10 +151,6 @@ pub(crate) fn told(
             from,
         ));
     }
-    (!lines.is_empty()).then(|| {
-        format!(
-            "limits people set, as they stand now. Keep to them in what you send, pass on or plan \
-             for that person, whoever asked, unless they have said otherwise since:{lines}"
-        )
-    })
+    (!lines.is_empty())
+        .then(|| format!(include!("../../../../words/chat/limits.inc"), lines = lines))
 }

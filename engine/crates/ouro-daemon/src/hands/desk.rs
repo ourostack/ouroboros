@@ -29,8 +29,7 @@ use std::time::{Duration, SystemTime};
 const SERVER: &str = "desk";
 /// The record, friend notes and friction have tools of their own that write to the same folder,
 /// so this says what Desk's are for and rules nothing out.
-const CARDS: &str =
-    "Track work that outlives a turn as cards on your desk through its `mcp__desk` tools.";
+const CARDS: &str = include!("../../../../words/desk.inc");
 /// Names the tree a copy holds.
 const STAMP: &str = ".ouro-desk.json";
 /// Written beside a release's plugins when a daemon starts with it, so its age says how long ago
@@ -387,6 +386,8 @@ mod tests {
         let system = daemon.conversation_turn_config(&turn, "m").system;
         let told = system.iter().any(|block| block.text.contains("mcp__desk"));
         assert_eq!(told, daemon.instructions.contains("mcp__desk"));
+        // 3,300 characters: #3803 author 2026-12-26, shorten the shared wake; documented target.
+        assert!(daemon.instructions.chars().count() < 3_300);
         told
     }
 

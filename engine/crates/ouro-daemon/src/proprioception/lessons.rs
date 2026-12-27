@@ -148,8 +148,7 @@ pub(super) fn again(desk: &Desk, history: &[Message], redactor: &SecretRedactor)
         .max_by(|a, b| a.0.total_cmp(&b.0))?;
     let clean = |text: &str| neutralize_turn_context_tags(&redactor.redact(text)).into_owned();
     Some(format!(
-        "this lesson was already written down, in {}, and it didn't stick: \"{}\". What code still \
-         allows it? A fix there holds for every agent; another note won't.",
+        include!("../../../../words/chat/repeated-lesson.inc"),
         clean(&old.whose),
         clean(old.text.trim_start_matches("- "))
     ))

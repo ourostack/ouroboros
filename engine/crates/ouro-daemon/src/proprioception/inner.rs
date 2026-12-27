@@ -169,9 +169,9 @@ impl Changes {
                 return format!("body: steady — {}", self.obligations.join("; "));
             }
             return if heartbeat {
-                "body: steady — call rest with reason “nothing changed” unless this habit or Now has work for you.".into()
+                include!("../../../../words/habits/steady.inc").into()
             } else {
-                "body: steady — follow this habit.".into()
+                include!("../../../../words/habits/steady-habit.inc").into()
             };
         }
         let lead = self
@@ -181,8 +181,9 @@ impl Changes {
             .collect::<Vec<_>>()
             .join(", ");
         let mut text = format!(
-            "body: stretched: {lead} — act on these changes:\n{}",
-            self.details.join("\n")
+            include!("../../../../words/habits/stretched.inc"),
+            self.details.join("\n"),
+            lead = lead,
         );
         for action in self.obligations {
             text.push_str(&format!("\n- {action}"));
@@ -203,9 +204,8 @@ fn sense(
     past: &dyn Fn() -> Vec<Past>,
     now: u64,
 ) -> String {
-    read_body(arc, root, active, session, disk, expires, past, now).unwrap_or_else(|_| {
-        "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into()
-    })
+    read_body(arc, root, active, session, disk, expires, past, now)
+        .unwrap_or_else(|_| include!("../../../../words/habits/incomplete.inc").into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,7 +330,9 @@ impl Reading {
                 .collect::<Vec<_>>()
                 .join(", ");
             let action = format!(
-                "{count}: read inbound_journal with arc_query and check replies with peek_session for {names}"
+                include!("../../../../words/habits/check-chats.inc"),
+                count = count,
+                names = names
             );
             if new > 0 {
                 changes.add("waiting", new, count, action);
@@ -340,7 +342,7 @@ impl Reading {
         } else if !chats.is_empty() {
             changes
                 .obligations
-                .push("check recently unanswered messages with arc_query before resting".into());
+                .push(include!("../../../../words/habits/recent.inc").into());
         }
         let mut still_due = Vec::new();
         let mut shown = 0;
@@ -370,8 +372,18 @@ impl Reading {
                     .as_deref()
                     .map(|why| format!(", {why}"))
                     .unwrap_or_default();
-                changes.add("promise", 1, format!("promise {when}"),
-                        format!("coming due: promise [{}] {when}{unkept} — check {lane} obligations with arc_query, follow up, then update it with track_promise", label(id)));
+                changes.add(
+                    "promise",
+                    1,
+                    format!("promise {when}"),
+                    format!(
+                        include!("../../../../words/habits/promise.inc"),
+                        label(id),
+                        when = when,
+                        unkept = unkept,
+                        lane = lane
+                    ),
+                );
             } else {
                 still_due.push(label(id));
             }
@@ -384,8 +396,9 @@ impl Reading {
                 .collect::<Vec<_>>()
                 .join(", ");
             changes.obligations.push(format!(
-                "follow up on {} open promise(s) in Now and arc_query: {ids}",
-                still_due.len()
+                include!("../../../../words/habits/open.inc"),
+                still_due.len(),
+                ids = ids,
             ));
         }
         // By its words, since a line's number moves when another is edited.
@@ -405,7 +418,9 @@ impl Reading {
                 .map(|p| format!("\n  - {}", neutralize_turn_context_tags(&p.to_string())))
                 .collect();
             let action = format!(
-                "{count} — rewrite or delete a psyche line, take a card's next step, keep or close a promise:{list}"
+                include!("../../../../words/habits/notes.inc"),
+                count = count,
+                list = list
             );
             changes.add("past_note", new.len() as u64, count, action);
         }
@@ -432,16 +447,30 @@ impl Reading {
                 } else {
                     format!("expires in {}m", (at - now).div_ceil(60_000))
                 };
-                changes.add("token", 1, format!("inner token {when}"),
-                        format!("coming due: inner provider token {when} — check automatic renewal on the next request; use sense_status if it fails"));
+                changes.add(
+                    "token",
+                    1,
+                    format!("inner token {when}"),
+                    format!(
+                        include!("../../../../words/habits/renewal.inc"),
+                        when = when
+                    ),
+                );
             }
         }
         if let Some(disk) = disk.filter(|d| d.total_bytes > 0) {
             let percent =
                 (u128::from(disk.free_bytes) * 100 / u128::from(disk.total_bytes)).min(100) as u64;
             if percent < DISK_LOW_PERCENT && last.disk.is_none_or(|previous| percent < previous) {
-                changes.add("disk", 1, format!("disk at {percent}%"),
-                        format!("coming due: disk {percent}% free — check the bundle's storage before writing more"));
+                changes.add(
+                    "disk",
+                    1,
+                    format!("disk at {percent}%"),
+                    format!(
+                        include!("../../../../words/habits/disk.inc"),
+                        percent = percent
+                    ),
+                );
             }
             last.disk = Some(percent);
         }
@@ -455,8 +484,15 @@ impl Reading {
                 }
             } else if (shown < 3 || last.open.contains(&streak.id)) && fresh(streak.id.clone()) {
                 shown += 1;
-                changes.add("friction", 1, format!("{} reports", streak.count),
-                        format!("{} reports of the same {} failure — check sense_status; leave the fix to the scheduled heartbeat", streak.count, streak.source));
+                changes.add(
+                    "friction",
+                    1,
+                    format!("{} reports", streak.count),
+                    format!(
+                        include!("../../../../words/habits/failure.inc"),
+                        streak.count, streak.source
+                    ),
+                );
             }
         }
         last.open = open;
@@ -468,21 +504,21 @@ impl Reading {
                     abandoned,
                     "failing",
                     "abandoned turns in 24h",
-                    "inspect turn_attempts with arc_query",
+                    include!("../../../../words/habits/abandoned.inc"),
                 ),
                 (
                     &mut last.unknown,
                     unknown,
                     "failing",
                     "unconfirmed sends in 24h",
-                    "check side_effect_journal with arc_query before retrying",
+                    include!("../../../../words/habits/sends.inc"),
                 ),
                 (
                     &mut last.running,
                     running as u64,
                     "running",
                     "active turns and jobs",
-                    "check Now and jobs with arc_query before starting more",
+                    include!("../../../../words/habits/busy.inc"),
                 ),
             ] {
                 if let Some((raised, usual)) = level.rise(n) {

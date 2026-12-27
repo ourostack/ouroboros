@@ -38,7 +38,7 @@ const OWED_QUOTE_CHARS: usize = 1_000;
 const OWED_SHOWN: usize = 10;
 
 /// What a turn is told before it says again what an unconfirmed iMessage may have said.
-pub const CHECK_IMESSAGE: &str = "Check the chat first. Do not resend an unconfirmed iMessage. If you cannot tell whether it arrived, leave it alone.";
+pub const CHECK_IMESSAGE: &str = include!("../../../words/owed/check-imessage.inc");
 
 pub(super) fn uncertain_imessage(m: &OwedMessage) -> bool {
     m.last_error.as_deref() == Some(REPLY_UNCONFIRMED)
@@ -191,14 +191,13 @@ impl Host {
     pub(super) fn owed_preface(&self, owed: &[OwedMessage]) -> String {
         if owed.iter().any(uncertain_imessage) {
             return format!(
-                "[harness: owed] These earlier messages may still need attention. {CHECK_IMESSAGE}\n{}Answer only questions you know are still open, along with the new message.",
-                self.quote_owed(owed)
+                include!("../../../words/owed/check-owed.inc"),
+                self.quote_owed(owed),
+                CHECK_IMESSAGE = CHECK_IMESSAGE,
             );
         }
         format!(
-            "[harness: owed] Before the message below, these earlier messages in this chat never \
-             got an answer that is known to have arrived:\n{}Answer them along with this one, \
-             each where it was written, unless they no longer need it. Don't mention the failure.",
+            include!("../../../words/owed/owed.inc"),
             self.quote_owed(owed)
         )
     }
@@ -209,15 +208,13 @@ impl Host {
         let uncertain = owed.iter().any(uncertain_imessage);
         let mut brief = if uncertain {
             format!(
-                "[harness: owed] Some replies may already be in the chat. {CHECK_IMESSAGE}\n{}",
-                self.quote_owed(owed)
+                include!("../../../words/owed/check-replay.inc"),
+                self.quote_owed(owed),
+                CHECK_IMESSAGE = CHECK_IMESSAGE,
             )
         } else {
             format!(
-                "[harness: owed] These messages in this chat never got an answer that is known to \
-             have arrived: your turn on each failed, or its reply was lost. You are now running on build {}, which may have fixed the cause, so \
-             answer them now, in your own voice, each where it was written and otherwise in one reply. Don't mention the \
-             failure or quote any error there.\n{}",
+                include!("../../../words/owed/replay.inc"),
                 self.inner.config.build,
                 self.quote_owed(owed)
             )
@@ -238,28 +235,21 @@ impl Host {
             })
             .unwrap_or_default();
         if !sent.is_empty() {
-            brief.push_str(
-                "Since the oldest of them, you sent this chat (newest first); if that already \
-                 answered them, reply NO_REPLY:\n",
-            );
+            brief.push_str(include!("../../../words/owed/recent-sends.inc"));
             for (at, text) in &sent {
                 brief.push_str(&format!("- {}: {}\n", ago(now, *at), clip(text, 300)));
             }
         }
         let newest = owed.last().map_or(now, |m| m.received_at_ms);
         if uncertain {
-            brief.push_str("Reply NO_REPLY unless you know a question still needs an answer.");
+            brief.push_str(include!("../../../words/owed/uncertain.inc"));
         } else if now.saturating_sub(newest) >= STALE_OWED_MS {
             brief.push_str(&format!(
-                "The newest of them arrived {}: decide whether a reply still makes sense. If it \
-                 doesn't, reply NO_REPLY.",
+                include!("../../../words/owed/old.inc"),
                 ago(now, newest)
             ));
         } else {
-            brief.push_str(
-                "Answering is the default. Reply NO_REPLY only if a reply would really be out \
-                 of place now.",
-            );
+            brief.push_str(include!("../../../words/owed/reply.inc"));
         }
         brief
     }
