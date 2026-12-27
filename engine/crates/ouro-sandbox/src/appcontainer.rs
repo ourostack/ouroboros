@@ -58,6 +58,46 @@ impl Drop for Local {
     }
 }
 
+/// Winsock must read its provider catalog to initialize. Request no network capabilities,
+/// and make no change to the profile, machine policy or registry permissions.
+pub(super) struct RegistryRead(Local);
+
+impl RegistryRead {
+    pub(super) fn new() -> io::Result<Self> {
+        let (mut groups, mut caps) = (null_mut(), null_mut());
+        let (mut n_groups, mut n_caps) = (0, 0);
+        // SAFETY: the API returns two arrays of individually LocalAlloc'ed SIDs. Keep
+        // the sole capability, freeing the service groups and both arrays on every path.
+        #[allow(unsafe_code)]
+        unsafe {
+            check(DeriveCapabilitySidsFromName(
+                windows_sys::core::w!("registryRead"),
+                &mut groups,
+                &mut n_groups,
+                &mut caps,
+                &mut n_caps,
+            ))?;
+            let (_groups, _caps) = (Local(groups.cast()), Local(caps.cast()));
+            for i in 0..n_groups {
+                drop(Local(*groups.add(i as usize)));
+            }
+            if n_caps != 1 {
+                for i in 0..n_caps {
+                    drop(Local(*caps.add(i as usize)));
+                }
+                return Err(io::Error::other(
+                    "expected one Windows registryRead capability",
+                ));
+            }
+            Ok(Self(Local(*caps)))
+        }
+    }
+
+    pub(super) fn sid(&self) -> PSID {
+        self.0.0
+    }
+}
+
 pub(super) fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
         Err(io::Error::last_os_error())
@@ -473,7 +513,7 @@ fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
     use ouro_core::CancelToken;
 
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("fixture.ouro");
+    let root = dir.path().join("fixture-\u{00e9}.ouro");
     std::fs::create_dir_all(root.join("state")).unwrap();
     std::fs::write(root.join("agent.json"), "{}").unwrap();
     let entries = |path: &Path| {

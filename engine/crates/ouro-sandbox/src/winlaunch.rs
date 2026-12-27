@@ -1,7 +1,7 @@
 //! windows-spawn handles ordinary commands, but does not expose SECURITY_CAPABILITIES.
 //! Supply them at creation alongside the same kill-on-close and observation jobs.
 
-use crate::appcontainer::{Bundle, check, token};
+use crate::appcontainer::{Bundle, RegistryRead, check, token};
 use std::io::{self, PipeReader};
 use std::mem::size_of_val;
 use std::os::windows::ffi::OsStrExt;
@@ -14,7 +14,7 @@ use windows_spawn::Job;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+use windows_sys::Win32::System::SystemServices::{SE_GROUP_ENABLED, SECURITY_DESCRIPTOR_REVISION};
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
 
@@ -157,7 +157,11 @@ fn verify_package_access(token: &OwnedHandle, expected: PSID) -> io::Result<()> 
     Ok(())
 }
 
-fn verify_token(process: &OwnedHandle, expected: PSID) -> io::Result<()> {
+fn verify_token(
+    process: &OwnedHandle,
+    expected: PSID,
+    registry: Option<&RegistryRead>,
+) -> io::Result<()> {
     let token = token(process.as_raw_handle(), TOKEN_QUERY | TOKEN_DUPLICATE)?;
     // SAFETY: scalar flags and counts use DWORD storage; the SID query needs pointer
     // alignment and space for the largest SID. Its pointer is used only inside that buffer.
@@ -180,12 +184,23 @@ fn verify_token(process: &OwnedHandle, expected: PSID) -> io::Result<()> {
             (&raw mut confined).cast(),
             size_of_val(&confined) as u32,
         )?;
-        let mut caps = TOKEN_GROUPS::default();
+        let mut caps = [0usize;
+            (size_of::<TOKEN_GROUPS>() + SECURITY_MAX_SID_SIZE as usize)
+                .div_ceil(size_of::<usize>())];
         get(
             TokenCapabilities,
-            (&raw mut caps).cast(),
+            caps.as_mut_ptr().cast(),
             size_of_val(&caps) as u32,
         )?;
+        let caps = &*caps.as_ptr().cast::<TOKEN_GROUPS>();
+        let correct_capabilities = match registry {
+            Some(registry) => {
+                caps.GroupCount == 1
+                    && !caps.Groups[0].Sid.is_null()
+                    && EqualSid(caps.Groups[0].Sid, registry.sid()) != 0
+            }
+            None => caps.GroupCount == 0,
+        };
         let mut buf = [0usize; 1 + (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
         get(
             TokenAppContainerSid,
@@ -193,7 +208,7 @@ fn verify_token(process: &OwnedHandle, expected: PSID) -> io::Result<()> {
             size_of_val(&buf) as u32,
         )?;
         let sid = (*buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
-        if confined == 0 || caps.GroupCount != 0 || sid.is_null() || EqualSid(sid, expected) == 0 {
+        if confined == 0 || !correct_capabilities || sid.is_null() || EqualSid(sid, expected) == 0 {
             return Err(io::Error::other(
                 "Windows did not give the command the requested confined token",
             ));
@@ -270,6 +285,9 @@ pub(super) fn create(
         .encode_utf16()
         .chain([0])
         .collect();
+    let pwd = cwd
+        .to_str()
+        .ok_or_else(|| io::Error::other("bundle path is not valid Unicode"))?;
     let cwd: Vec<_> = cwd.as_os_str().encode_wide().chain([0]).collect();
     // Userenv needs the account's profile paths to redirect LOCALAPPDATA, TEMP and TMP
     // into the AppContainer. Never inherit the daemon's environment or its search path.
@@ -293,7 +311,7 @@ pub(super) fn create(
         }
     }
     env.push_str(&format!(
-        "PATH={system}\0SystemRoot={windows}\0TEMP={local}\\Temp\0TMP={local}\\Temp\0USERPROFILE={profile}\0windir={windows}\0\0"
+        "PATH={system}\0PWD={pwd}\0SystemRoot={windows}\0TEMP={local}\\Temp\0TMP={local}\\Temp\0USERPROFILE={profile}\0windir={windows}\0\0"
     ));
     let env: Vec<_> = env.encode_utf16().collect();
     let (stdin, eof) = io::pipe()?;
@@ -310,8 +328,15 @@ pub(super) fn create(
         .chain([job])
         .map(|j| j.as_handle().as_raw_handle())
         .collect();
+    let registry = (program != shell).then(RegistryRead::new).transpose()?;
+    let mut capability = registry.as_ref().map(|r| SID_AND_ATTRIBUTES {
+        Sid: r.sid(),
+        Attributes: SE_GROUP_ENABLED as u32,
+    });
     let security = SECURITY_CAPABILITIES {
         AppContainerSid: bundle.sid(),
+        CapabilityCount: u32::from(capability.is_some()),
+        Capabilities: capability.as_mut().map_or(null_mut(), std::ptr::from_mut),
         ..Default::default()
     };
     let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
@@ -403,7 +428,7 @@ pub(super) fn create(
             OwnedHandle::from_raw_handle(info.hThread),
         )
     };
-    verify_token(&process, bundle.sid())
+    verify_token(&process, bundle.sid(), registry.as_ref())
         .map_err(|e| io::Error::other(format!("checking the AppContainer token: {e}")))?;
     Ok(Suspended {
         process: Process {

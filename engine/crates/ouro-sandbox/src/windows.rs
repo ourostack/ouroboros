@@ -1,5 +1,5 @@
 //! Windows. A job controls lifetime, never access. Only a bundle-bound shell can request
-//! the capability-free AppContainer launch.
+//! the AppContainer launch without network capabilities.
 
 #[cfg(windows)]
 use crate::exec::Launch;
@@ -233,7 +233,7 @@ impl Root {
                 report.missing.insert(g, detail.clone());
             }
         } else {
-            report.notes.push("Capability-free LPAC; loopback connection denied. Foreground only, no access to bundle contents.".into());
+            report.notes.push("LPAC without network capabilities; loopback connection denied. Foreground only, no access to bundle contents.".into());
         }
         report
     }
@@ -255,11 +255,9 @@ fn canary(root: &std::path::Path) -> Result<(), SandboxError> {
             None,
         )
     };
-    let here = run("cd")?;
-    if here.exit_code != Some(0)
-        || here.timed_out
-        || std::path::Path::new(here.stdout.trim()) != root
-    {
+    // Compare as Unicode inside cmd. Its redirected stdout uses the system code page.
+    let here = run(r#"if /i "%CD%"=="%PWD%" (echo here) else (exit /b 1)"#)?;
+    if here.exit_code != Some(0) || here.timed_out || here.stdout.trim() != "here" {
         return Err(unavailable(&format!(
             "cmd could not confirm the bundle working directory (exit {:?}): {}",
             here.exit_code,
