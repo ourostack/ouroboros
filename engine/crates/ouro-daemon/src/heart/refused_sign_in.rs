@@ -155,6 +155,7 @@ where
     ) -> Result<(), ModelError> {
         let since = Instant::now();
         while !self.move_on(sign_ins) {
+            // A Mac that slept has waited too, and `since` stands still meanwhile.
             let elapsed = sign_ins.clock.now_ms().saturating_sub(refused_ms);
             if since.elapsed() >= ASK_AGAIN || Duration::from_millis(elapsed) >= ASK_AGAIN {
                 self.refresh(sign_ins, cancel, provider)?;
