@@ -53,6 +53,8 @@ The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place b
 
 `Unknown` means nobody noted where it came from, as for every record from before this and what a habit saves; a record's body is never searched for a guess. Sources are evidence only. They do not set access or change search results, and an ordinary `arc_query` leaves them out.
 
+Who is in a place is asked of the place itself when it is needed ([`people.rs`](crates/ouro-sense-host/src/people.rs)), and an answer counts for a minute. iMessage is the only sense that can say so far, as the agent's own Mac has the chat, so a Mac that is offline can miss somebody who just joined; every other chat is `Unknown`. Nothing uses it yet.
+
 ### Isolated First-Party Sense Plugins (`senses/`, 7 crates)
 
 | Plugin | Transport | Highlights |
