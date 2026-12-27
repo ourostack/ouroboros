@@ -119,7 +119,7 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
     let did = |said, failed| Some(Did { said, failed });
     // One stopped while it waits for a disk or the network can take a while to go.
     let going = look.silent.is_some().then_some(look.started);
-    if let Some(owed) = state.owed.take_if(|owed| Some(owed.started) != going)
+    if let Some(owed) = state.owed.take_if(|_| going != Some(u64::MAX))
         && owed.started == look.gone
     {
         // It was stopped here, and not by anyone who wants it to stay so.
