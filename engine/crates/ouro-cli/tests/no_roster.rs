@@ -282,10 +282,22 @@ fn an_agent_only_the_fleet_list_knows_is_sent_to_the_doctor_line_that_reaches_it
         assert_eq!(ran.exit, EXIT_ERROR, "{name}: {}", ran.out);
         assert_eq!(json_of(&ran)["error"]["code"], "agent_not_found", "{name}");
     }
-    // A name repeated in the answer is redacted everywhere, its details too.
-    let ran = ouro_v2(home, &["move", "sk-proj-abcdefgh1234", "here", "--json"]);
-    assert_eq!(ran.exit, EXIT_ERROR);
-    assert!(!ran.out.contains("abcdefgh1234"), "{}", ran.out);
+    // A name repeated in the answer is redacted everywhere, its details too, in every form.
+    let secret = "sk-proj-abcdefgh1234";
+    for args in [
+        &["move", secret, "here", "--json"][..],
+        &["presence", "status", "--agent", secret, "--json"],
+        &["presence", "join", "--agent", secret],
+    ] {
+        let ran = ouro_v2(home, args);
+        assert_eq!(ran.exit, EXIT_ERROR, "{args:?}: {}{}", ran.out, ran.err);
+        let said = format!("{}{}", ran.out, ran.err);
+        assert!(
+            said.contains("agent_not_found") || said.contains("no .ouro bundle"),
+            "{said}"
+        );
+        assert!(!said.contains("abcdefgh1234"), "{args:?}: {said}");
+    }
     // A path given is that path, whatever the fleet list says of its name.
     let nowhere = home.join("slugger.ouro");
     let ran = ouro_v2(
