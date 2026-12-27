@@ -25,7 +25,7 @@ import { DaemonSenseManager } from "./sense-manager"
 import { listBundleSyncRows, listHomeBundleAgents, readPrivateRuntimeConfig } from "./agent-discovery"
 import { checkAgentHomes } from "./agent-home"
 import { getRepoRoot, getAgentBundlesRoot, loadAgentConfig } from "../identity"
-import { loadImageProduct, productAgentAmong, productHabit } from "../product/active"
+import { loadImageProduct, productHabit, schedulerAgentAmong } from "../product/active"
 import { appSessionsRecord } from "./app-sessions-record"
 import { detectRuntimeMode } from "./runtime-mode"
 import { HabitScheduler } from "../habits/habit-scheduler"
@@ -133,7 +133,7 @@ const daemonMachineId = daemonMachine.machineId
 const managedAgents = listHomeBundleAgents({ machineId: daemonMachineId })
 // The agent whose name the container's one crontab carries: the product's, under whichever name its bundle has, or the first
 // one here. A container with no agent yet still needs a file to watch.
-const schedulerAgent = productAgentAmong(managedAgents) ?? managedAgents[0] ?? "ouro"
+const schedulerAgent = schedulerAgentAmong(managedAgents) ?? "ouro"
 // Its saved external events follow that name too: a folder left under the other name (by the rename or a rollback) moves over.
 // It must: records left under the other name can't be settled, so a failed move or merge stops the start.
 try {

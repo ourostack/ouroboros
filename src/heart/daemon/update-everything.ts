@@ -23,13 +23,17 @@ export async function updateEverything(command: UpdateCommand, deps: OuroCliDeps
   if (!command.check) deps.writeStdout("Updating ouro. This can take a few minutes.")
   let ouro: Part
   try {
-    ouro = command.check ? await checkOuro(deps) : await updateOuro(deps)
+    ouro = command.check ? await checkOuro(deps) : await updateOuro(deps, command.version)
   } catch (error) {
     ouro = { ok: false, text: `ouro: ${command.check ? "couldn't check" : "not updated"}: ${error instanceof Error ? error.message : String(error)}` }
   }
   deps.writeStdout(ouro.text)
   if (!ouro.ok) deps.setExitCode?.(1)
 
+  if (command.version) {
+    emitNervesEvent({ component: "daemon", event: "daemon.update_everything_end", message: "requested an installed ouro release", meta: { ouro: ouro.ok, version: command.version } })
+    return ouro.text
+  }
   const [v2Agent] = v2AgentsHere(deps)
   if (v2Agent && !command.check) deps.writeStdout("Updating ouro-v2.")
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
@@ -43,8 +47,13 @@ export async function updateEverything(command: UpdateCommand, deps: OuroCliDeps
   return ouro.text
 }
 
-async function updateOuro(deps: OuroCliDeps): Promise<Part> {
+async function updateOuro(deps: OuroCliDeps, version?: string): Promise<Part> {
   if (!deps.runSelfUpdate) return { ok: false, text: "ouro: not updated: it can't update itself in this runtime" }
+  if (version) {
+    const result = await deps.runSelfUpdate(version)
+    const ok = result.outcome === "updated"
+    return { ok, text: `ouro: ${ok ? "" : "not switched: "}${result.summary}` }
+  }
   let result = await deps.runSelfUpdate()
   // Typing `ouro update` ends the wait after a rollback, as it does for ouro-v2; an update that then couldn't run puts it back.
   const pin = result.outcome === "pinned" ? deps.readVersionIntent?.() : null

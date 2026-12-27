@@ -1,5 +1,5 @@
 // The ouro CLI, which ouro-entry.ts loads and runs for every command but the per-tool hook.
-import { ouroCompileCacheDirectory } from "./compile-cache"
+import { isStatusRead, ouroCompileCacheDirectory } from "./compile-cache"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { redactCliArgs } from "./cli-arg-redaction"
 import { runOuroCli } from "./daemon-cli"
@@ -10,7 +10,7 @@ import { activatePortableGit } from "./portable-git"
 /** Runs the CLI on the arguments after `ouro`. */
 export function runOuroEntry(args: string[]): void {
   if (args[0] === "shepherd" && args[1] !== "chat") configureDaemonRuntimeLogger("ouro", { machine: true })
-  else configureDaemonRuntimeLogger("ouro")
+  else if (!isStatusRead(args)) configureDaemonRuntimeLogger("ouro")
   activatePortableGit()
 
   emitNervesEvent({

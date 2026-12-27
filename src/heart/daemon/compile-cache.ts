@@ -35,5 +35,9 @@ export function enableOuroCompileCache(
   return result.directory ?? null
 }
 
-/** The compile cache directory this process uses, or null; the entry point reports it in its start event. */
-export const ouroCompileCacheDirectory = enableOuroCompileCache()
+export function isStatusRead(args: string[]): boolean {
+  return args[0] === "status" || (args[0] === "--agent" && args[2] === "status")
+}
+
+/** A status query must not create a cache in the home it inspects. */
+export const ouroCompileCacheDirectory = isStatusRead(process.argv.slice(2)) ? null : enableOuroCompileCache()

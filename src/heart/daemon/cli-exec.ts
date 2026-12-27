@@ -7849,6 +7849,20 @@ async function executeHostSelfUpdate(
   return message
 }
 
+function withVersionDrift(message: string, json: boolean, deps: OuroCliDeps, running: string | null): string {
+  if (!deps.getCurrentCliVersion || !deps.readVersionIntent) return message
+  const currentVersion = deps.getCurrentCliVersion()
+  let recorded: string | null
+  try {
+    recorded = deps.readVersionIntent()?.targetVersion ?? null
+  } catch (error) {
+    recorded = error instanceof Error ? error.message : String(error)
+  }
+  if (recorded === currentVersion && (!running || running === currentVersion)) return message
+  if (json) return JSON.stringify({ ...JSON.parse(message), versionDrift: { running, currentVersion, recorded } }, null, 2)
+  return `${message}\nVersion mismatch: running ${running ?? "unknown"}; CurrentVersion ${currentVersion ?? "missing"}; recorded in version-intent.json: ${recorded ?? "missing"}.`
+}
+
 function withUpdateStatusLine(message: string, deps: Pick<OuroCliDeps, "readUpdateStatusLine">): string {
   let line: string | null = null
   try {
@@ -7859,7 +7873,7 @@ function withUpdateStatusLine(message: string, deps: Pick<OuroCliDeps, "readUpda
   return line ? `${message}\n\n${line}` : message
 }
 
-async function performSystemSetup(deps: OuroCliDeps): Promise<void> {
+async function performSystemSetup(deps: OuroCliDeps, skipGlobalWrapper = false): Promise<void> {
   // Install ouro command to PATH (non-blocking)
   if (deps.installOuroCommand) {
     try {
@@ -7905,7 +7919,7 @@ async function performSystemSetup(deps: OuroCliDeps): Promise<void> {
     }
   }
 
-  if (deps.syncGlobalOuroBotWrapper) {
+  if (!skipGlobalWrapper && deps.syncGlobalOuroBotWrapper) {
     try {
       await Promise.resolve(deps.syncGlobalOuroBotWrapper())
     } catch (error) {
@@ -9014,7 +9028,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     }
 
     progress.startPhase("system setup")
-    await performSystemSetup(deps)
+    // Global wrapper sync runs npm. It must not overlap an updater-controlled restart.
+    await performSystemSetup(deps, releaseUpdateLock === null || versionIntent?.reason === "auto-rollback")
     progress.completePhase("system setup")
 
     // Track whether we've already printed the "ouro updated to" message
@@ -11244,7 +11259,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const message = statusJson
         ? daemonTimeoutStatusJsonOutput(deps.socketPath, error)
         : `daemon status timed out: ${detail}`
-      const withV2 = status(message)
+      const withV2 = status(withVersionDrift(message, statusJson, deps, null))
       deps.writeStdout(withV2)
       return withV2
     }
@@ -11252,7 +11267,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const message = statusJson
         ? daemonUnavailableStatusJsonOutput(deps.socketPath, deps.healthFilePath)
         : withUpdateStatusLine(daemonUnavailableStatusOutput(deps.socketPath, deps.healthFilePath), deps)
-      const withV2 = status(message)
+      const withV2 = status(withVersionDrift(message, statusJson, deps, null))
       deps.writeStdout(withV2)
       return withV2
     }
@@ -11265,7 +11280,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
   const fallbackMessage = response.summary ?? response.message ?? (response.ok ? "ok" : `error: ${response.error ?? "unknown error"}`)
   const message = status
-    ? status(statusJson ? formatDaemonStatusJsonOutput(response) : withUpdateStatusLine(formatDaemonStatusOutput(response, fallbackMessage), deps))
+    ? status(withVersionDrift(
+      statusJson ? formatDaemonStatusJsonOutput(response) : withUpdateStatusLine(formatDaemonStatusOutput(response, fallbackMessage), deps),
+      statusJson, deps, parseStatusPayload(response.data)?.overview.version ?? null,
+    ))
     : command.kind === "habit.probe" && command.json
       ? habitProbeJsonResponse(response)
     : fallbackMessage

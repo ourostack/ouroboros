@@ -128,7 +128,7 @@ export type OuroCliCommand =
   | { kind: "presence.status"; agent?: string; json?: boolean }
   | { kind: "presence.failover"; agent?: string; action: "take" | "release"; sense: string; reason?: string }
   | { kind: "presence.location"; location: string }
-  | { kind: "update"; check?: true }
+  | { kind: "update"; check?: true; version?: string }
   | { kind: "self-update"; unattended?: boolean }
   | { kind: "self-update.enable"; full?: boolean; minMemAvailableMb?: number; reserveMb?: number; keepVersions?: number }
   | { kind: "self-update.disable" }
@@ -294,7 +294,7 @@ export interface OuroCliDeps {
     write: (config: import("../versioning/host-self-update").HostSelfUpdateConfig) => void
   }
   /** One unattended update pass (`ouro self-update`). */
-  runSelfUpdate?: () => Promise<SelfUpdateResult>
+  runSelfUpdate?: (installedVersion?: string) => Promise<SelfUpdateResult>
   /** Install or refresh the launchd updater agent; null where unsupported. */
   ensureUpdaterAgent?: () => UpdaterAgentResult | "left-to-ouro-v2" | null
   /** What keeps `ouro` up to date by itself; null on hosts other than a Mac. */
