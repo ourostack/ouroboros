@@ -349,7 +349,7 @@ function withoutPrograms(command: string): { shell: string; programs: string[] }
     if (CODE_USES_PATTERNS.test(program)) break
     programs.push(program)
     shell = `${found[1]!}${shell.slice(found[0].length)}`
-    // The same opening can't match twice: its heredoc or argument is gone.
+    // The same opening can't match twice: its here-document or argument is gone.
   }
   return RUNS_A_SHELL.test(shell) ? { shell: command, programs: [] } : { shell, programs }
 }
