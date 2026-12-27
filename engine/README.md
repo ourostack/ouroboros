@@ -169,36 +169,46 @@ If both the daemon and observer die before recording exit, a session can stay in
 
 ### Start a Windows copy before anyone signs in
 
-Windows Task Scheduler starts `ouro-v2 up --foreground` at boot, without an interactive session. This starts the daemon, not external senses. If the sandbox is unavailable, the default shell stays closed.
+Windows Task Scheduler can start `ouro-v2 up --foreground` at boot, with nobody signed in. This starts the daemon, not senses that run on their own. While the Windows sandbox is unavailable, the shell stays closed at the default trust.
 
-**1. Check the account and files.** Use a native Windows x64 install and fixed local paths. The script creates no account and changes no file permissions.
-
-- Use a dedicated local account, not SYSTEM. It needs **Log on as a batch job**, read access to the install and write access to its private bundle.
-- Have the operator provision the lane's provider file outside the bundle, readable only by the account and administrators. Supply the path, never the value.
-- The task uses limited S4U logon without saving a password. Don't rely on a desktop keychain, EFS-encrypted files, mapped drives or Windows network credentials.
-
-**2. Register and try it.** Stop any other supervisor of this bundle. In elevated PowerShell, run [Register-OuroStartup.ps1](tools/Register-OuroStartup.ps1) from the matching source's `engine` directory. The last line starts the task now.
+**1. Make the account and its folder.** Use a native Windows x64 install, on a local drive. In PowerShell as administrator, make a standard local account for the agent and a folder only it can open. Its password is random and shown to nobody:
 
 ```powershell
+$password = ConvertTo-SecureString "Aa1!$([guid]::NewGuid())" -AsPlainText -Force
+New-LocalUser -Name Keeper -Password $password -PasswordNeverExpires
+New-Item -ItemType Directory C:\Ouro
+icacls C:\Ouro /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' 'Keeper:(OI)(CI)M'
+```
+
+The two numbers are Administrators and SYSTEM. Copy the bundle and the lane's provider file into that folder, the provider file outside the bundle. The account also has to be able to read the install, as it can under `C:\Program Files`. Don't rely on a desktop keychain, EFS-encrypted files or mapped drives.
+
+**2. Register it and try it.** Stop anything else that runs this bundle. In the same PowerShell, run [Register-OuroStartup.ps1](tools/Register-OuroStartup.ps1) from the `engine` folder of the source your release was built from. The last line starts the daemon now.
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass -Force
 $exe = 'C:\Program Files\Ouro\ouro-v2.exe'
 $bundle = 'C:\Ouro\keeper.ouro'
-$task = .\tools\Register-OuroStartup.ps1 -Account Keeper -Executable $exe `
-    -Bundle $bundle -CredentialFile 'C:\Ouro Private\provider.json'
+$task = .\tools\Register-OuroStartup.ps1 -Account Keeper -Password $password -Executable $exe `
+    -Bundle $bundle -CredentialFile 'C:\Ouro\provider.json'
 Start-ScheduledTask -InputObject $task
 ```
 
-**3. Check the copy.** From an account trusted to read its private state, look for both `data.daemon_running` and `data.ready`. A running task alone isn't enough.
+Task Scheduler keeps the password. The script also gives the account Windows' **Log on as a batch job** right: without it Windows accepts the task and then never runs it.
+
+**3. Check the copy.** Look for `data.daemon_running` and `data.ready`, both `true`. A running task alone isn't enough. The first start can take a minute while Windows sets the account up.
 
 ```powershell
 Get-ScheduledTaskInfo -TaskName 'Ouro-v2-keeper.ouro'
 & $exe status --bundle $bundle --json
 ```
 
-**If it doesn't start:** check `LastTaskResult` (`0x80070569` means batch logon is unavailable). Have the operator check the account policy and paths, then run `& $exe up --check --bundle $bundle --credential-file 'C:\Ouro Private\provider.json'` as the task account before retrying. Don't print `state\daemon.json`: it contains the control token.
+**If it doesn't start:** look at `LastTaskResult`. `267011` means the task has never run: a policy your organization sets may have taken the batch right away again. For anything else, run `& $exe up --foreground --bundle $bundle --credential-file 'C:\Ouro\provider.json'` and read what it prints. Press Ctrl+C before you start the task again. Don't print `state\daemon.json`: it holds the control token.
 
-**To stop now:** run `& $exe down --bundle $bundle` with access to that state. To prevent the next boot from starting it again, run `Disable-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'` as administrator. To retire it or change paths, stop it and use `Unregister-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'` before registering again. The files stay in place.
+**If it crashes:** it stays down until the next boot, or until you run `Start-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`.
 
-**What still needs a reboot:** the Windows release check inspects the boot trigger and starts the task on demand in Session 0 under the disposable runner account, with a loopback provider and a separately launched test sense. It cannot prove a real boot or the target account's access. The operations owner must restart the machine, leave everyone signed out and confirm a new daemon since boot, a provider turn, a connected sense and a sandboxed tool at default trust. A manual start or a family-trust command does not count.
+**To stop it:** run `& $exe down --bundle $bundle` as administrator. To stop it starting at boot too, run `Disable-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`. To retire it or change its paths, stop it and run `Unregister-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'`. The files stay, and so do the account and its batch right.
+
+**Check a real restart once on each machine.** Restart it, leave everyone signed out, and run the commands in step 3 over a remote shell. Each Windows release is checked by starting the same task on demand on a test machine, as a new standard account, which can't show a real boot.
 
 ### Where a provider credential lives (`ouro-v2`)
 

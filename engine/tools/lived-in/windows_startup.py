@@ -29,7 +29,8 @@ def main(bin_dir: Path) -> None:
             "token": PROVIDER_TOKEN, "base_url": model.url,
         }), encoding="utf-8")
         subprocess.run([
-            "pwsh", "-NoProfile", "-NonInteractive", "-File", str(Path(__file__).with_suffix(".ps1")),
+            # The Windows PowerShell every Windows has, which refuses scripts unless told otherwise.
+            "powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(Path(__file__).with_suffix(".ps1")),
             "-BinDir", str(bin_dir.resolve()), "-Root", str(root), "-WaitSeconds", str(int(FIRST_START_SECONDS)),
         ], check=True)
         if not model.asked("Check unattended startup"):

@@ -1,1 +1,0 @@
-On Windows, `engine/tools/Register-OuroStartup.ps1` registers a v2 daemon to start at boot without anyone signing in. The [setup guide](../engine/README.md#start-a-windows-copy-before-anyone-signs-in) covers the local account, provider file and how to check or stop the copy. The default shell still requires a working sandbox.
