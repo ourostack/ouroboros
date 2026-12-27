@@ -2359,6 +2359,8 @@ describe("daemon entrypoint", () => {
       // A second runtime beside the daemon doesn't fit on a small host, so its worker runs inside it.
       agents: expect.arrayContaining([expect.objectContaining({ startInProcess: expect.any(Function) })]),
     }))
+    const [{ startInProcess }] = (processManagerCtor.mock.calls[0]![0] as { agents: Array<{ startInProcess: () => { pid?: number } | null }> }).agents
+    expect(startInProcess()?.pid).toBeUndefined()
     // Senses inherit the heap cap but do not get idle unload (long-lived listeners stay up).
     expect(senseManagerCtor).toHaveBeenCalledWith(expect.objectContaining({
       workerMaxOldSpaceMb: 160,

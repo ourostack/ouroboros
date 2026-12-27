@@ -1,8 +1,10 @@
 import { EventEmitter } from "node:events"
+import * as fs from "node:fs"
+import * as path from "node:path"
 import type { ChildProcess } from "node:child_process"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { PrivateRuntimeWorkerController } from "../senses/private-runtime-worker"
-import { runAsAgent } from "./identity"
+import { getAgentRoot, runAsAgent } from "./identity"
 import { runBesideTurnQueue } from "./turn-execution-lease"
 
 export interface PrivateRuntimeDispatchResult {
@@ -20,15 +22,34 @@ function safeDispatchError(error: unknown): string {
   return "private-runtime worker failed; inspect the worker's redacted runtime diagnostics"
 }
 
+/** Present while a job runs inside the daemon, so one left behind means the daemon died during it. */
+const markPath = (agentName: string): string => path.join(getAgentRoot(agentName), "state", "job-in-daemon")
+
+/** Best effort: a full or read-only disk must not cost the job itself. */
+function mark(agentName: string, running: boolean): void {
+  try {
+    if (running) {
+      fs.mkdirSync(path.dirname(markPath(agentName)), { recursive: true })
+      fs.writeFileSync(markPath(agentName), "")
+    } else {
+      fs.rmSync(markPath(agentName), { force: true })
+    }
+  } catch (error) {
+    emitNervesEvent({ level: "warn", component: "senses", event: "senses.private_runtime_mark_error", message: "could not note whether a job is running inside the daemon", meta: { agentName, running, error: String(error) } })
+  }
+}
+
 /** Hands the daemon's messages to a private-runtime worker and reports each acknowledged one's result. Never rejects. */
 export function createPrivateRuntimeMessageHandler(options: {
   agentName: string
   worker: PrivateRuntimeWorkerController
   reply: (result: PrivateRuntimeDispatchResult) => void
+  insideDaemon?: boolean
 }): (message: unknown) => Promise<void> {
   const { agentName, worker, reply } = options
   const readinessPendingDispatchIds = new Set<string>()
   const cancelledReadinessDispatchIds = new Set<string>()
+  let jobs = 0
   return async (message: unknown): Promise<void> => {
     /* v8 ignore next -- callers pass only objects @preserve */
     const envelope = message && typeof message === "object" ? message as {
@@ -42,6 +63,8 @@ export function createPrivateRuntimeMessageHandler(options: {
       return
     }
     const dispatchId = typeof envelope?.dispatchId === "string" ? envelope.dispatchId : null
+    jobs += 1
+    if (options.insideDaemon) mark(agentName, true)
     try {
       if (typeof envelope?.externalEvent?.source === "string") {
         if (dispatchId) readinessPendingDispatchIds.add(dispatchId)
@@ -65,6 +88,9 @@ export function createPrivateRuntimeMessageHandler(options: {
         meta: { agentName, error: error instanceof Error ? error.message : String(error) },
       })
     } finally {
+      jobs -= 1
+      // They all ended, well or badly, without taking the process down.
+      if (jobs === 0) mark(agentName, false)
       if (dispatchId) {
         readinessPendingDispatchIds.delete(dispatchId)
         cancelledReadinessDispatchIds.delete(dispatchId)
@@ -80,8 +106,21 @@ export function createPrivateRuntimeMessageHandler(options: {
  *
  * It answers to the parts of ChildProcess the process manager uses, and has no pid. Its turns keep their own agent name
  * and stay out of the daemon's turn queue, so a chat never waits for a background job.
+ *
+ * Null when the daemon died during its last job here. What killed it may do so again, and a service stops restarting a
+ * daemon that keeps dying, so the worker then gets a process of its own until a job ends in it.
  */
-export function startPrivateRuntimeInProcess(agentName: string): ChildProcess {
+export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | null {
+  if (fs.existsSync(markPath(agentName))) {
+    emitNervesEvent({
+      level: "warn",
+      component: "senses",
+      event: "senses.private_runtime_kept_apart",
+      message: "the daemon died during its last background job, so the next one gets a process of its own",
+      meta: { agentName },
+    })
+    return null
+  }
   const events = new EventEmitter()
   const stop = new AbortController()
   let running = 0
@@ -107,6 +146,7 @@ export function startPrivateRuntimeInProcess(agentName: string): ChildProcess {
     return createPrivateRuntimeMessageHandler({
       agentName,
       worker,
+      insideDaemon: true,
       reply: (result) => { if (!exited) events.emit("message", result) },
     })
   })()
