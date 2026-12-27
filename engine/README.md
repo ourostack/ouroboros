@@ -113,7 +113,9 @@ After the install the job restarts each agent that was running. It checks that e
 
 On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, through `ouro self-update --unattended`, and writes none of v1's launchd jobs. It leaves `ouro` alone where a v1 agent runs or where v1's own update job, `bot.ouro.updater`, is loaded. A failed `ouro` update never stops, rolls back or restarts `ouro-v2`: doctor's `ouro` line turns red, says why, and turns green after a run that works. A lost connection turns it red after three runs in a row, and no run at all after four days. The last result is in `~/.ouro-cli/auto-update-ouro.json`.
 
-`"autoUpdate": false` in `agent.json` turns this off. Agents that start one install share its binaries, so any of them turning it off holds updates for all of them, and for `ouro` on a Mac with no v1 agent. The first build with this feature has to be installed once with `ouro-v2 update`; each release after it installs itself. On Linux and Windows, `ouro-v2 status` shows `auto_update: unsupported` and doctor's `update` line says to run `ouro-v2 update` by hand.
+`"autoUpdate": false` in `agent.json` turns this off. Agents that start one install share its binaries, so any of them turning it off holds updates for all of them, and for `ouro` on a Mac with no v1 agent. The first build with this feature has to be installed once with `ouro-v2 update`; each release after it installs itself. On Linux and Windows, `ouro-v2 status` shows `auto_update: unsupported` and updates are manual.
+
+With `autoUpdate` off, `ouro-v2 doctor` asks `gh` for GitHub release metadata without installing anything. Its `update` line says whether the installed release is current. If a newer release is out, it names both releases and gives the publication date when known. A newer release or a comparison it couldn't make shows as `unproven`, not red: neither stops the agent nor changes the setting. A failed automatic update that still needs attention stays red.
 
 ### Going back to an earlier build
 
