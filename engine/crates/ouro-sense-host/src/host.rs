@@ -1550,8 +1550,10 @@ impl Host {
         }
         // Nothing sends an `unknown` one again, and it may have arrived. The person's message can
         // be owed again for it, but no turn for that is sure to come ([`Self::replay_owed`]).
-        let mut unsure = says(&sent("j.status = 'unknown'"));
-        let wrote = |turn: &String| !landed.is_empty() || self.answered(turn);
+        let lost = sent("j.status = 'unknown'");
+        let mut unsure = says(&lost);
+        // It may have said it in other words, in a message that may not have arrived.
+        let wrote = |turn: &String| !landed.is_empty() || !lost.is_empty() || self.answered(turn);
         if !unsure && !turn.as_ref().is_some_and(wrote) {
             let runner = &self.inner.runner;
             let sent = runner.send_handed(self, &job.sense_id, conversation_id, handed);
@@ -6352,7 +6354,8 @@ impl Host {
                     let _ = store.fail_turn(&t.inbound_key, "another machine is answering it", 0);
                     continue;
                 }
-                if self.is_stale_unanswered(&t, stale_before) {
+                // However late, a handed line is sent or told about, never dropped unsaid.
+                if !handed && self.is_stale_unanswered(&t, stale_before) {
                     let _ = store.fail_turn(&t.inbound_key, STALE_TURN_REASON, 0);
                     self.alert("turn_abandoned", &t.inbound_key, STALE_TURN_REASON);
                     continue;

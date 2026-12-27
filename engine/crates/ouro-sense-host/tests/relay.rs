@@ -765,10 +765,11 @@ fn a_line_lost_twice_is_told_to_the_chats_next_turn() {
 #[test]
 fn a_hand_off_said_before_a_tool_call_does_not_go_out_as_well() {
     let line = "Your train is at 9";
-    for (said, fails) in [
-        ("Heads up, you're on the 9:00.", false),
-        ("Heads up, you're on the 9:00.", true),
-        ("Heads up, your train is at 9", false),
+    for (said, fails, lost) in [
+        ("Heads up, you're on the 9:00.", false, false),
+        ("Heads up, you're on the 9:00.", true, false),
+        ("Heads up, you're on the 9:00.", false, true),
+        ("Heads up, your train is at 9", false, false),
     ] {
         let hold = Arc::new(Hold::default());
         let h = hold.clone();
@@ -800,22 +801,33 @@ fn a_hand_off_said_before_a_tool_call_does_not_go_out_as_well() {
         client.send_inbound(&dm("k2", "is it done?")).unwrap();
         hold.wait_arrived();
         assert_eq!(relay(&rig, line, "h18"), Relayed::Handed);
+        if lost {
+            let dropped = RpcError::new(code::UNCONFIRMED, "the line dropped");
+            *rec.refusal.lock().unwrap() = Some(dropped);
+        }
         hold.release();
         assert!(rig.host.wait_idle(T));
         let texts = rec.texts();
-        assert!(texts.iter().any(|t| t == said), "{texts:?}");
+        assert!(lost || texts.iter().any(|t| t == said), "{texts:?}");
         assert!(!texts.iter().any(|t| t == line), "sent twice: {texts:?}");
         let woken = runner.left_out.lock().unwrap().clone();
-        assert_eq!(woken.len(), 1, "{said}, fails: {fails}: {woken:?}");
+        let case = format!("{said}, fails: {fails}, lost: {lost}");
+        assert_eq!(woken.len(), 1, "{case}: {woken:?}");
         assert_eq!(woken[0].0, line);
         client.shutdown();
     }
 }
 
-/// Another machine took the line in and never sent it. Unlike a person's message, nobody there
-/// is answering it.
+/// Another machine took the line in and never sent it, whether or not it had started to. Unlike a
+/// person's message, nobody there is answering it, and it isn't too late for it either.
 #[test]
 fn a_hand_off_that_moves_to_another_machine_still_goes_out() {
+    for started in [false, true] {
+        moves_to_another_machine(started);
+    }
+}
+
+fn moves_to_another_machine(started: bool) {
     let (runner, _) = listening();
     let rig = rig_with(runner, |_| {});
     rig.store.set_machine("old-mac").unwrap();
@@ -829,6 +841,9 @@ fn a_hand_off_that_moves_to_another_machine_still_goes_out() {
         payload: &json!({"sense_id": "chat", "key": journaled, "params": params, "bound_approval": null}),
     };
     rig.store.record_inbound(&event, 1).unwrap();
+    if started {
+        rig.store.begin_turn(&journaled, 3, 2).unwrap();
+    }
     rig.store.set_machine("new-mac").unwrap();
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
     assert!(client.wait_connected(T));

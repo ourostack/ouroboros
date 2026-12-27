@@ -549,7 +549,11 @@ impl TurnRunner for DaemonTurnRunner {
         let next = "If they have it, in these words or others, or no longer need it, rest. \
                     Otherwise send it to that chat with `send_message`.";
         let next = match (unsure, sense) {
-            (false, _) => next.into(),
+            (false, _) if can_read => next.into(),
+            (false, _) => "You can't read that chat from this session. If they no longer need it, \
+                 or this says above that they have it, rest. Otherwise send it to that chat with \
+                 `send_message`: hearing it twice costs them less than never hearing it."
+                .into(),
             (true, "imessage") if can_read => format!("{CHECK_IMESSAGE} {next}"),
             (true, "imessage") => "You can't read that chat from this session, so you can't check \
                  whether it arrived, and an unconfirmed iMessage isn't sent again: leave it alone."
