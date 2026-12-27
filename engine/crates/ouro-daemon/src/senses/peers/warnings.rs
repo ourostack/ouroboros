@@ -1,7 +1,7 @@
 //! Only finished warnings go into a copy's note. The fleet doctor writes before posting a
 //! turn, and the watch queues a task that may not run until after another copy has finished.
 
-use super::{SAY_AGAIN, doctor_said, red_prompt, remember, remembered, say_again};
+use super::{Doctor, SAY_AGAIN, doctor_said, red_prompt, remember, remembered, say_again};
 use crate::Daemon;
 use crate::heart::copies::SILENT;
 use ouro_arc::{ArcStore, ScheduledTask};
@@ -48,6 +48,28 @@ pub(crate) fn wake_finished(store: &ArcStore, task: &ScheduledTask) -> ouro_arc:
     Ok(())
 }
 
+/// A task can settle without running, or run with just some of its original lines.
+/// Keep the queue time only while the task is live. After that, use actual local delivery.
+pub(super) fn settle_pending(store: &ArcStore, seen: &mut Doctor) -> ouro_arc::Result<()> {
+    for notice in seen.notices.values_mut() {
+        let Some(task) = &notice.pending else {
+            continue;
+        };
+        if store
+            .get_scheduled_task(task)?
+            .is_some_and(|task| task.body.enabled)
+        {
+            continue;
+        }
+        notice.pending = None;
+        notice.local_ms = store
+            .get_record(COMPLETED, &notice.id)?
+            .and_then(|record| record.body.as_u64())
+            .filter(|&at| Some(at) > notice.after_ms);
+    }
+    Ok(())
+}
+
 pub(crate) fn fleet_finished(root: &Path, store: &ArcStore, key: &str) -> ouro_arc::Result<()> {
     let path = doctor_said(root);
     let fleet: BTreeMap<String, Value> = match std::fs::read(&path) {
@@ -86,6 +108,14 @@ pub struct FleetReads(BTreeMap<String, FleetRead>);
 struct FleetRead {
     at_ms: u64,
     red: BTreeMap<String, Option<u64>>,
+    #[serde(default)]
+    unread: BTreeMap<String, Option<u64>>,
+}
+
+impl FleetRead {
+    fn last_read(&self, area: &str) -> Option<u64> {
+        self.unread.get(area).copied().unwrap_or(Some(self.at_ms))
+    }
 }
 
 impl FleetReads {
@@ -97,11 +127,12 @@ impl FleetReads {
 
     pub fn last_clear(&self, agent: &str, id: &str) -> Option<u64> {
         let previous = self.0.get(&agent.to_lowercase())?;
+        let area = id.split_once(' ')?.1.split_once(':')?.0;
         previous
             .red
             .get(id)
             .copied()
-            .unwrap_or(Some(previous.at_ms))
+            .unwrap_or_else(|| previous.last_read(area))
     }
 
     pub fn observe(
@@ -109,6 +140,7 @@ impl FleetReads {
         agent: &str,
         at_ms: u64,
         ids: impl Iterator<Item = String>,
+        missing: impl Iterator<Item = String>,
         unread: impl Fn(&str) -> bool,
     ) {
         let agent = agent.to_lowercase();
@@ -128,7 +160,14 @@ impl FleetReads {
                 }
             }
         }
-        self.0.insert(agent, FleetRead { at_ms, red });
+        let previous = self.0.get(&agent);
+        let unread = missing
+            .map(|area| {
+                let at = previous.and_then(|read| read.last_read(&area));
+                (area, at)
+            })
+            .collect();
+        self.0.insert(agent, FleetRead { at_ms, red, unread });
     }
 
     pub fn save(&self, root: &Path) -> std::io::Result<()> {

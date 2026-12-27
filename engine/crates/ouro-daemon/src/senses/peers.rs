@@ -107,6 +107,9 @@ pub struct Doctor {
     said_ms: Option<u64>,
     #[serde(default)]
     notices: BTreeMap<String, Notice>,
+    /// Last complete read of each area missing from the latest report.
+    #[serde(default)]
+    unread: BTreeMap<String, Option<u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +117,9 @@ struct Notice {
     id: String,
     /// Another copy's note is evidence only while this copy can read it.
     local_ms: Option<u64>,
+    /// While this task is pending, do not queue it a second time.
+    #[serde(default)]
+    pending: Option<String>,
     /// A notice from before the last green read belongs to a different streak.
     after_ms: Option<u64>,
 }
@@ -239,7 +245,7 @@ fn red_notices(
         let after_ms = if was {
             previous.and_then(|n| n.after_ms)
         } else {
-            seen.read_ms
+            seen.unread.get(area).copied().unwrap_or(seen.read_ms)
         };
         let local = if was {
             previous.map_or_else(|| Some(seen.said_ms.unwrap_or(now_ms)), |n| n.local_ms)
@@ -278,16 +284,24 @@ fn red_notices(
                 Notice {
                     id,
                     local_ms: local,
+                    pending: None,
                     after_ms,
                 },
             );
         }
     }
     // An area that couldn't be read in full may still hold what was red in it.
-    for area in lines.iter().filter(|l| l["unread"] == true) {
-        let area = format!("{}:", area["area"].as_str().unwrap_or_default());
-        red.extend(seen.red.iter().filter(|k| k.starts_with(&area)).cloned());
+    let mut unread = BTreeMap::new();
+    for line in lines.iter().filter(|l| l["unread"] == true) {
+        let area = line["area"].as_str().unwrap_or_default();
+        unread.insert(
+            area.to_string(),
+            seen.unread.get(area).copied().unwrap_or(seen.read_ms),
+        );
+        let prefix = format!("{area}:");
+        red.extend(seen.red.iter().filter(|k| k.starts_with(&prefix)).cloned());
     }
+    seen.unread = unread;
     seen.notices.retain(|k, _| red.contains(k));
     for key in sent.keys() {
         if let Some(notice) = seen.notices.get_mut(key) {
@@ -497,6 +511,16 @@ pub fn check(
                 let read = doctor(&host, agent);
                 seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
                 if let Ok(lines) = read {
+                    if seen
+                        .doctor
+                        .notices
+                        .values()
+                        .any(|notice| notice.pending.is_some())
+                    {
+                        let store = daemon.arc_store().map_err(std::io::Error::other)?;
+                        warnings::settle_pending(&store, &mut seen.doctor)
+                            .map_err(std::io::Error::other)?;
+                    }
                     let heard = warnings::known_warnings(daemon);
                     let mut fresh = red_notices(&mut seen.doctor, &lines, now_ms, agent, &heard);
                     seen.doctor.read_ms = Some(now_ms);
@@ -516,6 +540,11 @@ pub fn check(
                             warnings::WAKE_PREFIX,
                             ouro_core::random_hex(&ouro_core::OsRng, 4)
                         );
+                        for notice in seen.doctor.notices.values_mut() {
+                            if wake.lines.iter().any(|line| line.id == notice.id) {
+                                notice.pending = Some(id.clone());
+                            }
+                        }
                         let store = daemon.arc_store().map_err(std::io::Error::other)?;
                         let mut task = store.wake_task(
                             id,
@@ -821,6 +850,19 @@ mod tests {
         assert_eq!(again[0].text, "- mail: still red, no reply for 2 h.");
         let different = red_notices(&mut seen, &lines, due, "another", &heard);
         assert_eq!(different[0].text, "- mail: no reply for 2 h.");
+    }
+
+    #[test]
+    fn an_unread_first_look_does_not_clear_a_warning_another_copy_handled() {
+        let heard = BTreeMap::from([(warning_id("other", "mail: offline"), 10)]);
+        let mut seen = Doctor::default();
+        for at in [20, 30] {
+            let unread = [json!({"area":"mail","ok":true,"unread":true})];
+            assert!(red_notices(&mut seen, &unread, at, "other", &heard).is_empty());
+            seen.read_ms = Some(at);
+        }
+        let red = [json!({"area":"mail","ok":false,"says":"offline"})];
+        assert!(red_notices(&mut seen, &red, 40, "other", &heard).is_empty());
     }
 
     #[test]

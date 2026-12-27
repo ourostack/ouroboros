@@ -682,6 +682,12 @@ fn peer_warning_queued_while_the_fleet_turn_runs_is_checked_again_before_it_star
     w.pass(4 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "down for 3 h"), 0);
     assert!(!b.store.list_scheduled_tasks().unwrap()[0].enabled);
+    // The scheduler retired this wake on the strength of the other copy's note.
+    // If the note goes away, there is still no completed delivery here.
+    w.clock.advance(30 * MINUTE);
+    check_peer(&b, &["mail"]);
+    let tasks = b.store.list_scheduled_tasks().unwrap();
+    assert_eq!(tasks.iter().filter(|task| task.enabled).count(), 1);
 }
 
 #[test]
@@ -712,6 +718,17 @@ fn peer_warning_already_covered_is_left_out_of_a_mixed_wake() {
     assert_eq!(total(&[&a, &b], "sync: down for 3 h"), 1);
     assert_eq!(total(&[&a, &b], "mail: down for 3 h"), 0);
     assert_eq!(total(&[&a, &b], "has 1 line(s) that turned red"), 1);
+    w.clock.advance(30 * MINUTE);
+    check_peer(&b, &["sync", "mail"]);
+    let pending = b
+        .store
+        .list_scheduled_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.enabled)
+        .unwrap();
+    assert!(pending.prompt.contains("mail: down"));
+    assert!(!pending.prompt.contains("sync: down"));
 }
 
 #[test]

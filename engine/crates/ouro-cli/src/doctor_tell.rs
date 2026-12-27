@@ -393,8 +393,15 @@ pub(crate) fn tell(
         for (m, lines) in read {
             agents.push(m.agent.as_str());
             if m.agent != target {
-                let red = lines.iter().filter(|l| !l.ok).map(|l| key(&m.agent, l));
-                reads.observe(&m.agent, run.read_ms, red, |k| unread(k, results));
+                let red = lines
+                    .iter()
+                    .filter(|l| !l.ok || l.unread && l.problem.is_some())
+                    .map(|l| key(&m.agent, l));
+                let missing = lines
+                    .iter()
+                    .filter(|l| l.unread && (!l.ok || l.problem.is_none()))
+                    .map(|l| l.area.clone());
+                reads.observe(&m.agent, run.read_ms, red, missing, |k| unread(k, results));
             }
         }
         agents.is_empty()
@@ -949,6 +956,10 @@ mod tests {
             (peers::warning_id("other", "mail: down")):now - 1
         }});
         std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        let mut unknown = green.clone();
+        unknown[0].1[1].unread = true;
+        assert_eq!(runs.run(None, &unknown, &unknown)["sent"], false);
+        assert_eq!(runs.run(None, &unknown, &unknown)["sent"], false);
         assert_eq!(runs.run(None, &red, &red)["sent"], false);
         assert_eq!(runs.run(None, &red, &red)["sent"], false);
         assert_eq!(runs.run(None, &green, &green)["sent"], false);
