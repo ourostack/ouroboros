@@ -289,7 +289,29 @@ impl Bundle {
                 ptr,
                 SECURITY_DESCRIPTOR_REVISION,
             ))?;
-            check(SetSecurityDescriptorDacl(ptr, 1, new_acl, 0))?;
+            let (mut control, mut revision) = (0, 0);
+            check(GetSecurityDescriptorControl(
+                sd,
+                &mut control,
+                &mut revision,
+            ))?;
+            check(SetSecurityDescriptorDacl(
+                ptr,
+                1,
+                new_acl,
+                i32::from(control & SE_DACL_DEFAULTED != 0),
+            ))?;
+            // Preserve how NTFS treats every other entry, including inherited and
+            // protected entries. A fresh descriptor otherwise resets that policy.
+            let inheritance = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+            if control & SE_DACL_AUTO_INHERITED != 0 {
+                control |= SE_DACL_AUTO_INHERIT_REQ;
+            }
+            check(SetSecurityDescriptorControl(
+                ptr,
+                inheritance,
+                control & inheritance,
+            ))?;
             // Unlike SetSecurityInfo, this does not propagate inherited rights down the tree.
             check(SetKernelObjectSecurity(
                 handle,
@@ -439,7 +461,7 @@ fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
-        out.stdout
+        String::from_utf8_lossy(&out.stdout).into_owned()
     };
     let before = entries(&root);
     let state = entries(&root.join("state"));

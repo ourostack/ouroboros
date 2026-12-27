@@ -167,8 +167,20 @@ pub(super) fn create(
         .chain([0])
         .collect();
     let cwd: Vec<_> = cwd.as_os_str().encode_wide().chain([0]).collect();
-    // No parent environment, shell AutoRun, current-directory search or user PATH.
-    let mut env = format!("ComSpec={program}\0NoDefaultCurrentDirectoryInExePath=1\0");
+    // Userenv needs the account's profile paths to redirect LOCALAPPDATA, TEMP and TMP
+    // into the AppContainer. Never inherit the daemon's environment or its search path.
+    let location = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .filter(|v| Path::new(v).is_absolute())
+            .ok_or_else(|| {
+                io::Error::other(format!("Windows account lacks an absolute {key} path"))
+            })
+    };
+    let local = location("LOCALAPPDATA")?;
+    let profile = location("USERPROFILE")?;
+    let mut env =
+        format!("ComSpec={program}\0LOCALAPPDATA={local}\0NoDefaultCurrentDirectoryInExePath=1\0");
     for (key, value) in command.get_envs() {
         if key == "OURO_SESSION_ID"
             && let Some(value) = value.and_then(|v| v.to_str())
@@ -177,7 +189,7 @@ pub(super) fn create(
         }
     }
     env.push_str(&format!(
-        "PATH={system}\0SystemRoot={windows}\0windir={windows}\0\0"
+        "PATH={system}\0SystemRoot={windows}\0TEMP={local}\\Temp\0TMP={local}\\Temp\0USERPROFILE={profile}\0windir={windows}\0\0"
     ));
     let env: Vec<_> = env.encode_utf16().collect();
     let (stdin, eof) = io::pipe()?;
@@ -280,13 +292,15 @@ pub(super) fn create(
             cwd.as_ptr(),
             &startup.StartupInfo,
             &mut info,
-        ))?;
+        ))
+        .map_err(|e| io::Error::other(format!("CreateProcessW for the AppContainer: {e}")))?;
         (
             OwnedHandle::from_raw_handle(info.hProcess),
             OwnedHandle::from_raw_handle(info.hThread),
         )
     };
-    verify_token(&process, bundle.sid())?;
+    verify_token(&process, bundle.sid())
+        .map_err(|e| io::Error::other(format!("checking the AppContainer token: {e}")))?;
     Ok(Suspended {
         process: Process {
             handle: process,
