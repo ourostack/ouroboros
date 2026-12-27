@@ -2520,10 +2520,20 @@ impl Daemon {
 
     /// Gives the agent the Desk that `home` holds: its skills, and a server for each of its
     /// desks, then the plugins `agent.json` names. An agent that turned Desk off gets only those.
-    pub fn with_desk(mut self, home: Option<PathBuf>) -> Self {
+    pub fn with_desk(self, home: Option<PathBuf>) -> Self {
+        self.configure_desk(home, false)
+    }
+
+    /// Start with the installed skills. An offline start keeps its snapshot even if another
+    /// process installs the missing plugins or a Desk server restores its own copy later.
+    pub fn with_startup_desk(self, home: Option<PathBuf>) -> Self {
+        self.configure_desk(home, true)
+    }
+
+    fn configure_desk(mut self, home: Option<PathBuf>, starting: bool) -> Self {
         self.desk_home = home;
         let bundle = self.bundle().clone();
-        let extensions = self.load_extensions(&bundle);
+        let extensions = self.load_extensions(&bundle, starting);
         self.versions = Arc::new(BundleVersion::new(bundle, extensions));
         self.with_configured_mcp()
     }
@@ -2541,22 +2551,43 @@ impl Daemon {
 
     /// The skills and plugins of `bundle`, with the agent's Desk and the plugins `agent.json`
     /// names when this machine has them.
-    fn load_extensions(&self, bundle: &Bundle) -> Arc<BundleExtensions> {
-        let mut plugins: Vec<_> = self
-            .desk()
-            .filter(|desk| desk.is_ok())
-            .into_iter()
-            .collect();
+    fn load_extensions(&self, bundle: &Bundle, starting: bool) -> Arc<BundleExtensions> {
+        let mut unavailable = self.extensions().unavailable_at_start.clone();
+        unavailable.retain(|name, _| {
+            name == "desk" && bundle.agent.desk || bundle.agent.plugins.contains(name)
+        });
+        let mut plugins = Vec::new();
+        if !unavailable.contains_key("desk")
+            && let Some(desk) = self.desk()
+        {
+            match desk {
+                Ok(plugin) => plugins.push(Ok(plugin)),
+                Err(why) if starting => {
+                    unavailable.insert("desk".into(), format!(
+                        "Desk skills were unavailable at startup: {why}. Once installed, run `ouro-v2 restart` to use them."
+                    ));
+                }
+                Err(_) => {}
+            }
+        }
         let mut absent = Vec::new();
         for (home, name) in self.named_plugins(bundle) {
-            if hands::desk::missing(home, name).is_some() {
-                absent.push((home.to_path_buf(), name.clone()));
+            if unavailable.contains_key(name) {
+                continue;
+            }
+            if let Some(why) = hands::desk::missing_for(home, name, starting) {
+                if starting {
+                    unavailable.insert(name.clone(), self.redactor.redact(&why));
+                } else {
+                    absent.push((home.to_path_buf(), name.clone()));
+                }
             } else {
                 plugins.push(hands::desk::load_named(home, name));
             }
         }
         let mut extensions = BundleExtensions::load(bundle.root(), plugins);
         extensions.absent = absent;
+        extensions.unavailable_at_start = unavailable;
         Arc::new(extensions)
     }
 
@@ -5278,10 +5309,11 @@ impl Daemon {
         let came = absent
             .iter()
             .any(|(home, name)| hands::desk::missing(home, name).is_none())
-            || latest.extensions.plugins.iter().all(|p| p.name != "desk")
+            || !latest.extensions.unavailable_at_start.contains_key("desk")
+                && latest.extensions.plugins.iter().all(|p| p.name != "desk")
                 && self.desk().is_some_and(|desk| desk.is_ok());
         let extensions = match reload {
-            BundleReload::Unchanged if came => self.load_extensions(watcher.bundle()),
+            BundleReload::Unchanged if came => self.load_extensions(watcher.bundle(), false),
             BundleReload::Unchanged => return,
             BundleReload::Unreadable(why) => {
                 self.sink.emit(
@@ -5304,7 +5336,7 @@ impl Daemon {
                     || changed.iter().any(|path| path.starts_with("skills/"))
                     || watcher.bundle().agent.plugins != latest.bundle.agent.plugins
                 {
-                    self.load_extensions(watcher.bundle())
+                    self.load_extensions(watcher.bundle(), false)
                 } else {
                     Arc::clone(&latest.extensions)
                 }

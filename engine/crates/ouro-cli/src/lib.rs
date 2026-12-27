@@ -2510,7 +2510,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                     ),
                 )));
             }
-            daemon.with_desk(user_home_dir())
+            daemon.with_startup_desk(user_home_dir())
         };
         #[cfg(windows)]
         if let Err(error) = daemon.observe_commands() {
@@ -3924,20 +3924,29 @@ fn prepare_desk(daemon: &Daemon, limit: Duration) -> Result<(), String> {
         let _ = node_done.send(Ok(()));
     });
     std::thread::spawn(move || {
-        let _ = done.send(home.map_or(Ok(()), |home| {
-            use ouro_daemon::hands::desk;
-            if desk {
-                std::fs::create_dir_all(&own).map_err(|e| format!("{}: {e}", own.display()))?;
-            }
-            desk::fetch(&home, desk, &plugins)
-        }));
+        let Some(home) = home else {
+            let _ = done.send(Ok(()));
+            return;
+        };
+        if desk && let Err(e) = std::fs::create_dir_all(&own) {
+            let _ = done.send(Err(format!("{}: {e}", own.display())));
+            return;
+        }
+        ouro_daemon::hands::desk::fetch(&home, desk, &plugins, |result| {
+            let _ = done.send(result);
+        });
     });
+    use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
+    let log = RedactingSink::new(
+        EchoSink::stderr(daemon.telemetry_sink(), Level::Warn),
+        daemon.redactor(),
+    );
     finish_desk(node, fetched, start, limit, |why| {
-        daemon.telemetry_sink().emit(
-            ouro_core::telemetry::TelemetryEvent::new(
+        log.emit(
+            TelemetryEvent::new(
                 "daemon",
                 "desk_not_ready",
-                ouro_core::telemetry::Level::Warn,
+                Level::Warn,
                 daemon.clock().now_ms(),
             )
             .attr("error", why),
