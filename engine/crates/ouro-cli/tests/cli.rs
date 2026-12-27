@@ -1380,6 +1380,7 @@ fn assert_socket_after_up(up: &Value, status: &Value) {
             "up_has_socket": expected.is_some(),
             "status_has_socket": actual.is_some(),
             "same_socket": same_socket,
+            "daemon_silent": data["daemon_silent"]["why"].as_str(),
         })
     );
 }
@@ -1404,16 +1405,16 @@ fn status_keeps_the_socket_from_up_when_the_running_daemon_stops_answering() {
         );
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let next = |path: &str| {
+                let next = |paths: &[&str]| {
                     let request = server
                         .recv_timeout(ouro_daemon::ControlClient::DEFAULT_READ_TIMEOUT)
                         .unwrap()
                         .expect("control request");
-                    assert_eq!(request.url(), path);
+                    assert!(paths.contains(&request.url()), "{}", request.url());
                     request
                 };
                 let answer = |path| {
-                    next(path)
+                    next(&[path])
                         .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
                         .unwrap();
                 };
@@ -1422,8 +1423,10 @@ fn status_keeps_the_socket_from_up_when_the_running_daemon_stops_answering() {
                 if hang_up_on == "/v1/status" {
                     answer("/v1/health");
                 }
-                // Drop the reply, not the listener: the daemon still runs.
-                drop(next(hang_up_on).into_writer());
+                // Drop the reply, not the listener: the daemon still runs. A machine that stalled past
+                // the health check's two seconds skips the status request, owes the same answer, and
+                // goes straight to noting the command's use.
+                drop(next(&[hang_up_on, "/v1/usage"]).into_writer());
             });
             let up = json_of(&call(&["up", "--synthetic", "--bundle", b, "--json"]));
             assert_eq!(up["data"]["already_running"], true);
@@ -1458,7 +1461,11 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(up_out.status.success(), "up failed: {}", up_out.status);
+    assert!(
+        up_out.status.success(),
+        "up failed: {}",
+        String::from_utf8_lossy(&up_out.stderr)
+    );
     let up_v: Value = serde_json::from_slice(&up_out.stdout).unwrap();
     assert_eq!(up_v["data"]["already_running"], false);
     #[cfg(any(unix, windows))]
@@ -1477,7 +1484,7 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
     assert!(
         st_out.status.success(),
         "status after up failed: {}",
-        st_out.status
+        String::from_utf8_lossy(&st_out.stderr)
     );
     let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
     #[cfg(any(unix, windows))]
