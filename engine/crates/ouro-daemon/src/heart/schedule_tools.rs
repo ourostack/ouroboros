@@ -1,12 +1,13 @@
-//! Agent tools for scheduling durable one-shot reminders and recurring autonomous tasks,
+//! Agent tools for handing off long jobs (`hand_off`, kept in [`crate::heart::hand_off`]),
+//! scheduling durable one-shot reminders and recurring autonomous tasks,
 //! inspecting synced habits, pausing and resuming watches, cancelling scheduled tasks, and manually
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
-use crate::heart::monitors;
 use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
+use crate::heart::{hand_off, monitors};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -199,6 +200,7 @@ impl ScheduleTools {
             "target_sense": task.target_sense,
             "target_conversation_id": task.target_conversation_id,
             "machine": machine,
+            "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -236,10 +238,13 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled.
+    /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled, and a
+    /// handed-off job and its wake, only with the trust it was handed off with.
     fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
-        !ctx.trust.is_guest()
-            || task.created_by_session == Some(ouro_hands::chat_of(Some(&self.store), ctx))
+        let own = !ctx.trust.is_guest()
+            || task.created_by_session == Some(ouro_hands::chat_of(Some(&self.store), ctx));
+        own && (resolve_task_trust(task) <= ctx.trust
+            || !hand_off::is_of_one(&self.store, &task.id))
     }
 
     /// The machines the agent runs on, by id and name.
@@ -395,6 +400,15 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
+    fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        let now_ms = self.clock.now_ms();
+        let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx)?;
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+        Ok(self.scrub(&done))
+    }
+
     fn list_scheduled_tasks(
         &self,
         call: &ToolCall,
@@ -520,6 +534,7 @@ impl ScheduleTools {
                 "runs_as": runs_as,
                 "machine": machine,
                 "last_receipt": last_receipt,
+                "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -1056,8 +1071,27 @@ impl ToolExecutor for ScheduleTools {
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
+                "hand_off",
+                "Move a long job out of this chat so you can keep answering here. It runs on its own, with your tools and the trust of this turn, and survives a restart. You are woken in a turn of your own once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead. Three ways to call it: `job` with `done_when` hands a job off; `id` with `say` answers one, tells it something or has one that ended go on; `ask` is for inside a job, when it can't go on without an answer. `list_scheduled_tasks` shows your jobs and `cancel_scheduled_task` stops one.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat: what to do, and the files, links and facts it needs."},
+                        "done_when": {"type": "string", "description": "With job: what is true when it is done, so the result can be checked."},
+                        "words": {"type": "string", "description": "With job: what the person wrote, copied letter for letter. Needed with answer_to."},
+                        "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
+                        "by": {"type": "string", "description": "With job: when they want it, if they said."},
+                        "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
+                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it."},
+                        "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
+                        "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "list_scheduled_tasks",
-                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
+                "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. A handed-off job with `asks` waits for its answer (`hand_off` with `id` and `say`). One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -1139,6 +1173,7 @@ impl ToolExecutor for ScheduleTools {
             "tune_watch" => self.tune_watch(&call.input, ctx),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
+            "hand_off" => self.hand_off(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),
             other => Err(format!(
                 "unknown schedule tool `{other}` in session {}",

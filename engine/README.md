@@ -199,7 +199,11 @@ The other copies leave that work alone while the machine's note is less than 3 m
 
 A copy that can't reach the bundle's git remote, or can't read a note because it lacks the key, can't tell whether that machine is up. It leaves the machine's work alone until it has read the notes and seen the machine go quiet, so the work runs late if the machine died meanwhile. `ouro-v2 doctor` then has a `waiting` line with the work and the reason. Work that names no machine, and messages from people, don't wait for this. With `sync` off or no remote in the bundle's git, the copy counts as the only one and runs everything.
 
-A background job, a watch and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and watches are lost with it.
+A background job, a watch, a handed-off job (`hand_off`) and an unfinished turn stay with the machine that started them for good, because their processes and records are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and watches are lost with it.
+
+#### Long jobs, out of the chat
+
+`hand_off` moves a long job out of the chat it was asked for in, so the agent can go on answering there. The job is a scheduled task with a session of its own, `scheduled:<id>`, so it survives a restart. It carries what to do, what done means, the person's exact words and the chat and thread to answer in. The agent is woken once each when the job ends, asks something or goes quiet, or is told in the turn it is already in. An answer (`hand_off` with `id` and `say`) starts the job again in the same session, and so does telling one that ended to go on. A job that stops early comes back with the reason. With `tries`, several copies do the same job, and their results come back together. A job is quiet when it finishes no step for `scheduler.detachedTurnIdleMinutes` in `agent.json`, 15 minutes unless set. `list_scheduled_tasks` shows the jobs, and `cancel_scheduled_task` stops one.
 
 **Pause a watch without cancelling it.** On the machine shown by `list_scheduled_tasks`, use `tune_watch {"id":"<watch-id>","status":"paused"}`. The scheduler saves the pause, stops the job and holds even an already queued wake across restarts. If a wake is running, wait for that turn to finish and try again. The board and task list say `paused`. Stopping a process by hand does not save a pause.
 

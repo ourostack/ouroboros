@@ -2995,7 +2995,13 @@ fn run_child(
         cancel,
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
-    let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
+    let own_jobs = OwnJobs::of_turn(
+        &rt.store,
+        &rt.redactor,
+        &cfg.session_id,
+        cfg.trust,
+        rt.clock.now_ms(),
+    );
     let result = run_turn_observed(
         &deps,
         &cfg,

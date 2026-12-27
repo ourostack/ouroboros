@@ -1,0 +1,510 @@
+//! Handed-off jobs end to end: `hand_off` moves a job out of the chat, and that chat is woken once
+//! each when the job ends, asks something or goes quiet.
+
+use crate::lanes_reminders_checkpoints::{
+    Reply, ScriptedModel, TeamsSense, call, make_bundle, ms, say,
+};
+use ouro_arc::{ArcStore, TASK_WATCHING};
+use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
+use ouro_daemon::heart::monitors::scan;
+use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
+const MINUTE: u64 = 60_000;
+
+struct World {
+    teams: Option<TeamsSense>,
+    scheduler: BackgroundScheduler,
+    model: Arc<ScriptedModel>,
+    daemon: Arc<Daemon>,
+    clock: Arc<ManualClock>,
+    root: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+/// A model that does the jobs with `job`, given how many turns of a job have begun and the request,
+/// and that in a wake sends all it was told, with the arguments it was given.
+fn model(job: impl Fn(&str, &ModelRequest) -> Reply + Send + Sync + 'static) -> Arc<ScriptedModel> {
+    ScriptedModel::new(move |_, request| {
+        let prompt = newest_prompt(request);
+        let Some((_, told)) = prompt.split_once("[Scheduled Task: A job you handed off") else {
+            return job(&prompt, request);
+        };
+        if has_result(request) {
+            return Ok(say("Told them."));
+        }
+        let (_, to) = told.split_once("plus `text`: ").unwrap();
+        let mut input: Value = serde_json::from_str(to.lines().next().unwrap()).unwrap();
+        input["text"] = json!(told);
+        Ok(call("send", "send_message", input))
+    })
+}
+
+/// The text of the newest message that isn't a tool's result.
+fn newest_prompt(request: &ModelRequest) -> String {
+    let mut texts = request.messages.iter().rev();
+    texts
+        .find_map(|m| Some(m.text()).filter(|t| m.role == Role::User && !t.is_empty()))
+        .unwrap_or_default()
+}
+
+/// Whether the request answers a tool call rather than opening a turn.
+fn has_result(request: &ModelRequest) -> bool {
+    request.messages.last().is_some_and(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ouro_core::ContentBlock::ToolResult { .. }))
+    })
+}
+
+fn world(model: Arc<ScriptedModel>) -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "handy", json!({}));
+    let clock = Arc::new(ManualClock::new(ms("2026-12-27T17:00:00Z")));
+    let (daemon, scheduler) = open(&root, &clock, &model);
+    let teams = Some(TeamsSense::connect(&daemon, &root));
+    World {
+        teams,
+        scheduler,
+        model,
+        daemon,
+        clock,
+        root,
+        _dir: dir,
+    }
+}
+
+fn open(
+    root: &Path,
+    clock: &Arc<ManualClock>,
+    model: &Arc<ScriptedModel>,
+) -> (Arc<Daemon>, BackgroundScheduler) {
+    let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+    let scheduler = BackgroundScheduler::new(
+        Arc::clone(&daemon),
+        Arc::clone(model) as Arc<dyn ModelExecutor>,
+        SchedulerConfig::default(),
+    );
+    (daemon, scheduler)
+}
+
+fn comparison() -> Value {
+    json!({
+        "job": "Compare tram A and tram B.",
+        "done_when": "Every fare is in the table.",
+        "words": WORDS,
+        "answer_to": {"sense": "teams", "conversation_id": "conv-nora", "in_reply_to": "msg-7"},
+    })
+}
+
+impl World {
+    fn arc(&self) -> ArcStore {
+        self.daemon.arc_store().unwrap()
+    }
+
+    /// Calls `hand_off` from a turn of the chat, and returns its result and whether it's an error.
+    fn hand_off_as(&self, trust: Trust, input: &Value) -> (String, bool) {
+        self.tool(trust, "hand_off", input)
+    }
+
+    fn tool(&self, trust: Trust, tool: &str, input: &Value) -> (String, bool) {
+        self.clock.advance(1_000);
+        let mut req = TurnRequest::new("cli", &format!("/tool {tool} {input}"));
+        req.trust = trust;
+        self.daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel))
+            .unwrap();
+        let path = self.root.join("state/sessions/cli.history.json");
+        let history: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let blocks = history.iter().rev().flat_map(|m| {
+            let blocks = m["content"].as_array().cloned();
+            blocks.unwrap_or_default()
+        });
+        let result = blocks
+            .into_iter()
+            .find(|b| b["type"] == "tool_result")
+            .unwrap();
+        let text = result["content"].as_str().unwrap().to_string();
+        (text, result["is_error"].as_bool().unwrap_or(false))
+    }
+
+    /// Hands `input` off and returns the jobs' ids.
+    fn hand_off(&self, input: &Value) -> Vec<String> {
+        let (text, is_error) = self.hand_off_as(Trust::Family, input);
+        assert!(!is_error, "{text}");
+        let result: Value = serde_json::from_str(&text).unwrap();
+        serde_json::from_value(result["handed_off"].clone()).unwrap()
+    }
+
+    fn say(&self, id: &str, words: &str) {
+        let (text, is_error) = self.hand_off_as(Trust::Family, &json!({"id": id, "say": words}));
+        assert!(!is_error, "{text}");
+    }
+
+    /// Lets the scheduler do all that is due now.
+    fn settle(&self) {
+        for _ in 0..6 {
+            self.clock.advance(1_000);
+            let report = self.scheduler.tick();
+            assert!(
+                report.errors.iter().all(|e| e.contains("the tram site")),
+                "{:?}",
+                report.errors
+            );
+        }
+    }
+
+    /// What was sent to Nora's chat.
+    fn sent(&self) -> Vec<String> {
+        let sent = self.teams.as_ref().unwrap().sent();
+        sent.iter()
+            .map(|p| {
+                assert_eq!(p.conversation_id, "conv-nora");
+                assert_eq!(p.in_reply_to.as_deref(), Some("msg-7"));
+                p.text.clone()
+            })
+            .collect()
+    }
+
+    fn status(&self, id: &str) -> String {
+        self.arc()
+            .get_scheduled_task(id)
+            .unwrap()
+            .unwrap()
+            .body
+            .status
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        if let Some(teams) = self.teams.take() {
+            teams.close(&self.daemon);
+        }
+    }
+}
+
+#[test]
+fn a_finished_strand_wakes_the_chat_that_asked() {
+    let w = world(model(|_, _| Ok(say("Tram A is 2 euros cheaper."))));
+    w.hand_off(&comparison());
+    assert_eq!(
+        w.model.requests().len(),
+        0,
+        "the chat's own turn didn't do it"
+    );
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for part in [
+        "It finished, and says:\nTram A is 2 euros cheaper.",
+        "Done means: Every fare is in the table.",
+    ] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+}
+
+#[test]
+fn a_less_trusted_turn_neither_reads_nor_cancels_the_wake() {
+    let w = world(model(|_, _| Ok(say("Tram A."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    let wake = json!({"id": format!("wake-{id}-1")});
+    w.settle();
+    let (text, _) = w.tool(Trust::Family, "list_scheduled_tasks", &wake);
+    assert!(text.contains("Tram A."), "{text}");
+    let (text, _) = w.tool(Trust::Friend, "list_scheduled_tasks", &wake);
+    assert!(!text.contains("Tram A."), "{text}");
+    let (text, is_error) = w.tool(Trust::Friend, "cancel_scheduled_task", &wake);
+    assert!(is_error, "{text}");
+}
+
+#[test]
+fn the_words_arrive_exactly() {
+    let w = world(model(|_, _| Ok(say("Done."))));
+    w.hand_off(&comparison());
+    w.settle();
+    let prompts = w.model.prompts();
+    let words = format!("in their words:\n{WORDS}\n");
+    assert!(prompts[0].contains(&words), "the job: {}", prompts[0]);
+    assert!(prompts[1].contains(&words), "the wake: {}", prompts[1]);
+}
+
+#[test]
+fn a_strand_that_asks_wakes_it_too() {
+    let w = world(model(|prompt, request| {
+        Ok(if prompt.contains("word 1)\n2024, please") {
+            say("The 2024 fares are in the table.")
+        } else if has_result(request) {
+            say("The table is ready but for the year.")
+        } else {
+            call("ask", "hand_off", json!({"ask": "Which year?"}))
+        })
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("It asks: Which year?"), "{}", sent[0]);
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    let (listed, _) = w.tool(Trust::Family, "list_scheduled_tasks", &json!({}));
+    assert!(listed.contains("Which year?"), "{listed}");
+
+    w.say(&id, "2024, please");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("The 2024 fares are in the table."));
+    // It went on in the session it asked in.
+    let requests = w.model.requests();
+    let went_on = requests
+        .iter()
+        .find(|r| newest_prompt(r).contains("2024, please"))
+        .unwrap();
+    let before: Vec<String> = went_on.messages.iter().map(|m| m.text()).collect();
+    assert!(before.iter().any(|t| t.contains("ready but for the year")));
+}
+
+#[test]
+fn one_that_goes_quiet_wakes_it() {
+    let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
+    let seen = Arc::clone(&running);
+    let w = world(model(move |_, _| {
+        let (daemon, clock) = seen.get().unwrap();
+        let look = |minutes: u64| {
+            clock.advance(minutes * MINUTE);
+            let found = scan(daemon, clock.now_ms());
+            assert!(found.errors.is_empty(), "{:?}", found.errors);
+            found.fired.len()
+        };
+        // A step this long: nothing at first, then one wake, and no second.
+        assert_eq!((look(14), look(2), look(30)), (0, 1, 0));
+        Ok(say("Here at last."))
+    }));
+    let _ = running.set((Arc::clone(&w.daemon), Arc::clone(&w.clock)));
+    w.hand_off(&comparison());
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    let quiet = "no step finished for 16 minutes";
+    assert!(sent.iter().any(|t| t.contains(quiet)), "{sent:#?}");
+    assert!(sent.iter().any(|t| t.contains("Here at last.")));
+}
+
+#[test]
+fn nobody_is_woken_twice_when_a_wait_is_running() {
+    let w = world(model(|_, _| Ok(say("Tram A it is."))));
+    // Its turn hands the job off and goes on until the job has ended.
+    let scheduler = Arc::new(open(&w.root, &w.clock, &w.model));
+    let (inside, clock) = (Arc::clone(&scheduler), Arc::clone(&w.clock));
+    let chat = ScriptedModel::new(move |step, _| {
+        Ok(match step {
+            0 => call("off", "hand_off", comparison()),
+            1 => {
+                for _ in 0..3 {
+                    clock.advance(1_000);
+                    let ran = inside.1.tick().tasks_ran;
+                    assert!(!ran.iter().any(|id| id.starts_with("wake-")), "{ran:?}");
+                }
+                call("look", "list_scheduled_tasks", json!({}))
+            }
+            _ => say("Tram A."),
+        })
+    });
+    let mut req = TurnRequest::new("cli", "Which tram?");
+    req.trust = Trust::Family;
+    w.daemon
+        .run_turn_arc(&req, Arc::clone(&chat) as Arc<dyn ModelExecutor>)
+        .unwrap();
+    let last = chat.requests().pop().unwrap();
+    let heard: Vec<String> = last.messages.iter().map(|m| m.text()).collect();
+    let news = heard.iter().filter(|t| t.contains("Tram A it is.")).count();
+    assert_eq!(news, 1, "{heard:#?}");
+    w.settle();
+    assert_eq!(w.sent(), Vec::<String>::new());
+}
+
+#[test]
+fn a_handed_off_job_survives_a_restart() {
+    let mut w = world(model(|_, _| Ok(say("Tram B, after all."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    let now = w.clock.now_ms();
+    assert_eq!(scan(&w.daemon, now).fired, [id.clone()]);
+    // The daemon goes down in the middle of the job's turn.
+    let claimed = w
+        .arc()
+        .claim_due_scheduled_task(now, "cut-off", false, &[])
+        .unwrap();
+    assert!(claimed.is_some());
+    w.teams.take().unwrap().close(&w.daemon);
+    (w.daemon, w.scheduler) = open(&w.root, &w.clock, &w.model);
+    w.teams = Some(TeamsSense::connect(&w.daemon, &w.root));
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert!(sent[0].contains("Tram B, after all."));
+}
+
+#[test]
+fn what_it_was_told_is_not_lost_with_a_turn_cut_off_after_its_last_step() {
+    let w = world(model(|prompt, _| {
+        Ok(say(if prompt.contains("Fares in kronor") {
+            "In kronor."
+        } else {
+            "In euros."
+        }))
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    w.say(&id, "Fares in kronor");
+    // The turn that had ended is claimed again, as when the daemon went down before saying so.
+    let arc = w.arc();
+    let rec = arc.get_scheduled_task(&id).unwrap().unwrap();
+    let mut task = rec.body;
+    (task.status, task.enabled) = ("active".into(), true);
+    task.next_run_ms = task.last_run_ms;
+    let task = serde_json::to_value(task).unwrap();
+    arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, &id, rec.generation, &task)
+        .unwrap();
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("In kronor."), "{}", sent[1]);
+}
+
+#[test]
+fn a_job_that_cannot_take_in_what_it_is_told_says_so_and_does_not_start_over() {
+    let w = world(model(|_, _| Ok(say("In euros."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    w.say(&id, "Fares in kronor");
+    // From now on a hook stops each turn before the model is asked.
+    std::fs::write(
+        w.root.join("hooks.json"),
+        r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#,
+    )
+    .unwrap();
+    w.settle();
+    w.settle();
+    let ran = w.arc().list_habit_receipts(Some(&id)).unwrap().len();
+    assert_eq!(ran, 3, "once at first, then twice for what it was told");
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    let lost = "it didn't get to \"Fares in kronor\"";
+    let wakes = tasks.iter().filter(|t| t.prompt.contains(lost)).count();
+    assert_eq!(wakes, 1, "{tasks:#?}");
+}
+
+#[test]
+fn three_tries_come_back_side_by_side() {
+    let w = world(model(|prompt, _| {
+        let nth = (1..=3).find(|n| prompt.contains(&format!("This is try {n} of 3")));
+        Ok(say(&format!("Result number {}.", nth.unwrap())))
+    }));
+    let mut job = comparison();
+    job["tries"] = json!(3);
+    assert_eq!(w.hand_off(&job).len(), 3);
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for n in 1..=3 {
+        assert!(
+            sent[0].contains(&format!("Result number {n}.")),
+            "{}",
+            sent[0]
+        );
+    }
+}
+
+#[test]
+fn one_that_stops_early_says_why_and_can_go_on() {
+    let w = world(model(|prompt, request| {
+        if prompt.contains("word 1)\nThe site is back") {
+            return Ok(say("All fares are in."));
+        }
+        if has_result(request) {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        let mut step = call("look", "list_scheduled_tasks", json!({}));
+        step.insert(
+            0,
+            ouro_core::ModelEvent::TextDelta("Tram A is done; B is next.".into()),
+        );
+        Ok(step)
+    }));
+    let id = w.hand_off(&comparison()).remove(0);
+    for _ in 0..4 {
+        w.settle();
+        w.clock.advance(6 * MINUTE);
+    }
+    let sent = w.sent();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    for part in ["It stopped early", "the tram site is down", "B is next"] {
+        assert!(sent[0].contains(part), "{part}: {}", sent[0]);
+    }
+    w.say(&id, "The site is back");
+    w.settle();
+    let sent = w.sent();
+    assert_eq!(sent.len(), 2, "{sent:#?}");
+    assert!(sent[1].contains("All fares are in."));
+}
+
+#[test]
+fn a_cancelled_job_wakes_nobody() {
+    let w = world(model(|_, _| Ok(say("Never read."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    let (text, is_error) = w.tool(Trust::Family, "cancel_scheduled_task", &json!({"id": id}));
+    assert!(!is_error, "{text}");
+    w.settle();
+    assert_eq!(w.model.requests().len(), 0);
+    assert_eq!(w.sent(), Vec::<String>::new());
+    let (text, is_error) = w.hand_off_as(Trust::Family, &json!({"id": id, "say": "Go on"}));
+    assert!(is_error && text.contains("was cancelled"), "{text}");
+}
+
+#[test]
+fn a_hand_off_it_cannot_carry_is_refused_with_why() {
+    let w = world(model(|_, _| Ok(say("Done."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    let without = |key: &str| {
+        let mut job = comparison();
+        job.as_object_mut().unwrap().remove(key);
+        job
+    };
+    for (trust, input, why) in [
+        (Trust::Stranger, comparison(), "hand_off"),
+        (
+            Trust::Friend,
+            json!({"id": id, "say": "Stop"}),
+            "more trust",
+        ),
+        (
+            Trust::Family,
+            json!({"id": "nope", "say": "Stop"}),
+            "no job `nope`",
+        ),
+        (
+            Trust::Family,
+            json!({"ask": "Which year?"}),
+            "from inside it",
+        ),
+        (Trust::Family, json!({}), "pass one of these"),
+        (Trust::Family, without("words"), "`words` is required"),
+        (
+            Trust::Family,
+            without("done_when"),
+            "`done_when` is required",
+        ),
+    ] {
+        let (text, is_error) = w.hand_off_as(trust, &input);
+        assert!(is_error && text.contains(why), "{input}: {text}");
+    }
+    let list = json!({"id": id});
+    let (seen, _) = w.tool(Trust::Friend, "list_scheduled_tasks", &list);
+    assert!(!seen.contains("tram A"), "{seen}");
+    let (text, is_error) = w.tool(Trust::Friend, "cancel_scheduled_task", &list);
+    assert!(is_error, "{text}");
+    assert_eq!(w.status(&id), TASK_WATCHING);
+}
