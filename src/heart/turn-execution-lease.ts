@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { emitNervesEvent } from "../nerves/runtime"
 
+/** Why a job was stopped when an error nothing caught came out of it. Its messages count that as a failed try, as they do when a process dies. */
+export class JobCrashedError extends Error {}
+
 const leaseContext = new AsyncLocalStorage<boolean>()
 let queueTail = Promise.resolve()
 /** Turns holding or waiting for the lease. */

@@ -12,8 +12,8 @@ vi.mock("../../mind/pending", async (importOriginal) => ({
 }))
 
 import { getAgentName, getAgentRoot, resetIdentity, runAsAgent, setAgentName } from "../../heart/identity"
-import { createPrivateRuntimeMessageHandler, startPrivateRuntimeInProcess } from "../../heart/private-runtime-host"
-import { withTurnExecutionLease } from "../../heart/turn-execution-lease"
+import { crashJobOfStrayError, createPrivateRuntimeMessageHandler, startPrivateRuntimeInProcess } from "../../heart/private-runtime-host"
+import { JobCrashedError, withTurnExecutionLease } from "../../heart/turn-execution-lease"
 import { DaemonProcessManager } from "../../heart/daemon/process-manager"
 
 function gate() {
@@ -210,6 +210,81 @@ describe("a private runtime inside the daemon", () => {
     await exit
     expect(runPrivateRuntimeTurn).toHaveBeenCalledOnce()
     expect(fs.existsSync(markFile())).toBe(false)
+  })
+
+  it("stops a job whose stray error left it unfinished, and exits as crashed so a new worker takes the next one", async () => {
+    let reason: unknown
+    const restartDaemon = vi.fn()
+    runPrivateRuntimeTurn.mockImplementation(({ signal }: { signal: AbortSignal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => { reason = signal.reason; reject(signal.reason) })
+      // As the daemon's handler does, still inside the job's own timer.
+      setTimeout(() => { crashJobOfStrayError(new Error("stray"), restartDaemon); crashJobOfStrayError(new Error("again"), restartDaemon) }, 5)
+    }))
+    const child = startPrivateRuntimeInProcess("butler")!
+    const results: unknown[] = []
+    child.on("message", (message) => results.push(message))
+    const exit = new Promise((resolve) => child.once("exit", (code) => resolve(code)))
+    child.send({ type: "message", dispatchId: "one" })
+    child.send({ type: "message", dispatchId: "two" })
+    expect(await exit).toBe(1)
+    expect(reason).toBeInstanceOf(JobCrashedError)
+    expect(results).toEqual([expect.objectContaining({ dispatchId: "one", ok: false }), expect.objectContaining({ dispatchId: "two", ok: false })])
+    expect(runPrivateRuntimeTurn).toHaveBeenCalledOnce()
+    expect(fs.existsSync(markFile())).toBe(false) // the daemon lived
+    expect(restartDaemon).not.toHaveBeenCalled()
+  })
+
+  it("asks for a new daemon when that job won't stop, and leaves its mark for it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout"] })
+    const restartDaemon = vi.fn()
+    const job = gate()
+    const thrown = gate()
+    runPrivateRuntimeTurn.mockImplementation(async () => {
+      crashJobOfStrayError(new Error("stray"), restartDaemon)
+      thrown.open()
+      await job.opened
+    })
+    const child = startPrivateRuntimeInProcess("butler")!
+    child.send({ type: "message", dispatchId: "one" })
+    await thrown.opened
+    vi.advanceTimersByTime(29_999)
+    expect(restartDaemon).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(restartDaemon).toHaveBeenCalledOnce()
+    child.kill() // the daemon stopping
+    expect(fs.existsSync(markFile())).toBe(true)
+    vi.useRealTimers()
+    job.open()
+  })
+
+  it("leaves a stray error alone when it comes from outside a job, after one, or during a stop", async () => {
+    const restartDaemon = vi.fn()
+    crashJobOfStrayError(new Error("outside"), restartDaemon)
+    const late = gate()
+    const threw = gate()
+    runPrivateRuntimeTurn.mockImplementationOnce(async () => {
+      void late.opened.then(() => { crashJobOfStrayError(new Error("after"), restartDaemon); threw.open() })
+      return { turnOutcome: "settled" }
+    })
+    const child = startPrivateRuntimeInProcess("butler")!
+    const result = new Promise((resolve) => child.once("message", resolve))
+    child.send({ type: "message", dispatchId: "one" })
+    await result
+    await vi.waitFor(() => expect(fs.existsSync(markFile())).toBe(false))
+    late.open()
+    await threw.opened
+    expect(child.connected).toBe(true)
+
+    const started = gate()
+    runPrivateRuntimeTurn.mockImplementationOnce(({ signal }: { signal: AbortSignal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => { crashJobOfStrayError(new Error("stopping"), restartDaemon); reject(signal.reason) })
+      started.open()
+    }))
+    const exit = new Promise((resolve) => child.once("exit", (code) => resolve(code)))
+    child.send({ type: "message", dispatchId: "two" })
+    await started.opened
+    child.kill()
+    expect(await exit).toBe(0)
   })
 
   it("still runs a job when its mark can't be written", async () => {
