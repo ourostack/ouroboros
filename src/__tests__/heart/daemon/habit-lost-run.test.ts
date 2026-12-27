@@ -28,9 +28,9 @@ describe("a habit run cut off by a stop or a crash", () => {
     fs.rmSync(bundlesRoot, { recursive: true, force: true })
   })
 
-  function habit(cadence: string): void {
+  function habit(cadence: string, created = "2026-06-01"): void {
     fs.mkdirSync(path.join(agentRoot, "habits"), { recursive: true })
-    fs.writeFileSync(path.join(agentRoot, "habits", "brief.md"), `---\ntitle: brief\ncadence: ${cadence}\nstatus: active\n---\n\nSend the brief.`)
+    fs.writeFileSync(path.join(agentRoot, "habits", "brief.md"), `---\ntitle: brief\ncadence: ${cadence}\nstatus: active\ncreated: ${created}\n---\n\nSend the brief.`)
   }
 
   /** A daemon that has just started, whose worker answers each run with `run`. */
@@ -176,5 +176,38 @@ describe("a habit run cut off by a stop or a crash", () => {
     expect(cadenceDueSinceMs(CADENCE, lastRun, at(9, 3))).toBe(at(9, 0))
     await expect(daemon(cutOff).wake(at(9, 3))).rejects.toThrow("disconnected")
     await expect(daemon(endsWell).wake(at(9, 10))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+  })
+
+  // 9 July 2026 is a Thursday, so the last Monday is the 6th.
+  it("runs a weekly habit whose Monday was missed or cut off, once, on the day the Mac is back", async () => {
+    habit("0 9 * * 1")
+    writeHabitLastRun(agentRoot, "brief", new Date(at(9, 2, -1)).toISOString())
+    await expect(daemon(cutOff).wake(at(9, 0, 6), "launchd")).rejects.toThrow("disconnected")
+
+    const back = daemon(endsWell)
+    await expect(back.wake(at(11, 0, 9))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+    await expect(back.wake(at(11, 5, 9))).resolves.toBe("not due")
+    await expect(back.wake(at(9, 1, 13))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+    expect(back.dispatchToAgent).toHaveBeenCalledTimes(2)
+  })
+
+  it("doesn't try a weekly habit a third time that week when the second run is cut off too", async () => {
+    habit("0 9 * * 1")
+    writeHabitLastRun(agentRoot, "brief", new Date(at(9, 2, -1)).toISOString())
+    await expect(daemon(cutOff).wake(at(9, 1, 6))).rejects.toThrow("disconnected")
+    await expect(daemon(cutOff).wake(at(9, 10, 6))).rejects.toThrow("disconnected")
+    const third = daemon(endsWell)
+    await expect(third.wake(at(9, 20, 7))).resolves.toMatchObject({ message: expect.stringContaining("duplicate") })
+    await expect(third.wake(at(9, 1, 13))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+  })
+
+  it.each([["run this week", true], ["never run, made since Monday", false]])("doesn't run a weekly habit on a day launchd wakes it early: %s", async (_name, ran) => {
+    habit("0 9 * * 1", "2026-07-07")
+    if (ran) writeHabitLastRun(agentRoot, "brief", new Date(at(9, 2, 6)).toISOString())
+    else fs.rmSync(path.join(agentRoot, "state"), { recursive: true })
+    const early = daemon(endsWell)
+    await expect(early.wake(at(9, 0, 8), "launchd")).resolves.toMatchObject({ message: expect.stringContaining("not due yet") })
+    expect(early.dispatchToAgent).not.toHaveBeenCalled()
+    await expect(early.wake(at(9, 0, 13), "launchd")).resolves.toMatchObject({ message: "woke private runtime for slugger" })
   })
 })
