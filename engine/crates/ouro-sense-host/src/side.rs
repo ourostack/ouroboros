@@ -339,6 +339,7 @@ impl Host {
                 return;
             }
             convs.beside += 1;
+            convs.occupied(self.inner.config.max_queued_turns, now);
             self.inner.queued.fetch_add(1, Ordering::SeqCst);
             convs
                 .running
