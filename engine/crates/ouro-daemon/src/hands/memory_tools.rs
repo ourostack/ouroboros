@@ -19,7 +19,7 @@ use ouro_arc::{
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
-use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -493,9 +493,21 @@ impl MemoryTools {
             ));
         }
         let quoted = plain(words);
-        let confirmed = person
-            .filter(|p| p.admission_state.as_deref() == Some("active"))
-            .map(|p| p.id.as_str());
+        // Known only when they were let in and the account is nobody else's: people share phones.
+        let confirmed = |payload: &Value| {
+            let p = &payload["params"];
+            let meta = &p["transport_meta"];
+            let tenant = meta["tenant_id"].as_str().or(meta["tenantId"].as_str());
+            let transport = p["transport"].as_str().unwrap_or_default();
+            let sender = p["sender_external_id"].as_str().unwrap_or_default();
+            let has = |f: &FriendRecord| {
+                (f.external_ids.iter()).any(|e| e.matches(transport, sender, tenant))
+            };
+            let shared = friends.iter().any(|f| f.id != id && has(f));
+            person
+                .filter(|p| p.admission_state.as_deref() == Some("active") && !shared && has(p))
+                .map(|p| p.id.as_str())
+        };
         let mut source = None;
         let wrote = self.store.find_message(
             id,
@@ -515,7 +527,7 @@ impl MemoryTools {
                 if !plain(&text.join(" ")).contains(&quoted) {
                     return None;
                 }
-                let here = ouro_arc::Source::inbound(payload, at, confirmed);
+                let here = ouro_arc::Source::inbound(payload, at, confirmed(payload));
                 // The same words somewhere else don't invalidate the quote. They do make its
                 // origin uncertain.
                 match &source {
