@@ -43,12 +43,12 @@ jobs:
           '''+a)
           open(p,'w').write(s)
           P
-          sed -n 60,140p crates/ouro-daemon/tests/copies.rs
-          build(){ cargo test --locked -p ouro-daemon --test ouro-daemon --no-run 2>&1 | tail -3; cp $(ls -t target/debug/deps/ouro_daemon-* | grep -v '\.d$' | head -20 | while read f; do [ -x $f ] && $f --list 2>/dev/null | grep -q only_one_has && echo $f && break; done) /tmp/$1; }
+          build(){ cargo test --locked -p ouro-daemon --test ouro-daemon --no-run 2>&1 | tee /tmp/b.txt | tail -1; cp "$(sed -n 's/.*Executable .*(\(.*\))$/\1/p' /tmp/b.txt)" /tmp/$1; }
           build branch
           git fetch -q --depth 1 origin d45ba75eb5977f0cbf4d76a9d37f3406766f75fc
           git diff --name-only FETCH_HEAD -- crates/ouro-daemon/src crates/ouro-sense-host/src
           git checkout -q FETCH_HEAD -- crates/ouro-daemon/src crates/ouro-sense-host/src
+          touch crates/ouro-daemon/src/lib.rs crates/ouro-sense-host/src/lib.rs; find crates/ouro-daemon/src crates/ouro-sense-host/src -name '*.rs' -exec touch {} +
           build main
           cmp /tmp/branch /tmp/main && exit 1
           T=copies::only_one_has::a_text_only_the_other_machine_has_is_answered_once_and_starts_nothing_when_it_comes
