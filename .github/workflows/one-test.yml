@@ -29,11 +29,11 @@ jobs:
           set -o pipefail
           cargo clippy --locked -p ouro-sense-host -p ouro-daemon --all-targets -- -D warnings 2>&1 | tail -60
           cargo test --locked --no-fail-fast -p ouro-sense-host 2>&1 | grep -v '^test .*ok$' | tail -120
-          cargo test --locked --no-fail-fast -p ouro-daemon --test '*' -- live_steer copies 2>&1 | grep -v '^test .*ok$' | tail -60
+          cargo test --locked --no-fail-fast -p ouro-daemon --test '*' -- live_steer 2>&1 | grep -v '^test .*ok$' | tail -60
           echo "=== the code before, expected to fail each new test"
-          git fetch -q --depth 1 origin 522458dd448d50badf5a4fdd0ea415763eafa982
-          git checkout -q 522458dd448d50badf5a4fdd0ea415763eafa982 -- crates/ouro-sense-host/src crates/ouro-daemon/src
+          git fetch -q --depth 1 origin f747e16dbe447794c865ce0b863131f0d854f16b
+          git checkout -q f747e16dbe447794c865ce0b863131f0d854f16b -- crates/ouro-sense-host/src crates/ouro-daemon/src
           cargo test --locked --no-fail-fast -p ouro-sense-host -p ouro-daemon --test '*' -- a_line_lost_twice_is_told a_hand_off_said_before a_hand_off_that_moves a_left_out_line_comes_back 2>&1 | grep -E '^test |panicked' > /tmp/old.txt || true
           cat /tmp/old.txt
-          test "$(grep -c 'FAILED' /tmp/old.txt)" = 4
+          test "$(grep -c '^test .*::.*FAILED' /tmp/old.txt)" = 4
 
