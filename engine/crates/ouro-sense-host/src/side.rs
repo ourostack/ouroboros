@@ -355,6 +355,42 @@ impl Host {
         let _ = self.steer_active_turn(&transport, conversation_id, &words);
     }
 
+    /// A confirmed iMessage send may have used a short id. Only expand an unambiguous prefix
+    /// in this chat, and only after checking for an exact match as the sense does.
+    fn full_imessage_id(&self, chat: &str, short: &str) -> Option<String> {
+        let sql = "WITH messages AS (
+                       SELECT json_extract(payload, '$.params') AS p FROM inbound_journal
+                       WHERE transport = 'imessage' AND json_extract(payload, '$.params.conversation_id') = ?1
+                   ), ids AS (
+                       SELECT coalesce(json_extract(p, '$.transport_meta.message_id'),
+                                       json_extract(p, '$.transport_meta.message_guid')) AS id FROM messages
+                       UNION SELECT coalesce(json_extract(p, '$.transport_meta.reply_to.message_id'),
+                                             json_extract(p, '$.thread_id')) FROM messages
+                   )
+                   SELECT json_quote(min(id)) FROM ids
+                   WHERE substr(id, 1, length(?2)) = ?2 COLLATE NOCASE HAVING count(*) = 1";
+        self.recall_payload(sql, &[chat, short])?
+            .as_str()
+            .map(String::from)
+    }
+
+    fn in_thread(&self, due: &Due, root: &str, id: &str) -> bool {
+        let message = |id: &str| self.recall_inbound(&[&due.transport, &due.conversation, id]);
+        if id == root {
+            return true;
+        }
+        if let Some(p) = message(id) {
+            return reply_target(&p).as_deref() == Some(root);
+        }
+        due.transport == "imessage"
+            && self
+                .full_imessage_id(&due.conversation, id)
+                .is_some_and(|full| {
+                    full == root
+                        || message(&full).and_then(|p| reply_target(&p)).as_deref() == Some(root)
+                })
+    }
+
     /// When something last reached this destination, not just somewhere in its conversation.
     fn reached(&self, due: &Due) -> Option<u64> {
         let sql = "SELECT json_group_array(json_object('at', j.resolved_at_ms,
@@ -375,14 +411,7 @@ impl Host {
             .filter_map(|word| {
                 let reaches = match (due.thread.as_deref(), word["target"].as_str()) {
                     (None, None) => true,
-                    (Some(root), Some(id)) => {
-                        id == root
-                            || self
-                                .recall_inbound(&[&due.transport, &due.conversation, id])
-                                .and_then(|p| reply_target(&p))
-                                .as_deref()
-                                == Some(root)
-                    }
+                    (Some(root), Some(id)) => self.in_thread(due, root, id),
                     _ => false,
                 };
                 word["at"].as_u64().filter(|_| reaches)
