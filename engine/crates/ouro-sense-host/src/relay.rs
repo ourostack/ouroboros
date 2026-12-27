@@ -129,9 +129,11 @@ impl<'a> Handed<'a> {
     /// Whether `text`, from a turn that had read it, says it: its words in a row as whole
     /// sentences, however they are set. "I'll check whether the flight is on time" doesn't say
     /// "The flight is on time", and nor does asking it. An "and" or "also" may open the first one,
-    /// as when it is the next of several messages. One or two words turn up in other answers
-    /// ("yes"), so they must be all `text` says (Slugger, 2026-12-26, reviewing ouroboros#3830: a
-    /// wrong "not said" costs one turn, a wrong "said" loses the message).
+    /// as when it is the next of several messages. Past the start of `text` it needs its capital:
+    /// "I can't promise your bag, the gate, etc. and the flight is on time" goes on. One or two
+    /// words turn up in other answers ("yes"), so they must be all `text` says (Slugger,
+    /// 2026-12-26, reviewing ouroboros#3830: a wrong "not said" costs one turn, a wrong "said"
+    /// loses the message).
     pub(crate) fn is_said_in(&self, text: &str) -> bool {
         let (own, text) = (words(self.own()), words(text));
         let says = |said: &[Word]| {
@@ -139,10 +141,11 @@ impl<'a> Handed<'a> {
             own.len() == said.len() && own.iter().zip(said).all(same)
         };
         let opens = |at: usize| at == 0 || text[at - 1].ends.is_some();
-        let joins = |at: usize| at > 0 && matches!(&*text[at - 1].word, "and" | "also");
-        let sentences = |(at, said): (usize, &[Word])| {
-            says(said) && (opens(at) || (joins(at) && opens(at - 1)))
+        let joins = |at: usize| {
+            let joint = &text[at - 1];
+            matches!(&*joint.word, "and" | "also") && (at == 1 || (joint.capital && opens(at - 1)))
         };
+        let sentences = |(at, said): (usize, &[Word])| says(said) && (opens(at) || joins(at));
         says(&text) || (own.len() > 2 && text.windows(own.len()).enumerate().any(sentences))
     }
 
@@ -178,10 +181,11 @@ fn own(text: &str) -> &str {
         .trim()
 }
 
-/// A word of a message, where the Markdown link it ends goes `to`, and what a sentence `ends` with
-/// there: `?`, or `.` for any other end.
+/// A word of a message in lower case, and whether it had a `capital`; `to`, the address, when a
+/// Markdown link ends at it; and what a sentence `ends` with there: `?`, or `.` for any other end.
 struct Word {
     word: String,
+    capital: bool,
     to: Option<String>,
     ends: Option<char>,
 }
@@ -195,12 +199,12 @@ impl Word {
 }
 
 /// The last word of a Markdown link's label and where the link goes, from `label](address`.
-/// `None` when more is stuck to the link, or the label has no word or is itself an address, which the
-/// link could contradict: those stay one word.
+/// `None` when more is stuck to the link, or that word has no letter or digit, or looks like an
+/// address the link could contradict (a `/` or an `@`): those stay one word.
 fn linked(word: &str) -> Option<(&str, &str)> {
     let (label, to) = word.split_once("](")?;
     let link = to.contains("://") && !to.contains(')');
-    let names = label.contains(char::is_alphanumeric) && !label.contains("://");
+    let names = label.contains(char::is_alphanumeric) && !label.contains(['/', '@']);
     (link && names).then_some((label, to))
 }
 
@@ -214,7 +218,7 @@ fn words(text: &str) -> Vec<Word> {
     const LEADS_ON: &[char] = &[',', ';', ':'];
     const ENDS: &[char] = &['.', '!', '?', '\u{2026}'];
     let trails = |c: char| [AROUND, LEADS_ON, ENDS].iter().any(|set| set.contains(&c));
-    let text = text.replace(['\u{2018}', '\u{2019}'], "'").to_lowercase();
+    let text = text.replace(['\u{2018}', '\u{2019}'], "'");
     let mut all = Vec::new();
     let mut leads_on = false;
     for line in text.lines() {
@@ -229,7 +233,8 @@ fn words(text: &str) -> Vec<Word> {
             let ends = after.contains(ENDS).then_some('.');
             if !word.is_empty() {
                 all.push(Word {
-                    word: word.to_string(),
+                    word: word.to_lowercase(),
+                    capital: word.starts_with(char::is_uppercase),
                     to: to.map(str::to_string),
                     ends: after.contains('?').then_some('?').or(ends),
                 });
