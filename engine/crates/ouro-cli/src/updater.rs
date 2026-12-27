@@ -29,6 +29,9 @@ const MAX_API_REDIRECTS: usize = 5;
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+// Doctor shares the updater's existing 10 s gh budget across the whole lookup (#3918,
+// 2026-12-27, Copilot): a page full of v1 releases shouldn't multiply the wait.
+const GH_LOOKUP: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseTarget {
@@ -377,6 +380,7 @@ pub struct ReleaseAsset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseMeta {
     pub tag_name: String,
+    pub published_at: Option<jiff::Timestamp>,
     pub prerelease: bool,
     pub assets: Vec<ReleaseAsset>,
 }
@@ -415,6 +419,7 @@ fn parse_release_object(obj: &Value) -> Option<ReleaseMeta> {
         .unwrap_or_default();
     Some(ReleaseMeta {
         tag_name,
+        published_at: obj["published_at"].as_str().and_then(|s| s.parse().ok()),
         prerelease,
         assets,
     })
@@ -625,6 +630,10 @@ impl HttpsReleaseTransport {
         ) {
             validate_tag(suffix.strip_prefix("/releases/tags/")?).ok()?;
         }
+        Self::gh_metadata(path, GH_LOOKUP)
+    }
+
+    fn gh_metadata(path: &str, limit: Duration) -> Option<Value> {
         let mut gh = Command::new("gh");
         gh.args(["api", "--hostname", "github.com", path])
             .env("PATH", ouro_core::exec::tool_path())
@@ -634,7 +643,7 @@ impl HttpsReleaseTransport {
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1");
         ouro_core::exec::find_program(&mut gh);
-        Self::gh_json(gh, Duration::from_secs(10))
+        Self::gh_json(gh, limit)
     }
 
     fn gh_json(mut gh: Command, limit: Duration) -> Option<Value> {
@@ -1417,17 +1426,36 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
 
 const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
 
+/// Plain doctor asks only for metadata. Never fetch assets or retry through the installer's
+/// longer HTTP path. A failed lookup is not evidence that an older release is current.
+pub(crate) fn release_for_doctor() -> Option<ReleaseMeta> {
+    let start = Instant::now();
+    let mut failed = false;
+    let release = latest_release(DEFAULT_REPO, |path| {
+        let result = GH_LOOKUP
+            .checked_sub(start.elapsed())
+            .filter(|_| !failed)
+            .and_then(|left| HttpsReleaseTransport::gh_metadata(path, left));
+        failed = result.is_none();
+        result.ok_or_else(|| "couldn't check GitHub releases".to_string())
+    });
+    release.ok()
+}
+
 /// The newest published `v2-*` release. GitHub lists releases newest first, so the first page
 /// holds the newest v2 release whenever it holds any; when v1's more frequent releases fill
 /// that page, the newest `v2-*` tag is found by name and its release read, stepping down past
 /// a tag whose release isn't published yet.
-fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
-    let api = format!("https://api.github.com/repos/{repo}");
-    let listed = transport.get_json(&format!("{api}/releases?per_page=50"))?;
+fn latest_release(
+    repo: &str,
+    mut get: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<ReleaseMeta, String> {
+    let api = format!("/repos/{repo}");
+    let listed = get(&format!("{api}/releases?per_page=50"))?;
     if let Ok(release) = select_release(&listed, None) {
         return Ok(release);
     }
-    let refs = transport.get_json(&format!("{api}/git/matching-refs/tags/v2-"))?;
+    let refs = get(&format!("{api}/git/matching-refs/tags/v2-"))?;
     let mut tags: Vec<(ParsedVersion, &str)> = refs
         .as_array()
         .into_iter()
@@ -1438,7 +1466,7 @@ fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<Releas
         .collect();
     tags.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
     for (_, tag) in tags {
-        if let Ok(json) = transport.get_json(&format!("{api}/releases/tags/{tag}"))
+        if let Ok(json) = get(&format!("{api}/releases/tags/{tag}"))
             && let Ok(release) = select_release(&json, Some(tag))
         {
             return Ok(release);
@@ -1496,7 +1524,9 @@ pub fn run_update(
             ))?,
             Some(tag),
         )?,
-        None => latest_release(transport, &opts.repo)?,
+        None => latest_release(&opts.repo, |path| {
+            transport.get_json(&format!("https://api.github.com{path}"))
+        })?,
     };
     let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
 
