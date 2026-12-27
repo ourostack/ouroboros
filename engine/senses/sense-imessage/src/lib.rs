@@ -62,6 +62,7 @@ pub fn capabilities() -> Capabilities {
             "channel.react".into(),
             "channel.edit".into(),
             "person.locate".into(),
+            "place.people".into(),
         ],
     }
 }

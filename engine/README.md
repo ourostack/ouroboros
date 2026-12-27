@@ -67,6 +67,8 @@ The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place b
 
 **Writing in Teams.** The agent sees the [Teams writing tips](senses/sense-teams/writing.txt) in its turn context. Type ordinary emoji. On sends and edits the sense uses [Microsoft's Teams picker](https://statics.teams.cdn.office.net/evergreen-assets/personal-expressions/v1/metadata/ec4576179210cde40ce5494513213583/en-us.json) and [skin tone IDs](https://learn.microsoft.com/en-us/microsoftteams/platform/agents-in-teams/teams-reactions-reference#skin-tones) to send native emoji with the original characters as alternative text. Unknown sequences, emoji in code and links, and card contents stay as written. History keeps the text, so searching for the original still works. To refresh the offline list, review the manifest URL and digest in [the generator](senses/sense-teams/emoji-catalogue.mjs) and run `node senses/sense-teams/emoji-catalogue.mjs` from `engine/`.
 
+**Who is in a chat.** The engine asks the place itself when it needs to know ([`people.rs`](crates/ouro-sense-host/src/people.rs)), and an answer counts for a minute. iMessage is the only sense that can say so far. It asks the agent's own Mac, so a Mac that is offline can miss somebody who just joined. Every other chat is `Unknown`. Nothing uses it yet.
+
 ## Quickstart (`ouro-v2`)
 
 ### Build from source
