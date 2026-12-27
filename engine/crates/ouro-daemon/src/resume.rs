@@ -16,9 +16,7 @@ use ouro_sense_host::relay;
 
 /// The result of a call that was running when its turn was cut off, with no receipt to say how
 /// it ended.
-const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn was cut off, so \
-     it may or may not have finished. If it changes anything, check whether it did before you call \
-     it again.";
+const OUTCOME_UNKNOWN: &str = include!("../../../words/turn/unknown.inc");
 
 const MARK: &str = "turn:";
 const NOTE_MARK: &str = "note:";

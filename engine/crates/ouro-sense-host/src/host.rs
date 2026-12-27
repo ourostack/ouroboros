@@ -749,22 +749,13 @@ fn recovery_brief(
 ) -> String {
     let mut brief = if heard == Heard::Unsure {
         format!(
-            "[harness: recovery] This turn failed while checking earlier replies. An iMessage may not have arrived, or it may already be there. {}\n\n",
+            include!("../../../words/recovery/recovery-unsure.inc"),
             owed::CHECK_IMESSAGE
         )
     } else if heard == Heard::Wrote {
-        String::from(
-            "[harness: recovery] Your turn answering the message below failed after you had \
-             written to this chat, so they may have their answer already: what you sent is listed \
-             below. This turn leaves the chat's stored history out, in case something in it caused \
-             the failure; what you say now is added back to it.\n\n",
-        )
+        String::from(include!("../../../words/recovery/recovery-wrote.inc"))
     } else {
-        String::from(
-            "[harness: recovery] Your turn answering the message below failed, so nothing was sent \
-         for it. This turn leaves the chat's stored history out, in case something in it caused \
-         the failure; what you say now is added back to it.\n\n",
-        )
+        String::from(include!("../../../words/recovery/recovery-nothing.inc"))
     };
     brief.push_str(&format!("What failed: {detail}\n"));
     if streak > 1 {
@@ -810,21 +801,11 @@ fn recovery_brief(
         }
     }
     if heard != Heard::Nothing {
-        brief.push_str("Reply NO_REPLY unless you know a question still needs an answer. Do not quote this error in the chat.");
+        brief.push_str(include!("../../../words/recovery/recovery-check.inc"));
         return brief;
     }
-    brief.push_str(
-        "\nIf an item of the stored history is what fails, `chat_history` shows it and removes \
-         it; once it is out, this chat's next message goes through normally.\n",
-    );
-    brief.push_str(
-        "\nNow answer them in your own voice: answering is the default, in a group too, and if \
-         you repaired something, the person still needs their answer. Your reply is sent to this \
-         chat, so never mention the failure or quote the error there. Reply NO_REPLY only when \
-         the moment has truly passed or a reply would be out of place. If your tools allow, \
-         tell your owner privately with send_message, and record a real bug with \
-         report_friction.",
-    );
+    brief.push_str(include!("../../../words/recovery/recovery-repair.inc"));
+    brief.push_str(include!("../../../words/recovery/recovery-reply.inc"));
     brief
 }
 
@@ -2759,7 +2740,7 @@ impl Host {
                         ctx,
                         OutboundKind::Message,
                         None,
-                        "That approval expired, so I did nothing.",
+                        include!("../../../words/people/approval/expired.inc"),
                         None,
                     );
                 }
@@ -2784,14 +2765,11 @@ impl Host {
                     ],
                 );
                 let refusal = if !pending.delivered {
-                    "That approval card hasn't been delivered yet, so I left the request \
-                     waiting."
+                    include!("../../../words/people/approval/undelivered.inc")
                 } else if matches!(ctx.job.bound_approval, IngressApprovalContext::Unrecorded) {
-                    "I couldn't verify which approval card your message was replying to, so I \
-                     left the current request waiting. Reply again to approve or deny it."
+                    include!("../../../words/people/approval/unbound.inc")
                 } else {
-                    "A newer approval card appeared after your message was sent, so I left it \
-                     waiting. Reply again to approve or deny the current request."
+                    include!("../../../words/people/approval/replaced.inc")
                 };
                 return self.deliver(ctx, OutboundKind::Message, None, refusal, None);
             }
@@ -2803,7 +2781,7 @@ impl Host {
                     ctx,
                     OutboundKind::Message,
                     None,
-                    "That approval isn't current, so I did nothing.",
+                    include!("../../../words/people/approval/stale.inc"),
                     None,
                 );
             }
@@ -3538,21 +3516,30 @@ impl Host {
                 (
                     "provider-outage".to_string(),
                     format!(
-                        "{what} couldn't reach my model ({reason}), so I haven't answered{there} yet; I'll retry when it's back."
+                        include!("../../../words/people/outage.inc"),
+                        what = what,
+                        reason = reason,
+                        there = there
                     ),
                 )
             } else if outage && !recovering {
                 (
                     format!("turn-abandoned:{key}"),
                     format!(
-                        "{what} still couldn't reach my model ({reason}), so I've stopped trying and didn't answer{there}."
+                        include!("../../../words/people/abandoned.inc"),
+                        what = what,
+                        reason = reason,
+                        there = there
                     ),
                 )
             } else {
                 (
                     format!("away-failure:{failing}"),
                     format!(
-                        "{what} failed ({reason}) and I couldn't recover, so I didn't answer{there}."
+                        include!("../../../words/people/failed.inc"),
+                        what = what,
+                        reason = reason,
+                        there = there
                     ),
                 )
             }
@@ -3838,7 +3825,7 @@ impl Host {
                 ctx,
                 OutboundKind::Message,
                 None,
-                "That approval isn't current, so I did nothing.",
+                include!("../../../words/people/approval/stale.inc"),
                 None,
             );
         };
@@ -3849,7 +3836,7 @@ impl Host {
                 ctx,
                 OutboundKind::Message,
                 None,
-                "That approval expired, so I did nothing.",
+                include!("../../../words/people/approval/expired.inc"),
                 None,
             );
         }
@@ -3862,7 +3849,7 @@ impl Host {
                 ctx,
                 OutboundKind::Message,
                 None,
-                "That approval isn't current, so I did nothing.",
+                include!("../../../words/people/approval/stale.inc"),
                 None,
             );
         }
@@ -3871,7 +3858,7 @@ impl Host {
                 ctx,
                 OutboundKind::Message,
                 None,
-                "That needs someone with higher trust to approve it; I left it waiting.",
+                include!("../../../words/people/approval/trust.inc"),
                 None,
             );
         }
@@ -5191,11 +5178,13 @@ impl Host {
         let next = if params.transport == "imessage" {
             owed::CHECK_IMESSAGE
         } else {
-            "If it still matters, say it again."
+            include!("../../../words/owed/send-again.inc")
         };
         let note = format!(
-            "[Ouro: your earlier reply here may not have fully arrived ({reason}). They may have \
-             seen part of it or none. It began: \"{start}\". {next}]"
+            include!("../../../words/owed/partial-send.inc"),
+            reason = reason,
+            start = start,
+            next = next
         );
         lock(&self.inner.undelivered)
             .entry(conv_key(&params.transport, &params.conversation_id))
@@ -6838,7 +6827,7 @@ fn arguments_block(json: &str, checkpoint_id: &str) -> String {
     let mut shown = json.to_owned();
     let mut notes = String::new();
     if shown.contains("[REDACTED:") {
-        notes.push_str("Parts that look like secrets are hidden.\n\n");
+        notes.push_str(include!("../../../words/people/approval/redaction.inc"));
     }
     let count = shown.chars().count();
     if count > MAX_CARD_ARGUMENTS {
@@ -6847,8 +6836,9 @@ fn arguments_block(json: &str, checkpoint_id: &str) -> String {
         let end: String = shown.chars().skip(count - part).collect();
         let left_out = count - 2 * part;
         notes.push_str(&format!(
-            "Too long to show whole: {left_out} characters are left out of the middle. {}\n\n",
-            where_to_read(checkpoint_id)
+            include!("../../../words/people/approval/truncated.inc"),
+            where_to_read(checkpoint_id),
+            left_out = left_out,
         ));
         shown = format!("{start} [... {left_out} left out ...] {end}");
     }
@@ -6858,8 +6848,8 @@ fn arguments_block(json: &str, checkpoint_id: &str) -> String {
 /// Where a person reads a call's arguments when its card can't show them.
 fn where_to_read(checkpoint_id: &str) -> String {
     format!(
-        "Before you approve, read it with `ouro-v2 approvals --bundle <this agent's bundle>`, \
-         under {checkpoint_id}."
+        include!("../../../words/people/approval/read-approval.inc"),
+        checkpoint_id = checkpoint_id
     )
 }
 
@@ -6908,36 +6898,27 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
     });
     match effective {
         ResumedDisposition::Executed => format!(
-            "{}{}. It ran, as above, but you were cut off before you finished \
-             replying: finish now, without running it again.]",
+            include!("../../../words/approval/ran.inc"),
             CARRY_ON[0], a.summary
         ),
         ResumedDisposition::Denied => format!(
-            "{}{}. It did not run, and you were cut off before you finished \
-             replying: finish now.]",
+            include!("../../../words/approval/denied.inc"),
             CARRY_ON[1], a.summary
         ),
         ResumedDisposition::Cancelled => format!(
-            "{}{}. It was cancelled before running, so it did not execute, and \
-             you were cut off before you finished replying: inform the user or ask before \
-             trying again, and finish now.]",
+            include!("../../../words/approval/cancelled.inc"),
             CARRY_ON[0], a.summary
         ),
         ResumedDisposition::InterruptedUnknown => format!(
-            "{}{}. Execution was interrupted mid-flight or could not be \
-             confirmed, so its real-world outcome is unknown (see any interrupted tool result \
-             above). Do not assume it succeeded and do not blindly re-run it without checking \
-             state or confirming with the user; finish replying now.]",
+            include!("../../../words/approval/unconfirmed.inc"),
             CARRY_ON[0], a.summary
         ),
         ResumedDisposition::Expired => format!(
-            "{}{}. It timed out before running, and you were cut off \
-             before you finished replying: inform the user and finish now.]",
+            include!("../../../words/approval/timed-out.inc"),
             CARRY_ON[2], a.summary
         ),
         ResumedDisposition::Failed => format!(
-            "{}{}. It ran and failed (see the error tool result above). Do not \
-             assume it succeeded; explain the failure and finish replying now.]",
+            include!("../../../words/approval/ran-failed.inc"),
             CARRY_ON[0], a.summary
         ),
     }
