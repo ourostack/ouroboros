@@ -82,7 +82,9 @@ PROVIDER_TOKEN = "lived-in-synthetic-token"
 EDIT_STALL_SECONDS = 20.0
 GRACE_SECONDS = 3.0
 # How long a process gets to start inside a scenario.
-START_SECONDS = 30.0
+# 60 s: ouroboros-host-ouroboros-3953 on 2026-12-27 (ouroboros#3787), as long as `ouro-v2 up` waits
+# (`UP_ANSWERS`), since a daemon now gives a slow Desk 45 s; derived.
+START_SECONDS = 60.0
 # How long each binary gets for its first start, before any scenario runs (see `warm_up`).
 FIRST_START_SECONDS = 120.0
 # How long one try at downloading Desk gets, and how many there are, before any scenario runs (see
