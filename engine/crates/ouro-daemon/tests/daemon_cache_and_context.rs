@@ -635,6 +635,40 @@ fn an_overflow_drops_old_tool_output_for_the_rest_of_the_turn_and_keeps_the_turn
     assert_eq!(attr(&retries[0], "outputs_dropped"), 1);
 }
 
+/// A turn that goes on after a restart may have filled the window itself. With nothing older to
+/// take, its earlier attempt's output goes, or no attempt could ever finish.
+#[test]
+fn a_retried_turn_gives_up_its_earlier_output_when_nothing_older_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut earlier = noras_request_and_a_listing();
+    earlier.truncate(3);
+    earlier[0].id = Some("turn:k1".into());
+    seed_history(&root, "house", &earlier);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(overflow()),
+        _ => reply("It is locked.", usage(900, 12, 0, 0)),
+    });
+    let asked = "Keep the back door locked while Kit is away.";
+
+    let report = d
+        .run_turn(&turn("house", asked, "k1"), model.as_ref())
+        .unwrap();
+
+    assert_completed(&report);
+    assert_eq!((report.overflow_retries, report.trimmed_messages), (1, 0));
+    let calls = model.requests(Call::Loop);
+    let result = calls[1].messages.iter().flat_map(|m| &m.content);
+    let left: Vec<_> = result
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(left, [ouro_mind::context::OUTPUT_LEFT]);
+}
+
 #[test]
 fn an_overflow_the_stream_reports_before_any_output_is_retried_the_same_way() {
     let dir = tempfile::tempdir().unwrap();

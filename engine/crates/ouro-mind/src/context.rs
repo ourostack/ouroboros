@@ -67,14 +67,15 @@ pub fn trim_messages(
     measured_tokens: usize,
     keep_from: usize,
 ) -> TrimReport {
-    let report = trim_report(messages, budget, measured_tokens, keep_from);
+    let report = trim_report(messages, messages, budget, measured_tokens, keep_from);
     drop_tool_outputs(messages, report.outputs_before, Path::new(""));
     messages.drain(..report.messages_dropped);
     report
 }
 
 /// What has to leave `messages` while `measured_tokens` is over the budget's target. Messages
-/// from `keep_from` on (the current turn) stay whole.
+/// from `keep_from` on (the current turn) stay whole. `sent` is what a request carries of
+/// `messages`, each in its place: output it leaves out makes no room when it goes.
 ///
 /// The output of old tool calls goes first, oldest first, each counted as its estimated share
 /// of `measured_tokens`. If that isn't enough, the oldest tool-coherent blocks go, counting each
@@ -84,6 +85,7 @@ pub fn trim_messages(
 /// take (the live contract check sends them that shape, `starts_with_a_tool_call`).
 pub fn trim_report(
     messages: &[Message],
+    sent: &[Message],
     budget: &ContextBudget,
     measured_tokens: usize,
     keep_from: usize,
@@ -98,16 +100,19 @@ pub fn trim_report(
     if measured_tokens <= target || messages.is_empty() {
         return report;
     }
-    let keep_from = keep_from.min(messages.len());
+    let keep_from = keep_from.min(messages.len()).min(sent.len());
     let mut remaining = measured_tokens as f64;
 
-    let estimated = estimate_tokens(messages) + session_media_estimate_gap(messages);
+    let estimated = estimate_tokens(sent) + session_media_estimate_gap(sent);
     let share = remaining / estimated.max(1) as f64;
     for at in 0..keep_from {
         if remaining <= target as f64 {
             return report;
         }
-        let outputs = old_outputs(messages, at);
+        if sent[at].removed.is_some() {
+            continue;
+        }
+        let outputs = old_outputs(sent, at);
         if !outputs.is_empty() {
             let freed: usize = outputs.iter().map(|(_, tokens)| tokens).sum();
             remaining -= share * freed as f64;
@@ -128,7 +133,7 @@ pub fn trim_report(
 }
 
 /// Puts [`OUTPUT_LEFT`] in place of what the tool calls in `messages[..before]` returned, with
-/// the path of anything saved of it. Each call stays and keeps its result, since providers
+/// the path of anything saved of it and the id of any job it is about. Each call stays and keeps its result, since providers
 /// refuse a call without one. Doing it again changes nothing.
 pub fn drop_tool_outputs(messages: &mut [Message], before: usize, bundle_root: &Path) {
     for at in 0..before.min(messages.len()) {
@@ -176,15 +181,24 @@ fn is_send(before: &[Message], id: &str) -> bool {
         .is_some_and(|(_, name, _)| name == SENDS)
 }
 
-/// The note for an output that leaves: how to get it back, and the paths of what was saved.
+/// The note for an output that leaves: how to get it back, the paths of what was saved, and the
+/// ids that a job or a watch can only be reached by.
 fn what_is_left(content: &str, media: &[ContentBlock], bundle_root: &Path) -> String {
     let mut note = OUTPUT_LEFT.to_string();
-    // A shell call too long to show whole names the file that has all of it.
-    if content.contains("\"full_output\"")
-        && let Ok(shell) = serde_json::from_str::<serde_json::Value>(content)
-        && let Some(path) = shell["full_output"].as_str()
+    let named = [
+        // A shell call too long to show whole names the file that has all of it.
+        ("full_output", "All of it is saved in"),
+        ("job_id", "Its job_id is"),
+        ("watch_id", "Its watch_id is"),
+    ];
+    if named.iter().any(|(key, _)| content.contains(key))
+        && let Ok(output) = serde_json::from_str::<serde_json::Value>(content)
     {
-        note += &format!(" All of it is saved in `{path}`.");
+        for (key, says) in named {
+            if let Some(value) = output[key].as_str() {
+                note += &format!(" {says} `{value}`.");
+            }
+        }
     }
     for block in media {
         if let ContentBlock::Media {

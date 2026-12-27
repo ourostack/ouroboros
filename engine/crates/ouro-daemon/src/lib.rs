@@ -1935,9 +1935,9 @@ impl TurnGuard {
 /// its window (`ModelError::ContextOverflow`, from the call or from the stream before any
 /// output), it trims what came before the turn as if the session measured twice the window, old
 /// tool output first and then the oldest messages, and sends the step once more
-/// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed session, with the sender's look-alike tags defused
-/// ([`TurnGuard`]), is what the provider gets and what the daemon checkpoints and saves
-/// ([`TrimmingExecutor::saved`]).
+/// (docs/design/context.md). The loop's own history keeps every message whole; the trimmed
+/// session, with the sender's look-alike tags defused ([`TurnGuard`]), is what the provider
+/// gets and what the daemon checkpoints and saves ([`TrimmingExecutor::saved`]).
 struct TrimmingExecutor<'a> {
     inner: &'a SessionMediaExecutor<'a>,
     budget: ContextBudget,
@@ -1945,8 +1945,8 @@ struct TrimmingExecutor<'a> {
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     guard: TurnGuard,
-    /// Where the turn's own steps start, which no trim touches. A turn that goes on after a
-    /// restart or an approval has some from before `guard.start`.
+    /// Where the turn's own steps start. A turn that goes on after a restart or an approval has
+    /// some from before `guard.start`, which a trim takes only when nothing older is left.
     keep_from: usize,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
@@ -2132,14 +2132,21 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        let keep_from = self.keep_from.saturating_sub(state.dropped);
         // The cut is made in the saved history too, so it is chosen where every call is in sight.
-        let trim = trim_report(
-            &self.trimmed(&state, &guarded),
-            &self.budget,
-            self.budget.context_window.saturating_mul(2),
-            keep_from,
-        );
+        let whole = self.trimmed(&state, &guarded);
+        let cut = |keep_from: usize| {
+            trim_report(
+                &whole,
+                &working,
+                &self.budget,
+                self.budget.context_window.saturating_mul(2),
+                keep_from.saturating_sub(state.dropped),
+            )
+        };
+        let mut trim = cut(self.keep_from);
+        if !trim.trimmed() {
+            trim = cut(self.guard.start);
+        }
         if !trim.trimmed() {
             return Err(overflow);
         }
@@ -6704,7 +6711,7 @@ impl Daemon {
                 "estimate",
             ),
         };
-        let trim = trim_report(&history, &budget, measured, own);
+        let trim = trim_report(&history, &history, &budget, measured, own);
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
             history.drain(..trim.messages_dropped);

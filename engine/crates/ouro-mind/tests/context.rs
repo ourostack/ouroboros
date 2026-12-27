@@ -3,7 +3,7 @@
 //! Changing it needs Ari's say-so.
 
 use ouro_core::{ContentBlock, Message, Role};
-use ouro_mind::context::{OUTPUT_LEFT, drop_tool_outputs};
+use ouro_mind::context::{OUTPUT_LEFT, drop_tool_outputs, trim_report};
 use ouro_mind::{ContextBudget, TrimReport, trim_messages};
 use serde_json::json;
 use std::path::Path;
@@ -159,6 +159,32 @@ fn what_a_send_returned_stays() {
     drop_tool_outputs(&mut messages, 4, Path::new(""));
     assert_eq!(output(&messages[1]), receipt);
     assert_eq!(output(&messages[3]), OUTPUT_LEFT);
+}
+
+/// A guest's request has none of a Family turn's output, so losing that makes it no shorter.
+#[test]
+fn output_a_request_leaves_out_makes_no_room() {
+    let stored = noras_chat();
+    let mut sent = stored.clone();
+    for at in [2, 4] {
+        sent[at].content.clear();
+    }
+    let budget = ContextBudget::new(20_000, 20);
+    let report = trim_report(&stored, &sent, &budget, 40_000, stored.len());
+    assert_eq!(report.outputs_dropped, 0);
+    assert!(report.messages_dropped > 0, "{report:?}");
+}
+
+/// Starting a job again to see its id would run it twice.
+#[test]
+fn a_jobs_id_stays_when_its_output_leaves() {
+    let started = json!({"job_id": "job-7", "note": "n".repeat(400)}).to_string();
+    let mut messages = call("start", "shell", &started);
+    drop_tool_outputs(&mut messages, 2, Path::new(""));
+    assert_eq!(
+        output(&messages[1]),
+        format!("{OUTPUT_LEFT} Its job_id is `job-7`.")
+    );
 }
 
 #[test]
