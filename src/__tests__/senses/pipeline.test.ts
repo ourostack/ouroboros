@@ -596,7 +596,7 @@ describe("handleInboundTurn", () => {
     })
 
     function claimOf(messages: PendingMessage[] = [{ from: "mail", content: "new mail from Ana", timestamp: 1000 }]) {
-      return { messages, settle: vi.fn(), release: vi.fn() }
+      return { messages, settle: vi.fn(), acting: vi.fn(), release: vi.fn() }
     }
     type DispatchingCallbacks = { onToolStart(name: string, args: Record<string, string>): void; onToolDispatch?(name: string): void }
     const startsATool = (outcome: Promise<unknown>) => vi.fn(async (_messages: unknown, callbacks: DispatchingCallbacks) => {
@@ -747,9 +747,9 @@ describe("handleInboundTurn", () => {
     })
 
     it.each([
-      ["errors", () => startsATool(Promise.resolve({ usage: usageData, outcome: "errored" }))],
-      ["throws", () => startsATool(Promise.reject(new Error("provider down")))],
-    ])("never reads claimed pending messages again once a tool reached its handler, even when the turn then %s", async (_how, runAgent) => {
+      ["errors", false, () => startsATool(Promise.resolve({ usage: usageData, outcome: "errored" }))],
+      ["throws", true, () => startsATool(Promise.reject(new Error("provider down")))],
+    ])("marks claimed pending messages as acted on once a tool reached its handler, and releases them when the turn then %s", async (_how, failed, runAgent) => {
       const claim = claimOf()
       const callbacks = { ...makeCallbacks(), onToolDispatch: vi.fn() }
       const input = makeInput({ claimPending: vi.fn().mockReturnValue(claim), runAgent: runAgent() as InboundTurnInput["runAgent"], callbacks })
@@ -758,10 +758,12 @@ describe("handleInboundTurn", () => {
 
       expect(callbacks.onToolStart).toHaveBeenCalledWith("send_mail", { to: "ana" })
       expect(callbacks.onToolDispatch).toHaveBeenCalledWith("send_mail")
-      // Settled before the handler runs, so a crash or shutdown during the tool cannot hand the messages to a retry,
-      // and after the sense's own hook, which may stop the call.
-      expect(claim.settle).toHaveBeenCalledWith()
-      expect(claim.settle.mock.invocationCallOrder[0]).toBeGreaterThan(callbacks.onToolDispatch.mock.invocationCallOrder[0]!)
+      // Marked before the handler runs, so a turn after a crash during the tool is told, and after the sense's own hook,
+      // which may stop the call.
+      expect(claim.acting).toHaveBeenCalledOnce()
+      expect(claim.acting.mock.invocationCallOrder[0]).toBeGreaterThan(callbacks.onToolDispatch.mock.invocationCallOrder[0]!)
+      expect(claim.settle).not.toHaveBeenCalled()
+      expect(claim.release).toHaveBeenCalledWith({ failed })
     })
 
     it("keeps claimed pending messages unsettled when the sense stops the call before its handler", async () => {
@@ -781,17 +783,17 @@ describe("handleInboundTurn", () => {
       expect(claim.release).toHaveBeenCalledWith({ failed: false })
     })
 
-    it("waits for an async onToolDispatch hook before settling claimed pending messages", async () => {
+    it("waits for an async onToolDispatch hook before marking claimed pending messages as acted on", async () => {
       const claim = claimOf()
       const release = Promise.withResolvers<void>()
       const callbacks = { ...makeCallbacks(), onToolDispatch: vi.fn(() => release.promise) }
       const runAgent = vi.fn(async (_messages: unknown, turnCallbacks: { onToolStart(name: string, args: Record<string, string>): void; onToolDispatch?(name: string): void | Promise<void> }) => {
         turnCallbacks.onToolStart("send_mail", { to: "ana" })
         const dispatched = turnCallbacks.onToolDispatch?.("send_mail")
-        expect(claim.settle).not.toHaveBeenCalled()
+        expect(claim.acting).not.toHaveBeenCalled()
         release.resolve()
         await dispatched
-        expect(claim.settle).toHaveBeenCalledOnce()
+        expect(claim.acting).toHaveBeenCalledOnce()
         return { usage: usageData, outcome: "errored", errorClassification: "network-error" }
       })
       const input = makeInput({ claimPending: vi.fn().mockReturnValue(claim), runAgent: runAgent as unknown as InboundTurnInput["runAgent"], callbacks })
@@ -799,7 +801,7 @@ describe("handleInboundTurn", () => {
       await handleInboundTurn(input)
 
       expect(callbacks.onToolDispatch).toHaveBeenCalledWith("send_mail")
-      expect(claim.settle).toHaveBeenCalledOnce()
+      expect(claim.acting).toHaveBeenCalledOnce()
     })
 
     it("puts claimed pending messages back when the turn's tool calls were all refused before a handler ran", async () => {
@@ -819,7 +821,7 @@ describe("handleInboundTurn", () => {
       expect(claim.release).toHaveBeenCalledWith({ failed: false })
     })
 
-    it("settles claimed pending messages once, at the first handler dispatch, and still tells the sense", async () => {
+    it("marks claimed pending messages once, at the first handler dispatch, settles them at the end, and still tells the sense", async () => {
       const claim = claimOf()
       const callbacks = { ...makeCallbacks(), onToolDispatch: vi.fn() }
       const runAgent = vi.fn(async (_messages: unknown, turnCallbacks: DispatchingCallbacks) => {
@@ -835,11 +837,11 @@ describe("handleInboundTurn", () => {
 
       expect(callbacks.onToolStart).toHaveBeenCalledTimes(2)
       expect(callbacks.onToolDispatch).toHaveBeenCalledTimes(2)
-      // Once at the first dispatch, then the no-op settle after persisting.
-      expect(claim.settle).toHaveBeenCalledTimes(2)
-      expect(claim.settle.mock.invocationCallOrder[0]).toBeGreaterThan(callbacks.onToolDispatch.mock.invocationCallOrder[0]!)
-      expect(claim.settle.mock.invocationCallOrder[0]).toBeLessThan(callbacks.onToolDispatch.mock.invocationCallOrder[1]!)
-      expect(claim.settle.mock.invocationCallOrder[1]).toBeGreaterThan(callbacks.onToolDispatch.mock.invocationCallOrder[1]!)
+      expect(claim.acting).toHaveBeenCalledOnce()
+      expect(claim.acting.mock.invocationCallOrder[0]).toBeGreaterThan(callbacks.onToolDispatch.mock.invocationCallOrder[0]!)
+      expect(claim.acting.mock.invocationCallOrder[0]).toBeLessThan(callbacks.onToolDispatch.mock.invocationCallOrder[1]!)
+      expect(claim.settle).toHaveBeenCalledOnce()
+      expect(claim.settle.mock.invocationCallOrder[0]).toBeGreaterThan(callbacks.onToolDispatch.mock.invocationCallOrder[1]!)
     })
 
     it("hands the turn every callback the sense gave it, as its own properties", async () => {

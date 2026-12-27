@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as nervesRuntime from "../../nerves/runtime"
-import { claimPending, hasPendingMessages, MAX_PENDING_FAILED_TRIES, queuePendingMessage, queuePendingMessageOnce, releaseHeldPendingClaimsOnExit, type PendingMessage } from "../../mind/pending"
+import { claimPending, countRetriedMessages, hasPendingMessages, MAX_PENDING_FAILED_TRIES, queuePendingMessage, queuePendingMessageOnce, releaseHeldPendingClaimsOnExit, type PendingMessage } from "../../mind/pending"
 
 // A pending message (a mail notice, an app-session report) is only deleted once a turn has handled it. A turn that
 // never got to it leaves it for the next turn, and a message that keeps failing is set aside instead of failing
@@ -79,6 +79,71 @@ describe("claimPending", () => {
     expect(fs.readdirSync(dir)).toEqual([])
   })
 
+  it("warns the next turn when an earlier one died after it began acting on a message, but keeps the message's own words", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("restart the Mac", 1))
+    const first = claimPending(dir)
+    expect(first.messages).toEqual([message("restart the Mac", 1)])
+    first.acting()
+    // On disk before the tool runs, for a process that dies during it.
+    expect(readStored(dir)).toMatchObject({ content: "restart the Mac", acted: true })
+    first.release({ failed: true })
+
+    const second = claimPending(dir)
+    expect(second.messages).toEqual([{ ...message("", 1), content: expect.stringMatching(/^\[An earlier turn began acting on this and was cut off[^]*\]\n\nrestart the Mac$/) }])
+    expect(readStored(dir)).toMatchObject({ content: "restart the Mac", acted: true, failedTries: 1 })
+    // Dies before it does anything: what the first turn did is still unknown.
+    second.release({ failed: true })
+    const third = claimPending(dir)
+    expect(third.messages[0]!.content.match(/An earlier turn/g)).toHaveLength(1)
+    // Ends without finishing, but its session was saved, so the agent's history holds what it did.
+    third.acting()
+    third.release()
+    expect(fs.readdirSync(dir)).toEqual([])
+    third.acting()
+    expect(fs.readdirSync(dir)).toEqual([])
+  })
+
+  it("counts a try when a planned stop cuts off a turn that had begun acting, so its message can't come back for ever", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("restart the service", 1))
+    for (let failedTries = 1; failedTries <= MAX_PENDING_FAILED_TRIES; failedTries += 1) {
+      claimPending(dir).acting()
+      releaseHeldPendingClaimsOnExit(0)
+      expect(readStored(dir)).toMatchObject({ failedTries })
+      // A stop before the turn does anything still counts none.
+      if (failedTries < MAX_PENDING_FAILED_TRIES) claimPending(dir)
+      releaseHeldPendingClaimsOnExit(0)
+      expect(readStored(dir)).toMatchObject({ failedTries })
+    }
+    // The stop already put this one back: a tool starting now marks nothing.
+    const late = pendingDir()
+    queuePendingMessage(late, message("late", 1))
+    const claim = claimPending(late)
+    releaseHeldPendingClaimsOnExit(0)
+    claim.acting()
+    expect(readStored(late)).not.toHaveProperty("acted")
+    expect(claimPending(dir).messages).toEqual([expect.objectContaining({ from: "ouro", content: expect.stringContaining("restart the service") })])
+  })
+
+  it("doesn't warn about a message whose failed turn never began acting", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("hello", 1))
+    claimPending(dir).release({ failed: true })
+    expect(claimPending(dir).messages).toEqual([message("hello", 1)])
+  })
+
+  it("gives a message up rather than let it be done twice unwarned, when the mark can't be written", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("send the mail", 1))
+    const claim = claimPending(dir)
+    fs.chmodSync(dir, 0o500)
+    claim.acting()
+    fs.chmodSync(dir, 0o700)
+    claim.release({ failed: true })
+    expect(claimPending(dir).messages).toEqual([])
+  })
+
   it("sets a message aside once turns that read it have thrown every try", () => {
     const dir = pendingDir()
     queuePendingMessage(dir, message("poison", 1))
@@ -92,8 +157,14 @@ describe("claimPending", () => {
       expect(readStored(dir)).toMatchObject({ content: "poison", failedTries })
     }
     const last = claimPending(dir)
-    expect(last.messages).toEqual([])
-    expect(suffixes(dir)).toEqual([".json.failed"])
+    // The agent is told in that same turn, with what it said and where it is.
+    expect(last.messages).toEqual([expect.objectContaining({ from: "ouro", content: expect.stringMatching(/set it aside[\s\S]*\.json\.failed\. It came from mail at 1970-01-01T00:00:00\.001Z and said:\n\npoison$/) })])
+    expect(suffixes(dir)).toEqual([".json.claimed", ".json.failed"])
+    last.release({ failed: true })
+    // A note that fails every try too is set aside without another.
+    for (let turn = 1; turn < MAX_PENDING_FAILED_TRIES; turn += 1) claimPending(dir).release({ failed: true })
+    expect(claimPending(dir).messages).toEqual([])
+    expect(suffixes(dir)).toEqual([".json.failed", ".json.failed"])
     expect(hasPendingMessages(dir)).toBe(false)
     expect(events).toHaveBeenCalledWith(expect.objectContaining({ level: "error", event: "mind.pending_message_failed", meta: expect.objectContaining({ failedTries: MAX_PENDING_FAILED_TRIES }) }))
   })
@@ -107,12 +178,44 @@ describe("claimPending", () => {
     expect(hasPendingMessages(dir)).toBe(true)
 
     const claim = claimPending(dir)
-    expect(claim.messages.map((m) => m.content)).toEqual(["claimed", "draining"])
-    expect(JSON.parse(fs.readFileSync(path.join(dir, "1-a.json.claimed"), "utf-8"))).toMatchObject({ failedTries: 1 })
-    expect(JSON.parse(fs.readFileSync(path.join(dir, "2-b.json.claimed"), "utf-8"))).toMatchObject({ failedTries: 2 })
+    // The note about the third is new; the other two wait, with their tries counted, to be read alone.
+    expect(claim.messages.map((m) => m.from)).toEqual(["ouro"])
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "1-a.json"), "utf-8"))).toMatchObject({ failedTries: 1 })
+    expect(JSON.parse(fs.readFileSync(path.join(dir, "2-b.json"), "utf-8"))).toMatchObject({ failedTries: 2 })
     expect(fs.existsSync(path.join(dir, "3-c.json.failed"))).toBe(true)
-    claim.release()
+    claim.settle()
     expect(fs.readdirSync(dir).sort()).toEqual(["1-a.json", "2-b.json", "3-c.json.failed"])
+  })
+
+  it("reads messages that were in a failed turn one at a time, after the new ones, so a bad one takes no other with it", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("alert", 1))
+    queuePendingMessage(dir, message("bad", 2))
+    claimPending(dir).release({ failed: true })
+    expect(countRetriedMessages(dir)).toBe(2)
+    queuePendingMessage(dir, message("new", 3))
+    fs.writeFileSync(path.join(dir, "4-half.json"), "{")
+
+    const turns: string[][] = []
+    for (let turn = 0; turn < 6; turn += 1) {
+      const claim = claimPending(dir)
+      turns.push(claim.messages.map((m) => m.content.split("\n")[0]!.slice(0, 15)))
+      if (claim.messages.some((m) => m.content === "bad")) claim.release({ failed: true })
+      else claim.settle()
+    }
+    expect(turns).toEqual([["new"], ["alert"], ["bad"], ["bad"], ["No turn finishe"], []])
+    expect(countRetriedMessages(dir)).toBe(0)
+    expect(countRetriedMessages(path.join(dir, "missing"))).toBe(0)
+    // One that a process died holding counts too.
+    fs.writeFileSync(path.join(dir, "5-e.json.claimed"), JSON.stringify(message("left", 5)))
+    expect(countRetriedMessages(dir)).toBe(1)
+  })
+
+  it("cuts a long message in its note", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("x".repeat(5_000), 1))
+    for (let turn = 0; turn < MAX_PENDING_FAILED_TRIES; turn += 1) claimPending(dir).release({ failed: true })
+    expect(claimPending(dir).messages[0]!.content).toMatch(/[^x]x{2000} \[cut here\]$/)
   })
 
   it("settles only the messages it is given, and puts the rest back", () => {
