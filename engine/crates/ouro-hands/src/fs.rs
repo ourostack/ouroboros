@@ -94,6 +94,11 @@ impl Place {
         self.bundle.canonicalize().unwrap_or(self.bundle.clone())
     }
 
+    /// The agent's bundle as it was given, whose folder name is the agent's.
+    pub(crate) fn bundle_path(&self) -> &Path {
+        &self.bundle
+    }
+
     /// What in the bundle's top folder `path`, an absolute one, is or is inside.
     fn top(&self, path: &Path) -> Option<String> {
         let real = path.canonicalize().unwrap_or_else(|_| path.into());

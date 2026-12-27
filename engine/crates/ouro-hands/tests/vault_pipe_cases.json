@@ -1,0 +1,43 @@
+{
+  "about": "What the agent `fixture` may do with `ouro vault item get` in its shell. Read by vault_pipe.rs (v2) and guardrails.test.ts (v1).",
+  "runs_for_family": [
+    "ouro vault item get --agent fixture --item examples/sample | shasum",
+    "ouro vault item get --agent fixture --item 'examples/a|b' --secret-field token | shasum",
+    "ouro vault item get --agent fixture --item examples/sample | gh secret set SAMPLE --repo example/sample",
+    "ouro vault item get --agent fixture --item examples/sample | ./use-it.sh"
+  ],
+  "runs_for_a_friend": [
+    "ouro vault item get --help",
+    "ouro help vault item get",
+    "ouro vault item status --agent fixture --item examples/sample",
+    "grep -rn 'vault item get' docs",
+    "rg 'ouro vault item get' src | head",
+    "git commit -m 'Say how ouro vault item get works'"
+  ],
+  "never_runs": [
+    "ouro vault item get --agent fixture --item examples/sample",
+    "ouro vault item get --agent fixture --item examples/sample | ",
+    "ouro vault item get --agent fixture --item examples/sample | cat",
+    "ouro vault item get --agent fixture --item examples/sample | /bin/cat",
+    "ouro vault item get --agent fixture --item examples/sample | env LC_ALL=C cat",
+    "ouro vault item get --agent fixture --item examples/sample | tee saved.txt",
+    "ouro vault item get --agent fixture --item examples/sample | base64",
+    "ouro vault item get --agent fixture --item examples/sample | shasum | head",
+    "ouro vault item get --agent fixture --item examples/sample | $recipient",
+    "ouro vault item get --agent fixture --item examples/sample | ouro vault item get --agent fixture --item examples/sample",
+    "ouro vault item get --agent fixture --item examples/sample > saved.txt",
+    "ouro vault item get --agent fixture --item examples/sample || true",
+    "ouro vault item get --agent fixture --item examples/sample | shasum; echo done",
+    "ouro vault item get --agent different --item examples/sample | shasum",
+    "ouro vault item get --agent fixture --agent different --item examples/sample | shasum",
+    "ouro vault item get --item examples/sample | shasum",
+    "ouro 'vault' \"item\" g\\et --agent fixture --item examples/sample",
+    "sh -c 'ouro vault item get --agent fixture --item examples/sample'",
+    "'vault item get/ouro'",
+    "timeout 5 ouro vault item get --agent fixture --item examples/sample",
+    "echo $(ouro vault item get --agent fixture --item examples/sample)",
+    "echo `ouro vault item get --agent fixture --item examples/sample`",
+    "git log; ouro vault item get --agent fixture --item examples/sample",
+    "git commit -m \"$(ouro vault item get --agent fixture --item examples/sample)\""
+  ]
+}

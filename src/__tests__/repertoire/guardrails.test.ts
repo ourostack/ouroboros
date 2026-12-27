@@ -225,6 +225,18 @@ describe("guardInvocation — structural guardrails", () => {
     expect(shell("ouro vault item status --agent fixture --item examples/sample", "friend")).toBe(true)
   })
 
+  it("holds v1's shell to the same vault item cases as v2's", async () => {
+    const { guardInvocation } = await import("../../repertoire/guardrails")
+    const { default: cases } = await import("../../../engine/crates/ouro-hands/tests/vault_pipe_cases.json")
+    const refused = (command: string, trustLevel: "family" | "friend") => {
+      const result = guardInvocation("shell", { command }, { agentRoot: "/test/fixture.ouro", trustLevel })
+      return !result.allowed && /vault item/.test(result.reason)
+    }
+    for (const command of cases.runs_for_family) expect([command, refused(command, "family"), refused(command, "friend")]).toEqual([command, false, true])
+    for (const command of cases.runs_for_a_friend) expect([command, refused(command, "family"), refused(command, "friend")]).toEqual([command, false, false])
+    for (const command of cases.never_runs) expect([command, refused(command, "family")]).toEqual([command, true])
+  })
+
   it("keeps the owner's terminals to family trust", async () => {
     const { guardInvocation } = await import("../../repertoire/guardrails")
     for (const tool of ["shepherd_overview", "shepherd_read", "shepherd_signal", "shepherd_send"]) {
