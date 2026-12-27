@@ -261,6 +261,18 @@ describe("checkBundleSyncHealth", () => {
       expect(read()).toEqual([])
     })
 
+    it("does not skip a queued recovery when a health check misses the remote and sees a new failure", () => {
+      const { root, row, failure, read, check } = fixture()
+      const restore = {
+        ...failure("incomplete", 0, "repair_restore_incomplete"),
+        recoveredPushes: [{ firstFailedAt: new Date(now - 3_600_000).toISOString(), consecutiveFailures: 2, cause: "network", recoveredAt: now - 120_000 }],
+        push: { firstFailedAt: new Date(now - 60_000).toISOString(), consecutiveFailures: 2, cause: "key" as const },
+      }
+      check({ ...row, remoteUrl: undefined, failure: restore })
+      queueBundleSyncNotices([{ ...row, failure: restore }], root)
+      expect(read()).toEqual([expect.stringContaining("couldn't reach"), expect.stringContaining("pushes recovered"), expect.stringContaining("SSH key")])
+    })
+
     it.each([
       ["push_rejected", "non-fast-forward", "branch moved ahead"],
       ["auth-failed", "Authentication failed", "refused authentication"],
