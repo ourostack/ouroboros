@@ -193,6 +193,8 @@ A copy that can't reach the bundle's git remote, or can't read a note because it
 
 A background job, a watch and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and watches are lost with it.
 
+When `schedule_task` or `shell` with `wake_on` sets an alarm, `related_alarms` lists other alarms here that name the same `track/slug` in the prompt or the same GitHub issue or pull request (a link or `owner/repo#123`). `fired_24h` counts distinct scheduled turns started in the last 24 hours, not retries or matches delivered inside a running turn. `rested_24h` counts those that completed with a `rest` receipt. A guest sees only alarms from the same chat. Nothing is cancelled automatically: pass an alarm's `id` to `cancel_scheduled_task` to stop it.
+
 Commands started by `shell` get `OURO_SESSION_ID` so shared tools can group log entries by session without recording a chat ID or contact details. Foreground commands, background jobs and `wake_on` watches from the same session share one opaque value. It stays the same across restarts and agent renames as long as the agent keeps its local database. A relaunched watch keeps its starter's ID even if it wakes a different chat. Any command can change its environment, so never use this value to grant access.
 
 On Unix, foreground commands, background jobs and `wake_on` watches start with `umask 022`. New files normally get `0644` and directories `0755`. A command can set a stricter mask, such as `umask 077` for private output. The daemon, its job logs and exit files, and MCP servers keep their existing defaults.
