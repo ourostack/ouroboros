@@ -1947,14 +1947,32 @@ impl TrimState {
             .filter(|time| time.is_ascii())
             .filter_map(|time| ouro_arc::parse_iso8601_utc_ms(time).ok())
         {
-            let (first, last) = notice.times.get_or_insert((at, at));
-            *first = (*first).min(at);
-            *last = (*last).max(at);
+            notice.widen((at, at));
         }
     }
 }
 
 impl TrimNotice {
+    /// Takes the cuts `history` holds that no model has seen, whichever turn they were saved
+    /// with: its sender may write again instead of retrying it. A viewer with less trust than
+    /// that turn's gets no dates.
+    fn unseen(history: &mut [Message], viewer: Trust) -> Option<Self> {
+        let mut unseen: Option<Self> = None;
+        for pending in history.iter_mut().filter_map(|m| m.pending_trim.take()) {
+            let notice = unseen.get_or_insert_default();
+            if let Some(times) = pending.times.filter(|_| viewer >= pending.trust) {
+                notice.widen(times);
+            }
+        }
+        unseen
+    }
+
+    fn widen(&mut self, (from, to): (u64, u64)) {
+        let (first, last) = self.times.get_or_insert((from, to));
+        *first = (*first).min(from);
+        *last = (*last).max(to);
+    }
+
     fn attach(&self, messages: &mut Vec<Message>, can_peek: bool) {
         let times = match self.times {
             Some((first, last)) if first != last => format!(
@@ -6579,6 +6597,8 @@ impl Daemon {
                 "estimate",
             ),
         };
+        // Before the trim, which may drop the message that carries it.
+        let unseen = TrimNotice::unseen(&mut history, req.trust);
         let trim = trim_messages(&mut history, &budget, measured, own);
         if trim.trimmed() {
             log.emit(
@@ -6624,15 +6644,7 @@ impl Daemon {
         );
         // Trimming only drops messages from before the turn's own.
         let mine = own - trim.messages_dropped;
-        if let Some(pending) = history[mine..]
-            .iter_mut()
-            .rfind(|m| resume::turn_key(m) == Some(key))
-            .and_then(|opening| opening.pending_trim.take())
-        {
-            looped.state().notice = Some(TrimNotice {
-                times: pending.times.filter(|_| req.trust >= pending.trust),
-            });
-        }
+        looped.state().notice = unseen;
         if trim.trimmed() {
             looped
                 .state()
