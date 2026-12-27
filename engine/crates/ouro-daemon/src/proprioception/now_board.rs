@@ -19,12 +19,12 @@ use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_WATCHING, day_from_ms, lifecycle_open, record_due_ms,
+    RunningInbound, ScheduledTask, Span, day_from_ms, lifecycle_open, record_due_ms,
     record_time_ms,
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Since, Work, Working,
+    Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Since, Step, Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -163,7 +163,8 @@ impl View<'_> {
             };
             board.cards_unknown = open.partial;
             board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
-            let work = running.and_then(|rows| self.work(since, open, &active, &rows, now_ms));
+            let work = running
+                .and_then(|rows| self.work(&mut board.asked, since, open, &active, &rows, now_ms));
             match work {
                 Ok((work, unnamed)) => {
                     board.work = work;
@@ -219,9 +220,17 @@ impl View<'_> {
             .filter_map(|r| {
                 let friend = r.body["origin"]["friendId"].as_str()?;
                 let steps = r.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
-                let left = steps.iter().filter(|s| s["done"].is_null());
-                let left: Vec<String> = left
-                    .filter_map(|s| s["step"].as_str().map(str::to_string))
+                let left: Vec<_> = steps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s["done"].is_null())
+                    .filter_map(|(i, s)| {
+                        Some(Step {
+                            number: i + 1,
+                            text: s["step"].as_str()?.to_string(),
+                            by: Vec::new(),
+                        })
+                    })
                     .collect();
                 (self.whole || self.friend_id == Some(friend)).then(|| {
                     let at = r.body["createdAt"].as_str();
@@ -232,7 +241,15 @@ impl View<'_> {
                         words: r.body["words"].as_str().unwrap_or_default().to_string(),
                         done: steps.len() - left.len(),
                         left,
+                        paused: false,
                         kept_by: match unkept(self.arc, self.bundle_root, &r.body) {
+                            Some(_)
+                                if self.whole
+                                    && !steps.is_empty()
+                                    && r.body["keptBy"].is_null() =>
+                            {
+                                Err("no card or task for the whole ask".into())
+                            }
                             Some(why) => Err(why),
                             None => Ok(r.body["keptBy"].as_str().unwrap_or_default().to_string()),
                         },
@@ -282,6 +299,7 @@ impl View<'_> {
     /// watches that name no card, on any machine: each may cover any of them.
     fn work(
         &self,
+        asks: &mut [Asked],
         mut since: BTreeMap<String, u64>,
         open: &OpenCards,
         active: &[ActiveTurn],
@@ -290,7 +308,7 @@ impl View<'_> {
     ) -> ouro_arc::Result<(Vec<Work>, Vec<String>)> {
         // A paused card can still keep a person's ask. Leave the ask visible, not an idle warning.
         since.retain(|id, _| !id.contains('/') || open.updated.contains_key(id));
-        if since.is_empty() && open.updated.is_empty() {
+        if since.is_empty() && open.updated.is_empty() && asks.iter().all(|a| a.left.is_empty()) {
             return Ok(Default::default());
         }
         let mut targets: BTreeMap<_, _> =
@@ -310,11 +328,46 @@ impl View<'_> {
             .into_iter()
             .map(|r| r.body)
             .collect();
+        let paused = self.arc.flag(crate::PAUSE_CONTROL_FLAG)?;
+        let tasks_by_id: HashMap<_, _> = tasks.iter().map(|t| (&t.id, t)).collect();
+        let mut steps = HashMap::new();
+        for ask in asks {
+            if let Ok(id) = &ask.kept_by {
+                ask.paused = open.paused.contains(id);
+                if let Some(t) = tasks_by_id.get(id) {
+                    ask.paused = (!t.enabled || paused) && t.status == "active";
+                    if ask.paused || t.status == "completed" {
+                        targets.remove(id);
+                    }
+                    if t.status == "completed" && !ask.left.is_empty() {
+                        ask.kept_by = Err(format!(
+                            "scheduled task {id} delivered; check the steps left"
+                        ));
+                    }
+                }
+            }
+            let on = ask.kept_by.as_ref().ok();
+            for step in &mut ask.left {
+                steps.insert(format!("{}#{}", ask.id, step.number), (step, on));
+            }
+        }
+        // A step implies its card, never the reverse. Only match original, open
+        // positions, not a title, a creator's session or another step's wording.
+        let mut mark = |key: &str, by: String| {
+            let (step, on) = steps.get_mut(key)?;
+            if !step.by.contains(&by) {
+                step.by.push(by);
+            }
+            *on
+        };
         tasks.retain(|t| {
-            let over = |m: &JobMonitor| m.done || monitors::kept_by(self.arc, t, m).is_some();
-            t.enabled
-                && matches!(t.status.as_str(), "active" | "running" | TASK_WATCHING)
-                && !watches.get(&t.id).is_some_and(over)
+            let over = |m: &JobMonitor| {
+                m.done
+                    || monitors::deadline(m).is_some_and(|at| now_ms >= at)
+                    || monitors::kept_by(self.arc, t, m).is_some()
+            };
+            let watch = watches.get(&t.id);
+            monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
         });
         tasks.sort_by_key(|t| t.next_run_ms.unwrap_or(u64::MAX));
         let live: Vec<(&ScheduledTask, String)> = tasks
@@ -326,11 +379,41 @@ impl View<'_> {
                 (t, words)
             })
             .collect();
-        let sessions = self.sessions(&targets, active, running, &live)?;
-        let there = self.copies.map(Copies::watching).unwrap_or_default();
+        let mut sessions = self.sessions(&targets, active, running, &live)?;
+        {
+            let own = self.steering.own();
+            for s in sessions.iter_mut().filter(|s| s.running) {
+                let Some(turn) = own.get(&s.id) else { continue };
+                for key in &turn.promise_steps {
+                    if let Some(id) = mark(key, format!("session {}", s.id)) {
+                        s.on.push(id);
+                    }
+                }
+            }
+        }
+        let mut there = self.copies.map(Copies::watching).unwrap_or_default();
+        there.retain(|(_, w)| w.expires_at_ms.is_none_or(|at| now_ms < at));
+        for (on, watch) in &mut there {
+            for key in &watch.steps {
+                if let Some(id) = mark(key, format!("watch {} on {on}", watch.id)) {
+                    watch.cards.push(id.clone());
+                }
+            }
+        }
         let mut unnamed = Vec::new();
+        let mut assigned = HashSet::new();
         for (task, words) in &live {
-            if watches.get(&task.id).is_some_and(|m| m.max_wakes > 1)
+            let watch = watches.get(&task.id);
+            let kind = if watch.is_some() { "watch" } else { "task" };
+            let mut named_card = false;
+            for key in monitors::assigned_steps(task) {
+                if let Some(id) = mark(key, format!("{kind} {}", task.id)) {
+                    assigned.insert((&task.id, id));
+                    named_card |= open.updated.contains_key(id);
+                }
+            }
+            if !named_card
+                && watch.is_some_and(|m| m.max_wakes > 1)
                 && !open.updated.keys().any(|id| names(words, id))
             {
                 unnamed.push(task.prompt.clone());
@@ -356,7 +439,10 @@ impl View<'_> {
                     ..Work::default()
                 };
                 for (task, words) in &live {
-                    if !names(words, id) && !on.iter().any(|s| names(words, &s.id)) {
+                    if !assigned.contains(&(&task.id, id))
+                        && !names(words, id)
+                        && !on.iter().any(|s| names(words, &s.id))
+                    {
                         continue;
                     }
                     // A watch's title is only its job's id.
