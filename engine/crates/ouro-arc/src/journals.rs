@@ -202,13 +202,18 @@ SELECT i.idempotency_key,
          -- A stranger here may be known to another copy.
          WHEN EXISTS (SELECT 1 FROM side_effect_journal WHERE idempotency_key = 'stranger:' || t.inbound_key)
            THEN 0
-         -- A side turn took it, and it came in again under this key: unfinished, failed or lost there.
-         WHEN EXISTS (SELECT 1 FROM turn_attempts b WHERE b.inbound_key = 'back:' || t.inbound_key
+         -- A side turn took it, and it came in again under this key: unfinished, failed or lost
+         -- there, or the side turn's words may be lost, which a later answer needn't make up for.
+         WHEN EXISTS (SELECT 1 FROM turns b WHERE b.inbound_key = 'back:' || t.inbound_key
                       AND (b.status <> 'completed' OR b.last_error IS NOT NULL
                            OR EXISTS (SELECT 1 FROM side_effect_journal j
-                                      WHERE j.idempotency_key > 'out:' || b.inbound_key || ':'
-                                      AND j.idempotency_key < 'out:' || b.inbound_key || ';'
-                                      AND j.receipt IS NULL)))
+                                      WHERE j.idempotency_key > 'out:' || b.answerer || ':'
+                                      AND j.idempotency_key < 'out:' || b.answerer || ';'
+                                      AND j.receipt IS NULL)
+                           OR EXISTS (SELECT 1 FROM inbound_journal o JOIN side_effect_journal j
+                                      ON j.idempotency_key = json_extract(o.payload, '$.side_turn')
+                                      WHERE o.idempotency_key = b.inbound_key
+                                      AND j.receipt IS NULL AND j.status <> 'cleared')))
            THEN 0
          -- sense-a2a had no address for its sender, and sent nothing.
          ELSE (SELECT NOT {LOST} AND max(j.receipt IS NOT NULL
