@@ -19,6 +19,7 @@ pub mod echo;
 pub mod handler;
 pub mod http;
 pub mod media_stream;
+mod outbox;
 pub mod realtime;
 pub mod server;
 pub mod twilio;
@@ -163,7 +164,7 @@ impl VoiceSense {
         self.server.as_ref().map(VoiceHttpServer::local_addr)
     }
 
-    pub fn client(&self) -> &SenseClient {
+    pub fn client(&self) -> &Arc<SenseClient> {
         &self.client
     }
 
@@ -188,9 +189,8 @@ impl VoiceSense {
         if let Some(t) = self.health_upkeep.take() {
             let _ = t.join();
         }
-        if let Ok(client) = Arc::try_unwrap(self.client) {
-            client.shutdown();
-        }
+        self.client.shutdown();
+        self.handler.wait_delivered();
     }
 }
 

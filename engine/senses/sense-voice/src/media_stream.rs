@@ -48,7 +48,7 @@ impl ModelEvents for CallEvents {
     fn on_model_event(&self, call_id: &str, event: &Value) {
         if let Some(handler) = self.handler.upgrade() {
             let client = self.client.upgrade();
-            handle_realtime_event(call_id, event, &handler, client.as_deref(), now_ms());
+            handle_realtime_event(call_id, event, &handler, client.as_ref(), now_ms());
         }
     }
 
