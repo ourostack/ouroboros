@@ -16,11 +16,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-#[path = "../../ouro-providers/tests/contract/mod.rs"]
-#[allow(dead_code)]
-mod contract;
+mod moments;
 
-use contract::live;
+use moments::{MAX_WAITS, live, live_targets};
 use ouro_core::exec::SystemClock;
 use ouro_core::telemetry::NullSink as NoTelemetry;
 use ouro_core::{
@@ -35,16 +33,12 @@ use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
     SenseHandler,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-// One-minute waits for a rate limit in a whole run; a round still limited after them is listed as
-// not counted. 10: ax-and-harness-show 12-27, leaves most of the job's 40 min; guess, not measured
-const MAX_WAITS: u32 = 10;
 
 const CHAT: &str = "chat-ari";
 const WORDS: &str = "Dinner is at 7 at Harbor House. The table is under Ari.";
@@ -326,18 +320,6 @@ fn flags() -> Result<Flags, String> {
         return Err("give --label, --insists 0 or 1, and at least one of --rounds".into());
     }
     Ok(flags)
-}
-
-fn live_targets(file: &str) -> Result<Vec<live::Target>, String> {
-    let raw = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-    std::fs::remove_file(file).map_err(|e| format!("{file}: {e}"))?;
-    let secrets: Value =
-        serde_json::from_str(&raw).map_err(|_| "the secrets file is not JSON".to_string())?;
-    let (targets, _) = live::targets(&secrets);
-    if targets.is_empty() {
-        return Err("the secrets file names no provider the engine can use".into());
-    }
-    Ok(targets)
 }
 
 fn main() -> ExitCode {

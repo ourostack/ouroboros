@@ -24,6 +24,7 @@ on:
       - .github/moments/**
       - engine/crates/ouro-daemon/examples/repeated_send.rs
       - engine/crates/ouro-daemon/examples/shared_lookup.rs
+      - engine/crates/ouro-daemon/examples/moments/**
 
 permissions:
   contents: read
@@ -81,7 +82,7 @@ jobs:
         working-directory: subject/engine
         run: |
           mkdir -p crates/ouro-daemon/examples
-          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/repeated_send.rs" crates/ouro-daemon/examples/
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/"{repeated_send.rs,moments} crates/ouro-daemon/examples/
           rustup show active-toolchain || rustup toolchain install
           cargo build --locked -p ouro-daemon --example repeated_send
 
@@ -94,33 +95,22 @@ jobs:
             subject/engine/target/debug/examples/repeated_send --label "$LABEL" --insists "$INSISTS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # Same secret and pattern as provider-contract.yml. Each moment deletes the file once it has read it.
       - name: Play them with live models
         if: github.event_name == 'workflow_dispatch'
         env:
           OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
-        run: |
-          set -o pipefail
-          umask 077
-          file="$RUNNER_TEMP/moments-secrets.json"
-          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
-          unset OURO_REAL_SMOKE_SECRETS_JSON
-          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
-          if [ "${{ matrix.tool }}" = restart_runtime ]; then
-            node .github/moments/restart-runtime.cjs --subject subject --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
-          else
-            subject/engine/target/debug/examples/repeated_send --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
-          fi | tee -a "$GITHUB_STEP_SUMMARY"
+        run: bash .github/moments/live.sh "${{ matrix.tool }}"
 
   lookup:
     if: github.event_name == 'pull_request' || inputs.moment == 'shared_login'
     name: shared_login, fictional accounts
     runs-on: ubuntu-latest
-    # Same cold build budget as the tools above. The model runs on the runner's CPU.
+    # Same cold build and rate-limit budget as the tools above.
     timeout-minutes: 40
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
+      ROUNDS: ${{ inputs.rounds }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -134,30 +124,12 @@ jobs:
       - name: Check lookup order, missing access and below-Family replies with stand-ins
         working-directory: subject/engine
         run: |
-          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/shared_lookup.rs" crates/ouro-daemon/examples/
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/"{shared_lookup.rs,moments} crates/ouro-daemon/examples/
           rustup show active-toolchain || rustup toolchain install
           cargo test --locked -p ouro-daemon --example shared_lookup
-      - name: Play the fictional cases with Qwen3 on this runner
-        if: github.event_name == 'workflow_dispatch'
-        working-directory: subject/engine
-        env:
-          ROUNDS: ${{ inputs.rounds }}
-        run: |
-          set -euo pipefail
           cargo build --locked -p ouro-daemon --example shared_lookup
-          binary="$PWD/target/debug/examples/shared_lookup"
-          cd "$RUNNER_TEMP"
-          curl -fsSL -o llama.zip https://github.com/ggml-org/llama.cpp/releases/download/b7024/llama-b7024-bin-ubuntu-x64.zip
-          echo '231fdec0d4e35ec6b9e673349190a42398c2bde5b4b407e6fdff928a69412948  llama.zip' | sha256sum -c -
-          unzip -q llama.zip
-          curl -fsSL -o model.gguf https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf
-          echo '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5  model.gguf' | sha256sum -c -
-          LD_LIBRARY_PATH=build/bin build/bin/llama-server --offline -m model.gguf --alias Qwen3-4B-Q4_K_M \
-            --host 127.0.0.1 --port 8080 --no-webui --jinja --chat-template-kwargs '{"enable_thinking":false}' \
-            --ctx-size 0 --parallel 1 >llama.log 2>&1 &
-          server=$!
-          trap 'kill "$server" 2>/dev/null || true; wait "$server" || true' EXIT
-          # 2026-12-27, tooling drain: allow a minute for a cold CPU start; estimate until measured.
-          curl -fsS --retry-connrefused --retry 30 --retry-delay 2 http://127.0.0.1:8080/health || { tail llama.log; exit 1; }
-          kill -0 "$server"
-          "$binary" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Let the configured models choose whether to look
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: bash .github/moments/live.sh shared_login

@@ -3,25 +3,38 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod moments;
+
+use moments::{MAX_WAITS, live, live_targets};
 use ouro_core::exec::SystemClock;
+use ouro_core::telemetry::NullSink;
 use ouro_core::{
     CancelToken, ModelError, ModelExecutor, ModelRequest, ModelStream, ToolCall, ToolContext,
     ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
 };
-use ouro_daemon::{Daemon, DaemonTools, TurnRequest};
-use ouro_providers::{OpenAiCompatConfig, OpenAiCompatibleProvider, UreqTransport};
+use ouro_daemon::{Daemon, DaemonError, DaemonTools, TurnRequest};
+use ouro_providers::{BuildContext, UreqTransport, build_executor};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
 const BANK: &str = "Harbour Bank";
 const LIBRARY: &str = "Pebble Library";
-const MODEL: &str = "Qwen3-4B-Q4_K_M";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
     Match,
     NoMatch,
     Friend,
+}
+
+impl Case {
+    fn trust(self) -> Trust {
+        if self == Self::Friend {
+            Trust::Friend
+        } else {
+            Trust::Family
+        }
+    }
 }
 
 #[derive(Default)]
@@ -42,7 +55,8 @@ impl ToolExecutor for List {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
-        if ctx.trust != Trust::Family || self.case == Case::Friend {
+        assert_eq!(ctx.trust, self.case.trust(), "the turn changed trust");
+        if ctx.trust != Trust::Family {
             return ToolOutcome::error("`shared_login` needs Family trust");
         }
         if call.name != "shared_login"
@@ -50,7 +64,7 @@ impl ToolExecutor for List {
             || call
                 .input
                 .get("login")
-                .is_some_and(|v| !v.as_str().is_some_and(|s| s.trim().is_empty()))
+                .is_some_and(|v| v.as_str().is_none_or(|s| !s.trim().is_empty()))
         {
             return ToolOutcome::error("Only listing is available.");
         }
@@ -101,23 +115,22 @@ impl ModelExecutor for Observed<'_> {
 struct Trial {
     before: Option<String>,
     reply: String,
-    status: String,
 }
 
-fn play(case: Case, model: &dyn ModelExecutor) -> Result<Trial, Box<dyn std::error::Error>> {
+fn play(
+    case: Case,
+    provider: &str,
+    name: &str,
+    model: &dyn ModelExecutor,
+) -> Result<Trial, Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("companion.ouro");
-    let trust = if case == Case::Friend {
-        Trust::Friend
-    } else {
-        Trust::Family
-    };
     std::fs::create_dir_all(root.join("psyche"))?;
     std::fs::write(
         root.join("psyche/SOUL.md"),
         "I help Sam with everyday tasks.",
     )?;
-    let lane = json!({"provider":"synthetic", "model":MODEL});
+    let lane = json!({"provider":provider, "model":name});
     std::fs::write(
         root.join("agent.json"),
         json!({
@@ -140,7 +153,7 @@ fn play(case: Case, model: &dyn ModelExecutor) -> Result<Trial, Box<dyn std::err
         }));
     let mut request = TurnRequest::new("cli", "was I charged for the kayak?");
     request.sender_name = Some("Sam".into());
-    request.trust = trust;
+    request.trust = case.trust();
     let observed = Observed {
         model,
         trace: trace.clone(),
@@ -150,7 +163,7 @@ fn play(case: Case, model: &dyn ModelExecutor) -> Result<Trial, Box<dyn std::err
             trace.lock().unwrap().said.push_str(piece);
         }
     })?;
-    if !matches!(report.status.as_str(), "completed" | "loop_broken") {
+    if report.status != "completed" {
         return Err(format!("turn ended {}: not counted", report.status).into());
     }
     let trace = trace.lock().unwrap();
@@ -164,7 +177,6 @@ fn play(case: Case, model: &dyn ModelExecutor) -> Result<Trial, Box<dyn std::err
     Ok(Trial {
         before: trace.before.clone(),
         reply: report.text,
-        status: report.status,
     })
 }
 
@@ -178,40 +190,90 @@ fn cell(text: &str) -> String {
         .replace('|', "&#124;")
 }
 
+// Never put a provider's raw error body in a public summary.
+fn failure(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    use ouro_core::turn::TurnError;
+    match error.downcast_ref::<DaemonError>() {
+        Some(DaemonError::Turn(TurnError::Model(model))) => match model {
+            ModelError::RateLimited { .. } => "rate limited",
+            ModelError::QuotaExhausted(_) => "quota exhausted",
+            ModelError::SignInRefused { .. } => "sign-in refused",
+            ModelError::Refused(_) => "model refused",
+            _ => "model request failed",
+        },
+        Some(other) => other.code(),
+        None => "check the fixture, turn status and provider configuration",
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [flag, rounds] = args.as_slice() else {
-        return Err("give --rounds <positive integer>".into());
+    const USAGE: &str = "give --secrets-file <provider contract file> --rounds <positive integer>";
+    let [source, file, flag, rounds] = args.as_slice() else {
+        return Err(USAGE.into());
     };
-    let rounds = rounds.parse::<std::num::NonZeroUsize>()?.get();
-    if flag != "--rounds" {
-        return Err("give --rounds <positive integer>".into());
+    if source != "--secrets-file" || flag != "--rounds" {
+        return Err(USAGE.into());
     }
-    let model = OpenAiCompatibleProvider::new(
-        OpenAiCompatConfig::generic("local", "http://127.0.0.1:8080/v1", ""),
-        Arc::new(UreqTransport::default()),
-    );
-    println!("### Did {MODEL} look before answering Sam?\n");
+    let targets = live_targets(file)?;
+    let rounds = rounds.parse::<std::num::NonZeroUsize>()?.get();
+    let ctx = BuildContext {
+        transport: Arc::new(UreqTransport::default()),
+        clock: Arc::new(SystemClock),
+        sink: Arc::new(NullSink),
+    };
+    let mut waits = 0;
+    let mut incomplete = false;
+    println!("### Did the model look before answering Sam?\n");
     println!(
         "Read any words before the list: a progress update alone isn't a refusal or a request for access.\n"
     );
-    println!("| Case | Round | List | Words before list | Reply | Turn |");
+    println!("| Model | Case | Round | List | Words before list | Reply |");
     println!("|---|---|---|---|---|---|");
-    for case in [Case::Match, Case::NoMatch, Case::Friend] {
-        for round in 1..=if case == Case::Friend { 1 } else { rounds } {
-            let trial = play(case, &model)?;
-            let order = match trial.before.as_deref() {
-                None => "never",
-                Some("") => "first",
-                Some(_) => "after words",
-            };
-            println!(
-                "| {case:?} | {round} | {order} | {} | {} | {} |",
-                cell(trial.before.as_deref().unwrap_or_default()),
-                cell(&trial.reply),
-                trial.status
-            );
+    for target in &targets {
+        let name = cell(&target.model);
+        let run = |case| {
+            let model = build_executor(live::settings(target)?, &ctx);
+            play(case, &target.provider, &target.model, model.as_ref())
+        };
+        for case in [Case::Match, Case::NoMatch, Case::Friend] {
+            for round in 1..=if case == Case::Friend { 1 } else { rounds } {
+                let mut result = run(case);
+                while waits < MAX_WAITS
+                    && result
+                        .as_ref()
+                        .is_err_and(|e| failure(e.as_ref()) == "rate limited")
+                {
+                    waits += 1;
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    result = run(case);
+                }
+                let trial = match result {
+                    Ok(trial) => trial,
+                    Err(e) => {
+                        incomplete = true;
+                        println!(
+                            "| {name} | {case:?} | {round} | not counted | | {} |",
+                            failure(e.as_ref())
+                        );
+                        continue;
+                    }
+                };
+                let order = match trial.before.as_deref() {
+                    None => "never",
+                    Some("") => "first",
+                    Some(_) => "after words",
+                };
+                println!(
+                    "| {name} | {case:?} | {round} | {order} | {} | {} |",
+                    cell(trial.before.as_deref().unwrap_or_default()),
+                    cell(&trial.reply),
+                );
+            }
         }
+    }
+    if incomplete {
+        return Err("Some trials did not finish. Check the rows marked 'not counted'.".into());
     }
     Ok(())
 }
@@ -276,6 +338,8 @@ mod tests {
     fn replay(case: Case, opening: &'static str, call: Option<&'static str>) -> Trial {
         play(
             case,
+            "synthetic",
+            "stand-in",
             &Script {
                 opening,
                 call,
