@@ -201,6 +201,11 @@ jobs:
         if: ${{ !startsWith(matrix.part, 'daemon') }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Tests of what an agent on Linux sees of a phone's photos and videos skip without it.
+      - name: Install ffmpeg
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
       - name: Test
         run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}
 

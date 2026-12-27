@@ -2192,6 +2192,86 @@ fn a_mac_shows_a_photo_whole_and_the_right_way_up() {
     assert!(why.contains("macOS can't read this image"), "{why}");
 }
 
+/// Linux makes its pictures this way.
+#[test]
+fn ffmpeg_shows_a_photo_whole_and_the_right_way_up_or_says_why_not() {
+    let Ok(ffmpeg) = ouro_sense_host::preview::Ffmpeg::discover() else {
+        eprintln!("skipped: ffmpeg is not installed here");
+        return;
+    };
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let dir = tempfile::tempdir().unwrap();
+    let still = |bytes: &[u8]| {
+        let photo = dir.path().join("photo.heic");
+        std::fs::write(&photo, bytes).unwrap();
+        ffmpeg.still(&photo)
+    };
+    // Its width and height, and its pixels as red, green and blue.
+    let seen = |jpeg: &[u8]| {
+        let file = dir.path().join("made.jpg");
+        std::fs::write(&file, jpeg).unwrap();
+        let frame = jpeg.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
+        let side = |at| usize::from(u16::from_be_bytes([jpeg[frame + at], jpeg[frame + at + 1]]));
+        let raw = std::process::Command::new(&ffmpeg.ffmpeg)
+            .args(["-loglevel", "error", "-i"])
+            .arg(&file)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap();
+        ((side(7), side(5)), raw.stdout)
+    };
+    let edited = |file: &[u8], from: &[u8], to: &[u8]| {
+        let at = file.windows(from.len()).position(|w| w == from).unwrap();
+        let mut file = file.to_vec();
+        file[at..at + to.len()].copy_from_slice(to);
+        file
+    };
+
+    let portrait = std::fs::read(fixtures.join("portrait-in-tiles.heic")).unwrap();
+    assert_eq!(seen(&still(&portrait).unwrap()).0, (700, 1100));
+
+    // Six tiles that don't fill the last row and column, a quarter turn, and a color in each corner.
+    let corners = std::fs::read(fixtures.join("four-corners-in-tiles.heic")).unwrap();
+    let ((width, height), pixels) = seen(&still(&corners).unwrap());
+    assert_eq!((width, height), (100, 160));
+    let color = |x: usize, y: usize| {
+        let at = (y * width + x) * 3;
+        [0, 1, 2].map(|c| pixels[at + c] > 127)
+    };
+    assert_eq!(color(5, 5), [false, false, true], "blue, top left");
+    assert_eq!(color(95, 5), [true, false, false], "red, top right");
+    assert_eq!(color(5, 155), [true, true, false], "yellow, bottom left");
+    assert_eq!(color(95, 155), [false, true, false], "green, bottom right");
+
+    // One that isn't in tiles is turned too.
+    let small = std::fs::read(fixtures.join("IMG_0525.heic")).unwrap();
+    assert_eq!(seen(&still(&small).unwrap()).0, (64, 48));
+    let turned = edited(&small, b"irot\x00", b"irot\x01");
+    assert_eq!(seen(&still(&turned).unwrap()).0, (48, 64));
+
+    // Exif that can't be read, as some editors write it, is no reason to refuse a photo.
+    let exif = portrait.windows(6).rposition(|w| w == b"Exif\0\0");
+    let exif = exif.unwrap();
+    let mut odd = portrait.clone();
+    odd[exif + 6..exif + 14].fill(0xFF);
+    assert_eq!(seen(&still(&odd).unwrap()).0, (700, 1100));
+
+    // One that is cut short, or that ffmpeg finds damaged, is not shown as if it were whole.
+    let mut damaged = portrait.clone();
+    let end = damaged.len();
+    damaged[end - 60..].fill(0xFF);
+    let why = still(&damaged).unwrap_err();
+    assert!(why.contains("part of it can't be read"), "{why}");
+    for other in [
+        edited(&portrait, b"grid", b"iden"),
+        edited(&portrait, b"hvc1", b"what"),
+        portrait[..portrait.len() - 60].to_vec(),
+    ] {
+        let why = still(&other).unwrap_err();
+        assert!(!why.is_empty() && !why.contains("panicked"), "{why}");
+    }
+}
+
 #[test]
 fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
     // An iPhone sends video as QuickTime `.mov` and photos as HEIC: neither may be refused, and
