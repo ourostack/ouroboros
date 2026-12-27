@@ -493,6 +493,9 @@ impl TakenSends {
 enum Settlement {
     Missing,
     Recorded,
+    /// Restore a refused turn's send before any later turn that could have heard
+    /// another delivery while the host was committing the refusal.
+    Refused(usize),
     /// A turn took the guidance, but the host can still hide it on refusal.
     AwaitingDecision,
 }
@@ -526,6 +529,7 @@ impl PendingRecord {
         if self.note && arc.refused_steer_read(&id)?.is_some() {
             return Ok(Settlement::Recorded);
         }
+        let mut refused = None;
         for (index, message) in history.iter().enumerate().rev() {
             if !holds_note(message, &id) {
                 continue;
@@ -543,13 +547,10 @@ impl PendingRecord {
                 // attempt is already completed: retirement records the IDs read
                 // before the host commits the refusal. Unread IDs aren't receipts.
                 let awaiting = finished != Some(key)
-                    && (arc.poll_turn_attempt(key)?.is_some_and(|t| {
-                        matches!(
-                            t.status,
-                            ouro_arc::TurnStatus::Running | ouro_arc::TurnStatus::Pending
-                        )
-                    }) || arc.refused_steer_read(&id)? == Some(true));
+                    && (arc.turn_awaits_outcome(key)?
+                        || arc.refused_steer_read(&id)? == Some(true));
                 if arc.turn_refused(key)? {
+                    refused = Some(index);
                     continue;
                 }
                 if awaiting {
@@ -557,6 +558,12 @@ impl PendingRecord {
                 }
             }
             return Ok(Settlement::Recorded);
+        }
+        if let Some(index) = refused {
+            let next = (index + 1..history.len())
+                .find(|&i| crate::resume::turn_key(&history[i]).is_some())
+                .unwrap_or(history.len());
+            return Ok(Settlement::Refused(next));
         }
         // Only pre-ID writers could have checkpointed the words alone. A person
         // quoting the notice is not evidence that a turn took a new delivery.
@@ -778,7 +785,7 @@ pub(crate) fn waiting_guidance(
             {
                 Settlement::Recorded => continue,
                 Settlement::AwaitingDecision => break,
-                Settlement::Missing => {}
+                Settlement::Missing | Settlement::Refused(_) => {}
             }
             let id = record.history_id();
             // Left in the queue: the history keeps it once the turn is over.
@@ -857,6 +864,7 @@ pub(crate) fn drain_at_boundary(
             return Ok(Vec::new());
         }
         let before = history.len();
+        let mut restored = Vec::new();
         for (_, record) in &pending {
             match record
                 .settlement(arc, &history[..before], finished)
@@ -865,8 +873,15 @@ pub(crate) fn drain_at_boundary(
                 Settlement::Recorded => continue,
                 // Leave the batch in send order for the settlement callback.
                 Settlement::AwaitingDecision => return Ok(Vec::new()),
-                Settlement::Missing => history.push(record.message()),
+                Settlement::Refused(at) if at < before => restored.push((at, record.message())),
+                Settlement::Missing | Settlement::Refused(_) => history.push(record.message()),
             }
+        }
+        // Keep the original indexes for all settlement reads and the order of
+        // simultaneous sends at the same boundary.
+        restored.sort_by_key(|(at, _)| *at);
+        for (at, message) in restored.into_iter().rev() {
+            history.insert(at, message);
         }
         if history.len() == before {
             committed = true;

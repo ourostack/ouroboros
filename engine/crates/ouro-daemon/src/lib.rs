@@ -6611,7 +6611,14 @@ impl Daemon {
             news: Some(&mut news),
         };
         account_idle_notes(&cancel, &history[..mine]);
-        resume::restore_read_notes(&history[mine..], key, &cancel);
+        // A clean retry drops old words from the prompt, not the receipt that
+        // prevents a late live enqueue from presenting the same send again.
+        let prior = if req.clean_context {
+            &kept
+        } else {
+            &history[mine..]
+        };
+        resume::restore_read_notes(prior, key, &cancel);
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
