@@ -1,0 +1,4 @@
+#!/bin/bash
+# A stand-in for a slow line: git, but each fetch from the network starts late.
+for a in "$@"; do if [ "$a" = fetch ]; then sleep "${SLOW_FETCH:-0}"; break; fi; done
+exec /usr/bin/git "$@"
