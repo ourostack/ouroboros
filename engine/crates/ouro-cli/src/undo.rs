@@ -1,0 +1,778 @@
+//! `ouro-v2 undo-later`: a change that could cut the agent off is made with how to undo it, and is
+//! undone unless someone confirms it. The undo is kept in the bundle and run by the job that looks
+//! at the daemon every minute ([`crate::minder`]), so it needs neither the daemon nor whoever
+//! asked for it, and a restart of the machine only delays it.
+
+use crate::ax::OutcomeBuilder;
+use crate::backup_cli::reply;
+use crate::memory_cli::shell_word;
+use crate::minder::{self, Did, Starter};
+use crate::{ExecResult, TOOL_NAME, failure};
+use ouro_arc::{ArcStore, format_iso8601_utc};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// How long a change stays unconfirmed, unless `--minutes` says.
+// 5 min: the harness-overhaul plan's author, 12-25, for #4124, as a starting guess: long enough to
+// restart and look, short enough to be cut off for; not measured.
+const MINUTES: u64 = 5;
+// 1 day: this lane for #4124 12-27, since a change nobody looks at for longer isn't being tried; a
+// guess.
+pub(crate) const MOST_MINUTES: u64 = 24 * 60;
+// 5 min: this lane for #4124 12-27, above `ouro-v2 restart`, the slowest undo expected, which waits
+// a minute for the daemon and then for its senses; a guess.
+const RUNS_FOR: Duration = Duration::from_secs(5 * 60);
+// 10 min: this lane for #4124 12-27, so a daemon someone takes down later isn't started for ever; a
+// guess.
+const STARTS_FOR_MS: u64 = 10 * 60_000;
+// 7 days: this lane for #4124 12-27, so `keep` can say what became of a change from last week; a
+// guess.
+const REMEMBERED_MS: u64 = 7 * 24 * 60 * 60_000;
+
+/// `state/undo.json`.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct Kept {
+    last: u64,
+    undos: Vec<Undo>,
+}
+
+/// One change, and how to undo it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Undo {
+    n: u64,
+    what: String,
+    /// May hold a login, so no message shows it.
+    command: String,
+    folder: PathBuf,
+    env: Vec<(String, String)>,
+    pub(crate) agent: String,
+    armed_ms: u64,
+    due_ms: u64,
+    /// When the daemon that ran as it was set had started; 0 when none did.
+    pub(crate) daemon: u64,
+    pub(crate) starter: Option<Starter>,
+    /// When the run began that has no result yet.
+    running: Option<u64>,
+    /// When it last failed, and why.
+    failed: Option<(u64, String)>,
+    end: Option<End>,
+    /// Until when the daemon is started again after the undo.
+    starts_until: Option<u64>,
+    told_failed: bool,
+    told_undone: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum End {
+    Kept(u64),
+    Undone(u64),
+}
+
+impl Undo {
+    /// A clock set back to before it was set would put it off for as long.
+    fn due(&self, now: u64) -> bool {
+        self.end.is_none() && (now >= self.due_ms || now < self.armed_ms)
+    }
+
+    /// Whether a run is under way. One cut off with the machine leaves its mark, and counts for as
+    /// long as a run may take.
+    fn runs(&self, now: u64) -> bool {
+        let since = self.running.and_then(|at| now.checked_sub(at));
+        since.is_some_and(|ms| u128::from(ms) <= RUNS_FOR.as_millis())
+    }
+
+    fn run(&self) -> Result<(), String> {
+        // `output_by` sets a PATH of its own.
+        let env = self.env.iter().map(|(key, value)| format!("{key}={value}"));
+        let mut command = Command::new("/usr/bin/env");
+        command
+            .args(env)
+            .args(["/bin/sh", "-c", &self.command])
+            .current_dir(&self.folder);
+        let out = ouro_core::ouro_cli::output_by(&mut command, Some(Instant::now() + RUNS_FOR));
+        let out = out.map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut => {
+                format!("it was still running after {} s", RUNS_FOR.as_secs())
+            }
+            _ => format!("it could not be run in {}: {e}", self.folder.display()),
+        })?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        let last = said.lines().rev().find(|line| !line.trim().is_empty());
+        let last = last.map_or(String::new(), |line| format!(": {}", line.trim()));
+        let last = ouro_core::redact::SecretRedactor::new().redact(&last);
+        Err(format!("it ended with {}{last}", out.status))
+    }
+}
+
+fn file(bundle: &Path) -> PathBuf {
+    bundle.join("state/undo.json")
+}
+
+/// Changes what is kept, with every other `ouro-v2` waiting meanwhile, so never for long.
+fn with<T>(bundle: &Path, change: impl FnOnce(&mut Kept) -> T) -> Result<T, String> {
+    let path = file(bundle);
+    let io = |e: std::io::Error| format!("{} can't be written: {e}", path.display());
+    let lock = private(&bundle.join("state/undo.lock"), false).map_err(io)?;
+    lock.lock().map_err(io)?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{} can't be read: {e}", path.display())),
+    };
+    let before: Kept = text.map_or(Ok(Kept::default()), |text| {
+        serde_json::from_str(&text).map_err(|e| format!("{} can't be read: {e}", path.display()))
+    })?;
+    let mut kept = before.clone();
+    let done = change(&mut kept);
+    if kept != before {
+        let new = bundle.join("state/undo.json.new");
+        let mut to = private(&new, true).map_err(io)?;
+        to.write_all(json!(kept).to_string().as_bytes())
+            .and_then(|()| to.sync_all())
+            .and_then(|()| std::fs::rename(&new, &path))
+            .map_err(io)?;
+    }
+    Ok(done)
+}
+
+/// Opens a file only its owner can read.
+fn private(path: &Path, empty: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(empty);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+fn one(kept: &mut Kept, n: u64) -> Option<&mut Undo> {
+    kept.undos.iter_mut().find(|undo| undo.n == n)
+}
+
+/// Undoes what nobody confirmed in time, the newest change first, and starts the daemon again with
+/// `up` when it ran before the change and doesn't now. `up` says whether it had to.
+pub(crate) fn pass(
+    bundle: &Path,
+    now: &dyn Fn() -> u64,
+    up: &dyn Fn(&Undo) -> Result<bool, String>,
+) -> Option<Did> {
+    if !file(bundle).exists() {
+        return None;
+    }
+    let mut did = Did {
+        said: String::new(),
+        failed: false,
+    };
+    let mut say = |said: String, failed: bool| {
+        let between = if did.said.is_empty() { "" } else { "; " };
+        did.said = format!("{}{between}{said}", did.said);
+        did.failed |= failed;
+    };
+    let ended = undo_due(bundle, now, &mut say)
+        .and_then(|()| start_again(bundle, now, up, &mut say))
+        .and_then(|()| tell_what_ended(bundle, now, &mut say));
+    if let Err(why) = ended {
+        say(why, true);
+    }
+    (!did.said.is_empty()).then_some(did)
+}
+
+type Say<'a> = &'a mut dyn FnMut(String, bool);
+
+fn undo_due(bundle: &Path, now: &dyn Fn() -> u64, say: Say<'_>) -> Result<(), String> {
+    let mut tried = Vec::new();
+    loop {
+        // Marked before it starts, so a second look meanwhile leaves it alone.
+        let next = with(bundle, |kept| {
+            let at = now();
+            let undo = kept
+                .undos
+                .iter_mut()
+                .rev()
+                .find(|undo| undo.due(at) && !undo.runs(at) && !tried.contains(&undo.n))?;
+            undo.running = Some(at);
+            Some(undo.clone())
+        })?;
+        let Some(undo) = next else { return Ok(()) };
+        let (n, what) = (undo.n, &undo.what);
+        tried.push(n);
+        let ran = undo.run();
+        match &ran {
+            Ok(()) => say(
+                format!("nobody confirmed \"{what}\", so it was undone (undo {n})"),
+                false,
+            ),
+            Err(why) => say(format!("undoing \"{what}\" failed (undo {n}): {why}"), true),
+        }
+        with(bundle, |kept| {
+            let Some(undo) = one(kept, n) else { return };
+            let at = now();
+            undo.running = None;
+            match ran {
+                Ok(()) => {
+                    undo.end = Some(End::Undone(at));
+                    let was_up = undo.daemon > 0 && undo.starter.is_some();
+                    undo.starts_until = was_up.then_some(at + STARTS_FOR_MS);
+                }
+                Err(why) => undo.failed = Some((at, why)),
+            }
+        })?;
+    }
+}
+
+fn start_again(
+    bundle: &Path,
+    now: &dyn Fn() -> u64,
+    up: &dyn Fn(&Undo) -> Result<bool, String>,
+    say: Say<'_>,
+) -> Result<(), String> {
+    for undo in with(bundle, |kept| kept.undos.clone())? {
+        let Some(until) = undo.starts_until else {
+            continue;
+        };
+        let back = if now() > until { Ok(false) } else { up(&undo) };
+        match back {
+            Ok(started) => {
+                if started {
+                    say(
+                        "the daemon had stopped, and a new one answers now".into(),
+                        false,
+                    );
+                }
+                with(bundle, |kept| {
+                    if let Some(undo) = one(kept, undo.n) {
+                        undo.starts_until = None;
+                    }
+                })?;
+            }
+            Err(why) => {
+                let n = undo.n;
+                say(
+                    format!("the daemon doesn't run after undo {n}: {why}"),
+                    true,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn tell_what_ended(bundle: &Path, now: &dyn Fn() -> u64, say: Say<'_>) -> Result<(), String> {
+    for undo in with(bundle, |kept| kept.undos.clone())? {
+        let undone = matches!(undo.end, Some(End::Undone(_))) && !undo.told_undone;
+        let fails = undo.end.is_none() && undo.failed.is_some() && !undo.told_failed;
+        if !undone && !fails {
+            continue;
+        }
+        if let Err(why) = tell(bundle, &undo, now()) {
+            say(format!("the agent isn't told yet: {why}"), false);
+            continue;
+        }
+        with(bundle, |kept| {
+            if let Some(undo) = one(kept, undo.n) {
+                undo.told_undone |= undone;
+                undo.told_failed |= fails;
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Leaves the agent a turn that says what became of its change, which its daemon starts once it
+/// runs.
+fn tell(bundle: &Path, undo: &Undo, now: u64) -> Result<(), String> {
+    let (n, what) = (undo.n, &undo.what);
+    let made = format!(
+        "At {} you set an undo for a change that could cut you off: \"{what}\".",
+        format_iso8601_utc(undo.armed_ms)
+    );
+    let failure = undo.failed.as_ref();
+    let (kind, title, prompt) = if let Some(End::Undone(at)) = undo.end {
+        let at = format_iso8601_utc(at);
+        let before = failure.map_or(String::new(), |(_, why)| {
+            format!(" An earlier try had failed: {why}.")
+        });
+        (
+            "undone",
+            "A change was undone",
+            format!(
+                "{made} Nobody confirmed it in time, so it was undone at {at} (undo {n}).{before} Check that things are as they were. If the change was right and only the confirming was forgotten, make it again: run `{TOOL_NAME} undo-later` first, and once the change works, the `keep` command it prints."
+            ),
+        )
+    } else {
+        let (at, why) = failure.map_or((now, "unknown"), |(at, why)| (*at, why.as_str()));
+        let at = format_iso8601_utc(at);
+        let keep = keep_command(bundle, n);
+        (
+            "failed",
+            "A change could not be undone",
+            format!(
+                "{made} Nobody confirmed it in time, and undoing it failed at {at} (undo {n}): {why}. It is tried again every minute. Put it back by hand, or clear what stops the undo. To leave the change as it is and end the tries, run `{keep}`."
+            ),
+        )
+    };
+    let store = ArcStore::open_bundle(bundle).map_err(|e| e.to_string())?;
+    let id = format!("undo-{}-{n}-{kind}", undo.armed_ms);
+    let there = store.get_scheduled_task(&id).map_err(|e| e.to_string())?;
+    if there.is_some() {
+        return Ok(());
+    }
+    let task = store.wake_task(id, title.into(), prompt, "family", now);
+    let made = store.create_scheduled_task(&task);
+    made.map(drop).map_err(|e| e.to_string())
+}
+
+fn keep_command(bundle: &Path, n: u64) -> String {
+    let bundle = shell_word(&bundle.to_string_lossy());
+    format!("{TOOL_NAME} undo-later keep {n} --bundle {bundle}")
+}
+
+/// A change to be undone, as `undo-later` is asked for it.
+struct Asked<'a> {
+    command: &'a str,
+    what: &'a str,
+    minutes: u64,
+    agent: &'a str,
+    daemon: Option<minder::Running>,
+}
+
+/// Keeps `asked` for the minder. Returns its number and when it is due.
+fn set(bundle: &Path, asked: &Asked<'_>, now: u64) -> Result<(u64, u64), String> {
+    // `-n` only reads the command, so it ends at once.
+    let read = Command::new("/bin/sh")
+        .args(["-n", "-c", asked.command])
+        .output()
+        .map_err(|e| format!("/bin/sh can't be run: {e}"))?;
+    if asked.command.trim().is_empty() || !read.status.success() {
+        let why = String::from_utf8_lossy(&read.stderr);
+        return Err(format!("the undo isn't a shell command: {}", why.trim()));
+    }
+    let folder = std::env::current_dir().map_err(|e| format!("this folder can't be read: {e}"))?;
+    let env = ["PATH", "OURO_AGENT_HOME"]
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), std::env::var(key).ok()?)))
+        .collect();
+    let due_ms = now + asked.minutes * 60_000;
+    let (daemon, starter) = match &asked.daemon {
+        Some((started, starter)) => (*started, starter.clone().ok()),
+        None => (0, None),
+    };
+    let n = with(bundle, |kept| {
+        kept.undos.retain(|undo| match undo.end {
+            Some(End::Kept(at) | End::Undone(at)) => now.saturating_sub(at) < REMEMBERED_MS,
+            None => true,
+        });
+        kept.last += 1;
+        kept.undos.push(Undo {
+            n: kept.last,
+            what: asked.what.to_owned(),
+            command: asked.command.to_owned(),
+            folder,
+            env,
+            agent: asked.agent.to_owned(),
+            armed_ms: now,
+            due_ms,
+            daemon,
+            starter,
+            running: None,
+            failed: None,
+            end: None,
+            starts_until: None,
+            told_failed: false,
+            told_undone: false,
+        });
+        kept.last
+    })?;
+    Ok((n, due_ms))
+}
+
+fn listed(undos: &[&Undo]) -> String {
+    let each = undos.iter().map(|undo| {
+        let due = format_iso8601_utc(undo.due_ms);
+        format!("{} (\"{}\", undone from {due})", undo.n, undo.what)
+    });
+    each.collect::<Vec<_>>().join(", ")
+}
+
+/// Confirms change `n`, or the only one that waits. Returns what it says.
+fn keep(bundle: &Path, n: Option<u64>, now: u64) -> Result<String, String> {
+    with(bundle, |kept| {
+        let waiting: Vec<&Undo> = kept.undos.iter().filter(|u| u.end.is_none()).collect();
+        let n = match (n, waiting.as_slice()) {
+            (Some(n), _) => n,
+            (None, [only]) => only.n,
+            (None, []) => {
+                let last = kept.undos.iter().max_by_key(|undo| undo.n);
+                last.ok_or("no change waits to be confirmed")?.n
+            }
+            (None, several) => {
+                return Err(format!(
+                    "{} changes wait, so say which: {}",
+                    several.len(),
+                    listed(several)
+                ));
+            }
+        };
+        let others = match waiting.as_slice() {
+            [] => "none waits".to_owned(),
+            some => format!("these wait: {}", listed(some)),
+        };
+        let undo = one(kept, n).ok_or_else(|| format!("there is no change {n}; {others}"))?;
+        let what = &undo.what;
+        match undo.end {
+            Some(End::Kept(at)) => Ok(format!(
+                "\"{what}\" was confirmed already, at {}. It stays.",
+                format_iso8601_utc(at)
+            )),
+            Some(End::Undone(at)) => Err(format!(
+                "\"{what}\" was undone at {}, because nobody had confirmed it by {}",
+                format_iso8601_utc(at),
+                format_iso8601_utc(undo.due_ms)
+            )),
+            None if undo.runs(now) => Err(format!("\"{what}\" is being undone right now")),
+            None => {
+                undo.end = Some(End::Kept(now));
+                Ok(format!("\"{what}\" stays. It won't be undone."))
+            }
+        }
+    })?
+}
+
+/// `ouro-v2 undo-later keep [<number>]`.
+pub(crate) fn keep_cli(bundle: &Path, n: Option<&str>) -> ExecResult {
+    const NAME: &str = "undo-later keep";
+    let kept = match n.map(str::parse::<u64>).transpose() {
+        Err(_) => Err(format!("\"{}\" isn't a number", n.unwrap_or_default())),
+        Ok(_) if !file(bundle).exists() => Err("no change waits to be confirmed".into()),
+        Ok(n) => keep(bundle, n, minder::now_ms()),
+    };
+    match kept {
+        Ok(said) => reply(OutcomeBuilder::done(NAME, &said), said),
+        Err(why) => {
+            let fix = format!(
+                "`{TOOL_NAME} {NAME} <number>` confirms one that waits; one already undone has to be made again, after a new `{TOOL_NAME} undo-later`"
+            );
+            reply(failure(NAME, "undo_not_kept", why, fix), String::new())
+        }
+    }
+}
+
+/// `ouro-v2 undo-later "<command>" --what "<the change>"`.
+pub(crate) fn command(bundle: &Path, undo: &str, what: &str, minutes: Option<&str>) -> ExecResult {
+    const NAME: &str = "undo-later";
+    let refuse = |code: &str, why: String, fix: String| {
+        let why = format!("no undo is set, so don't make the change yet: {why}");
+        reply(failure(NAME, code, why, fix), String::new())
+    };
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        return refuse(
+            "unsupported_target",
+            format!("`{TOOL_NAME} {NAME}` works only on macOS and Linux"),
+            "make the change while someone at the machine can put it back".into(),
+        );
+    }
+    let minutes = minutes.and_then(|m| m.parse().ok()).unwrap_or(MINUTES);
+    let done = minder::for_undo(bundle).and_then(|(agent, daemon)| {
+        let asked = Asked {
+            command: undo,
+            what,
+            minutes,
+            agent: &agent,
+            daemon,
+        };
+        let (n, due) = set(bundle, &asked, minder::now_ms())?;
+        Ok((n, due, asked.daemon))
+    });
+    let (n, due, daemon) = match done {
+        Ok(done) => done,
+        Err(why) => {
+            let fix = format!(
+                "clear what it names, then run `{TOOL_NAME} {NAME}` again; without it, make the change only while someone at the machine can put it back"
+            );
+            return refuse("undo_not_set", why, fix);
+        }
+    };
+    let (due, keep) = (format_iso8601_utc(due), keep_command(bundle, n));
+    let left_down = match daemon {
+        Some((_, Err(why))) => {
+            format!(" If the change stops the daemon, the undo won't start it again: {why}.")
+        }
+        _ => String::new(),
+    };
+    let said = format!(
+        "Undo {n} is set. Make the change now, and once you have seen it work, run `{keep}`. Without that, \"{what}\" is undone about a minute after {due} at the latest, whether or not the daemon runs, and the agent is told.{left_down}"
+    );
+    let mut out = OutcomeBuilder::done(NAME, &said);
+    out.data = Some(json!({"number": n, "due_at": due, "keep": keep}));
+    reply(out, said)
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// 2027-01-15T08:00:00Z.
+    const START: u64 = 1_800_000_000_000;
+
+    /// An agent's bundle with a setting in it, on a clock of the test's.
+    struct Agent {
+        dir: tempfile::TempDir,
+        now: Cell<u64>,
+        /// Each time the daemon was to be started, when the one before had started.
+        started: RefCell<Vec<u64>>,
+        starts: Cell<Result<bool, &'static str>>,
+    }
+
+    impl Agent {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("state")).unwrap();
+            let agent = Self {
+                dir,
+                now: Cell::new(START),
+                started: RefCell::default(),
+                starts: Cell::new(Ok(true)),
+            };
+            agent.write("old");
+            agent
+        }
+
+        fn setting(&self) -> PathBuf {
+            self.dir.path().join("setting")
+        }
+
+        fn write(&self, value: &str) {
+            std::fs::write(self.setting(), value).unwrap();
+        }
+
+        fn read(&self) -> String {
+            std::fs::read_to_string(self.setting()).unwrap()
+        }
+
+        /// Sets an undo that writes `old`, and makes the change.
+        fn change(&self, what: &str, old: &str) -> u64 {
+            let to = shell_word(&self.setting().to_string_lossy());
+            let n = self.set(what, &format!("printf {old} > {to}"));
+            self.write(what);
+            n
+        }
+
+        fn set(&self, what: &str, command: &str) -> u64 {
+            let asked = Asked {
+                command,
+                what,
+                minutes: MINUTES,
+                agent: "nora",
+                daemon: Some((7, Ok(Starter::Up))),
+            };
+            set(self.dir.path(), &asked, self.now.get()).unwrap().0
+        }
+
+        fn after(&self, minutes: u64) -> Option<Did> {
+            self.now.set(self.now.get() + minutes * 60_000);
+            pass(self.dir.path(), &|| self.now.get(), &|undo| {
+                self.started.borrow_mut().push(undo.daemon);
+                self.starts.get().map_err(Into::into)
+            })
+        }
+
+        fn keep(&self, n: Option<u64>) -> Result<String, String> {
+            keep(self.dir.path(), n, self.now.get())
+        }
+
+        /// What the agent will be told, oldest first.
+        fn told(&self) -> Vec<String> {
+            let store = ArcStore::open_bundle(self.dir.path()).unwrap();
+            let tasks = store.list_scheduled_tasks().unwrap();
+            tasks.into_iter().map(|task| task.prompt).collect()
+        }
+    }
+
+    #[test]
+    fn a_change_nobody_confirms_is_undone() {
+        let agent = Agent::new();
+        assert_eq!(agent.after(0), None, "nothing was ever set");
+        agent.change("a new model", "old");
+        assert_eq!(agent.after(4), None);
+        assert_eq!(agent.read(), "a new model");
+
+        let did = agent.after(1).unwrap();
+        assert!(!did.failed, "{did:?}");
+        assert_eq!(
+            did.said,
+            "nobody confirmed \"a new model\", so it was undone (undo 1); the daemon had stopped, and a new one answers now"
+        );
+        assert_eq!(agent.read(), "old");
+        assert_eq!(*agent.started.borrow(), [7]);
+        let told = agent.told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("\"a new model\""), "{told:?}");
+        assert!(
+            told[0].contains("undone at 2027-01-15T08:05:00"),
+            "{told:?}"
+        );
+
+        // Once only, and `keep` says it came too late.
+        agent.write("something newer");
+        assert_eq!(agent.after(1), None);
+        assert_eq!(agent.read(), "something newer");
+        assert_eq!(agent.told().len(), 1);
+        let late = agent.keep(None).unwrap_err();
+        assert!(late.contains("was undone at 2027-01-15T08:05:00"), "{late}");
+    }
+
+    #[test]
+    fn a_confirmed_change_stays() {
+        let agent = Agent::new();
+        let n = agent.change("a new model", "old");
+        agent.after(1);
+        assert!(agent.keep(None).unwrap().contains("stays"));
+        assert_eq!(agent.after(60), None);
+        assert_eq!(agent.read(), "a new model");
+        assert!(agent.told().is_empty());
+        assert!(agent.keep(Some(n)).unwrap().contains("already"));
+    }
+
+    #[test]
+    fn several_changes_are_undone_newest_first_and_kept_one_by_one() {
+        let agent = Agent::new();
+        agent.change("first", "old");
+        agent.change("second", "first");
+        let which = agent.keep(None).unwrap_err();
+        assert!(which.contains("1 (\"first\""), "{which}");
+        assert!(which.contains("2 (\"second\""), "{which}");
+        assert!(agent.keep(Some(9)).unwrap_err().contains("no change 9"));
+        agent.after(5);
+        assert_eq!(agent.read(), "old");
+
+        agent.change("third", "old");
+        let fourth = agent.set("fourth", "exit 1");
+        agent.keep(Some(fourth)).unwrap();
+        let did = agent.after(5).unwrap();
+        assert!(!did.failed, "{did:?}");
+        assert_eq!(agent.read(), "old");
+    }
+
+    #[test]
+    fn an_undo_that_fails_says_so() {
+        let agent = Agent::new();
+        let missing = agent.dir.path().join("saved");
+        let saved = shell_word(&missing.to_string_lossy());
+        let to = shell_word(&agent.setting().to_string_lossy());
+        agent.set("a new model", &format!("cp {saved} {to}"));
+        agent.write("a new model");
+        let did = agent.after(5).unwrap();
+        assert!(did.failed, "{did:?}");
+        assert!(
+            did.said.contains("undoing \"a new model\" failed"),
+            "{did:?}"
+        );
+        assert!(did.said.contains("No such file"), "{did:?}");
+        assert!(agent.started.borrow().is_empty());
+        // Every look tries again and says so; the agent hears it once.
+        assert!(agent.after(1).unwrap().failed);
+        let told = agent.told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].contains("undoing it failed"), "{told:?}");
+        assert!(told[0].contains("undo-later keep 1"), "{told:?}");
+
+        std::fs::write(&missing, "old").unwrap();
+        assert!(!agent.after(1).unwrap().failed);
+        assert_eq!(agent.read(), "old");
+        let told = agent.told();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(told[1].contains("An earlier try had failed"), "{told:?}");
+    }
+
+    #[test]
+    fn a_failure_shows_no_login() {
+        let agent = Agent::new();
+        let key = format!("ghp_{}", "a1B2c3".repeat(6));
+        agent.set("a new key", &format!("echo 'refused {key}' >&2; exit 3"));
+        let did = agent.after(5).unwrap();
+        assert!(did.said.contains("refused"), "{did:?}");
+        assert!(!did.said.contains(&key), "{did:?}");
+        assert!(!agent.told()[0].contains(&key));
+    }
+
+    #[test]
+    fn a_daemon_that_stays_down_is_tried_again_and_not_for_ever() {
+        let agent = Agent::new();
+        agent.starts.set(Err("it won't start"));
+        agent.change("a new model", "old");
+        assert!(agent.after(5).unwrap().failed);
+        assert!(agent.after(1).unwrap().said.contains("it won't start"));
+        assert_eq!(agent.after(10), None);
+        assert_eq!(agent.started.borrow().len(), 2);
+    }
+
+    #[test]
+    fn an_undo_cut_off_with_the_machine_runs_again() {
+        let agent = Agent::new();
+        agent.change("a new model", "old");
+        agent.now.set(START + 5 * 60_000);
+        with(agent.dir.path(), |kept| {
+            kept.undos[0].running = Some(agent.now.get());
+        })
+        .unwrap();
+        assert_eq!(agent.after(1), None, "another look may be running it");
+        assert!(agent.keep(None).unwrap_err().contains("right now"));
+        assert!(agent.after(5).is_some());
+        assert_eq!(agent.read(), "old");
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_put_the_undo_off() {
+        let agent = Agent::new();
+        agent.change("a new clock", "old");
+        agent.now.set(START - 86_400_000);
+        assert!(agent.after(0).is_some());
+        assert_eq!(agent.read(), "old");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_said_and_left_as_it_is() {
+        let agent = Agent::new();
+        agent.change("a new model", "old");
+        let kept = file(agent.dir.path());
+        std::fs::write(&kept, "{").unwrap();
+        let did = agent.after(5).unwrap();
+        assert!(did.failed, "{did:?}");
+        assert!(did.said.contains("can't be read"), "{did:?}");
+        assert!(agent.keep(None).is_err());
+        assert_eq!(std::fs::read_to_string(kept).unwrap(), "{");
+    }
+
+    #[test]
+    fn a_command_the_shell_cannot_read_is_refused_and_the_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let agent = Agent::new();
+        let kept = file(agent.dir.path());
+        let ask = |command| {
+            let asked = Asked {
+                command,
+                what: "x",
+                minutes: 1,
+                agent: "nora",
+                daemon: None,
+            };
+            set(agent.dir.path(), &asked, START)
+        };
+        for bad in ["echo 'x", " "] {
+            let why = ask(bad).unwrap_err();
+            assert!(why.contains("isn't a shell command"), "{why}");
+        }
+        assert!(!kept.exists());
+        ask("true").unwrap();
+        let mode = std::fs::metadata(kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}

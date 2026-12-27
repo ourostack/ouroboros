@@ -371,7 +371,7 @@ impl ToolExecutor for ShellTools {
                     "type": "object",
                     "required": ["command"],
                     "properties": {
-                        "command": {"type": "string", "description": "Shell command line to run."},
+                        "command": {"type": "string", "description": "Shell command line to run. Before a change that could cut you off (a setting, a restart, the network), `ouro-v2 undo-later \"<command that puts it back>\" --what \"<the change>\"` has it undone unless you confirm it."},
                         "cwd": {"type": "string", "description": "Optional working directory: workspace-relative, `~/...` or absolute. The workspace when left out."},
                         "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_SHELL_TIMEOUT_MS, "description": "Optional execution timeout in milliseconds (clamped up to 600000)."},
                         "background": {"type": "boolean", "description": "Set true to launch a persistent background job tracked by `ouro-arc` (default false)."},
