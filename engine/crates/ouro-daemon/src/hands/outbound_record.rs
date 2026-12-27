@@ -455,7 +455,31 @@ fn holds_note(message: &Message, id: &str) -> bool {
 
 // A caller's idempotency key is private and can itself look like a turn or note ID.
 fn send_id(key: &str) -> String {
-    format!("send:{:x}", Sha256::digest(key.as_bytes()))
+    format!("{SEND_MARK}{:x}", Sha256::digest(key.as_bytes()))
+}
+
+/// How the id of a recorded send starts.
+const SEND_MARK: &str = "send:";
+
+/// Whether the turn `opening` begins was handed a send to its chat while it ran. Only then is a
+/// line that starts with [`SENT_PREFIX`] the harness's: a person can type the same words.
+pub(crate) fn took_a_send(opening: &Message) -> bool {
+    opening
+        .read_notes
+        .iter()
+        .any(|id| id.starts_with(SEND_MARK))
+}
+
+/// The lines about sends to this chat in `m`, a message of a turn that [`took_a_send`].
+pub(crate) fn sends_taken(m: &Message) -> impl Iterator<Item = &str> {
+    m.content.iter().filter_map(|b| match b {
+        ContentBlock::Text { text, .. }
+            if m.role == Role::User && text.starts_with(SENT_PREFIX) =>
+        {
+            Some(text.as_str())
+        }
+        _ => None,
+    })
 }
 
 impl PendingRecord {

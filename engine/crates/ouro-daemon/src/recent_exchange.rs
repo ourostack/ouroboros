@@ -171,11 +171,27 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
     let mut out = Vec::new();
     let mut turn_at: Option<u64> = None;
     let mut mid_reply = false;
+    let mut took_a_send = false;
     for (index, m) in messages.iter().enumerate() {
+        let context = turn_context_of(m);
+        if context.is_some() {
+            took_a_send = crate::outbound_record::took_a_send(m);
+        }
         if m.removed.is_some() {
             continue;
         }
-        let context = turn_context_of(m);
+        // Another session's message to this chat, told to the turn that was running.
+        let taken = crate::outbound_record::sends_taken(m)
+            .filter(|_| took_a_send)
+            .map(|text| Said {
+                from_agent: true,
+                has_send_header: true,
+                who: "you (sent on your own)".into(),
+                at_ms: None,
+                message_id: None,
+                inbound_key: None,
+                text: text.into(),
+            });
         let skip = usize::from(context.is_some());
         if let Some(room) = reply
             && index > 0
@@ -205,6 +221,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
                 ContentBlock::ToolResult { .. } | ContentBlock::CompactionSummary { .. }
             )
         }) {
+            out.extend(taken);
             continue;
         }
         let text: Vec<&str> = m
@@ -226,6 +243,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             out.pop();
             words = steer.trim().into();
         }
+        out.extend(taken);
         match m.role {
             Role::User => {
                 let evidence = context.map(evidence_of).unwrap_or_default();
@@ -246,7 +264,9 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             Role::Assistant if !is_silent_reply(&words) => {
                 // The output token limit cut one reply into several messages.
                 if std::mem::take(&mut mid_reply)
-                    && let Some(cut) = out.last_mut().filter(|said| said.from_agent)
+                    && let Some(cut) = out
+                        .last_mut()
+                        .filter(|said| said.from_agent && !said.has_send_header)
                 {
                     cut.text.push_str(&words);
                     continue;
@@ -359,6 +379,10 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>) {
     // Nobody hears how a habit's run ends.
     let unheard = (turn.first().and_then(turn_context_of))
         .is_some_and(|block| block.lines().any(|line| line == "sense: habit"));
+    // What another session sent this chat while the turn ran was said here too.
+    let took_a_send = turn
+        .first()
+        .is_some_and(crate::outbound_record::took_a_send);
     // A text handed back unsent reached no one, whichever turn sent before it.
     let handed_back = |m: &Message| {
         m.content.iter().any(|b| {
@@ -390,6 +414,11 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>) {
         } else {
             content.drain(..usize::from(evidence.is_some()));
             content.retain_mut(|b| match b {
+                ContentBlock::Text { text, .. }
+                    if took_a_send && text.starts_with(crate::outbound_record::SENT_PREFIX) =>
+                {
+                    true
+                }
                 ContentBlock::Text { text, .. } if !harness_wrote(text) => {
                     *text = without_notes(spoken(text));
                     !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
@@ -996,6 +1025,25 @@ mod tests {
             );
             assert!(!sent.contains("ELSEWHERE"), "{sent}");
         }
+    }
+
+    #[test]
+    fn a_send_a_turn_was_handed_is_shown_to_guests_and_in_the_recent_exchange() {
+        let mut history = turn("Family (saved)", "Apples?", None);
+        let exchange = |history: &[Message]| render_recent_exchange("chat:orchard", history, 0);
+        // Nothing on record says a send reached this turn, so the line proves nothing.
+        assert!(!heard(Trust::Friend, &history).1.contains("HELD"));
+        assert!(!exchange(&history).contains("HELD"));
+
+        history[0].read_notes = vec!["send:1f".into()];
+        history.extend(turn("Family (saved)", "More?", None));
+        let (_, sent) = heard(Trust::Friend, &history);
+        assert_eq!(sent.matches("HELD").count(), 1, "{sent}");
+        assert!(!sent.contains("NEWS") && !sent.contains("NOTE"), "{sent}");
+        let exchange = exchange(&history);
+        let line = "\n- [you sent this to this chat via the app at now] HELD";
+        assert_eq!(exchange.matches("HELD").count(), 1, "{exchange}");
+        assert!(exchange.contains(line), "{exchange}");
     }
 
     #[test]
