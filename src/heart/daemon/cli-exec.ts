@@ -1276,7 +1276,7 @@ async function mcpFromV2(agent: string, command: McpCommand, deps: OuroCliDeps):
     let args: Record<string, unknown> = {}
     try { args = JSON.parse(call.args ?? "{}") as Record<string, unknown> } catch { /* ouro-v2 says what is wrong with them */ }
     const [{ mcpToolName }, { guardShellMcpCall }] = await Promise.all([import("../../repertoire/mcp-tools"), import("../../repertoire/mcp-write-guard")])
-    const surfacedName = mcpToolName(call, call.tool)
+    const surfacedName = mcpToolName(call.server, call.tool)
     const { rejected } = await guardShellMcpCall({ turn, server: call.server, tool: call.tool, surfacedName, inputSchema: undefined, args })
     if (rejected !== undefined) {
       deps.writeStdout(rejected)
