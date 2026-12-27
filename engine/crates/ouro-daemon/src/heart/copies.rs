@@ -457,6 +457,8 @@ struct State {
     without_since: HashMap<String, u64>,
     /// Since when this copy's note on the remote says it has each sense.
     told_ms: HashMap<String, u64>,
+    /// What the last note said about Teams.
+    told_teams: Option<teams_endpoint::Word>,
     absences: HashMap<String, Absence>,
     /// When the vault was last asked for the key, and whether it gave it.
     vault: Option<(u64, bool)>,
@@ -1020,7 +1022,7 @@ impl Copies {
         let note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
-        let senses = note.senses;
+        let (senses, teams) = (note.senses, note.teams);
         // The remote can show the note before push returns, even if the reply is lost.
         for (sense, ms) in note.without {
             if ms >= SILENT {
@@ -1037,6 +1039,7 @@ impl Copies {
         let tidy = {
             let mut state = lock(&self.state);
             state.noted_ms = now;
+            state.told_teams = teams;
             let told = self.clock.now_ms();
             state.told_ms.retain(|sense, _| senses.contains(sense));
             for sense in senses {
@@ -1655,14 +1658,21 @@ impl Copies {
         } else {
             let _ = self.have_key();
         }
-        let connected = (self.here)().senses;
-        let (noted, hears_more) = {
+        let here = (self.here)();
+        let connected = here.senses;
+        let (noted, news) = {
             let state = lock(&self.state);
             let more = connected.iter().any(|s| !state.told_ms.contains_key(s));
-            (state.noted_ms, more)
+            // Doctor reads the note, so someone moving the bot sees each step a beat or two after
+            // the look that found it.
+            let same = match (&here.teams, &state.told_teams) {
+                (Some(now), Some(told)) => now.says_the_same(told),
+                (now, told) => now.is_none() && told.is_none(),
+            };
+            (state.noted_ms, more || !same)
         };
         let due = self.clock.now_ms().saturating_sub(noted) >= LONE_NOTE;
-        if first || hears_more || due || !self.alone() {
+        if first || news || due || !self.alone() {
             let _ = self.publish(false);
         }
         let alone = self.alone();
