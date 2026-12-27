@@ -75,6 +75,13 @@ function coerceTimeMs(value: number | string | Date): number | null {
   return Number.isFinite(time) ? time : null
 }
 
+/** When a habit was made, from its `created`: a day or a time, or null when that can't be read. */
+export function createdMs(created: string | null): number | null {
+  if (created === null) return null
+  // Date.parse reads a bare day as UTC, which is the day before in the Americas.
+  return coerceTimeMs(/^\d{4}-\d{2}-\d{2}$/.test(created) ? `${created}T00:00` : created)
+}
+
 function cronRunsOn(cron: CronTimes, day: Date): boolean {
   if (!cron.months.includes(day.getMonth() + 1)) return false
   const onDay = cron.days.includes(day.getDate())
@@ -196,12 +203,16 @@ export function cadenceFallbackDelayMs(raw: unknown, nowMs: number): number | nu
  * The suffix that moves an interval habit to a new occurrence once a whole interval has passed since it fell due.
  * A run that is lost before it records `lastRun` (the daemon restarts, the Mac crashes) leaves `lastRun` where it was,
  * so an occurrence keyed only on `lastRun` is the one the lost run already spent, and every later firing is refused as
- * its duplicate. The heartbeat stopped this way for 14 hours on 2026-11-25. Firings within one interval still share
+ * its duplicate. A habit that has never run is due from when it was made, so its intervals count from `created`. The heartbeat stopped this way for 14 hours on 2026-11-25. Firings within one interval still share
  * an occurrence, so the 5-minute reconcile cannot start a run per pass.
  */
-export function cadenceRetrySuffix(raw: unknown, lastRun: string | null, nowMs: number): string {
+export function cadenceRetrySuffix(raw: unknown, lastRun: string | null, nowMs: number, created: string | null = null): string {
   const intervalMs = parseCadenceToMs(raw)
-  if (intervalMs === null || lastRun === null) return ""
+  if (intervalMs === null) return ""
+  if (lastRun === null) {
+    const missedFirstRuns = Math.floor((nowMs - (createdMs(created) ?? nowMs)) / intervalMs)
+    return missedFirstRuns >= 1 ? `:retry:${missedFirstRuns}` : ""
+  }
   const lastRunMs = Date.parse(lastRun)
   if (!Number.isFinite(lastRunMs)) return ""
   const missedIntervals = Math.floor((nowMs - lastRunMs) / intervalMs) - 1
@@ -216,13 +227,16 @@ export function cadenceDueSinceMs(raw: unknown, lastRun: string | null, nowMs: n
   return lastRun === null ? 0 : Date.parse(lastRun)
 }
 
-/** A habit that has never run owes the times since it was made (`created`, a day or a time), and any earlier today. */
+/** Since when a lost run counts as this time's: the cron's last time, or one interval ago. */
+export function cadenceTriedSinceMs(raw: unknown, nowMs: number): number {
+  const intervalMs = parseCadenceToMs(raw)
+  return intervalMs === null ? cadenceDueSinceMs(raw, null, nowMs) : nowMs - intervalMs
+}
+
+/** A habit that has never run owes the times since it was made, and any earlier today. */
 function firstRunOwedSinceMs(created: string | null, nowMs: number): number {
   const today = new Date(nowMs).setHours(0, 0, 0, 0)
-  if (created === null) return today
-  // Date.parse reads a bare day as UTC, which is the day before in the Americas.
-  const createdMs = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(created) ? `${created}T00:00` : created)
-  return Number.isFinite(createdMs) ? Math.min(today, createdMs) : today
+  return Math.min(today, createdMs(created) ?? today)
 }
 
 /** Whether a habit is due, or null when its cadence can't be read. */
@@ -230,7 +244,7 @@ export function evaluateCadenceDue(raw: unknown, lastRun: string | null, nowMs: 
   const intervalMs = parseCadenceToMs(raw)
   if (intervalMs !== null) {
     if (lastRun === null) {
-      return { due: true, elapsedMs: Infinity, occurrenceId: `overdue:first-run:${String(raw).trim()}` }
+      return { due: true, elapsedMs: Infinity, occurrenceId: `overdue:first-run:${String(raw).trim()}${cadenceRetrySuffix(raw, null, nowMs, created)}` }
     }
     const lastRunMs = Date.parse(lastRun)
     if (!Number.isFinite(lastRunMs)) return { due: false, elapsedMs: 0, occurrenceId: null }

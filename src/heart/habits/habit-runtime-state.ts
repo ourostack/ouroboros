@@ -1,6 +1,8 @@
+import * as fs from "fs"
 import * as path from "path"
 import { readJsonFile, writeJsonFile } from "../../arc/json-store"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { createdMs } from "../daemon/cadence"
 import type { HabitFile } from "./habit-parser"
 
 interface HabitRuntimeStateRecord {
@@ -36,9 +38,17 @@ export function readHabitLastRun(agentRoot: string, habitName: string): string |
   return isNonEmptyString(record?.lastRun) ? record.lastRun : null
 }
 
+/**
+ * The habit with what this machine knows of its runs. One that has never run and doesn't say when it was made counts
+ * from its file's last change, so its first run can be caught up too.
+ */
 export function applyHabitRuntimeState(agentRoot: string, habit: HabitFile): HabitFile {
   const runtimeLastRun = readHabitLastRun(agentRoot, habit.name)
-  if (runtimeLastRun === null) return habit
+  if (runtimeLastRun === null) {
+    if (habit.lastRun !== null || createdMs(habit.created) !== null) return habit
+    const file = fs.statSync(path.join(agentRoot, "habits", `${habit.name}.md`), { throwIfNoEntry: false })
+    return file ? { ...habit, created: file.mtime.toISOString() } : habit
+  }
   return { ...habit, lastRun: runtimeLastRun }
 }
 
