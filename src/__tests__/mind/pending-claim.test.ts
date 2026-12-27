@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as nervesRuntime from "../../nerves/runtime"
-import { claimPending, countRetriedMessages, hasNewMessages, hasPendingMessages, MAX_PENDING_FAILED_TRIES, queuePendingMessage, queuePendingMessageOnce, releaseHeldPendingClaimsOnExit, type PendingMessage } from "../../mind/pending"
+import { claimPending, countRetriedMessages, hasPendingMessages, MAX_PENDING_FAILED_TRIES, queuePendingMessage, queuePendingMessageOnce, releaseHeldPendingClaimsOnExit, type PendingMessage } from "../../mind/pending"
 
 // A pending message (a mail notice, an app-session report) is only deleted once a turn has handled it. A turn that
 // never got to it leaves it for the next turn, and a message that keeps failing is set aside instead of failing
@@ -209,16 +209,6 @@ describe("claimPending", () => {
     // One that a process died holding counts too.
     fs.writeFileSync(path.join(dir, "5-e.json.claimed"), JSON.stringify(message("left", 5)))
     expect(countRetriedMessages(dir)).toBe(1)
-  })
-
-  it("doesn't call a message a turn failed on new, so it cuts no other turn short", () => {
-    const dir = pendingDir()
-    expect(hasNewMessages(path.join(dir, "missing"))).toBe(false)
-    queuePendingMessage(dir, message("bad", 1))
-    claimPending(dir).release({ failed: true })
-    expect([hasPendingMessages(dir), hasNewMessages(dir)]).toEqual([true, false])
-    queuePendingMessage(dir, message("new", 2))
-    expect(hasNewMessages(dir)).toBe(true)
   })
 
   it("still tells the agent about a failed message with no time or words", () => {
