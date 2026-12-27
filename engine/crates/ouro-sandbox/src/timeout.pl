@@ -1,5 +1,5 @@
 #!/usr/bin/perl
-# GNU `timeout` for macOS, which ships none. Its folder is last on PATH, so a real one wins.
+# Unlike the macOS system `timeout`, this one watches the shell call that started it.
 use strict;
 use Getopt::Long qw(:config bundling require_order no_ignore_case);
 use POSIX qw(WNOHANG);
