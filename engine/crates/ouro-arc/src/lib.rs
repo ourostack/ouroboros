@@ -23,6 +23,7 @@ mod import;
 mod jobs;
 mod journals;
 mod machine;
+mod machine_work;
 mod now;
 mod owed;
 mod query;
@@ -70,6 +71,8 @@ pub use journals::{
     SideEffectRecovery, SideEffectStatus, SideEffectWithPayloadOutcome, TurnAttempt, TurnRecovery,
     TurnStart, TurnStatus,
 };
+pub use machine::UNKNOWN_MACHINE;
+pub use machine_work::{LEFT_ELSEWHERE, MachineWork, WatchWork};
 pub use now::{Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS};
 pub use owed::{
     HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
