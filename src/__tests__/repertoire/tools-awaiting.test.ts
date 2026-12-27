@@ -877,7 +877,9 @@ describe("tools-awaiting", () => {
       fs.writeFileSync(friend, JSON.stringify({ id: "maya", name: "Maya", trustLevel: "friend" }))
       const surfaceTool = await import("../../repertoire/tools-surface")
       const route = vi.spyOn(surfaceTool, "routeSurfaceToFriend").mockResolvedValue({ status: "queued" })
-      const { getPrivateRuntimePendingDir } = await import("../../mind/pending")
+      const { getPendingDir, getPrivateRuntimePendingDir } = await import("../../mind/pending")
+      const theirs = getPendingDir("slugger", "maya", "bluebubbles", "x")
+      const kept = () => fs.existsSync(theirs) ? fs.readdirSync(theirs) : []
       const pendingDir = getPrivateRuntimePendingDir("slugger")
       const before = fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir).length : 0
       await fileAwaitDef.handler({ name: "tide", condition: "c", cadence: "5m" }, { currentSession: { friendId: "maya", channel: "bluebubbles", key: "x", sessionPath: "" } } as any)
@@ -886,8 +888,44 @@ describe("tools-awaiting", () => {
         return { attempted: true, delivery: { status: "queued_for_later", detail: "queued" } }
       })
       await resolveAwaitDef.handler({ name: "tide", verdict: "yes", observation: "ok" }, undefined)
-      await vi.waitFor(() => expect(route).toHaveBeenCalledWith("slugger", "maya", "high tide"))
+      await vi.waitFor(() => expect(route).toHaveBeenCalledWith("slugger", "maya", "high tide", undefined))
+      await vi.waitFor(() => expect(kept()).toEqual([]))
       expect(fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir).length : 0).toBe(before)
+    })
+
+    it("keeps a guest's alert in the chat they asked in when it can't be sent, and leaves a request-bound one to its next check", async () => {
+      resetAwaitToolDeps()
+      const friend = path.join(agentRoot, "friends", "maya.json")
+      fs.mkdirSync(path.dirname(friend), { recursive: true })
+      fs.writeFileSync(friend, JSON.stringify({ id: "maya", name: "Maya", trustLevel: "friend" }))
+      const surfaceTool = await import("../../repertoire/tools-surface")
+      const route = vi.spyOn(surfaceTool, "routeSurfaceToFriend")
+      const { getPendingDir } = await import("../../mind/pending")
+      const theirs = getPendingDir("slugger", "maya", "teams", "c1")
+      cleanup.push(theirs)
+      const alert = async (name: string, extra: object) => {
+        await fileAwaitDef.handler({ name, condition: "c", cadence: "5m" }, { currentSession: { friendId: "maya", channel: "teams", key: "c1", sessionPath: "" } } as any)
+        mockDeliverAwaitAlert.mockImplementationOnce(async ({ deliveryDeps }) => {
+          deliveryDeps.queuePending({ from: "slugger", friendId: "maya", channel: "teams", key: "c1", content: name, timestamp: Date.now(), ...extra })
+          return { attempted: true, delivery: { status: "queued_for_later", detail: "queued" } }
+        })
+        await resolveAwaitDef.handler({ name, verdict: "yes", observation: "ok" }, undefined)
+      }
+      route.mockClear().mockResolvedValueOnce({ status: "failed" }).mockRejectedValueOnce(new Error("offline"))
+      await alert("refused", {})
+      await alert("offline", {})
+      await alert("bound", { requestId: "r1" })
+      await vi.waitFor(() => expect(route).toHaveBeenCalledTimes(2))
+      expect(route).toHaveBeenCalledWith("slugger", "maya", "refused", { channel: "teams", key: "c1" })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(fs.readdirSync(theirs).map((file) => JSON.parse(fs.readFileSync(path.join(theirs, file), "utf8")).content).sort()).toEqual(["offline", "refused"])
+    })
+
+    it("files an await from a live call for the caller, who has no session", async () => {
+      await fileAwaitDef.handler({ name: "ferry", condition: "c", cadence: "5m" }, { context: { friend: { id: "maya" }, channel: { channel: "voice" } } } as any)
+      const file = fs.readFileSync(path.join(agentRoot, "awaiting", "ferry.md"), "utf8")
+      expect(file).toContain("filed_for_friend_id: maya")
+      expect(file).toContain("filed_from: voice")
     })
 
     it("default writer caps oversized pending message content before queueing", async () => {

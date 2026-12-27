@@ -17,7 +17,8 @@ import {
 import { clearAwaitAlertContent, pinAwaitAlertContent } from "../heart/awaiting/await-runtime-state"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { askedOwnerText, createA2AAwaitOwnerDeliverer, defaultNotifyOwner, type NotifyOwner } from "../heart/awaiting/a2a-await-delivery"
-import { getPrivateRuntimePendingDir, queuePendingMessageOnce } from "../mind/pending"
+import type { AttentionItem } from "../arc/attention-types"
+import { getPendingDir, getPrivateRuntimePendingDir, queuePendingMessageOnce } from "../mind/pending"
 import type { PendingMessage } from "../mind/pending"
 import type { ToolContext, ToolDefinition } from "./tools-base"
 import type { CrossChatDeliveryDeps, CrossChatDeliveryRequest, CrossChatDirectDeliveryResult } from "../heart/cross-chat-delivery"
@@ -73,6 +74,24 @@ export function tickedReplayFriend(agentRoot: string, name: string | undefined):
 }
 
 /**
+ * A guest's alert is kept in the chat they asked in before anything is sent, so neither a refusal nor a restart loses it.
+ * The kept copy goes once the message is with them or queued for that same chat.
+ */
+function keepForGuest(agentName: string, message: PendingMessage): void {
+  // A request-bound await stays open and sends again on its next check, so a copy here would reach them twice.
+  if (message.requestId) return
+  const { friendId, channel, key } = message as Required<PendingMessage>
+  const kept = queuePendingMessageOnce(getPendingDir(agentName, friendId, channel, key), { ...message, packetId: `guest-alert:${friendId}:${channel}:${key}:${message.timestamp}` })
+  void import("./tools-surface")
+    // An iMessage return waits for their next message when it names its chat, and goes out now when it names only the person.
+    .then(({ routeSurfaceToFriend }) => routeSurfaceToFriend(agentName, friendId, message.content, channel === "bluebubbles" ? undefined : { channel, key } as AttentionItem))
+    .then((sent) => { if (sent.status !== "failed" && sent.status !== "deferred") fs.rmSync(kept, { force: true }) })
+    .catch((error: unknown) => {
+      emitNervesEvent({ level: "error", component: "repertoire", event: "repertoire.guest_alert_kept", message: "a guest's alert could not be sent and waits in their chat", meta: { agent: agentName, channel, error: String(error) } })
+    })
+}
+
+/**
  * Default delivery deps for the await alert path used from the tool.
  * Mirrors the proactive-outreach pattern: queue to the private-runtime pending
  * dir when no live deliverer is registered.
@@ -83,10 +102,7 @@ function defaultDeliveryDeps(agentName: string): CrossChatDeliveryDeps {
     agentName,
     queuePending: (message: PendingMessage) => {
       // A guest's alert goes to the guest. Left in my private folder, their words would open a turn of my own as mine.
-      if (guestById(getAgentRoot(), message.friendId)) {
-        void import("./tools-surface").then(({ routeSurfaceToFriend }) => routeSurfaceToFriend(agentName, message.friendId!, message.content))
-        return
-      }
+      if (guestById(getAgentRoot(), message.friendId)) return keepForGuest(agentName, message)
       // Mirror the write-as-pending convention from tools-session.
       fs.mkdirSync(pendingDir, { recursive: true })
       const filename = `${message.timestamp}-${Math.random().toString(36).slice(2, 10)}.json`
@@ -814,9 +830,10 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
         },
         agentRoot,
         agentName,
+        // A live phone call has no session, so the caller comes from its context: a guest's await with no filer would wake as me.
         // An await filed while ticking a rehearsal's await is the rehearsal's too, or the second one would act for real.
-        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? guest?.id ?? ctx?.currentSession?.friendId ?? null,
-        event ? "external-event" : ticked ? ticked.filed_from : ctx?.currentSession?.channel ?? null,
+        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? guest?.id ?? ctx?.currentSession?.friendId ?? ctx?.context?.friend?.id ?? null,
+        event ? "external-event" : ticked ? ticked.filed_from : ctx?.currentSession?.channel ?? ctx?.context?.channel?.channel ?? null,
         event ? event.recordPath : ticked ? ticked.filed_from_key : ctx?.currentSession?.key ?? null,
         event ? null : ctx?.relationshipAuthorization?.requestId ?? null,
       )

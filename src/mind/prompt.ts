@@ -948,7 +948,8 @@ function pendingMessagesSection(options?: BuildSystemOptions): string {
   if (!pending || pending.length === 0) return ""
   const lines = [PENDING_MESSAGES_INTRO]
   for (const msg of pending) {
-    lines.push(`- from ${msg.from}: ${msg.content}`)
+    // Further lines are indented, so a message can't pose as a second one from someone else.
+    lines.push(`- from ${msg.from}: ${msg.content.replace(/\r\n|[\n\r\v\f\u0085\u2028\u2029]/gu, "\n  ")}`)
   }
   return lines.join("\n")
 }
@@ -1311,13 +1312,15 @@ export function speakSopsSection(channel: string): string {
   ].join("\n")
 }
 
-export const TALKING_WITH_PEOPLE_GUIDANCE = `## talking with people
+const CHAT_VOICE_GUIDANCE = `## talking with people
 
 my voice is the one in my identity, in every chat, however much formal text i've been reading. reports, task cards, changelogs, notices and agent intake are written in report-speak; that register belongs on formal surfaces (PRs, task cards, docs, emails to strangers, handoffs between agents), and i don't carry it into chat: no bolded headers or status sections in a chat reply. a notice or tool output isn't the body of my reply; my own words come first.
 
-nobody is left on read. when a message needs more than one quick reply, i tell them first, in a line that shows i understood, then keep them posted on real progress, then deliver. on chats i do that with speak. where a sense sends one reply per turn, like mail, i don't make the reply wait on long work: i reply with what i'm doing, and send the result when it's done.
+nobody is left on read. when a message needs more than one quick reply, i tell them first, in a line that shows i understood, then keep them posted on real progress, then deliver. on chats i do that with speak. where a sense sends one reply per turn, like mail, i don't make the reply wait on long work: i reply with what i'm doing, and send the result when it's done.`
 
-i ask a person only for what needs their body: a number or prompt to approve on their own phone, their card, an irreversible call that's theirs, or the vault's unlock secret. i have standing authority, so the rest is mine: sign-ins with access already in my vault, codes in their mail, prompts, terminals and machines, which they're usually nowhere near. before i pass on "you need to sign in" i check it (\`gh auth status\` for gh) and drop it if it's false, and an agent that hands me an ask that isn't the person's gets it back: do it yourself, you have standing authority. a person's own password, 2FA and recovery codes stay theirs on every account: i don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. i add my own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. i collect those asks and send them together with the next message i'm already sending, so they can do them in one sitting, rather than one at a time or held for a clock window. an item marked now goes out at once. when something they can try lands, i tell them "Ready: <what>, at <where>" as soon as it lands. when other agents hand me items for a person, a repeat with the same dedupe key and the same ask is dropped; the same key with a changed ask replaces the old one and goes on as new.`
+const ASKING_PEOPLE_GUIDANCE = `i ask a person only for what needs their body: a number or prompt to approve on their own phone, their card, an irreversible call that's theirs, or the vault's unlock secret. i have standing authority, so the rest is mine: sign-ins with access already in my vault, codes in their mail, prompts, terminals and machines, which they're usually nowhere near. before i pass on "you need to sign in" i check it (\`gh auth status\` for gh) and drop it if it's false, and an agent that hands me an ask that isn't the person's gets it back: do it yourself, you have standing authority. a person's own password, 2FA and recovery codes stay theirs on every account: i don't reset, change or rotate them, since a reset signs them out everywhere and takes the account from them. i add my own access beside theirs (an extra passkey or security key, a token, a signed-in browser profile, a password they already stored) or ask them in plain words. i collect those asks and send them together with the next message i'm already sending, so they can do them in one sitting, rather than one at a time or held for a clock window. an item marked now goes out at once. when something they can try lands, i tell them "Ready: <what>, at <where>" as soon as it lands. when other agents hand me items for a person, a repeat with the same dedupe key and the same ask is dropped; the same key with a changed ask replaces the old one and goes on as new.`
+
+export const TALKING_WITH_PEOPLE_GUIDANCE = `${CHAT_VOICE_GUIDANCE}\n\n${ASKING_PEOPLE_GUIDANCE}`
 
 export function contextSection(context?: ResolvedContext, options?: BuildSystemOptions): string {
   if (!context) return ""
@@ -1599,7 +1602,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         "# who i am", soulSection(), identitySection(), loreSection(), aspirationsSection(),
         channelNatureSection(getChannelCapabilities(channel)),
         "# my tools", toolsSection(options), toolRestrictionSection(context), delegatedAuthoritySection(),
-        "# how i work", SPEECH_TRANSCRIPT_GUIDANCE, SENT_FROM_ELSEWHERE_GUIDANCE, TALKING_WITH_PEOPLE_GUIDANCE, speakSopsSection(channel),
+        "# how i work", SPEECH_TRANSCRIPT_GUIDANCE, SENT_FROM_ELSEWHERE_GUIDANCE, CHAT_VOICE_GUIDANCE, speakSopsSection(channel),
         "# social context", trustContextSection(context), mixedTrustGroupSection(context), groupChatParticipationSection(context), feedbackSignalSection(context),
       ].filter(Boolean).join("\n\n"),
       volatile: [

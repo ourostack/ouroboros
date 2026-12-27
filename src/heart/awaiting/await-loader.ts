@@ -3,6 +3,7 @@ import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { parseAwaitFile } from "./await-parser"
 import { applyAwaitRuntimeState } from "./await-runtime-state"
+import { guestById } from "../../repertoire/guest-tools"
 import type { AwaitingCommitment } from "../commitments"
 
 /**
@@ -36,6 +37,8 @@ export function loadPendingAwaitsForCommitments(agentRoot: string): AwaitingComm
       }
       if (merged.status !== "pending") continue
       if (!merged.condition) continue
+      // A guest's words never stand among my own commitments: their await wakes in a turn of theirs.
+      if (guestById(agentRoot, merged.filed_for_friend_id)) continue
       out.push({
         name: merged.name,
         condition: merged.condition,

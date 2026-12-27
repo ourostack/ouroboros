@@ -77,6 +77,8 @@ export interface GuestCall {
 }
 
 /** Why a guest's call to a tool they may use is refused, or null. */
+const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/u
+
 export function guestCallRefusal(name: string, args: Record<string, unknown>, turn: GuestCall): string | null {
   switch (name) {
     case "resolve_await":
@@ -112,9 +114,13 @@ export function guestCallRefusal(name: string, args: Record<string, unknown>, tu
   }
 }
 
-/** What someone gets when a guest has me pass a message on: whose words these are comes first, so a later turn never takes them for mine. */
-export function passedOnFrom(friend: Pick<FriendRecord, "id" | "name">, content: string): string {
-  return `${(friend.name || friend.id).replace(/\s+/gu, " ").trim().slice(0, 80)} asked me to pass this on: ${content}`
+/**
+ * What someone gets when a guest has me pass a message on. Whose words these are comes first, with how far I trust them (a
+ * guest can change their saved name), and every further line is quoted, so none of it can pass for mine.
+ */
+export function passedOnFrom(friend: Pick<FriendRecord, "id" | "name" | "trustLevel">, content: string): string {
+  const name = (friend.name || friend.id).replace(/[\p{C}\s()]+/gu, " ").trim().slice(0, 80)
+  return `${name} (${friend.trustLevel ?? "stranger"}) asked me to pass this on: ${content.trim().split(LINE_BREAK).join("\n> ")}`
 }
 
 export function guestToolRefusal(name: string): string {
