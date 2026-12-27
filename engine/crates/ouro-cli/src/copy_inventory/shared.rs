@@ -88,7 +88,8 @@ fn reason(said: &str) -> String {
     // GitLab frames its reason in bare and ruled-off `remote:` lines.
     let says = |l: &&str| {
         let words = l.strip_prefix("remote:").unwrap_or(l);
-        words.contains(char::is_alphanumeric)
+        // Git says this first when nobody can be asked, and then what it couldn't sign in to.
+        words.contains(char::is_alphanumeric) && !l.contains("read askpass response")
     };
     let mut lines = said.lines().map(str::trim).filter(says);
     // SSH can put warnings and a banner before what went wrong.
@@ -601,6 +602,11 @@ mod tests {
             "fatal: unable to access 'https://host.invalid/b.git/': The requested URL returned error: 403"
         );
         assert_eq!(reason("git: no answer in 8 s"), "no answer in 8 s");
+        let said = "error: unable to read askpass response from 'false'\nfatal: could not read Username for 'https://host.invalid': terminal prompts disabled";
+        assert_eq!(
+            reason(said),
+            "fatal: could not read Username for 'https://host.invalid': terminal prompts disabled"
+        );
         let said = "remote: \nremote: =====\nremote: ERROR: You may not push.\nfatal: unable to access 'https://host.invalid/b.git/'";
         assert_eq!(reason(said), "remote: ERROR: You may not push");
         let said = "fatal: unable to access 'https://me:s3/cr3t@host.invalid/b.git/': no";

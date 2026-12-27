@@ -2024,6 +2024,36 @@ fn wait_for_daemon(
     }
 }
 
+/// Whether the daemon answers and wasn't told to stop, so an `up` can count on it.
+fn stays_up(client: &ControlClient) -> bool {
+    let health = client.clone().with_read_timeout(SOON).health();
+    health.is_ok_and(|health| health["stopping"] != true)
+}
+
+/// Waits for a daemon that was told to stop and still answers, so a new one never runs beside it.
+fn wait_until_stopped(root: &Path) -> std::result::Result<(), String> {
+    let give_up = Instant::now() + ANSWERS_WITHIN;
+    let mut stopping = false;
+    while let Some(desc) = read_descriptor(root) {
+        let client = ControlClient::from_descriptor(&desc).with_read_timeout(SOON);
+        stopping = match client.health() {
+            Ok(health) => health["stopping"] == true,
+            Err(_) => stopping && still_runs(&desc),
+        };
+        if !stopping {
+            break;
+        }
+        if Instant::now() >= give_up {
+            let pid = desc.pid;
+            return Err(format!(
+                "the daemon (pid {pid}) was told to stop and still runs"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
 /// Whether `addr` refuses a connection. A daemon that is only slow doesn't.
 pub(crate) fn nobody_listens(addr: &str) -> bool {
     let Ok(addr) = addr.parse() else {
@@ -2395,25 +2425,41 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             String::new()
         }
     };
-    // Never a second daemon beside one that is only slow.
-    let running = if previous_daemon_exited(&root) {
-        None
-    } else if has(p, "foreground") {
-        match Reached::look(&root, SOON) {
-            Reached::Silent(_, why) => {
-                return refused(Box::new(failure(
-                    "up",
-                    "daemon_not_answering",
-                    why,
-                    format!("check `{TOOL_NAME} status` before starting another daemon"),
-                )));
-            }
-            reached => reached.live(),
+    let running = loop {
+        if !previous_daemon_exited(&root)
+            && let Err(why) = wait_until_stopped(&root)
+        {
+            return refused(Box::new(failure(
+                "up",
+                "daemon_not_answering",
+                why,
+                format!("try again once `{TOOL_NAME} status` says it stopped"),
+            )));
         }
-    } else {
-        match daemon_for(p, &root) {
-            Ok(running) => running,
-            Err(silent) => return *silent,
+        // Never a second daemon beside one that is only slow.
+        let running = if previous_daemon_exited(&root) {
+            None
+        } else if has(p, "foreground") {
+            match Reached::look(&root, SOON) {
+                Reached::Silent(_, why) => {
+                    return refused(Box::new(failure(
+                        "up",
+                        "daemon_not_answering",
+                        why,
+                        format!("check `{TOOL_NAME} status` before starting another daemon"),
+                    )));
+                }
+                reached => reached.live(),
+            }
+        } else {
+            match daemon_for(p, &root) {
+                Ok(running) => running,
+                Err(silent) => return *silent,
+            }
+        };
+        // One too slow to say so at first may be stopping, or gone since: look again.
+        if running.as_ref().is_none_or(|(_, client)| stays_up(client)) {
+            break running;
         }
     };
     if let Some((desc, client)) = running {
