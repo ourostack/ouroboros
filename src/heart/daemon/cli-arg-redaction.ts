@@ -19,8 +19,10 @@ export function redactCliArgs(args: readonly string[]): string[] {
   const friction = args.indexOf("friction")
   const safe = args.map((arg, index) => {
     const [flag] = arg.split("=", 1)
-    const afterFlag = index > 0 && valueFlags.has(args[index - 1]!)
-    const inline = arg.includes("=") && valueFlags.has(flag!)
+    // --secret-stdin takes no value, but don't log one supplied by mistake.
+    const previous = args[index - 1]
+    const afterFlag = previous !== undefined && (valueFlags.has(previous) || (previous === "--secret-stdin" && !arg.startsWith("--")))
+    const inline = arg.includes("=") && (valueFlags.has(flag!) || flag === "--secret-stdin")
     const searched = memory !== -1 && index > memory && arg !== "search"
     const recorded = friction !== -1 && index > friction && arg !== "add"
     if (afterFlag || inline || searched || recorded) redacted += 1
