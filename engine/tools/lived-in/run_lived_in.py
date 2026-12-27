@@ -13,7 +13,7 @@ model was actually shown, and what the owner's own `ouro-v2` commands report abo
 remember from it, copy of it and repair in it.
 
 Usage:
-  run_lived_in.py [--scenario all|A|B|...|Z[,...]] [--mode audit|strict]
+  run_lived_in.py [--scenario all|ID[,ID...]] [--mode audit|strict]
                   [--bin-dir DIR] [--output PATH] [--summary PATH] [--keep-artifacts]
                   [--artifacts-dir DIR] [--edit-stall-seconds N]
 
@@ -49,8 +49,10 @@ import urllib.parse
 import urllib.request
 import zlib
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 ENGINE_DIR = Path(__file__).resolve().parents[2]
 REPO_DIR = ENGINE_DIR.parent
@@ -70,7 +72,7 @@ CHAT_GUID = f"iMessage;-;{FRIEND_HANDLE}"
 # The second sense of the cross-sense scenario: a real sense that needs nothing but a loopback port.
 SECOND_SENSE = "ahp"
 SCENARIO_IDS = ("A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
-                "R", "S", "T", "U", "V", "W", "X", "Y", "Z")
+                "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "AA", "AB", "AC", "AD")
 # Scenarios that spend minutes waiting on the agent's own clocks run on a thread of their own,
 # beside the others, each in worlds of its own (`run`): N lets a tool run for minutes, and V waits
 # for one copy to take over another.
@@ -647,6 +649,9 @@ class BlueBubblesMock:
                 "private_api": True, "helper_connected": True, "server_version": "synthetic"}})
         if method == "POST" and rest == ["message", "text"]:
             return self._send_text(h, call, summary if isinstance(summary, dict) else {})
+        if method == "POST" and rest == ["message", "query"] and isinstance(summary, dict) \
+                and "chatGuid" in summary:
+            return self._reply_targets(h, call, summary)
         if method == "POST" and len(rest) == 3 and rest[0] == "message" and rest[2] == "edit":
             return self._edit(h, call, rest[1], summary if isinstance(summary, dict) else {})
         if method == "POST" and rest == ["message", "attachment"]:
@@ -672,6 +677,24 @@ class BlueBubblesMock:
         if outcome is not None:
             call["outcome"] = outcome
         h.send_json(status, payload)
+
+    def _reply_targets(self, h: _Handler, call: Dict[str, Any], query: Dict[str, Any]) -> None:
+        """The sense checks an inline reply or reaction's target in the destination chat."""
+        try:
+            prefix = query["where"][0]["args"]["prefix"]
+            limit = query["limit"]
+        except (KeyError, IndexError, TypeError):
+            return self._answer(h, call, 400, {"status": 400, "message": "Missing lookup fields"})
+        if query["where"][0].get("statement") != "message.guid LIKE :prefix" \
+                or not isinstance(query.get("with"), list) or "chat" not in query["with"] \
+                or not isinstance(prefix, str) or not prefix.endswith("%") \
+                or type(limit) is not int or limit < 1:
+            return self._answer(h, call, 400, {"status": 400, "message": "Invalid message lookup"})
+        rows = [{"originalROWID": b.seq, "guid": b.guid, "chats": [{"guid": CHAT_GUID}]}
+                for b in self.snapshot_bubbles() if b.sender == "them" and query["chatGuid"] == CHAT_GUID
+                and b.guid.lower().startswith(prefix[:-1].lower())]
+        self._answer(h, call, 200, {"status": 200, "data": rows[:limit], "metadata": {
+            "offset": 0, "limit": limit, "count": min(limit, len(rows)), "total": len(rows)}})
 
     def _send_text(self, h: _Handler, call: Dict[str, Any], payload: Dict[str, Any]) -> None:
         text = str(payload.get("message", ""))
@@ -763,6 +786,7 @@ class Reply:
     headers: Optional[Dict[str, str]] = None
     error: Optional[Dict[str, Any]] = None
     cut_at: Optional[int] = None
+    thinking: str = ""
 
     def pieces(self) -> List[str]:
         return list(self.chunks) if self.chunks else [self.text]
@@ -934,10 +958,13 @@ def completion_events(reply: Reply, request_id: str) -> List[Dict[str, Any]]:
     base = {"id": request_id, "object": "chat.completion.chunk", "model": MODEL_ID}
     events: List[Dict[str, Any]] = []
     finish = "stop"
+    if reply.thinking:
+        events.append({**base, "choices": [{"index": 0, "delta": {
+            "role": "assistant", "reasoning_content": reply.thinking}, "finish_reason": None}]})
     if reply.full_text() or not reply.tool_name:
-        for i, piece in enumerate(reply.pieces()):
+        for piece in reply.pieces():
             delta = {"content": piece}
-            if i == 0:
+            if not events:
                 delta["role"] = "assistant"
             events.append({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
     if reply.tool_name:
@@ -1529,6 +1556,19 @@ def friend_message(guid: str, text: str) -> Dict[str, Any]:
         "handle": {"address": FRIEND_HANDLE},
         "chats": [{"guid": CHAT_GUID, "participants": [{"address": FRIEND_HANDLE}]}],
     }
+
+
+def shared_pin(guid: str) -> Dict[str, Any]:
+    """A Find My app bubble. Only its archive contains the coordinates."""
+    data = friend_message(guid, "\ufffc")
+    share = b'{"initialLocation":{"latitude":12.3456,"longitude":-23.4567}}'
+    zipper = zlib.compressobj(wbits=-15)
+    zipped = base64.urlsafe_b64encode(zipper.compress(share) + zipper.flush()).decode().rstrip("=")
+    url = f"https://example.test/pin?FindMyMessagePayloadZippedDataKey={zipped}"
+    data["balloonBundleId"] = ("com.apple.messages.MSMessageExtensionBalloonPlugin:"
+                               "com.apple.findmy.FindMyMessagesApp")
+    data["payloadData"] = {"$objects": ["$null", {"URL": {"NS.relative": url}}]}
+    return data
 
 
 def heart_tapback(guid: str, target_guid: str, target_text: str,
@@ -2474,6 +2514,51 @@ def evidence_line(block: Optional[str], name: str) -> Optional[str]:
     return None
 
 
+def told_in_context(requests: List[ModelRequest], words: str) -> bool:
+    """A previous turn can still quote a limit the current turn was never given."""
+    return bool(requests) and all(words in (turn_context_block(q.final_text()) or "")
+                                  for q in requests)
+
+
+def shows_friend_time(line: Optional[str], zone: str, start: float, end: float) -> bool:
+    """The turn can start on either side of a minute boundary, even at midnight."""
+    if not line or not line.endswith(f"({zone}, {FRIEND_NAME}'s time)"):
+        return False
+    for minute in range(int(start // 60), int(end // 60) + 1):
+        local = datetime.fromtimestamp(minute * 60, ZoneInfo(zone))
+        clock = local.strftime("%I:%M%p").lstrip("0").lower()
+        if line.startswith(f"{local:%a} {local.day} {local:%b} {clock},"):
+            return True
+    return False
+
+
+def heard_at_next_step(request: ModelRequest, result: str, follow_ups: List[str]) -> bool:
+    """The chat adapter sends the tool result, then the words that joined the step."""
+    messages = request.messages
+    if len(messages) < 2 or messages[-2].get("role") != "tool" \
+            or result not in message_text(messages[-2]):
+        return False
+    text = request.final_text()
+    positions = [text.find(words) for words in follow_ups]
+    prompt = request.all_texts()
+    return request.final_role() == "user" and TURN_CONTEXT_OPEN not in text and -1 not in positions \
+        and positions == sorted(positions) \
+        and all(sum(part.count(words) for part in prompt) == 1 for words in follow_ups)
+
+
+def has_reply_targets(request: ModelRequest, original: str, question: str) -> bool:
+    """The model needs the inline question's address and the original message's id to react to."""
+    text = request.final_text()
+    block = turn_context_block(text)
+    try:
+        address = json.loads(evidence_line(block, "reply_to") or "null")
+    except ValueError:
+        return False
+    return evidence_line(block, "message_id") == question and address == {
+        "sense": "imessage", "conversation_id": CHAT_GUID, "in_reply_to": question,
+    } and f"(message {original})" in text.partition(TURN_CONTEXT_CLOSE)[2]
+
+
 def byte_summary(data: Optional[Any]) -> str:
     """`<n> bytes, sha256 <first 12>` of bytes or text (as UTF-8), for a check's detail."""
     if data is None:
@@ -2567,7 +2652,21 @@ def reply_calls(calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The BlueBubbles calls that would show the friend something: a message sent, edited or
     reacted to, or the typing indicator."""
     return [c for c in calls if c["method"] in ("POST", "DELETE")
+            and c["path"] != "/api/v1/message/query"
             and (c["path"].startswith("/api/v1/message/") or c["path"].endswith("/typing"))]
+
+
+def chat_writes(calls: List[Dict[str, Any]]) -> List[Tuple[str, Any, Any, Any, Any]]:
+    """Keep every write, including failed sends and edits that changed what was first visible."""
+    writes = []
+    for call in reply_calls(calls):
+        if call["path"].endswith("/typing"):
+            continue
+        kind = call["path"].removeprefix("/api/v1/message/")
+        body = call["body"] if isinstance(call["body"], dict) else {}
+        writes.append((kind, body.get("chatGuid"), body.get("selectedMessageGuid"),
+                       body.get("reaction" if kind == "react" else "message"), call["status"]))
+    return writes
 
 
 def bundle_snapshot(root: Path) -> Dict[str, Tuple[str, int, Optional[str]]]:
@@ -5164,6 +5263,235 @@ def scenario_z(ctx: Context) -> ScenarioResult:
     return r
 
 
+def scenario_aa(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AA", TITLES["AA"])
+    other = "+12025550174"
+    group = {"guid": "iMessage;+;lived-in-picnic",
+             "participants": [{"address": FRIEND_HANDLE}, {"address": other}]}
+    stranger = "Can somebody bring plates to the picnic?"
+    listening = "Jo, I have the plates covered."
+    reason = "Alex is talking to Jo"
+    limit = "Please never phone me on the train."
+    ask, answer = "Which bag has the plates?", "The green bag."
+    owner_ask = "What should I pack for the picnic?"
+    with World("AA", ctx) as w:
+        w.set_agent_setting("desk", False)
+        w.set_agent_setting("autoUpdate", False)
+        folder = w.bundle / "friends" / "_impressions"
+        folder.mkdir()
+        (folder / f"{FRIEND_ID}.json").write_text(json.dumps([{
+            "id": "picnic-limit", "about": {"person": FRIEND_ID}, "saidBy": FRIEND_ID,
+            "kind": "limit", "basis": "stated", "text": limit,
+        }]), encoding="utf-8")
+        w.model.add_rule("listen", when_user_ends_with(listening),
+                         Reply(tool_name="rest", tool_args={"reason": reason}))
+        w.model.add_rule("bag", when_user_ends_with(ask), Reply(text=answer))
+        w.model.add_rule("pack", when_user_ends_with(owner_ask), Reply(text="Bring cups."))
+        w.start()
+
+        # A rejected webhook or a disconnected sense must not look like a quiet stranger.
+        first = friend_message("li-aa-1", stranger)
+        first.update(handle={"address": other}, chats=[group])
+        posted = w.webhook_answer({"type": "new-message", "data": first})
+        key = imessage_turn_key(first["guid"])
+        settled = w.wait_turn_settled(key)
+        held = w.db_rows("SELECT status FROM side_effect_journal WHERE idempotency_key = ?",
+                         (f"stranger:{key}",))
+        calls = reply_calls(w.bb.snapshot()["calls"])
+        r.check("stranger_held", posted == (200, "ok") and settled and held == [("receipt",)],
+                f"webhook {posted}, settled {settled}, stranger receipts {held}")
+        r.check("stranger_starts_no_turn", not w.model.requests and not calls,
+                f"{len(w.model.requests)} model requests, {len(calls)} reply or typing calls")
+
+        second = friend_message("li-aa-2", listening)
+        second["chats"] = [group]
+        status = w.webhook_answer({"type": "new-message", "data": second})
+        key = imessage_turn_key(second["guid"])
+        settled = w.wait_turn_settled(key)
+        heard = w.model.requests_where(when_user_ends_with(listening))
+        context = turn_context_block(heard[0].final_text()) if heard else None
+        people = evidence_line(context, "participants") or ""
+        r.check("group_and_sender", status == (200, "ok") and len(heard) == 1
+                and evidence_line(context, "chat") == "group" and FRIEND_NAME in people
+                and other in people and FRIEND_ID in (evidence_line(context, "sender") or ""),
+                f"webhook {status}, {len(heard)} requests, participants {people!r}")
+        leaked = [name for name, word in (("stranger's message", stranger), ("limit", limit))
+                  if any(word in text for q in heard for text in q.all_texts())]
+        r.check("mixed_group_keeps_private_words_out", heard and not leaked,
+                f"{len(heard)} group requests; private words found: {leaked}")
+        rests = w.db_rows("SELECT receipt FROM side_effect_journal WHERE idempotency_key = ? "
+                          "AND status = 'receipt'", (f"rest:{key}",))
+        sent = chat_writes(w.bb.snapshot()["calls"])
+        r.check("listening_sends_nothing", settled and len(rests) == 1
+                and json.loads(rests[0][0]).get("reason") == reason and not sent,
+                f"settled {settled}, {len(rests)} rest receipts, {len(sent)} message calls")
+
+        w.deliver("li-aa-3", ask)
+        replied = w.wait_turn_settled(imessage_turn_key("li-aa-3"))
+        direct = w.model.requests_where(when_user_ends_with(ask))
+        status, _ = w.control("POST", "/v1/conversations/cli/messages", {
+            "message": owner_ask, "trust": "family"}, timeout=60)
+        terminal = w.model.requests_where(when_user_ends_with(owner_ask))
+        writes = chat_writes(w.bb.snapshot()["calls"])
+        r.check("only_the_private_chat_gets_an_answer", replied
+                and writes == [("text", CHAT_GUID, None, answer, 200)],
+                f"private turn settled {replied}; all messages and reactions: {writes!r}")
+        seen = {"iMessage": told_in_context(direct, limit), "CLI": told_in_context(terminal, limit)}
+        r.check("limit_in_both_family_turns", status == 200 and all(seen.values()),
+                f"CLI status {status}; limit in current context: {seen}")
+    return r
+
+
+def scenario_ab(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AB", TITLES["AB"])
+    zone = "Asia/Kathmandu"
+    pin = "[shared location: 12.3456,-23.4567]"
+    link = "Let's meet here: https://example.test/garden"
+    correction = "Change of plan: https://example.test/museum"
+    answers = ["I see your pin.", "See you at the garden.", "The museum it is."]
+    with World("AB", ctx) as w:
+        w.set_agent_setting("desk", False)
+        w.set_agent_setting("autoUpdate", False)
+        rhythms = w.bundle / "friends" / "_rhythms"
+        rhythms.mkdir()
+        (rhythms / f"{FRIEND_ID}.json").write_text(json.dumps({
+            "schemaVersion": 1, "friendId": FRIEND_ID, "timeZone": zone, "timeZoneBasis": "stated",
+        }), encoding="utf-8")
+        for text, answer in zip((pin, link, correction), answers):
+            w.model.add_rule(text, when_user_ends_with(text), Reply(text=answer))
+        w.start()
+        # Send time and arrival time differ: Alex's next turn should say hours, not "just now".
+        data = shared_pin("li-ab-1")
+        data["dateCreated"] -= 3 * 60 * 60 * 1000
+        posted = w.webhook_answer({"type": "new-message", "data": data})
+        settled = w.wait_turn_settled(imessage_turn_key(data["guid"]))
+        pins = w.model.requests_where(when_user_ends_with(pin))
+        r.check("shared_place", posted == (200, "ok") and settled and len(pins) == 1,
+                f"webhook {posted}, settled {settled}, {len(pins)} turns with coordinates")
+
+        guid = "li-ab-2"
+        start = time.time()
+        w.deliver(guid, link)
+        settled = w.wait_turn_settled(imessage_turn_key(guid))
+        end = time.time()
+        links = w.model.requests_where(when_user_ends_with(link))
+        context = turn_context_block(links[0].final_text()) if links else None
+        local = evidence_line(context, "local_time")
+        previous = evidence_line(context, "previous_message")
+        r.check("link_reached_model", settled and len(links) == 1,
+                f"settled {settled}, {len(links)} requests ending in the link")
+        r.check("senders_clock", shows_friend_time(local, zone, start, end),
+                f"Alex's time in {zone}: {local!r}")
+        r.check("previous_message_uses_send_time", previous == f"{FRIEND_NAME} last wrote 3h ago",
+                f"the pin was sent three hours before the link; previous_message: {previous!r}")
+
+        edited_at = int(time.time() * 1000)
+        edit = {"type": "updated-message", "data": {
+            **w.webhooks[guid]["data"], "text": correction, "dateEdited": edited_at}}
+        changed = w.webhook_answer(edit)
+        repeated = w.webhook_answer(edit)
+        settled = w.wait_turn_settled(f"imessage:imessage:bb:edit:{guid}:{edited_at}")
+        edits = w.model.requests_where(when_user_ends_with(correction))
+        marked = len(edits) == 1 and f"[message {guid}, edited]" in edits[0].final_text()
+        r.check("edit_once", changed == (200, "ok") and repeated == (200, "duplicate")
+                and settled and marked,
+                f"edit {changed}, repeat {repeated}, settled {settled}, "
+                f"{len(edits)} corrections, marked as an edit of {guid}: {marked}")
+        seen = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
+        r.check("answers_in_order", seen == answers, f"Alex saw {seen!r}")
+    return r
+
+
+def scenario_ac(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AC", TITLES["AC"])
+    tickets, thanks = "I got the tickets!", "Thank you!"
+    question, answer = "Where shall we meet?", "By the north gate."
+    thought = "Private thought: check the seating plan."
+    first, second = "li-ac-tickets", "li-ac-meeting"
+    with World("AC", ctx) as w:
+        w.set_agent_setting("desk", False)
+        w.set_agent_setting("autoUpdate", False)
+        w.model.add_rule("thanks", when_user_ends_with(tickets), Reply(thinking=thought, text=thanks))
+        w.model.add_rule("meet", when_user_ends_with(question), Reply(
+            tool_name="send_message", tool_args={"sense": "imessage", "conversation_id": CHAT_GUID,
+                                                 "text": answer, "in_reply_to": second}))
+        w.model.add_rule("heart", when_tool_returns('"delivered"'), Reply(
+            tool_name="rest", tool_args={"reason": "Answered in the thread", "react": "heart",
+                                         "react_to": first}))
+        w.start()
+        w.deliver(first, tickets)
+        opened = w.wait_turn_settled(imessage_turn_key(first))
+        w.deliver(second, question, thread_originator=first)
+        settled = w.wait_turn_settled(imessage_turn_key(second))
+        requests = w.model.requests_where(when_user_ends_with(tickets))
+        thought_sent = len(requests) == 1 and thought.encode() in requests[0].streamed
+        questions = w.model.requests_where(when_user_ends_with(question))
+        addressed = len(questions) == 1 and has_reply_targets(questions[0], first, second)
+        r.check("both_targets_reached_model", addressed,
+                f"{len(questions)} questions; address for {second} and quote of {first}: {addressed}")
+        results = w.model.requests_where(when_tool_returns('"delivered"'))
+        delivered = len(results) == 1 and _tool_result(results[0].final_text()).get("delivered") is True
+        sent = chat_writes(w.bb.snapshot()["calls"])
+        texts = [write for write in sent if write[0] == "text"]
+        reactions = [write for write in sent if write[0] == "react"]
+        r.check("answer_in_thread", opened and settled and delivered
+                and texts == [("text", CHAT_GUID, None, thanks, 200),
+                              ("text", CHAT_GUID, second, answer, 200)],
+                f"turns settled: {opened}, {settled}; send receipt {delivered}; texts {texts!r}")
+        receipts = w.db_rows("SELECT status FROM side_effect_journal WHERE idempotency_key = ?",
+                             (f"reaction:{imessage_turn_key(second)}",))
+        r.check("heart_on_original", reactions == [("react", CHAT_GUID, first, "love", 200)]
+                and receipts == [("receipt",)], f"tapbacks: {reactions!r}; receipts: {receipts!r}")
+        # Check every write: even a momentary leak that a later edit hid is a failure.
+        r.check("thinking_and_tool_traffic_stay_private", thought_sent
+                and len(sent) == 3 and thought not in json.dumps(sent)
+                and [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"] == [thanks, answer],
+                f"model streamed thinking: {thought_sent}; writes: {[write[0] for write in sent]}")
+    return r
+
+
+def scenario_ad(ctx: Context) -> ScenarioResult:
+    r = ScenarioResult("AD", TITLES["AD"])
+    ask = "Check the show times for Saturday."
+    follow_ups = ["Make that Friday instead.", "Only after seven, please."]
+    note = "Friday: 6 and 8. Saturday: 5 and 9."
+    answer = "The Friday show at eight works."
+    ids = ["li-ad-show", "li-ad-day", "li-ad-time"]
+    keys = [imessage_turn_key(guid) for guid in ids]
+    with World("AD", ctx) as w:
+        w.set_agent_setting("desk", False)
+        w.set_agent_setting("autoUpdate", False)
+        (w.bundle / "notes").mkdir(exist_ok=True)
+        (w.bundle / "notes" / "shows.md").write_text(note, encoding="utf-8")
+        release = threading.Event()
+        w.model.add_rule("look", when_user_ends_with(ask), Reply(
+            tool_name="read_file", tool_args={"path": "notes/shows.md"}, hold=release))
+        w.model.add_rule("answer", lambda _: True, Reply(text=answer))
+        w.start()
+        try:
+            w.deliver(ids[0], ask)
+            started = wait_until(lambda: w.model.asked(ask), HOLD_LIMIT_SECONDS)
+            statuses = [w.deliver(guid, text) for guid, text in zip(ids[1:], follow_ups)]
+            running = w.turn_status(keys[0])
+            held = len(w.model.requests) == 1 and not w.model.requests[0].answered
+        finally:
+            release.set()
+        r.check("both_arrived_mid_step", started and held and running == "running"
+                and statuses == [200, 200],
+                f"first request held {held}, turn {running}, webhook statuses {statuses}")
+        settled = wait_until(lambda: all(w.turn_status(k) == "completed" for k in keys),
+                             SETTLE_SECONDS)
+        requests = w.model.requests_where(lambda _: True)
+        r.check("next_step_heard_both_in_order", len(requests) == 2
+                and heard_at_next_step(requests[1], note, follow_ups),
+                f"model calls: {[q.rule for q in requests]}, next message: "
+                + (repr(requests[1].final_text()[:400]) if len(requests) > 1 else "missing"))
+        seen = [b.text for b in w.bb.snapshot_bubbles() if b.sender == "agent"]
+        r.check("one_answer_settles_all_three", settled and seen == [answer],
+                f"settled {settled}, replies {seen!r}")
+    return r
+
+
 def _tool_result(text: str) -> Dict[str, Any]:
     try:
         value = json.loads(text)
@@ -5204,6 +5532,10 @@ SCENARIOS: Dict[str, Callable[[Context], ScenarioResult]] = {
     "X": scenario_x,
     "Y": scenario_y,
     "Z": scenario_z,
+    "AA": scenario_aa,
+    "AB": scenario_ab,
+    "AC": scenario_ac,
+    "AD": scenario_ad,
 }
 TITLES = {
     "A": "A stalled edit never leaves the recipient a cut-off reply",
@@ -5231,6 +5563,10 @@ TITLES = {
     "X": "A streamed turn sends its reply as it is written, and a cancel stops a slow one at once",
     "Y": "The owner's backup, list and verify agree on one checked copy, with exact record counts",
     "Z": "A Teams reply streams in whole messages around a tool call, below what was written since",
+    "AA": "A stranger gets no turn, the agent can listen in a group, and private limits stay private",
+    "AB": "A shared place, a link and its edit arrive with the sender's time",
+    "AC": "An inline answer and a heart land on the right messages without leaking private thinking",
+    "AD": "Two messages sent mid-turn reach the very next step once each, in order",
 }
 
 
