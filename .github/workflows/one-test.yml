@@ -1,0 +1,33 @@
+name: one-test
+on:
+  push:
+    branches: ["scratch/side-promise"]
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: |
+          set -o pipefail
+          cargo clippy --locked -p ouro-sense-host --all-targets -- -D warnings 2>&1 | tail -60
+          cargo test --locked -p ouro-sense-host 2>&1 | grep -v '^test .*ok$' | tail -90
+          cargo test --locked -p ouro-daemon --test '*' side 2>&1 | grep -v ' 0 passed' | tail -30
+
