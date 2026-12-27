@@ -2522,6 +2522,11 @@ pub(crate) fn sent_receipt(
 
 /// What a `send_message` with `input` says when it went out before, with `receipt`.
 pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
+    // Another machine gave it to a turn there to say, so it may not have been sent.
+    if receipt["handed"] == true {
+        let to = |key: &str| input[key].as_str().unwrap_or_default();
+        return handed_over(to("sense"), to("conversation_id"), ALREADY_HANDED);
+    }
     json!({
         "delivered": true,
         "sense": input["sense"],
@@ -3166,6 +3171,27 @@ mod web_search_wiring_tests {
         Arc::new(
             CredentialManager::new("search-agent", Arc::clone(redactor)).with_keychain(keychain),
         )
+    }
+
+    #[test]
+    fn a_kept_receipt_of_a_message_only_handed_over_does_not_say_it_was_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let input = json!({"sense": "teams", "conversation_id": "club", "text": "on my way"});
+        for (call, kept) in [
+            ("handed", json!({"handed": true, "via": "studio"})),
+            (
+                "sent",
+                json!({"delivered": true, "external_message_id": "t1"}),
+            ),
+        ] {
+            let key = sent_key("s1", call, &input).unwrap();
+            store.record_sent_elsewhere(&key, &kept, 1).unwrap();
+            let said = sent_receipt(&store, "s1", "turn", None, call, &input).unwrap();
+            let said: Value = serde_json::from_str(&said.unwrap()).unwrap();
+            assert_eq!(said["delivered"] == true, call == "sent", "{said}");
+            assert_eq!(said["handed"] == true, call == "handed", "{said}");
+        }
     }
 
     #[test]

@@ -508,7 +508,9 @@ impl Delivered {
         Some(Self {
             sense: field("sense")?,
             conversation_id: field("conversation_id")?,
-            message_id: receipt["message_id"].as_str().map(str::to_string),
+            message_id: (receipt["message_id"].as_str())
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_string),
             text: input["text"]
                 .as_str()
                 .unwrap_or_default()
@@ -5621,17 +5623,11 @@ impl Daemon {
         else {
             return;
         };
-        let last_word = said
-            .iter()
-            .filter_map(|said| said.at_ms)
-            .min()
-            .map(|since| {
-                self.last_words.in_room(&room, || {
-                    let chat = &req.reply_to.as_ref()?.conversation_id;
-                    self.arc_store().ok()?.last_sent(chat, since).ok()?
-                })
-            });
-        let last_word = last_word.unwrap_or_default();
+        // Asked once, so of all it ever sent there: a message told later may be older.
+        let last_word = self.last_words.in_room(&room, || {
+            let chat = &req.reply_to.as_ref()?.conversation_id;
+            self.arc_store().ok()?.last_sent(chat, 0).ok()?
+        });
         let now_ms = self.clock.now_ms();
         self.observe(friends_living::inbound_observation(
             req, said, &last_word, now_ms,
