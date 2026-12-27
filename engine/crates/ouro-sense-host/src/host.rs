@@ -3185,9 +3185,6 @@ impl Host {
                     return false;
                 }
                 ctx.refusal_settled = true;
-                // An approval can be answered in another thread. Recovery has no
-                // open mailbox, so use the session the decision belongs to.
-                self.inner.runner.refusal_settled(session);
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
                     || receipt
@@ -3210,6 +3207,10 @@ impl Host {
                         );
                     }
                 }
+                // After the person's reply: this waits for the chat's lock, which another
+                // turn can hold. An approval can be answered in another thread. Recovery
+                // has no open mailbox, so use the session the decision belongs to.
+                self.inner.runner.refusal_settled(session);
                 true
             }
             TurnReply::Text(t) => {
