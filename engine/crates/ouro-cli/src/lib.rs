@@ -6479,7 +6479,7 @@ mod tests {
                         &d.redactor(),
                     )
                 },
-                &|_, _| Err("offline fixture".into()),
+                &|_, _| Err(doctor_build::NoAnswer::NotNow("offline fixture".into())),
             )
         }
 
