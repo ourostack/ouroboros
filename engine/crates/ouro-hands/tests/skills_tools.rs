@@ -106,7 +106,7 @@ fn lenient_bundle_skills_loads_frontmatter_and_legacy_markdown_without_dropping_
     );
     assert!(!listed.is_error, "{}", listed.content);
     let listed_json: Value = serde_json::from_str(&listed.content).unwrap();
-    assert_eq!(listed_json["count"], 5);
+    assert_eq!(listed_json["count"], 6);
 
     let filtered = tools.execute(
         &ToolCall {

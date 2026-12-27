@@ -481,15 +481,13 @@ fn fetch_pinned_git_from_local_repo() {
 }
 
 #[test]
-fn builtin_skill_is_embedded_and_parses() {
-    let text = include_str!("../skills/skill-management/SKILL.md");
+fn builtin_skills_are_embedded_and_parse() {
     let skills = builtin_skills().unwrap();
-    assert_eq!(skills.len(), 1);
-    let skill = &skills[0];
-    assert_eq!(skill.name, "skill-management");
-    assert_eq!(skill.source, Source::Builtin);
-    assert_eq!(Skill::parse(text, Source::Builtin).unwrap(), *skill);
-    assert!(skill.body.contains("plugins.lock.json"));
+    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["set-up-an-agent", "skill-management"]);
+    assert!(skills.iter().all(|s| s.source == Source::Builtin));
+    assert!(skills[0].body.contains("ouro-v2 hatch --answers"));
+    assert!(skills[1].body.contains("plugins.lock.json"));
 }
 
 #[test]
@@ -504,7 +502,7 @@ fn registry_precedence_and_conflicts() {
         .unwrap();
     assert_eq!(
         registry.list().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-        vec!["mine", "skill-management"]
+        vec!["mine", "set-up-an-agent", "skill-management"]
     );
     assert!(registry.shadowed().is_empty());
 

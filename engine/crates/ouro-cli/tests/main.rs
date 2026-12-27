@@ -15,6 +15,7 @@ mod doctor_fleet;
 mod doctor_self_healing;
 #[cfg(unix)]
 mod ends_on_panic;
+mod hatch;
 mod mcp_cli;
 mod memory_cli;
 mod relative_bundle;

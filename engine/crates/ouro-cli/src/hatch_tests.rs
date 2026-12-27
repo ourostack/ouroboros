@@ -1,0 +1,499 @@
+//! What a hatch does with each kind of answer, with stand-ins for the keychain, the model, the
+//! daemon and Telegram.
+
+use super::*;
+use std::cell::{Cell, RefCell};
+
+const SECRETS: [&str; 2] = ["sk-secret-1", "77:bot-secret"];
+
+/// A computer called `noras-mac`, and everything a hatch did on it.
+struct Here {
+    home: tempfile::TempDir,
+    mac: bool,
+    keeps: bool,
+    did: RefCell<Vec<String>>,
+    /// The step that fails, until it is cleared.
+    fails: Cell<&'static str>,
+    /// The credential kept from before.
+    held: Option<&'static str>,
+    /// Whether the keychain won't let go of a credential.
+    stuck: Cell<bool>,
+}
+
+impl Here {
+    fn new() -> Self {
+        Self {
+            home: tempfile::tempdir().unwrap(),
+            mac: true,
+            keeps: true,
+            did: RefCell::default(),
+            fails: Cell::new(""),
+            held: None,
+            stuck: Cell::new(false),
+        }
+    }
+
+    fn step(&self, name: &'static str, said: String) -> bool {
+        self.did.borrow_mut().push(said);
+        self.fails.get() != name
+    }
+
+    fn file(&self) -> String {
+        let path = self.home.path().join("answers.json");
+        path.to_string_lossy().into_owned()
+    }
+
+    fn root(&self) -> PathBuf {
+        self.home.path().join("AgentBundles/Juniper.ouro")
+    }
+
+    fn text(&self, file: &str) -> String {
+        std::fs::read_to_string(self.root().join(file)).unwrap()
+    }
+
+    fn json(&self, file: &str) -> Value {
+        serde_json::from_str(&self.text(file)).unwrap()
+    }
+
+    fn hatch(&self, answers: &Value) -> OutcomeBuilder {
+        self.hatch_text(&answers.to_string())
+    }
+
+    fn hatch_text(&self, answers: &str) -> OutcomeBuilder {
+        std::fs::write(self.file(), answers).unwrap();
+        self.did.borrow_mut().clear();
+        let ran = |name: &'static str, said: String| {
+            if self.step(name, said) {
+                let mut out = OutcomeBuilder::done("step", "it went well");
+                if self.fails.get() == "busy" {
+                    out.state = OutcomeState::Queued;
+                }
+                out.data = Some(json!({"bot": "@juniper_bot"}));
+                return ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text: String::new(),
+                };
+            }
+            let fix = match name {
+                "telegram" => "run `ouro connect telegram --agent Juniper` again".into(),
+                _ => format!("mend {name}"),
+            };
+            refused(stop("x", format!("{name} broke"), fix))
+        };
+        let hands = Hands {
+            computer: "noras-mac",
+            bundles: self.home.path().join("AgentBundles"),
+            account: "nora".into(),
+            mac: self.mac,
+            keeps: self.keeps,
+            keep: &|_, provider, secret| {
+                let kept = self.step("keep", format!("kept {provider} {secret}"));
+                kept.then_some(()).ok_or_else(|| "keep broke".into())
+            },
+            held: &|_, _| match self.fails.get() {
+                "held" => Err("held broke".into()),
+                _ => Ok(self.held.map(|secret| Zeroizing::new(secret.into()))),
+            },
+            put_back: &|_, provider, before| {
+                let was = before.unwrap_or("nothing");
+                self.step("put back", format!("put back {provider} {was}")) && !self.stuck.get()
+            },
+            answers: &|_, switch| {
+                let asked = format!("asked {}/{}", switch.provider, switch.model);
+                self.step("answers", asked)
+                    .then_some(())
+                    .ok_or(SwitchError::ChangedMeanwhile)
+            },
+            start: &|daemon| ran("start", format!("started {}", daemon.bundle().agent.name)),
+            telegram: &|_, token| ran("telegram", format!("telegram {token}")),
+        };
+        let result = hatch(&self.file(), &hands).unwrap_or_else(refused);
+        let ExecResult::Outcome { outcome, text } = result else {
+            panic!("a hatch ends in an outcome");
+        };
+        for secret in SECRETS {
+            assert!(!format!("{text}{outcome:?}").contains(secret), "{text}");
+        }
+        *outcome
+    }
+
+    /// Runs a hatch that has to be refused before anything is made.
+    fn refuses(&self, answers: &Value) -> AxError {
+        let out = self.hatch(answers);
+        let error = out.error.unwrap();
+        assert!(!self.home.path().join("AgentBundles").exists());
+        assert!(self.did.borrow().is_empty());
+        AxError {
+            code: error.code,
+            said: format!("{} Fix: {}", error.problem, error.fix.unwrap()),
+        }
+    }
+}
+
+struct AxError {
+    code: String,
+    said: String,
+}
+
+fn answers() -> Value {
+    json!({
+        "agentName": "Juniper", "humanName": "Nora Ek", "helpWith": "school emails\nand lunches",
+        "manner": "short and warm", "computer": "Noras-Mac.local", "provider": "anthropic",
+        "credentials": {"apiKey": "sk-secret-1"},
+        "talk": {"on": "telegram", "token": "77:bot-secret", "id": 4242},
+    })
+}
+
+fn with(change: Value) -> Value {
+    let mut all = answers();
+    for (key, value) in change.as_object().unwrap() {
+        all[key] = value.clone();
+    }
+    all
+}
+
+#[test]
+fn the_new_agent_knows_its_person_and_keeps_their_business_private() {
+    let here = Here::new();
+    let out = here.hatch(&answers());
+    assert!(out.error.is_none(), "{out:?}");
+    assert!(out.summary.contains("@juniper_bot"), "{}", out.summary);
+    assert_eq!(
+        *here.did.borrow(),
+        [
+            "kept anthropic sk-secret-1",
+            "asked anthropic/claude-opus-5-5",
+            "started Juniper",
+            "telegram 77:bot-secret"
+        ]
+    );
+    let friend = here.json("friends/friend-nora-ek.json");
+    assert_eq!(friend["trustLevel"], "family");
+    let ids: Vec<&str> = friend["externalIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|id| id["externalId"].as_str())
+        .collect();
+    assert_eq!(ids, ["nora", "4242"]);
+    let tacit = here.text("psyche/TACIT.md");
+    assert!(tacit.contains("> school emails\n> and lunches"), "{tacit}");
+    assert!(tacit.contains("> short and warm"), "{tacit}");
+    // Guests are shown these.
+    for open in ["SOUL", "IDENTITY", "LORE", "ASPIRATIONS"] {
+        let text = here.text(&format!("psyche/{open}.md"));
+        assert!(!text.contains("school emails"), "{open}: {text}");
+        assert!(!text.contains("short and warm"), "{open}: {text}");
+    }
+    let left: Vec<_> = std::fs::read_dir(here.home.path().join("AgentBundles"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != ".hatching.lock")
+        .collect();
+    assert_eq!(left, ["Juniper.ouro"]);
+}
+
+#[test]
+fn a_setup_cut_off_carries_on_from_there() {
+    let here = Here::new();
+    // Something left by a run that was killed while it wrote.
+    let staging = here.home.path().join("AgentBundles/.Juniper.hatching");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("agent.json"), "{").unwrap();
+    for (step, says) in [
+        ("start", "start broke"),
+        ("telegram", "it runs, and Telegram isn't connected"),
+        ("busy", "Telegram joins once it is done"),
+    ] {
+        here.fails.set(step);
+        let error = here.hatch(&answers()).error.unwrap();
+        assert_eq!(error.code, "hatch_unfinished");
+        assert!(error.problem.contains(says), "{}", error.problem);
+        let fix = error.fix.unwrap();
+        assert!(fix.contains("ouro-v2 hatch --answers"), "{fix}");
+        assert!(fix.contains("carries on from there"), "{fix}");
+        assert!(!fix.contains("ouro connect"), "{fix}");
+    }
+    // The agent learned something in between, and it isn't made over.
+    let lore = here.root().join("psyche/LORE.md");
+    std::fs::write(&lore, "We met.").unwrap();
+    here.fails.set("");
+    let mut moved = answers();
+    moved["talk"]["id"] = json!("5353");
+    let out = here.hatch(&moved);
+    assert!(out.summary.contains("was already made"), "{}", out.summary);
+    assert_eq!(out.data.unwrap()["carried_on"], true);
+    assert_eq!(here.text("psyche/LORE.md"), "We met.");
+    let friend = here.text("friends/friend-nora-ek.json");
+    assert!(
+        friend.contains("5353") && !friend.contains("4242"),
+        "{friend}"
+    );
+
+    // Once it got to the end, running it again only sees that it runs.
+    let out = here.hatch(&answers());
+    assert_eq!(out.data.unwrap()["already_here"], true);
+    assert_eq!(*here.did.borrow(), ["started Juniper"]);
+    here.fails.set("start");
+    let error = here.hatch(&answers()).error.unwrap();
+    assert!(error.problem.contains("didn't start"), "{}", error.problem);
+    assert_eq!(error.fix.unwrap(), "mend start");
+}
+
+#[test]
+fn a_model_that_doesnt_answer_leaves_nothing_behind() {
+    let here = Here::new();
+    let wrong = with(json!({"humanName": "Nroa", "helpWith": "scool"}));
+    for (step, says, did) in [
+        ("held", "held broke", &[][..]),
+        ("keep", "keep broke", &["kept anthropic sk-secret-1"]),
+        (
+            "answers",
+            "claude-opus-5-5 on `anthropic`",
+            &[
+                "kept anthropic sk-secret-1",
+                "asked anthropic/claude-opus-5-5",
+                "put back anthropic nothing",
+            ],
+        ),
+    ] {
+        here.fails.set(step);
+        let error = here.hatch(&wrong).error.unwrap();
+        assert_eq!(error.code, "model_not_ready");
+        assert!(error.problem.contains(says), "{}", error.problem);
+        assert!(error.fix.unwrap().contains("ouro-v2 hatch --answers"));
+        assert_eq!(*here.did.borrow(), did);
+        let folder = here.home.path().join("AgentBundles");
+        let left = std::fs::read_dir(folder).unwrap();
+        let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, [".hatching.lock"]);
+    }
+    here.fails.set("");
+    let out = here.hatch(&answers());
+    assert!(out.error.is_none(), "{out:?}");
+    assert!(!out.summary.contains("was already made"));
+    assert!(here.text("psyche/TACIT.md").contains("> school emails"));
+    assert!(!here.root().join("friends/friend-nroa.json").exists());
+}
+
+#[test]
+fn a_key_kept_from_before_is_put_back() {
+    let mut here = Here::new();
+    here.held = Some("sk-older");
+    here.fails.set("answers");
+    let error = here.hatch(&answers()).error.unwrap();
+    assert!(!error.problem.contains("still keeps"), "{}", error.problem);
+    let did = here.did.borrow().last().cloned();
+    assert_eq!(did.unwrap(), "put back anthropic sk-older");
+    here.stuck.set(true);
+    let error = here.hatch(&answers()).error.unwrap();
+    assert!(
+        error.problem.contains("still keeps the `anthropic`"),
+        "{}",
+        error.problem
+    );
+}
+
+#[test]
+fn a_second_run_at_once_waits_for_the_first() {
+    let here = Here::new();
+    let bundles = here.home.path().join("AgentBundles");
+    let first = take_turn(&bundles).unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let turn = take_turn(&bundles);
+        tell.send(turn.is_ok()).unwrap();
+    });
+    let early = told.recv_timeout(std::time::Duration::from_millis(100));
+    assert!(early.is_err());
+    drop(first);
+    assert!(told.recv().unwrap());
+    second.join().unwrap();
+}
+
+#[test]
+fn no_model_account_says_what_to_get() {
+    let here = Here::new();
+    for (change, says) in [
+        (
+            json!({"provider": null, "credentials": null}),
+            "name no account",
+        ),
+        (
+            json!({"credentials": null}),
+            "no credential for `anthropic`",
+        ),
+        (
+            json!({"provider": "github-copilot"}),
+            r#"{"githubToken": "..."}"#,
+        ),
+    ] {
+        let out = here.hatch(&with(change));
+        assert!(matches!(out.state, OutcomeState::NeedsHuman));
+        let human = out.human.unwrap();
+        for account in [
+            "platform.claude.com",
+            "platform.openai.com",
+            "Copilot",
+            "MiniMax",
+        ] {
+            let known = human.reason.to_lowercase();
+            assert!(known.contains(&account.to_lowercase()), "{}", human.reason);
+        }
+        assert!(human.resume.command.contains("ouro-v2 hatch --answers"));
+        let said = format!("{} {}", human.reason, human.resume.why);
+        assert!(said.contains(says), "{said}");
+        assert!(!here.home.path().join("AgentBundles").exists());
+    }
+}
+
+#[test]
+fn nothing_is_installed_where_nobody_asked() {
+    let here = Here::new();
+    for (computer, says) in [
+        (json!("franks-pc"), "chose the computer `franks-pc`"),
+        (json!(null), "don't say which computer Nora Ek chose"),
+    ] {
+        let error = here.refuses(&with(json!({"computer": computer})));
+        assert_eq!(error.code, "other_computer");
+        assert!(error.said.contains(says), "{}", error.said);
+        assert!(error.said.contains("only if they want it here"));
+        assert!(error.said.contains("\"computer\": \"noras-mac\""));
+    }
+}
+
+#[test]
+fn a_wrong_answer_is_named_before_anything_is_made() {
+    let here = Here::new();
+    for (change, says) in [
+        (
+            json!({"agentName": " ", "humanName": 7, "helpWith": null}),
+            "leave out `humanName` (who they are), `helpWith`",
+        ),
+        (
+            json!({"agentName": "../Juniper"}),
+            "can't be an agent's name",
+        ),
+        (json!({"agentName": "-x"}), "can't be an agent's name"),
+        (json!({"apiKey": "sk-secret-1"}), "`apiKey` is not one of"),
+        (json!({"provider": "azure"}), "no `azure` provider"),
+        (
+            json!({"credentials": {"apiKey": "sk-ant-oat01-x"}}),
+            "Claude sign-in token",
+        ),
+        (json!({"talk": {"on": "teams"}}), "Telegram only"),
+        (
+            json!({"talk": {"on": "telegram", "token": "77:bot-secret", "id": "@nora"}}),
+            "`from.id`",
+        ),
+    ] {
+        let error = here.refuses(&with(change));
+        assert_eq!(error.code, "answers_wrong");
+        assert!(error.said.contains(says), "{}", error.said);
+    }
+    for (text, says) in [
+        ("{\"apiKey\": \"sk-secret-1\"", "not JSON"),
+        ("[]", "not a JSON object"),
+    ] {
+        let error = here.hatch_text(text).error.unwrap();
+        assert!(error.problem.contains(says), "{}", error.problem);
+    }
+    let elsewhere = Here {
+        mac: false,
+        ..Here::new()
+    };
+    let error = elsewhere.refuses(&answers());
+    assert!(error.said.contains("only on a Mac"), "{}", error.said);
+    let forgetful = Here {
+        keeps: false,
+        ..Here::new()
+    };
+    let error = forgetful.refuses(&answers());
+    assert_eq!(error.code, "computer_cant");
+}
+
+#[test]
+fn an_agent_is_never_made_inside_another() {
+    let here = Here::new();
+    let folder = here.home.path().join("AgentBundles");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("agent.json"), "{}").unwrap();
+    let error = here.hatch(&answers()).error.unwrap();
+    assert_eq!(error.code, "no_home");
+    assert!(!here.root().exists());
+}
+
+#[test]
+fn somebody_elses_agent_of_that_name_is_left_alone() {
+    let here = Here::new();
+    here.hatch(&answers());
+    let error = here
+        .hatch(&with(json!({"humanName": "Kit"})))
+        .error
+        .unwrap();
+    assert_eq!(error.code, "bundle_exists");
+    std::fs::remove_file(here.root().join(MARKER)).unwrap();
+    let error = here.hatch(&answers()).error.unwrap();
+    assert_eq!(error.code, "bundle_exists");
+    assert!(here.did.borrow().is_empty());
+}
+
+#[test]
+fn a_folder_that_cant_be_made_leaves_no_agent() {
+    let here = Here::new();
+    std::fs::write(here.home.path().join("AgentBundles"), "a file").unwrap();
+    let error = here.hatch(&answers()).error.unwrap();
+    assert_eq!(error.code, "bundle_not_made");
+}
+
+#[test]
+fn a_record_of_the_person_that_cant_be_read_is_said() {
+    let here = Here::new();
+    here.fails.set("start");
+    here.hatch(&answers());
+    here.fails.set("");
+    let record = here.root().join("friends/friend-nora-ek.json");
+    for text in ["{", "{}"] {
+        std::fs::write(&record, text).unwrap();
+        let error = here.hatch(&answers()).error.unwrap();
+        assert!(
+            error.problem.contains("friend-nora-ek"),
+            "{}",
+            error.problem
+        );
+    }
+}
+
+#[test]
+fn copilot_takes_a_token_with_or_without_its_address() {
+    for (credentials, kept) in [
+        (json!({"githubToken": "gho_1"}), "kept github-copilot gho_1"),
+        (
+            json!({"githubToken": "gho_1", "baseUrl": "https://api.example.com"}),
+            r#"kept github-copilot {"baseUrl":"https://api.example.com","githubToken":"gho_1"}"#,
+        ),
+    ] {
+        let here = Here::new();
+        let given = with(json!({
+            "provider": "github-copilot", "model": "m-2", "credentials": credentials,
+            "talk": null, "manner": null, "humanName": "李",
+        }));
+        let out = here.hatch(&given);
+        assert!(out.error.is_none(), "{out:?}");
+        assert!(out.summary.contains("ouro-v2 chat --agent Juniper"));
+        let did = here.did.borrow();
+        assert_eq!(
+            did[..2],
+            [kept.to_string(), "asked github-copilot/m-2".into()]
+        );
+        assert!(here.root().join("friends/friend-friend.json").exists());
+        assert!(here.text("psyche/TACIT.md").contains("hasn't said how"));
+    }
+}
+
+#[test]
+fn every_provider_starts_on_a_model_of_its_own() {
+    for provider in OURO_PROVIDERS {
+        assert_ne!(default_model(provider), "synthetic", "{provider}");
+    }
+}
