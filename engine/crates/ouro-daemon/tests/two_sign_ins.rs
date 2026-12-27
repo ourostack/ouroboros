@@ -7,7 +7,7 @@ use ouro_core::{
 };
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use ouro_daemon::providers::{
-    CheckedSignIns, build_lane_executor, check_sign_ins, test_second_sign_in,
+    CheckedSignIns, build_lane_executor, check_sign_ins, renew_sign_ins, test_second_sign_in,
 };
 use ouro_daemon::{MemoryKeychain, VaultSecretBackend};
 use ouro_mind::{AgentConfig, Bundle, LaneName};
@@ -21,6 +21,8 @@ use std::sync::{Arc, Barrier, Mutex};
 
 const FIRST: &str = "gho_first_0123456789";
 const SECOND: &str = "github_pat_second_0123456789";
+/// What someone made on another machine to replace [`SECOND`].
+const NEWER: &str = "github_pat_newer_0123456789";
 const NOT_LICENSED: (u16, &str) = (403, "unauthorized: not licensed to use Copilot\n");
 const REVOKED: (u16, &str) = (401, "Bad credentials");
 const OUT_OF_QUOTA: (u16, &str) = (402, "you have no quota left");
@@ -59,6 +61,10 @@ struct GitHub {
     calls: Mutex<Vec<&'static str>>,
     /// The end date sent with an answer about the rate limits, or how that request fails.
     end: Mutex<Option<Result<&'static str, u16>>>,
+    /// The same for [`NEWER`].
+    newer_end: Mutex<Option<Result<&'static str, u16>>>,
+    /// The only integration id whose model listing [`NEWER`] gets.
+    newer_id: Option<&'static str>,
     /// Holds every refused model call until as many have come.
     together: Option<Barrier>,
 }
@@ -76,7 +82,7 @@ impl GitHub {
 impl HttpTransport for GitHub {
     fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
         let sent = req.header("authorization").unwrap();
-        let token = [FIRST, SECOND]
+        let token = [FIRST, SECOND, NEWER]
             .into_iter()
             .find(|t| sent.contains(t))
             .unwrap();
@@ -92,12 +98,13 @@ impl HttpTransport for GitHub {
             let answer = json!({"token": session, "expires_at": 9_999_999_999u64});
             (takes.swap, FakeResponse::json(200, &answer))
         } else if req.url == "https://api.github.com/rate_limit" {
-            assert_eq!(
-                token, SECOND,
-                "only a personal access token has an end date"
-            );
+            assert_ne!(token, FIRST, "only a personal access token has an end date");
             let mut fine = FakeResponse::json(200, &json!({}));
-            let end = *self.end.lock().unwrap();
+            let end = if token == NEWER {
+                *self.newer_end.lock().unwrap()
+            } else {
+                *self.end.lock().unwrap()
+            };
             if let Some(Ok(date)) = end {
                 let name = "GitHub-Authentication-Token-Expiration";
                 fine.headers.push((name.into(), date.into()));
@@ -108,8 +115,10 @@ impl HttpTransport for GitHub {
             (None, FakeResponse::json(200, &json!({"output": []})))
         } else if req.url.ends_with("/models") {
             let model = json!({"id": "new-model", "supported_endpoints": ["/chat/completions"]});
+            let id = req.header("copilot-integration-id");
+            let wrong_id = token == NEWER && self.newer_id.is_some() && self.newer_id != id;
             (
-                takes.listing,
+                takes.listing.or(wrong_id.then_some(REVOKED)),
                 FakeResponse::json(200, &json!({"data": [model]})),
             )
         } else {
@@ -483,6 +492,14 @@ fn a_spare_saved_as_the_first_is_told_as_one_sign_in() {
 }
 
 #[test]
+fn a_sign_in_with_no_date_to_read_is_named_as_that() {
+    let undated = checked(&two()).undated;
+    assert_eq!(undated.len(), 1);
+    assert_eq!(undated[0]["credential"], "github-copilot");
+    assert_eq!(undated[0]["none"], true);
+}
+
+#[test]
 fn a_personal_access_token_says_when_it_ends() {
     // The clock stands at 1970-01-01 00:16:40.
     let ends = |agent: &Agent, said| {
@@ -527,6 +544,123 @@ fn a_personal_access_token_says_when_it_ends() {
     );
     // One that GitHub refuses has a line for that.
     assert!(ends(&agent, Some(Err(401))).is_empty());
+}
+
+/// A vault that holds this as the first sign-in, and can't be written.
+struct Holds(&'static str);
+
+impl VaultSecretBackend for Holds {
+    fn get_secret(&self, item: &str, field: &str) -> Result<Option<String>, String> {
+        let first = (item, field) == ("providers/github-copilot", "apiKey");
+        Ok(first.then(|| self.0.into()))
+    }
+    fn set_secret(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+        panic!("a renewal never writes the vault")
+    }
+    fn delete_secret(&self, _: &str, _: &str) -> Result<(), String> {
+        panic!("a renewal never writes the vault")
+    }
+    fn backend_name(&self) -> &'static str {
+        "vaultwarden"
+    }
+}
+
+/// An agent whose sign-in here is [`SECOND`], which ends in 20 hours, with `vault` in its vault.
+fn ending_with(vault: &'static str, newer_end: Option<Result<&'static str, u16>>) -> Agent {
+    let mut agent = holding(&[("github-copilot", SECOND)], GitHub::default());
+    let creds = CredentialManager::new("two", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    creds.store("github-copilot", SECOND).unwrap();
+    agent.creds = Arc::new(creds.with_vault(Arc::new(Holds(vault))));
+    *agent.github.end.lock().unwrap() = Some(Ok("1970-01-01 20:16:40 UTC"));
+    *agent.github.newer_end.lock().unwrap() = newer_end;
+    agent
+}
+
+fn used(agent: &Agent) -> &'static str {
+    lane(&agent.creds, &agent.github, &agent.clock)
+        .complete(
+            &ModelRequest::new("outward", "new-model", vec![Message::user_text("Hi?")]),
+            &CancelToken::new(),
+        )
+        .unwrap()
+        .for_each(drop);
+    agent.github.calls()[0]
+}
+
+#[test]
+fn one_that_can_be_renewed_is() {
+    let renew = |agent: &Agent, take| renew_sign_ins(&agent.creds, &context(agent), take);
+    for newer_end in [Some(Ok("1970-02-01 00:00:00 UTC")), None] {
+        let agent = ending_with(NEWER, newer_end);
+        assert_eq!(used(&agent), SECOND);
+        // A dry run only says it.
+        let planned = renew(&agent, false);
+        assert!(
+            planned[0]["did"].as_str().unwrap().contains("would take"),
+            "{planned:?}"
+        );
+        assert_eq!(used(&agent), SECOND);
+        let took = renew(&agent, true);
+        assert_eq!(took[0]["ok"], true, "{took:?}");
+        assert!(!json!(took).to_string().contains("github_pat_"));
+        assert_eq!(used(&agent), NEWER);
+        assert!(renew(&agent, true).is_empty());
+    }
+}
+
+/// The vault's record has no place for the integration id, so the one kept here goes on with it.
+#[cfg(not(windows))]
+#[test]
+fn a_newer_one_is_tried_with_the_integration_id_it_will_be_used_with() {
+    for (id, takes) in [("mine", true), ("another", false)] {
+        let github = GitHub {
+            newer_id: Some(id),
+            ..GitHub::default()
+        };
+        let mut agent = holding(&[("github-copilot", SECOND)], github);
+        let creds = CredentialManager::new("two", Arc::new(SecretRedactor::new()))
+            .with_keychain(Arc::new(MemoryKeychain::new()))
+            .with_provider_vault(Arc::new(|_: &str| {
+                Ok(Some(json!({"token": NEWER}).to_string().into()))
+            }));
+        let kept = json!({"token": SECOND, "integration_id": "mine"}).to_string();
+        creds.store("github-copilot", &kept).unwrap();
+        agent.creds = Arc::new(creds);
+        *agent.github.end.lock().unwrap() = Some(Ok("1970-01-01 20:16:40 UTC"));
+        let took = renew_sign_ins(&agent.creds, &context(&agent), true);
+        assert_eq!(took.len(), usize::from(takes), "{took:?}");
+        assert_eq!(used(&agent), if takes { NEWER } else { SECOND });
+    }
+}
+
+#[test]
+fn one_that_the_vault_cannot_better_stays() {
+    let renew = |agent: &Agent| renew_sign_ins(&agent.creds, &context(agent), true);
+    // The same token, or one that ends sooner.
+    let sooner = Some(Ok("1970-01-01 10:00:00 UTC"));
+    let same = ending_with(SECOND, None);
+    let sooner = ending_with(NEWER, sooner);
+    // GitHub turns the newer one away.
+    let refused = ending_with(NEWER, None);
+    refused.github.set(NEWER, Takes::all(REVOKED));
+    for agent in [same, sooner, refused] {
+        assert!(renew(&agent).is_empty());
+        assert_eq!(used(&agent), SECOND);
+    }
+    // GitHub is down for it, so it isn't taken unproven, and that is said.
+    let down = ending_with(NEWER, None);
+    let answers = Takes {
+        listing: Some((503, "down")),
+        ..Takes::default()
+    };
+    down.github.set(NEWER, answers);
+    assert_eq!(renew(&down)[0]["ok"], false);
+    assert_eq!(used(&down), SECOND);
+    // One that lasts longer than a week is left alone.
+    let far = ending_with(NEWER, None);
+    *far.github.end.lock().unwrap() = Some(Ok("1970-01-31 00:00:00 UTC"));
+    assert!(renew(&far).is_empty());
 }
 
 /// Opens for the first sign-in only, as a vault that locks in between.

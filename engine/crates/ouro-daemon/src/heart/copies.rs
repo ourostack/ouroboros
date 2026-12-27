@@ -27,6 +27,7 @@ use crate::canonical_session;
 use crate::hands::messages;
 use crate::heart::git::{address, git_in, run_until};
 use crate::heart::monitors::{self, Watched};
+use crate::senses::peers;
 use crate::senses::teams_endpoint::{self, Word};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -170,6 +171,17 @@ struct Note {
     /// When the texts its person sent the agent showed up there ([`texts`]).
     #[serde(default)]
     shown: Vec<texts::ShownText>,
+    /// The sign-ins that end soon that the agent was told of there.
+    #[serde(default)]
+    ends_told: Vec<EndTold>,
+}
+
+/// A sign-in's end the agent was told of ([`peers::Ending`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct EndTold {
+    key: String,
+    ends_ms: u64,
+    told_ms: u64,
 }
 
 /// A run a restart cut off that won't be gone on with.
@@ -1023,6 +1035,15 @@ impl Copies {
             watching,
             addresses: here.addresses,
             shown: self.shown_lately(now),
+            ends_told: peers::endings(&self.place.bundle, now)
+                .into_iter()
+                .filter(|end| end.quiet.is_none())
+                .map(|end| EndTold {
+                    key: end.key,
+                    ends_ms: end.ends_ms,
+                    told_ms: end.at_ms,
+                })
+                .collect(),
         })
     }
 
@@ -1864,12 +1885,17 @@ pub fn report_at(place: &Place, now: u64) -> Value {
             let here = n.machine == place.machine;
             // One on its own writes seldom.
             let late = SILENT + if here { LONE_NOTE } else { 2 * MINUTE };
+            let alive = !n.stopped && now.saturating_sub(n.at_ms) < late;
+            // One that went down sooner may not have asked its person.
+            let had_its_turn = |end: &EndTold| {
+                alive || n.at_ms.saturating_sub(end.told_ms) >= peers::READ_EVERY.as_millis() as u64
+            };
             json!({
                 "machine": n.machine,
                 "name": n.name,
                 "host": Some(&n.host).filter(|h| !h.is_empty()),
                 "here": here,
-                "alive": !n.stopped && now.saturating_sub(n.at_ms) < late,
+                "alive": alive,
                 "stopped": n.stopped,
                 "seen_s_ago": ago(n.at_ms),
                 "acted_s_ago": n.acted_ms.map(ago),
@@ -1879,6 +1905,9 @@ pub fn report_at(place: &Place, now: u64) -> Value {
                     json!({"what": g.what, "due": format_iso8601_utc(g.due_ms)})
                 }).collect::<Vec<_>>(),
                 "teams": n.teams,
+                "ends_told": n.ends_told.iter().map(|end| json!({
+                    "key": end.key, "ends_ms": end.ends_ms, "cut_off": !had_its_turn(end)
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -1887,6 +1916,36 @@ pub fn report_at(place: &Place, now: u64) -> Value {
             "seen_s_ago": ago(*at)})
     }));
     json!(copies)
+}
+
+/// Whether, by [`report`], this copy leaves the telling of a sign-in's end to another: one was told
+/// it ([`peers::ELSEWHERE`]), or a live one is before this one in line for it ([`peers::HELD`]).
+/// `left` is that this copy left it to one that was told before, which still holds when that one's
+/// note is gone. One that went down soon after it was told may not have asked, so it doesn't count.
+pub fn end_left_to_another(
+    copies: &Value,
+    key: &str,
+    ends_ms: u64,
+    left: bool,
+) -> Option<&'static str> {
+    let copies = copies.as_array().map_or(&[][..], Vec::as_slice);
+    let (here, others): (Vec<&Value>, Vec<&Value>) =
+        copies.iter().partition(|copy| copy["here"] == true);
+    let mut told = others
+        .iter()
+        .filter_map(|copy| copy["ends_told"].as_array())
+        .flatten()
+        .filter(|end| end["key"] == key && end["ends_ms"] == ends_ms)
+        .map(|end| end["cut_off"] != true)
+        .peekable();
+    if (left && told.peek().is_none()) || told.any(|asked| asked) {
+        return Some(peers::ELSEWHERE);
+    }
+    let place = |copy: &&Value| Some(place_in_line(copy["machine"].as_str()?, key));
+    let own = here.first().and_then(place)?;
+    let mut live = others.iter().filter(|copy| copy["alive"] == true);
+    live.any(|copy| place(copy).is_some_and(|theirs| theirs < own))
+        .then_some(peers::HELD)
 }
 
 /// The machines the agent in `bundle` is known to run on, by id and name, this one first.

@@ -252,31 +252,148 @@ impl SignedIn<ProviderSettings> {
         Some(both)
     }
 
-    /// When each sign-in that is a personal access token ends: `ends_ms`, or `unknown` with why.
-    /// The other kinds have no end date to read, and one that GitHub refuses has ended already.
-    pub(crate) fn ends(&self, transport: &dyn HttpTransport) -> Vec<Value> {
+    /// When the sign-in of `settings` ends, if it is a personal access token: `Ok(None)` when GitHub
+    /// gives no date, `Err` with why it can't be told. `None` for the other kinds, which have no end
+    /// date to read, and for one that GitHub refuses, which has ended already.
+    fn end_of(
+        &self,
+        settings: &ProviderSettings,
+        transport: &dyn HttpTransport,
+    ) -> Option<std::result::Result<Option<u64>, String>> {
+        let ProviderSettings::Copilot(config) = settings else {
+            return None;
+        };
+        token_kind(settings).filter(|kind| kind.ends_with(PERSONAL))?;
+        Some(match token_end(config, transport) {
+            _ if !matches!(config.auth, CopilotAuth::GitHubToken { .. }) => {
+                Err("it has a base_url of its own, so GitHub wasn't asked".into())
+            }
+            Err(refused) if is_sign_in_turned_away(&refused) => return None,
+            Err(error) => Err(self.creds.redact(&error.to_string())),
+            Ok(None) => Ok(None),
+            Ok(Some(said)) => read_end(&said, self.clock.now_ms()).map(Some),
+        })
+    }
+
+    /// `of` for each sign-in the agent holds, leaving out what it has nothing to say about.
+    fn each(&self, of: impl Fn(&Held<ProviderSettings>) -> Option<Value>) -> Vec<Value> {
         let second = self.look_up_second().ok().flatten();
-        let ends = |held: &Held<ProviderSettings>| {
-            let ProviderSettings::Copilot(config) = &held.with else {
-                return None;
-            };
-            token_kind(&held.with).filter(|kind| kind.ends_with("personal access token"))?;
-            let end = match token_end(config, transport) {
-                _ if !matches!(config.auth, CopilotAuth::GitHubToken { .. }) => {
-                    Err("it has a base_url of its own, so GitHub wasn't asked".into())
-                }
-                Err(refused) if is_sign_in_turned_away(&refused) => return None,
-                Err(error) => Err(self.creds.redact(&error.to_string())),
-                Ok(said) => read_end(said.as_deref(), self.clock.now_ms()),
-            };
+        let held = [Some(&self.first), second.as_deref()];
+        held.into_iter().flatten().filter_map(of).collect()
+    }
+
+    /// When each sign-in that is a personal access token ends: `ends_ms`, or `unknown` with why.
+    pub(crate) fn ends(&self, transport: &dyn HttpTransport) -> Vec<Value> {
+        self.each(|held| {
+            let end = self.end_of(&held.with, transport)?.and_then(|end| {
+                end.ok_or_else(|| {
+                    "GitHub gave no end date, so it has none or GitHub left it out".into()
+                })
+            });
             Some(json!({
                 "credential": held.name,
                 "ends_ms": end.as_ref().ok(),
                 "unknown": end.err(),
             }))
+        })
+    }
+
+    /// The sign-ins that are no personal access token, so no date can be read for them: `none` when
+    /// that kind has no end date, and `why`.
+    pub(crate) fn undated(&self) -> Vec<Value> {
+        self.each(|held| {
+            let kind = token_kind(&held.with);
+            let (none, why) = match kind {
+                Some(kind) if kind.ends_with(PERSONAL) => return None,
+                // <https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/token-expiration-and-revocation>
+                Some(OAUTH) => (true, "GitHub ends one that goes unused for a year"),
+                _ => (false, "its kind of token doesn't say"),
+            };
+            Some(json!({"credential": held.name, "none": none, "why": why}))
+        })
+    }
+
+    /// For each sign-in that ends within `soon_ms`, the other token the agent's vault holds for it,
+    /// when that one lasts longer and `list` gets an answer with it: someone may have signed in
+    /// again on another machine. With `take` it replaces this machine's copy. Returns a receipt for
+    /// each that was taken, could be taken or failed.
+    pub(crate) fn renew(
+        &self,
+        transport: &dyn HttpTransport,
+        soon_ms: u64,
+        take: bool,
+        list: impl Fn(&ProviderSettings) -> std::result::Result<(), ModelError>,
+    ) -> Vec<Value> {
+        let until = self.clock.now_ms().saturating_add(soon_ms);
+        self.each(|held| {
+            let ends = self.end_of(&held.with, transport)?.ok()??;
+            if ends > until {
+                return None;
+            }
+            let (ok, did) = match self.newer(held, ends, transport, &list) {
+                Ok(None) => return None,
+                Ok(Some(lasts)) if !take => (true, lasts),
+                Ok(Some(lasts)) => match self.creds.store_from_provider_vault(&held.name) {
+                    Ok(_) => (true, lasts),
+                    Err(error) => (false, error.to_string()),
+                },
+                Err(why) => (false, why),
+            };
+            let name = &held.name;
+            let did = if ok {
+                let took = if take { "took" } else { "would take" };
+                format!(
+                    "the `{name}` token here ends on {}, so doctor {took} the newer one from the agent's vault: GitHub answers it, and {did}",
+                    ouro_arc::format_iso8601_utc(ends)
+                )
+            } else {
+                format!(
+                    "couldn't take a newer `{name}` token from the agent's vault: {}",
+                    self.creds.redact(&did)
+                )
+            };
+            Some(json!({"credential": name, "ok": ok, "did": did}))
+        })
+    }
+
+    /// How long the vault's token for `held` lasts, if it is another one, outlasts `ends` and works.
+    fn newer(
+        &self,
+        held: &Held<ProviderSettings>,
+        ends: u64,
+        transport: &dyn HttpTransport,
+        list: &impl Fn(&ProviderSettings) -> std::result::Result<(), ModelError>,
+    ) -> std::result::Result<Option<String>, String> {
+        let kept = self.creds.vault_copy(&held.name);
+        let Some(kept) = kept.map_err(|error| error.to_string())? else {
+            return Ok(None);
         };
-        let held = [Some(&self.first), second.as_deref()];
-        held.into_iter().flatten().filter_map(ends).collect()
+        let kept = provider_settings("github-copilot", &kept).map_err(|error| error.to_string())?;
+        let (ProviderSettings::Copilot(here), ProviderSettings::Copilot(there)) =
+            (&held.with, &kept)
+        else {
+            return Ok(None);
+        };
+        self.creds.register_redaction(there.credential_token());
+        if here.credential_token() == there.credential_token() {
+            return Ok(None);
+        }
+        let lasts = match self.end_of(&kept, transport) {
+            Some(Ok(Some(end))) if end > ends => {
+                format!("it ends on {}", ouro_arc::format_iso8601_utc(end))
+            }
+            Some(Ok(None)) => "GitHub gives no end date for it".into(),
+            None if token_kind(&kept).is_some_and(|kind| !kind.ends_with(PERSONAL)) => {
+                "it has no end date to read".into()
+            }
+            // It ends no later, GitHub refuses it, or nothing says how long it lasts.
+            _ => return Ok(None),
+        };
+        match list(&kept) {
+            Ok(()) => Ok(Some(lasts)),
+            Err(refused) if is_sign_in_turned_away(&refused) => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
     }
 }
 
@@ -287,8 +404,7 @@ const TOO_NEAR_TO_BELIEVE_MS: u64 = 10 * 60_000;
 /// GitHub's end date for a token, such as `2027-01-20 08:00:00 UTC` or with an offset like `-0800`.
 /// One that is minutes away is a reading GitHub is known to get wrong. If it is right, doctor has
 /// warned for days.
-fn read_end(said: Option<&str>, now_ms: u64) -> std::result::Result<u64, String> {
-    let said = said.ok_or("GitHub gave no end date, so it has none or GitHub left it out")?;
+fn read_end(said: &str, now_ms: u64) -> std::result::Result<u64, String> {
     let numeric = said.trim().replace("UTC", "+0000");
     let end = jiff::Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", numeric)
         .ok()
@@ -302,6 +418,9 @@ fn read_end(said: Option<&str>, now_ms: u64) -> std::result::Result<u64, String>
     Ok(end)
 }
 
+const PERSONAL: &str = "personal access token";
+const OAUTH: &str = "OAuth app token";
+
 /// What kind of GitHub token a Copilot sign-in is, by its public prefix
 /// (<https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/about-authentication-to-github#githubs-token-formats>).
 fn token_kind(settings: &ProviderSettings) -> Option<&'static str> {
@@ -310,7 +429,7 @@ fn token_kind(settings: &ProviderSettings) -> Option<&'static str> {
     };
     let token = config.credential_token();
     [
-        ("gho_", "OAuth app token"),
+        ("gho_", OAUTH),
         ("ghu_", "GitHub App user token"),
         ("ghp_", "classic personal access token"),
         ("github_pat_", "fine-grained personal access token"),

@@ -1499,10 +1499,28 @@ impl CredentialManager {
         }
     }
 
+    /// The credential the agent's vault holds for `provider`, whatever this machine uses, as
+    /// [`Self::store_from_provider_vault`] would take it.
+    pub(crate) fn vault_copy(
+        &self,
+        provider: &str,
+    ) -> Result<Option<Zeroizing<String>>, CredentialError> {
+        match self.provider_vault_secret(provider)? {
+            Some(secret) => Ok(Some(secret)),
+            None => {
+                let kept = self.read_provider_vault(provider, None)?;
+                // A Windows copy uses the vault's as it is.
+                Ok(kept.map(|secret| match cfg!(windows) {
+                    true => secret,
+                    false => self.with_kept_integration(provider, secret),
+                }))
+            }
+        }
+    }
+
     /// Proof of a vault copy, not merely a working credential in memory or the OS keychain.
     pub fn provider_has_vault_copy(&self, provider: &str) -> Result<bool, CredentialError> {
-        Ok(self.provider_vault_secret(provider)?.is_some()
-            || self.read_provider_vault(provider, None)?.is_some())
+        Ok(self.vault_copy(provider)?.is_some())
     }
 
     /// Stores a provider credential in the agent vault (if configured) or OS keychain, and primes

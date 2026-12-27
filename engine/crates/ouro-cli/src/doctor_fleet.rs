@@ -740,6 +740,11 @@ pub(crate) fn outcome(
             booted_ms: ouro_daemon::booted_at()
                 .filter(|_| !mode.apart)
                 .map(crate::doctor_tell::ms),
+            copies: members
+                .iter()
+                .find(|m| m.agent == t && m.ssh.is_none())
+                .map(|m| ouro_daemon::heart::copies::report(&m.local_root(Some(home)), read_ms))
+                .unwrap_or_default(),
         };
         let send = |text: &str| crate::doctor_tell::send(t, members, home, text);
         crate::doctor_tell::tell(t, members, &mut results, home, run, &again, &send)
