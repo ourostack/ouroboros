@@ -11,7 +11,7 @@ import {
   type ProviderCredentialPool,
   type ProviderCredentialRecord,
 } from "../provider-credentials"
-import { fallsBackOn, providerFallbackChain, type ProviderChainEntry } from "../provider-fallback"
+import type { ProviderChainEntry } from "../provider-fallback"
 import { recordProviderLaneReadiness } from "../provider-readiness-cache"
 import { isCredentialVaultNotConfiguredError, vaultCreateRecoverFix, vaultUnlockReplaceRecoverFix } from "../../repertoire/vault-unlock"
 import {
@@ -480,6 +480,8 @@ async function findBackups(
   const key = (entry: ProviderChainEntry): string => `${entry.provider}\0${entry.model}`
   const answers = new Map(asked.map(({ group, result }) => [key(group), result.ok]))
   const backups = new Map<ProviderLane, ProviderChainEntry>()
+  // Loaded only once a provider has failed: this file is part of every `ouro` start (lean-startup.test.ts).
+  const { fallsBackOn, providerFallbackChain } = await import("../provider-fallback")
   for (const { lane, result } of failures) {
     if (!fallsBackOn(result.classification)) continue
     const chain = providerFallbackChain({ humanFacing: bindings.outward, agentFacing: bindings.inner, providerFallback: fallbacks }, lane)
@@ -652,6 +654,7 @@ export async function checkAgentConfigWithProviderHealth(
     if (!backups) return firstFailure
     const backup = failures.every(({ lane }) => backups.get(lane)) ? backups.get(failures[0].lane) : undefined
     if (backup) return { ...firstFailure, backup }
+    const { fallsBackOn } = await import("../provider-fallback")
     return failures.every(({ result }) => fallsBackOn(result.classification)) ? { ...firstFailure, backupsFailed: true } : firstFailure
   }
 
