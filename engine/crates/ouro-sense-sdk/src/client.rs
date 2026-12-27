@@ -4,9 +4,9 @@
 use crate::gate::{ActionGate, Admission, ReplayGuard};
 use crate::protocol::{
     ActionAuthorize, ActionCancel, ActionRequest, ActionResult, BargeIn, Capabilities,
-    DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus, HostMeta,
-    InboundAck, InboundParams, OutboundParams, PROTOCOL_VERSION, PauseParams, ReactionParams,
-    RpcError, TypingParams, code, method,
+    DeliveryReceipt, Frame, HandshakeParams, HandshakeResult, HealthReport, HealthStatus,
+    HeartbeatAnswer, HostMeta, InboundAck, InboundParams, OutboundParams, PROTOCOL_VERSION,
+    PauseParams, ReactionParams, RpcError, TypingParams, code, method,
 };
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, ReadError, lock};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -199,6 +199,7 @@ struct State {
     credits: u32,
     inflight: u32,
     paused: bool,
+    model_login_rejected: bool,
     handshake: Option<HandshakeResult>,
 }
 
@@ -261,6 +262,7 @@ impl SenseClient {
                 credits: 0,
                 inflight: 0,
                 paused: false,
+                model_login_rejected: false,
                 handshake: None,
             }),
             changed: Condvar::new(),
@@ -301,6 +303,12 @@ impl SenseClient {
 
     pub fn is_paused(&self) -> bool {
         lock(&self.shared.state).paused
+    }
+
+    /// Whether the host's last heartbeat answer said that the agent's model provider refuses its
+    /// sign-in: messages sent in are taken and wait unanswered.
+    pub fn model_login_rejected(&self) -> bool {
+        lock(&self.shared.state).model_login_rejected
     }
 
     pub fn handshake(&self) -> Option<HandshakeResult> {
@@ -790,6 +798,11 @@ fn handle_notification(
         method::TYPING => {
             if let Ok(p) = parse::<TypingParams>(params) {
                 shared.handler.typing(p);
+            }
+        }
+        method::HEALTH => {
+            if let Ok(p) = parse::<HeartbeatAnswer>(params) {
+                lock(&shared.state).model_login_rejected = p.model_login_rejected;
             }
         }
         method::PAUSE => {
