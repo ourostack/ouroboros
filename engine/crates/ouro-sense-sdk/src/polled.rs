@@ -21,7 +21,8 @@ impl PolledStream {
 }
 
 /// Waits, for as long as the stream's read timeout, until it has something to read: `true` for
-/// data, `false` for its end. It takes nothing. "Nothing yet" is `WouldBlock` or `TimedOut`.
+/// data, `false` for its end. It takes nothing. "Nothing yet" is `WouldBlock` or `TimedOut`,
+/// and on Windows so is a stream whose own receiving half this process has shut down.
 pub fn wait(stream: &TcpStream) -> Result<bool> {
     #[cfg(windows)]
     until_ready(stream)?;

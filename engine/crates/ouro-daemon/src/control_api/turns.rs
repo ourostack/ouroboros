@@ -229,6 +229,8 @@ struct Running {
 struct Progress {
     /// The connection waiting for the reply.
     client: Option<TcpStream>,
+    /// Whether the client said that nobody is watching it.
+    unattended: bool,
     /// The token of every model call the turn and its sub-agents made.
     tokens: Vec<CancelToken>,
     steps: u64,
@@ -265,9 +267,13 @@ impl Running {
     }
 
     /// Whether the client that asked for the turn has gone, or closed its sending half, which
-    /// looks the same from here.
+    /// looks the same from here. A client that said nobody is watching counts as gone.
     fn detached(&self) -> bool {
-        lock(&self.state).client.as_ref().is_some_and(|client| {
+        let state = lock(&self.state);
+        if state.unattended {
+            return true;
+        }
+        state.client.as_ref().is_some_and(|client| {
             // Its request is read, so the read timeout is free to use; a non-blocking socket
             // would break the reply's writes, which share it.
             let _ = client.set_read_timeout(Some(Duration::from_millis(1)));
@@ -340,6 +346,11 @@ impl ApiTurn<'_> {
         } else {
             state.tokens.push(token.clone());
         }
+    }
+
+    /// Counts the turn as detached from now on, though its client stays to hear the end.
+    pub(super) fn unattended(&self) {
+        lock(&self.run.state).unattended = true;
     }
 
     pub(super) fn handle(&self) -> TurnHandle {

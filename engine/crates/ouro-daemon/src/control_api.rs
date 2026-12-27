@@ -1964,8 +1964,7 @@ fn stream_turn(state: &Arc<ServerState>, req: &HttpReq, mut stream: TcpStream) {
     // Listed before the stream opens, so a client that sees it open can always stop the turn.
     let turn = listed(state, &turn_req, &stream);
     if unattended {
-        // The same as when a client closes its sending half: the turn counts as detached.
-        let _ = stream.shutdown(std::net::Shutdown::Read);
+        turn.unattended();
     }
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\
                 Connection: close\r\n\r\n";
