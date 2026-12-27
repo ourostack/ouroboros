@@ -970,6 +970,28 @@ mod tests {
     }
 
     #[test]
+    fn two_distinct_legacy_deliveries_of_the_same_text_both_keep_their_attribution() {
+        let line = "[you sent this to this chat via send_message from cli:w at 2025-12-10T08:59:00Z] Booked.";
+        let mut opening = inbound("Guest", t0(), "Did both go?");
+        for key in ["first", "second"] {
+            opening.read_notes.push(send_id(key, line));
+            opening.content.push(ContentBlock::text(line));
+        }
+        let history = [opening];
+        for viewer in [Trust::Friend, Trust::Family] {
+            let request = heard(viewer, &history).1;
+            let exchange = render_for("chat:orchard", &history, t0(), viewer);
+            for shown in [request, exchange] {
+                assert_eq!(shown.matches("Booked.").count(), 2, "{shown}");
+                assert_eq!(
+                    shown.matches("cli:w").count(),
+                    if viewer.is_guest() { 0 } else { 2 }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn shows_who_said_what_and_when_and_leaves_out_harness_content() {
         let history = vec![
             inbound("Ari", t0() - 3_600_000, "Is dinner booked?"),

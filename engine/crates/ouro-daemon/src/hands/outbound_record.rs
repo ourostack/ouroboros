@@ -565,14 +565,15 @@ impl TakenSends {
     // Old receipts can be on a later step after approval. Resolve them within that turn
     // only, before request preparation strips the IDs. Never match a later person's quote.
     fn legacy_turn(&mut self, start: usize, turn: &[Message], idle: &HashSet<&str>) {
-        let mut lines = HashSet::new();
+        let mut lines = HashMap::new();
         let mut notes = HashMap::new();
+        let mut seen = HashSet::new();
         for id in turn.iter().flat_map(|m| &m.read_notes) {
-            if idle.contains(id.as_str()) {
+            if idle.contains(id.as_str()) || !seen.insert(id) {
                 continue;
             }
             if let Some((_, line)) = id.strip_prefix(SEND_MARK).and_then(|s| s.split_once(':')) {
-                lines.insert(line);
+                *lines.entry(line).or_insert(0usize) += 1;
             } else if let Some(from) = note_sender(id) {
                 *notes.entry(from).or_insert(0usize) += 1;
             }
@@ -588,16 +589,18 @@ impl TakenSends {
             } = b
             {
                 if text.starts_with(SENT_PREFIX) {
-                    lines.remove(digest(text).as_str());
+                    if let Some(left) = lines.get_mut(digest(text).as_str()) {
+                        *left = left.saturating_sub(1);
+                    }
                 } else if let Some(from) = text.get(span.clone()).and_then(|s| s.strip_suffix(' '))
                     && let Some(left) = notes.get_mut(from)
                 {
                     *left = left.saturating_sub(1);
                 }
             }
-            if lines.is_empty() && notes.is_empty() {
-                return;
-            }
+        }
+        if lines.values().chain(notes.values()).all(|left| *left == 0) {
+            return;
         }
         for (i, m) in turn.iter().enumerate() {
             if m.role != Role::User {
@@ -618,9 +621,11 @@ impl TakenSends {
                     continue;
                 };
                 if !lines.is_empty() && text.starts_with(SENT_PREFIX) {
-                    let hash = digest(text);
-                    if lines.remove(hash.as_str()) {
+                    if let Some(left) = lines.get_mut(digest(text).as_str())
+                        && *left > 0
+                    {
                         self.legacy.insert((start + i, j), legacy_send_span(text));
+                        *left -= 1;
                     }
                 } else if text.starts_with(NOTE_PREFIX)
                     && let Some((span, left)) = notes
@@ -937,41 +942,43 @@ pub(crate) fn mark_checkpointed(
             if text.starts_with(SENT_PREFIX) || text.starts_with(NOTE_PREFIX))
             })
     }) {
-        mark_pre_id(&read_pending(root, session, false)?, history);
+        for (_, record) in read_pending(root, session, false)? {
+            mark_pre_id(&record, history);
+        }
     }
     Ok(())
 }
 
-fn mark_pre_id(pending: &[(PathBuf, PendingRecord)], history: &mut [Message]) -> bool {
-    let mut changed = false;
-    for (_, record) in pending.iter().filter(|(_, record)| !record.tracks_note_id) {
-        let Some(words) = &record.guidance else {
-            continue;
+fn mark_pre_id(record: &PendingRecord, history: &mut [Message]) -> bool {
+    if record.tracks_note_id {
+        return false;
+    }
+    let Some(words) = &record.guidance else {
+        return false;
+    };
+    let Some(span) = record.attributed(words.clone()).private_sender else {
+        return false;
+    };
+    for m in history.iter_mut().rev().filter(|m| m.role == Role::User) {
+        let first = if ouro_mind::prompt::turn_context_of(m).is_some() {
+            2
+        } else {
+            usize::from(crate::resume::turn_key(m).is_some())
         };
-        let Some(span) = record.attributed(words.clone()).private_sender else {
-            continue;
-        };
-        for m in history.iter_mut().rev().filter(|m| m.role == Role::User) {
-            let first = if ouro_mind::prompt::turn_context_of(m).is_some() {
-                2
-            } else {
-                usize::from(crate::resume::turn_key(m).is_some())
-            };
-            if let Some(ContentBlock::Text { private_sender, .. }) = m
-                .content
-                .iter_mut()
-                .skip(first)
-                .find(|b| matches!(b, ContentBlock::Text { text, .. } if text == words))
-            {
-                if private_sender.is_none() {
-                    *private_sender = Some(span);
-                    changed = true;
-                }
-                break;
+        if let Some(ContentBlock::Text { private_sender, .. }) = m
+            .content
+            .iter_mut()
+            .skip(first)
+            .find(|b| matches!(b, ContentBlock::Text { text, .. } if text == words))
+        {
+            if private_sender.is_some() {
+                return false;
             }
+            *private_sender = Some(span);
+            return true;
         }
     }
-    changed
+    false
 }
 
 /// Gives a turn's first step the guidance waiting for `session` that its history doesn't hold, and
@@ -1053,16 +1060,17 @@ pub(crate) fn drain_pending_with_store(
             return Ok(Vec::new());
         }
         let before = history.len();
+        let mut marked = false;
         for (_, record) in &pending {
             if record
                 .settled(arc, &history[..before])
                 .map_err(|e| e.to_string())?
             {
+                marked |= mark_pre_id(record, &mut history[..before]);
                 continue;
             }
             history.push(record.message());
         }
-        let marked = mark_pre_id(&pending, &mut history[..before]);
         if history.len() == before && !marked {
             committed = true;
             break;
