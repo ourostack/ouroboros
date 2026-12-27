@@ -51,6 +51,7 @@ use zeroize::Zeroizing;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 
@@ -159,6 +160,9 @@ struct Note {
     /// What those are for.
     #[serde(default)]
     watching: Vec<Watched>,
+    /// Latest explicit declaration for each machine, including ones that have returned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    losses: BTreeMap<String, u64>,
     /// Where people reach the agent's iMessage account, when its sense is connected there.
     #[serde(default)]
     addresses: Vec<String>,
@@ -925,7 +929,12 @@ impl Copies {
         }
         let mut tasks = store.list_scheduled_tasks().map_err(err)?;
         let watches = monitors::kept_here(store, &tasks);
-        let watching = monitors::watched(store, &self.place.bundle, &tasks);
+        let watching = monitors::watched(
+            store,
+            &self.place.bundle,
+            &tasks,
+            store.flag(crate::PAUSE_CONTROL_FLAG).map_err(err)?,
+        );
         // A monitor watches a job on its own machine.
         tasks.retain(|t| !paused_here(t) && crate::heart::monitors::of(store, &t.id).is_none());
         // Until the task is settled, how its run ended is not the last word on it.
@@ -985,6 +994,13 @@ impl Copies {
             answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
+            // Two unrelated backups can both say "machine unknown". That
+            // placeholder is local evidence, not a shared machine identity.
+            losses: {
+                let mut losses = store.machine_losses().map_err(err)?;
+                losses.remove(ouro_arc::UNKNOWN_MACHINE);
+                losses
+            },
             addresses: here.addresses,
             shown: self.shown_lately(now),
         })
@@ -1066,13 +1082,25 @@ impl Copies {
             None => Err("the notes can't be listed".to_string()),
         });
         let (notes, mut unread) = read.unwrap_or_default();
+        let losses = self.learn_losses(&notes).map_err(|error| {
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "loss_not_applied",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+            error.to_string()
+        })?;
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
         let known_here = notes.iter().any(|n| n.machine == self.place.machine);
-        for note in notes {
+        for mut note in notes {
             if note.machine == self.place.machine {
                 if state.noted_ms == 0 {
                     // What it was without before it restarted, it still is until that connects.
@@ -1083,12 +1111,19 @@ impl Copies {
                 }
                 continue;
             }
+            if let Some(before) = losses.get(&note.machine) {
+                note.drop_old_watches(*before);
+            }
             receipts.extend(note.receipts.iter().cloned());
             let ran = note.turns.iter().filter(|t| t.state == "done");
             done.extend(ran.map(|t| t.key.clone()));
             shown.push((note.name.clone(), note.shown.clone()));
             match state.peers.get_mut(&note.machine) {
-                Some(peer) if peer.note.at_ms == note.at_ms => {}
+                Some(peer) if peer.note.at_ms == note.at_ms => {
+                    if let Some(before) = losses.get(&note.machine) {
+                        peer.note.drop_old_watches(*before);
+                    }
+                }
                 Some(peer) => {
                     *peer = Peer::new(note, now, Some(peer));
                 }
@@ -1605,13 +1640,9 @@ impl Copies {
     pub fn beat(&self) {
         let first = lock(&self.state).noted_ms == 0;
         if first {
-            if self.open().and_then(|()| self.have_key()).is_err() {
-                // So that doctor can say another copy is there.
-                let _ = self.read(&[]);
+            if !self.first_read() {
                 return;
             }
-            // Whether this machine was here before shows only until its first note.
-            let _ = self.read(&[]);
         } else {
             let _ = self.have_key();
         }
@@ -1631,6 +1662,14 @@ impl Copies {
             // Company, new or back: it must hear what happened before it starts to act.
             let _ = self.publish(false);
         }
+    }
+
+    /// Whether this machine was here before shows only until its first note.
+    /// Even without a key, read so Doctor can say another copy is there.
+    fn first_read(&self) -> bool {
+        let ready = self.open().and_then(|()| self.have_key()).is_ok();
+        let _ = self.read(&[]);
+        ready
     }
 
     /// Runs the beats on a thread of their own until the handle is dropped.
@@ -1694,6 +1733,27 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
     ));
     daemon.set_copies(Arc::clone(&copies));
     copies.make_calls_with(daemon);
+    // Recovery and the monitor scan start before the first background beat can
+    // finish. A returning copy with work to resume must listen first, even when
+    // it was alone last time. An unreachable remote does not bar local work.
+    let returning = match copies.store.machine_work() {
+        Ok(work) => work.contains_key(&copies.place.machine),
+        Err(error) => {
+            copies.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "return_check_failed",
+                    Level::Error,
+                    copies.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+            true
+        }
+    };
+    if returning {
+        copies.first_read();
+    }
     if let Some(host) = host {
         host.set_copies(copies.clone());
     }
@@ -1919,4 +1979,107 @@ pub fn health(copies: &Value) -> Health {
         problem,
         ..Health::default()
     }
+}
+
+#[test]
+fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_steps() {
+    use crate::proprioception::{now_board::View, steering::Steering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_797_777_000_000;
+    let copy = |name: &str| {
+        let bundle = dir.path().join(name);
+        let store = ArcStore::open_bundle(&bundle).unwrap();
+        std::fs::write(bundle.join("agent.json"), "{}").unwrap();
+        let place = Place {
+            bundle,
+            machine: name.into(),
+            name: name.into(),
+            host: name.into(),
+            remote: String::new(),
+            vault: None,
+        };
+        Copies::new(
+            place,
+            store,
+            Arc::new(ouro_core::ManualClock::new(now)),
+            Box::new(Here::default),
+            Arc::new(ouro_core::telemetry::NullSink),
+        )
+    };
+    let (here, peer) = (copy("here"), copy("studio"));
+    let ask = json!({"status":"asked", "words":"prepare proofs", "origin":{"friendId":"pat"},
+        "steps":[{"step":"front"}, {"step":"back"}]});
+    here.store
+        .put_record(ouro_arc::KIND_OBLIGATIONS, "proof", &ask)
+        .unwrap();
+    let prompt = format!(
+        "{}\nPromise-Step: proof#2",
+        "read the instructions ".repeat(10)
+    );
+    let task = json!({"id":"print", "title":"Watch", "prompt":prompt, "schedule":"once",
+        "enabled":true, "one_shot":true, "status":ouro_arc::TASK_WATCHING});
+    let monitor = json!({"job_id":"j", "command":"wait", "cwd":"/", "wake_on":"exit",
+        "expires_at_ms":now+1, "max_wakes":1});
+    peer.store
+        .put_record(KIND_SCHEDULED_TASKS, "print", &task)
+        .unwrap();
+    peer.store
+        .put_record(ouro_arc::KIND_JOB_MONITORS, "print", &monitor)
+        .unwrap();
+    let hear = |note: Value| {
+        let mut state = lock(&here.state);
+        state.settle_until = now;
+        state.read_ms = now;
+        let note = serde_json::from_value(note).unwrap();
+        state
+            .peers
+            .insert("studio".into(), Peer::new(note, now, None));
+    };
+    let steering = Steering::new(Default::default(), Default::default());
+    let view = View {
+        arc: &here.store,
+        bundle_root: &here.place.bundle,
+        steering: &steering,
+        session: "cli:reader",
+        friend_id: None,
+        whole: true,
+        copies: Some(&here),
+        hours: 3,
+    };
+    let board = |at| view.board(at, None).render().unwrap();
+    let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
+    hear(note.clone());
+    let seen = board(now);
+    assert!(
+        seen.contains("nobody linked: #1 front; watch print on studio: #2 back"),
+        "{seen}"
+    );
+    assert!(board(now + 1).contains("nobody linked: #1 front; #2 back"));
+    note["watching"] = json!([{"what":"Promise-Step: proof#2", "cards":[], "standing":true}]);
+    hear(note);
+    assert!(board(now).contains("nobody linked: #1 front; #2 back"));
+    // The last wake can still be waiting for its starter to finish. A match
+    // outlives the deadline for new matches, but an expiry notice isn't work.
+    for reason in ["expired", "matched"] {
+        let kind = ouro_arc::KIND_JOB_MONITORS;
+        let mut row = peer.store.get_record(kind, "print").unwrap().unwrap();
+        row.body["wakes"] = json!(1);
+        row.body["wake"] = json!({"reason":reason,"at_ms":now,"last":true});
+        peer.store
+            .cas_update(kind, "print", row.generation, &row.body)
+            .unwrap();
+        hear(serde_json::to_value(peer.note(now, false).unwrap()).unwrap());
+        assert_eq!(
+            board(now + 1).contains("watch print on studio: #2 back"),
+            reason == "matched"
+        );
+    }
+    peer.store
+        .set_flag(crate::PAUSE_CONTROL_FLAG, true, now)
+        .unwrap();
+    let note = peer.note(now, false).unwrap();
+    assert!(note.watching.iter().all(|w| w.held && w.id == "print"));
+    hear(serde_json::to_value(note).unwrap());
+    assert!(board(now).contains("nobody linked: #1 front; #2 back"));
 }

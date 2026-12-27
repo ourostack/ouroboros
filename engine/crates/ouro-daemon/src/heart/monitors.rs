@@ -764,7 +764,7 @@ pub(crate) fn all(arc: &ArcStore) -> HashMap<String, JobMonitor> {
 }
 
 /// A machine that isn't known, but isn't this one.
-pub(crate) const ANOTHER_MACHINE: &str = "another machine";
+pub(crate) const ANOTHER_MACHINE: &str = ouro_arc::UNKNOWN_MACHINE;
 
 /// The other machine that keeps `task`'s monitor and runs its job, if one does. A monitor that
 /// is over while its task still watches was copied from another's database: this machine never
@@ -793,6 +793,38 @@ pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> 
     live.map(|t| t.id.clone()).collect()
 }
 
+/// Expiry stops waiting for a match, not work on a wake already fired.
+pub(crate) fn deadline(m: &JobMonitor) -> Option<u64> {
+    m.wake.is_none().then_some(m.expires_at_ms)
+}
+
+pub(crate) fn live_on_board(
+    task: &ScheduledTask,
+    watch: Option<&JobMonitor>,
+    paused: bool,
+) -> bool {
+    if !task.enabled
+        || (paused && task.status != "running")
+        || !matches!(task.status.as_str(), "active" | "running" | TASK_WATCHING)
+    {
+        return false;
+    }
+    let Some(m) = watch else {
+        return task.status != TASK_WATCHING;
+    };
+    if let Some(wake) = &m.wake {
+        return wake.reason != "expired";
+    }
+    m.ended.is_none() && m.wakes < m.max_wakes
+}
+
+/// Only the prompt of a task that can still do the work can speak for a step.
+pub(crate) fn assigned_steps(task: &ScheduledTask) -> impl Iterator<Item = &str> {
+    let live = !crate::heart::scheduler::will_run_as_guest(task)
+        && (task.status != "active" || task.next_run_ms.is_some());
+    obligations::step_refs(&task.prompt).filter(move |_| live)
+}
+
 /// What a watch is for, as its machine tells the agent's other copies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Watched {
@@ -803,18 +835,72 @@ pub(crate) struct Watched {
     pub what: String,
     /// The desk cards it names. One that names none may still cover some.
     pub cards: Vec<String>,
+    /// Never infer assignments from `what`: it is flattened and may be cut.
+    /// Older copies report card activity only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
     /// It can wake more than once.
     pub standing: bool,
+    /// Kept there but doing no work now, so it covers nothing on the board. It is still told of,
+    /// because a machine declared lost must name every watch it had.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    #[serde(default)]
+    pub created_at_ms: Option<u64>,
+    #[serde(default)]
+    pub restart: Value,
+}
+
+/// Instructions, never a call: the old working directory and the condition both
+/// need checking on the replacement machine. Don't include log output or a PID.
+pub(super) fn restart(task: &ScheduledTask, monitor: &JobMonitor) -> Value {
+    let (tool, mut input) = if monitor.wake_on == WakeOn::Event {
+        ("schedule_task", json!({"on_event": monitor.pattern}))
+    } else {
+        (
+            "shell",
+            json!({"command": monitor.command, "cwd": monitor.cwd,
+            "wake_on": monitor.wake_on, "match": monitor.pattern}),
+        )
+    };
+    input["title"] = json!(task.title);
+    input["prompt"] = json!(task.prompt);
+    input["target_sense"] = json!(task.target_sense);
+    input["target_conversation_id"] = json!(task.target_conversation_id);
+    input["max_wakes"] = json!(monitor.max_wakes);
+    input["debounce_seconds"] = json!(monitor.debounce_ms / 1_000);
+    if let Some(start) = task.created_at_ms {
+        input["expires_in_minutes"] = json!(
+            monitor
+                .expires_at_ms
+                .saturating_sub(start)
+                .div_ceil(60_000)
+                .max(1)
+        );
+    }
+    if let Some(fields) = input.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    json!({"tool":tool, "input":input})
 }
 
 /// What each of `tasks` that is a watch this machine keeps is for.
-pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> Vec<Watched> {
+pub(crate) fn watched(
+    arc: &ArcStore,
+    root: &Path,
+    tasks: &[ScheduledTask],
+    paused: bool,
+) -> Vec<Watched> {
     let kept = kept_here(arc, tasks);
     let kept = tasks.iter().filter(|t| kept.contains(&t.id));
+    let redactor = SecretRedactor::new();
     kept.filter_map(|t| {
         let monitor = of(arc, &t.id)?;
+        let live = live_on_board(t, Some(&monitor), paused);
         let words = format!("{} {}", t.prompt, monitor.command);
         let mut cards: Vec<String> = words
             .split(|c: char| !(c.is_ascii_alphanumeric() || "-_/".contains(c)))
@@ -829,8 +915,16 @@ pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> V
             id: t.id.clone(),
             what: ouro_mind::now::gist(&t.prompt),
             cards,
+            steps: assigned_steps(t)
+                .filter(|_| live)
+                .map(str::to_owned)
+                .collect(),
+            held: !live,
+            expires_at_ms: deadline(&monitor),
             standing: monitor.max_wakes > 1,
             paused: t.status == TASK_PAUSED,
+            created_at_ms: t.created_at_ms,
+            restart: redactor.redact_value(&restart(t, &monitor)),
         })
     })
     .collect()
