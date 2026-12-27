@@ -258,13 +258,12 @@ fn submit_with(
             Err(e) if e.starts_with("HTTP ") => {
                 return Err(e.trim_start_matches("HTTP 409: ").to_string());
             }
+            // A lost answer may follow a successful submission. A definite
+            // refusal above still needs the job, which reloads the senses too.
+            Err(_) if last_started(bundle) > desc.started_at_ms => return Ok(()),
             Err(e) => unreachable = Some(e),
         }
-        // The job may already have started even if its reply was lost. Use its
-        // original launchd job key if we still need to submit it ourselves.
-        if last_started(bundle) > desc.started_at_ms {
-            return Ok(());
-        }
+        // Use the same launchd job key even if the descriptor has gone.
         desc.started_at_ms
     } else {
         0
@@ -1284,6 +1283,34 @@ mod tests {
             |_| panic!("the replacement must not be restarted"),
         );
         assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn a_refused_restart_still_submits_the_original_job_to_reload_senses() {
+        for refusal in [
+            "HTTP 404: no route",
+            "HTTP 401: denied",
+            "Connection refused",
+        ] {
+            let dir = described("127.0.0.1:1");
+            let bundle = dir.path();
+            let submitted = Cell::new(None);
+            let result = submit_with(
+                bundle,
+                |desc| {
+                    let mut replacement = desc.clone();
+                    replacement.started_at_ms += 1;
+                    ouro_daemon::write_descriptor(bundle, &replacement).unwrap();
+                    Err(refusal.into())
+                },
+                |old| {
+                    submitted.set(Some(old));
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Ok(()));
+            assert_eq!(submitted.get(), Some(7), "{refusal}");
+        }
     }
 
     #[test]
