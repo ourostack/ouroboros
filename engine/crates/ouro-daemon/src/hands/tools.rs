@@ -2074,7 +2074,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, newest first, and whether a turn is running there. One on another of your machines is read there (`on`; `also_on` lists more). `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived (reading here rechecks it); `not_sent` reached nobody; `received` came in, `by` whom; `rested` is why you said nothing; guidance is `steer_pending`, `steer_delivered` (read) or `steer_undelivered` (never will be). `since`, `until` and `limit` have no maximum; `older` calls the next page. To pass one on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read what happened in a session, newest first, and whether a turn runs there now. One on another of your machines is read there (`on`; `also_on` lists more). `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived (reading here rechecks it); `not_sent` reached nobody; `received` came in, `by` whom; `rested` is why you said nothing; guidance is `steer_pending`, `steer_delivered` (read) or `steer_undelivered` (never). `since`, `until` and `limit` have no maximum; `older` calls the next page. To pass one on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
