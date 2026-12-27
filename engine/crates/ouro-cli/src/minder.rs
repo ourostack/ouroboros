@@ -2,13 +2,14 @@
 //! runs every minute. launchd and systemd only start a daemon again once it exits, so one that
 //! runs and doesn't answer, or answers while its timers stand still, stays that way. Three
 //! minutes of that and the minder stops it and starts it again; when one build freezes twice in
-//! ten minutes it goes back to the older build before ([`previous`]) first. A daemon that isn't
-//! running is left alone: someone stopped it, or what runs it starts it again. So is one that
-//! nothing would start again, and one whose process can't be shown to be this agent's.
+//! ten minutes it goes back to the older build before ([`previous`]) first. A daemon a plain `up`
+//! started is started again after the computer restarts. Any other that isn't running is left
+//! alone: someone stopped it, or what runs it starts it again. So is one that nothing would start
+//! again, and one whose process can't be shown to be this agent's.
 
 use crate::ax::{OutcomeBuilder, Postcondition};
 use crate::backup_cli::reply;
-use crate::{ExecResult, TOOL_NAME, failure, previous, read_descriptor, restart_cli};
+use crate::{ExecResult, TOOL_NAME, failure, previous, read_descriptor, restart_cli, sign_in};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::ControlClient;
 use ouro_daemon::heart::launchd::{self, Runner, Service};
@@ -51,9 +52,12 @@ pub(crate) struct State {
     /// The daemon it stopped, until a new one answers.
     #[serde(default)]
     pub owed: Option<Owed>,
+    /// The daemon that last ran, and what starts it again.
+    #[serde(default)]
+    pub ran: Option<Owed>,
 }
 
-/// A daemon the minder stopped, and what starts it again.
+/// A daemon, and what starts it again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Owed {
     pub started: u64,
@@ -100,6 +104,8 @@ pub(crate) struct Did {
 
 pub(crate) trait Host {
     fn now_ms(&self) -> u64;
+    /// When the computer last started; `None` when it can't say.
+    fn booted_ms(&self) -> Option<u64>;
     fn look(&self) -> Look;
     fn state(&self) -> State;
     fn save(&self, state: &State) -> Result<(), String>;
@@ -133,6 +139,22 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
             }
             Err(why) => did(format!("{said}: {why}"), true),
         };
+    }
+    if let Some(ran) = &state.ran
+        && ran.started == look.gone
+        && ran.starter == Starter::Up
+        && host.booted_ms().is_some_and(|boot| boot > ran.started)
+    {
+        let said = "the computer restarted, and nothing had started it since";
+        return match host.start(ran) {
+            Ok(()) => did(format!("{said}; a new daemon answers now"), false),
+            Err(why) => did(format!("{said}: {why}"), true),
+        };
+    }
+    if look.started > 0 && state.ran.as_ref().map(|ran| ran.started) != Some(look.started) {
+        let started = look.started;
+        let starter = host.frozen(started).ok().map(|daemon| daemon.starter);
+        state.ran = starter.map(|starter| Owed { started, starter });
     }
     state.commit = look.commit.unwrap_or(state.commit);
     let stuck = look.ticked_ago.filter(|ago| *ago > STUCK_MS);
@@ -253,6 +275,11 @@ pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
             .and_then(|w| w.parse().ok())
             .map_or(WAIT, Duration::from_secs),
         now: &|| SystemClock.now_ms(),
+        booted: &|| {
+            let at = ouro_daemon::booted_at()?;
+            let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+            u64::try_from(since.as_millis()).ok()
+        },
         run: &launchd::system,
         agents: launchd::agents_dir(),
         pause: Duration::from_millis(250),
@@ -291,6 +318,7 @@ struct Here<'a> {
     exe: PathBuf,
     wait: Duration,
     now: &'a dyn Fn() -> u64,
+    booted: &'a dyn Fn() -> Option<u64>,
     run: Runner<'a>,
     agents: PathBuf,
     pause: Duration,
@@ -326,6 +354,10 @@ impl Here<'_> {
 impl Host for Here<'_> {
     fn now_ms(&self) -> u64 {
         (self.now)()
+    }
+
+    fn booted_ms(&self) -> Option<u64> {
+        (self.booted)()
     }
 
     fn look(&self) -> Look {
@@ -458,19 +490,32 @@ pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
     let (Some(home), Ok(exe)) = (crate::user_home_dir(), std::env::current_exe()) else {
         return String::new();
     };
+    if cfg!(windows) {
+        return match sign_in::keep(&launchd::system, agent, bundle, &exe) {
+            Ok(None) => String::new(),
+            Ok(Some(said)) => format!(" {said}."),
+            Err(why) => format!(" It won't come back when the computer restarts: {why}."),
+        };
+    }
     let mac = cfg!(target_os = "macos");
     let kept = (mac || cfg!(target_os = "linux"))
         .then(|| keep(&launchd::system, &home, agent, bundle, &exe, mac));
     match kept {
         Some(Ok(Some(said))) => format!(" {said}."),
-        Some(Err(why)) => format!(" Nothing will restart it if it freezes: {why}."),
+        Some(Err(why)) => {
+            format!(" Nothing will start it again if it freezes or the computer restarts: {why}.")
+        }
         _ => String::new(),
     }
 }
 
 /// Refuses to take a job from another agent of the same name, such as the real one a test copied.
 /// One whose bundle is gone has no use for it.
-fn not_anothers(job: &str, theirs: Option<PathBuf>, bundle: &Path) -> Result<(), String> {
+pub(crate) fn not_anothers(
+    job: &str,
+    theirs: Option<PathBuf>,
+    bundle: &Path,
+) -> Result<(), String> {
     let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     match theirs {
         Some(theirs) if theirs.join("agent.json").exists() && real(&theirs) != real(bundle) => {
@@ -494,7 +539,7 @@ pub(crate) fn keep(
     mac: bool,
 ) -> Result<Option<String>, String> {
     let io = |path: &Path, e: std::io::Error| format!("can't write {}: {e}", path.display());
-    let said = "a minder looks at it every minute and restarts it if it freezes";
+    let said = "a minder looks at it every minute and starts it again if it freezes or the computer restarts";
     if mac {
         let label = format!("{}.minder", launchd::label_for(agent));
         let plist = home.join(format!("Library/LaunchAgents/{label}.plist"));
@@ -575,6 +620,7 @@ mod tests {
         now: Cell<u64>,
         looks: RefCell<Vec<Look>>,
         state: RefCell<State>,
+        booted: Cell<Option<u64>>,
         did: RefCell<Vec<String>>,
     }
 
@@ -593,6 +639,9 @@ mod tests {
     impl Host for World {
         fn now_ms(&self) -> u64 {
             self.now.get()
+        }
+        fn booted_ms(&self) -> Option<u64> {
+            self.booted.get()
         }
         fn look(&self) -> Look {
             self.looks.borrow_mut().pop().unwrap()
@@ -742,6 +791,8 @@ mod tests {
         launchd: bool,
         /// Whether `up` starts one that answers.
         revive: Cell<bool>,
+        /// When the computer last started.
+        booted: Cell<Option<u64>>,
         /// Whether it is still there after a kill, as one waiting for a disk is.
         lingers: Cell<bool>,
     }
@@ -764,6 +815,7 @@ mod tests {
                 unit: None,
                 launchd: false,
                 revive: Cell::new(false),
+                booted: Cell::new(Some(1)),
                 lingers: Cell::new(false),
             };
             agent.start(7);
@@ -863,6 +915,7 @@ mod tests {
                     .join(format!("ouro-v2{}", std::env::consts::EXE_SUFFIX)),
                 wait: Duration::from_millis(100),
                 now: &|| self.now.get(),
+                booted: &|| self.booted.get(),
                 run: &|program, args| self.run(program, args),
                 agents: self.dir.path().join("LaunchAgents"),
                 pause: Duration::from_millis(1),
@@ -1097,6 +1150,48 @@ mod tests {
         assert_eq!(agent.look(), None);
         assert_eq!(agent.ran.borrow().len(), ran);
         assert_eq!(agent.state().owed, None);
+    }
+
+    #[test]
+    fn a_daemon_comes_back_after_the_computer_restarts() {
+        let mut agent = Agent::new(Some(PLAIN));
+        agent.look();
+        agent.listener.borrow_mut().take();
+        // Stopped, with the computer running all along: someone did that.
+        assert_eq!(agent.look(), None);
+        assert!(agent.ran.borrow().is_empty());
+        agent.booted.set(Some(8));
+        agent.up = Err("the keychain is locked");
+        let said = agent.look().unwrap();
+        assert!(
+            said.failed && said.said.contains("the keychain is locked"),
+            "{said:?}"
+        );
+        agent.up = Ok(());
+        agent.revive.set(true);
+        let said = agent.look().unwrap();
+        assert!(
+            !said.failed && said.said.starts_with("the computer restarted"),
+            "{said:?}"
+        );
+        assert_eq!(agent.look(), None);
+        assert_eq!(*agent.ran.borrow(), ["up", "up"]);
+    }
+
+    #[test]
+    fn a_restart_starts_no_daemon_taken_down_or_run_by_launchd() {
+        for launchd in [false, true] {
+            let mut agent = Agent::new(Some(PLAIN));
+            agent.launchd = launchd;
+            agent.look();
+            agent.listener.borrow_mut().take();
+            if !launchd {
+                ouro_daemon::remove_descriptor(&agent.bundle(), std::process::id());
+            }
+            agent.booted.set(Some(8));
+            assert_eq!(agent.look(), None);
+            assert!(agent.ran.borrow().is_empty());
+        }
     }
 
     #[test]

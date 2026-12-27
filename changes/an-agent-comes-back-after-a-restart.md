@@ -1,0 +1,1 @@
+- An agent started with `ouro-v2 up` comes back by itself after the computer restarts, once you sign in. Before, somebody had to run `ouro-v2 up` again. One stopped with `ouro-v2 down` stays stopped.

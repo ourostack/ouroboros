@@ -38,6 +38,7 @@ mod restart_cli;
 mod sense_connect;
 mod serve;
 mod serve_v1;
+mod sign_in;
 mod sync;
 pub mod updater;
 
@@ -3066,12 +3067,17 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     };
     // launchd ends the daemon with a signal, which leaves its descriptor in place.
     let by_launchd = answered && launch_agent.is_some();
-    let stays = launch_agent.as_ref().map_or_else(String::new, |label| {
+    let mut stays = launch_agent.as_ref().map_or_else(String::new, |label| {
         format!(
             " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
             shortest_name(root)
         )
     });
+    if cfg!(windows)
+        && let Err(why) = sign_in::stop(&launchd::system, agent, root)
+    {
+        stays = format!(" It still starts at the next sign-in: {why}.");
+    }
     let Some(desc) = read_descriptor(root) else {
         let mut out = OutcomeBuilder::done(
             "down",

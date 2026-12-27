@@ -30,8 +30,8 @@ Talk, don't hand over a form. Use what you already know, and ask for the rest:
    computer for it, say that they need one, and stop there.
    - A Mac: they can talk to it on Telegram, so they never need a terminal.
    - Linux or Windows: it works, and they talk to it in a terminal there.
-   - On any of them, somebody has to run `ouro-v2 up --agent <agent>` after
-     the computer restarts. Tell them that before they choose.
+   - On any of them, it comes back after a restart once they sign in to
+     that computer. Tell them that before they choose.
 5. An account for one model. Say it early and plainly: the agent thinks with a
    model, and that costs money. Any one of these does:
    - Anthropic: an API key from platform.claude.com. A Claude subscription
