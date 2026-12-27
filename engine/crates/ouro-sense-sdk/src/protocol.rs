@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 pub const PROTOCOL_VERSION: &str = "1.0";
 
 /// The A2A HTTP receiver's default per-source budget, shared with the host's retry pacer.
+/// 60 a minute: set 12-08 with the first v2 A2A sense (586e70323), which gives no reason;
+/// a guess, not measured.
 pub const A2A_REQUESTS: u32 = 60;
 pub const A2A_WINDOW_MS: u64 = 60_000;
 
