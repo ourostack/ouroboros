@@ -330,7 +330,10 @@ fn a_habit_pause_needs_a_reason_and_a_specific_end_before_it_edits_the_file() {
     assert!(!root.join("habits/ax-review.md").exists());
     let mut input = json!({"id":"ax-review","status":"paused","pause_reason":"waiting","pause_until":"a/tool#12"});
     let reply: Value = serde_json::from_str(&tune(input.clone()).unwrap()).unwrap();
-    assert_eq!(reply["review_at"], "2026-12-11T08:00:00Z");
+    assert_eq!(reply["review_at"], "2026-12-10T20:00:00Z");
+    clock.advance(60_000);
+    let renewed: Value = serde_json::from_str(&tune(input.clone()).unwrap()).unwrap();
+    assert_eq!(renewed["review_at"], "2026-12-10T20:01:00Z");
     input["pause_until"] = json!("https://github.com/a/tool/pull/15");
     input["review_at"] = json!("2026-12-10T07:00:00Z");
     assert!(tune(input.clone()).unwrap_err().contains("review_at"));

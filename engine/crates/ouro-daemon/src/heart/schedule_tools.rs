@@ -978,7 +978,7 @@ impl ToolExecutor for ScheduleTools {
                         "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops the habit or changes its pause. `active` resumes it and clears the pause."},
                         "pause_reason": {"type": "string", "description": "Required with `paused`: why you stopped it, in one line."},
                         "pause_until": {"type": "string", "description": "Required with `paused`: a future time with a zone (2027-01-04T12:00:00Z), a GitHub issue or pull request (owner/repo#12 or URL, checked for closure or merge), or `permanent` for no reminder."},
-                        "review_at": {"type": "string", "description": "Only for a GitHub wait: when to ask even if it is still open. A future time with a zone, default 24 hours from now. Pausing again sets a new time."},
+                        "review_at": {"type": "string", "description": "Only for a GitHub wait: when to ask even if it is still open. A future time with a zone, default 12 hours from now. Pausing again sets a new time."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. \"\" lets any copy run it."}
                     }
                 }),

@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 
 pub(super) const PREFIX: &str = "habit-pause-";
 const END_HELP: &str = "set `pause_until` to a time with a zone (2027-01-04T12:00:00Z), owner/repo#12, a GitHub issue or pull request URL, or `permanent` for no reminder";
-// 24 hours: Ouroboros in #4042 on 2026-12-27, a mistaken issue must not leave a habit off indefinitely; a guess.
-const DEFAULT_REVIEW_MS: u64 = 24 * 60 * 60_000;
+// 12 hours: Ouroboros in #4042 on 2026-12-27, ask before the reported 13-hour delay; derived from the incident.
+const DEFAULT_REVIEW_MS: u64 = 12 * 60 * 60_000;
 
 enum End {
     Permanent,
@@ -163,7 +163,7 @@ pub(super) fn retire_if_stale(
                     " Only if it is safe to resume, use `tune_habit` with status `active`.",
                 );
             }
-            prompt.push_str(" To keep it paused, use `tune_habit` with status `paused`, `pause_reason` and a new `pause_until`. For a GitHub wait, set a new `review_at` or take the 24-hour default. Use `permanent` for no reminder.");
+            prompt.push_str(" To keep it paused, use `tune_habit` with status `paused`, `pause_reason` and a new `pause_until`. For a GitHub wait, set a new `review_at` or take the 12-hour default. Use `permanent` for no reminder.");
         }
         return Ok(false);
     }
