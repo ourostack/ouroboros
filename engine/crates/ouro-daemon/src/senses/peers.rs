@@ -23,6 +23,7 @@
 
 use crate::Daemon;
 use crate::senses::events::{TAILNET, append, remember, remembered};
+use ouro_arc::{PeerDoctorWake, PeerWarning};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -33,8 +34,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod warnings;
-pub use warnings::{FleetReads, heard_warnings, warning_id};
-pub(crate) use warnings::{already_heard, completed_warnings, fleet_finished, remember_warnings};
+pub use warnings::{FleetReads, heard_warnings, include_local, warning_id};
+pub(crate) use warnings::{
+    already_heard, completed_warnings, fleet_finished, remember_warnings, wake_finished,
+};
 
 /// How often each peer is asked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -109,7 +112,8 @@ pub struct Doctor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Notice {
     id: String,
-    at_ms: u64,
+    /// Another copy's note is evidence only while this copy can read it.
+    local_ms: Option<u64>,
     /// A notice from before the last green read belongs to a different streak.
     after_ms: Option<u64>,
 }
@@ -203,7 +207,10 @@ pub fn say_again(at: u64, now_ms: u64) -> bool {
 /// The lines in `lines` that turned red since `seen`, which then holds those red now. Once
 /// [`SAY_AGAIN`] has passed, those that don't need a person.
 pub fn turned_red(seen: &mut Doctor, lines: &[Value], now_ms: u64) -> Vec<String> {
-    red_notices(seen, lines, now_ms, "", &BTreeMap::new()).0
+    red_notices(seen, lines, now_ms, "", &BTreeMap::new())
+        .into_iter()
+        .map(|line| line.text)
+        .collect()
 }
 
 fn red_notices(
@@ -212,7 +219,7 @@ fn red_notices(
     now_ms: u64,
     agent: &str,
     heard: &BTreeMap<String, u64>,
-) -> (Vec<String>, Vec<String>) {
+) -> Vec<PeerWarning> {
     let mut fresh = Vec::new();
     let mut red = BTreeSet::new();
     let mut sent: BTreeMap<String, (usize, bool)> = BTreeMap::new();
@@ -234,7 +241,11 @@ fn red_notices(
         } else {
             seen.read_ms
         };
-        let local = was.then(|| previous.map_or(seen.said_ms.unwrap_or(now_ms), |n| n.at_ms));
+        let local = if was {
+            previous.map_or_else(|| Some(seen.said_ms.unwrap_or(now_ms)), |n| n.local_ms)
+        } else {
+            None
+        };
         let other = heard.get(&id).copied().filter(|at| Some(*at) > after_ms);
         let at = local.max(other);
         let human = needs_person(text("actor"));
@@ -244,7 +255,11 @@ fn red_notices(
                 format!(" Fix{actor}: {fix}")
             });
             let still = if at.is_some() { "still red, " } else { "" };
-            let notice = format!("- {area}: {still}{says}.{fix}");
+            let notice = PeerWarning {
+                id: id.clone(),
+                after_ms,
+                text: format!("- {area}: {still}{says}.{fix}"),
+            };
             match sent.get_mut(&key) {
                 None => {
                     sent.insert(key.clone(), (fresh.len(), human));
@@ -257,12 +272,12 @@ fn red_notices(
                 _ => {}
             }
         }
-        if red.insert(key.clone()) && (!was || previous.is_none() || other > local) {
+        if red.insert(key.clone()) && (!was || previous.is_none()) {
             seen.notices.insert(
                 key,
                 Notice {
                     id,
-                    at_ms: at.unwrap_or(now_ms),
+                    local_ms: local,
                     after_ms,
                 },
             );
@@ -274,14 +289,13 @@ fn red_notices(
         red.extend(seen.red.iter().filter(|k| k.starts_with(&area)).cloned());
     }
     seen.notices.retain(|k, _| red.contains(k));
-    let keys: Vec<_> = sent.into_keys().collect();
-    for key in &keys {
+    for key in sent.keys() {
         if let Some(notice) = seen.notices.get_mut(key) {
-            notice.at_ms = now_ms;
+            notice.local_ms = Some(now_ms);
         }
     }
     seen.red = red;
-    (fresh, keys)
+    fresh
 }
 
 /// A machine's own name from a hostname or URL host: a tailnet or LAN name is shortened, an
@@ -483,13 +497,20 @@ pub fn check(
                 let read = doctor(&host, agent);
                 seen.doctor.error = read.as_ref().err().map(|e| daemon.redactor().redact(e));
                 if let Ok(lines) = read {
-                    let heard = heard_warnings(root, daemon.clock().now_ms());
-                    let (fresh, keys) =
-                        red_notices(&mut seen.doctor, &lines, now_ms, agent, &heard);
+                    let heard = warnings::known_warnings(daemon);
+                    let mut fresh = red_notices(&mut seen.doctor, &lines, now_ms, agent, &heard);
                     seen.doctor.read_ms = Some(now_ms);
                     if !fresh.is_empty() {
                         let title = format!("{} on {host} has a red doctor line", peer.name);
-                        let prompt = red_prompt(&peer.name, &host, agent, &fresh);
+                        for line in &mut fresh {
+                            line.text = daemon.redactor().redact(&line.text);
+                        }
+                        let wake = PeerDoctorWake {
+                            name: daemon.redactor().redact(&peer.name),
+                            host: daemon.redactor().redact(&host),
+                            agent: daemon.redactor().redact(agent),
+                            lines: fresh,
+                        };
                         let id = format!(
                             "{}{now_ms}-{}",
                             warnings::WAKE_PREFIX,
@@ -499,15 +520,11 @@ pub fn check(
                         let mut task = store.wake_task(
                             id,
                             title,
-                            daemon.redactor().redact(&prompt),
+                            red_prompt(&wake),
                             ouro_core::Trust::Family.as_str(),
                             now_ms,
                         );
-                        for key in keys {
-                            let notice = &seen.doctor.notices[&key];
-                            task.peer_warnings
-                                .insert(notice.id.clone(), notice.after_ms);
-                        }
+                        task.peer_warnings = Some(wake);
                         store
                             .create_scheduled_task(&task)
                             .map_err(std::io::Error::other)?;
@@ -542,14 +559,24 @@ pub fn check(
 }
 
 /// What the agent is told when lines of a peer's doctor turned red.
-fn red_prompt(name: &str, host: &str, agent: &str, fresh: &[String]) -> String {
+fn red_prompt(wake: &PeerDoctorWake) -> String {
+    let PeerDoctorWake {
+        name,
+        host,
+        agent,
+        lines,
+    } = wake;
     format!(
         "{name}'s own doctor on {host} has {} line(s) that turned red:\n{}\n{name} may not have \
          noticed. Ask it whether it is on this, and help where you can. Reminders after {} \
          hours skip fixes that need a person. Now: \
          `ssh {host} '~/.local/bin/ouro-v2 doctor --bundle ~/AgentBundles/{agent}.ouro'`.",
-        fresh.len(),
-        fresh.join("\n"),
+        lines.len(),
+        lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
         SAY_AGAIN.as_secs() / 3600,
     )
 }
@@ -739,7 +766,12 @@ mod tests {
         let first = turned_red(&mut seen, &lines, 0);
         assert_eq!(first.len(), 2);
         assert!(first[0].contains("login unverified"));
-        let prompt = red_prompt("Peer", "box", "peer", &first);
+        let prompt = red_prompt(&PeerDoctorWake {
+            name: "Peer".into(),
+            host: "box".into(),
+            agent: "peer".into(),
+            lines: red_notices(&mut Doctor::default(), &lines, 0, "peer", &BTreeMap::new()),
+        });
         assert!(prompt.contains("need a person"), "{prompt}");
 
         let mut saved = serde_json::to_value(&seen)?;
@@ -783,12 +815,12 @@ mod tests {
         let heard = BTreeMap::from([(warning_id("Other", "mail: no reply for"), 0)]);
         let mut seen = Doctor::default();
         let due = SAY_AGAIN.as_millis() as u64;
-        let (first, _) = red_notices(&mut seen, &lines, due - 1, "other", &heard);
+        let first = red_notices(&mut seen, &lines, due - 1, "other", &heard);
         assert!(first.is_empty());
-        let (again, _) = red_notices(&mut seen, &lines, due, "other", &heard);
-        assert_eq!(again, ["- mail: still red, no reply for 2 h."]);
-        let (different, _) = red_notices(&mut seen, &lines, due, "another", &heard);
-        assert_eq!(different, ["- mail: no reply for 2 h."]);
+        let again = red_notices(&mut seen, &lines, due, "other", &heard);
+        assert_eq!(again[0].text, "- mail: still red, no reply for 2 h.");
+        let different = red_notices(&mut seen, &lines, due, "another", &heard);
+        assert_eq!(different[0].text, "- mail: no reply for 2 h.");
     }
 
     #[test]

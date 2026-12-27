@@ -685,6 +685,69 @@ fn peer_warning_queued_while_the_fleet_turn_runs_is_checked_again_before_it_star
 }
 
 #[test]
+fn peer_warning_seen_only_in_a_note_is_not_a_local_delivery_during_an_outage() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    a.daemon
+        .run_turn(&fleet_warning(&a, T0), &SyntheticModel)
+        .unwrap();
+    a.copies.beat();
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    check_peer(&b, &["mail"]);
+    assert!(b.store.list_scheduled_tasks().unwrap().is_empty());
+    w.clock.advance(30 * MINUTE);
+    check_peer(&b, &["mail"]);
+    assert_eq!(b.store.list_scheduled_tasks().unwrap().len(), 1);
+}
+
+#[test]
+fn peer_warning_already_covered_is_left_out_of_a_mixed_wake() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let req = fleet_warning(&a, T0);
+    check_peer(&b, &["sync", "mail"]);
+    a.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    w.pass(4 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "sync: down for 3 h"), 1);
+    assert_eq!(total(&[&a, &b], "mail: down for 3 h"), 0);
+    assert_eq!(total(&[&a, &b], "has 1 line(s) that turned red"), 1);
+}
+
+#[test]
+fn peer_warning_replay_of_a_closed_attempt_is_not_proof_of_success() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    check_peer(&a, &["mail"]);
+    let task = a.store.list_scheduled_tasks().unwrap().pop().unwrap();
+    let key = ouro_daemon::heart::copies::task_run(&task.id, T0);
+    let event = ouro_arc::InboundEvent {
+        transport: "scheduler",
+        idempotency_key: &key,
+        payload: &json!({"session":format!("scheduled:{}",task.id)}),
+    };
+    a.store.record_inbound(&event, T0).unwrap();
+    a.store.begin_turn(&key, 3, T0).unwrap();
+    a.store.complete_turn(&key).unwrap();
+    b.copies.beat();
+    w.pass(3 * MINUTE, &[&a]);
+    assert!(
+        !a.store
+            .get_scheduled_task(&task.id)
+            .unwrap()
+            .unwrap()
+            .body
+            .enabled
+    );
+    w.clock.advance(SECOND);
+    a.copies.beat();
+    b.copies.beat();
+    assert!(b.copies.others().iter().any(|other| other.quiet_ms == 0));
+    check_peer(&b, &["mail"]);
+    assert_eq!(b.store.list_scheduled_tasks().unwrap().len(), 1);
+}
+
+#[test]
 fn peer_warning_on_a_taken_over_task_needs_no_state_from_the_original_watch() {
     for finished_here in [true, false] {
         let w = World::new();

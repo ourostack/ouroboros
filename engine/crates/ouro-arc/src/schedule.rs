@@ -15,7 +15,6 @@ use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 const MS_PER_SECOND: u64 = 1_000;
 const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
@@ -916,6 +915,23 @@ pub fn extract_habit_last_run_ms(body: &Value) -> Option<u64> {
     None
 }
 
+/// A peer warning can finish elsewhere between scheduling and delivery. Keep its
+/// redacted lines separate so the scheduler can send just those still owed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerDoctorWake {
+    pub name: String,
+    pub host: String,
+    pub agent: String,
+    pub lines: Vec<PeerWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWarning {
+    pub id: String,
+    pub after_ms: Option<u64>,
+    pub text: String,
+}
+
 /// Persistent scheduled task stored in `ouro.db`'s `scheduled_tasks` table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledTask {
@@ -950,8 +966,8 @@ pub struct ScheduledTask {
     pub machine_id: Option<String>,
     /// For a peer doctor wake, each warning's ID and the last time it was known clear.
     /// These travel with the task so a copy taking it over can check it before running.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub peer_warnings: BTreeMap<String, Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_warnings: Option<PeerDoctorWake>,
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
@@ -1098,7 +1114,7 @@ impl ArcStore {
             created_at_ms: Some(now_ms),
             trust: Some(trust.into()),
             machine_id: self.machine(),
-            peer_warnings: BTreeMap::new(),
+            peer_warnings: None,
         }
     }
 

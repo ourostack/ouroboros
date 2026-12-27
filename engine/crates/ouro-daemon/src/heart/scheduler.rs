@@ -985,7 +985,7 @@ impl BackgroundScheduler {
                 }
             }
             let claim_token = format!("sched-{now_ms}-{}", random_hex(&OsRng, 4));
-            let claimed = match arc.claim_due_scheduled_task(
+            let mut claimed = match arc.claim_due_scheduled_task(
                 now_ms,
                 &claim_token,
                 false,
@@ -1014,11 +1014,7 @@ impl BackgroundScheduler {
             };
             if given_up.contains(&run_key)
                 || copies.is_some_and(|c| c.ran(&run_key))
-                || crate::senses::peers::already_heard(&self.daemon, arc, &claimed.task)
-                    .unwrap_or_else(|error| {
-                        report.errors.push(error.to_string());
-                        false
-                    })
+                || crate::senses::peers::already_heard(&self.daemon, &mut claimed.task)
             {
                 let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
                 report.errors.extend(done.err().map(|e| e.to_string()));
@@ -1168,6 +1164,11 @@ impl BackgroundScheduler {
                     .and_then(|a| a.get("tool"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                if r.status == "completed"
+                    && let Err(error) = crate::senses::peers::wake_finished(arc, &claimed.task)
+                {
+                    report.errors.push(error.to_string());
+                }
                 // The daemon stopped after the turn finished and before the task was settled.
                 let status = match r.status.as_str() {
                     "duplicate" => "completed".into(),

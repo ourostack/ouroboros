@@ -6044,8 +6044,18 @@ impl Daemon {
                 if req.session == "mcp:local:doctor"
                     && r.status == "completed"
                     && key.starts_with("doctor:")
+                    && let Err(error) =
+                        senses::peers::fleet_finished(self.bundle().root(), arc, &key)
                 {
-                    senses::peers::fleet_finished(arc, &key, self.clock.now_ms())?;
+                    self.sink.emit(
+                        TelemetryEvent::new(
+                            "daemon",
+                            "peer_warnings_unrecorded",
+                            Level::Warn,
+                            self.clock.now_ms(),
+                        )
+                        .attr("error", error.to_string()),
+                    );
                 }
                 self.after_turn();
                 Ok(r)

@@ -122,7 +122,7 @@ struct Note {
     turns: Vec<RecentTurn>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
-    /// The last completed turn for each line still red on a peer's doctor.
+    /// When this copy last warned about each peer doctor line in the note window.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     peer_warnings: BTreeMap<String, u64>,
     #[serde(default)]
@@ -922,21 +922,19 @@ impl Copies {
                 turn.limit_ms = u64::try_from(progress.limit.as_millis()).unwrap_or(u64::MAX);
             }
         }
+        let peer_warnings = peers::completed_warnings(store, since).unwrap_or_else(|error| {
+            self.log.emit(
+                TelemetryEvent::new("copies", "peer_warnings_unread", Level::Warn, now)
+                    .attr("error", error.to_string()),
+            );
+            BTreeMap::new()
+        });
         let mut receipts = store.list_habit_receipts(None).map_err(err)?;
-        let mut tasks = store.list_scheduled_tasks().map_err(err)?;
-        let peer_warnings =
-            peers::completed_warnings(&self.place.bundle, store, &receipts, &tasks, since)
-                .unwrap_or_else(|error| {
-                    self.log.emit(
-                        TelemetryEvent::new("copies", "peer_warnings_unread", Level::Warn, now)
-                            .attr("error", error.to_string()),
-                    );
-                    BTreeMap::new()
-                });
         receipts.retain(|r| r.kind == "habit" && r.ran_at_ms >= since);
         for r in &mut receipts {
             r.summary.clear();
         }
+        let mut tasks = store.list_scheduled_tasks().map_err(err)?;
         let watches = monitors::kept_here(store, &tasks);
         let watching = monitors::watched(store, &self.place.bundle, &tasks);
         // A monitor watches a job on its own machine.

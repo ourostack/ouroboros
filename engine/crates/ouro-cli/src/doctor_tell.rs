@@ -328,13 +328,23 @@ pub(crate) fn tell(
         peers::warning_id(&m.agent, &problem)
     };
     let mut reads = peers::FleetReads::load(&own);
-    let heard = peers::heard_warnings(&own, now_ms());
-    fresh.retain(|(_, m, l)| {
+    let mut heard = peers::heard_warnings(&own, now_ms());
+    let mut local_read = true;
+    if fresh.iter().any(|(_, m, l)| peer(m, l)) {
+        let db = ouro_arc::bundle_db_path(&own);
+        local_read = ouro_arc::ArcStore::open_for_status(&db)
+            .and_then(|store| match store {
+                Some(store) => peers::include_local(&mut heard, &store, now_ms()),
+                None => Ok(()),
+            })
+            .is_ok();
+    }
+    fresh.retain(|(k, m, l)| {
         if !peer(m, l) {
             return true;
         }
         let id = warning(m, l);
-        let clear = reads.last_clear(&m.agent, &id);
+        let clear = reads.last_clear(&m.agent, k);
         heard
             .get(&id)
             .is_none_or(|&at| Some(at) <= clear || reminder_due(l, at, now))
@@ -382,9 +392,9 @@ pub(crate) fn tell(
         let mut agents = Vec::new();
         for (m, lines) in read {
             agents.push(m.agent.as_str());
-            if m.agent != target && !lines.iter().any(|l| l.unread) {
-                let red = lines.iter().filter(|l| !l.ok).map(|l| warning(m, l));
-                reads.observe(&m.agent, run.read_ms, red);
+            if m.agent != target {
+                let red = lines.iter().filter(|l| !l.ok).map(|l| key(&m.agent, l));
+                reads.observe(&m.agent, run.read_ms, red, |k| unread(k, results));
             }
         }
         agents.is_empty()
@@ -396,7 +406,7 @@ pub(crate) fn tell(
             "cleared": cleared.len(), "told_meanwhile": true});
     }
     if fresh.is_empty() && cleared.is_empty() && starting.is_empty() && repaired.is_empty() {
-        let recorded = record(&told, &at, &probed) && heard();
+        let recorded = record(&told, &at, &probed) && heard() && local_read;
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0,
             "recorded": recorded});
     }
@@ -433,7 +443,7 @@ pub(crate) fn tell(
         return json!({"agent": target, "sent": false, "error": error,
             "new_red": fresh.len(), "cleared": cleared.len(), "starting": waiting});
     }
-    let recorded = recorded && heard();
+    let recorded = recorded && heard() && local_read;
     json!({"agent": target, "sent": true, "new_red": fresh.len(), "cleared": cleared.len(),
         "starting": waiting, "recorded": recorded})
 }
@@ -920,9 +930,15 @@ mod tests {
             peer.clone(),
             vec![line("lanes", true, "ok"), line("mail", false, "down")],
         )];
+        let mut unrelated = line("messages", true, "could not check");
+        unrelated.unread = true;
         let green = vec![(
             peer,
-            vec![line("lanes", true, "ok"), line("mail", true, "up")],
+            vec![
+                line("lanes", true, "ok"),
+                line("mail", true, "up"),
+                unrelated,
+            ],
         )];
         let events = member("slugger")
             .local_root(Some(runs.home.path()))
@@ -938,6 +954,26 @@ mod tests {
         assert_eq!(runs.run(None, &green, &green)["sent"], false);
         assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
         assert!(runs.sent.borrow()[0].contains("other mail: down"));
+    }
+
+    #[test]
+    fn the_fleet_reads_a_warning_the_local_scheduler_finished() {
+        let runs = runs();
+        let root = member("slugger").local_root(Some(runs.home.path()));
+        let store = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        let now = now_ms();
+        let id = peers::warning_id("other", "mail: down");
+        store
+            .put_record("peer_doctor_warnings", &id, &json!(now))
+            .unwrap();
+        let red = vec![(
+            Member {
+                ssh: Some("box".into()),
+                ..member("other")
+            },
+            vec![line("lanes", true, "ok"), line("mail", false, "down")],
+        )];
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
     }
 
     #[test]
