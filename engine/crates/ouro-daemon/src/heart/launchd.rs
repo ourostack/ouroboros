@@ -2,8 +2,7 @@
 //!
 //! A reload is always `bootout` then `bootstrap`, which reads the plist and the program afresh.
 //! `kickstart -k` keeps what launchd first loaded, and on a binary replaced since then it can
-//! leave the job refusing to start. Only a single-sense repair keeps the loaded definition:
-//! a failed start must not remove the job that the next attempt needs.
+//! leave the job refusing to start.
 //!
 //! A daemon cannot reload the job it runs in, because the `bootout` ends it first. So
 //! [`submit_restart`] hands the reload to a launchd job of its own. The daemon submits it
@@ -16,7 +15,7 @@ use std::time::Duration;
 
 mod sense;
 pub(crate) use sense::recover_silent;
-pub use sense::{SenseRestart, restart_sense};
+pub use sense::restart_sense;
 
 /// Tries at each launchd step: a `bootstrap` right after a `bootout` often fails once.
 pub const TRIES: u32 = 30;
@@ -42,28 +41,11 @@ pub fn restart_command(bundle: &Path) -> String {
 /// `ProgramArguments` from a plist converted to JSON (`plutil -convert json`).
 pub fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
     let value: Value = serde_json::from_str(json_text).ok()?;
-    program_arguments(&value)
-}
-
-fn program_arguments(value: &Value) -> Option<Vec<String>> {
     value["ProgramArguments"]
         .as_array()?
         .iter()
         .map(|v| v.as_str().map(str::to_string))
         .collect()
-}
-
-/// The program arguments in `launchctl print` output.
-pub fn printed_arguments(print: &str) -> Option<Vec<String>> {
-    let mut lines = print.lines().skip_while(|l| l.trim() != "arguments = {");
-    lines.next()?;
-    Some(
-        lines
-            .take_while(|l| l.trim() != "}")
-            .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
-            .collect(),
-    )
 }
 
 /// Whether `args` run `ouro-v2` for the bundle at `bundle`.
@@ -163,7 +145,11 @@ impl Service {
 
     /// Whether launchd would load this job again once it is booted out.
     pub fn loadable(&self, run: Runner<'_>) -> Result<(), String> {
-        if self.disabled(run)? {
+        check_gui(run, &self.domain).map_err(|e| format!("can't load {}: {e}", self.label))?;
+        let disabled = run("launchctl", &["print-disabled", &self.domain])?;
+        let named = format!("\"{}\" => ", self.label);
+        let state = disabled.lines().find_map(|l| l.trim().strip_prefix(&named));
+        if matches!(state, Some("disabled" | "true")) {
             return Err(format!(
                 "{} is disabled, so launchd would not load it again; `launchctl enable {}` allows it",
                 self.label,
@@ -171,14 +157,6 @@ impl Service {
             ));
         }
         Ok(())
-    }
-
-    fn disabled(&self, run: Runner<'_>) -> Result<bool, String> {
-        check_gui(run, &self.domain).map_err(|e| format!("can't load {}: {e}", self.label))?;
-        let disabled = run("launchctl", &["print-disabled", &self.domain])?;
-        let named = format!("\"{}\" => ", self.label);
-        let state = disabled.lines().find_map(|l| l.trim().strip_prefix(&named));
-        Ok(matches!(state, Some("disabled" | "true")))
     }
 
     /// Boots the job out, waits until launchd has let it go, and loads its plist again. One that
@@ -228,21 +206,29 @@ impl Service {
 /// The loaded LaunchAgents that run a `sense-<id>` for the bundle at `bundle`, by id: the program
 /// is `sense-<id>` and its `--sense-socket` is the bundle's.
 pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
-    sense_jobs(run, agents_dir, bundle, |d| d.unique && d.job.loaded(run))
+    let all = defined_senses(run, agents_dir, bundle).into_iter();
+    all.filter(|(_, service)| service.loaded(run)).collect()
 }
 
-/// Setup must see even an ambiguous definition, or it might install a competing listener.
+/// [`senses`], loaded or not.
 pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
-    sense_jobs(run, agents_dir, bundle, |_| true)
-}
-
-fn sense_jobs(
-    run: Runner<'_>,
-    agents_dir: &Path,
-    bundle: &Path,
-    include: impl Fn(&SenseDefinition) -> bool,
-) -> Vec<(String, Service)> {
-    let socket = crate::default_sense_socket_path(bundle);
+    let socket = bundle.join("state/sense.sock");
+    let sense = |plist: PathBuf| {
+        let args = ["-convert", "json", "-o", "-", &plist.to_string_lossy()];
+        let text = run("plutil", &args).ok()?;
+        let args = plist_arguments(&text)?;
+        let id = Path::new(args.first()?)
+            .file_name()?
+            .to_str()?
+            .strip_prefix("sense-")?;
+        args.windows(2)
+            .find(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)?;
+        let label = serde_json::from_str::<Value>(&text).ok()?["Label"]
+            .as_str()?
+            .to_string();
+        let service = Service::new(run, &label, plist).ok()?;
+        Some((id.to_string(), service))
+    };
     let files = std::fs::read_dir(agents_dir)
         .into_iter()
         .flatten()
@@ -251,62 +237,8 @@ fn sense_jobs(
         .map(|file| file.path())
         // A `.plist.bak` beside the real one holds the same label.
         .filter(|path| path.extension().is_some_and(|e| e == "plist"))
-        .filter_map(|plist| {
-            let definition = sense_definition(run, plist, &socket, None).ok()??;
-            include(&definition).then_some((definition.id, definition.job))
-        })
+        .filter_map(sense)
         .collect()
-}
-
-struct SenseDefinition {
-    id: String,
-    job: Service,
-    unique: bool,
-}
-
-fn sense_definition(
-    run: Runner<'_>,
-    plist: PathBuf,
-    socket: &Path,
-    wanted: Option<&str>,
-) -> Result<Option<SenseDefinition>, String> {
-    let text = run(
-        "plutil",
-        &["-convert", "json", "-o", "-", &plist.to_string_lossy()],
-    )?;
-    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let Some(args) = program_arguments(&value) else {
-        return Ok(None);
-    };
-    let Some(id) = sense_id(&args, socket) else {
-        return Ok(None);
-    };
-    if wanted.is_some_and(|wanted| wanted != id) {
-        return Ok(None);
-    }
-    let label = value["Label"].as_str().ok_or("missing launchd job label")?;
-    Ok(Some(SenseDefinition {
-        id: id.into(),
-        job: Service::new(run, label, plist)?,
-        unique: unique_endpoint(&args),
-    }))
-}
-
-fn sense_id<'a>(args: &'a [String], socket: &Path) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)?;
-    Path::new(args.first()?)
-        .file_name()?
-        .to_str()?
-        .strip_prefix("sense-")
-}
-
-fn unique_endpoint(args: &[String]) -> bool {
-    // A later flag can override the first one. Neither order proves exclusive ownership.
-    let endpoints = args
-        .iter()
-        .filter(|a| *a == "--sense-socket" || *a == "--stdio" || a.starts_with("--sense-socket="));
-    endpoints.count() == 1
 }
 
 /// The daemons running on `bundle`, whoever started them, by pid with their command lines: the
@@ -481,7 +413,7 @@ fn end_restarts_whole(
 ) -> Result<bool, String> {
     let any = end_restarts(run, agent, pause)?;
     if any {
-        for (_, sense) in sense_jobs(run, agents_dir, bundle, |d| d.unique) {
+        for (_, sense) in defined_senses(run, agents_dir, bundle) {
             if !sense.loaded(run) && sense.loadable(run).is_ok() {
                 let _ = sense.load(run, pause, true);
             }
@@ -944,8 +876,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sense = dir.path().join("teams.plist");
         std::fs::write(&sense, "").unwrap();
-        let ambiguous = dir.path().join("telegram.plist");
-        std::fs::write(&ambiguous, "").unwrap();
         let job = "bot.ouro.v2.slugger.restart.100";
         let (restarting, bootstraps) = (std::cell::Cell::new(true), RefCell::new(Vec::new()));
         let run = |program: &str, args: &[&str]| -> Result<String, String> {
@@ -957,13 +887,6 @@ mod tests {
                     "--sense-socket".into(),
                     format!("{BUNDLE}/state/sense.sock"),
                 ],
-                "plutil" if last.ends_with("telegram.plist") => {
-                    assert_eq!(args[0], "-convert", "never edit the ambiguous job");
-                    return Ok(json!({"Label":"ouro.telegram", "ProgramArguments":[
-                        "/bin/sense-telegram", "--sense-socket", format!("{BUNDLE}/state/sense.sock"),
-                        "--sense-socket", "/b/other.ouro/state/sense.sock"
-                    ]}).to_string());
-                }
                 "plutil" if last.ends_with("bot.ouro.v2.slugger.plist") => {
                     UP.map(str::to_string).to_vec()
                 }
@@ -987,12 +910,6 @@ mod tests {
             Ok(json!({"Label": "ouro.teams", "ProgramArguments": words}).to_string())
         };
         let bundle = Path::new(BUNDLE);
-        assert!(
-            defined_senses(&run, dir.path(), bundle)
-                .iter()
-                .any(|(_, job)| job.plist == ambiguous),
-            "setup must still see the competing listener"
-        );
         assert_eq!(
             super::stop(&run, dir.path(), "slugger", bundle, Duration::ZERO),
             Ok(None)

@@ -1230,6 +1230,17 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                 },
             )
         }
+        ("POST", ["v1", "senses", id, "restart"]) => {
+            let answer = state.daemon.start_restarting_sense(&percent_decode(id));
+            HttpResp::json(
+                200,
+                "OK",
+                &match answer {
+                    Ok(()) => json!({"ok": true}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                },
+            )
+        }
         ("POST", ["v1", "senses", id, "send"]) => {
             let sense_id = percent_decode(id);
             let body = match parse_json_body(&req.body) {
@@ -2613,7 +2624,7 @@ impl ControlClient {
     }
 
     /// The sense's live round trip (`verb` "probe", for `doctor --probe`) or its own repair
-    /// ("repair", for `doctor --fix`): `{ok, says}` (`says` null when it has none or repaired nothing) or
+    /// ("repair", for `doctor --fix`), or a "restart" of its process, answered once under way: `{ok, says}` (`says` null when it has none or repaired nothing) or
     /// `{ok: false, error}`.
     pub fn ask_sense(&self, sense_id: &str, verb: &str) -> std::result::Result<Value, String> {
         expect_200(self.post(

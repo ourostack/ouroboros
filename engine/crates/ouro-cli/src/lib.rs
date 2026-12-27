@@ -322,7 +322,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "restart",
         aliases: &[],
-        summary: "Restart the daemon and its senses from disk, resuming running turns, or use --sense to restart just one local sense",
+        summary: "Restart the daemon and its senses on the binaries and settings now on disk, or one sense with --sense; safe to run from inside the agent, whose running turns go on after it",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -332,7 +332,7 @@ const COMMANDS: &[Command] = &[
             AGENT,
             Flag::str_opt(
                 "sense",
-                "Restart only this sense's loaded launchd job, leaving the daemon and other senses running",
+                "Restart only this sense, such as mail, and leave the daemon and the other senses running",
             ),
             Flag::str_opt(
                 "replacing",

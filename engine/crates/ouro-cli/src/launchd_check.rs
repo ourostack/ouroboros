@@ -11,8 +11,6 @@
 // launchd is macOS only; elsewhere the parsing and findings run only under test.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-#[cfg(any(test, target_os = "macos"))]
-use ouro_daemon::heart::launchd::printed_arguments;
 use ouro_daemon::heart::launchd::{self, V1_LABEL, label_for, runs_this_agent};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
@@ -26,6 +24,19 @@ pub(crate) struct Job {
     pub loaded: Option<Vec<String>>,
     /// `ProgramArguments` of the plist on disk; `None` when there is no readable file.
     pub on_disk: Option<Vec<String>>,
+}
+
+/// The program arguments in `launchctl print` output.
+pub(crate) fn printed_arguments(print: &str) -> Option<Vec<String>> {
+    let mut lines = print.lines().skip_while(|l| l.trim() != "arguments = {");
+    lines.next()?;
+    Some(
+        lines
+            .take_while(|l| l.trim() != "}")
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+    )
 }
 
 /// What `launchctl print` calls the way it runs a job, such as `daemon` or `interactive`.
