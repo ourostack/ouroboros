@@ -36,7 +36,7 @@ export function orcaPaneTurn(bundlesRoot: string, env: NodeJS.ProcessEnv = proce
       component: "repertoire",
       event: "repertoire.orca_pane_turn_unreadable",
       message: "could not read the turn kept for this Orca pane; it counts as a friend's at most",
-      meta: { path: file, reason: error instanceof Error ? error.message : String(error) },
+      meta: { path: file, reason: String(error) },
     })
     return "unreadable"
   }
