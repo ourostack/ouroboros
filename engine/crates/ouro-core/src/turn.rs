@@ -6805,7 +6805,12 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
-            if !raw_executor_failed && !is_rest(&member.call) && !is_read(&member.call.name) {
+            // Tools with both reads and writes report the operation they actually performed.
+            let reports_own_action = matches!(
+                member.call.name.as_str(),
+                "rest" | "chat_history" | "web_search" | "fetch_url"
+            );
+            if !raw_executor_failed && !reports_own_action && !is_read(&member.call.name) {
                 deps.cancel.acted();
             }
             settle(deps, cfg, &member.call, out, &member.context, &mut results);

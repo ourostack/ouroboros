@@ -835,6 +835,20 @@ fn each_wake_of_a_monitor_with_a_chat_is_delivered_afresh_not_as_a_late_retry() 
     let prompt = w.model.all().pop().unwrap();
     assert!(prompt.contains("PING 2"), "{prompt}");
     assert!(!prompt.contains("attempt"), "{prompt}");
+    let wakes = w
+        .arc()
+        .query_readonly(
+            "SELECT wake_number, calls, outcome FROM monitor_usage ORDER BY wake_number",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        wakes.rows,
+        [
+            json!({"wake_number":1,"calls":3,"outcome":"rested"}),
+            json!({"wake_number":2,"calls":1,"outcome":"rested"}),
+        ]
+    );
 }
 
 #[test]
@@ -1051,6 +1065,14 @@ fn a_job_that_exits_while_its_turn_runs_is_told_to_that_turn_and_starts_no_other
         return;
     };
     assert_eq!(prompt, None);
+    let wakes = w
+        .arc()
+        .query_readonly(
+            "SELECT habit_id, calls FROM monitor_usage",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(wakes.rows, [json!({"habit_id":id,"calls":1})]);
     for part in [
         id.as_str(),
         "it exited with code 0",

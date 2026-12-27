@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 mod calls;
-pub use calls::{CallReport, ModelCall, ModelCallLog};
+pub use calls::{CallReport, ModelCall, ModelCallLog, Recording};
 
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.

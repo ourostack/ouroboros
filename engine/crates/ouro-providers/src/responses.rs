@@ -115,15 +115,17 @@ pub(crate) fn run(
     let body = build_body_with_limit(request, effort, max_output_tokens_limit)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
+    let call = cancel.dispatch_model(&request.model, None, None);
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
-    Ok(DecodedStream::boxed(
+    let stream = DecodedStream::boxed(
         resp.body,
         ResponsesDecoder {
-            report: cancel.call_report(),
+            report: call.report(),
             ..Default::default()
         },
         cancel.clone(),
-    ))
+    );
+    Ok(call.stream(stream))
 }
 
 pub fn build_body(req: &ModelRequest, effort: Option<&str>) -> Result<Value, ModelError> {
@@ -350,7 +352,7 @@ impl ResponsesDecoder {
         out
     }
 
-    fn usage(u: &Value) -> Option<ouro_core::Usage> {
+    pub(crate) fn usage(u: &Value) -> Option<ouro_core::Usage> {
         // Responses names them `input_tokens*`; a gateway that relays the chat names
         // (`prompt_tokens*`) still gets its cached tokens counted rather than dropped.
         let get = |names: [&str; 2]| {

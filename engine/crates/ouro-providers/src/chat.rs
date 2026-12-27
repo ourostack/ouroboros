@@ -229,15 +229,17 @@ pub(crate) fn run(
     let body = build_body(request, &options)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
+    let call = cancel.dispatch_model(&request.model, None, None);
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
-    Ok(DecodedStream::boxed(
+    let stream = DecodedStream::boxed(
         resp.body,
         ChatDecoder {
-            report: cancel.call_report(),
+            report: call.report(),
             ..Default::default()
         },
         cancel.clone(),
-    ))
+    );
+    Ok(call.stream(stream))
 }
 
 fn image_url_part(handle: &str, mime_type: &str) -> Result<Value, ModelError> {

@@ -2135,12 +2135,49 @@ fn report(key: &str, status: &str, text: &str) -> TurnReport {
 fn lane_sampler(
     bundle: &Bundle,
     lanes: &Arc<Mutex<Option<LaneExecutorRegistry>>>,
+    redactor: Arc<SecretRedactor>,
+    sink: Arc<dyn TelemetrySink>,
 ) -> Arc<dyn ouro_mcp::ClientHandler> {
-    let model = [LaneName::Inner, LaneName::Outward]
-        .into_iter()
-        .find_map(|lane| bundle.agent.lane(lane).model.clone())
-        .unwrap_or_default();
-    Arc::new(sampling::LaneSampler::new(Arc::clone(lanes), model))
+    let lane = if bundle.agent.inner.model.is_some() {
+        LaneName::Inner
+    } else {
+        LaneName::Outward
+    };
+    let selected = bundle.agent.lane(lane);
+    let model = selected.model.clone().unwrap_or_default();
+    let account = selected.provider.clone();
+    let root = bundle.root().to_owned();
+    // An MCP server can ask independently of any conversation. Never charge an arbitrary
+    // active turn for its work or create the store while merely inspecting a bundle.
+    let sampler = sampling::LaneSampler::new(Arc::clone(lanes), model.clone());
+    Arc::new(sampler.with_accounting(move || {
+        let store = ArcStore::open_bundle(&root)
+            .inspect_err(|error| {
+                sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "model_usage_not_saved",
+                        Level::Warn,
+                        SystemClock.now_ms(),
+                    )
+                    .attr("session_id", "mcp:sampling")
+                    .attr("error", error.to_string()),
+                );
+            })
+            .ok()?;
+        Some(Arc::new(TurnCalls {
+            store: Arc::new(store),
+            clock: Arc::new(SystemClock),
+            sink: sink.clone(),
+            redactor: redactor.clone(),
+            session: "mcp:sampling".into(),
+            turn: format!("mcp:sampling:{}", random_hex(&OsRng, 12)),
+            requested_model: model.clone(),
+            account: account.clone(),
+            scheduled: Vec::new(),
+            inline: Mutex::default(),
+        }))
+    }))
 }
 
 impl Daemon {
@@ -2169,7 +2206,12 @@ impl Daemon {
                 Arc::clone(&credentials),
                 Arc::clone(&redactor),
             )
-            .with_sampler(lane_sampler(&bundle, &lanes))
+            .with_sampler(lane_sampler(
+                &bundle,
+                &lanes,
+                redactor.clone(),
+                sink.clone(),
+            ))
             .with_startup_log(Arc::new(EchoSink::stderr(sink.clone(), Level::Info))),
         );
         let sense_host = Arc::new(Mutex::new(None));
@@ -2440,7 +2482,12 @@ impl Daemon {
             Arc::clone(&self.credentials),
             Arc::clone(&self.redactor),
         )
-        .with_sampler(lane_sampler(self.bundle(), &lanes))
+        .with_sampler(lane_sampler(
+            self.bundle(),
+            &lanes,
+            self.redactor(),
+            self.telemetry_sink(),
+        ))
         .with_before_start(self.desk_restorer())
         .without_stderr_files()
     }
@@ -2482,7 +2529,12 @@ impl Daemon {
                 Arc::clone(&self.credentials),
                 Arc::clone(&self.redactor),
             )
-            .with_sampler(lane_sampler(self.bundle(), &self.lanes))
+            .with_sampler(lane_sampler(
+                self.bundle(),
+                &self.lanes,
+                self.redactor(),
+                self.telemetry_sink(),
+            ))
             .with_before_start(self.desk_restorer())
             .with_startup_log(Arc::new(EchoSink::stderr(
                 self.telemetry_sink(),
@@ -6283,8 +6335,8 @@ impl Daemon {
         req: &TurnRequest,
         key: &str,
         model: &str,
-    ) -> Arc<TurnCalls> {
-        Arc::new(TurnCalls {
+    ) -> TurnCalls {
+        TurnCalls {
             store: shared.arc.clone(),
             clock: self.clock(),
             sink: self.telemetry_sink(),
@@ -6293,7 +6345,9 @@ impl Daemon {
             session: req.session.clone(),
             requested_model: model.into(),
             account: self.live_lanes().agent.lane(req.lane).provider.clone(),
-        })
+            scheduled: Vec::new(),
+            inline: Mutex::default(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6342,8 +6396,11 @@ impl Daemon {
                 }
             }
         }
-        let calls = self.turn_calls(shared, req, key, model_name);
-        let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
+        let found = resume::find(&shared.arc, req, key, &mut history)?;
+        let mut calls = self.turn_calls(shared, req, key, model_name);
+        calls.restore(&history);
+        let calls = Arc::new(calls);
+        let cut_off = match found {
             Found::Nothing => None,
             Found::Steps { start, ask } => Some((start, ask)),
             Found::Reply(text) => {
@@ -6433,6 +6490,7 @@ impl Daemon {
                             &hooks,
                             self.subagent_turn_config(req, model_name, &evidence),
                             child_model,
+                            &calls,
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
@@ -6633,7 +6691,7 @@ impl Daemon {
             news.extend(self.news(req, &shared.arc));
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(related.into_iter().flatten());
-            news.extend(own_jobs.news(history));
+            news.extend(own_jobs.news(history, &calls));
             Ok(news)
         };
         let observer = TurnObserver {
@@ -6846,6 +6904,7 @@ impl Daemon {
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
         child_model: Option<Arc<dyn ModelExecutor>>,
+        calls: &Arc<TurnCalls>,
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
@@ -6854,22 +6913,25 @@ impl Daemon {
         let Some(model) = child_model else {
             return base;
         };
-        let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
-            #[cfg(windows)]
-            foreground: self.foreground_scope(&cfg_preview.session_id),
-            model,
-            tools: Arc::clone(&base),
-            policy: self.policy.clone(),
-            hooks: Arc::clone(hooks),
-            redactor: Arc::clone(&self.redactor),
-            clock: Arc::clone(&self.clock),
-            rng: Arc::new(OsRng),
-            telemetry: self.telemetry_sink(),
-            store: Arc::clone(&shared.arc),
-            bundle_root: self.bundle().root().to_path_buf(),
-            base: cfg_preview,
-            max_depth: 2,
-        }));
+        let spawner = Arc::new(
+            DaemonSubagentSpawner::new(DaemonSubagentRuntime {
+                #[cfg(windows)]
+                foreground: self.foreground_scope(&cfg_preview.session_id),
+                model,
+                tools: Arc::clone(&base),
+                policy: self.policy.clone(),
+                hooks: Arc::clone(hooks),
+                redactor: Arc::clone(&self.redactor),
+                clock: Arc::clone(&self.clock),
+                rng: Arc::new(OsRng),
+                telemetry: self.telemetry_sink(),
+                store: Arc::clone(&shared.arc),
+                bundle_root: self.bundle().root().to_path_buf(),
+                base: cfg_preview,
+                max_depth: 2,
+            })
+            .for_turn(calls),
+        );
         with_subagents(base, spawner)
     }
 
@@ -7073,7 +7135,7 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
-        let calls = self.turn_calls(
+        let mut calls = self.turn_calls(
             shared,
             req,
             original_key
@@ -7082,6 +7144,8 @@ impl Daemon {
                 .unwrap_or(&answer.checkpoint_id),
             &model_name,
         );
+        calls.restore(&history);
+        let calls = Arc::new(calls);
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7101,6 +7165,7 @@ impl Daemon {
                     &hooks,
                     self.subagent_turn_config(req, &model_name, &evidence),
                     child_model,
+                    &calls,
                 )),
             ])),
         );
@@ -7216,7 +7281,7 @@ impl Daemon {
         );
         let mut news = |history: &[Message]| {
             let mut news = waiting(history)?;
-            news.extend(own_jobs.news(history));
+            news.extend(own_jobs.news(history, &calls));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(

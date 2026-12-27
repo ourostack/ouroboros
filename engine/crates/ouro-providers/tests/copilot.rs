@@ -601,6 +601,21 @@ fn a_rejected_listing_does_not_trigger_a_completion_token_refresh() {
     assert_eq!(t.request_count(), 2, "one exchange and one listing");
 }
 
+#[derive(Default)]
+struct Attempts(std::sync::Mutex<Vec<ouro_core::ModelCall>>);
+
+impl ouro_core::ModelCallLog for Attempts {
+    fn now_ms(&self) -> u64 {
+        1
+    }
+    fn record(&self, call: ouro_core::ModelCall, ended_ms: Option<u64>) {
+        if ended_ms.is_some() {
+            self.0.lock().unwrap().push(call);
+        }
+    }
+    fn acted(&self) {}
+}
+
 #[test]
 fn github_token_exchange_retries_once_on_401() {
     let t = Arc::new(FakeTransport::new());
@@ -629,8 +644,21 @@ fn github_token_exchange_retries_once_on_401() {
         t.clone(),
         clock,
     );
-    let ev = events(&p, &req("gpt-4.1"));
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let ev = p
+        .complete(&req("gpt-4.1"), &cancel)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
     assert_eq!(text_of(&ev), "via chat");
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "only the rejected and successful completions"
+    );
+    assert_ne!(calls[0].id, calls[1].id);
     assert_eq!(
         t.last_request().unwrap().header("authorization"),
         Some("Bearer tid=fresh")
@@ -1160,11 +1188,23 @@ fn web_search_moves_to_the_next_model_when_one_is_retired() {
         400,
         &json!({"error": {"code": "model_not_supported", "message": "The requested model is not supported"}}),
     ));
-    t.push(FakeResponse::json(
-        200,
-        &search_body("[{\"title\":\"T\",\"url\":\"https://t.example/\",\"snippet\":\"s\"}]"),
-    ));
-    let hits = p.web_search("q", 5).unwrap();
+    let mut answer =
+        search_body("[{\"title\":\"T\",\"url\":\"https://t.example/\",\"snippet\":\"s\"}]");
+    answer["model"] = json!("served");
+    answer["usage"] = json!({"input_tokens":100,"output_tokens":8});
+    t.push(FakeResponse::json(200, &answer));
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let hits = p.web_search_in_turn("q", 5, &cancel, "second").unwrap();
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2].requested_model.as_deref(),
+        Some(calls[0].model.as_str())
+    );
+    assert_eq!(calls[2].account.as_deref(), Some("second"));
+    assert_eq!(calls[2].actual_model.as_deref(), Some("served"));
+    assert_eq!(calls[2].usage.unwrap().input_tokens, 100);
     assert_eq!(hits[0].url, "https://t.example/");
     let models: Vec<String> = t
         .requests()

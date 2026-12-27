@@ -482,13 +482,23 @@ impl<'a> OwnJobs<'a> {
     }
 
     /// The wakes held for this turn that `history` doesn't show yet, to call at each step.
-    pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
+    pub(crate) fn news(
+        &self,
+        history: &[Message],
+        calls: &crate::nerves::model_calls::TurnCalls,
+    ) -> Vec<String> {
         let mut news = Vec::new();
+        let mut wakes = Vec::new();
         for (id, monitor, wake, task) in self.held() {
             let head = wake_head(&id, &monitor);
             match answered(history, &head) {
                 None => {
                     let said = wake_lines(&monitor, &wake, &id);
+                    wakes.push(ouro_arc::ModelWake {
+                        habit_id: id.clone(),
+                        wake_number: monitor.wakes,
+                        wake_ms: wake.at_ms,
+                    });
                     let text = format!("{head}\n{said}{}", task.prompt.trim());
                     news.push(self.redactor.redact(&text));
                 }
@@ -500,6 +510,7 @@ impl<'a> OwnJobs<'a> {
                 Some(_) => {}
             }
         }
+        *calls.inline.lock().unwrap_or_else(PoisonError::into_inner) = wakes;
         news
     }
 

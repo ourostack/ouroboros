@@ -250,6 +250,7 @@ WHERE json_type(payload, '$.sense_id') IS NOT NULL;";
 const MODEL_CALLS: &str = "
 CREATE TABLE IF NOT EXISTS model_calls (
     call_id TEXT NOT NULL PRIMARY KEY,
+    response_key TEXT UNIQUE,
     turn_id TEXT NOT NULL,
     session TEXT NOT NULL,
     habit_id TEXT,
@@ -262,17 +263,36 @@ CREATE TABLE IF NOT EXISTS model_calls (
     cache_write_tokens INTEGER,
     output_tokens INTEGER,
     started_ms INTEGER NOT NULL,
-    ended_ms INTEGER NOT NULL,
+    ended_ms INTEGER,
     outcome TEXT CHECK (outcome IN ('acted','rested'))
 );
 CREATE INDEX IF NOT EXISTS model_calls_turn ON model_calls (turn_id, outcome);
-CREATE INDEX IF NOT EXISTS model_calls_wake ON model_calls (habit_id, started_ms);";
+CREATE INDEX IF NOT EXISTS model_calls_wake ON model_calls (habit_id, started_ms);
+CREATE TABLE IF NOT EXISTS model_turn_actions (turn_id TEXT NOT NULL PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS model_call_wakes (
+    call_id TEXT NOT NULL REFERENCES model_calls(call_id) ON DELETE CASCADE,
+    habit_id TEXT NOT NULL,
+    wake_number INTEGER NOT NULL,
+    wake_ms INTEGER NOT NULL,
+    PRIMARY KEY (habit_id, wake_number, call_id)
+);
+CREATE INDEX IF NOT EXISTS model_call_wakes_by_call ON model_call_wakes(call_id);
+CREATE VIEW IF NOT EXISTS monitor_usage AS
+SELECT w.habit_id, w.wake_number, w.wake_ms, count(*) AS calls,
+       sum(c.input_tokens) AS input_tokens, sum(c.cached_input_tokens) AS cached_input_tokens,
+       sum(c.cache_write_tokens) AS cache_write_tokens, sum(c.output_tokens) AS output_tokens,
+       count(*) - count(c.input_tokens) AS unreported_calls,
+       CASE WHEN max(c.outcome = 'acted') THEN 'acted'
+            WHEN max(c.outcome = 'rested') THEN 'rested' END AS outcome
+FROM model_call_wakes w JOIN model_calls c USING (call_id)
+GROUP BY w.habit_id, w.wake_number, w.wake_ms;";
 
 /// Whether the database has what came without a new schema version.
-fn has_unversioned(conn: &Connection) -> Result<bool> {
+pub(crate) fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
+         AND EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'view' AND name = 'monitor_usage') \
          AND 4 = (SELECT count(*) FROM sqlite_master WHERE type = 'index' \
                   AND name IN ('inbound_chat', 'inbound_activity', 'model_calls_turn', 'model_calls_wake'))",
         [],

@@ -494,13 +494,11 @@ fn arc_query_counts_each_monitor_wake_once_and_keeps_a_write_before_no_reply() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
     let (d, clock) = daemon(&root);
-    let d = d
-        .with_extra_tools(Arc::new(Update))
-        .with_extra_tools(Arc::new(ReportTool { len: 200 }));
+    let d = d.with_extra_tools(Arc::new(Update));
     let model = Scripted::new(|n, _| match n {
         0 => tool_call("write", "update_flag", usage(12, 3, 8, 2)),
         1 => reply("NO_REPLY", usage(14, 1, 10, 0)),
-        2 => tool_call("read", "fetch_report", usage(5, 1, 0, 0)),
+        2 => tool_call("read", "chat_history", usage(5, 1, 0, 0)),
         _ => reply("NO_REPLY", usage(7, 2, 4, 0)),
     });
     let wake = |key| {

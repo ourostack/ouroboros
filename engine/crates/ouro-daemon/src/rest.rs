@@ -403,14 +403,20 @@ impl Rest {
     }
 
     /// Ends the call after `last_words`. An error leaves the line open, or in doubt.
-    fn hang_up(&self, last_words: &str) -> Result<&'static str, String> {
+    fn hang_up(&self, last_words: &str, cancel: &CancelToken) -> Result<&'static str, String> {
         let (Some(call), Some(host)) = (&self.call, &self.host) else {
             return Err("You're not on a phone call, so there's nothing to hang up.".into());
         };
         let words = self.redactor.redact(last_words.trim());
         match host.end_call(&call.sense, &call.conversation_id, &words, "agent hung up") {
-            Ok(true) if words.is_empty() => Ok("; you hung up"),
-            Ok(true) => Ok("; they heard your last words, then you hung up"),
+            Ok(true) => {
+                cancel.acted();
+                Ok(if words.is_empty() {
+                    "; you hung up"
+                } else {
+                    "; they heard your last words, then you hung up"
+                })
+            }
             Ok(false) => Ok("; they had already hung up"),
             Err(e) => Err(format!(
                 "{e}. To hear them, rest without hang_up. To try again, give hang_up your last words, or leave it empty to say nothing more."
@@ -517,11 +523,8 @@ impl ToolExecutor for Rest {
             let Some(last_words) = value.as_str() else {
                 return ToolOutcome::error("Give hang_up your last words, or an empty string.");
             };
-            match self.hang_up(last_words) {
-                Ok(how) => {
-                    cancel.acted();
-                    result.push_str(how);
-                }
+            match self.hang_up(last_words, cancel) {
+                Ok(how) => result.push_str(how),
                 Err(e) => return ToolOutcome::error(e),
             }
         }

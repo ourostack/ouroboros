@@ -170,6 +170,13 @@ impl<P> SignedIn<P> {
         self.ask_with_sign_in(|held| ask(&held.with))
     }
 
+    pub(crate) fn ask_named<T>(
+        &self,
+        ask: impl Fn(&P, &str) -> std::result::Result<T, ModelError>,
+    ) -> std::result::Result<T, ModelError> {
+        self.ask_with_sign_in(|held| ask(&held.with, &held.name))
+    }
+
     fn ask_with_sign_in<T>(
         &self,
         ask: impl Fn(&Held<P>) -> std::result::Result<T, ModelError>,
@@ -338,8 +345,6 @@ impl ModelExecutor for SignedIn<Box<dyn ModelExecutor>> {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
-        self.ask_with_sign_in(|held| {
-            cancel.call_model(held.with.as_ref(), request, Some(&held.name))
-        })
+        self.ask_named(|model, account| model.complete(request, &cancel.for_provider(account)))
     }
 }

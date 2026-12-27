@@ -1999,6 +1999,8 @@ impl HabitRunner for LiveHabitRunner {
             session: session.clone(),
             requested_model: model_name.clone(),
             account: lane_cfg.provider.clone(),
+            scheduled: Vec::new(),
+            inline: Mutex::default(),
         });
         let cancel = CancelToken::new().with_model_calls(calls.clone());
         let model = SessionMediaExecutor::new(
@@ -2073,7 +2075,7 @@ impl HabitRunner for LiveHabitRunner {
         let mut news = |history: &[Message]| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
-            news.extend(own_jobs.news(history));
+            news.extend(own_jobs.news(history, &calls));
             Ok(news)
         };
         let observer = TurnObserver {
@@ -2085,7 +2087,10 @@ impl HabitRunner for LiveHabitRunner {
             &deps,
             &cfg,
             &mut history,
-            ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
+            crate::resume::mark(
+                ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
+                &calls.turn,
+            ),
             observer,
         );
         calls.finish(&outcome);

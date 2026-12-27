@@ -660,6 +660,16 @@ fn rest_after_a_reused_call_id_keeps_only_the_actual_send_receipt() {
         .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
         .unwrap();
     let result = rest_after(&w, "time", &req.message, vec![]);
+    let calls = w
+        .daemon
+        .arc_store()
+        .unwrap()
+        .query_readonly(
+            "SELECT outcome FROM model_calls WHERE turn_id = 'time'",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(calls.rows, [json!({"outcome":"acted"})]);
     assert!(
         result.contains("If it answered") && !result.contains("unconfirmed"),
         "{result}"

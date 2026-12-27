@@ -589,15 +589,25 @@ impl ToolExecutor for SubagentTools {
                 .ok_or_else(|| ToolOutcome::error("`id` (string) is required"))
         };
         match call.name.as_str() {
-            "subagent_spawn" => self.spawn(&call.input, ctx),
+            "subagent_spawn" => {
+                let out = self.spawn(&call.input, ctx);
+                if !out.is_error {
+                    cancel.acted();
+                }
+                out
+            }
             "subagent_wait" => match handle() {
                 Ok(h) => self.wait(&h, &call.input, cancel),
                 Err(e) => e,
             },
             "subagent_cancel" => match handle() {
-                Ok(h) => ToolOutcome::ok(
-                    json!({ "id": h.id, "cancelled": self.spawner.cancel(&h) }).to_string(),
-                ),
+                Ok(h) => {
+                    let cancelled = self.spawner.cancel(&h);
+                    if cancelled {
+                        cancel.acted();
+                    }
+                    ToolOutcome::ok(json!({ "id": h.id, "cancelled": cancelled }).to_string())
+                }
                 Err(e) => e,
             },
             _ => self.inner.execute_cancellable(call, ctx, cancel),

@@ -7,24 +7,28 @@ use super::{
 };
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[derive(Clone)]
 pub struct ModelCall {
     pub started_ms: u64,
+    pub requested_model: Option<String>,
     pub model: String,
     pub account: Option<String>,
-    /// Provider response id, or a local id when the provider did not supply one.
+    /// Local attempt id, available before the first byte of a reply.
     pub id: String,
+    pub response_id: Option<String>,
     pub actual_model: Option<String>,
     pub usage: Option<Usage>,
 }
 
 pub trait ModelCallLog: Send + Sync {
     fn now_ms(&self) -> u64;
-    fn record(&self, call: ModelCall);
+    fn record(&self, call: ModelCall, ended_ms: Option<u64>);
     fn acted(&self);
 }
 
 struct Scope {
     log: Arc<dyn ModelCallLog>,
+    account: Option<String>,
     pending: Mutex<Option<ModelCall>>,
 }
 
@@ -43,42 +47,70 @@ impl CallReport {
         let Some(scope) = &self.0 else { return };
         let mut pending = scope.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(call) = pending.as_mut() else { return };
-        if call.id.is_empty()
+        let mut changed = false;
+        if call.response_id.is_none()
             && let Some(id) = id.filter(|s| !s.trim().is_empty())
         {
-            call.id = id.into();
+            call.response_id = Some(id.into());
+            changed = true;
         }
         if let Some(model) = model.filter(|s| !s.trim().is_empty())
             && call.actual_model.as_deref() != Some(model)
         {
             call.actual_model = Some(model.into());
+            changed = true;
         }
-        if usage.is_some() {
+        if usage.is_some() && call.usage != usage {
             call.usage = usage;
+            changed = true;
+        }
+        if changed {
+            scope.log.record(call.clone(), None);
         }
     }
 }
 
 /// Owned by the stream, so even a refusal, cancellation or early drop closes the call once.
-struct Recording {
-    scope: Arc<Scope>,
+pub struct Recording {
+    report: CallReport,
     streamed: Option<Usage>,
 }
 
 impl Recording {
+    pub fn report(&self) -> CallReport {
+        self.report.clone()
+    }
+
+    pub fn stream(mut self, stream: ModelStream) -> ModelStream {
+        if self.report.0.as_ref().is_none_or(|scope| {
+            scope
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        }) {
+            return stream;
+        }
+        Box::new(stream.inspect(move |event| match event {
+            Ok(ModelEvent::Usage(usage)) => self.streamed.get_or_insert_default().add(usage),
+            // A fallback can start before the previous stream is dropped.
+            Err(_) | Ok(ModelEvent::Stop(_)) => self.finish(),
+            _ => {}
+        }))
+    }
+
     fn finish(&mut self) {
-        let pending = self
-            .scope
+        let Some(scope) = self.report.0.take() else {
+            return;
+        };
+        let pending = scope
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(mut call) = pending {
-            if call.id.is_empty() {
-                call.id = random_hex(&OsRng, 16);
-            }
             call.usage = self.streamed.or(call.usage);
-            self.scope.log.record(call);
+            scope.log.record(call, Some(scope.log.now_ms()));
         }
     }
 }
@@ -93,13 +125,10 @@ impl CancelToken {
     pub fn with_model_calls(mut self, log: Arc<dyn ModelCallLog>) -> Self {
         self.1 = CallReport(Some(Arc::new(Scope {
             log,
+            account: None,
             pending: Mutex::default(),
         })));
         self
-    }
-
-    pub fn call_report(&self) -> CallReport {
-        self.1.clone()
     }
 
     pub fn acted(&self) {
@@ -108,14 +137,67 @@ impl CancelToken {
         }
     }
 
+    /// A real adapter records at dispatch. Its sign-in checks and model listings are not calls.
+    pub fn for_provider(&self, account: &str) -> Self {
+        let mut routed = self.clone();
+        if let Some(scope) = &self.1.0 {
+            scope
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            routed.1 = CallReport(Some(Arc::new(Scope {
+                log: scope.log.clone(),
+                account: Some(account.into()),
+                pending: Mutex::default(),
+            })));
+        }
+        routed
+    }
+
     pub fn call_model(
         &self,
         model: &dyn ModelExecutor,
         request: &ModelRequest,
         account: Option<&str>,
     ) -> Result<ModelStream, ModelError> {
-        let Some(parent) = &self.1.0 else {
+        if self.1.0.is_none() {
             return model.complete(request, self);
+        }
+        let recording = self.recording(&request.model, None, account);
+        let mut child = self.clone();
+        child.1 = recording.report();
+        let stream = model.complete(request, &child)?;
+        Ok(recording.stream(stream))
+    }
+
+    /// Called at the wire boundary, after authentication and routing. A process may die before
+    /// the provider answers, so keep the start and any reported usage before the stream ends.
+    pub fn dispatch_model(
+        &self,
+        model: &str,
+        requested: Option<&str>,
+        account: Option<&str>,
+    ) -> Recording {
+        let recording = self.recording(model, requested, account);
+        if let Some(scope) = &recording.report.0
+            && let Some(call) = scope
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+        {
+            scope.log.record(call.clone(), None);
+        }
+        recording
+    }
+
+    fn recording(&self, model: &str, requested: Option<&str>, account: Option<&str>) -> Recording {
+        let Some(parent) = &self.1.0 else {
+            return Recording {
+                report: CallReport::default(),
+                streamed: None,
+            };
         };
         // Only the innermost executor attempted a call. Never record a second row for the
         // retry loop, the failover chain or the sign-in that handed the attempt to it.
@@ -124,42 +206,24 @@ impl CancelToken {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        let account = account.or(parent.account.as_deref()).map(str::to_owned);
         let scope = Arc::new(Scope {
             log: Arc::clone(&parent.log),
+            account: account.clone(),
             pending: Mutex::new(Some(ModelCall {
                 started_ms: parent.log.now_ms(),
-                model: request.model.clone(),
-                account: account.map(str::to_owned),
-                id: String::new(),
+                requested_model: requested.map(str::to_owned),
+                model: model.into(),
+                account,
+                id: random_hex(&OsRng, 16),
+                response_id: None,
                 actual_model: None,
                 usage: None,
             })),
         });
-        let mut child = self.clone();
-        child.1 = CallReport(Some(Arc::clone(&scope)));
-        let mut recording = Recording {
-            scope,
+        Recording {
+            report: CallReport(Some(scope)),
             streamed: None,
-        };
-        let stream = model.complete(request, &child)?;
-        if recording
-            .scope
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none()
-        {
-            return Ok(stream);
         }
-        Ok(Box::new(stream.inspect(move |event| {
-            match event {
-                Ok(ModelEvent::Usage(usage)) => {
-                    recording.streamed.get_or_insert_default().add(usage)
-                }
-                // A fallback can start before the previous stream is dropped.
-                Err(_) | Ok(ModelEvent::Stop(_)) => recording.finish(),
-                _ => {}
-            }
-        })))
     }
 }

@@ -142,15 +142,17 @@ fn attempt(
         add_beta(&mut h, EFFORT_BETA);
     }
     h.push(("accept".into(), "text/event-stream".into()));
+    let call = cancel.dispatch_model(&request.model, None, None);
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
-    Ok(DecodedStream::boxed(
+    let stream = DecodedStream::boxed(
         resp.body,
         AnthropicDecoder {
-            report: cancel.call_report(),
+            report: call.report(),
             ..Default::default()
         },
         cancel.clone(),
-    ))
+    );
+    Ok(call.stream(stream))
 }
 
 /// Adds `beta` to the request's `anthropic-beta` list (creating the header if needed) unless
