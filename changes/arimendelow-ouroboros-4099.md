@@ -1,0 +1,1 @@
+When someone sends an agent an idea from another product, the agent is now told to open yours as well as theirs, and to try the part its answer rests on where that's safe. Before, it could describe yours from old notes, or recommend a setting without seeing what it does.
