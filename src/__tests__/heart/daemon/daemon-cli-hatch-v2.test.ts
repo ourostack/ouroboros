@@ -342,6 +342,32 @@ describe("hatching with the guide on ouro-v2", () => {
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
   })
 
+  const guideWithKey = () => vi.fn(async (forV2?: { keep: (agent: string, provider: "openai-codex", credentials: object) => Promise<void> }) => {
+    agentHere("Ada", { engine: "rust-v2" })
+    await forV2!.keep("Ada", "openai-codex", { apiKey: "sk-made-up" })
+    return "Ada"
+  }) as unknown as OuroCliDeps["runSerpentGuide"]
+
+  it("has ouro-v2 take the guide's OpenAI API key from the new vault, over any older copy", async () => {
+    const storeAuthCredentials = vi.fn()
+    const { done, deps, root } = run(["hatch"], { canAskPerson: () => true, runSerpentGuide: guideWithKey(), storeAuthCredentials })
+    await done
+    expect(storeAuthCredentials).not.toHaveBeenCalled()
+    expect(deps.runV2Command).toHaveBeenCalledTimes(1)
+    expect(deps.runV2Command).toHaveBeenCalledWith("auth", ["auth", "--provider", "openai-codex", "--from-vault", "--replace", "--bundle", root])
+    expect(deps.startV2Chat).toHaveBeenCalledWith("Ada", root)
+  })
+
+  it("gives ouro-v2 the guide's OpenAI API key directly when it can't use the vault's copy, and never prints it", async () => {
+    const runV2Command = vi.fn().mockResolvedValueOnce(1).mockResolvedValue(0)
+    const { done, deps, out, setExitCode, root } = run(["hatch"], { canAskPerson: () => true, runSerpentGuide: guideWithKey(), runV2Command })
+    await done
+    expect(runV2Command).toHaveBeenNthCalledWith(2, "auth", ["auth", "--provider", "openai-codex", "--credential-stdin", "--bundle", root], { input: "sk-made-up" })
+    expect(setExitCode).not.toHaveBeenCalled()
+    expect(out.join("\n")).not.toContain("sk-made-up")
+    expect(deps.startV2Chat).toHaveBeenCalledWith("Ada", root)
+  })
+
   it.each([[["hatch"]], [[]]])("leaves %j without a terminal to v1's guide where ouro-v2 isn't installed", async (args) => {
     const runSerpentGuide = guide(false)
     await run(args, { runSerpentGuide, findOuroV2: () => null, listDiscoveredAgents: () => [] }).done

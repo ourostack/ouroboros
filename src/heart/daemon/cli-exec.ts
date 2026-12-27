@@ -7580,17 +7580,20 @@ async function keepOnV2(agent: string, provider: AgentProvider, credentials: Hat
       vault = (error as { stored?: boolean }).stored ? "saved" : error as Error
     }
   }
-  // Copilot's is the only one ouro-v2 reads from the vault itself. Read from there, its record isn't written a second time.
+  // Take an already saved credential from the vault without writing its shared record twice.
   let refused = false
-  const watched: OuroCliDeps = { ...deps, setExitCode: (code) => { refused = true; deps.setExitCode?.(code) } }
-  if (vault === "saved" && provider === "github-copilot") {
-    await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), `the credential is saved in ${agent}'s vault, and this machine still uses the one it had before`, watched)
-  } else {
+  if (vault === "saved") {
+    await runOnV2(agent, "auth", v2AuthArgs(provider, "new-in-vault"), "the credential is only in the agent's vault", { ...deps, setExitCode: () => { refused = true } })
+    // ouro opens vaults that ouro-v2 can't, such as one with two-step login, and an older ouro-v2 reads only Copilot's there.
+    if (refused) deps.writeStdout(`ouro-v2 couldn't use the copy in ${agent}'s vault, so ouro is giving it the credential directly.`)
+  }
+  if (vault !== "saved" || refused) {
+    refused = false
+    const watched: OuroCliDeps = { ...deps, setExitCode: (code) => { refused = true; deps.setExitCode?.(code) } }
     await runOnV2(agent, "auth", v2AuthArgs(provider, "stdin"), vault === "saved" ? "the credential is only in the agent's vault" : "the credential wasn't saved", watched, asV2Credential(provider, credentials))
   }
   if (vault instanceof Error) {
-    // ouro-v2 tries the vault itself for Copilot, and says above how that went.
-    const unless = provider === "github-copilot" && !refused ? "Unless ouro-v2 saved a copy there just now, once" : "Once"
+    const unless = refused ? "Once" : "Unless ouro-v2 saved a copy there just now, once"
     deps.writeStdout(`ouro couldn't save this credential in ${agent}'s vault: ${vault.message}\n${unless} the vault opens (${ouroCommand(deps)} vault unlock --agent ${shellArg(agent)}), run ${ouroCommand(deps)} auth --agent ${shellArg(agent)} --provider ${provider} to save it there.`)
   } else if (refused && vault === "saved") {
     deps.writeStdout(`The credential is saved in ${agent}'s vault, but ouro-v2 couldn't keep it on this machine. Once that is fixed, run: ${ouroCommand(deps)} auth --agent ${shellArg(agent)} --provider ${provider}`)
@@ -7598,17 +7601,41 @@ async function keepOnV2(agent: string, provider: AgentProvider, credentials: Hat
   return !refused
 }
 
-/** ouro-v2 reads this machine's own copy of a credential, so only one kept in the vault as well can be newer elsewhere. */
+/** Take each configured provider's current vault copy once, even when both lanes use it. */
 async function refreshOnV2(agent: string, deps: OuroCliDeps): Promise<string> {
-  const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "checked")
-  const providers = [...new Set([config.humanFacing.provider, config.agentFacing.provider])]
-  // ouro-v2 has its fallbacks by lane, a shape v1's type doesn't know; any mention of Copilot makes its credential worth refreshing.
-  if (providers.includes("github-copilot") || JSON.stringify(config.providerFallback ?? null).includes('"provider":"github-copilot"')) {
-    return runOnV2(agent, "auth", v2AuthArgs("github-copilot", "vault"), "its credentials weren't refreshed", deps)
+  // The engine also takes provider names that `ouro auth` doesn't offer.
+  const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot, "unchecked")
+  const supported = new Set([...V2_PROVIDERS, "openai", "openai-compat", "copilot"])
+  const providers = new Set<string>()
+  const add = (provider: unknown) => {
+    if (provider === "synthetic") return
+    if (typeof provider !== "string" || !supported.has(provider)) {
+      throw Object.assign(new Error(`Can't refresh ${agent}: check the provider names in agent.json. Nothing was changed.`), { code: "provider-not-on-v2" })
+    }
+    providers.add(provider)
+  }
+  add(config.humanFacing?.provider)
+  if (config.agentFacing) add(config.agentFacing.provider)
+  // v2's fallback chains are per lane, unlike v1's flat list.
+  const fallback: unknown = config.providerFallback
+  if (isJsonRecord(fallback) && fallback.enabled !== false) {
+    for (const lane of ["outward", "inner"]) {
+      const chain = fallback[lane] ?? (isJsonRecord(fallback.chains) && fallback.chains[lane])
+      if (!Array.isArray(chain)) continue
+      for (const entry of chain) {
+        if (isJsonRecord(entry) && typeof entry.model === "string" && entry.model.trim()) add(entry.provider)
+      }
+    }
+  }
+  if (config.vault) {
+    for (const provider of providers) {
+      await runOnV2(agent, "auth", v2AuthArgs(provider, "vault"), "its credentials weren't refreshed", deps)
+    }
+    return ""
   }
   const message = [
-    `Nothing to refresh: ${agent} runs on ouro-v2, which uses this machine's own copy of the ${providers.join(" and ")} credential.`,
-    ...providers.map((provider) => `To replace it, run: ouro auth --agent ${shellArg(agent)} --provider ${provider}`),
+    `Nothing to refresh: ${agent} has no vault configured in agent.json.`,
+    ...Array.from(providers, (provider) => `To replace it, run: ouro-v2 auth --agent ${shellArg(agent)} --provider ${provider} --credential-stdin`),
   ].join("\n")
   deps.writeStdout(message)
   return message

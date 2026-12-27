@@ -342,7 +342,7 @@ impl SignedIn<ProviderSettings> {
             let (ok, did) = match self.newer(held, ends, transport, &list) {
                 Ok(None) => return None,
                 Ok(Some(lasts)) if !take => (true, lasts),
-                Ok(Some(lasts)) => match self.creds.store_from_provider_vault(&held.name) {
+                Ok(Some(lasts)) => match self.creds.store_from_provider_vault(&held.name, true) {
                     Ok(_) => (true, lasts),
                     Err(error) => (false, error.to_string()),
                 },

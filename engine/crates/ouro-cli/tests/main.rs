@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[cfg(windows)]
+mod windows_vault_auth;
+
 mod acp_workspace;
 mod ax_conformance;
 mod backup_cli;
