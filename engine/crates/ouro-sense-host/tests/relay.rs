@@ -515,6 +515,10 @@ fn overlapping_sweeps(answer: Say, minutes_later: u64) {
     *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.arrive_and_wait()));
     clock.advance(60_000);
     sweeps.timer.wait_arrived();
+    // A tick can poll the hand-off before the retry reaches the sense, deferring it again.
+    chat.rig.host.poll_outage_replays();
+    assert!(chat.rig.host.wait_idle(T));
+    assert!(pending(&chat));
     clock.advance(minutes_later * 60_000);
     let host = chat.rig.host.clone();
     let manual = std::thread::spawn(move || host.sweep_stuck_outbound());
@@ -529,8 +533,13 @@ fn overlapping_sweeps(answer: Say, minutes_later: u64) {
     let in_flight = send();
     receipt.release();
     let swept = manual.join().unwrap();
-    wait_for("the hand-off to settle", || !pending(&chat));
-    assert!(chat.rig.host.wait_idle(T));
+    wait_for("the retry receipt", || send().receipt.is_some());
+    wait_for("the hand-off to settle", || {
+        clock.advance(60_000);
+        chat.rig.host.poll_outage_replays();
+        assert!(chat.rig.host.wait_idle(T));
+        !pending(&chat)
+    });
     assert!(!chat.client.counters().contains_key("reconnects"));
     chat.client.shutdown();
     let got = chat.rec.texts().split_off(1);
