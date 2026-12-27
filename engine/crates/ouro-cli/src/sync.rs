@@ -70,6 +70,10 @@ fn settings(root: &Path) -> Option<Settings> {
     })
 }
 
+pub(crate) fn remote(root: &Path) -> Option<String> {
+    settings(root).map(|s| s.remote)
+}
+
 /// A daemon's sync, to stop it with.
 pub(crate) struct Syncing {
     stopped: Arc<AtomicBool>,
