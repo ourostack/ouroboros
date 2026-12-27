@@ -37,21 +37,24 @@ export function splitMcpContent(content: McpContentPart[]): { text: string; imag
   return { text, images }
 }
 
-/** What the agent calls a server's tool. */
-export function mcpToolName({ server, pluginId }: Pick<McpServerView, "server" | "pluginId">, tool: string): string {
-  if (pluginId) return `mcp__${server}__${tool}`
-  return tool.startsWith(`${server}_`) || tool === server ? tool : `${server}_${tool}`
-}
-
 export function mcpToolSchema(entry: Pick<McpServerView, "server" | "pluginId">, tool: McpToolInfo) {
   return {
     type: "function" as const,
     function: {
-      name: mcpToolName(entry, tool.name),
+      name: entry.pluginId
+        ? `mcp__${entry.server}__${tool.name}`
+        : tool.name.startsWith(`${entry.server}_`) || tool.name === entry.server
+          ? tool.name
+          : `${entry.server}_${tool.name}`,
       description: tool.description || `MCP tool: ${tool.name} (server: ${entry.server})`,
       parameters: tool.inputSchema ?? { type: "object", properties: {} },
     },
   }
+}
+
+/** What the agent calls a server's tool that somebody named, such as in `ouro mcp call`. */
+export function mcpToolName(server: string, name: string): string {
+  return mcpToolSchema({ server }, { name, description: "", inputSchema: {} }).function.name
 }
 
 /** The served schema with the bundle's declared description and parameters; its name stays the served one. */
