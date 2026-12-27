@@ -1761,6 +1761,31 @@ mod tests {
     }
 
     #[test]
+    fn whatever_a_build_is_made_from_releases_itself() {
+        let workflow = include_str!("../../../../.github/workflows/rust-v2-release.yml");
+        for input in source::INPUTS {
+            let path = match input.strip_prefix("../") {
+                Some(at_root) => at_root.to_owned(),
+                None => format!("engine/{input}"),
+            };
+            let path = path.split("/config").next().unwrap();
+            assert!(
+                workflow.contains(&format!("- \"{path}\"\n"))
+                    || workflow.contains(&format!("- \"{path}/**\"\n")),
+                "a merge that changes only {path} would never be released"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mac_on_the_last_alpha_moves_to_2_0_0_and_on_from_there() {
+        assert!(is_newer("v2-alpha.120", "v2-2.0.0"));
+        assert!(is_newer("v2-2.0.0", "v2-2.0.1"));
+        assert!(is_newer("v2-2.0.9", "v2-2.0.10"));
+        assert!(!is_newer("v2-2.0.0", "v2-alpha.121"));
+    }
+
+    #[test]
     fn semver_and_alpha_prerelease_comparison_orders_correctly() {
         // Full SemVer 2.0.0 tags
         assert!(is_newer("v2-0.1.0-alpha.1", "v2-0.1.0-alpha.2"));
