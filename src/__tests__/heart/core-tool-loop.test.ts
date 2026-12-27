@@ -1032,12 +1032,15 @@ describe("runAgent tool loop guard", () => {
     expect(JSON.stringify(captureGeneratedMessages.mock.calls[0]?.[0])).not.toContain("current request")
   })
 
-  it("retains the same required evidence through tool-loop and no-tool retry payloads", async () => {
+  it.each([
+    ["as <think> text", () => makeChunk("<think>thinking without a required tool</think>")],
+    ["in its own field", () => ({ choices: [{ delta: { reasoning_content: "thinking without a required tool" } }] })],
+  ])("retains the same required evidence through tool-loop and no-tool retry payloads, with the thinking %s", async (_how, onlyThinking) => {
     const providerPayloads: any[][] = []
     mockCreate
       .mockImplementationOnce((request: any) => {
         providerPayloads.push(request.messages)
-        return makeStream([makeChunk("<think>thinking without a required tool</think>")])
+        return makeStream([onlyThinking()])
       })
       .mockImplementationOnce((request: any) => {
         providerPayloads.push(request.messages)

@@ -29,14 +29,41 @@ describe("MiniMax gets its own thinking back between tool calls", () => {
     expect(sent[3]).toEqual({ ...step("c1"), reasoning_content: "try the British spelling" })
     // A step from an earlier turn has none, and is sent as it was.
     expect(sent[1]).toEqual(step("c0"))
+  })
 
-    // The next message starts afresh, and nothing is kept for the steps before it.
-    const next = [user, step("c1"), answer("c1"), user]
-    create.mockResolvedValueOnce(chunks({ content: "Yes." })).mockResolvedValueOnce(chunks({ content: "Yes." }))
-    await runtime.streamTurn({ messages: next, activeTools: [], callbacks: callbacks() })
-    await runtime.streamTurn({ messages: next.slice(0, 3), activeTools: [], callbacks: callbacks() })
-    expect(create.mock.calls[2]![0].messages).toEqual(next)
-    expect(create.mock.calls[3]![0].messages).toEqual(next.slice(0, 3))
+  const think = async (messages: unknown[], ...deltas: Record<string, unknown>[]) => {
+    // A new runtime each time, as after a retry in the middle of a turn.
+    create.mockResolvedValueOnce(chunks(...deltas))
+    const result = await createMinimaxProviderRuntime("MiniMax-M3", { apiKey: "made-up" }).streamTurn({ messages: messages as never, activeTools: [], callbacks: callbacks() })
+    return { result, sent: create.mock.calls.at(-1)![0].messages }
+  }
+
+  it("keeps it through a retry's new runtime and a note added mid-turn, and drops it once the turn ends", async () => {
+    await think([user], { reasoning_content: "plan" }, call("d1"))
+    const mid = [user, step("d1"), answer("d1"), user]
+    expect((await think(mid, call("d2"))).sent[1].reasoning_content).toBe("plan")
+    expect((await think(mid, { content: "Season 2." })).sent[1].reasoning_content).toBe("plan")
+    expect((await think(mid, call("d3"))).sent).toEqual(mid)
+    await think([user], { reasoning_content: "plan" }, call("d4"))
+    const settled = [user, step("d4"), answer("d4")]
+    await think(settled, { tool_calls: [{ index: 0, id: "s1", function: { name: "settle", arguments: '{"answer":"Season 2."}' } }] })
+    expect((await think(settled, call("d5"))).sent).toEqual(settled)
+  })
+
+  it("leaves it out of the retry when MiniMax refuses the request, and keeps it through any other error", async () => {
+    await think([user], { reasoning_content: "plan" }, call("e1"))
+    const mid = [user, step("e1"), answer("e1")]
+    create.mockRejectedValueOnce(Object.assign(new Error("overloaded"), { status: 529 }))
+    const runtime = createMinimaxProviderRuntime("MiniMax-M3", { apiKey: "made-up" })
+    await expect(runtime.streamTurn({ messages: mid, activeTools: [], callbacks: callbacks() })).rejects.toThrow("overloaded")
+    create.mockRejectedValueOnce(Object.assign(new Error("context window exceeds limit"), { status: 400 }))
+    await expect(runtime.streamTurn({ messages: mid, activeTools: [], callbacks: callbacks() })).rejects.toThrow("context window")
+    expect(create.mock.calls.at(-1)![0].messages[1].reasoning_content).toBe("plan")
+    expect((await think(mid, call("e2"))).sent).toEqual(mid)
+  })
+
+  it("hands on a reply that is only thinking as <think> text, which the loop knows to ask again about", async () => {
+    expect((await think([user], { reasoning_content: "let me check" })).result.content).toBe("<think>let me check</think>")
   })
 
   it("adds nothing for a step the model took without thinking", async () => {

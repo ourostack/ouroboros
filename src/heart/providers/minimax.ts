@@ -23,6 +23,16 @@ import { MINIMAX_CALL_MARKS } from "../printed-tool-calls";
 import { streamChatCompletion } from "../streaming";
 import { getModelCapabilities } from "../model-capabilities";
 
+// MiniMax plans between tool calls and expects its own thinking back with each result, or it starts the plan over
+// (https://platform.minimax.io/docs/guides/text-m2-function-call). In two sets of five runs each way of one question, sending it
+// back cut the median time to an answer by half and by a third; it did not lower the number of calls.
+// Kept in memory only, by the step's first tool call (MiniMax's call ids are 24 random hex characters), until the turn ends. It is
+// shared by every runtime because a retry builds a new one in the middle of a turn.
+const thinkingByCall = new Map<string, string>();
+type Messages = ProviderTurnRequest["messages"];
+const callOf = (message: Messages[number]) => (message.role === "assistant" ? message.tool_calls?.[0]?.id ?? "" : "");
+const forgetThinking = (messages: Messages) => { for (const message of messages) thinkingByCall.delete(callOf(message)); };
+
 export function createMinimaxProviderRuntime(model: string, minimaxConfig: MinimaxProviderConfig = getMinimaxConfig()): ProviderRuntime {
   emitNervesEvent({
     component: "engine",
@@ -43,12 +53,6 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
     baseURL: MINIMAX_PROVIDER_BASE_URL,
     maxRetries: 0,
   });
-  // MiniMax plans between tool calls and expects its own thinking back with each result, or it starts the plan over
-  // (https://platform.minimax.io/docs/guides/text-m2-function-call). Kept here by the step's first tool call and never saved,
-  // and dropped when the next message comes in. In two sets of five runs each way of one question, sending it back cut the
-  // median time to an answer by half and by a third; it did not lower the number of calls.
-  const thinkingByCall = new Map<string, string>();
-
   return {
     id: "minimax",
     model,
@@ -61,8 +65,6 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
       // Chat-completions providers rely on canonical messages only.
     },
     async streamTurn(request: ProviderTurnRequest) {
-      const callOf = (message: ProviderTurnRequest["messages"][number]) => message.role === "assistant" ? message.tool_calls?.[0]?.id ?? "" : "";
-      if (request.messages.at(-1)?.role === "user") for (const message of request.messages) thinkingByCall.delete(callOf(message));
       const params: Record<string, unknown> = {
         messages: request.messages.map((message) => {
           const thinking = thinkingByCall.get(callOf(message));
@@ -85,9 +87,16 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
         request.signal,
         request.eagerSettleStreaming,
         MINIMAX_CALL_MARKS,
-      );
-      const firstCall = result.toolCalls[0]?.id;
-      if (firstCall && thinking) thinkingByCall.set(firstCall, thinking);
+      ).catch((error: unknown) => {
+        // Refused as sent, perhaps for being too long: the retry goes without the thinking.
+        if ((error as { status?: unknown }).status === 400) forgetThinking(request.messages);
+        throw error;
+      });
+      const [first] = result.toolCalls;
+      if (!first || first.name === "settle" || first.name === "rest") forgetThinking(request.messages);
+      else if (thinking) thinkingByCall.set(first.id, thinking);
+      // The loop asks again when a reply is only thinking, and knows one by its <think> text.
+      if (!first && !result.content && thinking) return { ...result, content: `<think>${thinking}</think>` };
       return result;
     },
     /* v8 ignore start -- ping: tested via provider-ping.test.ts @preserve */
