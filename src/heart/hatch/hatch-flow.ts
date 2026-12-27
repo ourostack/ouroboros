@@ -195,6 +195,12 @@ function setHatchlingEnabled(bundleRoot: string, enabled: boolean): void {
   fs.writeFileSync(agentJsonPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8")
 }
 
+async function makeBundleFor(engine: HatchFlowInput["engine"], bundleRoot: string): Promise<void> {
+  if (engine !== "v2") return
+  const { makeV2Bundle } = await import("./v2-bundle")
+  makeV2Bundle(bundleRoot)
+}
+
 export async function runHatchFlow(input: HatchFlowInput, deps: HatchFlowDeps = {}): Promise<HatchFlowResult> {
   emitNervesEvent({
     component: "daemon",
@@ -254,10 +260,7 @@ export async function runHatchFlow(input: HatchFlowInput, deps: HatchFlowDeps = 
   writeRecordScaffold(bundleRoot)
   writeFriendImprint(bundleRoot, input.humanName, now)
   writeHeartbeatHabit(bundleRoot, now)
-  if (onV2) {
-    const { makeV2Bundle } = await import("./v2-bundle")
-    makeV2Bundle(bundleRoot)
-  }
+  await makeBundleFor(input.engine, bundleRoot)
   setHatchlingEnabled(bundleRoot, true)
 
   emitNervesEvent({
