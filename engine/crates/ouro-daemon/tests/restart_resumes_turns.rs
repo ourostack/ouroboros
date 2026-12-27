@@ -18,7 +18,7 @@ use ouro_daemon::{
 use ouro_mcp::{CallContext, McpServer, ServerBackend, ToolCallResult, ToolSpec, serve_stdio};
 use ouro_mind::LaneName;
 use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{Host, HostParts};
+use ouro_sense_host::host::{Host, HostParts, Said};
 use ouro_sense_host::identity::BoundSender;
 use ouro_sense_host::runner::{Beside, ReplyTo, TurnRequest as SenseTurnRequest, TurnRunner};
 use ouro_sense_sdk::transport::{Connection, duplex};
@@ -1152,6 +1152,53 @@ fn a_message_from_before_the_agents_last_word_is_still_owed_an_answer() {
         sense.shutdown();
         host.shutdown();
     }
+}
+
+/// After a restart, a message newer than what the agent last sent is told first, and doesn't make an
+/// older one look answered.
+#[test]
+fn a_message_older_than_the_last_send_before_a_restart_is_told_without_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    befriend_jo(&root);
+    let _heard = listened(&root);
+    let wrote = Script::new(vec![vec![sends("club", ANSWER)]], Ok("NO_REPLY"));
+    wrote.let_on(usize::MAX);
+    let now = NOON + 2 * MIN;
+    let (host, sense, _outbox, _) = chatting(&root, Arc::new(Stuck(None)), wrote, now);
+    say_in_club(&sense, "m1", SAM, "note it", now);
+    until("no answer", &root, || !ours(&root).is_empty());
+    assert!(host.wait_idle(PATIENCE));
+    sense.shutdown();
+    host.shutdown();
+
+    let quiet = Script::new(vec![], Ok("NO_REPLY"));
+    let (daemon, host, sense, _outbox, _) =
+        connected(&root, Arc::new(Stuck(None)), quiet, NOON + 6 * MIN);
+    for (id, name, sent_at) in [("m2", "sam", NOON + 5 * MIN), ("m3", "jo", NOON)] {
+        let mut turn = TurnRequest::new("imessage:club", READ[0]);
+        turn.friend_id = Some(name.into());
+        turn.reply_to = Some(ReplyTo {
+            sense: "imessage".into(),
+            conversation_id: "club".into(),
+            message_id: Some(id.into()),
+            in_reply_to: None,
+        });
+        let said = Said {
+            message_id: Some(id.into()),
+            text: READ[0].into(),
+            at_ms: Some(sent_at),
+        };
+        daemon.observe_said(&turn, &[said]);
+    }
+    let told = kept(&root);
+    let [sam, jo] = &told[told.len() - 2..] else {
+        panic!("{told:?}")
+    };
+    assert_eq!([&*sam[0], &*sam[2]], ["sam", "2026-12-24T12:05:00.000Z"]);
+    assert_eq!([&*jo[0], &*jo[2]], ["jo", ""]);
+    sense.shutdown();
+    host.shutdown();
 }
 
 /// friends heard nothing of what a turn had sent in the step it asked for an approval in

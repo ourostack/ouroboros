@@ -107,7 +107,7 @@ pub struct LastWords(Mutex<HashMap<String, String>>);
 
 impl LastWords {
     /// The agent's last word in `room`. For a room friends was told nothing of since this process
-    /// started, `earlier` says when it was.
+    /// started, `earlier` says when it was, and is asked once.
     pub fn in_room(&self, room: &str, earlier: impl FnOnce() -> Option<u64>) -> String {
         let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let earlier = || said_at(&earlier().map(at).unwrap_or_default()).to_string();
@@ -350,6 +350,16 @@ mod tests {
             };
             let args = inbound_observation(&turn(true), &[said], "", NOW).unwrap();
             assert_eq!(args["events"][0]["at"], at);
+        }
+    }
+
+    #[test]
+    fn a_blank_message_id_in_a_receipt_is_none() {
+        let input = json!({ "sense": "teams", "conversation_id": "club", "text": "on it" });
+        for (id, known) in [("", false), (" ", false), ("a1", true)] {
+            let receipt = json!({ "delivered": true, "message_id": id });
+            let sent = Delivered::from_receipt(&input, &receipt).unwrap();
+            assert_eq!(sent.message_id.is_some(), known, "{id:?}");
         }
     }
 
