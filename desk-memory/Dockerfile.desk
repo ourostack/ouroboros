@@ -1,0 +1,3 @@
+FROM ouro-standin:base
+COPY probe.cjs run.mjs /t/
+COPY desk /desk
