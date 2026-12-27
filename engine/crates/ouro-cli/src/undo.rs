@@ -295,7 +295,12 @@ fn undo_due(bundle: &Path, now: &dyn Fn() -> u64, say: Say<'_>) -> Result<(), St
             match &ran {
                 Ok(()) => {
                     undo.end = Some(End::Undone(at));
-                    let newest = kept.undos.iter().map(|undo| undo.armed_ms).max();
+                    // A change set or confirmed since is one to leave alone.
+                    let newest = kept.undos.iter().map(|undo| match undo.end {
+                        Some(End::Kept(at)) => at.max(undo.armed_ms),
+                        _ => undo.armed_ms,
+                    });
+                    let newest = newest.max();
                     let (mut again, mut back) = (Vec::new(), Vec::new());
                     for older in kept.undos.iter_mut().filter(|undo| undo.n < n) {
                         match older.end {
@@ -307,6 +312,7 @@ fn undo_due(bundle: &Path, now: &dyn Fn() -> u64, say: Say<'_>) -> Result<(), St
                             Some(End::Undone(ran)) if ran > armed => {
                                 (older.end, older.failed) = (None, None);
                                 (older.again_ms, older.no_more) = (0, false);
+                                older.told_failed = false;
                                 older.due_ms = older.due_ms.min(at);
                                 again.push(older.what.clone());
                             }
@@ -485,7 +491,10 @@ fn tell(bundle: &Path, undo: &Undo, now: u64) -> Result<(), String> {
         )
     };
     let store = ArcStore::open_bundle(bundle).map_err(|e| e.to_string())?;
-    let id = format!("undo-{}-{n}-{kind}", undo.armed_ms);
+    let when = failure
+        .filter(|_| kind == "failed")
+        .map_or(0, |(at, _)| *at);
+    let id = format!("undo-{}-{n}-{kind}-{when}", undo.armed_ms);
     let there = store.get_scheduled_task(&id).map_err(|e| e.to_string())?;
     if there.is_some() {
         return Ok(());
@@ -500,7 +509,7 @@ fn keep_command(bundle: &Path, n: u64) -> String {
     format!("{TOOL_NAME} undo-later keep {n} --bundle {bundle}")
 }
 
-type Set = (u64, u64, Option<(u64, u64)>);
+type Set = (u64, u64, Option<(u64, Option<u64>)>);
 
 /// A change to be undone, as `undo-later` is asked for it.
 struct Asked<'a> {
@@ -512,7 +521,7 @@ struct Asked<'a> {
 }
 
 /// Keeps `asked` for the minder. Returns its number, when it is due, and the change made before it
-/// that is undone next, with when.
+/// that is undone next, with when unless it is being tried already.
 fn set(bundle: &Path, asked: &Asked<'_>, now: u64) -> Result<Set, String> {
     // `-n` only reads the command, so it ends at once.
     let read = Command::new("/bin/sh")
@@ -554,7 +563,7 @@ fn set(bundle: &Path, asked: &Asked<'_>, now: u64) -> Result<Set, String> {
                 keep_command(bundle, close.n)
             ));
         }
-        let older = older.map(|undo| (undo.n, undo.due_ms));
+        let older = older.map(|undo| (undo.n, undo.failed.is_none().then_some(undo.due_ms)));
         kept.last += 1;
         kept.undos.push(Undo {
             n: kept.last,
@@ -710,9 +719,11 @@ pub(crate) fn command(bundle: &Path, undo: &str, what: &str, minutes: Option<&st
         _ => String::new(),
     };
     let with_older = older.map_or(String::new(), |(older, due)| {
-        let due = format_iso8601_utc(due);
+        let when = due.map_or("is being tried again until it works".to_owned(), |due| {
+            format!("runs from {}", format_iso8601_utc(due))
+        });
         format!(
-            " Change {older} waits too: unless it is confirmed it is undone from {due}, and that may undo this one."
+            " Change {older} waits too: unless it is confirmed its undo {when}, and that may undo this one."
         )
     });
     let said = format!(
@@ -954,6 +965,33 @@ mod tests {
     }
 
     #[test]
+    fn a_change_made_again_and_confirmed_under_its_first_undo_stays() {
+        let agent = Agent::new();
+        let path = |name: &str| agent.dir.path().join(name);
+        let gated = |name: &str, then: &str| {
+            format!(
+                "cat {} && {then}",
+                shell_word(&path(name).to_string_lossy())
+            )
+        };
+        let to = shell_word(&agent.setting().to_string_lossy());
+        agent.set("first", &gated("one", &format!("printf old > {to}")));
+        agent.after(5);
+        let second = agent.set("second", "true");
+        agent.now.set(agent.now.get() + 1_000);
+        agent.set("third", &gated("three", "true"));
+        std::fs::write(path("one"), "").unwrap();
+        agent.after(1);
+        assert_eq!(agent.read(), "old");
+        agent.write("second");
+        assert!(agent.keep(Some(second)).unwrap().contains("stays"));
+        std::fs::write(path("three"), "").unwrap();
+        agent.after(5);
+        assert_eq!(agent.after(1), None);
+        assert_eq!(agent.read(), "second");
+    }
+
+    #[test]
     fn a_change_just_before_an_older_one_is_undone_is_put_off() {
         let agent = Agent::new();
         let n = agent.change("a new model", "old");
@@ -1054,7 +1092,10 @@ mod tests {
         assert_eq!(agent.after(1), None);
         assert_eq!(agent.started.borrow().len(), 1);
 
-        // Nor does one that has run start it when it runs once more.
+        // Nor does one that has run and brought it back start it when it runs once more.
+        let agent = Agent::new();
+        agent.change("a new model", "old");
+        assert!(agent.after(5).unwrap().fix.is_none());
         stays_down(agent.dir.path());
         let kept = with(agent.dir.path(), |kept| kept.undos.clone()).unwrap();
         assert!(kept.iter().all(|undo| undo.starter.is_none()), "{kept:?}");

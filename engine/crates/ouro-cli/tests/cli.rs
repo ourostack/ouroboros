@@ -2061,6 +2061,6 @@ fn the_undo_runs_with_the_daemon_dead() {
         .unwrap();
     let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(!out.status.success(), "{said}");
-    assert!(said.contains("nothing would run it"), "{said}");
+    assert!(said.contains("only an agent kept in"), "{said}");
     assert!(!elsewhere.join("state/undo.json").exists());
 }
