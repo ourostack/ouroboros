@@ -32,12 +32,11 @@ use crate::sense_bridge::voice_note_transcriber;
 use crate::signed_in::SignedIn;
 use child_registry::{ChildRegistry, ended};
 use ouro_arc::{
-    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_CARES,
-    KIND_EPISODES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP,
-    MAX_QUERY_ROWS_CAP, Mark, Moment, MomentKind, QUERYABLE_TABLES, QueryOptions,
-    SideEffectAttempt, Span, TABLES_IN_WORDS, TableLookupFilter, dated_lines, day_from_ms,
-    format_iso8601_utc, inspect_db_stats, query_readonly_sql, query_readonly_table, record_file_ms,
-    record_time_ms,
+    ArcStore, AttemptOutcome, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, KIND_EPISODES,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_QUERY_BYTES_CAP, MAX_QUERY_ROWS_CAP, Mark,
+    Moment, MomentKind, QUERYABLE_TABLES, QueryOptions, SideEffectAttempt, Span, TABLES_IN_WORDS,
+    TableLookupFilter, dated_lines, day_from_ms, format_iso8601_utc, inspect_db_stats,
+    query_readonly_sql, query_readonly_table, record_file_ms, record_time_ms,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::policy::{MemoryApprovalStore, PolicyEngine};
@@ -1908,12 +1907,7 @@ impl DaemonTools {
             }
             None => None,
         };
-        for kind in [
-            KIND_OBLIGATIONS,
-            KIND_OBLIGATIONS_INNER,
-            KIND_CARES,
-            KIND_EPISODES,
-        ] {
+        for kind in [KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_EPISODES] {
             for r in store.and_then(|s| s.list(kind).ok()).unwrap_or_default() {
                 let body = r.body.to_string();
                 if hit(&r.id) || hit(&body) {

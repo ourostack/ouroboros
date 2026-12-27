@@ -108,7 +108,7 @@ pub use credentials::{
     CredentialError, CredentialSource, CredentialStatus, KeychainBackend, MemoryKeychain,
     MemoryVaultBackend, OsKeychain, ResolvedCredential, VaultSecretBackend,
 };
-pub use friend_context::{MAX_FRIEND_CONTEXT_CHARS, build_friend_context};
+pub use friend_context::build_friend_context;
 pub use hands::mcp_client::{McpClientTools, McpServerEntry, load_bundle_mcp_entries};
 pub use hands::memory_tools::{MemoryTools, parse_promise_ref};
 pub use hands::tools::{DaemonTools, RuntimeIntrospection};
@@ -5536,10 +5536,9 @@ impl Daemon {
     }
 
     /// This turn's evidence: time, sense, reply address, sender and trust, then (redacted) the
-    /// sender's continuity: who they are and what is still open with them, each item cited with
-    /// its record id ([`build_friend_context`]). Nothing is added for a turn with no
-    /// bound friend or when nothing is known about them. It rides on the turn's user message,
-    /// never in `system`.
+    /// sender's continuity: who they are ([`build_friend_context`]). Nothing is added for a turn
+    /// with no bound friend or when nothing is known about them. It rides on the turn's user
+    /// message, never in `system`.
     fn turn_evidence(&self, req: &TurnRequest) -> String {
         let mut evidence = self.volatile_context(req);
         let opened_arc;
@@ -5556,15 +5555,10 @@ impl Daemon {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let Some(friend_id) = friend {
-            // What is open about a person, or owed to others, is the agent's own.
+            // What is owed to others is the agent's own.
             let own = arc_ref.filter(|_| !req.trust.is_guest());
-            if let Some(continuity) = build_friend_context(
-                self.bundle().root(),
-                own,
-                friend_id,
-                MAX_FRIEND_CONTEXT_CHARS,
-            ) {
-                push_line(&mut evidence, &self.redactor.redact(&continuity));
+            if let Some(who) = build_friend_context(self.bundle().root(), friend_id) {
+                push_line(&mut evidence, &self.redactor.redact(&who));
             }
             if let Some(owed) = own.and_then(|arc| self.owed_for_owner(arc, friend_id)) {
                 push_line(&mut evidence, &self.redactor.redact(&owed));

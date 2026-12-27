@@ -1,16 +1,14 @@
 //! Personal continuity while awake: exact friend resolution, promise tracking and episodic
 //! recall, end to end through the memory tools, the friend context and daemon turns.
 
-use ouro_arc::{ArcStore, KIND_CARES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
+use ouro_arc::{ArcStore, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream,
     ToolCall, ToolContext, ToolExecutor, Trust,
 };
 use ouro_daemon::friend_context::build_friend_context;
-use ouro_daemon::{
-    Daemon, DaemonTurnRunner, MAX_FRIEND_CONTEXT_CHARS, MemoryTools, SyntheticModel, TurnRequest,
-};
+use ouro_daemon::{Daemon, DaemonTurnRunner, MemoryTools, SyntheticModel, TurnRequest};
 use ouro_mind::LaneName;
 use ouro_mind::prompt::turn_context_of;
 use ouro_sense_host::identity::BoundSender;
@@ -141,13 +139,7 @@ impl Harness {
     }
 
     fn context(&self, friend_id: &str) -> String {
-        build_friend_context(
-            &self.root,
-            Some(&self.store),
-            friend_id,
-            MAX_FRIEND_CONTEXT_CHARS,
-        )
-        .unwrap_or_default()
+        build_friend_context(&self.root, friend_id).unwrap_or_default()
     }
 }
 
@@ -396,8 +388,8 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         "{again}"
     );
 
-    // Records closed outside the tools: a closure time without a status change, a resolved
-    // care, a dismissed intention.
+    // Records closed outside the tools: a closure time without a status change, a dismissed
+    // intention.
     let put = |kind: &str, id: &str, body: Value| h.store.put_record(kind, id, &body).unwrap();
     put(
         KIND_OBLIGATIONS,
@@ -410,30 +402,10 @@ fn closed_promises_and_concerns_never_resurface_as_open() {
         }),
     );
     put(
-        KIND_CARES,
-        "care-done",
-        json!({"label": "Jordan's knee recovery", "status": "resolved", "relatedFriendIds": ["friend-jordan"]}),
-    );
-    put(
         KIND_OBLIGATIONS_INNER,
         "int-dismissed",
         json!({"content": "Ask Jordan about the old project", "status": "dismissed", "relatedFriendId": "friend-jordan"}),
     );
-
-    let ctx = h.context("friend-jordan");
-    assert!(!ctx.contains("open_items"), "{ctx}");
-    for closed in [
-        "flight confirmation",
-        "Friday dinner",
-        "Old v1 promise",
-        "knee recovery",
-        "old project",
-    ] {
-        assert!(
-            !ctx.contains(closed),
-            "closed `{closed}` resurfaced:\n{ctx}"
-        );
-    }
 
     let open = h.ok(
         "recall_memory",
@@ -467,17 +439,17 @@ fn shared_first_names_never_leak_another_friends_context() {
     let h = Harness::new(dir.path());
     let put = |kind: &str, id: &str, body: Value| h.store.put_record(kind, id, &body).unwrap();
     put(
-        KIND_CARES,
+        KIND_OBLIGATIONS,
         "ambiguous",
         json!({"person": "Sam", "label": "Return the borrowed ladder", "status": "pending"}),
     );
     put(
-        KIND_CARES,
+        KIND_OBLIGATIONS,
         "park-deck",
         json!({"friendId": "sam-park", "label": "Send the pitch deck", "status": "pending"}),
     );
     put(
-        KIND_CARES,
+        KIND_OBLIGATIONS,
         "lee-recovery",
         json!({"person": "Sam Lee", "label": "Surgery recovery check-ins", "status": "active"}),
     );
@@ -492,28 +464,9 @@ fn shared_first_names_never_leak_another_friends_context() {
         "- Prefers email over calls\n",
     );
 
-    let lee = h.context("sam-lee");
-    assert!(lee.contains("Surgery recovery check-ins"), "{lee}");
-    let park = h.context("sam-park");
-    assert!(park.contains("Send the pitch deck"), "{park}");
-    assert!(!park.contains("Prefers email over calls"), "{park}");
-    for (ctx, foreign) in [
-        (&lee, "borrowed ladder"),
-        (&lee, "jazz"),
-        (&lee, "pitch deck"),
-        (&lee, "email over calls"),
-        (&park, "borrowed ladder"),
-        (&park, "jazz"),
-        (&park, "Surgery recovery"),
-    ] {
-        assert!(!ctx.contains(foreign), "`{foreign}` leaked into:\n{ctx}");
-    }
-
     // A bare first name or a display name is never an identity.
-    assert!(build_friend_context(&h.root, Some(&h.store), "Sam", 2_000).is_none());
-    assert!(
-        build_friend_context(&h.root, Some(&h.store), "imessage:+15550000000", 2_000).is_none()
-    );
+    assert!(build_friend_context(&h.root, "Sam").is_none());
+    assert!(build_friend_context(&h.root, "imessage:+15550000000").is_none());
 
     // Tools refuse the ambiguous name and say which ids to pass.
     for (tool, input) in [
@@ -541,7 +494,7 @@ fn shared_first_names_never_leak_another_friends_context() {
     let recalled = h.ok("recall_memory", json!({"friend": "Sam Park"}));
     let cites = hit_cites(&recalled);
     assert!(
-        cites.contains(&"[care:park-deck status=pending]".to_string()),
+        cites.contains(&"[obligation:park-deck status=pending]".to_string()),
         "{cites:?}"
     );
     assert!(
@@ -608,14 +561,9 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     );
 
     // Episodes are recalled on request, never injected into the friend's context.
-    let ctx = build_friend_context(
-        &h.root,
-        Some(&h.store),
-        "friend-jordan",
-        MAX_FRIEND_CONTEXT_CHARS,
-    );
+    let ctx = h.context("friend-jordan");
     for cite in [&kayak, &thanksgiving, &cutover, &lee_kayak] {
-        assert!(!ctx.as_deref().unwrap_or_default().contains(cite.as_str()));
+        assert!(!ctx.contains(cite.as_str()));
     }
 
     // recall_memory: by words, by friend and date window, newest first.

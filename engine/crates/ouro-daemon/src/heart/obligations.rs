@@ -198,6 +198,10 @@ pub struct Swept {
     pub folded: usize,
     /// Why those could not be moved. Nothing shows them until a later sweep moves them.
     pub fold_error: Option<String>,
+    /// Old care records moved into the agent's page, `cares.md`.
+    pub cares_moved: usize,
+    /// Why those could not all be moved. A later sweep tries again.
+    pub cares_error: Option<String>,
 }
 
 /// When a closed promise last changed: the latest of its close and change times, so one closed
@@ -223,8 +227,9 @@ fn closed_ms(body: &Value) -> Option<u64> {
 
 /// Closes the promises in `arc` whose [`Keeper`] has told them, with a diary line under
 /// `bundle_root` for each, and deletes the ones closed more than 30 days ago, as of `now_ms`.
-/// Intentions and commitments from older builds become promises first. A record that changed
-/// meanwhile, or a kind that cannot be read, is left for the next sweep.
+/// Intentions and commitments from older builds become promises first, and care records become
+/// lines of `cares.md`. A record that changed meanwhile, or a kind that cannot be read, is left for
+/// the next sweep.
 pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
     let now = format_iso8601_utc(now_ms);
     let mut swept = Swept::default();
@@ -232,6 +237,7 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
         Ok(folded) => swept.folded = folded,
         Err(e) => swept.fold_error = Some(e.to_string()),
     }
+    (swept.cares_moved, swept.cares_error) = super::cares::move_to_page(arc, bundle_root, &now);
     for kind in PROMISE_KINDS {
         for record in arc.list(kind).unwrap_or_default() {
             if lifecycle_open(kind, &record.body) != Some(true) {

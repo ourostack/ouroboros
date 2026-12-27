@@ -940,10 +940,7 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
         first.contains("friend_context: Sam Rivera [friend:friend-sam]"),
         "{first}"
     );
-    assert!(
-        !first.contains("open_items") && !first.contains("episodes:"),
-        "{first}"
-    );
+    assert!(!first.contains("episodes:"), "{first}");
 
     // The agent remembers what was decided, as its own episode.
     let store = c.daemon.arc_store().unwrap();
@@ -1010,7 +1007,6 @@ fn the_next_turn_carries_the_tracked_promise_and_no_episode_while_system_stays_f
     let system: String = requests[1].system.iter().map(|b| b.text.as_str()).collect();
     for volatile in [
         "friend_context",
-        "open_items",
         "relevant_episodes",
         promise.as_str(),
         episode.as_str(),

@@ -1,36 +1,28 @@
-//! Who the person in this conversation is to me, and what is open between us.
+//! Who the person in this conversation is to me.
 //!
 //! Appended inside `PromptInput.volatile_context` (the uncached trailing `SystemBlock::plain`)
 //! whenever an inbound turn carries `friend_id`, so Breakpoint 1 prompt caching stays intact.
-//! It is one line naming them (relationship and trust from their friend record) and the cares
-//! linked to them, soonest due first. Promises are on the now board. Notes and
-//! episodes are not injected: recall_memory reads them when I want them.
+//! It is one line naming them (relationship and trust from their friend record). Promises are on
+//! the now board. Notes and episodes are not injected: recall_memory reads them when I want them.
 //!
 //! Identity is exact. The person is the friend whose `friends/*.json` `id` equals the turn's
 //! `friend_id`, else the one friend whose `externalIds` match a `transport:sender_id` handle.
 //! A record belongs to them only through an explicit link (`friendId`, `origin.friendId`,
 //! `relatedFriendIds`, or a person field such as `person` or `relatedEntities`) whose value
-//! names them and no other friend. A first name two friends share links to neither of them, and
-//! a transport display name never links anything. Every item carries a provenance tag such as
-//! `[care:<id> status=active]`, and a closed record never appears as open.
+//! names them and no other friend; `recall_memory` finds records that way. A first name two friends share links to neither of them, and
+//! a transport display name never links anything.
 
 use ouro_arc::{
-    ArcStore, KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MAX_MEMORY_LIMIT, MemoryHit,
-    MemorySearchOptions, day_from_ms,
+    KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES, KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER, KIND_PACKETS, MemoryHit, day_from_ms,
 };
 use ouro_sense_host::friends::ExternalId;
 use serde_json::Value;
 use std::path::Path;
 
-/// Default upper bound (in Unicode scalar values) on auto-surfaced per-friend context.
-pub const MAX_FRIEND_CONTEXT_CHARS: usize = 2_000;
-
-const MAX_HEADER_CHARS: usize = 200;
-const MAX_ITEM_CHARS: usize = 200;
-const MAX_OPEN_ITEMS: usize = 8;
-/// Titles shrink to fit a tight budget, but never below this.
-const MIN_TITLE_CHARS: usize = 16;
+/// The longest a [`build_friend_context`] line gets, in characters.
+// 200: slugger 12-27, room for a name, an id and a relationship on one line; guess, not measured
+const MAX_FRIEND_CONTEXT_CHARS: usize = 200;
 /// Friends listed in an error that asks the agent to pick one.
 const MAX_LISTED_FRIENDS: usize = 12;
 
@@ -44,10 +36,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars - 3).collect();
     out.push_str("...");
     out
-}
-
-fn char_len(text: &str) -> usize {
-    text.chars().count()
 }
 
 fn collapse_ws(text: &str) -> String {
@@ -407,177 +395,24 @@ impl FriendRoster {
     }
 }
 
-/// Context lines appended within a fixed character budget, in priority order.
-struct Budget {
-    lines: Vec<String>,
-    used: usize,
-    max: usize,
-}
-
-impl Budget {
-    fn new(max: usize) -> Self {
-        Self {
-            lines: Vec::new(),
-            used: 0,
-            max,
-        }
-    }
-
-    fn cost(&self, line: &str) -> usize {
-        char_len(line) + usize::from(!self.lines.is_empty())
-    }
-
-    fn remaining(&self) -> usize {
-        self.max.saturating_sub(self.used)
-    }
-
-    fn fits(&self, line: &str, reserve: usize) -> bool {
-        self.used + self.cost(line) + reserve <= self.max
-    }
-
-    fn push(&mut self, line: String) -> bool {
-        if !self.fits(&line, 0) {
-            return false;
-        }
-        self.used += self.cost(&line);
-        self.lines.push(line);
-        true
-    }
-
-    fn finish(self) -> String {
-        self.lines.join("\n")
-    }
-}
-
-/// `- [label] title (due: ...) [tag]` within `max_chars`, shortening only the title: the
-/// provenance tag and due time always survive.
-fn format_open_item(hit: &MemoryHit, max_chars: usize) -> String {
-    let label = kind_label(&hit.kind);
-    let due = hit
-        .due
-        .as_deref()
-        .map_or_else(String::new, |d| format!(" (due: {d})"));
-    let tag = cite(hit);
-    let fixed = char_len(label) + char_len(&due) + char_len(&tag) + 6; // "- [" "] " " "
-    let room = max_chars.saturating_sub(fixed).max(MIN_TITLE_CHARS);
-    format!(
-        "- [{label}] {}{due} {tag}",
-        truncate_chars(&collapse_ws(&hit.title), room)
-    )
-}
-
-/// The open items linked to this person, soonest due first, with whether there may be more than
-/// were read.
-fn open_items(
-    store: &ArcStore,
-    roster: &FriendRoster,
-    identity: &FriendIdentity,
-) -> (Vec<MemoryHit>, bool) {
-    let options = MemorySearchOptions {
-        kinds: vec![KIND_CARES.to_string()],
-        limit: MAX_MEMORY_LIMIT,
-        now_ms: 0,
-    };
-    let keep = |hit: &MemoryHit| hit.open == Some(true) && roster.links(identity, hit);
-    let mut items = store
-        .recall_memory(None, &options, &keep)
-        .unwrap_or_default();
-    items.sort_by(|a, b| {
-        a.due_at_ms
-            .is_none()
-            .cmp(&b.due_at_ms.is_none())
-            .then_with(|| a.due_at_ms.cmp(&b.due_at_ms))
-            .then_with(|| a.due.is_none().cmp(&b.due.is_none()))
-            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let maybe_more = items.len() >= MAX_MEMORY_LIMIT;
-    (items, maybe_more)
-}
-
-/// The continuity block, at most `max_chars`, for a turn carrying `friend_id`: who they are and
-/// the open items linked to them. `None` when no friend record or open item exists.
-pub fn build_friend_context(
-    bundle_root: &Path,
-    arc_store: Option<&ArcStore>,
-    friend_id: &str,
-    max_chars: usize,
-) -> Option<String> {
-    let friend_id = friend_id.trim();
-    if friend_id.is_empty() || friend_id.chars().any(char::is_control) || max_chars == 0 {
-        return None;
-    }
-    let roster = FriendRoster::load(bundle_root);
-    let identity = roster.identity_for_turn(friend_id);
-
-    let (open, maybe_more) = arc_store
-        .map(|store| open_items(store, &roster, &identity))
-        .unwrap_or_default();
-    let profile = identity.profile.as_ref();
-    if profile.is_none() && open.is_empty() {
-        return None;
-    }
-
-    let mut budget = Budget::new(max_chars);
-
-    // 1. Who this is.
-    let display = identity.name.as_ref().unwrap_or(&identity.id);
+/// Who the person a turn's `friend_id` names is, in one line of at most
+/// [`MAX_FRIEND_CONTEXT_CHARS`]. `None` when they have no friend record.
+pub fn build_friend_context(bundle_root: &Path, friend_id: &str) -> Option<String> {
+    let identity = FriendRoster::load(bundle_root).identity_for_turn(friend_id.trim());
+    let profile = identity.profile.as_ref()?;
     let mut meta = Vec::new();
-    if let Some(profile) = profile {
-        if let Some(rel) = profile_text(profile, &["relationship", "role", "relation"]) {
-            meta.push(format!("relationship: {rel}"));
-        }
-        if let Some(trust) = profile_text(profile, &["trustLevel", "trust", "trust_level"]) {
-            meta.push(format!("trust: {trust}"));
-        }
+    if let Some(rel) = profile_text(profile, &["relationship", "role", "relation"]) {
+        meta.push(format!("relationship: {rel}"));
     }
-    let mut header = format!("friend_context: {display} [friend:{}]", identity.id);
+    if let Some(trust) = profile_text(profile, &["trustLevel", "trust", "trust_level"]) {
+        meta.push(format!("trust: {trust}"));
+    }
+    let display = identity.display_name();
+    let mut line = format!("friend_context: {display} [friend:{}]", identity.id);
     if !meta.is_empty() {
-        header.push_str(&format!(" ({})", meta.join(", ")));
+        line.push_str(&format!(" ({})", meta.join(", ")));
     }
-    let header = truncate_chars(&header, MAX_HEADER_CHARS.min(max_chars));
-    budget.push(header);
-
-    // 2. What is open with them, soonest due first.
-    let more_line = |hidden: usize| {
-        let plus = if maybe_more { "+" } else { "" };
-        format!(
-            "- {hidden}{plus} more open: recall_memory with friend `{}` and status `open` lists them",
-            identity.id
-        )
-    };
-    if !open.is_empty() {
-        let total = open.len();
-        let heading = format!(
-            "open_items ({total}{}, soonest due first):",
-            if maybe_more { "+" } else { "" }
-        );
-        if !budget.fits(&heading, 0) {
-            return Some(budget.finish());
-        }
-        budget.push(heading);
-        let mut shown = 0usize;
-        for hit in open.iter().take(MAX_OPEN_ITEMS) {
-            let hidden_after = total - shown - 1;
-            let reserve = if hidden_after > 0 {
-                char_len(&more_line(hidden_after)) + 1
-            } else {
-                0
-            };
-            let room = budget.remaining().saturating_sub(reserve + 1);
-            let line = format_open_item(hit, MAX_ITEM_CHARS.min(room));
-            if !budget.fits(&line, reserve) {
-                break;
-            }
-            budget.push(line);
-            shown += 1;
-        }
-        if shown < total {
-            budget.push(more_line(total - shown));
-        }
-    }
-
-    Some(budget.finish())
+    Some(truncate_chars(&line, MAX_FRIEND_CONTEXT_CHARS))
 }
 
 #[cfg(test)]
@@ -597,125 +432,26 @@ mod tests {
     }
 
     #[test]
-    fn friend_context_is_who_they_are_and_linked_open_items_only() {
+    fn friend_context_is_one_line_saying_who_they_are() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        friend(
-            root,
-            "friend-jordan",
-            json!({
-                "id": "friend-jordan",
-                "name": "Jordan Rivera",
-                "relationship": "creator",
-                "trustLevel": "family",
-                "preferences": ["no emojis", "direct concise updates"],
-                "notes": {
-                    "coffee": {"value": "double oat cortado", "savedAt": "2026-12-01T00:00:00Z"}
-                }
-            }),
+        let mut jordan = json!({
+            "id": "friend-jordan",
+            "name": "Jordan Rivera",
+            "relationship": "creator",
+            "trustLevel": "family",
+            "preferences": ["no emojis"],
+            "notes": {"coffee": {"value": "double oat cortado"}}
+        });
+        friend(root, "friend-jordan", jordan.clone());
+        assert_eq!(
+            build_friend_context(root, "friend-jordan").unwrap(),
+            "friend_context: Jordan Rivera [friend:friend-jordan] (relationship: creator, trust: family)"
         );
-        write(
-            root,
-            "desk/_record/notes/friend-jordan.md",
-            "- Old note from last year\n- Prefers morning check-ins before 9am\n- Working on Rust v2 harness\n",
-        );
-
-        let store = ArcStore::open_bundle(root).unwrap();
-        let put = |kind: &str, id: &str, body: Value| {
-            store.put_record(kind, id, &body).unwrap();
-        };
-        put(
-            KIND_OBLIGATIONS,
-            "obl-jordan-1",
-            json!({
-                "origin": {"friendId": "friend-jordan", "channel": "imessage", "key": "chat"},
-                "content": "Send Jordan the flight confirmation",
-                "status": "pending",
-                "dueAt": "2026-12-12"
-            }),
-        );
-        put(
-            KIND_OBLIGATIONS,
-            "obl-jordan-done",
-            json!({"friendId": "friend-jordan", "title": "Completed task for Jordan", "status": "fulfilled"}),
-        );
-        put(
-            KIND_CARES,
-            "com-1",
-            json!({"friendId": "friend-jordan", "title": "Ship FTS5 recall before Friday", "status": "active", "dueAt": "2026-12-12"}),
-        );
-        put(
-            KIND_CARES,
-            "care-1",
-            json!({"person": "Jordan Rivera", "summary": "Keep evening notifications quiet"}),
-        );
-        put(
-            KIND_OBLIGATIONS,
-            "obl-text-only",
-            json!({"title": "Mentions Jordan only in its text", "status": "pending"}),
-        );
-        put(
-            KIND_EPISODES,
-            "ep-1",
-            json!({
-                "timestamp": "2026-12-01T18:00:00Z",
-                "summary": "Talked through the v2 cutover plan",
-                "friendIds": ["friend-jordan"]
-            }),
-        );
-
-        let ctx = build_friend_context(
-            root,
-            Some(&store),
-            "friend-jordan",
-            MAX_FRIEND_CONTEXT_CHARS,
-        )
-        .unwrap();
-        assert!(char_len(&ctx) <= MAX_FRIEND_CONTEXT_CHARS, "{ctx}");
-        assert!(
-            ctx.starts_with(
-                "friend_context: Jordan Rivera [friend:friend-jordan] (relationship: creator, trust: family)"
-            ),
-            "{ctx}"
-        );
-        for injected in [
-            "no emojis",
-            "double oat cortado",
-            "Working on Rust v2 harness",
-        ] {
-            assert!(!ctx.contains(injected), "notes are not injected: {ctx}");
-        }
-        assert!(
-            !ctx.contains("obl-jordan-1"),
-            "promises are the now board's: {ctx}"
-        );
-        assert!(
-            ctx.contains(
-                "- [care] Ship FTS5 recall before Friday (due: 2026-12-12) [care:com-1 status=active]"
-            ),
-            "{ctx}"
-        );
-        assert!(
-            ctx.contains("- [care] Keep evening notifications quiet [care:care-1 status=open]"),
-            "{ctx}"
-        );
-        assert!(
-            !ctx.contains("[episode:"),
-            "episodes are not injected: {ctx}"
-        );
-        assert!(!ctx.contains("Completed task for Jordan"), "{ctx}");
-        assert!(
-            !ctx.contains("Mentions Jordan only in its text"),
-            "free text never links a record: {ctx}"
-        );
-
-        // Soonest due first.
-        let open_at = ctx.find("open_items (2, soonest due first):").unwrap();
-        let due_at = ctx.find("[care:com-1").unwrap();
-        assert!(
-            open_at < due_at && due_at < ctx.find("[care:care-1").unwrap(),
-            "{ctx}"
-        );
+        jordan["relationship"] = json!("very long ".repeat(500));
+        friend(root, "friend-jordan", jordan);
+        let line = build_friend_context(root, "friend-jordan").unwrap();
+        assert_eq!(line.chars().count(), MAX_FRIEND_CONTEXT_CHARS, "{line}");
     }
 
     #[test]
@@ -774,70 +510,6 @@ mod tests {
     }
 
     #[test]
-    fn open_items_survive_verbose_notes_and_point_at_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        friend(
-            root,
-            "big",
-            json!({
-                "id": "big",
-                "name": "Big Friend",
-                "relationship": "family",
-                "trustLevel": "family",
-                "preferences": "no emojis ".repeat(500),
-                "notes": "very long note ".repeat(500)
-            }),
-        );
-        write(
-            root,
-            "desk/_record/notes/friend-big.md",
-            &"- huge situated note entry\n".repeat(200),
-        );
-        let store = ArcStore::open_bundle(root).unwrap();
-        for i in 0..20 {
-            store
-                .put_record(
-                    KIND_CARES,
-                    &format!("obl-{i:02}"),
-                    &json!({
-                        "friendId": "big",
-                        "title": format!("Long obligation number {i} {}", "detail ".repeat(40)),
-                        "status": "pending",
-                        "dueAt": format!("2026-12-{:02}", 28 - i)
-                    }),
-                )
-                .unwrap();
-        }
-
-        let ctx =
-            build_friend_context(root, Some(&store), "big", MAX_FRIEND_CONTEXT_CHARS).unwrap();
-        assert!(
-            char_len(&ctx) <= MAX_FRIEND_CONTEXT_CHARS,
-            "{}",
-            char_len(&ctx)
-        );
-        assert!(ctx.contains("open_items (20, soonest due first):"), "{ctx}");
-        assert!(
-            ctx.contains("[care:obl-19 status=pending]"),
-            "soonest due first: {ctx}"
-        );
-        assert!(
-            ctx.contains("more open: recall_memory with friend `big`"),
-            "{ctx}"
-        );
-        assert!(
-            !ctx.contains("[care:obl-00 "),
-            "latest due is the one cut: {ctx}"
-        );
-
-        let tiny = build_friend_context(root, Some(&store), "big", 300).unwrap();
-        assert!(char_len(&tiny) <= 300, "{}", char_len(&tiny));
-        assert!(tiny.contains("[care:obl-19 status=pending]"), "{tiny}");
-        assert!(!tiny.contains("preferences:"), "{tiny}");
-    }
-
-    #[test]
     fn returns_none_when_nothing_exists_and_ignores_path_like_ids() {
         let dir = tempfile::tempdir().unwrap();
         write(
@@ -845,10 +517,9 @@ mod tests {
             "desk/_record/notes/friend-..md",
             "- not a friend note\n",
         );
-        assert!(build_friend_context(dir.path(), None, "unknown-id", 9).is_none());
-        assert!(build_friend_context(dir.path(), None, "../etc/passwd", 9).is_none());
-        assert!(build_friend_context(dir.path(), None, "   ", 9).is_none());
-        assert!(build_friend_context(dir.path(), None, "x", 0).is_none());
+        assert!(build_friend_context(dir.path(), "unknown-id").is_none());
+        assert!(build_friend_context(dir.path(), "../etc/passwd").is_none());
+        assert!(build_friend_context(dir.path(), "   ").is_none());
     }
 
     #[test]

@@ -2807,7 +2807,7 @@ mod tests {
     use super::turn_watchdog::step;
     use super::*;
     use crate::SyntheticModel;
-    use ouro_arc::{ArcStore, BackupReceipt, KIND_CARES};
+    use ouro_arc::{ArcStore, BackupReceipt, KIND_EPISODES};
     use ouro_core::ManualClock;
     use sha2::Sha256;
     use std::fs;
@@ -2951,7 +2951,7 @@ mod tests {
         );
     }
 
-    /// A daemon on a fresh bundle at `T0`, with one care, serving the Control API.
+    /// A daemon on a fresh bundle at `T0`, with one episode, serving the Control API.
     fn serve(dir: &Path) -> (PathBuf, Arc<ManualClock>, Arc<Daemon>, ControlServer) {
         let root = dir.join("keeper.ouro");
         write_bundle(&root);
@@ -2965,9 +2965,9 @@ mod tests {
             .arc_store()
             .unwrap()
             .put_record(
-                KIND_CARES,
-                "care-1",
-                &json!({"title": "Keep Tuesdays free"}),
+                KIND_EPISODES,
+                "tuesday",
+                &json!({"summary": "Kept Tuesday free"}),
             )
             .unwrap();
         let server = ControlServer::start(
@@ -3084,7 +3084,12 @@ mod tests {
         let restored = scratch.path().join("ouro.db");
         fs::copy(&first, &restored).unwrap();
         let store = ArcStore::open(&restored).unwrap();
-        assert!(store.get_record(KIND_CARES, "care-1").unwrap().is_some());
+        assert!(
+            store
+                .get_record(KIND_EPISODES, "tuesday")
+                .unwrap()
+                .is_some()
+        );
 
         let event = next_backup_event(&events);
         assert_eq!(event["ts_ms"], T0);

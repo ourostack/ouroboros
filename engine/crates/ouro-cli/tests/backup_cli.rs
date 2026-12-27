@@ -4,8 +4,8 @@
 //! from a damaged or foreign file without writing anything beside it.
 
 use ouro_arc::{
-    ArcStore, KIND_CARES, KIND_EPISODES, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    SCHEMA_VERSION, bundle_db_path, utc_from_ms,
+    ArcStore, KIND_EPISODES, KIND_HABITS, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, SCHEMA_VERSION,
+    bundle_db_path, utc_from_ms,
 };
 use ouro_cli::ax::validate_outcome;
 use ouro_cli::{EXIT_DONE, EXIT_ERROR, EXIT_FINDINGS, EXIT_USAGE, Output, run};
@@ -51,8 +51,8 @@ fn bundle(dir: &Path) -> PathBuf {
     root
 }
 
-/// `state/ouro.db` with three episodes, two promises (one outward, one inner), a care, an
-/// intention and a habit. The store stays open, its write-ahead log beside it, until dropped.
+/// `state/ouro.db` with three episodes, two promises (one outward, one inner) and a
+/// habit. The store stays open, its write-ahead log beside it, until dropped.
 fn seed(root: &Path) -> ArcStore {
     let store = ArcStore::open_bundle(root).unwrap();
     for i in 0..3 {
@@ -80,13 +80,6 @@ fn seed(root: &Path) -> ArcStore {
         )
         .unwrap();
     store
-        .put_record(
-            KIND_CARES,
-            "care-1",
-            &json!({"title": "Keep Tuesdays free"}),
-        )
-        .unwrap();
-    store
         .put_record(KIND_HABITS, "hab-1", &json!({"name": "morning check-in"}))
         .unwrap();
     store
@@ -94,10 +87,10 @@ fn seed(root: &Path) -> ArcStore {
 
 /// What [`seed`] puts in each of the agent's core tables.
 fn seeded_counts() -> Value {
-    json!({"episodes": 3, "obligations": 2, "cares": 1, "intentions": 0, "habits": 1})
+    json!({"episodes": 3, "obligations": 2, "cares": 0, "intentions": 0, "habits": 1})
 }
 
-const SEEDED_RECORDS: &str = "3 episodes, 2 obligations, 1 care, 0 intentions, 1 habit";
+const SEEDED_RECORDS: &str = "3 episodes, 2 obligations, 0 cares, 0 intentions, 1 habit";
 
 /// A daemon on `root` at [`T0`], serving the Control API and writing `state/daemon.json` as
 /// `ouro-v2 up` does.
@@ -1024,7 +1017,11 @@ fn backup_verify_refuses_a_missing_file_a_folder_and_a_live_database() {
 
     // The live database, its write-ahead log beside it: back it up, then verify that.
     store
-        .put_record(KIND_CARES, "care-2", &json!({"title": "Water the plants"}))
+        .put_record(
+            KIND_EPISODES,
+            "ep-late",
+            &json!({"summary": "Watered the plants"}),
+        )
         .unwrap();
     let live = bundle_db_path(&root);
     let (_, v) = call_json(&["backup", "verify", live.to_str().unwrap(), "--bundle", b]);

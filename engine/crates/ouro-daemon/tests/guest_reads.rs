@@ -456,14 +456,14 @@ fn a_task_is_shown_only_a_chat_its_maker_may_read() {
     }
 }
 
-/// An open note about Sam, which holds what someone else said.
+/// An overdue promise to itself about Sam, which holds what someone else said.
 fn note_about_sam(w: &World) {
     let sam = json!({"id": "sam", "name": "Sam", "trustLevel": "friend"});
     write(&w.root, "friends/sam.json", &sam.to_string());
-    let care = json!({"friendId": "sam", "title": format!("Robin's {PRIVATE} for Sam"),
-        "status": "active"});
+    let promise = json!({"friendId": "sam", "content": format!("Robin's {PRIVATE} for Sam"),
+        "status": "pending", "dueAt": "2026-12-01"});
     let arc = w.daemon.arc_store().unwrap();
-    arc.put_record("cares", "c1", &care).unwrap();
+    arc.put_record("obligations/inner", "c1", &promise).unwrap();
 }
 
 #[test]
@@ -473,7 +473,7 @@ fn a_guests_turn_is_not_handed_the_agents_notes_about_them() {
     for (trust, handed) in [
         (Trust::Acquaintance, false),
         (Trust::Friend, false),
-        (Trust::Own, true),
+        (Trust::Family, true),
     ] {
         let model = ScriptedModel::new(Box::new(|_, _| {
             let said = ModelEvent::Block(ContentBlock::text("Hi."));
