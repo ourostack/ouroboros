@@ -2,20 +2,6 @@ name: probe-3953
 on: { push: { branches: ["probe/3953-**"] } }
 permissions: { contents: read }
 jobs:
-  checks:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-node@v6
-        with: { node-version: 22, cache: npm }
-      - run: bash scripts/ci-install.sh
-      - run: npx tsc --noEmit
-      - run: npm run lint
-        if: always()
-      - run: npx vitest run src/__tests__/a2a src/__tests__/heart/core-tool-loop.test.ts src/__tests__/heart/daemon/daemon-cli-a2a.test.ts src/__tests__/repertoire src/__tests__/docs
-        if: always()
   slow-answers:
     runs-on: ubuntu-latest
     timeout-minutes: 30

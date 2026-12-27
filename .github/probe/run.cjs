@@ -14,7 +14,7 @@ async function one([client, server, seconds, leaves]) {
   const srv = spawn(process.execPath, [script, path.join(dists[server], "dist"), root, String(seconds), did], { stdio: ["ignore", "pipe", "inherit"] })
   const card = await new Promise((ok, no) => { let b = ""; srv.stdout.on("data", (d) => { b += d; const m = /^http\S+$/m.exec(b); if (m) ok(m[0]) }); srv.on("exit", () => no(new Error("server ended: " + b))) })
   const t = Date.now()
-  const ask = spawn(process.execPath, [cli(dists[client]), "a2a", "message", "--to", card, "--text", "a made-up question", "--identity-file", id], { stdio: ["ignore", "pipe", "pipe"] })
+  const ask = spawn(process.execPath, [cli(dists[client]), "a2a", "message", "--to", card, "--text", "a made-up question", "--why", "the ouroboros-3953 session, asked to land issue 3953, is timing a slow answer; the agent here is a stand-in on a throwaway runner", "--identity-file", id], { stdio: ["ignore", "pipe", "pipe"] })
   let out = ""; ask.stdout.on("data", (d) => { out += d }); ask.stderr.on("data", (d) => { out += d })
   if (leaves) setTimeout(() => ask.kill("SIGKILL"), leaves * 1000)
   const code = await new Promise((r) => ask.on("exit", (c, s) => r(c ?? s)))
@@ -26,4 +26,20 @@ async function one([client, server, seconds, leaves]) {
   srv.kill("SIGKILL")
   return { node: process.version, client, server, turnSeconds: seconds || "never ends", ...(leaves ? { senderKilledAfter: leaves } : {}), waited, code, heard: out.trim().slice(-300), recorded: outcomes }
 }
-Promise.all(cases.map((c) => one(c).catch((e) => ({ case: c, error: String(e.stack) })))).then((rows) => { for (const r of rows) console.log(JSON.stringify(r)) })
+// What each case must show: the old pair loses a 541 s answer, any new end keeps it.
+function wrong(r) {
+  if (r.error) return true
+  const rec = r.recorded.join()
+  if (r.turnSeconds === "never ends") return !/stopped after 600 s/.test(r.heard)
+  if (r.senderKilledAfter) return r.server === "new" ? !/^failed .*never got the reply/.test(rec) : rec !== "answered"
+  const got = /the made-up answer/.test(r.heard)
+  return r.client === "old" && r.server === "old" ? got || !/fetch failed/.test(r.heard) : !got || rec !== "answered"
+}
+one(["new", "new", 3]).then((quick) => {
+  console.log("quick try first: " + JSON.stringify(quick))
+  if (wrong(quick)) process.exit(1)
+  return Promise.all(cases.map((c) => one(c).catch((e) => ({ case: c, error: String(e.stack) }))))
+}).then((rows) => {
+  for (const r of rows) console.log((wrong(r) ? "UNEXPECTED " : "as expected ") + JSON.stringify(r))
+  process.exit(rows.some(wrong) ? 1 : 0)
+})
