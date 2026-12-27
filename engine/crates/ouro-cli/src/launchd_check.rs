@@ -6,7 +6,7 @@
 //! and hourly updater write: an `ouro-v2` job there can be turned back into v1 by a reboot.
 //!
 //! It also finds a daemon or sense that macOS runs behind ordinary apps and builds, since then
-//! people wait whenever the Mac is busy.
+//! people wait whenever the Mac is busy, and names the ones macOS killed as they ran.
 
 // launchd is macOS only; elsewhere the parsing and findings run only under test.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -75,6 +75,87 @@ fn behind_builds(bundle: &Path, jobs: &[(String, PathBuf, String)]) -> Option<Di
             plists.join(" "),
             launchd::restart_command(bundle)
         ),
+    ))
+}
+
+/// Doctor's line for programs macOS killed as they started.
+pub(crate) const MACOS_KILLS: &str = "macos_kills";
+
+/// Where macOS keeps crash reports, and the folder in it that it moves older ones to.
+const CRASH_REPORTS: &str = "Library/Logs/DiagnosticReports";
+
+/// When this Mac started, in seconds since 1970, from `sysctl -n kern.boottime`.
+fn booted(sysctl: &str) -> Option<i64> {
+    let sec = sysctl.split("sec = ").nth(1)?;
+    sec.split(',').next()?.trim().parse().ok()
+}
+
+/// A program macOS killed over its code signature.
+struct Kill {
+    name: String,
+    at: jiff::Timestamp,
+    /// `at` as the Mac's own clock showed it.
+    clock: String,
+}
+
+/// The kill in a crash report, when macOS refused to let a program that one of the launchd jobs
+/// in `labels` started run at all. Other signature kills, such as of a damaged file, don't
+/// heal themselves, so they are left out.
+fn launch_kill(labels: &[String], report: &str) -> Option<Kill> {
+    // The first line sums the report up, and the rest is a second JSON value.
+    let report: Value = serde_json::from_str(report.split_once('\n')?.1).ok()?;
+    let why = &report["termination"];
+    let job = report["coalitionName"].as_str()?;
+    if why["namespace"] != "CODESIGNING"
+        || why["indicator"] != "Launch Constraint Violation"
+        || !labels.iter().any(|label| label == job)
+    {
+        return None;
+    }
+    let time = report["captureTime"].as_str()?;
+    let at = jiff::fmt::strtime::parse("%Y-%m-%d %H:%M:%S%.f %z", time).ok()?;
+    Some(Kill {
+        name: report["procName"].as_str()?.to_string(),
+        at: at.to_timestamp().ok()?,
+        clock: time.get(..16)?.to_string(),
+    })
+}
+
+/// What doctor says of the programs of an agent's jobs, `labels`, that macOS killed over their
+/// signature since `since`, from the crash reports in `dirs`. macOS did that at the first start
+/// after an update of macOS, and launchd started them again (ourostack/ouroboros#4090).
+fn killed_by_macos(
+    bundle: &Path,
+    labels: &[String],
+    dirs: &[PathBuf],
+    since: i64,
+) -> Option<String> {
+    let ours: Vec<&str> = ouro_core::build::release_binaries().collect();
+    let files = dirs.iter().filter_map(|d| std::fs::read_dir(d).ok());
+    let mut kills: Vec<_> = files
+        .flatten()
+        .flatten()
+        .filter(|f| {
+            let name = f.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".ips") && ours.iter().any(|b| name.starts_with(&format!("{b}-")))
+        })
+        .filter_map(|f| launch_kill(labels, &std::fs::read_to_string(f.path()).ok()?))
+        .filter(|kill| kill.at.as_second() >= since)
+        .collect();
+    kills.sort_by_key(|kill| kill.at);
+    let last = &kills.last()?.clock;
+    let mut names: Vec<&str> = kills.iter().map(|kill| kill.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let times = match kills.len() {
+        1 => "once".to_string(),
+        n => format!("{n} times"),
+    };
+    Some(format!(
+        "macOS's code-signing check killed {} since this Mac started ({times}, last at {last}). launchd starts a killed program again; if one is still down, run {}",
+        names.join(", "),
+        launchd::restart_command(bundle)
     ))
 }
 
@@ -257,6 +338,14 @@ fn check_jobs(agent: &str, bundle: &Path, report: &mut Value, runner: launchd::R
             .into_iter()
             .map(|(id, s)| (format!("sense-{id}"), s.label, s.plist)),
     );
+    let mut labels = vec![label_for(agent)];
+    labels.extend(running.iter().map(|(_, label, _)| label.clone()));
+    let booted = run("/usr/sbin/sysctl", &["-n", "kern.boottime"]).and_then(|b| booted(&b));
+    if let (Some(booted), Some(home)) = (booted, crate::user_home_dir()) {
+        let reports = home.join(CRASH_REPORTS);
+        let dirs = [reports.join("Retired"), reports];
+        report[MACOS_KILLS] = json!(killed_by_macos(bundle, &labels, &dirs, booted));
+    }
     let running: Vec<_> = running
         .into_iter()
         .filter_map(|(name, label, plist)| Some((name, plist, print(&label)?)))
@@ -395,6 +484,59 @@ mod tests {
     }
 
     #[test]
+    fn names_what_macos_killed_as_it_started_since_the_mac_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let retired = dir.path().join("Retired");
+        std::fs::create_dir(&retired).unwrap();
+        // The fields macOS wrote for the kills of 23 December 2026.
+        let kill = |name: &str, job: &str, at: &str| {
+            json!({"procName": name, "coalitionName": job, "captureTime": at,
+                "termination": {"flags": 66, "code": 4, "namespace": "CODESIGNING",
+                    "indicator": "Launch Constraint Violation"}})
+        };
+        let write = |file: PathBuf, body: &Value| {
+            std::fs::write(file, format!("{}\n{body:#}", json!({"bug_type": "309"}))).unwrap();
+        };
+        let (job, teams_job) = ("bot.ouro.v2.ada", "bot.ouro.sense-teams");
+        let labels = [job.to_string(), teams_job.to_string()];
+        let daemon = "2026-12-23 10:20:48.3495 -0800";
+        let teams = "2026-12-23 10:20:46.9947 -0800";
+        let boot = "{ sec = 1798049880, usec = 0 } Wed Dec 23 10:18:00 2026\n";
+        let since = booted(boot).unwrap();
+        let dirs = [retired.clone(), dir.path().to_path_buf()];
+        let says = || killed_by_macos(Path::new("/a/ada.ouro"), &labels, &dirs, since);
+
+        let early = kill("ouro-v2", job, "2026-12-21 15:10:23.8463 -0800");
+        write(retired.join("ouro-v2-early.ips"), &early);
+        assert_eq!(says(), None, "before the restart");
+
+        let mut others = vec![
+            kill("ouro-v2", "bot.ouro.v2.adam", daemon),
+            kill("ouro-v2", "com.openssh.sshd.1", daemon),
+        ];
+        let mut damaged = kill("ouro-v2", job, daemon);
+        damaged["termination"]["indicator"] = json!("Invalid Page");
+        others.push(damaged);
+        for (n, other) in others.iter().enumerate() {
+            write(dir.path().join(format!("ouro-v2-{n}.ips")), other);
+        }
+        std::fs::write(dir.path().join("sense-ahp-1.ips"), "cut short").unwrap();
+        assert_eq!(says(), None, "none is such a kill of this agent's");
+
+        let moved = retired.join("sense-teams-1.ips");
+        write(moved, &kill("sense-teams", teams_job, teams));
+        let here = dir.path().join("ouro-v2-now.ips");
+        write(here, &kill("ouro-v2", job, daemon));
+        let says = says().unwrap();
+        assert!(says.contains("killed ouro-v2, sense-teams since"), "{says}");
+        assert!(
+            says.contains("(2 times, last at 2026-12-23 10:20)"),
+            "{says}"
+        );
+        assert!(says.contains("`ouro-v2 restart --agent ada`"), "{says}");
+    }
+
+    #[test]
     fn doctor_explains_an_unavailable_desktop_only_for_a_configured_launch_agent() {
         let report = |configured: bool, desktop: Result<String, String>| {
             let mut report = json!({"ok": true, "diagnostics": []});
@@ -411,6 +553,7 @@ mod tests {
                     desktop.clone()
                 }
                 ("launchctl", ["print", _]) => Err("service not loaded".into()),
+                ("/usr/sbin/sysctl", _) => Err("no start time".into()),
                 _ => unreachable!(),
             };
             check_jobs("slugger", Path::new(BUNDLE), &mut report, &run);
