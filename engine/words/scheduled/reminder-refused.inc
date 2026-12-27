@@ -1,5 +1,5 @@
 concat!(
-    /* refusal */ "The model refused this reminder. ",
-    /* refusal */ "Check what is still owed. ",
-    /* refusal */ "Don't retry it.",
+    /* reminder-refused */ "The model refused this reminder. ",
+    /* reminder-refused */ "Check what is still owed. ",
+    /* reminder-refused */ "Don't retry it.",
 )

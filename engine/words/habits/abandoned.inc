@@ -1,1 +1,1 @@
-/* due */ "inspect turn_attempts with arc_query"
+/* abandoned */ "inspect turn_attempts with arc_query"
