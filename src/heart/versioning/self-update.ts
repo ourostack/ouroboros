@@ -261,14 +261,9 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
         source,
       })
     }
-    const low = await memoryShortfall()
-    // Only a daemon that still answers can wait: no later pass starts a stopped one, so with nothing running the old version starts now.
-    if (low && await deps.runningDaemonVersion()) {
-      return finish("rolled-back", {
-        summary: `${target} did not come up healthy (${why}); selected ${fallback} but left the daemon on ${target} for now: ${low}. Trying again next pass`,
-        latestVersion: target, source,
-      })
-    }
+    // Give memory time to come back, then restart whatever it says: no later pass starts a stopped daemon, and on
+    // Linux the daemon that just failed is what starts the passes.
+    await memoryShortfall()
     const restored = await deps.restartDaemon(fallback)
     return finish("rolled-back", {
       summary: `${target} did not come up healthy (${why}); rolled back to ${fallback}${restored.ok ? "" : ` but the daemon did not answer on it either (${restored.detail ?? "no detail"})`}`,
@@ -296,8 +291,11 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const waitForRoom = async (target: string, source?: ReleaseSourceName): Promise<SelfUpdateResult | null> => {
     const low = await memoryShortfall()
     if (!low) return null
+    // A person's pin holds the hourly passes, so only they can try this again.
+    const held = deps.readIntent()
+    const pinned = held?.mode === "pinned" && held.reason !== "auto-rollback"
     return finish("deferred", {
-      summary: `${target} is installed but waits for memory: ${low}. Trying again next pass`,
+      summary: `${target} is installed but waits for memory: ${low}. ${pinned ? "This machine is pinned, so run it again when there is room" : "Trying again next pass"}`,
       detail: low, latestVersion: target, waitingInstalled: true, source,
     })
   }
@@ -344,13 +342,13 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
     if (!deps.isInstalled?.(installedVersion)) {
       return { outcome: "rejected", summary: `${installedVersion} is not a usable installed release; run \`ouro version\` to see what is here` }
     }
-    if ([currentVersion, daemonVersion].some((v) => v && v !== "unknown" && !failedVersions.includes(v) && compareCliVersions(v, installedVersion) > 0)) {
+    if ([currentVersion, daemonVersion].some((v) => v && v !== "unknown" && compareCliVersions(v, installedVersion) > 0)) {
       return { outcome: "rejected", summary: `to go back to ${installedVersion}, run \`ouro rollback ${installedVersion}\`` }
     }
     if (installedVersion === currentVersion) {
       fallback = daemonVersion && daemonVersion !== installedVersion && !failedVersions.includes(daemonVersion) && deps.isInstalled(daemonVersion) ? daemonVersion : null
     }
-  } else if (currentVersion && (compareCliVersions(latest, currentVersion) <= 0 || failedVersions.includes(latest))) {
+  } else if (currentVersion && compareCliVersions(latest, currentVersion) <= 0) {
     // A pass killed between activation and restart leaves the old daemon
     // running; finish the job instead of reporting "current" forever.
     // A daemon ahead of CurrentVersion was updated by someone else and stays, unless it runs a release that failed here.
@@ -370,8 +368,6 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
         source: lookupSource,
       })
     }
-  }
-  if (!installedVersion && currentVersion && compareCliVersions(latest, currentVersion) <= 0) {
     const failedSources = lookup.answers.filter((answer) => !answer.version).map((answer) => `${answer.source}: ${answer.error}`)
     // A mirror can lag for weeks. When it is the only source that answered,
     // nothing confirms this version is the newest, so the pass is not "current".
