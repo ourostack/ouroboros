@@ -15,10 +15,15 @@ export type SelfUpdateOutcome =
   | "pinned"
   | "unreachable"
   | "install-failed"
+  | "check-timed-out"
   | "rejected"
   | "rolled-back"
   /** The release isn't served yet or memory stayed too low for a restart. The next pass tries again. */
   | "deferred"
+
+export const SELF_UPDATE_FAILURE_OUTCOMES: ReadonlySet<SelfUpdateOutcome | "busy"> = new Set<SelfUpdateOutcome>([
+  "unreachable", "install-failed", "check-timed-out", "rejected", "rolled-back",
+])
 
 export interface SelfUpdateState {
   schemaVersion: 1
@@ -34,7 +39,7 @@ export interface SelfUpdateState {
   waitingInstalled?: boolean
   notifiedAgent?: string
   noticeError?: string
-  /** Versions that failed their smoke test or health check; never retried. */
+  /** Versions that failed validation, a completed smoke test or a health check; never retried. */
   failedVersions: string[]
   consecutiveFailures: number
 }

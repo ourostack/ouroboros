@@ -26,8 +26,8 @@ const V1_UPDATER: &str = "bot.ouro.updater";
 // INSTALL_TIMEOUT_MS in src/heart/versioning/release-sources.ts.
 const PASS_ENDS_WITHIN: Duration = Duration::from_secs(45 * 60);
 // 3 passes: this session for #3238 12-23, the three hours after which `ouro status` calls its
-// updater stale, so one lost connection isn't a red line; derived from formatUpdateStatusLine.
-const UNREACHABLE_IS_RED: u32 = 3;
+// updater stale, so one lost connection or slow check isn't a red line; derived from formatUpdateStatusLine.
+const TRANSIENT_IS_RED: u32 = 3;
 
 // 4 days: this session for #3238 12-23, a guess: the job is hourly, and a laptop can sleep through
 // a long weekend without its updates having stopped.
@@ -41,6 +41,9 @@ pub(crate) struct Kept {
     pub says: String,
     /// Passes in a row that reached no release source.
     pub unreachable: u32,
+    /// Passes in a row where the installed release's `--version` check timed out.
+    #[serde(default)]
+    pub check_timeouts: u32,
     /// The agent whose `autoUpdate` kept the job from running a pass. Only the job sees every
     /// agent its install starts; doctor and `ouro` read the one in another folder here.
     #[serde(default)]
@@ -210,8 +213,8 @@ fn run_within(
                 at_ms: now_ms,
                 ok: true,
                 says: held(&agent),
-                unreachable: 0,
                 held: Some(agent),
+                ..Kept::default()
             };
             keep(home, &kept);
             return Some(kept.says);
@@ -237,20 +240,21 @@ fn run_within(
         ),
         Err(e) => (false, format!("`ouro` could not start: {e}")),
     };
-    let unreachable = if !ok && says.starts_with("unreachable") {
-        kept(home).map_or(0, |k| k.unreachable) + 1
-    } else {
-        0
-    };
-    let kept = Kept {
+    let mut pass = Kept {
         at_ms: now_ms,
         ok,
         says,
-        unreachable,
-        held: None,
+        ..Kept::default()
     };
-    keep(home, &kept);
-    Some(kept.says)
+    if !ok {
+        if pass.says.starts_with("unreachable:") {
+            pass.unreachable = kept(home).map_or(0, |k| k.unreachable).saturating_add(1);
+        } else if pass.says.starts_with("check-timed-out:") {
+            pass.check_timeouts = kept(home).map_or(0, |k| k.check_timeouts).saturating_add(1);
+        }
+    }
+    keep(home, &pass);
+    Some(pass.says)
 }
 
 fn keep(home: &Path, kept: &Kept) {
@@ -346,11 +350,13 @@ fn says(kept: Option<&Kept>, installed_ms: u64, now_ms: u64) -> Line {
             ..start()
         };
     }
-    if kept.ok || (1..UNREACHABLE_IS_RED).contains(&kept.unreachable) {
+    if kept.ok || (1..TRANSIENT_IS_RED).contains(&kept.unreachable.max(kept.check_timeouts)) {
         return Line::green(AREA, format!("last update check {when}: {}", kept.says));
     }
     let fix = if Some(kept.says.as_str()) == ouro_cli::no_node(b"ouro needs Node ") {
         "`brew install node`; the next hourly check then finds it".into()
+    } else if kept.says.starts_with("rejected:") || kept.says.starts_with("rolled-back:") {
+        "wait for a newer release; `ouro update --check` shows what's available".into()
     } else {
         format!("it is tried again within the hour; `{TOOL_NAME} update --at-lull` tries now")
     };
@@ -587,6 +593,52 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
         let said = run_within(hangs.path(), &[], &no_job, 1_000, time).unwrap();
         assert!(said.contains("was stopped"), "{said}");
         assert!(hangs.red());
+    }
+
+    #[test]
+    fn only_three_consecutive_version_check_timeouts_turn_doctor_red() {
+        let slow = "echo 'self-update: check-timed-out: --version timed out'; exit 1";
+        let home = Home::new(slow, &[v2(json!({}))]);
+        let mut now = 0;
+        let mut pass = || {
+            now += 3_600_000;
+            run(home.path(), &[], &no_job, now).unwrap();
+            says(kept(home.path()).as_ref(), 0, now)
+        };
+        assert!(pass().ok);
+        assert!(pass().ok);
+        let third = pass();
+        assert!(!third.ok && third.says.contains("--version timed out"));
+        assert!(third.fix.unwrap().contains("ouro-v2 update --at-lull"));
+        home.install("echo 'self-update: updated: a -> b'");
+        assert!(pass().ok);
+        home.install(slow);
+        assert!(pass().ok);
+        assert!(pass().ok);
+        home.install("echo 'self-update: unreachable: offline'; exit 1");
+        assert!(pass().ok);
+        home.install(slow);
+        assert!(pass().ok);
+    }
+
+    #[test]
+    fn doctor_waits_for_a_newer_release_after_a_rejection_or_rollback() {
+        for result in [
+            "rejected: b failed its pre-activation check: wrong version",
+            "rejected: latest b failed its checks on this machine earlier; staying on a until a newer release ships",
+            "rolled-back: b did not come up healthy; rolled back to a",
+        ] {
+            let home = Home::new(
+                &format!("echo 'self-update: {result}'; exit 1"),
+                &[v2(json!({}))],
+            );
+            assert_eq!(home.run().as_deref(), Some(result));
+            let line = says(kept(home.path()).as_ref(), 0, 2_000);
+            assert!(!line.ok);
+            let fix = line.fix.unwrap();
+            assert!(fix.contains("newer release"), "{fix}");
+            assert!(!fix.contains("within the hour") && !fix.contains("--at-lull"));
+        }
     }
 
     #[test]

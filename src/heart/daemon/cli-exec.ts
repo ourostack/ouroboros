@@ -87,6 +87,7 @@ import {
 import { getDefaultModelForProvider, getProviderModelMismatchMessage } from "../provider-models"
 import { getOuroCliHome, buildChangelogCommand, compareCliVersions } from "../versioning/ouro-version-manager"
 import type { VersionIntent } from "../versioning/version-intent"
+import { SELF_UPDATE_FAILURE_OUTCOMES } from "../versioning/update-state"
 import { isTarballNotServedYet, ReleaseInstallError } from "../versioning/release-sources"
 import { CLI_UPDATE_CHECK_TIMEOUT_MS, type CheckForUpdateResult } from "../versioning/update-checker"
 import { syncNow } from "../sync"
@@ -7774,8 +7775,6 @@ export function writeVersionIntentWithRecoveryLauncher(deps: OuroCliDeps, intent
   }
   deps.writeVersionIntent(intent)
 }
-
-export const SELF_UPDATE_FAILURE_OUTCOMES = new Set(["unreachable", "install-failed", "rejected", "rolled-back"])
 
 /**
  * Installs or refreshes the hourly updater and says what happened. Call it after an update pass, so the updater's first

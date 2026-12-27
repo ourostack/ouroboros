@@ -77,6 +77,18 @@ describe("what keeps ouro up to date on a Mac", () => {
     expect(macUpdates(home)).toEqual({ by: "held", heldBy: "slugger" })
   })
 
+  it("agrees with doctor's timeout threshold and does not promise to install a rejected release", () => {
+    bundle("slugger", "{}", "rust-v2")
+    for (const [check_timeouts, works] of [[1, true], [2, true], [3, false]] as const) {
+      ouroV2Ran(1, { ok: false, says: "check-timed-out: --version timed out", check_timeouts })
+      expect(macUpdates(home)).toMatchObject({ by: "ouro-v2", works })
+    }
+    ouroV2Ran(1, { ok: false, says: "rejected: latest b failed its checks on this machine earlier; staying on a until a newer release ships" })
+    const message = renderMacUpdates(macUpdates(home))
+    expect(message).toContain("until a newer release")
+    expect(message).not.toContain("updates it now")
+  })
+
   it("is v1's alone on a Mac with a v1 agent, or none", () => {
     expect(macUpdates(home)).toEqual({ by: "nothing" })
     bundle("slugger", JSON.stringify({ autoUpdate: false }), "rust-v2")
