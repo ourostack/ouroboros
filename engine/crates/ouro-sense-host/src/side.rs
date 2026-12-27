@@ -300,7 +300,7 @@ impl Host {
         );
         let transport = self.unprompted_transport(sense);
         // With no turn there, the chat's history has it for the next one.
-        let _ = self.steer_active_turn(&transport, conversation_id, &words);
+        let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
     }
 
     /// Whether anything reached the chat of `p` since `since_ms`, and when it last did.
@@ -511,7 +511,7 @@ impl Host {
         {
             let note = format!("[Your side turn tried to tell them how it stands. {wrote}]");
             // With no turn there, nobody is about to.
-            let _ = self.steer_active_turn(&p.transport, &p.conversation_id, &note);
+            let _ = self.steer_active_note(&p.transport, &p.conversation_id, &note, None, false);
         }
         self.emit(
             "side_turn",
