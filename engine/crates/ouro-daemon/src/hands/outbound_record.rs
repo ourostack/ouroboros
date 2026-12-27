@@ -580,11 +580,18 @@ impl PendingRecord {
         if self.note && arc.refused_steer_read(&id)?.is_some() {
             return Ok(true);
         }
-        for message in history.iter().rev().filter(|m| holds_note(m, &id)) {
-            // A refused turn disappears from later prompts. Its guidance cannot stand
-            // in for a delivered send, which remains visible independently of the turn.
+        for (index, message) in history.iter().enumerate().rev() {
+            if !holds_note(message, &id) {
+                continue;
+            }
+            // Approval can checkpoint the ID on a continuation. Like hide_refused, follow
+            // the nearest opening, but never hide a send recorded independently of a turn.
             if !self.note
-                && let Some(key) = crate::resume::turn_key(message)
+                && !message.proactive_outbound
+                && let Some(key) = history[..=index]
+                    .iter()
+                    .rev()
+                    .find_map(crate::resume::turn_key)
                 && arc.turn_refused(key)?
             {
                 continue;
@@ -608,6 +615,53 @@ impl PendingRecord {
         Message::assistant_text(self.words())
             .with_proactive_outbound()
             .with_id(self.history_id())
+    }
+}
+
+/// When a cut splits a turn, keep the send IDs with their surviving lines. Never carry a
+/// note, or use a quote in a later turn as evidence of the earlier delivery.
+pub(crate) fn keep_send_ids(dropped: &[Message], kept: &mut [Message]) {
+    use std::collections::{HashMap, VecDeque};
+
+    let opening = |m: &Message| crate::resume::turn_key(m).is_some();
+    let start = dropped.iter().rposition(opening).unwrap_or(0);
+    let dropped = &dropped[start..];
+    // Two sends can have identical words and time. A resumed checkpoint, on the
+    // other hand, can list the same delivery again.
+    let mut ids: HashMap<_, VecDeque<_>> = HashMap::new();
+    for id in dropped.iter().flat_map(|m| &m.read_notes) {
+        if let Some((_, hash)) = id.strip_prefix(SEND_MARK).and_then(|s| s.split_once(':')) {
+            let deliveries = ids.entry(hash).or_default();
+            if !deliveries.contains(&id) {
+                deliveries.push_back(id);
+            }
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    // Account for lines that went with the opening before matching any that stayed.
+    let mut take = |block: &ContentBlock| match block {
+        ContentBlock::Text { text, .. } if text.starts_with(SENT_PREFIX) => {
+            ids.get_mut(digest(text).as_str())?.pop_front()
+        }
+        _ => None,
+    };
+    for message in dropped.iter().filter(|m| m.role == Role::User) {
+        for block in &message.content {
+            take(block);
+        }
+    }
+    for message in kept
+        .iter_mut()
+        .take_while(|m| !opening(m))
+        .filter(|m| m.role == Role::User)
+    {
+        for id in message.content.iter().filter_map(&mut take) {
+            if !message.read_notes.contains(id) {
+                message.read_notes.push(id.clone());
+            }
+        }
     }
 }
 
@@ -1223,6 +1277,10 @@ mod tests {
             .refuse_turn("refused", "safety", None, &[], &Default::default(), 2_000)
             .unwrap();
         drain_pending_with_store(root, &store, session).unwrap();
+        // A crash after the append left the file behind. The independent record is
+        // still visible even though the nearest turn was refused.
+        write_pending(root, &pending).unwrap();
+        drain_pending_with_store(root, &store, session).unwrap();
         let mut saved = load_session_history_authoritative(&store, session, root)
             .unwrap()
             .messages;
@@ -1231,6 +1289,31 @@ mod tests {
             ouro_core::message::sendable_messages(&saved),
             [pending.message()]
         );
+    }
+
+    #[test]
+    fn a_trim_never_transfers_a_delivery_id_to_a_quote() {
+        let gone = live_guidance("send_message", None, 1_000, "Gone.");
+        let kept = live_guidance("send_message", None, 2_000, "Kept.");
+        let id = send_id("second", &kept);
+        let mut opening = Message::user_text("start").with_id("turn:one");
+        opening.read_notes = vec![send_id("first", &gone), id.clone(), "note:helper:1".into()];
+        let mut continuation = Message::user_text(ouro_core::turn::CONTINUE_PROMPT);
+        continuation.read_notes = opening.read_notes.clone();
+        let dropped = [opening, Message::user_text(&gone), continuation];
+        let mut tail = [
+            Message::user_text(&gone),
+            Message::user_text(&kept),
+            Message::user_text(&kept).with_id("turn:two"),
+        ];
+        keep_send_ids(&dropped, &mut tail);
+        assert!(tail[0].read_notes.is_empty());
+        assert_eq!(tail[1].read_notes, [id]);
+        assert!(tail[2].read_notes.is_empty());
+        // A second cut takes the genuine line, leaving just the next turn's exact quote.
+        let (dropped, quote) = tail.split_at_mut(2);
+        keep_send_ids(dropped, quote);
+        assert!(!TakenSends::of(quote).holds(&kept));
     }
 
     #[test]
