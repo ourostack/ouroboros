@@ -1060,13 +1060,47 @@ describe("rest tool in runAgent", () => {
       expect(result).toMatchObject({ outcome: "settled" })
     })
 
+    it("doesn't force the old change again once an approved different one has run", async () => {
+      mockCreate.mockReturnValueOnce(makeStream(settleChunks("done.")))
+      const result = await runAgent([
+        { role: "user", content: request },
+        { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: args("one") } }] },
+        { role: "tool", tool_call_id: "call_failed", content: "error: busy" },
+        { role: "user", content: request },
+        { role: "assistant", tool_calls: [{ id: "call_approved", type: "function", function: { name: "house_chore", arguments: args("two") } }] },
+        { role: "tool", tool_call_id: "call_approved", content: JSON.stringify({ version: 2 }) },
+      ] as any[], makeCallbacks(), "telegram", undefined, { tools: tools as any, execTool: vi.fn() })
+      expect(offered(0)).toContain("settle")
+      expect(result).toMatchObject({ outcome: "settled" })
+    })
+
+    it("still holds a second failed change when the first is made twice", async () => {
+      const batch = makeStream([makeChunk(undefined, ["a", "b"].map((id, index) => ({ index, id, function: { name: "house_chore", arguments: args("one") } })))])
+      mockCreate.mockReturnValueOnce(call("house_chore", args("two"), "c1"))
+      mockCreate.mockReturnValueOnce(batch)
+      mockCreate.mockReturnValueOnce(call("house_chore", args("three"), "c3"))
+      mockCreate.mockReturnValueOnce(makeStream(settleChunks("done.")))
+      await runAgent([
+        { role: "user", content: request },
+        ...["one", "three"].flatMap((key) => [
+          { role: "assistant", tool_calls: [{ id: `failed_${key}`, type: "function", function: { name: "house_chore", arguments: args(key) } }] },
+          { role: "tool", tool_call_id: `failed_${key}`, content: "error: busy" },
+        ]),
+        { role: "user", content: request },
+      ] as any[], makeCallbacks(), "telegram", undefined, { tools: tools as any, execTool: vi.fn(async () => JSON.stringify({ version: 2 })) })
+      expect(offered(2)).not.toContain("settle")
+      expect(offered(3)).toContain("settle")
+    })
+
     it("ends a turn that only keeps calling settle", async () => {
       mockCreate.mockImplementation(() => { if (mockCreate.mock.calls.length > 200) throw new Error("it never ended"); return makeStream(settleChunks("done.")) })
       const execTool = vi.fn()
       const result = await turn(execTool)
       expect(mockCreate.mock.calls.length).toBeLessThan(200)
       expect(execTool).not.toHaveBeenCalled()
-      expect(result.outcome).toBeDefined()
+      expect(result).toMatchObject({ outcome: "blocked", completion: { intent: "blocked" } })
+      expect(offered(1)).toContain("trip_ensure_ledger")
+      for (const name of ["settle", "rest", "speak", "observe"]) expect(offered(1)).not.toContain(name)
     })
   })
 

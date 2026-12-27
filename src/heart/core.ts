@@ -1073,6 +1073,9 @@ function effectFingerprint(name: string, rawArguments: string, selection: ToolSe
   return digestJson({ name, args })
 }
 
+/** Tools that speak to someone or end the turn: held back until an earlier failed change has run or another has. */
+const TELLS_OR_ENDS = new Set(["settle", "rest", "speak", "observe"])
+
 /** What an agent reads when it does something else while an earlier failed change is forced. */
 function notRunBecauseOfEarlierFailure(effects: HistoricalFailedEffect[]): string {
   const failed = effects.map((effect) => `${effect.name} ${truncateToolArguments(effect.arguments)}`).join("; ")
@@ -1099,6 +1102,7 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
 
   const effectsByCallId = new Map<string, HistoricalFailedEffect>()
   const failedEffects = new Map<string, HistoricalFailedEffect>()
+  const failedBefore = new Set<string>()
   // Scan through the end: an effect the approval runtime already ran after the current request (the owner tapped
   // Approve) is resolved by its success. A failure after the current request never adds a new forced effect.
   for (let index = prior.index + 1; index < messages.length; index += 1) {
@@ -1117,8 +1121,13 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     const effect = effectsByCallId.get(message.tool_call_id)
     if (!effect) continue
     if (toolResultIndicatesFailure(content)) {
-      if (index < current.index) failedEffects.set(effect.fingerprint, effect)
+      if (index < current.index) {
+        failedEffects.set(effect.fingerprint, effect)
+        failedBefore.add(effect.fingerprint)
+      }
     } else {
+      // A different change that ran for the current request (the owner approved it) is what the same words meant this time.
+      if (index > current.index && !failedBefore.has(effect.fingerprint)) return []
       failedEffects.delete(effect.fingerprint)
     }
   }
@@ -2062,8 +2071,8 @@ async function runCountedTurn(
   const NO_TOOL_CALL_MAX_RETRIES = 2;
   let unresolvedHistoricalEffects: HistoricalFailedEffect[] = [];
   let historicalToolFailureRetries = 0;
-  // Set once a different call was refused while an earlier failed change was forced. From then on every tool is offered except the
-  // ones that end the turn, until a change succeeds or a different one runs: the same words can ask for something new.
+  // Set once a different call was refused while an earlier failed change was forced. From then on every tool is offered except
+  // those in TELLS_OR_ENDS, until a change succeeds or a different one runs: the same words can ask for something new.
   let refusedAnotherChange = false;
   let providerIterations = 0;
   // Adaptive step budget: starts at the base, grows while tool calls make progress.
@@ -2080,6 +2089,21 @@ async function runCountedTurn(
   let stepReportTool: "settle" | "rest" = "settle";
   // A pre-dispatch contract check may reject the same call twice in a turn; after that it is advisory, so a check no call can satisfy never traps the turn.
   const requiredDispatchRejectionCounts = new Map<string, number>();
+  /** Ends the turn when an earlier failed change never ran again: whatever the agent says, nobody may read it as done. */
+  const endWithoutConfirming = (toolNames: string[]): void => {
+    const blockedAnswer = "I stopped without confirming the change that failed earlier, so it may not be done."
+    emitNervesEvent({
+      level: "warn",
+      component: "engine",
+      event: "engine.historical_tool_failure_retry",
+      message: "unresolved historical effect exhausted deterministic tool-call retries; failing closed",
+      meta: { provider: providerRuntime.id, model: providerRuntime.model, toolNames, cap: NO_TOOL_CALL_MAX_RETRIES },
+    });
+    pushGenerated({ role: "assistant", content: blockedAnswer })
+    callbacks.onTextChunk(blockedAnswer)
+    completion = { answer: blockedAnswer, intent: "blocked" }
+    outcome = "blocked"
+  }
   const budgetExhausted = (): boolean => {
     if (providerIterations < stepBudget) return false
     if (progressedRecently() && stepBudget < stepBudgetCeiling) {
@@ -2325,6 +2349,7 @@ async function runCountedTurn(
     beforeHandler: () => callbacks.onToolDispatch?.(name),
   })
   unresolvedHistoricalEffects = historicalFailedEffectsForExactRepeatedRequest(messages, toolSelection)
+  const failedEarlier = new Set(unresolvedHistoricalEffects.map((effect) => effect.fingerprint))
 
   // Rebase provider-owned turn state from canonical messages at user-turn start.
   // This prevents stale provider caches from replaying prior-turn context.
@@ -2385,7 +2410,7 @@ async function runCountedTurn(
       ? candidateActiveTools.filter((tool) => tool.function.name === stepReportTool)
       : forcingHistoricalEffect
       ? candidateActiveTools.filter((tool) => refusedAnotherChange
-        ? tool.function.name !== "settle" && tool.function.name !== "rest"
+        ? !TELLS_OR_ENDS.has(tool.function.name)
         : forcedHistoricalToolNames.has(tool.function.name))
       : candidateActiveTools
     const activeToolNames = new Set(activeTools.map((tool) => tool.function.name));
@@ -2681,6 +2706,14 @@ async function runCountedTurn(
       }
       const settlingNow = result.toolCalls.length === 1 && (result.toolCalls[0].name === "settle" || result.toolCalls[0].name === "rest") && activeToolNames.has(result.toolCalls[0].name)
       if (stepReportIteration === null && result.toolCalls.length > 0 && !settlingNow && budgetExhausted()) {
+        if (forcingHistoricalEffect) {
+          streamCallbackBuffer?.discard()
+          callbacks.onClearText?.()
+          turnTally.stepBudgetExhausted()
+          endWithoutConfirming([...forcedHistoricalToolNames])
+          done = true
+          continue
+        }
         const wrapUpTool = candidateToolNames.has("settle") ? "settle" : candidateToolNames.has("rest") ? "rest" : null
         if (!wrapUpTool) {
           throw new Error(`provider iteration limit exhausted at response ${stepBudget} before tool execution`)
@@ -2733,18 +2766,7 @@ async function runCountedTurn(
           callbacks.onClearText?.();
           const retryableHistoricalTools = [...forcedHistoricalToolNames]
           if (historicalToolFailureRetries >= NO_TOOL_CALL_MAX_RETRIES) {
-            const blockedAnswer = "I stopped without confirming the change that failed earlier, so it may not be done."
-            emitNervesEvent({
-              level: "warn",
-              component: "engine",
-              event: "engine.historical_tool_failure_retry",
-              message: "unresolved historical effect exhausted deterministic tool-call retries; failing closed",
-              meta: { provider: providerRuntime.id, model: providerRuntime.model, toolNames: retryableHistoricalTools, cap: NO_TOOL_CALL_MAX_RETRIES },
-            });
-            pushGenerated({ role: "assistant", content: blockedAnswer })
-            callbacks.onTextChunk(blockedAnswer)
-            completion = { answer: blockedAnswer, intent: "blocked" }
-            outcome = "blocked"
+            endWithoutConfirming(retryableHistoricalTools)
             done = true
             continue
           }
@@ -2764,7 +2786,7 @@ async function runCountedTurn(
           });
           rejectAttempt(msg, [{
             role: "user",
-            content: `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Only that tool is available now. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
+            content: `this exact request previously reached a tool that is advertised again now. Its unresolved historical effect is through ${retryableHistoricalTools.join(", ")}. Read current state if needed, then retry the exact failed effect. Do not report completion until the effect succeeds.`,
           }]);
           continue;
         }
@@ -2902,7 +2924,7 @@ async function runCountedTurn(
         const preCallMessages = structuredClone(messages.filter((message) => message.role !== "system"))
         // A held-back door called by name (find_tools's description lists every one) counts as found: it is checked
         // against its own schema, runs, and stays loaded. A step narrowed to one tool admits none.
-        const calledHeldBack = activeTools === candidateActiveTools
+        const calledHeldBack = activeTools === candidateActiveTools || (stepReportIteration === null && refusedAnotherChange)
           ? deferralPool.filter((tool) => !activeToolNames.has(tool.function.name) && result.toolCalls.some((call) => call.name === tool.function.name))
           : []
         // Not advertised means not yet loaded, so each is new to the loaded list.
@@ -2914,7 +2936,7 @@ async function runCountedTurn(
         if (invalidCall) {
           streamCallbackBuffer?.discard()
           const unadvertisedCall = validatedCalls.find((entry) => !callableToolNames.has(entry.call.name))
-          const refusedForEarlierFailure = unadvertisedCall !== undefined && forcingHistoricalEffect && stepReportIteration === null && candidateToolNames.has(unadvertisedCall.call.name)
+          const refusedForEarlierFailure = unadvertisedCall !== undefined && forcingHistoricalEffect && stepReportIteration === null && [...candidateActiveTools, ...deferralPool].some((tool) => tool.function.name === unadvertisedCall.call.name)
           if (refusedForEarlierFailure) refusedAnotherChange = true
           const rejections: string[] = []
           for (const entry of validatedCalls) {
@@ -3837,7 +3859,7 @@ async function runCountedTurn(
               if (!requiredToolCallNames.includes(requiredName)) requiredToolCallNames.push(requiredName)
             }
           }
-          if (invoked && refusedAnotherChange && currentEffectFingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === currentEffectFingerprint)) unresolvedHistoricalEffects = []
+          if (invoked && refusedAnotherChange && currentEffectFingerprint && !failedEarlier.has(currentEffectFingerprint)) unresolvedHistoricalEffects = []
           if (success && currentEffectFingerprint && !toolResultIndicatesFailure(toolResult)) {
             unresolvedHistoricalEffects = unresolvedHistoricalEffects.filter(
               (effect) => effect.fingerprint !== currentEffectFingerprint,
