@@ -1,6 +1,8 @@
 //! What the model actually hears after the running engine changes.
 
-use ouro_core::{ContentBlock, ModelError, ModelEvent, ModelRequest, StopReason, Trust};
+use ouro_core::{
+    CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, StopReason, Trust,
+};
 use ouro_daemon::{Daemon, ENGINE_VERSION, TurnRequest};
 use ouro_mind::{prompt::turn_context_of, testing::ScriptedModel};
 use serde_json::json;
@@ -228,4 +230,115 @@ fn interrupting_the_receipt_cannot_leave_a_saved_step_without_it() {
     let requests = model.requests();
     assert!(notice(&requests[1]).is_some());
     assert_eq!(notice(&requests[2]), None);
+}
+
+#[test]
+fn guided_retry_keeps_the_guidance_but_only_one_notice() {
+    for another_session_first in [false, true] {
+        let dir = bundle(Some("v2-alpha.9"));
+        let root = dir.path().join("reader.ouro");
+        let mut req = turn("guided");
+        req.inbound_key = Some("guided-opening".into());
+        let first = Daemon::open(&root).unwrap();
+        let cancel = CancelToken::new();
+        cancel.steer("Keep the blue folder");
+        let outage = ScriptedModel::failing(ModelError::Unavailable("before output".into()));
+        assert!(first.run_turn_unjournaled(&req, &outage, cancel).is_err());
+        let expected = format!("Ouroboros updated from v2-alpha.9 to {ENGINE_VERSION}.");
+        let count = |r: &ModelRequest| {
+            r.messages
+                .iter()
+                .map(|m| m.text().matches(&expected).count())
+                .sum::<usize>()
+        };
+        assert_eq!(count(&outage.requests()[0]), 1);
+        let saved = first
+            .arc_store()
+            .unwrap()
+            .session_history_blob("guided")
+            .unwrap()
+            .unwrap();
+        assert!(saved.contains("Keep the blue folder"));
+        let opening: Vec<ouro_core::Message> = serde_json::from_str(&saved).unwrap();
+        let first_request = outage.requests();
+        let original = turn_context_of(&first_request[0].messages[0]).unwrap();
+        let without_notice = original.split_once("\nOuroboros ").unwrap().0;
+        assert_eq!(
+            turn_context_of(&opening[0]).unwrap(),
+            format!("{without_notice}\n</turn_context>")
+        );
+        drop(first);
+
+        let retry = Daemon::open(&root).unwrap();
+        let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+        if another_session_first {
+            retry.run_turn(&turn("other"), &model).unwrap();
+        }
+        retry
+            .run_turn_unjournaled(&req, &model, CancelToken::new())
+            .unwrap();
+        let requests = model.requests();
+        let resumed = requests.last().unwrap();
+        assert!(
+            resumed
+                .messages
+                .iter()
+                .any(|m| m.text().contains("Keep the blue folder"))
+        );
+        assert_eq!(requests.iter().map(count).sum::<usize>(), 1);
+        assert_eq!(count(resumed), usize::from(!another_session_first));
+        assert!(!saved.contains(&expected));
+    }
+}
+
+#[test]
+fn returning_from_a_legacy_build_announces_its_version_once() {
+    let dir = bundle(Some("v2-alpha.8"));
+    let root = dir.path().join("reader.ouro");
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+    Daemon::open(&root)
+        .unwrap()
+        .run_turn(&turn("before"), &model)
+        .unwrap();
+    // This is the only marker a daemon predating notices wrote when it ran.
+    ouro_arc::update_bundle_runtime_version(&root, "v2-alpha.9").unwrap();
+    let returned = Daemon::open(&root).unwrap();
+    returned.run_turn(&turn("back"), &model).unwrap();
+    returned.run_turn(&turn("later"), &model).unwrap();
+    let requests = model.requests();
+    let expected = format!("Ouroboros updated from v2-alpha.9 to {ENGINE_VERSION}.");
+    assert_eq!(notice(&requests[1]), Some(expected.as_str()));
+    assert_eq!(notice(&requests[2]), None);
+}
+
+#[test]
+fn an_unreported_intermediate_build_does_not_replace_the_baseline() {
+    for initial in ["v2-alpha.7", ENGINE_VERSION] {
+        let dir = bundle(Some(initial));
+        let root = dir.path().join("reader.ouro");
+        let arc = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+        arc.seed_runtime_version(&root, "v2-alpha.8").unwrap();
+        ouro_arc::update_bundle_runtime_version(&root, "v2-alpha.8").unwrap();
+        drop(arc);
+        let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+        Daemon::open(&root)
+            .unwrap()
+            .run_turn(&turn("next"), &model)
+            .unwrap();
+        let expected = (initial != ENGINE_VERSION)
+            .then(|| format!("Ouroboros updated from {initial} to {ENGINE_VERSION}."));
+        assert_eq!(notice(&model.requests()[0]), expected.as_deref());
+    }
+}
+
+#[test]
+fn migrating_from_v1_is_not_a_rollback() {
+    let dir = bundle(Some("0.1.0-alpha.1814"));
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+    Daemon::open(dir.path().join("reader.ouro"))
+        .unwrap()
+        .run_turn(&turn("migrated"), &model)
+        .unwrap();
+    let expected = format!("Ouroboros changed from 0.1.0-alpha.1814 to {ENGINE_VERSION}.");
+    assert_eq!(notice(&model.requests()[0]), Some(expected.as_str()));
 }

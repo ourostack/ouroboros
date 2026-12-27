@@ -6587,15 +6587,13 @@ impl Daemon {
         note_ran(&history);
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
+            let mut saved = stored(looped.saved(history));
             let since = history.get(turn_start..).unwrap_or_default();
             let answered = since.iter().any(|m| m.role == Role::Assistant);
-            let told = (answered && version_claim.is_some()).then_some(ENGINE_VERSION);
-            if self.checkpoint_history(
-                &req.session,
-                &stored(looped.saved(history)),
-                &history_gen,
-                told,
-            ) {
+            let told = version_claim
+                .as_ref()
+                .and_then(|claim| claim.for_save(&mut saved, key, answered));
+            if self.checkpoint_history(&req.session, &saved, &history_gen, told) {
                 if answered {
                     version_claim = None;
                 }
@@ -6676,14 +6674,15 @@ impl Daemon {
         let before = kept.len() + trim.messages_dropped;
         let outcome =
             outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
-        let saved = stored(looped.saved(&history));
-        let told = (version_claim.is_some()
-            && history
-                .get(turn_start..)
-                .unwrap_or_default()
-                .iter()
-                .any(|m| m.role == Role::Assistant))
-        .then_some(ENGINE_VERSION);
+        let mut saved = stored(looped.saved(&history));
+        let told = version_claim.as_ref().and_then(|claim| {
+            let since = history.get(turn_start..).unwrap_or_default();
+            claim.for_save(
+                &mut saved,
+                key,
+                since.iter().any(|m| m.role == Role::Assistant),
+            )
+        });
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get(), told)
             .inspect_err(|_| {

@@ -26,6 +26,17 @@ const APPROVAL_DISPOSITION_PREFIX: &str = "approval_disposition:";
 const SESSION_HISTORY_BLOB_PREFIX: &str = "session_history:";
 
 const RUNTIME_VERSION: &str = "runtime_version_told";
+const OBSERVED_VERSION: &str = "runtime_version_observed";
+
+fn runtime_version(conn: &rusqlite::Connection, key: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = ?1",
+        [key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(Into::into)
+}
 
 fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
@@ -715,39 +726,40 @@ impl ArcStore {
         })
     }
 
-    /// Before refreshing bundle-meta.json, preserve the old daemon's version once. Later boots
-    /// (even several before a conversation) must not overwrite an unreported change.
+    /// An older daemon only refreshes bundle-meta.json. If its version differs from the last
+    /// boot recorded here, use it as the baseline, without overwriting a pending notice.
     pub fn seed_runtime_version(&self, bundle: &std::path::Path, current: &str) -> Result<()> {
-        if self.told_runtime_version()?.is_some() {
-            return Ok(());
-        }
-        let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle))?;
-        let previous = meta
-            .get("runtimeVersion")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
-            })
-            .unwrap_or(current);
-        self.lock_conn().execute(
-            "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2)) ON CONFLICT(key) DO NOTHING",
-            params![RUNTIME_VERSION, previous],
-        )?;
-        Ok(())
+        self.transaction(|tx| {
+            let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle))?;
+            let previous = meta
+                .get("runtimeVersion")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+                });
+            let told = runtime_version(tx.conn(), RUNTIME_VERSION)?;
+            let observed = runtime_version(tx.conn(), OBSERVED_VERSION)?;
+            let record = |key: &str, version: &str| {
+                tx.conn().execute(
+                    "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2))
+                     ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1
+                     WHERE body != excluded.body",
+                    params![key, version],
+                )
+            };
+            if told.is_none() || told == observed {
+                record(RUNTIME_VERSION, previous.or(told.as_deref()).unwrap_or(current))?;
+            }
+            record(OBSERVED_VERSION, current)?;
+            Ok(())
+        })
     }
 
     pub fn told_runtime_version(&self) -> Result<Option<String>> {
-        self.lock_conn()
-            .query_row(
-                "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = ?1",
-                [RUNTIME_VERSION],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
+        runtime_version(&self.lock_conn(), RUNTIME_VERSION)
     }
 
     /// Persists authoritative session history JSON under `session_history:<session_id>` inside
