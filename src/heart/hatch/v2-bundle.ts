@@ -11,10 +11,15 @@ function readJson(file: string): JsonRecord {
   return JSON.parse(fs.readFileSync(file, "utf-8")) as JsonRecord
 }
 
+/** Says in `bundle-meta.json` that the bundle is an ouro-v2 agent's, and keeps the rest of it. */
+export function markOuroV2(bundleRoot: string): void {
+  const meta = path.join(bundleRoot, "bundle-meta.json")
+  writeJsonAtomicSync(meta, { ...(fs.existsSync(meta) ? readJson(meta) : {}), engine: "rust-v2" })
+}
+
 /** Marks a new bundle as ouro-v2's: the engine, the names ouro-v2 has for the two lanes, and what this machine alone needs kept out of git: `state/`, which its sync asks for, and Desk's search index. */
 export function makeV2Bundle(bundleRoot: string): void {
-  const meta = path.join(bundleRoot, "bundle-meta.json")
-  writeJsonAtomicSync(meta, { ...readJson(meta), engine: "rust-v2" })
+  markOuroV2(bundleRoot)
   fs.writeFileSync(path.join(bundleRoot, ".gitignore"), "state/\ndesk/.state/\n", "utf-8")
   const config = path.join(bundleRoot, "agent.json")
   const { provider: _provider, humanFacing, agentFacing, ...rest } = readJson(config)
