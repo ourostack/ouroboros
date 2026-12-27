@@ -356,6 +356,7 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     { prompt: "ordinary", scoped: false },
     { prompt: "scoped", scoped: true },
   ])("acknowledges an advisory only if the $prompt request carried it", async ({ scoped }) => {
+    fs.writeFileSync(path.join(agentRoot, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
     const notice = "synthetic bundle notice"
     const prompts: string[] = []
     const delivered = vi.fn()
