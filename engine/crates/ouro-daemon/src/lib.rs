@@ -2864,6 +2864,7 @@ impl Daemon {
                 sense_host: Arc::clone(&self.sense_host),
                 skills: Arc::new(extensions.skills.clone()),
                 mcp_tools: Arc::clone(&self.mcp_tools),
+                event_relay: senses::events::Relay::of(self),
                 runtime_info: self.runtime_introspection(),
                 session_locks: Arc::clone(&self.session_locks),
                 steering: Some(Arc::clone(&self.steering)),

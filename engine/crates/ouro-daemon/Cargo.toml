@@ -21,6 +21,7 @@ ouro-providers.workspace = true
 ouro-sandbox.workspace = true
 ouro-hands.workspace = true
 regex.workspace = true
+regex-syntax = "0.8"
 ouro-mcp.workspace = true
 ouro-sense-host.workspace = true
 ouro-sense-sdk.workspace = true

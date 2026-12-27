@@ -1147,6 +1147,38 @@ fn a_monitor_runs_the_command_inside_timeout() {
 }
 
 #[test]
+fn the_pr_watch_alternative_wakes_on_a_merge_without_a_relay() {
+    let w = world();
+    let (watch, error) = w.call(
+        "schedule_task",
+        json!({"title": "PR closed", "prompt": "Tell me.", "on_event": "^github example/project#42 pull_request closed"}),
+    );
+    assert!(!error, "{watch}");
+    let warning = watch["warning"].as_str().unwrap();
+    let pattern = "^(CLOSED|MERGED)$";
+    assert!(
+        warning.contains(pattern)
+            && warning.contains("wake_on: line")
+            && warning.contains("gh pr view"),
+        "{warning}"
+    );
+    let Some(id) = w.monitor(
+        r#"gh() { echo "$state"; }; for state in OPEN MERGED; do gh pr view 42 -R example/project --json state --jq .state; done"#,
+        json!({"wake_on": "line", "match": pattern, "target_sense": "cli", "target_conversation_id": "pr"}),
+    ) else {
+        return;
+    };
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    assert_eq!(
+        scan(&w.daemon, w.daemon.clock().now_ms()).fired,
+        std::slice::from_ref(&id)
+    );
+    let wake = w.record(&id).wake.unwrap();
+    assert_eq!(wake.reason, "matched");
+    assert_eq!(wake.lines, ["MERGED"]);
+}
+
+#[test]
 fn a_line_monitor_queues_a_match_that_lands_during_a_wake_and_stops_after_max_wakes() {
     let w = world();
     let Some(id) = w.monitor(
