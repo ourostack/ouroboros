@@ -7032,25 +7032,29 @@ impl Daemon {
         if self.custom_tools.is_some() {
             return (shared.base_tools)();
         }
-        let mut base = self.live_tools(shared);
+        let base = self.live_tools(shared);
         let Some(model) = child_model else {
             return base;
         };
-        // The spawner and its default read-only grant must see the same surviving destinations.
-        if let Some(original) = bindings {
-            let allowed = base
-                .descriptors()
-                .into_iter()
-                .filter(|d| d.binding.as_ref() == original.get(&d.name))
-                .map(|d| d.name)
-                .collect();
-            base = Arc::new(NarrowedTools::new(base, allowed));
-        }
+        // A spawn that waited with the approval must not give its child a replaced server. The
+        // turn itself keeps every tool, so the model can ask again.
+        let for_children = match bindings {
+            Some(original) => {
+                let allowed = base
+                    .descriptors()
+                    .into_iter()
+                    .filter(|d| d.binding.as_ref() == original.get(&d.name))
+                    .map(|d| d.name)
+                    .collect();
+                Arc::new(NarrowedTools::new(Arc::clone(&base), allowed))
+            }
+            None => Arc::clone(&base),
+        };
         let spawner = Arc::new(DaemonSubagentSpawner::new(DaemonSubagentRuntime {
             #[cfg(windows)]
             foreground: self.foreground_scope(&cfg_preview.session_id),
             model,
-            tools: Arc::clone(&base),
+            tools: for_children,
             policy: self.policy.clone(),
             hooks: Arc::clone(hooks),
             redactor: Arc::clone(&self.redactor),
@@ -7284,7 +7288,7 @@ impl Daemon {
                     &hooks,
                     self.subagent_turn_config(req, &model_name, &evidence),
                     child_model,
-                    checkpoint.as_ref().map(|cp| &cp.tool_bindings),
+                    checkpoint.as_ref().and_then(|cp| cp.bindings()),
                 )),
             ])),
         );

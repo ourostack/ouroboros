@@ -39,8 +39,8 @@ use crate::credentials::CredentialManager;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
-    CancelToken, Clock, Effect, OsRng, SystemClock, ToolCall, ToolContext, ToolDescriptor,
-    ToolExecutor, ToolOutcome, Trust, random_hex,
+    CancelToken, Clock, Effect, SystemClock, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
+    ToolOutcome, Trust,
 };
 use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
@@ -335,7 +335,8 @@ struct ServerView {
 /// across a reconnect, but never across a removal and re-addition, even with identical settings.
 struct Server {
     entry: McpServerEntry,
-    /// A checkpoint can outlive the in-memory route. Never persist launch settings as identity.
+    /// What a pending approval remembers of its server. A digest of the settings, so an approval
+    /// outlives a daemon restart but not an edit, and the settings themselves are never saved.
     binding: String,
     restart: Mutex<()>,
 }
@@ -372,8 +373,8 @@ impl ServerSlot {
     fn new(entry: McpServerEntry) -> Self {
         Self {
             server: Arc::new(Server {
+                binding: crate::sha256_hex(format!("{entry:?}").as_bytes()),
                 entry,
-                binding: random_hex(&OsRng, 16),
                 restart: Mutex::new(()),
             }),
             state: ServerState::Pending,
@@ -2276,11 +2277,16 @@ impl McpClientTools {
 
         // Dropping our Arc<Client> closes the connection only after its last call finishes.
         // Both that close and aborting a start can wait for a child; never hold the registry.
-        for slot in old {
-            if let ServerState::Starting(startup) = slot.state {
-                startup.abort();
+        // Each can take seconds, so they end side by side: the next turn waits for one, not all.
+        std::thread::scope(|scope| {
+            for slot in old {
+                scope.spawn(move || {
+                    if let ServerState::Starting(startup) = slot.state {
+                        startup.abort();
+                    }
+                });
             }
-        }
+        });
     }
 
     /// Connects all configured MCP servers in parallel on first call. Failures are captured in
@@ -3040,17 +3046,45 @@ impl InnerState {
     }
 }
 
-/// A turn can spend time waiting for the model or another tool. Bind the tools it was offered
-/// to those server identities, without holding any connection open while the turn thinks.
+/// A turn can spend time waiting for the model or another tool. Bind it to the servers it
+/// started with, without holding any connection open while the turn thinks. One that comes back
+/// from a restart with other tools shows them at once. One that an edit removed keeps the tools
+/// it had, so a call to it says so instead of reaching a replacement.
 struct McpTurn {
     tools: Arc<McpClientTools>,
+    servers: Vec<Arc<Server>>,
     descriptors: Vec<ToolDescriptor>,
     routes: Arc<HashMap<String, ToolRoute>>,
 }
 
+impl McpTurn {
+    fn has(&self, server: &Arc<Server>) -> bool {
+        self.servers.iter().any(|s| Arc::ptr_eq(s, server))
+    }
+
+    fn route(&self, name: &str) -> Option<ToolRoute> {
+        let mut inner = self.tools.lock_inner();
+        if let Some(live) = inner.routes.get(name).filter(|r| self.has(&r.server)) {
+            return Some(live.clone());
+        }
+        let first = self.routes.get(name)?;
+        inner.slot(&first.server).is_none().then(|| first.clone())
+    }
+}
+
 impl ToolExecutor for McpTurn {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
-        self.descriptors.clone()
+        let mut inner = self.tools.lock_inner();
+        let mut listed = inner.descriptors();
+        listed.retain(|d| {
+            let route = inner.routes.get(&d.name);
+            route.is_some_and(|r| self.has(&r.server))
+        });
+        listed.extend(self.descriptors.iter().filter_map(|d| {
+            let route = self.routes.get(&d.name)?;
+            inner.slot(&route.server).is_none().then(|| d.clone())
+        }));
+        listed
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
@@ -3063,9 +3097,8 @@ impl ToolExecutor for McpTurn {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
-        self.tools.run(call, ctx, cancel, None, |name| {
-            self.routes.get(name).cloned()
-        })
+        self.tools
+            .run(call, ctx, cancel, None, |name| self.route(name))
     }
 }
 
@@ -3095,6 +3128,7 @@ impl McpClientTools {
         let inner = self.lock_inner();
         Arc::new(McpTurn {
             tools: Arc::clone(self),
+            servers: inner.slots.iter().map(|s| Arc::clone(&s.server)).collect(),
             descriptors: inner.descriptors(),
             routes: Arc::clone(&inner.routes),
         })
