@@ -214,6 +214,8 @@ For a direct text message, `send_message` and the Control API return `queued: tr
 
 The sender spaces retries to leave room for new messages. A queued answer suppresses a second final reply in that chat, and a reminder reports `queued` instead of starting another delivery. Only the peer's receipt counts as delivery. Interrupted sends from older builds without a confirmed refusal are not replayed.
 
+A progress message covers only the questions the turn had read when it sent that message. A later question still gets an answer after a restart. A busy refusal of an approval card keeps the same card and key waiting; a typed answer cannot approve it before delivery, or after the card is replaced or expires.
+
 #### Sending through another machine
 
 `send_message` and the Control API's send work on every copy, wherever the sense is connected. When it isn't connected here, this copy leaves the message for a machine that has it, sealed on the bundle's git remote under `refs/ouro/calls/`, and waits for the receipt, which comes back under `refs/ouro/answers/` with `via` naming that machine. It usually takes 10 to 20 seconds, because each machine looks for messages every 10 seconds. `sense_status` shows where each sense is connected. Files go up first, sealed too, under `refs/ouro/files/`, and may take 3 minutes more. Every ref is removed once the message has its receipt.
