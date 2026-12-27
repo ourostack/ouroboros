@@ -53,10 +53,18 @@ jobs:
           cmp /tmp/branch /tmp/main && exit 1
           T=copies::only_one_has::a_text_only_the_other_machine_has_is_answered_once_and_starts_nothing_when_it_comes
           cd crates/ouro-daemon
+          cat > /tmp/one.sh <<'S'
+          v=$1; k=$2; T=$3
+          /tmp/$v --exact $T --nocapture > /tmp/$v.$k.log 2>&1 & p=$!
+          RANDOM=$k
+          ( while kill -0 $p 2>/dev/null; do sleep 0.$((RANDOM % 9))$((RANDOM % 10)); kill -STOP $p 2>/dev/null; sleep $((RANDOM % 7)).$((RANDOM % 10)); kill -CONT $p 2>/dev/null; done ) &
+          wait $p; echo "$v $k $?" >> /tmp/$v.res
+          S
           for v in branch main; do
-            for k in $(seq 1 60); do echo $k; done | timeout 1200 xargs -P 12 -I{} sh -c "/tmp/$v --exact $T --nocapture > /tmp/$v.{}.log 2>&1; echo $v {} \$? >> /tmp/$v.res" || true
-            echo "== $v: ran $(wc -l < /tmp/$v.res), failed $(grep -vc ' 0$' /tmp/$v.res)"
-            grep -l 'panicked at' /tmp/$v.*.log | while read f; do grep -A3 'panicked at' $f | head -4; done | sort | uniq -c | sort -rn | cut -c1-400 | head
-            f=$(grep -l 'ASKED' /tmp/$v.*.log | head -1); [ -n "$f" ] && { echo "--- $f"; grep -E 'ASKED|SENT|EVENT' -A40 $f | cut -c1-900 | tail -260; }
+            seq 1 200 | timeout 1000 xargs -P 24 -I{} bash /tmp/one.sh $v {} $T || true
+            echo "== $v: ran $(wc -l < /tmp/$v.res), failed $(grep -vc ' 0$' /tmp/$v.res || true)"
+            { grep -h -A3 'panicked at' /tmp/$v.*.log || true; } | sed 's/([0-9]*)//' | cut -c1-300 | sort | uniq -c | sort -rn | head -20
+            for f in $(grep -l 'ASKED' /tmp/$v.*.log | head -2); do echo "--- $f"; grep -vE '^\{"comp' $f | cut -c1-1500 | tail -90; done || true
           done
+          true
 
