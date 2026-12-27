@@ -293,12 +293,10 @@ fn a_retry_reads_the_supported_vault_afresh_without_writing_back_a_stale_answer(
     ));
 }
 
-/// The refused sign-in is no use meanwhile, so an older copy from the vault is worth a try. It is
-/// never written over this machine's, which the next retry reads.
 #[cfg(test)]
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_retry_tries_the_vaults_copy_only_while_this_machines_cannot_be_read() {
+fn a_retry_takes_no_older_copy_from_the_vault_while_the_keychain_cannot_be_read() {
     struct Locks(MemoryKeychain, std::sync::atomic::AtomicBool);
     impl KeychainBackend for Locks {
         fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
@@ -323,20 +321,44 @@ fn a_retry_tries_the_vaults_copy_only_while_this_machines_cannot_be_read() {
     let credentials = CredentialManager::new("test", Arc::new(SecretRedactor::new()))
         .with_keychain(keychain.clone())
         .with_provider_vault(Arc::new(|_| Ok(Some("older".to_string().into()))));
-    let retry = || {
-        let as_of = credentials.times_forgotten("github-copilot");
-        let found = credentials
-            .read_for_retry("github-copilot", crate::providers::LOOK_AGAIN)
-            .unwrap();
-        let secret = found.secret.to_string();
-        (
-            secret,
-            credentials.take_repair("github-copilot", as_of, found),
-        )
-    };
-    assert_eq!(retry(), ("older".into(), true));
+    let retry = || credentials.read_for_retry("github-copilot", crate::providers::LOOK_AGAIN);
+    assert!(matches!(retry(), Err(CredentialError::Backend { .. })));
     keychain.1.store(false, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(retry(), ("repaired".into(), true));
+    assert_eq!(retry().unwrap().secret.as_str(), "repaired");
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_repair_replaces_only_a_sign_in_that_was_refused() {
+    let keychain = Arc::new(MemoryKeychain::new());
+    let name = "github-copilot";
+    keychain
+        .set("ouroboros-v2.test", "providers/github-copilot", "stored")
+        .unwrap();
+    let credentials =
+        CredentialManager::new("test", Arc::new(SecretRedactor::new())).with_keychain(keychain);
+    // As `up --credential-stdin` gives it.
+    credentials.cache_secret(name, "handed", None);
+    let standing = credentials.standing(name);
+    let repair = || {
+        let as_of = credentials.times_forgotten(name);
+        let found = credentials
+            .read_for_retry(name, crate::providers::LOOK_AGAIN)
+            .unwrap();
+        credentials.take_repair(name, as_of, found)
+    };
+    let held = || credentials.memory.read().unwrap()[name].to_string();
+    standing.answered(1);
+    assert!(!repair());
+    assert_eq!(held(), "handed");
+    let refused = ModelError::SignInRefused {
+        provider: None,
+        why: "401".into(),
+    };
+    standing.refused(&refused, 2, false);
+    assert!(repair());
+    assert_eq!(held(), "stored");
 }
 
 #[cfg(test)]
@@ -1304,6 +1326,13 @@ impl CredentialManager {
                 detail,
             }),
         };
+        // A busy Mac can be slow to answer. The vault's copy may be older than the one it holds, so
+        // a retry leaves things as they are until the next one.
+        if retry_budget.is_some()
+            && let Some(error) = keychain_error
+        {
+            return Err(error);
+        }
         if let Some(val) = self.read_provider_vault(provider, since)? {
             // Put the vault's copy back where this machine keeps v2's, so the next start doesn't
             // need the vault. A keychain that can't take it costs only that. The vault can take many
@@ -1385,6 +1414,15 @@ impl CredentialManager {
                 .standings()
                 .get(provider)
                 .is_none_or(|s| std::mem::take(&mut s.taken().missing));
+        }
+        // The sign-in beside the refused one may work, as when it is only out of quota, and one
+        // given to `up` is stored nowhere else.
+        let works = |s: &Arc<Standing>| {
+            let taken = s.taken();
+            taken.refused.is_none() && !taken.missing
+        };
+        if memory.contains_key(provider) && self.standings().get(provider).is_some_and(works) {
+            return false;
         }
         memory.insert(provider.into(), found.secret);
         self.replaced(provider);
