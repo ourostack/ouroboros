@@ -93,39 +93,60 @@ impl Tools {
 
     /// Whether `name` is missing and [`Self::get`] can change that.
     pub fn can_get(&self, name: &str) -> bool {
-        self.find(name).is_err() && self.builds.iter().any(|(built, _)| *built == name)
+        self.candidate(name).is_ok_and(|build| build.is_some())
+    }
+
+    fn candidate(&self, name: &str) -> Result<Option<(&Download, PathBuf)>, String> {
+        let Some(((_, build), dir)) = self
+            .builds
+            .iter()
+            .find(|(built, _)| *built == name)
+            .zip(self.dirs.last())
+        else {
+            return Ok(None);
+        };
+        if self.find(name).is_ok() {
+            return Ok(None);
+        }
+        let to = dir.join(name);
+        if name == "whisper-cli" {
+            match to.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("could not check {}: {e}", to.display())),
+                Ok(_) if to.is_file() => return Ok(None),
+                Ok(_) => {
+                    return Err(format!(
+                        "the whisper-cli path {} is occupied; move it aside to download whisper-cli",
+                        to.display()
+                    ));
+                }
+            }
+        }
+        Ok(Some((build, to)))
     }
 
     /// How the download of `name` is going, if it is missing and [`Self::get`] can change that.
     pub fn waiting(&self, name: &str) -> Option<Waiting> {
-        let (_, build) = (self.builds.iter()).find(|(built, _)| *built == name)?;
-        let to = self.dirs.last()?.join(name);
-        self.can_get(name).then(|| {
-            if name == "whisper-cli" {
-                build.waiting_shared(&to)
-            } else {
-                build.waiting(&to)
-            }
-        })
+        match self.candidate(name) {
+            Ok(None) => None,
+            Err(why) => Some(Waiting::Failed(why)),
+            Ok(Some((build, to))) if name == "whisper-cli" => Some(build.waiting_shared(&to)),
+            Ok(Some((build, to))) => Some(build.waiting(&to)),
+        }
     }
 
     /// Downloads `name` if this computer lacks it.
     pub fn get(&self, name: &str) -> Result<(), String> {
-        match (self.builds.iter().find(|(built, _)| *built == name)).zip(self.dirs.last()) {
-            Some(((_, build), dir)) if self.can_get(name) => {
-                if build.url.ends_with(".tar.gz") {
-                    let to = dir.join(name);
-                    // Another agent's daemon may have put it there first, and cleaned up.
-                    build
-                        .unpack(&to)
-                        .or_else(|why| to.is_dir().then_some(()).ok_or(why))
-                } else if name == "whisper-cli" {
-                    build.fetch_isolated(&dir.join(name), true)
-                } else {
-                    build.fetch(&dir.join(name))
-                }
+        match self.candidate(name)? {
+            Some((build, to)) if build.url.ends_with(".tar.gz") => {
+                // Another agent's daemon may have put it there first, and cleaned up.
+                build
+                    .unpack(&to)
+                    .or_else(|why| to.is_dir().then_some(()).ok_or(why))
             }
-            _ => self.find(name).map(drop),
+            Some((build, to)) if name == "whisper-cli" => build.fetch_isolated(&to, true),
+            Some((build, to)) => build.fetch(&to),
+            None => self.find(name).map(drop),
         }
     }
 }
@@ -145,6 +166,15 @@ pub enum Waiting {
 pub struct Download {
     pub url: String,
     pub sha256: String,
+}
+
+// Only remove our empty finalization directory, never unexpected entries inside it.
+struct FinalSlot(PathBuf);
+
+impl Drop for FinalSlot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
 }
 
 impl Download {
@@ -175,9 +205,7 @@ impl Download {
             // A competing writer can exit after we looked for resumable bytes. Only finish
             // this download's own abandoned stages, never legacy .part files or live writers.
             for (path, id) in self.stopped(to) {
-                if let Ok((stage, _)) = self.claim(&path, std::process::id(), Some(&id)) {
-                    drop(stage);
-                }
+                let _ = self.finish_stage(&path, &id, None);
             }
         }
         Self::note(to, result)
@@ -265,22 +293,100 @@ impl Download {
         (mut stage, id): (tempfile::TempPath, String),
         executable: bool,
     ) -> Result<(), String> {
-        let result = self.download_to(to, Some((&stage, &id)), executable);
-        if Self::identity(&stage).as_ref() != Some(&id) {
-            // Parking moves the original away. A replacement at the old name isn't ours.
-            stage.disable_cleanup(true);
-            return result.and(Err(format!(
+        // A vacated public name may already belong to another file.
+        stage.disable_cleanup(true);
+        let result = self.download_to(to, Some((&stage, &id)));
+        let publish = result.is_ok().then_some((to, executable));
+        let finished = self.finish_stage(&stage, &id, publish);
+        result.and(finished)
+    }
+
+    fn finish_stage(
+        &self,
+        stage: &Path,
+        id: &str,
+        publish: Option<(&Path, bool)>,
+    ) -> Result<(), String> {
+        let changed = || {
+            format!(
                 "{} changed during download; left it untouched",
                 stage.display()
-            )));
+            )
+        };
+        if Self::identity(stage).as_deref() != Some(id) {
+            return Err(changed());
         }
-        result?;
-        stage.persist_noclobber(to).map_err(|mut e| {
-            if Self::identity(&e.path).as_ref() != Some(&id) {
-                e.path.disable_cleanup(true);
+        let io = |e: std::io::Error| format!("could not finish {}: {e}", stage.display());
+        // Keep the object open while verifying it. Until the final handoff it still
+        // has its recoverable name, even if the process exits midway through hashing.
+        let file = std::fs::File::open(stage).map_err(io)?;
+        if Self::file_id(&file.metadata().map_err(io)?).as_deref() != Some(id) {
+            return Err(changed());
+        }
+        if let Some((to, _)) = publish
+            && !self.verify(&file).map_err(io)?
+        {
+            Self::finish_pinned(stage, id, &file, None)?;
+            let name = to.file_name().unwrap_or_default().to_string_lossy();
+            return Err(format!(
+                "could not download {name}: what came is not the file it should be"
+            ));
+        }
+        Self::finish_pinned(stage, id, &file, publish)
+    }
+
+    fn finish_pinned(
+        stage: &Path,
+        id: &str,
+        file: &std::fs::File,
+        publish: Option<(&Path, bool)>,
+    ) -> Result<(), String> {
+        let io = |e: std::io::Error| format!("could not finish {}: {e}", stage.display());
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let slot = FinalSlot(
+            builder
+                .tempdir_in(stage.parent().unwrap_or(stage))
+                .map_err(io)?
+                .keep(),
+        );
+        let mut captured = tempfile::TempPath::try_from_path(slot.0.join("bytes")).map_err(io)?;
+        captured.disable_cleanup(true);
+        // Capture before publishing or discarding, then compare with the pinned file.
+        // Never finalize by the public name, which can now belong to another writer.
+        std::fs::rename(stage, &captured).map_err(io)?;
+        if Self::identity(&captured).as_deref() != Some(id)
+            || Self::file_id(&file.metadata().map_err(io)?).as_deref() != Some(id)
+        {
+            if let Err(e) = captured.persist_noclobber(stage) {
+                return Err(format!(
+                    "{} changed; the other file is preserved at {}",
+                    stage.display(),
+                    e.path.display()
+                ));
             }
-            format!("could not publish {}: {}", to.display(), e.error)
-        })
+            return Err(format!(
+                "{} changed during download; left it untouched",
+                stage.display()
+            ));
+        }
+        captured.disable_cleanup(false);
+        let Some((to, executable)) = publish else {
+            return Ok(());
+        };
+        if executable {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                    .map_err(io)?;
+            }
+        }
+        captured.persist_noclobber(to).map_err(|e| io(e.error))
     }
 
     fn stopped(&self, to: &Path) -> impl Iterator<Item = (PathBuf, String)> + use<> {
@@ -304,10 +410,12 @@ impl Download {
                 Err(e) => return Err(io(e)),
             }
         }
-        let seed = tempfile::NamedTempFile::new_in(dir)
-            .map_err(io)?
-            .into_temp_path();
-        let pending = self.claim(&seed, pid, None).map_err(io)?;
+        let mut seed = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+        seed.disable_cleanup(true);
+        let id = Self::file_id(&seed.as_file().metadata().map_err(io)?)
+            .ok_or_else(|| format!("could not identify the temporary file for {name}"))?;
+        let pending = self.claim(seed.path(), pid, Some(&id)).map_err(io)?;
+        drop(seed);
         self.transfer_stage(to, pending, executable)
     }
 
@@ -365,15 +473,10 @@ impl Download {
         if to.is_file() {
             return Ok(());
         }
-        self.download_to(to, None, true)
+        self.download_to(to, None)
     }
 
-    fn download_to(
-        &self,
-        to: &Path,
-        pending: Option<(&Path, &str)>,
-        executable: bool,
-    ) -> Result<(), String> {
+    fn download_to(&self, to: &Path, pending: Option<(&Path, &str)>) -> Result<(), String> {
         let name = to.file_name().unwrap_or_default().to_string_lossy();
         let fail = |why: String| format!("could not download {name}: {why}");
         let part = pending.map_or_else(|| self.part(to), |(path, _)| path.to_path_buf());
@@ -404,34 +507,58 @@ impl Download {
                 .open(&part)
                 .map_err(io)?;
             check(Some(&file))?;
-            let have = file.seek(SeekFrom::End(0)).map_err(io)?.to_string();
-            // A connection that brings nothing for a minute is dead: without this, curl waits on.
-            let mut curl = Command::new("curl")
-                .args(["-fsSL", "--speed-limit", "1", "--speed-time", "60", "-C"])
-                .args([&have, &self.url])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| fail(format!("curl could not start: {e}")))?;
-            let copied = match curl.stdout.take() {
-                Some(mut bytes) => std::io::copy(&mut bytes, &mut file),
-                None => Ok(0),
-            }
-            // On the disk before it gets its name, so losing power leaves no broken program.
-            .and_then(|_| file.sync_all());
-            let out = curl.wait_with_output().map_err(io)?;
-            copied.map_err(io)?;
-            check(Some(&file))?;
-            // CURLE_RANGE_ERROR: the server won't resume. Retry once from zero on
-            // our own descriptor, never by truncating a path that may have changed.
-            if pending.is_some() && have != "0" && out.status.code() == Some(33) {
-                file.set_len(0).map_err(io)?;
-                drop(file);
-                return self.download_to(to, pending, executable);
-            }
+            let have = file.seek(SeekFrom::End(0)).map_err(io)?;
+            let mut offset = have;
+            let failure = loop {
+                let resumed = pending.is_some() && offset != 0;
+                // A connection that brings nothing for a minute is dead: without this, curl waits on.
+                let mut command = Command::new("curl");
+                command
+                    .args(["-fsSL", "--speed-limit", "1", "--speed-time", "60", "-C"])
+                    .arg(offset.to_string())
+                    .arg(&self.url);
+                if resumed {
+                    command.args(["--write-out", "%{stderr}\nouro-http:%{http_code}"]);
+                }
+                let mut curl = command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| fail(format!("curl could not start: {e}")))?;
+                let copied = match curl.stdout.take() {
+                    Some(mut bytes) => std::io::copy(&mut bytes, &mut file),
+                    None => Ok(0),
+                };
+                let out = curl.wait_with_output().map_err(io)?;
+                let bytes = copied.map_err(io)?;
+                check(Some(&file))?;
+                if out.status.success() {
+                    if offset == 0 && have != 0 {
+                        file.set_len(bytes).map_err(io)?;
+                    }
+                    break None;
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let (why, status) = stderr.rsplit_once("\nouro-http:").unwrap_or((&stderr, ""));
+                // curl reports unsupported ranges as 33, or 22 with -f on HTTP refusal.
+                // Rewind once, retaining the partial if the fresh request also brings nothing.
+                if resumed
+                    && bytes == 0
+                    && matches!(
+                        (out.status.code(), status.trim()),
+                        (Some(33), _) | (Some(22), "400" | "416")
+                    )
+                {
+                    file.rewind().map_err(io)?;
+                    offset = 0;
+                    continue;
+                }
+                break Some(why.trim().to_owned());
+            };
+            file.sync_all().map_err(io)?;
             drop(file);
-            if !out.status.success() {
+            if let Some(why) = failure {
                 if let Some((path, id)) = pending
                     && !to.is_file()
                     && part.metadata().is_ok_and(|m| m.len() > 0)
@@ -440,34 +567,25 @@ impl Download {
                         .and_then(|(p, _)| p.keep().map_err(|e| e.error))
                         .map_err(io)?;
                 }
-                return Err(fail(String::from_utf8_lossy(&out.stderr).trim().into()));
+                return Err(fail(why));
             }
-            if !self.matches_digest(&part) {
-                if pending.is_none() && to.is_file() {
+            if pending.is_none() && !self.matches_digest(&part) {
+                if to.is_file() {
                     return Ok(());
                 }
-                if pending.is_none() {
-                    let _ = std::fs::remove_file(&part);
-                }
+                let _ = std::fs::remove_file(&part);
                 return Err(fail("what came is not the file it should be".into()));
             }
         }
         check(None)?;
-        #[cfg(unix)]
-        if executable {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::Permissions::from_mode(0o755);
-            if pending.is_some() {
-                let file = std::fs::File::open(&part).map_err(|e| fail(e.to_string()))?;
-                check(Some(&file))?;
-                file.set_permissions(mode)
-                    .map_err(|e| fail(e.to_string()))?;
-            } else {
-                let _ = std::fs::set_permissions(&part, mode);
-            }
-        }
         if pending.is_some() {
             return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            let _ = std::fs::set_permissions(&part, mode);
         }
         std::fs::rename(&part, to).map_err(|e| fail(e.to_string()))
     }
@@ -508,8 +626,12 @@ impl Download {
     }
 
     pub fn check_digest(&self, file: &Path) -> std::io::Result<bool> {
+        self.verify(&std::fs::File::open(file)?)
+    }
+
+    fn verify(&self, mut file: &std::fs::File) -> std::io::Result<bool> {
         let mut hash = Sha256::new();
-        std::io::copy(&mut std::fs::File::open(file)?, &mut hash)?;
+        std::io::copy(&mut file, &mut hash)?;
         Ok(format!("{:x}", hash.finalize()) == self.sha256)
     }
 }
@@ -579,6 +701,25 @@ mod tests {
         assert_eq!(std::fs::read(to).unwrap(), b"first second");
         assert_eq!(std::fs::read(old).unwrap(), b"unowned");
         assert!(!parked.exists());
+    }
+
+    #[test]
+    fn a_new_occupant_after_verification_is_never_published_or_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("whisper-cli");
+        for (name, publish) in [("winner", Some((to.as_path(), true))), ("loser", None)] {
+            let stage = dir.path().join(name);
+            std::fs::write(&stage, b"checked").unwrap();
+            let pinned = std::fs::File::open(&stage).unwrap();
+            let id = Download::file_id(&pinned.metadata().unwrap()).unwrap();
+            std::fs::rename(&stage, stage.with_extension("original")).unwrap();
+            std::fs::write(&stage, b"replacement").unwrap();
+            let replacement = Download::identity(&stage).unwrap();
+            assert!(Download::finish_pinned(&stage, &id, &pinned, publish).is_err());
+            assert!(!to.exists());
+            assert_eq!(Download::identity(&stage).unwrap(), replacement);
+            assert_eq!(std::fs::read(stage).unwrap(), b"replacement");
+        }
     }
 
     #[test]
