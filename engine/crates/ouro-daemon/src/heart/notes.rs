@@ -28,10 +28,12 @@ fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("a valid pattern")
 }
 
-/// A wait for one or more references, all of which must be settled.
+/// Match what the note waits for, not a detail further on like the build a report comes from.
 static ON_REFS: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(
-        r"(?i)\b(?:until|once|when|not before|this line after)\b[^.;:(]{{0,60}}?(?P<refs>{REF}(?:(?:, and |, | and ){REF})*)"
+        "(?i)\\b(?:until|once|when|not before|this line after)\\s+\
+        (?:(?:the )?(?:revert|merge) of )?(?:(?:the )?(?:PR|pull request|issue) )?\
+        (?P<refs>{REF}(?:(?:, and |, | and ){REF})*)"
     ))
 });
 static ON_DAY: LazyLock<Regex> = LazyLock::new(|| {
@@ -54,8 +56,8 @@ static ONE_REF: LazyLock<Regex> = LazyLock::new(|| {
 /// A repository a card's frontmatter names.
 static CARD_REPO: LazyLock<Regex> =
     LazyLock::new(|| pattern(r#"(?:name: ['"]?|github\.com/)([\w-]+/[\w.-]+)"#));
-/// How a pull request or issue ended and when, `None` while it is open, or why it can't be told.
-pub(crate) type Ended = Result<Option<(String, u64)>, String>;
+/// How a pull request or issue ended and when, `None` only for a confirmed open one.
+type Ended = Result<Option<(String, u64)>, String>;
 
 /// One note past what it waited for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,34 +159,58 @@ fn notes(arc: &ArcStore, root: &Path) -> Vec<Note> {
     notes
 }
 
-/// The `owner/repo#12` that `raw` means, if only one can be meant: a bare number is in `here`,
-/// and a repository with no owner is the one `known` holds by that name.
-fn full_name(raw: &str, here: &BTreeSet<String>, known: &BTreeSet<String>) -> Option<String> {
-    let c = ONE_REF.captures(raw)?;
+/// Only a bare number can be tried in several repositories, and only on its own card.
+fn candidates(
+    c: &regex::Captures<'_>,
+    here: &BTreeSet<String>,
+    known: &BTreeSet<String>,
+) -> Vec<String> {
     let (repo, n) = (&c["repo"], &c["n"]);
     if let Some(owner) = c.name("owner") {
-        return Some(format!("{}/{repo}#{n}", owner.as_str()));
+        return vec![format!("{}/{repo}#{n}", owner.as_str())];
     }
-    let named = |full: &&String| {
+    if repo.is_empty() {
+        return here.iter().map(|r| format!("{r}#{n}")).collect();
+    }
+    let mut named = known.iter().filter(|full| {
         full.split_once('/')
             .is_some_and(|(_, r)| r.eq_ignore_ascii_case(repo))
-    };
-    let mut meant: Vec<&String> = if repo.is_empty() {
-        here.iter().collect()
-    } else {
-        known.iter().filter(named).collect()
-    };
-    let only = meant.pop().filter(|_| meant.is_empty())?;
-    Some(format!("{only}#{n}"))
+    });
+    match (named.next(), named.next()) {
+        (Some(only), None) => vec![format!("{only}#{n}")],
+        _ => Vec::new(),
+    }
+}
+
+/// One confirmed issue or pull request and a confirmed absence in every other repository.
+fn bare_number<'a>(
+    names: &'a [String],
+    found: &BTreeMap<&String, Ended>,
+    rules_out: &mut impl FnMut(&str, u64) -> bool,
+) -> Option<&'a String> {
+    let mut matches = names.iter().filter(|name| found[*name].is_ok());
+    let only = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    // GitHub also returns 404 for a repository the caller can't see.
+    for name in names {
+        let Err(why) = &found[name] else { continue };
+        let (repo, number) = name.split_once('#')?;
+        if !why.ends_with("(HTTP 404)") || !rules_out(repo, number.parse().ok()?) {
+            return None;
+        }
+    }
+    Some(only)
 }
 
 /// The notes past what they waited for, as of `now_ms`, once the lines that said to drop them
-/// are gone. `ended` answers for each `owner/repo#12`.
+/// are gone. `get` reads a GitHub REST path.
 pub(crate) fn past(
     arc: &ArcStore,
     root: &Path,
     now_ms: u64,
-    ended: &(dyn Fn(&str) -> Ended + Sync),
+    get: &(dyn Fn(&str) -> Result<String, String> + Sync),
 ) -> Vec<Past> {
     let notes = notes(arc, root);
     let mut known: BTreeSet<String> = notes.iter().flat_map(|n| n.repos.clone()).collect();
@@ -193,24 +219,41 @@ pub(crate) fn past(
             known.insert(format!("{}/{}", owner.as_str(), &c["repo"]));
         }
     }
-    let full = |note: &Note, refs: &str| -> Vec<(String, Option<String>)> {
-        let refs = ONE_REF.find_iter(refs).map(|m| m.as_str().to_string());
-        refs.map(|raw| (raw.clone(), full_name(&raw, &note.repos, &known)))
+    let references = |note: &Note, refs: &str| -> Vec<_> {
+        ONE_REF
+            .captures_iter(refs)
+            .map(|c| (c[0].to_string(), candidates(&c, &note.repos, &known)))
             .collect()
     };
     let waited: BTreeSet<String> = notes
         .iter()
         .flat_map(|n| ON_REFS.captures_iter(&n.text).map(move |c| (n, c)))
-        .flat_map(|(n, c)| full(n, &c["refs"]))
-        .filter_map(|(_, full)| full)
+        .flat_map(|(n, c)| references(n, &c["refs"]))
+        .flat_map(|(_, names)| names)
         .collect();
     let found: BTreeMap<&String, Ended> = std::thread::scope(|s| {
-        let asked: Vec<_> = waited.iter().map(|r| (r, s.spawn(|| ended(r)))).collect();
+        let asked: Vec<_> = waited
+            .iter()
+            .map(|r| (r, s.spawn(|| ended(r, get))))
+            .collect();
         let answer = |t: std::thread::ScopedJoinHandle<'_, Ended>| {
             t.join().unwrap_or_else(|_| Err("the check failed".into()))
         };
         asked.into_iter().map(|(r, t)| (r, answer(t))).collect()
     });
+    // A minimal page checks issue access, not just repository metadata. Reuse it for this beat.
+    let mut samples = BTreeMap::new();
+    let mut rules_out = |repo: &str, number: u64| {
+        let sample = samples.entry(repo.to_string()).or_insert_with(|| {
+            let text = get(&format!("repos/{repo}/issues?state=all&per_page=1")).ok()?;
+            serde_json::from_str::<Vec<Value>>(&text).ok()
+        });
+        sample.as_ref().is_some_and(|items| {
+            items
+                .iter()
+                .all(|issue| issue["number"].as_u64().is_some_and(|n| n != number))
+        })
+    };
 
     let mut past = Vec::new();
     for note in &notes {
@@ -237,7 +280,12 @@ pub(crate) fn past(
             waits |= says_when(&c);
             let mut last: Option<u64> = Some(0);
             let mut how = Vec::new();
-            for (raw, full) in full(note, refs) {
+            for (raw, names) in references(note, refs) {
+                let full = if raw.starts_with('#') {
+                    bare_number(&names, &found, &mut rules_out)
+                } else {
+                    names.first()
+                };
                 let Some(full) = full else {
                     says(
                         format!(
@@ -248,7 +296,15 @@ pub(crate) fn past(
                     last = None;
                     continue;
                 };
-                match &found[&full] {
+                match &found[full] {
+                    // Retry a named reference next beat, but never count a failure as a match.
+                    Err(why)
+                        if ["no answer in", "error connecting", "HTTP 5", "rate limit"]
+                            .iter()
+                            .any(|passing| why.contains(passing)) =>
+                    {
+                        last = None;
+                    }
                     Err(why) => {
                         says(format!("waits on {full}, which can't be read: {why}"), None);
                         last = None;
@@ -324,31 +380,32 @@ fn drop_line(root: &Path, file: &Path, line: &str, why: &str, now_ms: u64) -> st
     Ok(())
 }
 
-/// What GitHub says of `owner/repo#12`, through the `gh` this machine is signed in to.
-pub(crate) fn on_github(full: &str) -> Ended {
-    let path = full.replacen('#', "/issues/", 1);
+/// Read through the `gh` this machine is signed in to.
+pub(crate) fn on_github(path: &str) -> Result<String, String> {
     let mut gh = std::process::Command::new("gh");
     gh.env("PATH", ouro_core::exec::tool_path())
-        .args(["api", &format!("repos/{path}")]);
-    let said = super::git::run_until(
+        .args(["api", path]);
+    super::git::run_until(
         gh,
         None,
         // 20 s: this lane's agent 12-22, a stuck request must not hold up the beat; a guess
         Duration::from_secs(20),
         &AtomicBool::new(false),
-    );
-    let said = match said {
-        // GitHub's trouble passes: the next beat asks again.
-        Err(why)
-            if ["no answer in", "error connecting", "HTTP 5", "rate limit"]
-                .iter()
-                .any(|passing| why.contains(passing)) =>
-        {
-            return Ok(None);
-        }
-        said => said?,
-    };
+    )
+}
+
+fn ended(full: &str, get: impl Fn(&str) -> Result<String, String>) -> Ended {
+    let (repo, number) = full.split_once('#').ok_or("missing issue number")?;
+    let said = get(&format!("repos/{repo}/issues/{number}"))?;
     let issue: Value = serde_json::from_str(&said).map_err(|e| e.to_string())?;
+    if issue["number"].as_u64() != Some(number.parse::<u64>().map_err(|e| e.to_string())?) {
+        return Err("GitHub didn't return the requested number".into());
+    }
+    match issue["state"].as_str() {
+        Some("open") => return Ok(None),
+        Some("closed") => (),
+        _ => return Err("GitHub didn't return an issue state".into()),
+    }
     let merged = &issue["pull_request"]["merged_at"];
     let (how, at) = if merged.is_string() {
         ("merged", merged)
@@ -359,8 +416,9 @@ pub(crate) fn on_github(full: &str) -> Ended {
     } else {
         ("closed", &issue["closed_at"])
     };
-    let at = at.as_str().and_then(|at| parse_iso8601_utc_ms(at).ok());
-    Ok(at.map(|at| (how.to_string(), at)))
+    let at = at.as_str().ok_or("GitHub didn't return a closing time")?;
+    let at = parse_iso8601_utc_ms(at).map_err(|e| e.to_string())?;
+    Ok(Some((how.to_string(), at)))
 }
 
 #[cfg(test)]
@@ -372,14 +430,22 @@ mod tests {
     /// 2026-12-22T12:00:00Z.
     const NOW: u64 = 1_797_940_800_000;
 
-    fn github(full: &str) -> Ended {
-        match full {
-            "a/tool#1" => Ok(Some(("merged".into(), NOW - 3 * HOUR_MS))),
-            "a/tool#2" => Ok(None),
-            "a/tool#3" => Ok(Some(("closed without merging".into(), NOW - 2 * HOUR_MS))),
-            "a/tool#5" => Ok(Some(("closed as not planned".into(), NOW - HOUR_MS))),
-            other => Err(format!("no {other}")),
-        }
+    fn github(path: &str) -> Result<String, String> {
+        let issue = match path {
+            "repos/a/tool/issues/1" => serde_json::json!({
+                "number": 1, "state": "closed", "pull_request": {"merged_at": "2026-12-22T09:00:00Z"}
+            }),
+            "repos/a/tool/issues/2" => serde_json::json!({"number": 2, "state": "open"}),
+            "repos/a/tool/issues/3" => serde_json::json!({
+                "number": 3, "state": "closed", "pull_request": {}, "closed_at": "2026-12-22T10:00:00Z"
+            }),
+            "repos/a/tool/issues/5" => serde_json::json!({
+                "number": 5, "state": "closed", "state_reason": "not_planned", "closed_at": "2026-12-22T11:00:00Z"
+            }),
+            "repos/b/gone/issues/4" => return Err("no b/gone#4".into()),
+            other => return Err(format!("no {other}")),
+        };
+        Ok(issue.to_string())
     }
 
     fn agent(tacit: &str, cards: &[(&str, &str, &str)]) -> tempfile::TempDir {
@@ -401,6 +467,101 @@ mod tests {
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let past = past(&arc, dir.path(), NOW, &github);
         past.iter().map(Past::to_string).collect()
+    }
+
+    #[test]
+    fn only_a_wait_for_the_reference_itself_asks_github() {
+        let dir = agent(
+            "",
+            &[
+                ("direct", "processing", "once #1 merges"),
+                ("until", "processing", "until #1"),
+                ("undo", "processing", "once the revert of #1"),
+                (
+                    "report",
+                    "processing",
+                    "once a report from a build with #3 arrives",
+                ),
+                ("test", "processing", "when tests on a/tool#5 finish"),
+            ],
+        );
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let calls = std::sync::Mutex::new(Vec::new());
+        let past = past(&arc, dir.path(), NOW, &|path| {
+            calls.lock().unwrap().push(path.to_string());
+            github(path)
+        });
+        assert_eq!(calls.into_inner().unwrap(), ["repos/a/tool/issues/1"]);
+        assert_eq!(
+            past.iter().map(Past::to_string).collect::<Vec<_>>(),
+            [
+                "card work/direct: \"once #1\", but a/tool#1 merged 3h ago",
+                "card work/undo: \"once the revert of #1\", but a/tool#1 merged 3h ago",
+                "card work/until: \"until #1\", but a/tool#1 merged 3h ago",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bare_number_needs_one_match_and_proof_the_other_repositories_are_readable() {
+        let dir = agent("", &[]);
+        let card = dir.path().join("desk/work/merge");
+        fs::create_dir_all(&card).unwrap();
+        fs::write(
+            card.join("task.md"),
+            "---\nstatus: processing\nrepos:\n  - name: a/tool\n  - name: a/docs\n  - name: a/other\n---\n**Next step:** When #1 merges\n",
+        )
+        .unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let missing = Err("gh: Not Found (HTTP 404)");
+        let check = |tool: bool, issue: Result<&str, &str>, list: Result<&str, &str>| {
+            let get = |path: &str| {
+                match path {
+                    "repos/a/tool/issues/1" if !tool => missing,
+                    "repos/a/tool/issues?state=all&per_page=1" => Ok("[]"),
+                    "repos/a/docs/issues/1" => missing,
+                    "repos/a/docs/issues?state=all&per_page=1" => Ok(r#"[{"number":9}]"#),
+                    "repos/a/other/issues/1" => issue,
+                    "repos/a/other/issues?state=all&per_page=1" => list,
+                    _ => return github(path),
+                }
+                .map(str::to_owned)
+                .map_err(str::to_owned)
+            };
+            past(&arc, dir.path(), NOW, &get)
+                .iter()
+                .map(Past::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            check(true, missing, Ok("[]")),
+            ["card work/merge: \"When #1\", but a/tool#1 merged 3h ago"]
+        );
+        for (tool, issue, list) in [
+            (true, Ok(r#"{"number":1,"state":"open"}"#), Ok("[]")),
+            (true, missing, missing),
+            (true, missing, Err("gh: Forbidden (HTTP 403)")),
+            (true, missing, Ok("{}")),
+            (true, missing, Ok(r#"[{"number":1}]"#)),
+            (true, Err("gh: Forbidden (HTTP 403)"), Ok("[]")),
+            (true, Err("gh: no answer in 20 s"), Ok("[]")),
+            (true, Err("gh: rate limit exceeded"), Ok("[]")),
+            (true, Err("gh: Bad Gateway (HTTP 502)"), Ok("[]")),
+            (true, Ok("bad response"), Ok("[]")),
+            (false, missing, Ok("[]")),
+            (false, Err("gh: no answer in 20 s"), Ok("[]")),
+            (false, Ok(r#"{"number":2,"state":"open"}"#), Ok("[]")),
+            (false, Ok(r#"{"number":1}"#), Ok("[]")),
+            (false, Ok(r#"{"number":1,"state":"closed"}"#), Ok("[]")),
+        ] {
+            assert_eq!(
+                check(tool, issue, list),
+                [
+                    "card work/merge: waits on #1, which doesn't say whose repository; write it as owner/repo#12"
+                ],
+                "tool: {tool}, issue: {issue:?}, list: {list:?}"
+            );
+        }
     }
 
     #[test]
