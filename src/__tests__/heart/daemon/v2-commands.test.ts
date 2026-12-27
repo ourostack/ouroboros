@@ -108,6 +108,16 @@ describe("commands ouro-v2 does", () => {
     expect(deps.runV2Command).toHaveBeenCalledWith("sessions", ["sessions", "--json", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
   })
 
+  it.each([
+    ["before the command", ["--agent", "slugger", "undo-later", "keep", "2"]],
+    ["between its words", ["undo-later", "--agent", "slugger", "keep", "2"]],
+  ])("confirms a change on the agent named %s", async (_where, args) => {
+    const bundlesRoot = home({ slugger: "v2", other: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run(...args)
+    expect(deps.runV2Command.mock.calls).toEqual([["undo-later keep", ["undo-later", "keep", "2", "--bundle", path.join(bundlesRoot, "slugger.ouro")]]])
+  })
+
   it("leaves a line that names its own bundle as typed", async () => {
     const { deps, run } = cli(home({}))
     await run("sessions", "--bundle", "/x/a.ouro")

@@ -695,7 +695,7 @@ function parseMailboxCommand(args: string[]): OuroCliCommand {
 }
 
 /** A command ouro-v2 does: the agent is read here, and every other word goes to ouro-v2 as typed. */
-type V2Command = Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>
+type V2Command = Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>
 
 /** A command ouro-v2 does that changes nothing. */
 function parseV2Read(name: string, args: string[]): V2Command {
@@ -3122,7 +3122,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
       return parseOuroCommand([verb, "--agent", second, ...rest])
     }
     const command = parseOuroCommand(args.slice(2))
-    return command.kind === "v2.run" || command.kind === "v2.read" ? { ...command, agent: command.agent ?? second } : command
+    return command.kind === "v2.run" || command.kind === "v2.read" || command.kind === "v2.keep" ? { ...command, agent: command.agent ?? second } : command
   }
 
   // `ouro backup --agent <name> list`: the subcommand comes next, whichever side of the name it is on.
@@ -3156,7 +3156,10 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
   if (head === "restart") return parseV2Command("restart", args)
   if (head === "mind") return parseV2Command("mind", args)
-  if (head === "undo-later") return parseV2Command(second === "keep" ? "undo-later keep" : "undo-later", args)
+  if (head === "undo-later") {
+    if (second === "keep") return { ...parseV2Command("undo-later keep", args), kind: "v2.keep" }
+    return parseV2Command("undo-later", args)
+  }
   if (head === "cancel") return parseV2Command("cancel", args)
   if (head === "models") return parseV2Command("models", args)
   if (head === "senses") return parseV2Command("senses", args)
