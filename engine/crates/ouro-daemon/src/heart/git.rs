@@ -60,7 +60,7 @@ pub fn run_until(
         match child.try_wait().map_err(io)? {
             Some(status) => break status,
             None if started.elapsed() > limit || stop.load(Ordering::SeqCst) => {
-                let _ = Command::new("kill").arg(child.id().to_string()).status();
+                ask_to_end(child.id());
                 let asked = Instant::now();
                 while asked.elapsed() < Duration::from_secs(5)
                     && child.try_wait().map_err(io)?.is_none()
@@ -102,6 +102,47 @@ pub fn run_until(
     ))
 }
 
+/// Asks a process and all it started to end. Git doesn't take the `ssh` or `git-remote-https` it
+/// started along, and one whose remote never answers would stay for good.
+#[cfg(unix)]
+fn ask_to_end(pid: u32) {
+    let listed = Command::new("ps").args(["-axo", "pid=,ppid="]).output();
+    let listed = listed.map_or_else(
+        |_| String::new(),
+        |o| String::from_utf8_lossy(&o.stdout).into_owned(),
+    );
+    let _ = Command::new("kill")
+        .args(tree(pid, &listed))
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Windows has no signal that asks, so there it is killed.
+#[cfg(windows)]
+fn ask_to_end(pid: u32) {
+    ouro_sandbox::kill_tree(pid, None);
+}
+
+/// `pid` and all below it, from `ps`'s lines of a process and its parent.
+#[cfg(unix)]
+fn tree(pid: u32, listed: &str) -> Vec<String> {
+    let mut found = vec![pid.to_string()];
+    let mut next = 0;
+    while let Some(parent) = found.get(next).cloned() {
+        for line in listed.lines() {
+            let mut ids = line.split_whitespace();
+            if let (Some(id), Some(of)) = (ids.next(), ids.next())
+                && of == parent
+                && !found.iter().any(|f| f == id)
+            {
+                found.push(id.into());
+            }
+        }
+        next += 1;
+    }
+    found
+}
+
 /// `git` in `root`, whatever repository the process that started this one was working in.
 pub fn git_in(root: &Path) -> Command {
     let mut c = Command::new("git");
@@ -132,4 +173,49 @@ pub fn git_in(root: &Path) -> Command {
     }
     c.env("GIT_TERMINAL_PROMPT", "0");
     c
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_out_of_time_takes_what_it_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let noted = dir.path().join("pid");
+        let mut c = Command::new("sh");
+        c.args(["-c", "sleep 600 & echo $! > \"$0\"; wait"])
+            .arg(&noted);
+        let ending = AtomicBool::new(false);
+        let said = std::thread::scope(|s| {
+            let run = s.spawn(|| run_until(c, None, Duration::from_secs(60), &ending));
+            while std::fs::read_to_string(&noted).map_or(true, |t| !t.ends_with('\n')) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ending.store(true, Ordering::SeqCst);
+            run.join().unwrap()
+        });
+        assert_eq!(said, Err("sh: stopped".into()));
+        let pid = std::fs::read_to_string(&noted).unwrap();
+        let gone = || {
+            let state = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output()
+                .unwrap()
+                .stdout;
+            // A container's first process may never collect it.
+            state.is_empty() || state.trim_ascii().starts_with(b"Z")
+        };
+        let asked = Instant::now();
+        while !gone() {
+            assert!(asked.elapsed() < Duration::from_secs(30), "still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn the_tree_is_a_process_and_all_below_it() {
+        let listed = "1 0\n 7 1\n 9 8\n 8 7\n 70 1\n";
+        assert_eq!(tree(7, listed), ["7", "8", "9"]);
+    }
 }
