@@ -401,7 +401,7 @@ export function claimPending(pendingDir: string, options: { allTogether?: boolea
       const failedTries = (earlierFailedTries ?? 0) + (leftByCrash ? 1 : 0)
       if (failedTries >= MAX_PENDING_FAILED_TRIES) {
         // The note is written first, so a message is never out of sight with nobody told. A note that fails too gets none.
-        if (!options.allTogether && !message.packetId?.startsWith(SET_ASIDE_NOTE)) {
+        if (!options.allTogether && !String(message.packetId).startsWith(SET_ASIDE_NOTE)) {
           try {
             names.push(path.basename(queueSetAsideNote(pendingDir, `${stem}.json.failed`, message)))
           } catch (error) {
