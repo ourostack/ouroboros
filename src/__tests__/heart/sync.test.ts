@@ -92,6 +92,12 @@ function pending(bundle: string): Record<string, unknown> | null {
   return fs.existsSync(pendingSyncPath(bundle)) ? JSON.parse(fs.readFileSync(pendingSyncPath(bundle), "utf-8")) as Record<string, unknown> : null
 }
 
+function readSyncNotices(bundle: string): string[] {
+  const claim = claimPending(syncNoticeDir(getPrivateRuntimePendingDir(AGENT, bundle)))
+  claim.settle()
+  return claim.messages.map((message) => message.content)
+}
+
 function lock(bundle: string): SyncLockHandle {
   const handle = tryAcquireSyncLockSync(bundle)
   if ("busy" in handle) throw new Error("lock unexpectedly busy")
@@ -286,11 +292,7 @@ esac
       sync.setSyncOwnerNotifier((_agent, notice) => { notices.push(notice) })
       return sync.pushAsync(bundle, CONFIG, { release: vi.fn() })
     }
-    const read = () => {
-      const claim = claimPending(syncNoticeDir(getPrivateRuntimePendingDir(AGENT, bundle)))
-      claim.settle()
-      return claim.messages.map((message) => message.content)
-    }
+    const read = () => readSyncNotices(bundle)
     const check = () => {
       const rows = [{
         agent: AGENT, enabled: true, gitInitialized: true, remoteUrl: "fake", failure: readBundleSyncFailure(bundle) ?? undefined,
@@ -377,6 +379,31 @@ esac
     check()
     expect(read()).toEqual([])
     expect(notices).toEqual([])
+  })
+
+  it("retries a missed recovery for pushes that were failing before the restore", async () => {
+    const { bundle, restartAndPush, check, read } = fakePush()
+    await restartAndPush()
+    await restartAndPush()
+    expect(read()).toEqual([expect.stringContaining("SSH key")])
+    const restore = {
+      classification: "repair_restore_incomplete", repairRef: "refs/ouro-sync/repair/kept",
+      error: "restore incomplete", failedAt: new Date().toISOString(), push: pending(bundle)!.push,
+    }
+    write(bundle, "state/pending-sync.json", JSON.stringify(restore))
+    const cursor = path.join(bundle, "state", "bundle-sync-notice.json")
+    fs.renameSync(cursor, `${cursor}.saved`)
+    fs.mkdirSync(cursor)
+    write(bundle, "accepted", "")
+    expect(await restartAndPush()).toEqual({ ok: true })
+    expect(pending(bundle)).not.toHaveProperty("push")
+    expect(read()).toEqual([])
+    fs.rmdirSync(cursor)
+    fs.renameSync(`${cursor}.saved`, cursor)
+    expect(check().status).toBe("warn")
+    check()
+    expect(read()).toEqual([expect.stringContaining("pushes recovered")])
+    expect(pending(bundle)).toMatchObject({ repairRef: restore.repairRef, error: restore.error })
   })
 
   it("counts only failed pushes, not earlier local commit failures, for the notice and its age", async () => {
@@ -496,13 +523,49 @@ esac
     expect(pending(bundle)).toBeNull()
   })
 
+  it("reports a failed push and its recovery once each while the restore stays incomplete", async () => {
+    const { bundle, owner, remote } = bundleWithRemote()
+    const repairRef = "refs/ouro-sync/repair/2026-11-01T00-00-00.000Z"
+    const restore = {
+      classification: "repair_restore_incomplete", repairRef, conflictFiles: [],
+      error: `the full working tree is in ${repairRef}`, failedAt: "2026-11-01T00:00:00.000Z",
+    }
+    git(bundle, ["update-ref", repairRef, "HEAD"])
+    write(bundle, "state/pending-sync.json", JSON.stringify(restore))
+    ownerPush(owner, "other.md", "owner\n")
+    write(bundle, "notes.md", "later\n")
+    const push = () => settled(postTurnPush(bundle, CONFIG))
+    const first = Date.now()
+    vi.setSystemTime(first)
+    onTestFinished(() => { vi.useRealTimers() })
+    expect((await push()).ok).toBe(false)
+    const firstFailedAt = new Date(first).toISOString()
+    expect(pending(bundle)).toMatchObject({ ...restore, push: { firstFailedAt, consecutiveFailures: 1 } })
+    expect(readSyncNotices(bundle)).toEqual([])
+
+    vi.setSystemTime(first + 60 * 60_000)
+    expect((await push()).ok).toBe(false)
+    expect(pending(bundle)).toMatchObject({ ...restore, push: { firstFailedAt, consecutiveFailures: 2 } })
+    expect(readSyncNotices(bundle)).toEqual([expect.stringMatching(/1 h.*branch moved ahead/)])
+    expect((await push()).ok).toBe(false)
+    expect(await preTurnPull(bundle, CONFIG)).toEqual({ ok: true })
+    expect(pending(bundle)).toMatchObject({ ...restore, push: { firstFailedAt, consecutiveFailures: 3 } })
+    expect(readSyncNotices(bundle)).toEqual([])
+
+    expect(await push()).toEqual({ ok: true })
+    expect(git(remote, ["--git-dir", remote, "show", "main:notes.md"])).toBe("later")
+    expect(pending(bundle)).toMatchObject(restore)
+    expect(pending(bundle)).not.toHaveProperty("push")
+    expect(git(bundle, ["show", `${repairRef}:notes.md`])).toBe("notes")
+    expect(readSyncNotices(bundle)).toEqual([expect.stringMatching(/pushes recovered.*restore/i)])
+    expect(await push()).toEqual({ ok: true })
+    queueBundleSyncNotices([{ agent: AGENT, enabled: true, gitInitialized: true, remoteUrl: remote, failure: readBundleSyncFailure(bundle)! }], root)
+    expect(readSyncNotices(bundle)).toEqual([])
+  })
+
   it("announces no recovery when a conflict clears while pushes still fail", async () => {
     const { bundle, owner, remote } = bundleWithRemote()
-    const heard = () => {
-      const claim = claimPending(syncNoticeDir(getPrivateRuntimePendingDir(AGENT, bundle)))
-      claim.settle()
-      return claim.messages.map((message) => message.content)
-    }
+    const heard = () => readSyncNotices(bundle)
     const push = async () => (await settled(postTurnPush(bundle, CONFIG))).ok
     // Like a read-only key: fetches work and pushes don't.
     git(bundle, ["remote", "set-url", "--push", "origin", path.join(root, "missing.git")])
