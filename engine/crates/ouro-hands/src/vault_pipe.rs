@@ -28,27 +28,28 @@ const ONLY_MENTION: [&str; 5] = ["grep", "egrep", "rg", "git", "gh"];
 
 /// Programs that pass on what they read, so the value would be this call's output, and ones that run another program,
 /// which could be one of those.
-const SHOWS: &str = "awk base64 cat column cut dd echo egrep expand fmt fold grep head hexdump iconv jq less more nl od openssl paste pr printf rev rg sed sort strings tac tail tee tr uniq xxd \
-    builtin caffeinate command doas env eval exec nice nohup script setsid stdbuf sudo time timeout xargs";
+const SHOWS: &str = "awk base bat cat column cut dd echo egrep expand fmt fold gawk grep head hexdump iconv jq less more nl od openssl paste pr printf rev rg sed sort strings tac tail tee tr uniq xxd yq \
+    ! builtin busybox caffeinate command doas env eval exec nice nohup script setsid source stdbuf sudo time timeout uv uvx xargs";
 
 /// Programs that take a script's path, and without one run or show whatever they are given.
-const TAKES_SCRIPT: &str =
-    "bash bun dash deno fish ksh node osascript perl php python python3 ruby sh zsh";
+const TAKES_SCRIPT: &str = "bash bun dash deno fish ksh node osascript perl php python ruby sh zsh";
 
 /// Why the shell won't run `command` for the agent whose bundle this is, if it reads a vault item other than straight into
 /// another command.
 pub(crate) fn refusal(command: &str, trust: Trust, bundle: &Path) -> Option<String> {
-    // A shell joins these lines before it reads a word.
-    let command = &command.replace("\\\r\n", "").replace("\\\n", "");
-    let bare = command.replace(['\'', '"', '\\'], "");
-    let reads = NEXT.split(&bare).any(|part| {
-        let program = part.split_whitespace().next().map_or("", name);
-        GET.is_match(part) && !ONLY_MENTION.contains(&program)
+    // A shell joins continued lines before it reads a word, but not after a comment, so both readings count.
+    let joined = &command.replace("\\\r\n", "").replace("\\\n", "");
+    let reads = [command, joined].into_iter().any(|text| {
+        let bare = text.replace(['\'', '"', '\\'], "");
+        NEXT.split(&bare).any(|part| {
+            let program = part.split_whitespace().next().map_or("", name);
+            GET.is_match(part) && !ONLY_MENTION.contains(&program)
+        })
     });
     if !reads {
         return None;
     }
-    let parts = pipeline(command);
+    let parts = pipeline(joined);
     if let Some([get]) = parts.as_deref()
         && name(&get[0]) == "ouro"
         && (get.get(1).is_some_and(|word| word == "help")
@@ -70,14 +71,18 @@ pub(crate) fn refusal(command: &str, trust: Trust, bundle: &Path) -> Option<Stri
                 .filter(|w| w[0] == "--agent")
                 .map(|w| &w[1])
                 .collect();
-            let program = name(&to[0]);
+            // `python3.12` as `python`.
+            let program = name(&to[0]).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
             let listed = |list: &str| list.split_whitespace().any(|p| p == program);
-            let script = to.get(1).is_some_and(|word| !word.starts_with('-'));
+            let script = to.get(1).is_some_and(|word| {
+                !word.starts_with('-')
+                    && (!word.starts_with('/') || Path::new(word).extension().is_some())
+            });
             if owners != [agent] {
                 "an agent reads only its own vault"
             } else if listed(SHOWS) || (listed(TAKES_SCRIPT) && !script) {
                 "that command would show the value in this chat, or could"
-            } else if program.contains('=') || GET.is_match(&to.join(" ")) {
+            } else if program.is_empty() || program.contains('=') || GET.is_match(&to.join(" ")) {
                 "the value has to go to a command that uses it"
             } else {
                 return None;
