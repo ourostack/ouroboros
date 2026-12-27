@@ -75,8 +75,13 @@ struct Card {
     passages: Vec<Passage>,
 }
 
+#[derive(Default)]
 struct Passage {
     text: String,
+    /// The heading and first line of the log entry it is in, its date and condition among them.
+    entry: Option<String>,
+    /// It is part of the card's current next step.
+    next: bool,
     words: HashSet<String>,
     /// The longest thing it quotes a person saying.
     said: Option<String>,
@@ -376,6 +381,39 @@ fn first_sentence(text: &str) -> &str {
     said.next().unwrap_or(text)
 }
 
+/// The lines of a card or log outside its code blocks, which hold words to use, not words that
+/// are true. A block nobody closed is ordinary text.
+fn prose(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let fence = |line: &str| {
+        let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let long = line.chars().take_while(|c| *c == mark).count();
+        // A line like ```this``` is code inside a sentence.
+        let rest = &line[long..];
+        (long > 2 && !rest.contains('`')).then_some((mark, long, rest.is_empty()))
+    };
+    let mut prose = Vec::new();
+    let mut at = 0;
+    while let Some(line) = lines.get(at) {
+        // A block may open on a list item's own line, or be in a quote.
+        let mark = |c: char| c.is_ascii_digit() || "-*+>.) ".contains(c);
+        let end = fence(line.trim_start_matches(mark)).and_then(|(mark, long, _)| {
+            lines[at + 1..].iter().position(|l| {
+                fence(l.trim_start_matches(['>', ' ']))
+                    .is_some_and(|(m, n, bare)| m == mark && n >= long && bare)
+            })
+        });
+        match end {
+            Some(inside) => at += inside + 2,
+            None => {
+                prose.push(*line);
+                at += 1;
+            }
+        }
+    }
+    prose
+}
+
 fn closed(status: &str) -> bool {
     matches!(status, "done" | "cancelled")
 }
@@ -411,35 +449,66 @@ impl Card {
     fn own(id: &str, dir: &Path, page: &Page, people: &[String]) -> Self {
         let title = &page.field("title").unwrap_or_default();
         let log = std::fs::read_to_string(dir.join("log.md")).unwrap_or_default();
-        let lines = page.body.lines().chain(log.lines().rev());
-        Self::of("your", id, title, lines, people)
+        let mut passages: Vec<Passage> = Vec::new();
+        for line in prose(&page.body) {
+            match passages.last_mut() {
+                // A next step is one thing to say, however it is wrapped.
+                Some(Passage {
+                    text, next: true, ..
+                }) if !line.is_empty() => {
+                    text.push('\n');
+                    text.push_str(line);
+                }
+                _ => passages.push(Passage {
+                    text: line.to_string(),
+                    next: line.contains("**Next step:**"),
+                    ..Passage::default()
+                }),
+            }
+        }
+        let log = prose(&log);
+        let entries = log.chunk_by(|_, line| !line.starts_with("## "));
+        passages.extend(entries.rev().flat_map(|lines| {
+            let heading = lines[0].strip_prefix("## ").map(str::trim);
+            let first = lines[1..].iter().find(|l| !l.is_empty());
+            let entry = heading.map(|heading| match first {
+                Some(first) => format!("{heading}: {}", first.trim_start_matches("- ")),
+                None => heading.to_string(),
+            });
+            lines.iter().rev().map(move |line| Passage {
+                text: line.trim_start_matches("## ").to_string(),
+                entry: entry.clone(),
+                ..Passage::default()
+            })
+        }));
+        Self::of("your", id, title, passages, people)
     }
 
     /// A peer's open card, by what its board says of it.
     fn theirs(theirs: &Theirs, people: &[String]) -> Option<Self> {
         let row = &theirs.row;
         let lines = [&row.next].into_iter().chain(&row.waiting).chain(&row.said);
-        let lines = lines.map(String::as_str);
+        let lines = lines.map(|line| Passage {
+            text: line.trim().to_string(),
+            ..Passage::default()
+        });
         let whose = format!("{}'s", theirs.who);
-        (!closed(&row.status)).then(|| Self::of(&whose, &row.id, &row.title, lines, people))
+        (!closed(&row.status))
+            .then(|| Self::of(&whose, &row.id, &row.title, lines.collect(), people))
     }
 
-    fn of<'a>(
+    fn of(
         whose: &str,
         id: &str,
         title: &str,
-        lines: impl Iterator<Item = &'a str>,
+        mut passages: Vec<Passage>,
         people: &[String],
     ) -> Self {
-        let passages: Vec<Passage> = lines
-            .map(str::trim)
-            .filter(|line| line.split_whitespace().count() > 3)
-            .map(|line| Passage {
-                text: line.to_string(),
-                words: split(line).collect(),
-                said: quote(line, people),
-            })
-            .collect();
+        passages.retain(|p| p.text.split_whitespace().count() > 3);
+        for p in &mut passages {
+            p.words = split(&p.text).collect();
+            p.said = quote(&p.text, people);
+        }
         let mut uses = HashMap::new();
         for word in passages.iter().flat_map(|p| split(&p.text)) {
             *uses.entry(word).or_insert(0) += 1;
@@ -578,13 +647,7 @@ impl Desk {
                 shown.push(p);
             }
         }
-        let best = card
-            .passages
-            .iter()
-            .filter(|p| !shown.iter().any(|s| std::ptr::eq(*s, *p)))
-            .max_by(|a, b| self.fits(a, topic).total_cmp(&self.fits(b, topic)));
-        shown.extend(best);
-        let seen = |line: &str| {
+        let seen_line = |line: &str| {
             history
                 .iter()
                 .flat_map(|m| &m.content)
@@ -594,11 +657,47 @@ impl Desk {
                     _ => false,
                 })
         };
-        let lines: Vec<String> = shown
-            .iter()
-            .map(|p| clean(&p.text))
-            .filter(|line| !seen(line))
-            .map(|line| format!("- {}", line.trim_start_matches("- ")))
+        let text_of = |p: &Passage| clean(p.text.trim_start_matches("- "));
+        let seen = |p: &Passage| text_of(p).lines().all(seen_line);
+        let rest = card.passages.iter();
+        let mut best = rest
+            .filter(|p| !shown.iter().any(|s| std::ptr::eq(*s, *p)))
+            .max_by(|a, b| self.fits(a, topic).total_cmp(&self.fits(b, topic)));
+        if best.is_some_and(|p| p.entry.is_some()) {
+            // What the card plans now counts before what its log said once.
+            let next = card.passages.iter().filter(|p| p.next && !seen(p));
+            let next = next.map(|p| (self.fits(p, topic), p));
+            let next = next.filter(|(fits, _)| *fits >= PASSAGE);
+            let next = next.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, p)| p);
+            if next.is_some() {
+                best = next.filter(|p| !shown.iter().any(|s| std::ptr::eq(*s, *p)));
+            }
+        }
+        shown.extend(best);
+        // Each line that starts something, with what comes under it.
+        let mut parts: Vec<(String, Vec<String>)> = Vec::new();
+        for p in shown {
+            if seen(p) {
+                continue;
+            }
+            let text = text_of(p).replace('\n', " ");
+            // A line from the log comes under its entry, unless it is how the entry starts.
+            let (start, under) = match p.entry.as_deref().map(clean) {
+                Some(entry) if entry.contains(&text) => (entry, None),
+                Some(entry) => (entry, Some(text)),
+                None => (text, None),
+            };
+            match parts.iter_mut().find(|(known, _)| *known == start) {
+                Some((_, lines)) => lines.extend(under),
+                None => parts.push((start, under.into_iter().collect())),
+            }
+        }
+        let lines: Vec<String> = parts
+            .into_iter()
+            .map(|(start, under)| {
+                let under = under.iter().map(|line| format!("\n  - {line}"));
+                format!("- {start}{}", under.collect::<String>())
+            })
             .collect();
         (!lines.is_empty()).then(|| {
             format!(
@@ -703,7 +802,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{OpenCards, Page};
+    use super::{OpenCards, Page, prose};
     use serde_json::json;
     use std::fs;
 
@@ -769,6 +868,26 @@ mod tests {
         fs::write(config, mixed.to_string()).unwrap();
         let open = read();
         assert!(open.partial && open.updated.contains_key("site/launch"));
+    }
+
+    #[test]
+    fn code_blocks_are_left_out_and_a_fence_nobody_closed_hides_nothing() {
+        let text = "one\n```text\ntold\n~~~\n```\ntwo\n- ~~~~\n  sent\n  ~~~\n  ~~~~\n\
+                    1. ```text\n   told\n   ```\n> ```\n> told\n> ```\nthen\n\
+                    ```so``` it goes\n```\nthree\n~~~\nfour";
+        assert_eq!(
+            prose(text),
+            [
+                "one",
+                "two",
+                "then",
+                "```so``` it goes",
+                "```",
+                "three",
+                "~~~",
+                "four"
+            ]
+        );
     }
 
     #[test]

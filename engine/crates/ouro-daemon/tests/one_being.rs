@@ -3473,6 +3473,59 @@ fn a_turn_starts_with_what_a_person_already_ruled_about_it() {
     assert!(!sam.contains("your open card"), "{sam}");
 }
 
+/// On 2026-12-24 a turn was shown a message to send later, to another machine, as what its card
+/// said now. What it would have started was still waiting for something else to finish.
+#[test]
+fn a_line_from_a_cards_log_keeps_its_date_and_condition_and_a_template_is_never_quoted() {
+    let brief = "should the lighthouse telescope calibration start now?";
+    let note = |next: &str, log: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        desk(&root);
+        let card = format!(
+            "---\ntitle: 'The observatory opens'\nstatus: processing\n---\n\n**Next step:** {next}\n"
+        );
+        write(&root, "desk/home/observatory/task.md", &card);
+        write(&root, "desk/home/observatory/log.md", log);
+        let d = Daemon::open(&root).unwrap();
+        let seen = turn_context(&asked(&d, OWNER_CHAT, Trust::Family, brief)[0]);
+        let at = seen.find("your open card home/observatory");
+        at.map(|at| seen[at..].to_string()).unwrap_or_default()
+    };
+    let entry = "## 2026-12-24 09:10, to send to the other machine once the survey is over\n\n\
+                 Say it on its own chat, word for word.\n\n";
+    let template = "```\nThe survey is over, so start the lighthouse telescope calibration here \
+                    now.\n```\n";
+    let measured = "The lighthouse telescope calibration took forty minutes last time.\n";
+    let later = "\n## 2026-12-25 08:00\n\nThe dome was painted white.\n";
+    let log = format!("# Log\n\n{entry}{template}\n{measured}{later}");
+
+    let seen = note("Wait for the paint to dry.", &log);
+    assert!(!seen.contains("The survey is over, so"), "{seen}");
+    let shown = "- 2026-12-24 09:10, to send to the other machine once the survey is over: Say it \
+                 on its own chat, word for word.\n  - The lighthouse telescope calibration took";
+    assert!(seen.contains(shown), "{seen}");
+
+    // With nothing but the template on the subject, the card isn't about it.
+    let seen = note("Wait.", &format!("# Log\n\n{entry}{template}{later}"));
+    assert_eq!(seen, "");
+
+    // The next step is what holds now, though a log line has more of the words.
+    let next = "Once the survey is over,\nstart the telescope calibration on the other machine.";
+    let closer = "Should the lighthouse telescope calibration start now?\n";
+    let seen = note(next, &format!("{log}\n{closer}"));
+    assert!(seen.contains(&next.replace('\n', " ")), "{seen}");
+    assert!(!seen.contains("lighthouse"), "{seen}");
+
+    // Each line stays under its own entry.
+    let said = "\n## 2026-12-20\n\nPlans.\n\nPat: \"open the dome on Friday please\".\n";
+    let newer = "\n## 2026-12-26\n\nNotes.\n\nPat: \"keep the lens cap on\".\n\n";
+    let seen = note("Wait.", &format!("# Log\n{said}{newer}{measured}"));
+    let shown = "- 2026-12-26: Notes.\n  - Pat: \"keep the lens cap on\".\n  - The lighthouse \
+                 telescope calibration took forty minutes last time.\n- 2026-12-20: Plans.\n  - Pat";
+    assert!(seen.contains(shown), "{seen}");
+}
+
 /// Drafts [`BRIEF`] with a tool on its first step, whatever it was asked.
 struct DraftsBrief(Mutex<Vec<ModelRequest>>);
 
