@@ -591,6 +591,35 @@ fn send_results(turn: &[Message]) -> impl Iterator<Item = (&Value, &str, bool)> 
         })
 }
 
+/// How long after an iMessage was tried its verdict is still news to a turn that never heard it
+/// was in doubt. Chosen by the agent that fixed #3841, 2026-12-27, so a retried turn or a guest's
+/// first one isn't sent every old verdict. A judgement, not measured.
+const SETTLED_NEWS_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether what became of an iMessage is left out for a turn that hasn't been told of it: it is
+/// settled, `old`, and `on_record` for another turn here. A verdict no turn has heard is always
+/// told, however late it came.
+fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() -> bool) -> bool {
+    kind != ouro_arc::MomentKind::Unconfirmed && old && on_record()
+}
+
+/// Which parts of a send arrived, from the `told` of an unconfirmed one: `Accepted: file 1.
+/// Unconfirmed: text 1.` What follows says why, and can name a file.
+fn parts_in(told: &str) -> Option<String> {
+    let line = told.lines().next()?;
+    let mut said = line.strip_prefix("Accepted: ")?.split(". ");
+    Some(format!("Accepted: {}. {}.\n", said.next()?, said.next()?))
+}
+
+/// What a send said, for a guest. A file is only mentioned: its name may be private.
+fn said_in(send: &Value) -> String {
+    let text = send["text"].as_str().unwrap_or_default().trim();
+    let files = send["attachments"].as_array().map_or(0, Vec::len);
+    let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
+    said.extend(std::iter::repeat_n("[you sent a file here]", files));
+    said.join("\n")
+}
+
 struct SharedState {
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
@@ -6349,6 +6378,78 @@ impl Daemon {
         } else {
             self.turn_evidence(req)
         };
+        // A send the caller couldn't confirm has no "you sent" record. Read its
+        // one journal entry here, including a receipt found after that call ended.
+        if req.session.starts_with("imessage:") {
+            let sends = match self.sense_host() {
+                Some(host) => host.check_imessage_sends(&req.session)?,
+                None => shared.arc.checked_sends(&req.session)?,
+            };
+            // What this turn's model will be sent. A guest's turn gets no other trust's evidence, and
+            // a clean one gets no history, so what only they left out has to be said again.
+            let mine = format!("trust: {} (", format_trust(req.trust));
+            let told: Vec<&str> = history
+                .iter()
+                .filter(|_| !req.clean_context)
+                .filter_map(turn_context_of)
+                .filter(|block| {
+                    !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine))
+                })
+                .collect();
+            for send in sends.iter().rev() {
+                let at = format_utc_iso8601(send.at_ms);
+                let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
+                let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
+                let status = match &send.message_id {
+                    _ if send.kind == ouro_arc::MomentKind::NotSent => {
+                        "not sent after all: it reached nobody".into()
+                    }
+                    Some(id) => format!("now confirmed (message {id})"),
+                    None => format!(
+                        "delivery unconfirmed. {}",
+                        ouro_sense_host::host::CHECK_IMESSAGE
+                    ),
+                };
+                let clean =
+                    |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
+                // A file's name, why a part failed and the sending session aren't a guest's.
+                let (from, said) = if req.trust.is_guest() {
+                    let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+                    let said = stored.map(|s| said_in(&s.payload)).unwrap_or_default();
+                    let parts = (!settled).then(|| parts_in(&send.text)).flatten();
+                    (String::new(), parts.unwrap_or_default() + &said)
+                } else {
+                    (format!(" from {from}"), send.text.clone())
+                };
+                let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
+                let header = format!("{attempt}{}]", clean(&status));
+                let words = clean(&said);
+                let seen = |prefix: &str| {
+                    told.iter()
+                        .any(|text| text.contains(prefix) && text.contains(&words))
+                };
+                if settled && seen(&attempt) {
+                    // The earlier turn already holds the actual words. Only add
+                    // the change of verdict, not another copy of the message.
+                    if !told.iter().any(|text| text.contains(&header)) {
+                        push_line(&mut evidence, &header);
+                    }
+                } else if !seen(&header) {
+                    let on_record = || {
+                        let when = format!(" at {at}: ");
+                        history.iter().filter_map(turn_context_of).any(|text| {
+                            text.lines().any(|line| {
+                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
+                            })
+                        })
+                    };
+                    let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
+                    if !stale_news(send.kind, old, on_record) {
+                        push_line(&mut evidence, &format!("{header} {words}"));
+                    }
+                }
+            }
+        }
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.
@@ -9055,6 +9156,35 @@ mod approval_durability_tests {
                 "all concurrent callers must share one initialized SharedState and ArcStore"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod imessage_verdict_tests {
+    use super::*;
+    use ouro_arc::MomentKind::{NotSent, Sent, Unconfirmed};
+
+    #[test]
+    fn an_old_verdict_is_told_only_when_nothing_on_record_holds_the_send() {
+        for (kind, old, on_record, stale) in [
+            (Unconfirmed, true, true, false),
+            (Sent, false, true, false),
+            (Sent, true, false, false),
+            (Sent, true, true, true),
+            (NotSent, false, false, false),
+            (NotSent, true, false, false),
+            (NotSent, true, true, true),
+        ] {
+            assert_eq!(stale_news(kind, old, || on_record), stale, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_guest_hears_which_parts_arrived_and_not_the_files_name() {
+        let told = "Accepted: file 1. Unconfirmed: file 2. attachment `SECRET.png` failed\nHi";
+        let parts = parts_in(told).unwrap();
+        assert_eq!(parts, "Accepted: file 1. Unconfirmed: file 2.\n");
+        assert_eq!(parts_in("[SECRET.png]\nHi"), None);
     }
 }
 

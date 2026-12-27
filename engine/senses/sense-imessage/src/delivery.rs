@@ -418,7 +418,7 @@ impl Delivery<'_> {
         slot: usize,
         part: &Part,
         deadline: Instant,
-        post: impl FnOnce(&str) -> Result<String, RpcError>,
+        post: Option<impl FnOnce(&str) -> Result<String, RpcError>>,
     ) -> Result<String, RpcError> {
         let (since, until, guid, identity) = self
             .db
@@ -459,6 +459,9 @@ impl Delivery<'_> {
             }
             guid
         } else {
+            let Some(post) = post else {
+                return Err(uncertain(&format!("no pending post for {}", part.label())));
+            };
             // A later identical message on another device is not evidence for this request.
             let since = now_ms();
             let until = since.saturating_add(self.api.timeout().as_millis() as u64);

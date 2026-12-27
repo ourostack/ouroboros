@@ -686,7 +686,7 @@ fn shows(m: &Moment, session: &str) -> bool {
 
 /// The session a tool's send or a steer came from: `tool:<tool>:<session>:<call id>:<digest>` or
 /// `note:<session>:<random>`, where the session itself may hold colons.
-fn sender_of(key: &str) -> Option<&str> {
+pub(crate) fn sender_of(key: &str) -> Option<&str> {
     match key.split_once(':')? {
         ("tool", rest) => rest.split_once(':')?.1.rsplitn(3, ':').nth(2),
         ("note", rest) => rest.rsplit_once(':').map(|(session, _)| session),

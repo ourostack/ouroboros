@@ -128,6 +128,15 @@ fn new_host(root: &Path, agent: Arc<Agent>, log: Arc<MemorySink>) -> Host {
 }
 
 fn connect(root: &Path, port: u16, host: &Host) -> IMessageSense {
+    connect_with_timeout(root, port, host, None)
+}
+
+fn connect_with_timeout(
+    root: &Path,
+    port: u16,
+    host: &Host,
+    timeout: Option<Duration>,
+) -> IMessageSense {
     let h = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (sense_end, host_end) = duplex();
@@ -145,7 +154,7 @@ fn connect(root: &Path, port: u16, host: &Host) -> IMessageSense {
     cfg.outbound.max_chars = 20;
     cfg.catch_up_every = WAIT;
     // Use the sense's normal verdict budget for loopback HTTP, below the host's send timeout.
-    cfg.request_timeout = cfg.outbound.verdict_wait;
+    cfg.request_timeout = timeout.unwrap_or(cfg.outbound.verdict_wait);
     let sense =
         IMessageSense::start(cfg, "test-token", Arc::new(connector), Arc::new(NullSink)).unwrap();
     assert!(sense.client().wait_connected(WAIT));
@@ -234,6 +243,7 @@ fn send_message_explains_an_ambiguous_reply_before_uploading_the_file() {
     for expected in ["Nothing was sent", "garden-east", "garden-west", "full ID"] {
         assert!(refusal.contains(expected), "{refusal}");
     }
+    assert!(!refusal.contains("unconfirmed"), "{refusal}");
     assert!(
         server.try_recv().unwrap().is_none(),
         "the service saw another request"
@@ -771,6 +781,9 @@ impl Chat {
                 )
             }
             p if p.ends_with("/typing") => (200, Value::Null),
+            "/api/v1/icloud/account" | "/api/v1/server/info" if req.method() == &Method::Get => {
+                (200, json!({}))
+            }
             _ => panic!("unexpected BlueBubbles request: {path}"),
         };
         let mut response = json!({"status": status, "data": data});
@@ -834,10 +847,7 @@ struct Recovery {
     row: SideEffectRecord,
 }
 
-fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
-    let dir = tempfile::tempdir().unwrap();
-    let bundle = dir.path().join("testagent.ouro");
-    let root = bundle.as_path();
+fn setup(root: &Path) {
     std::fs::create_dir_all(root.join("psyche")).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
     std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
@@ -845,6 +855,302 @@ fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
     let agent = json!({"name": "testagent", "outward": lane, "inner": lane,
         "senses": {"cli": {"enabled": true}, "imessage": {"enabled": true}}});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+}
+
+fn tool(daemon: &Daemon, id: &str, name: &'static str, input: Value) -> (bool, String) {
+    let model = ScriptedModel::new(Box::new(move |_, step| {
+        Ok(if step == 0 {
+            vec![
+                ModelEvent::Block(Block::tool_use("call", name, input.clone())),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            vec![
+                ModelEvent::TextDelta("Noted.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        })
+    }));
+    let mut turn = RequestTurn::new("trip", "Check the update.");
+    turn.trust = Trust::Family;
+    turn.inbound_key = Some(id.into());
+    daemon.run_turn(&turn, &model).unwrap();
+    model.requests()[1]
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            Block::ToolResult {
+                content, is_error, ..
+            } => Some((*is_error, content.clone())),
+            _ => None,
+        })
+        .expect("the caller must get a result")
+}
+
+fn next_turn(daemon: &Daemon, id: &str) -> Vec<Message> {
+    next_turn_as(daemon, id, Trust::Friend)
+}
+
+fn next_turn_as(daemon: &Daemon, id: &str, trust: Trust) -> Vec<Message> {
+    let model = ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::TextDelta("Noted.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    let mut turn = RequestTurn::new(&format!("imessage:{CHAT}"), "Which dock?");
+    turn.trust = trust;
+    turn.transport = Some("imessage".into());
+    turn.inbound_key = Some(id.into());
+    daemon.run_turn(&turn, &model).unwrap();
+    model.requests()[0].messages.clone()
+}
+
+fn live_send(
+    view: Option<History>,
+    stop_at: usize,
+    check: impl FnOnce(&Daemon, &Mutex<History>, bool, &str, Value),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("testagent.ouro");
+    setup(&root);
+    let file = root.join("map.txt");
+    let bytes = "x".repeat(148 * 1024);
+    std::fs::write(&file, &bytes).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let host = new_host(
+        &root,
+        Arc::new(Agent::default()),
+        Arc::new(MemorySink::default()),
+    );
+    let daemon = daemon(&root, &host);
+    let late = view.is_none();
+    let view = Arc::new(Mutex::new(view.unwrap_or(History::Actual)));
+    let replies = view.clone();
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let receiver = std::thread::spawn(move || {
+        let mut chat = Chat::default();
+        while matches!(
+            stopped.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ) {
+            if let Some(req) = server.recv_timeout(POLL).unwrap()
+                && let Some(held) = chat.answer(req, Send::File, &replies.lock().unwrap(), stop_at)
+            {
+                if late {
+                    // Both posts are already in the chat. Hold the answer past the sense's 10 s wait,
+                    // so the host has to find them there.
+                    std::thread::sleep(Duration::from_secs(11));
+                    held.respond(Response::from_string(
+                        json!({"status":200, "data":chat.rows[1]}).to_string(),
+                    ))
+                    .unwrap();
+                } else {
+                    held.respond(Response::empty(503)).unwrap();
+                }
+            }
+        }
+        chat
+    });
+    let sense = connect_with_timeout(&root, port, &host, Some(WAIT));
+    let input = json!({
+        "sense":"imessage", "conversation_id":CHAT, "in_reply_to":"original",
+        "text":"Map attached.", "attachments":[file]
+    });
+    let (error, result) = tool(&daemon, "share", "send_message", input.clone());
+    check(&daemon, &view, error, &result, input);
+    sense.stop();
+    host.shutdown();
+    stop.send(()).unwrap();
+    let chat = receiver.join().unwrap();
+    assert_eq!(chat.posts.len(), stop_at, "a receipt check posted again");
+    assert!(chat.posts[0] == bytes);
+    if stop_at == 2 {
+        assert_eq!(chat.posts[1], "Map attached.");
+    }
+    assert_eq!(chat.uploads.len(), 1);
+    eprintln!(
+        "uploads: {}; captions: {}; history checks after post: {:?}",
+        chat.uploads.len(),
+        chat.posts.len() - chat.uploads.len(),
+        chat.reads_after
+    );
+}
+
+fn peek(daemon: &Daemon, id: &str) -> Value {
+    let (error, result) = tool(
+        daemon,
+        id,
+        "peek_session",
+        json!({"session":format!("imessage:{CHAT}")}),
+    );
+    assert!(!error, "peek: {result}");
+    let result: Value = serde_json::from_str(&result).unwrap();
+    let sends: Vec<_> = result["newest_first"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| matches!(m["kind"].as_str(), Some("sent" | "unconfirmed")))
+        .collect();
+    assert_eq!(sends.len(), 1, "{result}");
+    sends[0].clone()
+}
+
+#[test]
+fn a_late_imessage_receipt_is_not_a_failed_send() {
+    live_send(None, 2, |daemon, _, error, result, _| {
+        assert!(
+            !error,
+            "both parts arrived once but the caller heard: {result}"
+        );
+        let receipt: Value = serde_json::from_str(result).unwrap();
+        assert_eq!(receipt["message_id"], "message-2");
+        assert_eq!(receipt["delivered"], true);
+        assert_eq!(receipt["attachments"][0]["bytes"], 148 * 1024);
+        assert_eq!(peek(daemon, "peek")["id"], "message-2");
+        let context = next_turn(daemon, "answer");
+        let records: Vec<_> = context.iter().filter(|m| m.proactive_outbound).collect();
+        assert_eq!(records.len(), 1);
+        let words = records[0].text();
+        assert!(
+            words.contains("map.txt") && words.contains("Map attached."),
+            "{words}"
+        );
+        eprintln!("caller: {result}; next turn: {words}");
+    });
+}
+
+#[test]
+fn an_imessage_receipt_check_can_find_the_file_but_must_not_send_its_caption() {
+    live_send(
+        Some(History::MissingLast),
+        1,
+        |daemon, view, error, result, _| {
+            assert!(error && result.contains("unconfirmed"), "{result}");
+            *view.lock().unwrap() = History::Actual;
+            let found = peek(daemon, "found-file");
+            assert_eq!(found["kind"], "unconfirmed");
+            let evidence = found["text"].as_str().unwrap();
+            assert!(
+                evidence.contains("Accepted: file 1") && evidence.contains("text 1"),
+                "{found}"
+            );
+            let context = next_turn(daemon, "after-upload");
+            assert!(context.last().unwrap().text().contains("Accepted: file 1"));
+            eprintln!("partial receipt: {found}");
+        },
+    );
+}
+
+#[test]
+fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
+    live_send(
+        Some(History::MissingLast),
+        2,
+        |daemon, view, error, _, _| {
+            assert!(error);
+            let last = |id: &str, trust| {
+                let context = next_turn_as(daemon, id, trust);
+                context.last().unwrap().text()
+            };
+            // A guest's turn is not sent what a Family turn was told, so it is told itself.
+            for (id, trust) in [("family", Trust::Family), ("friend", Trust::Friend)] {
+                let told = last(id, trust);
+                assert!(
+                    told.contains("Map attached.") && told.contains("Do not resend"),
+                    "{told}"
+                );
+                // A guest hears that a file went, not its name or which session sent it.
+                let guest = trust.is_guest();
+                assert_eq!(told.contains("[you sent a file here]"), guest, "{told}");
+                assert_eq!(!told.contains("map.txt"), guest, "{told}");
+                assert_eq!(!told.contains("iMessage from "), guest, "{told}");
+            }
+            assert!(!last("friend-again", Trust::Friend).contains("Map attached."));
+            *view.lock().unwrap() = History::Actual;
+            for (id, trust) in [("family-2", Trust::Family), ("friend-2", Trust::Friend)] {
+                let told = last(id, trust);
+                assert!(told.contains("now confirmed (message message-2)"), "{told}");
+                assert!(!told.contains("Map attached."), "{told}");
+            }
+        },
+    );
+}
+
+#[test]
+fn incomplete_or_ambiguous_imessage_evidence_can_be_settled_without_posting() {
+    for missing in [
+        History::MissingLast,
+        History::TwoMatches,
+        History::Pagination(json!({"total": 3})),
+    ] {
+        live_send(Some(missing), 2, |daemon, view, error, result, input| {
+            assert!(
+                error
+                    && result.contains("unconfirmed")
+                    && result.contains("Accepted: file 1")
+                    && result.contains("Do not resend")
+                    && !result.contains("failed to deliver"),
+                "{result}"
+            );
+            let original = peek(daemon, "before");
+            assert_eq!(original["kind"], "unconfirmed");
+            let (blocked, reason) = tool(daemon, "repeat", "send_message", input);
+            assert!(blocked && reason.contains("Do not resend"), "{reason}");
+            let first = next_turn(daemon, "before-proof");
+            let evidence = first.last().unwrap().text();
+            for expected in [
+                "unconfirmed",
+                "Accepted: file 1",
+                "[you sent a file here]",
+                "Map attached.",
+                "Do not resend",
+            ] {
+                assert!(evidence.contains(expected), "missing {expected} in context");
+            }
+            assert!(!first.iter().any(|m| m.proactive_outbound));
+            *view.lock().unwrap() = History::Actual;
+            let confirmed = peek(daemon, "after");
+            assert_eq!(confirmed["kind"], "sent");
+            assert_eq!(confirmed["id"], "message-2");
+            assert_eq!(confirmed["at"], original["at"]);
+            assert_eq!(peek(daemon, "again"), confirmed);
+            let later = next_turn(daemon, "after-proof");
+            assert!(
+                later
+                    .last()
+                    .unwrap()
+                    .text()
+                    .contains("now confirmed (message message-2)")
+            );
+            let again = next_turn(daemon, "another");
+            assert_eq!(
+                again
+                    .iter()
+                    .filter(|m| m.text().contains("Map attached."))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                again
+                    .iter()
+                    .filter(|m| m.text().contains("now confirmed (message message-2)"))
+                    .count(),
+                1
+            );
+            eprintln!("caller: {result}; peek before: {original}; after: {confirmed}");
+        });
+    }
+}
+
+fn restart(text: &str, send: Send, stop_at: usize, view: History) -> Recovery {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("testagent.ouro");
+    let root = bundle.as_path();
+    setup(root);
     for (name, bytes) in send.files() {
         std::fs::write(root.join(name), bytes).unwrap();
     }

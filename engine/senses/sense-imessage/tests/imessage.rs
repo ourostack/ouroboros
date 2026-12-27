@@ -452,8 +452,13 @@ fn an_explicit_crash_after_upload_keeps_the_file_and_stops_recovery_on_target_dr
     let error = handler.outbound(p.clone()).unwrap_err();
     eprintln!("After accepted file: {}", error.message);
     assert_eq!(error.code, code::UNCONFIRMED);
-    assert_eq!(error.data, None);
-    for detail in ["accepted file 1", "Messages crashed", "Delivery is unknown"] {
+    // The file went out, so the caller must not hear that nothing did.
+    assert_eq!(error.data, Some(json!({"partial": true})));
+    for detail in [
+        "Accepted: file 1",
+        "Messages crashed",
+        "Delivery is unknown",
+    ] {
         assert!(error.message.contains(detail));
     }
     for reason in ["changed", "verify"] {
@@ -550,7 +555,7 @@ fn the_file_and_slow_caption_share_one_host_wait_including_the_status_check() {
     );
     assert_eq!(error.code, code::UNCONFIRMED);
     for part in [
-        "accepted file 1",
+        "Accepted: file 1",
         "Delivery is unknown",
         "helper is disconnected",
     ] {
@@ -732,7 +737,7 @@ fn reply_targets_are_checked_before_the_first_file_text_or_tapback() {
     let caption = send(12, "meadow", "bluebird", true).unwrap_err();
     eprintln!("Caption after upload: {}", caption.message);
     assert_eq!(caption.code, code::UNCONFIRMED);
-    assert!(caption.message.contains("accepted file 1"));
+    assert!(caption.message.contains("Accepted: file 1"));
     assert!(caption.message.contains("Delivery is unknown"));
     assert!(
         !caption.message.contains("disconnected") && !caption.message.contains("Nothing was sent")
