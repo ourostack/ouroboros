@@ -434,12 +434,27 @@ fn working_says(a: &SenseActivity, late: u64, turn: TurnProgress, now_ms: u64) -
         || "nothing written to them yet".into(),
         |t| format!("last wrote to them {} ago", age(now_ms.saturating_sub(t))),
     );
-    format!(
+    let mut says = format!(
         "connected; the latest message came in {} ago and has no reply yet; its turn has read it and is working, last progress {} ago; {wrote}",
         age(late),
         age(turn.since_ms)
-    )
+    );
+    if let (Some(true), Some(gap), Some(usual)) =
+        (a.unusually_quiet(), a.incoming_gap_ms, a.usual_gap_ms)
+    {
+        says += &format!(
+            "; unusually quiet: {} since a message last came in here on its own, usually {} or less. Check incoming delivery",
+            age(gap),
+            age(usual)
+        );
+    }
+    if a.usual_gap_ms.is_none() {
+        says += TOO_LITTLE_HISTORY;
+    }
+    says
 }
+
+const TOO_LITTLE_HISTORY: &str = "; too little history to tell how often messages arrive";
 
 fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
     let reply = a.last_reply_ms.map_or_else(
@@ -463,7 +478,7 @@ fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
         (None, _) => "connected; nothing in or out yet".into(),
     };
     if a.usual_gap_ms.is_none() {
-        says += "; too little history to tell how often messages arrive";
+        says += TOO_LITTLE_HISTORY;
     }
     match a.call_ended_replies {
         0 => says,
@@ -1081,9 +1096,25 @@ mod tests {
         let working = check(&moving);
         assert_eq!(
             working.says,
-            "connected; the latest message came in 19 min ago and has no reply yet; its turn has read it and is working, last progress 12 s ago; last wrote to them 21 min ago"
+            "connected; the latest message came in 19 min ago and has no reply yet; its turn has read it and is working, last progress 12 s ago; last wrote to them 21 min ago; too little history to tell how often messages arrive"
         );
         assert!(working.ok() && working.diagnostic().is_none());
+        assert_eq!(working.to_json()["incoming"], "unproven");
+        // A message another machine handed over doesn't hide that none come in here.
+        let quiet = SenseActivity {
+            incoming_gap_ms: Some(7 * DAY),
+            usual_gap_ms: Some(DAY),
+            ..SenseActivity::default()
+        };
+        let progress = TurnProgress {
+            since_ms: 12_000,
+            stuck: false,
+        };
+        let says = working_says(&quiet, 19 * MIN, progress, NOW);
+        assert!(
+            says.ends_with("unusually quiet: 7 d since a message last came in here on its own, usually 24 h or less. Check incoming delivery"),
+            "{says}"
+        );
         // So is one inside a tool call that said it may be silent for this long.
         let long_call = check(&turn(chat, 0, 17 * MIN, true));
         assert!(long_call.ok(), "{}", long_call.says);
