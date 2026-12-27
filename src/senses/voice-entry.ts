@@ -14,6 +14,7 @@ if (!agentName) {
 
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import { exitSense } from "./entry-failure"
 
 import { installVoiceProcessGuards } from "./voice/process-guards"
 
@@ -48,15 +49,4 @@ import("./voice/twilio-phone-runtime")
     })
     setInterval(() => undefined, 60_000)
   })
-  .catch((error) => {
-    emitNervesEvent({
-      level: "error",
-      component: "senses",
-      event: "senses.entry_error",
-      message: "Voice entrypoint failed",
-      meta: { entry: "voice", agentName, error: error instanceof Error ? error.message : String(error) },
-    })
-    // eslint-disable-next-line no-console -- fatal startup guard for sense process
-    console.error(error instanceof Error ? error.message : String(error))
-    process.exit(1)
-  })
+  .catch((error) => { exitSense("voice", "Voice", agentName, error) })
