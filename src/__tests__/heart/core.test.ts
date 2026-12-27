@@ -2864,11 +2864,10 @@ describe("runAgent", () => {
   })
 
   it("fires onModelStreamStart on first reasoning_content token", async () => {
-    // With kick detection disabled, a reasoning-only response is accepted
-    // as-is (single API call, no retry).
     mockCreate.mockReturnValue(
       makeStream([
         { choices: [{ delta: { reasoning_content: "hmm" } }] },
+        { choices: [{ delta: { content: "hello" } }] },
       ])
     )
 
@@ -2884,7 +2883,6 @@ describe("runAgent", () => {
     }
 
     await runAgent([{ role: "system", content: "test" }], callbacks)
-    // streamStart fires once (no retry -- kick detection disabled)
     expect(calls).toEqual(["streamStart"])
   })
 
