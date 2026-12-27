@@ -1,5 +1,6 @@
 //! What the model actually hears after the running engine changes.
 
+use ouro_core::build::identity;
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelRequest, StopReason, Trust,
 };
@@ -93,7 +94,7 @@ fn only_the_first_eligible_turn_gets_the_change_even_across_restarts() {
         .run_turn(&turn("second"), &model)
         .unwrap();
     let requests = model.requests();
-    let expected = format!("Ouroboros updated from v2-alpha.9 to {ENGINE_VERSION}.");
+    let expected = format!("Ouroboros changed from v2-alpha.9 to {}.", identity());
     assert_eq!(
         requests.iter().map(notice).collect::<Vec<_>>(),
         [None, None, None, Some(expected.as_str()), None, None]
@@ -111,7 +112,7 @@ fn only_the_first_eligible_turn_gets_the_change_even_across_restarts() {
 }
 
 #[test]
-fn no_change_on_a_fresh_install_or_the_same_version_and_a_rollback_says_both_versions() {
+fn no_change_on_a_fresh_install_or_the_same_version_and_another_release_says_both() {
     for previous in [None, Some(ENGINE_VERSION), Some("v2-99.0.0")] {
         let dir = bundle(previous);
         let daemon = Daemon::open(dir.path().join("reader.ouro")).unwrap();
@@ -119,7 +120,7 @@ fn no_change_on_a_fresh_install_or_the_same_version_and_a_rollback_says_both_ver
         daemon.run_turn(&turn("one"), &model).unwrap();
         daemon.run_turn(&turn("two"), &model).unwrap();
         let expected = (previous == Some("v2-99.0.0"))
-            .then(|| format!("Ouroboros went back from v2-99.0.0 to {ENGINE_VERSION}."));
+            .then(|| format!("Ouroboros changed from v2-99.0.0 to {}.", identity()));
         let requests = model.requests();
         assert_eq!(notice(&requests[0]), expected.as_deref());
         assert_eq!(notice(&requests[1]), None);
@@ -191,7 +192,7 @@ fn an_outage_before_the_first_step_retries_but_a_saved_step_is_already_a_receipt
         .session_history_blob("during")
         .unwrap()
         .unwrap();
-    assert!(saved.contains("Ouroboros updated from"));
+    assert!(saved.contains("Ouroboros changed from"));
     assert!(saved.contains("sense_status"));
     let next = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
     daemon.run_turn(&turn("after"), &next).unwrap();
@@ -244,7 +245,7 @@ fn guided_retry_keeps_the_guidance_but_only_one_notice() {
         cancel.steer("Keep the blue folder");
         let outage = ScriptedModel::failing(ModelError::Unavailable("before output".into()));
         assert!(first.run_turn_unjournaled(&req, &outage, cancel).is_err());
-        let expected = format!("Ouroboros updated from v2-alpha.9 to {ENGINE_VERSION}.");
+        let expected = format!("Ouroboros changed from v2-alpha.9 to {}.", identity());
         let count = |r: &ModelRequest| {
             r.messages
                 .iter()
@@ -292,7 +293,7 @@ fn guided_retry_keeps_the_guidance_but_only_one_notice() {
 }
 
 #[test]
-fn returning_from_a_legacy_build_announces_its_version_once() {
+fn a_version_synced_from_another_machine_is_not_news() {
     let dir = bundle(Some("v2-alpha.8"));
     let root = dir.path().join("reader.ouro");
     let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
@@ -300,15 +301,15 @@ fn returning_from_a_legacy_build_announces_its_version_once() {
         .unwrap()
         .run_turn(&turn("before"), &model)
         .unwrap();
-    // This is the only marker a daemon predating notices wrote when it ran.
+    // `bundle-meta.json` travels with the bundle's Git repository.
     ouro_arc::update_bundle_runtime_version(&root, "v2-alpha.9").unwrap();
-    let returned = Daemon::open(&root).unwrap();
-    returned.run_turn(&turn("back"), &model).unwrap();
-    returned.run_turn(&turn("later"), &model).unwrap();
+    Daemon::open(&root)
+        .unwrap()
+        .run_turn(&turn("after"), &model)
+        .unwrap();
     let requests = model.requests();
-    let expected = format!("Ouroboros updated from v2-alpha.9 to {ENGINE_VERSION}.");
-    assert_eq!(notice(&requests[1]), Some(expected.as_str()));
-    assert_eq!(notice(&requests[2]), None);
+    assert!(notice(&requests[0]).is_some());
+    assert_eq!(notice(&requests[1]), None);
 }
 
 #[test]
@@ -328,7 +329,7 @@ fn a_failed_metadata_refresh_does_not_repeat_a_saved_notice() {
                 .told_runtime_version()
                 .unwrap()
                 .as_deref(),
-            Some(ENGINE_VERSION)
+            Some(identity().as_str())
         );
         let meta: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("bundle-meta.json")).unwrap()).unwrap();
@@ -337,39 +338,24 @@ fn a_failed_metadata_refresh_does_not_repeat_a_saved_notice() {
     let requests = model.requests();
     assert!(notice(&requests[0]).is_some());
     assert_eq!(notice(&requests[1]), None);
-
-    // Once writable again, a *different* marker is evidence of an intervening legacy run.
-    fs::rename(
-        root.join(".bundle-meta.json.tmp-ouro"),
-        root.join("staging-blocker"),
-    )
-    .unwrap();
-    ouro_arc::update_bundle_runtime_version(&root, "v2-alpha.8").unwrap();
-    let returned = Daemon::open(&root).unwrap();
-    returned.run_turn(&turn("after-legacy"), &model).unwrap();
-    returned.run_turn(&turn("later"), &model).unwrap();
-    let requests = model.requests();
-    let expected = format!("Ouroboros updated from v2-alpha.8 to {ENGINE_VERSION}.");
-    assert_eq!(notice(&requests[2]), Some(expected.as_str()));
-    assert_eq!(notice(&requests[3]), None);
 }
 
 #[test]
 fn an_unreported_intermediate_build_does_not_replace_the_baseline() {
-    for initial in ["v2-alpha.7", ENGINE_VERSION] {
+    for initial in ["v2-alpha.7", "v2-alpha.6"] {
         let dir = bundle(Some(initial));
         let root = dir.path().join("reader.ouro");
         let arc = ouro_arc::ArcStore::open_bundle(&root).unwrap();
-        arc.observe_runtime_version(&root, "v2-alpha.8").unwrap();
+        arc.observe_runtime_version(&root, "v2-alpha.8", "v2-alpha.8")
+            .unwrap();
         drop(arc);
         let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
         Daemon::open(&root)
             .unwrap()
             .run_turn(&turn("next"), &model)
             .unwrap();
-        let expected = (initial != ENGINE_VERSION)
-            .then(|| format!("Ouroboros updated from {initial} to {ENGINE_VERSION}."));
-        assert_eq!(notice(&model.requests()[0]), expected.as_deref());
+        let expected = format!("Ouroboros changed from {initial} to {}.", identity());
+        assert_eq!(notice(&model.requests()[0]), Some(expected.as_str()));
     }
 }
 
@@ -381,6 +367,6 @@ fn migrating_from_v1_is_not_a_rollback() {
         .unwrap()
         .run_turn(&turn("migrated"), &model)
         .unwrap();
-    let expected = format!("Ouroboros changed from 0.1.0-alpha.1814 to {ENGINE_VERSION}.");
+    let expected = format!("Ouroboros changed from 0.1.0-alpha.1814 to {}.", identity());
     assert_eq!(notice(&model.requests()[0]), Some(expected.as_str()));
 }

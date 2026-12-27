@@ -2726,7 +2726,11 @@ impl Daemon {
         }
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
-        if let Err(error) = arc.observe_runtime_version(self.bundle().root(), ENGINE_VERSION) {
+        if let Err(error) = arc.observe_runtime_version(
+            self.bundle().root(),
+            ENGINE_VERSION,
+            &ouro_core::build::identity(),
+        ) {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",

@@ -10,10 +10,10 @@ function rewriteJson(file: string, change: (value: JsonRecord) => JsonRecord): v
   fs.writeFileSync(file, `${JSON.stringify(change(value), null, 2)}\n`, "utf-8")
 }
 
-/** Marks a new bundle as ouro-v2's: the engine, the names ouro-v2 has for the two lanes, and what this machine alone needs kept out of git: `state/`, which its sync asks for, and Desk's search index. */
+/** Marks a new bundle as ouro-v2's: the engine, the names ouro-v2 has for the two lanes, no version yet (ouro-v2 writes its own, and would tell the agent it changed from ours), and what this machine alone needs kept out of git: `state/`, which its sync asks for, and Desk's search index. */
 export function makeV2Bundle(bundleRoot: string): void {
   rewriteJson(path.join(bundleRoot, "agent.json"), ({ provider: _provider, humanFacing, agentFacing, ...rest }) => ({ ...rest, outward: humanFacing, inner: agentFacing }))
-  rewriteJson(path.join(bundleRoot, "bundle-meta.json"), (meta) => ({ ...meta, engine: "rust-v2" }))
+  rewriteJson(path.join(bundleRoot, "bundle-meta.json"), ({ runtimeVersion: _runtimeVersion, ...meta }) => ({ ...meta, engine: "rust-v2" }))
   fs.writeFileSync(path.join(bundleRoot, ".gitignore"), "state/\ndesk/.state/\n", "utf-8")
   emitNervesEvent({
     component: "daemon",

@@ -26,29 +26,6 @@ const APPROVAL_DISPOSITION_PREFIX: &str = "approval_disposition:";
 const SESSION_HISTORY_BLOB_PREFIX: &str = "session_history:";
 
 const RUNTIME_VERSION: &str = "runtime_version_told";
-const OBSERVED_VERSION: &str = "runtime_version_observed";
-const METADATA_VERSION: &str = "runtime_version_metadata";
-
-fn runtime_version(conn: &rusqlite::Connection, key: &str) -> Result<Option<String>> {
-    Ok(conn
-        .query_row(
-            "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = ?1",
-            [key],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
-}
-
-fn record_version(conn: &rusqlite::Connection, key: &str, version: Option<&str>) -> Result<()> {
-    conn.execute(
-        "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2))
-         ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1
-         WHERE body != excluded.body",
-        params![key, version],
-    )?;
-    Ok(())
-}
 
 fn approval_disposition_key(checkpoint_id: &str) -> String {
     format!("{APPROVAL_DISPOSITION_PREFIX}{checkpoint_id}")
@@ -738,44 +715,45 @@ impl ArcStore {
         })
     }
 
-    /// A pre-notice daemon only refreshes bundle-meta.json. A change since we last saw the
-    /// file is evidence of that run, but must not replace a still-pending notice.
-    pub fn observe_runtime_version(&self, bundle: &std::path::Path, current: &str) -> Result<()> {
-        let refresh = self.transaction(|tx| {
-            let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle))?;
-            let previous = meta
-                .get("runtimeVersion")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
-                });
-            let told = runtime_version(tx.conn(), RUNTIME_VERSION)?;
-            let observed = runtime_version(tx.conn(), OBSERVED_VERSION)?;
-            let marker = runtime_version(tx.conn(), METADATA_VERSION)?;
-            if told.is_none() || (told == observed && previous != marker.as_deref()) {
-                let baseline = previous.or(told.as_deref()).unwrap_or(current);
-                record_version(tx.conn(), RUNTIME_VERSION, Some(baseline))?;
-            }
-            // Keep what we actually read until the write succeeds. The same stale marker
-            // after a failed write is not a rollback, but a different one still counts.
-            record_version(tx.conn(), OBSERVED_VERSION, Some(current))?;
-            record_version(tx.conn(), METADATA_VERSION, previous)?;
-            Ok(previous != Some(current))
-        })?;
-        if refresh {
-            self.transaction(|tx| {
-                crate::update_bundle_runtime_version(bundle, current)?;
-                record_version(tx.conn(), METADATA_VERSION, Some(current))
-            })?;
-        }
+    /// Notes which build this copy of the bundle has run, the first time it runs one that tells
+    /// its agent of a change, and puts `version` in `bundle-meta.json`. That file syncs between
+    /// machines, so it only says what ran before when nothing here does.
+    pub fn observe_runtime_version(
+        &self,
+        bundle: &std::path::Path,
+        version: &str,
+        build: &str,
+    ) -> Result<()> {
+        let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle))?;
+        let previous = meta
+            .get("runtimeVersion")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && *s != version
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+            });
+        self.lock_conn().execute(
+            "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2)) \
+             ON CONFLICT(key) DO NOTHING",
+            params![RUNTIME_VERSION, previous.unwrap_or(build)],
+        )?;
+        crate::update_bundle_runtime_version(bundle, version)?;
         Ok(())
     }
 
+    /// The build the agent last heard it runs on.
     pub fn told_runtime_version(&self) -> Result<Option<String>> {
-        runtime_version(&self.lock_conn(), RUNTIME_VERSION)
+        Ok(self
+            .lock_conn()
+            .query_row(
+                "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = ?1",
+                [RUNTIME_VERSION],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Persists authoritative session history JSON under `session_history:<session_id>` inside
