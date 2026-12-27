@@ -1,0 +1,1 @@
+If an iMessage takes too long to answer, `send_message` checks the receipt without sending again. When it can't confirm every part, it warns against resending and holds the same words back for ten minutes. `peek_session` and the chat's next turn show what is known, including a later confirmation or that it reached nobody after all.

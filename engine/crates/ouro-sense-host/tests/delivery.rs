@@ -635,6 +635,216 @@ fn stalled_first(wait_for_second: bool) {
 }
 
 #[test]
+fn an_unconfirmed_imessage_tool_send_is_not_echoed_as_final_text() {
+    let active = Arc::new(Mutex::new(None::<ouro_sense_host::host::Host>));
+    let sender = Arc::clone(&active);
+    let runner = FnRunner::new(move |_, _| {
+        let result = sender.lock().unwrap().take().unwrap().send_proactive(
+            "imessage",
+            "room",
+            ANSWER,
+            "tool:send_message:imessage:room:call:digest",
+        );
+        assert!(result.unwrap_err().contains("Do not resend"));
+        TurnReply::Text(ANSWER.into())
+    });
+    let rig = rig_with_friends(
+        runner,
+        |c| {
+            c.senses[0] = ouro_sense_host::config::SenseBinding::new(
+                "imessage",
+                "tok-imessage",
+                vec![ouro_sense_host::config::TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: ouro_core::exec::Trust::Friend,
+                }],
+                true,
+            );
+        },
+        vec![friend(
+            "sam",
+            ouro_core::exec::Trust::Friend,
+            "imessage",
+            "sam-ext",
+        )],
+    );
+    *active.lock().unwrap() = Some(rig.host.clone());
+    let phone = Scripted::new(|p, _| {
+        let mut error = RpcError::new(code::TERMINAL, "gateway returned 400");
+        if p.text == "refused" {
+            error.data = Some(serde_json::json!({"nothing_sent":true}));
+        }
+        Err(error)
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    client
+        .send_inbound(&inbound("imessage", "room", "sam-ext", "question", "When?"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(phone.whole(OutboundKind::Message), 1);
+    let uncertain = rig.store.checked_sends("imessage:room").unwrap();
+    assert_eq!(uncertain.len(), 1);
+    assert!(uncertain[0].message_id.is_none());
+    let rejected = rig
+        .host
+        .send_proactive("imessage", "room", "refused", "refusal")
+        .unwrap_err();
+    assert!(rejected.contains("refused") && !rejected.contains("unconfirmed"));
+    assert_eq!(
+        rig.store
+            .get_side_effect("refusal")
+            .unwrap()
+            .unwrap()
+            .status,
+        SideEffectStatus::Cleared
+    );
+    assert_eq!(rig.store.checked_sends("imessage:room").unwrap(), uncertain);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+/// A phone that answers after the host's 15 s wait, and can't look its own sends up.
+struct Slow;
+
+impl SenseHandler for Slow {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        std::thread::sleep(std::time::Duration::from_secs(16));
+        Ok(DeliveryReceipt {
+            external_message_id: "late-1".into(),
+            delivered_at: 1,
+            other_message_ids: Vec::new(),
+        })
+    }
+
+    fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(RpcError::new(code::UNCONFIRMED, "can't look it up"))
+    }
+}
+
+#[test]
+fn an_imessage_receipt_that_comes_after_the_wait_is_still_taken() {
+    let (rig, _) = imessage_rig();
+    let client = connect_as(&rig, "imessage", Arc::new(Slow));
+    let key = "tool:send_message:trip:1:d";
+    let sent = rig.host.send_proactive("imessage", "room", ANSWER, key);
+    assert_eq!(sent.unwrap(), "late-1");
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+/// A phone that never says whether a message went. A later check answers with `verdict`.
+struct Unsure {
+    posts: Mutex<usize>,
+    verdict: Mutex<RpcError>,
+}
+
+impl SenseHandler for Unsure {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        *self.posts.lock().unwrap() += 1;
+        Err(RpcError::new(code::UNCONFIRMED, "no answer"))
+    }
+
+    fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(self.verdict.lock().unwrap().clone())
+    }
+}
+
+fn imessage_rig() -> (Rig, Arc<ouro_core::ManualClock>) {
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(|_, _| TurnReply::Silent),
+        |c| {
+            c.senses[0] = ouro_sense_host::config::SenseBinding::new(
+                "imessage",
+                "tok-imessage",
+                vec![ouro_sense_host::config::TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: ouro_core::exec::Trust::Friend,
+                }],
+                true,
+            );
+        },
+    );
+    (rig, clock)
+}
+
+fn unsure_phone() -> (Rig, Arc<ouro_core::ManualClock>, Arc<Unsure>, SenseClient) {
+    let (rig, clock) = imessage_rig();
+    let phone = Arc::new(Unsure {
+        posts: Mutex::new(0),
+        verdict: Mutex::new(RpcError::new(code::UNCONFIRMED, "still no answer")),
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    (rig, clock, phone, client)
+}
+
+#[test]
+fn an_unconfirmed_imessage_holds_its_words_back_for_ten_minutes_and_not_for_good() {
+    let (rig, clock, phone, client) = unsure_phone();
+    let send = |key: &str| {
+        rig.host
+            .send_proactive("imessage", "room", ANSWER, key)
+            .unwrap_err()
+    };
+    let repeat = || rig.host.unsettled_repeat("room", None, ANSWER).unwrap();
+    assert!(send("tool:send_message:trip:1:d").contains("unconfirmed"));
+    assert!(repeat().is_some());
+    assert!(
+        rig.host
+            .unsettled_repeat("room", Some("other"), ANSWER)
+            .unwrap()
+            .is_none()
+    );
+    assert!(send("tool:send_message:trip:2:d").contains("identical"));
+    assert_eq!(*phone.posts.lock().unwrap(), 1);
+
+    clock.advance(ouro_sense_host::host::REPEAT_WINDOW_MS + 1);
+    assert!(repeat().is_none());
+    assert!(!send("tool:send_message:trip:3:d").contains("identical"));
+    assert_eq!(*phone.posts.lock().unwrap(), 2);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
+    // The word can come from a look at the chat, or from the same call made again.
+    for by_the_same_call in [false, true] {
+        let (rig, _clock, phone, client) = unsure_phone();
+        let key = "tool:send_message:trip:1:d";
+        let send = |key: &str| {
+            rig.host
+                .send_proactive("imessage", "room", ANSWER, key)
+                .unwrap_err()
+        };
+        assert!(send(key).contains("unconfirmed"));
+        let mut refused = RpcError::new(code::RETRYABLE, "Messages failed it");
+        refused.data = Some(serde_json::json!({"nothing_sent": true}));
+        *phone.verdict.lock().unwrap() = refused;
+        if by_the_same_call {
+            assert!(send(key).contains("nothing was sent"));
+        }
+        let sends = rig.host.check_imessage_sends("imessage:room").unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].kind, ouro_arc::MomentKind::NotSent);
+
+        // The sense says it once, then knows of no such send.
+        *phone.verdict.lock().unwrap() = RpcError::new(code::UNCONFIRMED, "no pending post");
+        assert_eq!(
+            rig.host.check_imessage_sends("imessage:room").unwrap(),
+            sends
+        );
+        assert!(send(key).contains("nothing was sent"));
+        assert_eq!(*phone.posts.lock().unwrap(), 1);
+        assert!(!send("tool:send_message:trip:2:d").contains("identical"));
+        assert_eq!(*phone.posts.lock().unwrap(), 2);
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
+#[test]
 fn an_imessage_sender_without_recovery_never_gets_a_normal_replay() {
     for reconnect in [true, false] {
         let rig = rig_with(streaming_runner(Arc::default()), |c| {

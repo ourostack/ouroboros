@@ -14,7 +14,7 @@ use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, ContentBlock, DeliveryReceipt, InboundParams, NullSink,
-    OutboundParams, ReactionParams, RpcError, SenseClient, SenseHandler,
+    OutboundParams, ReactionParams, RpcError, SenseClient, SenseHandler, code,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,8 @@ const HOLD: &str = "[hold]";
 /// A prompt containing this makes the model first say where things stand with `send_message`,
 /// to the `reply_to` its `<turn_context>` names, then answer.
 const UPDATE: &str = "[update]";
+/// The phone never says whether a message that starts with this went.
+const NO_ANSWER: &str = "[no answer]";
 const UPDATE_TEXT: &str = "On it: checking the calendar first.";
 /// With [`UPDATE`], makes the model then call `book`, which waits for an approval.
 const BOOK: &str = "[book]";
@@ -142,6 +144,13 @@ impl SenseHandler for Outbox {
         let mut sent = self.sent.lock().unwrap();
         sent.push((params.conversation_id, params.text));
         let external_message_id = format!("imsg-{}", sent.len());
+        if sent
+            .last()
+            .is_some_and(|(_, text)| text.starts_with(NO_ANSWER))
+        {
+            self.arrived.notify_all();
+            return Err(RpcError::new(code::UNCONFIRMED, "no answer"));
+        }
         self.arrived.notify_all();
         Ok(DeliveryReceipt {
             external_message_id,
@@ -1536,6 +1545,26 @@ fn words_that_already_went_are_pointed_out_once_and_then_sent_again() {
         told.contains("not sent yet") && told.contains(newest),
         "{told}"
     );
+}
+
+#[test]
+fn an_unconfirmed_message_is_not_said_again_by_the_turn_running_in_the_chat() {
+    let world = World::new();
+    let text = format!("{NO_ANSWER} Dinner is at 7.");
+    let first = world.send_message_text("one", "chat-15", &text);
+    assert!(first.contains("unconfirmed"), "{first}");
+    world.deliver_from(FAMILY_PHONE, "chat-15", &format!("{HOLD} When is dinner?"));
+    world.model.wait_until_held();
+    let again = world.send_message_text("two", "chat-15", &text);
+    assert!(again.contains("still unconfirmed"), "{again}");
+    world.model.release();
+    assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
+    let sent = world.outbox.sent();
+    assert_eq!(sent.iter().filter(|(_, sent)| *sent == text).count(), 1);
+    let requests = world.model.requests.lock().unwrap();
+    assert!(!requests.iter().any(|r| r.messages.iter().any(|m| {
+        m.role == Role::User && m.text().contains("[from your session two, for this chat;")
+    })));
 }
 
 #[test]
