@@ -99,6 +99,7 @@ If your shell doesn't find `ouro-v2` after that, use `~/.local/bin/ouro-v2`.
 On Windows, run this in PowerShell instead, and use `~\.local\bin\ouro-v2.exe` if the shell doesn't find `ouro-v2`:
 
 ```powershell
+$ErrorActionPreference = "Stop"
 $releases = Invoke-RestMethod "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=100"
 $url = $releases.assets.browser_download_url |
   Where-Object { $_ -like "*/ouro-v2-v2-*-x86_64-pc-windows-msvc.zip" } | Select-Object -First 1
@@ -106,7 +107,8 @@ $zip = "$env:TEMP\ouro-v2.zip"
 $unpacked = "$env:TEMP\ouro-v2-unpacked"
 $bin = "$HOME\.local\bin"
 Invoke-WebRequest $url -OutFile $zip
-Expand-Archive $zip $unpacked -Force
+if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
+Expand-Archive $zip $unpacked
 New-Item -ItemType Directory -Force $bin | Out-Null
 Get-ChildItem $unpacked -Recurse -Filter *.exe | Copy-Item -Destination $bin -Force
 & "$bin\ouro-v2.exe" --version
