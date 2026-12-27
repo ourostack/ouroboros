@@ -5655,7 +5655,7 @@ fn execute_for_bundle(
                     Ok(v) => {
                         let root = daemon.bundle().root();
                         let mut out = turn_outcome("run-turn", root, session, &v);
-                        time_turns::kept(p, &daemon, lane, session, &mut out);
+                        time_turns::kept(p, true, &daemon, lane, session, &mut out);
                         ExecResult::Outcome {
                             text: turn_text(&out, &v),
                             outcome: Box::new(out),
@@ -5707,7 +5707,7 @@ fn execute_for_bundle(
                         let v = r.to_json();
                         let root = daemon.bundle().root();
                         let mut out = turn_outcome("run-turn", root, session, &v);
-                        time_turns::kept(p, &daemon, lane, session, &mut out);
+                        time_turns::kept(p, false, &daemon, lane, session, &mut out);
                         ExecResult::Outcome {
                             text: turn_text(&out, &v),
                             outcome: Box::new(out),

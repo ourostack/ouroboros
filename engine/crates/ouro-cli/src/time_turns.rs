@@ -58,8 +58,7 @@ fn timed(root: &Path, count: u64) -> Result<Vec<f64>, String> {
         .and_then(|()| std::fs::write(root.join("agent.json"), agent.to_string()))
         .and_then(|()| std::fs::write(root.join("psyche/SOUL.md"), "You are here to be timed."))
         .and_then(|()| std::fs::create_dir_all(root.join("state")))
-        // As if its doctor had just spoken, so a long run doesn't start one beside the timing.
-        .and_then(|()| std::fs::write(ouro_daemon::senses::peers::doctor_said(root), "{}"))
+        .and_then(|()| doctor_spoke(root))
         .map_err(|e| format!("the throwaway agent couldn't be written: {e}"))?;
     let daemon = Arc::new(Daemon::open(root).map_err(|e| e.to_string())?);
     let mut server = ControlServer::start(
@@ -70,7 +69,13 @@ fn timed(root: &Path, count: u64) -> Result<Vec<f64>, String> {
     )
     .map_err(|e| e.to_string())?;
     let client = server.client();
-    let times = (0..count).map(|n| one(&client, &daemon, n)).collect();
+    let times = (0..count)
+        .map(|n| {
+            let took = one(&client, &daemon, n)?;
+            doctor_spoke(root).map_err(|e| format!("the throwaway agent couldn't be kept: {e}"))?;
+            Ok(took)
+        })
+        .collect();
     server.shutdown();
     drop(server);
     let asked = Instant::now();
@@ -78,6 +83,11 @@ fn timed(root: &Path, count: u64) -> Result<Vec<f64>, String> {
         std::thread::sleep(Duration::from_millis(10));
     }
     times
+}
+
+/// As if its doctor had just spoken, so a long run doesn't start one beside the timing.
+fn doctor_spoke(root: &Path) -> std::io::Result<()> {
+    std::fs::write(ouro_daemon::senses::peers::doctor_said(root), "{}")
 }
 
 fn one(client: &ControlClient, daemon: &Daemon, n: u64) -> Result<f64, String> {
@@ -137,9 +147,10 @@ fn told(times: &[f64], left: Option<String>) -> (OutcomeBuilder, String) {
 }
 
 /// Adds to a `run-turn` on a real agent that it is in the agent's record, and how to time the
-/// engine without that.
+/// engine without that. `by_daemon` when the agent's running daemon took the turn.
 pub(crate) fn kept(
     p: &Parsed,
+    by_daemon: bool,
     daemon: &Daemon,
     lane: LaneName,
     session: &str,
@@ -153,13 +164,7 @@ pub(crate) fn kept(
     if offline {
         return;
     }
-    let model = if has(p, "synthetic") {
-        "the offline model"
-    } else if has(p, "local") {
-        "the live model"
-    } else {
-        "the model its daemon runs on, the live one unless that was started with `--synthetic`,"
-    };
+    let model = model_used(has(p, "synthetic"), by_daemon);
     let name = &agent.name;
     data["note"] = json!(format!(
         "This turn used {model} and is kept in {name}'s record (session {session}). To time the \
@@ -170,6 +175,17 @@ pub(crate) fn kept(
             format!("{TOOL_NAME} {COMMAND} --json"),
             "time the engine on a throwaway agent",
         ));
+    }
+}
+
+/// Which model took a turn: only a daemon can be on the offline one without being told here.
+fn model_used(synthetic: bool, by_daemon: bool) -> &'static str {
+    match (synthetic, by_daemon) {
+        (true, _) => "the offline model",
+        (false, true) => {
+            "the model its daemon runs on, the live one unless that was started with `--synthetic`,"
+        }
+        (false, false) => "the live model",
     }
 }
 
@@ -202,5 +218,12 @@ mod tests {
         assert_eq!(out.postcondition.holds, Some(false));
         assert!(text.contains("within 50 ms") && text.contains("in /t couldn't be deleted"));
         assert_eq!((within(&[7.0], 0.0), within(&[7.0], 0.95)), (7.0, 7.0));
+    }
+
+    #[test]
+    fn a_turn_with_no_daemon_running_is_said_to_use_the_live_model() {
+        assert_eq!(model_used(false, false), "the live model");
+        assert!(model_used(false, true).starts_with("the model its daemon runs on"));
+        assert_eq!(model_used(true, false), "the offline model");
     }
 }
