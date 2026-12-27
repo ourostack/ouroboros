@@ -1243,9 +1243,14 @@ export async function runOnV2(agent: string, name: string, args: string[], witho
   return ""
 }
 
+/** A git remote without the password or token in its address. Over ssh the user is part of the address. */
+function withoutSecret(remote: string): string {
+  return remote.replace(/^(https?:\/\/)[^/]*@/i, "$1").replace(/^(\w+:\/\/[^/:@]+):[^/]*@/, "$1@")
+}
+
 /** Whether the bundle in `folder` was cloned from `remote`, however its address is spelled at the end. */
 function clonedFrom(folder: string, remote: string): boolean {
-  const plain = (url: string): string => (fs.existsSync(url) ? fs.realpathSync(url) : url).trim().replace(/\/+$/, "").replace(/\.git$/, "")
+  const plain = (url: string): string => (fs.existsSync(url) ? fs.realpathSync(url) : withoutSecret(url)).trim().replace(/\/+$/, "").replace(/\.git$/, "")
   try {
     const origin = execFileSync("git", ["config", "--file", path.join(folder, ".git", "config"), "--get", "remote.origin.url"], { stdio: "pipe" })
     return plain(String(origin).trim()) === plain(remote)
@@ -1259,6 +1264,8 @@ function clonedFrom(folder: string, remote: string): boolean {
  * `ouro-v2 clone` turns its sync on, starts it and says what it can't do here. Run again, it goes on from where it stopped.
  */
 async function cloneOnV2(agent: string, remote: string, deps: OuroCliDeps): Promise<string> {
+  // Without the mark, v1 would take the agent for its own until ouro-v2 has run it.
+  if (!runsOnV2(agent, deps)) (await import("../hatch/v2-bundle")).markOuroV2(agentBundleRoot(agent, deps))
   const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot)
   if (config.vault && canAskPerson(deps)) {
     const { email, serverUrl } = resolveVaultConfig(agent, config.vault)
@@ -1267,7 +1274,8 @@ async function cloneOnV2(agent: string, remote: string, deps: OuroCliDeps): Prom
       await runOuroCli(["vault", "unlock", "--agent", agent], deps)
     }
   }
-  const line = ["clone", remote, "--agent", agent]
+  // The folder's own origin keeps the sign-in, so ouro-v2 doesn't need it again.
+  const line = ["clone", withoutSecret(remote), "--agent", agent]
   /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
   const exitCode = await (deps.runV2Command ?? runV2Command)("clone", line)
   if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it is here but can't start", line.map(shellArg).join(" "))
@@ -11123,7 +11131,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       component: "daemon",
       event: "daemon.clone_start",
       message: "starting agent bundle clone",
-      meta: { remote: command.remote, agent: command.agent },
+      meta: { remote: withoutSecret(command.remote), agent: command.agent },
     })
 
     // 1. Check git is installed
@@ -11154,7 +11162,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     if (already && !clonedFrom(targetPath, command.remote)) return returnCliFailure(deps, taken)
 
     // 4. Check remote accessible
-    emitNervesEvent({ component: "daemon", event: "daemon.clone_remote_check", message: "checking remote accessibility", meta: { remote: command.remote } })
+    emitNervesEvent({ component: "daemon", event: "daemon.clone_remote_check", message: "checking remote accessibility", meta: { remote: withoutSecret(command.remote) } })
     let refs = ""
     try {
       refs = String(execFileSync("git", ["ls-remote", "--exit-code", command.remote], { stdio: "pipe", timeout: 15000 }))
@@ -11166,8 +11174,8 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         || stderr.includes("403")
         || stderr.includes("401")
       const hint = isAuth
-        ? `authentication failed for: ${command.remote}\nSet up credentials first:\n  gh auth login          (GitHub repos)\n  git config credential.helper store   (other hosts)`
-        : `could not reach remote: ${command.remote}\nCheck the URL and your network connection.`
+        ? `authentication failed for: ${withoutSecret(command.remote)}\nSet up credentials first:\n  gh auth login          (GitHub repos)\n  git config credential.helper store   (other hosts)`
+        : `could not reach remote: ${withoutSecret(command.remote)}\nCheck the URL and your network connection.`
       return returnCliFailure(deps, hint)
     }
 
@@ -11176,7 +11184,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     if (already) return onV2() ? cloneOnV2(agentName, command.remote, deps) : returnCliFailure(deps, taken)
 
     // 5. Clone
-    emitNervesEvent({ component: "daemon", event: "daemon.clone_git_clone", message: "cloning agent bundle", meta: { remote: command.remote, targetPath } })
+    emitNervesEvent({ component: "daemon", event: "daemon.clone_git_clone", message: "cloning agent bundle", meta: { remote: withoutSecret(command.remote), targetPath } })
     execFileSync("git", ["clone", command.remote, targetPath], { stdio: "pipe" })
 
     // 6. Create machine identity
