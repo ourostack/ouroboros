@@ -288,6 +288,29 @@ fn reading_a_saved_voice_note_can_be_the_first_use_of_the_model() {
 }
 
 #[test]
+fn a_changed_managed_model_is_not_used_or_overwritten() {
+    let rig = Rig::new();
+    let d = rig.dir.path();
+    script(d, "ffmpeg", CONVERT);
+    script(d, "whisper-cli", r#"cat "$2""#);
+    std::fs::write(d.join("source"), "checked").unwrap();
+    let mut ear = Whisper::new(vec![d.join("models")]);
+    ear.tools.dirs = vec![d.into()];
+    ear.model = download(&d.join("source"));
+    ear.set_up().unwrap();
+    assert!(ear.ready());
+    let model = d.join("models/ggml-large-v3-turbo-q5_0.bin");
+    for bad in ["damaged", "", "short"] {
+        std::fs::write(&model, bad).unwrap();
+        assert!(!ear.ready(), "accepted {bad:?}");
+        let why = ear.transcribe(&rig.audio).unwrap_err();
+        assert!(why.contains("checksum"), "{why}");
+        assert_eq!(ear.waiting_for_model(), Some(Waiting::Failed(why)));
+        assert_eq!(std::fs::read_to_string(&model).unwrap(), bad);
+    }
+}
+
+#[test]
 fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     let (rig, server) = (Rig::new(), tempfile::tempdir().unwrap());
     let bin = rig.dir.path().join("bin");
