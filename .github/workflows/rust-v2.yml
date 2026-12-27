@@ -217,6 +217,10 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: python3 -u tools/test_v2_install.py -v
 
+      - name: Check which change notes a release carries
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 tools/test_release_changes.py
+
       - name: Acyclic layer & public lockfile check
         if: matrix.os == 'ubuntu-latest'
         run: |
