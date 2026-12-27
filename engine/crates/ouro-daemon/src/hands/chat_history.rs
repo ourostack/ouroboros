@@ -7,6 +7,7 @@
 //! reach the store with the turn's own CAS-guarded checkpoints and save ([`ChatHistory::apply`]),
 //! so they never race the turn that made them.
 
+use crate::outbound_record::TakenSends;
 use crate::recent_exchange::{NOT_FOR_GUESTS, heard_by};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{ContentBlock, Effect, Message, Role, ToolCall, ToolContext, ToolDescriptor};
@@ -39,7 +40,14 @@ impl ChatHistory {
         viewer: Trust,
         room: Option<&ReplyTo>,
     ) -> Self {
-        let shown = heard_by(viewer, room, &stored, stored.len()).into_owned();
+        let shown = heard_by(
+            viewer,
+            room,
+            &stored,
+            stored.len(),
+            &TakenSends::of(&stored),
+        )
+        .into_owned();
         Self {
             stored,
             shown,

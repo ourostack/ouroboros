@@ -43,6 +43,7 @@ use ouro_sense_host::media::OutboundMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, TryLockError};
 
@@ -319,7 +320,7 @@ impl OutboundRecorder {
                                 transport,
                                 conversation_id,
                                 &guidance,
-                                Some(&send_id(idempotency_key)),
+                                Some(&send_id(idempotency_key, &guidance)),
                             )
                             .is_ok();
                     record
@@ -453,33 +454,40 @@ fn holds_note(message: &Message, id: &str) -> bool {
     message.id.as_deref() == Some(id) || message.read_notes.iter().any(|read| read == id)
 }
 
-// A caller's idempotency key is private and can itself look like a turn or note ID.
-fn send_id(key: &str) -> String {
-    format!("{SEND_MARK}{:x}", Sha256::digest(key.as_bytes()))
-}
-
 /// How the id of a recorded send starts.
 const SEND_MARK: &str = "send:";
 
-/// Whether the turn `opening` begins was handed a send to its chat while it ran. Only then is a
-/// line that starts with [`SENT_PREFIX`] the harness's: a person can type the same words.
-pub(crate) fn took_a_send(opening: &Message) -> bool {
-    opening
-        .read_notes
-        .iter()
-        .any(|id| id.starts_with(SEND_MARK))
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
-/// The lines about sends to this chat in `m`, a message of a turn that [`took_a_send`].
-pub(crate) fn sends_taken(m: &Message) -> impl Iterator<Item = &str> {
-    m.content.iter().filter_map(|b| match b {
-        ContentBlock::Text { text, .. }
-            if m.role == Role::User && text.starts_with(SENT_PREFIX) =>
-        {
-            Some(text.as_str())
-        }
-        _ => None,
-    })
+/// The id of the send `key`, whose private line is `line`. It names both, so a line in the
+/// history counts as the harness's only when an id saved there names it: a person can type one.
+// A caller's idempotency key is private and can itself look like a turn or note ID.
+pub(crate) fn send_id(key: &str, line: &str) -> String {
+    format!("{SEND_MARK}{}:{}", digest(key), digest(line))
+}
+
+/// The lines about sends to a chat that its running turns were handed, by digest.
+#[derive(Debug, Default)]
+pub(crate) struct TakenSends(HashSet<String>);
+
+impl TakenSends {
+    /// Read from a chat's stored `history`. A model's request no longer holds the ids.
+    pub(crate) fn of(history: &[Message]) -> Self {
+        Self(
+            history
+                .iter()
+                .flat_map(|m| &m.read_notes)
+                .filter_map(|id| id.strip_prefix(SEND_MARK)?.split_once(':'))
+                .map(|(_, line)| line.to_string())
+                .collect(),
+        )
+    }
+
+    pub(crate) fn holds(&self, text: &str) -> bool {
+        !self.0.is_empty() && text.starts_with(SENT_PREFIX) && self.0.contains(&digest(text))
+    }
 }
 
 impl PendingRecord {
@@ -487,8 +495,18 @@ impl PendingRecord {
         if self.note {
             self.delivery_id.clone()
         } else {
-            send_id(&self.delivery_id)
+            send_id(&self.delivery_id, &self.words())
         }
+    }
+
+    /// The line the chat's history keeps for this record.
+    fn words(&self) -> String {
+        if self.note {
+            return self.text.clone();
+        }
+        self.guidance
+            .clone()
+            .unwrap_or_else(|| recorded_text(&self.via, &self.text))
     }
 
     fn settled(&self, arc: &ArcStore, history: &[Message]) -> ouro_arc::Result<bool> {
@@ -520,12 +538,8 @@ impl PendingRecord {
         if self.note {
             return Message::user_text(&self.text).with_id(&self.delivery_id);
         }
-        let words = self
-            .guidance
-            .clone()
-            .unwrap_or_else(|| recorded_text(&self.via, &self.text));
         // The file can survive a crash between the history commit and its removal.
-        Message::assistant_text(words)
+        Message::assistant_text(self.words())
             .with_proactive_outbound()
             .with_id(self.history_id())
     }
@@ -1089,7 +1103,7 @@ mod tests {
             waiting(std::slice::from_ref(&quoted)).unwrap(),
             [words.as_str()]
         );
-        assert!(!cancel.steer_note(&words, Some(&send_id(key))));
+        assert!(!cancel.steer_note(&words, Some(&send_id(key, &words))));
 
         // The preview never committed. Only the person's quote survived the restart.
         write_session_history(&session_history_path(root, session), &[quoted]).unwrap();
@@ -1108,7 +1122,7 @@ mod tests {
 
         // The opening drain can win while the live push is already in the mailbox.
         let opening = CancelToken::new();
-        assert!(opening.steer_note(&words, Some(&send_id(key))));
+        assert!(opening.steer_note(&words, Some(&send_id(key, &words))));
         crate::account_idle_notes(&opening, &saved);
         assert!(opening.take_steering().is_empty());
     }
