@@ -28,8 +28,8 @@ jobs:
       - run: |
           set -o pipefail
           cargo clippy --locked -p ouro-sense-host -p ouro-daemon --all-targets -- -D warnings 2>&1 | tail -60
-          cargo test --locked -p ouro-sense-host 2>&1 | grep -v '^test .*ok$' | tail -120
-          cargo test --locked -p ouro-daemon --test '*' -- live_steer copies 2>&1 | grep -v '^test .*ok$' | tail -60
+          cargo test --locked --no-fail-fast -p ouro-sense-host 2>&1 | grep -v '^test .*ok$' | tail -120
+          cargo test --locked --no-fail-fast -p ouro-daemon --test '*' -- live_steer copies 2>&1 | grep -v '^test .*ok$' | tail -60
           echo "=== the code before, expected to fail each new test"
           git fetch -q --depth 1 origin 522458dd448d50badf5a4fdd0ea415763eafa982
           git checkout -q 522458dd448d50badf5a4fdd0ea415763eafa982 -- crates/ouro-sense-host/src crates/ouro-daemon/src

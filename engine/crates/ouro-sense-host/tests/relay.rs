@@ -11,7 +11,7 @@ use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Copies, Host, HostParts, REPEAT_WINDOW_MS, Say};
 use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
-use ouro_sense_sdk::{RpcError, code};
+use ouro_sense_sdk::{Capabilities, RpcError, code};
 use serde_json::json;
 use std::sync::{Arc, Condvar, Mutex};
 
