@@ -1,0 +1,94 @@
+use ouro_core::{
+    ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
+use ouro_hands::toolset::Hidden;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+struct Catalog;
+
+impl ToolExecutor for Catalog {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        [
+            "mcp__west__reserve",
+            "mcp__east__reserve",
+            "mcp__desk__task_update",
+            "mcp__other__task_update",
+        ]
+        .into_iter()
+        .map(|name| {
+            let job = if name.ends_with("__reserve") {
+                "Reserve a conference room."
+            } else {
+                "Update the next step of a task."
+            };
+            ToolDescriptor::new(name, job, json!({"type":"object"}))
+                .with_effect(Effect::Consequential, true)
+        })
+        .collect()
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        panic!("search must not execute a result")
+    }
+}
+
+fn find(input: Value) -> ToolOutcome {
+    Hidden::new(Arc::new(Catalog), None).execute(
+        &ToolCall {
+            id: "f".into(),
+            name: "find_tools".into(),
+            input,
+        },
+        &ToolContext {
+            bundle_id: "synthetic".into(),
+            session_id: "s".into(),
+            trust: Trust::Own,
+            subagent_depth: 0,
+            approved: false,
+            action_key: None,
+        },
+    )
+}
+
+#[test]
+fn one_answer_for_a_tool_two_servers_have() {
+    let out = find(json!({"need":"reserve"}));
+    assert!(!out.is_error);
+    assert_eq!(out.media.len(), 1);
+    let exact = find(json!({"names":["mcp__west__reserve"]}));
+    assert_eq!(
+        exact.media,
+        [ContentBlock::ToolReference {
+            tool_name: "mcp__west__reserve".into()
+        }]
+    );
+    let tools = Hidden::new(Arc::new(Catalog), None).descriptors();
+    let shown = |name: &str| tools.iter().find(|t| t.name == name).unwrap();
+    assert!(!shown("mcp__desk__task_update").defer_loading);
+    assert!(shown("mcp__other__task_update").defer_loading);
+    assert!(shown("mcp__east__reserve").confirm);
+    assert_eq!(shown("mcp__east__reserve").effect, Effect::Consequential);
+}
+
+#[test]
+fn an_installed_connector_names_its_live_tools() {
+    let out = find(json!({"need":"west"}));
+    let reply: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(reply["matches"][0]["kind"], "connector");
+    assert_eq!(reply["matches"][0]["configured"], true);
+    assert_eq!(reply["matches"][1]["name"], "mcp__west__reserve");
+}
+
+#[test]
+fn a_bad_query_says_how_to_try_again() {
+    for input in [
+        json!({}),
+        json!({"names":[true]}),
+        json!({"need":" "}),
+        json!({"names":["missing"]}),
+    ] {
+        let out = find(input);
+        assert!(out.is_error && out.content.contains("find_tools") && out.media.is_empty());
+    }
+}

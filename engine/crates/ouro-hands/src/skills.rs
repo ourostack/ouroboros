@@ -800,6 +800,10 @@ impl SkillTools {
         Self { registry }
     }
 
+    pub(crate) fn registry(&self) -> &SkillRegistry {
+        &self.registry
+    }
+
     fn list_skills(&self, input: &Value) -> Result<String, String> {
         let filter = input
             .get("filter")

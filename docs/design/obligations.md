@@ -45,5 +45,5 @@ The 14, 2 and 30 day numbers are judgement. Viva also uses a 14-day window. Chan
 
 ## Left out
 
-- No tool writes cares or episodes any more (`arc_upsert` and `record_episode` are gone). Existing ones stay readable through `recall_memory` and `arc_query`.
+- No tool writes cares or episodes any more (`arc_upsert` and `record_episode` are gone). Existing ones stay readable through `look_up` and `arc_query`.
 - A check before sending ("you said 'I'll ...', track it?") would catch promises the agent forgets to track. Add it only if forgotten promises show up in practice.

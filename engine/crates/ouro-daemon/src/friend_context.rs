@@ -4,7 +4,7 @@
 //! whenever an inbound turn carries `friend_id`, so Breakpoint 1 prompt caching stays intact.
 //! It is one line naming them (relationship and trust from their friend record) and the cares
 //! linked to them, soonest due first. Promises are on the now board. Notes and
-//! episodes are not injected: recall_memory reads them when I want them.
+//! episodes are not injected: look_up reads them when I want them.
 //!
 //! Identity is exact. The person is the friend whose `friends/*.json` `id` equals the turn's
 //! `friend_id`, else the one friend whose `externalIds` match a `transport:sender_id` handle.
@@ -479,9 +479,7 @@ fn open_items(
         now_ms: 0,
     };
     let keep = |hit: &MemoryHit| hit.open == Some(true) && roster.links(identity, hit);
-    let mut items = store
-        .recall_memory(None, &options, &keep)
-        .unwrap_or_default();
+    let mut items = store.look_up(None, &options, &keep).unwrap_or_default();
     items.sort_by(|a, b| {
         a.due_at_ms
             .is_none()
@@ -542,7 +540,7 @@ pub fn build_friend_context(
     let more_line = |hidden: usize| {
         let plus = if maybe_more { "+" } else { "" };
         format!(
-            "- {hidden}{plus} more open: recall_memory with friend `{}` and status `open` lists them",
+            "- {hidden}{plus} more open: look_up with friend `{}` and status `open` lists them",
             identity.id
         )
     };
@@ -823,7 +821,7 @@ mod tests {
             "soonest due first: {ctx}"
         );
         assert!(
-            ctx.contains("more open: recall_memory with friend `big`"),
+            ctx.contains("more open: look_up with friend `big`"),
             "{ctx}"
         );
         assert!(

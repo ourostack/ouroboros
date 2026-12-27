@@ -1,0 +1,315 @@
+use super::*;
+
+// The first 25 pairs are v1's tool-catalog-finding cases in order. Each tool has a
+// similarly named alternative: inspecting its permissions won't do the job.
+fn jobs() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    include_str!("../discovery.tsv").lines().map(|line| {
+        let (name, rest) = line.split_once('\t').unwrap();
+        let (description, need) = rest.split_once('\t').unwrap();
+        (name, description, need)
+    })
+}
+
+struct Fictional(Vec<ToolDescriptor>);
+
+impl Fictional {
+    fn catalog() -> Self {
+        let schema: Value = serde_json::from_str(include_str!("../discovery-input.json")).unwrap();
+        Self(
+            jobs()
+                .flat_map(|(name, description, _)| {
+                    [
+                        ToolDescriptor::new(name, description, schema.clone()),
+                        ToolDescriptor::new(
+                            format!("{name}_permissions"),
+                            "List access permissions for this operation.",
+                            schema.clone(),
+                        ),
+                    ]
+                })
+                .collect(),
+        )
+    }
+}
+
+impl ToolExecutor for Fictional {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.0.clone()
+    }
+
+    fn execute(&self, call: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        if call.input["record"] != "sample" {
+            return ToolOutcome::error("Supply the sample record.");
+        }
+        ToolOutcome::ok(format!("processed {} for sample", call.name))
+    }
+}
+
+fn ask(id: &str, name: &str, input: Value) -> Result<ModelStream, ModelError> {
+    stream(vec![
+        Ok(ModelEvent::Block(ContentBlock::tool_use(id, name, input))),
+        Ok(ModelEvent::Stop(StopReason::ToolUse)),
+    ])
+}
+
+fn search(settings: Value, query: Value) -> (ModelRequest, Value) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), settings);
+    write(
+        &root,
+        "skills/garden/SKILL.md",
+        "---\nname: garden\ndescription: Growing vegetables\n---\n## Winter pruning\nTrim after frost.",
+    );
+    let d = daemon(&root)
+        .0
+        .with_extra_tools(Arc::new(Fictional::catalog()));
+    let model = Scripted::new(move |n, _| match n {
+        0 => ask("f", "find_tools", query.clone()),
+        _ => reply("finished", Usage::default()),
+    });
+    assert_completed(
+        &d.run_turn(&turn("search", "find it", "first"), model.as_ref())
+            .unwrap(),
+    );
+    let mut seen = model.requests(Call::Loop);
+    let result = &seen[1].messages.last().unwrap().content[0];
+    let ContentBlock::ToolResult {
+        content,
+        is_error: false,
+        ..
+    } = result
+    else {
+        panic!("{result:?}");
+    };
+    let matches = serde_json::from_str::<Value>(content).unwrap()["matches"].clone();
+    (seen.remove(0), matches)
+}
+
+#[test]
+fn only_the_front_tools_are_sent_in_full() {
+    let (first, _) = search(json!({"desk":false}), json!({"need":"movie"}));
+    let front: Vec<_> = first
+        .tools
+        .iter()
+        .filter(|d| !d.defer_loading)
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(
+        front,
+        [
+            "edit_file",
+            "find_tools",
+            "grep",
+            "load_skill",
+            "look_up",
+            "read_file",
+            "rest",
+            "schedule_task",
+            "send_message",
+            "shell",
+            "track_promise",
+            "web_search"
+        ]
+    );
+    let (custom, _) = search(
+        json!({"desk":false,"frontTools":["library_search"]}),
+        json!({"need":"movie"}),
+    );
+    let names: Vec<_> = custom
+        .tools
+        .iter()
+        .filter(|d| !d.defer_loading)
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(names, ["find_tools", "library_search", "rest"]);
+}
+
+#[test]
+fn the_names_of_the_rest_are_in_find_tools() {
+    let (first, matched) = search(
+        json!({"desk":false}),
+        json!({"names":["library_queue","library_queue"]}),
+    );
+    assert_eq!(matched.as_array().unwrap().len(), 1);
+    assert_eq!(matched[0]["name"], "library_queue");
+    let find = first.tools.iter().find(|d| d.name == "find_tools").unwrap();
+    for tool in first.tools.iter().filter(|t| t.defer_loading) {
+        assert!(find.description.contains(&tool.name), "{}", tool.name);
+    }
+}
+
+#[test]
+fn a_connector_that_isnt_set_up_says_what_it_needs() {
+    let (_, matched) = search(json!({"desk":false}), json!({"need":"telegram"}));
+    assert_eq!(matched[0]["kind"], "connector");
+    assert!(matched[0]["setup"].as_str().unwrap().contains("BotFather"));
+    assert!(
+        matched[0]["setup"]
+            .as_str()
+            .unwrap()
+            .contains("ouro connect telegram")
+    );
+    let (_, configured) = search(
+        json!({"desk":false,"senses":{"telegram":{"enabled":true}}}),
+        json!({"need":"telegram"}),
+    );
+    assert_eq!(configured[0]["configured"], true);
+    assert!(configured[0].get("setup").is_none());
+}
+
+#[test]
+fn skill_and_how_to_matches_say_what_to_load() {
+    let (_, matched) = search(json!({"desk":false}), json!({"need":"winter pruning"}));
+    assert_eq!(matched[0]["kind"], "skill");
+    assert_eq!(matched[0]["name"], "garden");
+    assert_eq!(matched[0]["section"], "Winter pruning");
+    assert_eq!(matched[0]["tool"], "load_skill");
+    let (_, instructions) = search(json!({"desk":false}), json!({"need":"frost"}));
+    assert_eq!(instructions[0]["section"], "Winter pruning");
+}
+
+#[test]
+fn a_found_tool_can_be_called_in_the_next_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"desk":false}));
+    let d = daemon(&root)
+        .0
+        .with_extra_tools(Arc::new(Fictional::catalog()));
+    let model = Scripted::new(|n, req| match n {
+        0 => ask("find", "find_tools", json!({"names":["library_queue"]})),
+        1 | 3 => {
+            if n == 3 {
+                assert_eq!(req.messages.len(), 1);
+            }
+            ask("queue", "library_queue", json!({"record":"sample"}))
+        }
+        _ => {
+            assert!(matches!(&req.messages.last().unwrap().content[0],
+                ContentBlock::ToolResult { content, is_error: false, .. } if content == "processed library_queue for sample"));
+            reply("finished", Usage::default())
+        }
+    });
+    assert_completed(
+        &d.run_turn(&turn("a", "check progress", "one"), model.as_ref())
+            .unwrap(),
+    );
+    let mut later = turn("a", "check again", "two");
+    later.clean_context = true;
+    assert_completed(&d.run_turn(&later, model.as_ref()).unwrap());
+    let store = d.arc_store().unwrap();
+    let report =
+        ouro_daemon::nerves::surface_usage::usage_report(&store, NEW_YEAR_MS, 1, &[]).unwrap();
+    let used = |name: &str| {
+        report
+            .iter()
+            .find(|u| u.kind == "tool" && u.name == name)
+            .unwrap()
+    };
+    assert_eq!(used("find_tools").calls, 1);
+    assert_eq!(
+        (
+            used("library_queue").calls,
+            used("library_queue").after_search
+        ),
+        (2, 1)
+    );
+}
+
+// A scripted caller measures reachability and execution, not model judgment. It may
+// select the expected tool only if it was offered, directly or by a search for the job.
+#[test]
+fn a_hundred_jobs_reach_the_same_tools_under_thirty_thousand_initial_tokens() {
+    let mut counts = Vec::new();
+    for compact in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = json!({"desk":false});
+        if !compact {
+            let root = bundle(dir.path(), settings.clone());
+            let native = daemon(&root).0.tool_descriptors().unwrap();
+            let all: Vec<_> = native
+                .into_iter()
+                .chain(Fictional::catalog().0)
+                .map(|d| d.name)
+                .chain(["chat_history".to_owned()])
+                .collect();
+            settings["frontTools"] = json!(all);
+        }
+        let root = bundle(dir.path(), settings);
+        let d = daemon(&root)
+            .0
+            .with_extra_tools(Arc::new(Fictional::catalog()));
+        let mut completed = 0;
+        let mut largest = 0;
+        for (index, (name, _, need)) in jobs().enumerate() {
+            let model = Scripted::new(move |n, req| {
+                if n == 0 && compact {
+                    assert!(
+                        req.tools
+                            .iter()
+                            .any(|t| t.name == "find_tools" && !t.defer_loading)
+                    );
+                    return ask("search", "find_tools", json!({"need":need}));
+                }
+                if n == usize::from(compact) {
+                    if compact {
+                        let ContentBlock::ToolResult {
+                            content,
+                            media,
+                            is_error: false,
+                            ..
+                        } = &req.messages.last().unwrap().content[0]
+                        else {
+                            return reply("search failed", Usage::default());
+                        };
+                        let result: Value = serde_json::from_str(content).unwrap();
+                        let found = result["matches"].as_array().unwrap();
+                        assert!(found.len() <= 8);
+                        if !found
+                            .iter()
+                            .take(if index < 50 { 5 } else { 8 })
+                            .any(|t| t["kind"] == "tool" && t["name"] == name)
+                            || !media.iter().any(|m| matches!(m, ContentBlock::ToolReference {tool_name} if tool_name == name))
+                        {
+                            return reply("not found", Usage::default());
+                        }
+                    } else if !req.tools.iter().any(|t| t.name == name && !t.defer_loading) {
+                        return reply("not offered", Usage::default());
+                    }
+                    return ask("run", name, json!({"record":"sample"}));
+                }
+                reply("finished", Usage::default())
+            });
+            let key = format!("job-{index}");
+            assert_completed(&d.run_turn(&turn(&key, need, &key), model.as_ref()).unwrap());
+            let seen = model.requests(Call::Loop);
+            let first = &seen[0];
+            // Exclude the new search itself from the pre-change estimate.
+            let visible: Vec<_> = first
+                .tools
+                .iter()
+                .filter(|t| !t.defer_loading && (compact || t.name != "find_tools"))
+                .collect();
+            assert!(compact || first.tools.iter().all(|t| !t.defer_loading));
+            let tokens = first
+                .system
+                .iter()
+                .map(|b| b.text.len())
+                .sum::<usize>()
+                .div_ceil(4)
+                + serde_json::to_vec(&visible).unwrap().len().div_ceil(4)
+                + ouro_core::estimate_tokens(&first.messages);
+            largest = largest.max(tokens);
+            if seen.last().unwrap().messages.last().unwrap().content.iter().any(|b| matches!(b,
+                ContentBlock::ToolResult { content, is_error:false, .. } if content == &format!("processed {name} for sample")
+            )) {
+                completed += 1;
+            } else {
+                eprintln!("missed {need}: expected {name}");
+            }
+        }
+        eprintln!("compact={compact}: {completed}/100, largest opening estimate {largest} tokens");
+        counts.push((completed, largest));
+    }
+    assert_eq!(counts[0].0, 100);
+    assert!(counts[1].0 >= counts[0].0 && counts[1].1 < 30_000);
+}

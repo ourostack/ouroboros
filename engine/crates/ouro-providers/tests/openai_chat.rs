@@ -127,6 +127,47 @@ fn in_stream_error_object_maps() {
 }
 
 #[test]
+fn only_the_front_tools_are_sent_in_full() {
+    let t = Arc::new(FakeTransport::new());
+    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"q\",\"function\":{\"name\":\"use_tool\",\"arguments\":\"{\\\"name\\\":\\\"queue\\\",\\\"input\\\":{\\\"record\\\":42}}\"}}]}}]}\n\n\
+        data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+        data: [DONE]\n\n";
+    t.push(FakeResponse::sse(sse));
+    let mut r = req("m");
+    r.tools = vec![
+        ToolDescriptor::new("find_tools", "Search", json!({"type":"object"})),
+        ToolDescriptor::new("queue", "Progress", json!({"required":["record"]})).deferred(),
+        ToolDescriptor::new("other", "Unrelated", json!({})).deferred(),
+    ];
+    r.messages = vec![
+        Message::assistant(vec![ContentBlock::tool_use(
+            "f",
+            "find_tools",
+            json!({"need":"progress"}),
+        )]),
+        Message::user(vec![ContentBlock::tool_result_with_media(
+            "f",
+            "found",
+            false,
+            vec![ContentBlock::ToolReference {
+                tool_name: "queue".into(),
+            }],
+        )]),
+    ];
+    let decoded = events(&provider(&t), &r);
+    let b = body(&t, 0);
+    assert_eq!(b["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(b["tools"][1]["function"]["name"], "use_tool");
+    let result = b["messages"][1]["content"].as_str().unwrap();
+    assert!(result.contains("record") && !result.contains("Unrelated"));
+    assert!(decoded.contains(&ModelEvent::Block(ContentBlock::tool_use(
+        "q",
+        "queue",
+        json!({"record":42})
+    ))));
+}
+
+#[test]
 fn request_body_streams_with_more_than_eight_tools() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(STREAM));

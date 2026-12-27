@@ -6578,11 +6578,20 @@ fn settle(
     let mut context = pre_context.to_vec();
     context.extend(post.injected_context);
     let content = with_hook_context(content, &context);
-    deps.telemetry.emit(
-        event(deps, cfg, "tool_call", Level::Debug)
-            .attr("tool", call.name.as_str())
-            .attr("is_error", is_error),
-    );
+    let mut usage = event(deps, cfg, "tool_call", Level::Debug)
+        .attr("tool", call.name.as_str())
+        .attr("is_error", is_error);
+    if call.name == "find_tools" && !is_error {
+        let found: Vec<_> = media
+            .iter()
+            .filter_map(|part| match part {
+                ContentBlock::ToolReference { tool_name } => Some(tool_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        usage = usage.attr("found", serde_json::json!(found));
+    }
+    deps.telemetry.emit(usage);
     results.push(ContentBlock::tool_result_with_media(
         &call.id, content, is_error, media,
     ));

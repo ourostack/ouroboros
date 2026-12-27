@@ -291,6 +291,13 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     assert_eq!(v["data"]["days"], 7);
     assert!(v["data"]["since"].is_string(), "the first day counted: {v}");
     let surfaces = v["data"]["surfaces"].as_array().unwrap();
+    assert_eq!(v["data"]["searches"], 0);
+    assert_eq!(v["data"]["uses_after_search"], 0);
+    assert!(
+        surfaces
+            .iter()
+            .any(|s| s["name"] == "find_tools" && s["after_search"] == 0)
+    );
     let shell = surfaces.iter().find(|s| s["name"] == "shell").unwrap();
     assert_eq!(
         (shell["calls"].clone(), shell["errors"].clone()),

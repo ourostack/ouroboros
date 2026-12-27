@@ -111,6 +111,35 @@ fn sink_records_tool_calls_and_surface_uses_and_passes_every_event_on() {
 }
 
 #[test]
+fn only_a_returned_tool_in_the_searching_session_counts_once() {
+    let (_dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    let call = |session: &str, tool: &str| {
+        TelemetryEvent::new("engine", "tool_call", Level::Debug, T0)
+            .attr("session_id", session)
+            .attr("tool", tool)
+            .attr("is_error", false)
+    };
+    sink.emit(call("a", "find_tools").attr("found", serde_json::json!(["queue", "search"])));
+    sink.emit(call("b", "queue"));
+    sink.emit(call("a", "other"));
+    sink.emit(call("a", "queue"));
+    sink.emit(call("a", "queue"));
+    sink.emit(call("a", "find_tools").attr("found", serde_json::json!(["repair"])));
+    sink.emit(call("a", "search"));
+    let report = usage_report(&store, T0, 1, &[]).unwrap();
+    let counted = |name: &str| report.iter().find(|u| u.name == name).unwrap();
+    assert_eq!(counted("find_tools").calls, 2);
+    assert_eq!(
+        (counted("queue").calls, counted("queue").after_search),
+        (3, 1)
+    );
+    assert_eq!(counted("other").after_search, 0);
+    assert_eq!(counted("search").after_search, 0);
+}
+
+#[test]
 fn a_daemon_records_the_tool_calls_its_turns_report() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("synthetic.ouro");
