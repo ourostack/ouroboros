@@ -243,6 +243,23 @@ describe("claimPending", () => {
     expect(fs.existsSync(path.join(dir, "1-a.json.failed"))).toBe(true)
   })
 
+  it("tells the agent once, when a failed message that couldn't be moved aside at last is", () => {
+    const dir = pendingDir()
+    const blocked = path.join(dir, "1-a.json.failed")
+    for (const packetId of [undefined, "set-aside:earlier"]) {
+      fs.writeFileSync(path.join(dir, "1-a.json"), JSON.stringify({ ...message("bad", 1), packetId, failedTries: MAX_PENDING_FAILED_TRIES }))
+      fs.mkdirSync(blocked)
+      for (let turn = 0; turn < 2; turn += 1) expect(claimPending(dir).messages).toEqual([])
+      expect(fs.readdirSync(dir).sort()).toEqual(["1-a.json.claimed", "1-a.json.failed"])
+      fs.rmdirSync(blocked)
+      const claim = claimPending(dir)
+      expect(claim.messages).toHaveLength(packetId ? 0 : 1)
+      claim.settle()
+      expect(fs.readdirSync(dir)).toEqual(["1-a.json.failed"])
+      fs.unlinkSync(blocked)
+    }
+  })
+
   it("cuts a long message in its note", () => {
     const dir = pendingDir()
     queuePendingMessage(dir, message("x".repeat(5_000), 1))
