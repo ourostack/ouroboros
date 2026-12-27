@@ -65,8 +65,9 @@ fn needs_newer_ouro(next: &Version, needs: Option<&str>, ouro: &str) -> Option<S
 /// Whether the move from `now` to `next` crosses alpha.60, which moves the records into files that
 /// an older Friends on another machine can't read (#3850).
 fn splits_records(now: &Version, next: &Version) -> bool {
-    let new_form = Version::parse("0.1.0-alpha.60").expect("a valid version");
-    now.cmp_precedence(&new_form).is_lt() && next.cmp_precedence(&new_form).is_ge()
+    Version::parse("0.1.0-alpha.60").is_ok_and(|new_form| {
+        now.cmp_precedence(&new_form).is_lt() && next.cmp_precedence(&new_form).is_ge()
+    })
 }
 
 /// Records the owner's choice for just this entry. Neither the server nor npm runs here.
