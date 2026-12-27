@@ -3582,6 +3582,11 @@ impl Daemon {
         providers::renew_sign_ins(&self.credentials, &ctx, take)
     }
 
+    /// The same short timeouts for doctor's active and backup sign-ins.
+    pub fn sign_in_context(&self) -> ouro_providers::BuildContext {
+        self.asking_github(Arc::new(ouro_core::telemetry::NullSink))
+    }
+
     fn asking_github(&self, sink: Arc<dyn TelemetrySink>) -> ouro_providers::BuildContext {
         ouro_providers::BuildContext {
             transport: Arc::new(UreqTransport::new(&TransportConfig {
