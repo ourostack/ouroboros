@@ -133,6 +133,7 @@ fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec
             None => read_session_history(&session_history_path(bundle_root, id))?,
         };
         if !messages.is_empty() {
+            crate::outbound_record::mark_checkpointed(bundle_root, id, &mut messages)?;
             crate::resume::hide_refused(arc, &mut messages).map_err(|e| e.to_string())?;
             return Ok(messages);
         }
@@ -189,7 +190,8 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>, viewer: Trust) 
     let mut out = Vec::new();
     let mut turn_at: Option<u64> = None;
     let mut mid_reply = false;
-    let sends = TakenSends::of(messages);
+    let marked = TakenSends::of(messages).marked(messages);
+    let messages = marked.as_ref();
     // Omit the sender after verifying the original line, before combining or cutting text.
     for (index, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
@@ -205,7 +207,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>, viewer: Trust) 
                     text,
                     private_sender,
                     ..
-                } if m.role == Role::User && sends.holds(index, b) => Some((text, private_sender)),
+                } if m.role == Role::User && TakenSends::holds(b) => Some((text, private_sender)),
                 _ => None,
             })
             .map(|(text, sender)| Said {
@@ -374,7 +376,7 @@ pub(crate) fn heard_by<'h>(
 ) -> Cow<'h, [Message]> {
     let mut heard = shared_history(viewer, room, history, start, sends);
     if viewer.is_guest() {
-        sends.omit_senders(&mut heard);
+        TakenSends::omit_senders(&mut heard);
     }
     heard
 }
@@ -390,7 +392,7 @@ fn shared_history<'h>(
         return Cow::Borrowed(history);
     }
     let start = start.min(history.len());
-    let mut heard = Cow::Borrowed(history);
+    let mut heard = sends.marked(history);
     let mut from = 0;
     while from < start {
         // A note was left between turns, so it belongs to none of them.
@@ -402,7 +404,7 @@ fn shared_history<'h>(
             .unwrap_or(start);
         let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
         if of.is_none_or(|trust| trust > viewer) {
-            keep_said(&mut heard.to_mut()[from..end], room, sends, from);
+            keep_said(&mut heard.to_mut()[from..end], room);
         }
         from = end;
     }
@@ -427,7 +429,7 @@ fn trust_of(block: &str) -> Option<Trust> {
 
 /// Leaves only what was said in the chat in `turn`, the messages of one turn. A turn that wrote
 /// to the chat with `send_message` said only that there ([`ouro_core::waiting`]).
-fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, start: usize) {
+fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>) {
     let sent: Vec<Vec<String>> = (0..turn.len())
         .map(|i| match room {
             Some(room) => crate::sent_to(&turn[i..turn.len().min(i + 2)], room),
@@ -448,7 +450,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, s
     let back: Vec<bool> = (1..=turn.len())
         .map(|next| turn.get(next).is_some_and(handed_back))
         .collect();
-    for (i, ((m, sent), back)) in turn.iter_mut().zip(sent).zip(back).enumerate() {
+    for ((m, sent), back) in turn.iter_mut().zip(sent).zip(back) {
         // What was sent to this chat from another session.
         if m.proactive_outbound {
             continue;
@@ -470,7 +472,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, s
             content.drain(..usize::from(evidence.is_some()));
             content.retain_mut(|b| match b {
                 // What another session sent this chat while the turn ran was said here too.
-                block if sends.holds(start + i, block) => true,
+                block if TakenSends::holds(block) => true,
                 ContentBlock::Text { text, .. } if !harness_wrote(text) => {
                     *text = without_notes(spoken(text));
                     !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
@@ -943,6 +945,28 @@ mod tests {
         assert_eq!(guest[1].text(), api);
         assert_eq!(heard(Trust::Own, &history).0, history);
         assert!(!render_for("chat:orchard", &history, t0(), Trust::Friend).contains("Not booked."));
+    }
+
+    #[test]
+    fn a_legacy_receipt_matches_one_block_and_never_a_quote_of_an_idle_send() {
+        let line = "[you sent this to this chat via send_message from cli:w at 2025-12-10T08:59:00Z] Booked.";
+        let id = send_id("real", line);
+        let mut opening = inbound("Guest", t0(), line);
+        opening.read_notes.push(id.clone());
+        opening.content.push(ContentBlock::text(line));
+        let idle = Message::assistant_text(line)
+            .with_proactive_outbound()
+            .with_id(id);
+        for history in [vec![opening.clone()], vec![idle, opening.clone()]] {
+            let guest = heard(Trust::Acquaintance, &history).1;
+            assert_eq!(guest.matches("Booked.").count(), 1, "{guest}");
+            assert!(!guest.contains("cli:w"));
+            for viewer in [Trust::Friend, Trust::Family] {
+                let exchange = render_for("chat:orchard", &history, t0(), viewer);
+                assert_eq!(exchange.matches("Booked.").count(), 1, "{exchange}");
+                assert_eq!(exchange.contains("cli:w"), !viewer.is_guest());
+            }
+        }
     }
 
     #[test]

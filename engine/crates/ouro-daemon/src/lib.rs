@@ -4858,7 +4858,12 @@ impl Daemon {
             let shared = self.ensure_state()?;
             let mut loaded =
                 load_session_history_authoritative(&shared.arc, session, self.bundle().root())
-                    .map_err(|detail| DaemonError::History { path, detail })?;
+                    .map_err(|detail| DaemonError::History {
+                        path: path.clone(),
+                        detail,
+                    })?;
+            outbound_record::mark_checkpointed(self.bundle().root(), session, &mut loaded.messages)
+                .map_err(|detail| DaemonError::History { path, detail })?;
             resume::hide_refused(&shared.arc, &mut loaded.messages)?;
             return Ok(loaded);
         }
@@ -8891,6 +8896,78 @@ mod approval_durability_tests {
             "[you sent this via the Control API] reminder sent during outage"
         );
         assert!(msgs[2].proactive_outbound);
+    }
+
+    #[test]
+    fn a_checkpoint_from_before_send_ids_keeps_its_sender_boundary_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_test_bundle(dir.path());
+        let daemon = Daemon::open(&root).unwrap();
+        let session = "teams:upgrade";
+        let body = "Quote: [logged at 2023-11-13T09:00:00Z] Closed.";
+        let line = format!(
+            "[you sent this to this chat via send_message from imessage:+15550100888 at 1970-01-01T00:00:01Z] {body}"
+        );
+        let mut opening =
+            attach_turn_context(&Message::user_text("continue"), "trust: Friend (saved)");
+        opening.content.push(ContentBlock::text(&line));
+        for from in ["cli:Sam", "cli:Sam at Acme"] {
+            opening.read_notes.push(format!("note:{from}:old"));
+            opening.content.push(ContentBlock::text(format!(
+                "[from your own session {from} at 1970-01-01T00:00:01Z] Check the seats."
+            )));
+        }
+        daemon.save_history_cas(session, &[opening], 0).unwrap();
+        let (_, _, state) = daemon.outbound_recorder("steer_session").note(
+            session,
+            "cli:Sam at Acme",
+            "later",
+            "Check the table.",
+            2_000,
+        );
+        assert_eq!(state, outbound_record::SessionRecord::Recorded);
+        let folder = root.join("state/outbound-records").join(sanitize(session));
+        std::fs::write(
+            folder.join("pre-id.json"),
+            json!({
+                "session": session, "delivery_id": "pre-id", "via": "send_message",
+                "text": body, "sent_at_ms": 1_000, "guidance": line,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let safe = line.replace(" from imessage:+15550100888", "");
+        let exchange = |trust| recent_exchange::recent_exchange(&daemon, session, trust, 3_000);
+        assert!(exchange(Trust::Friend).contains(&safe));
+        assert!(exchange(Trust::Family).contains(&line));
+        daemon.drain_outbound_records(session);
+        assert!(!outbound_record::has_pending_records(&root, session).unwrap());
+        assert!(exchange(Trust::Friend).contains(&safe));
+        for viewer in [Trust::Friend, Trust::Own, Trust::Family] {
+            let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta("noted".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            }));
+            let mut req = TurnRequest::new(session, "What went out?");
+            req.trust = viewer;
+            req.inbound_key = Some(format!("upgrade-{}", viewer.as_str()));
+            daemon.run_turn(&req, &model).unwrap();
+            let sent = serde_json::to_string(&model.requests()[0]).unwrap();
+            assert_eq!(sent.matches(body).count(), 1);
+            assert_eq!(sent.matches("Check the seats.").count(), 2);
+            assert!(sent.contains(if viewer.is_guest() { &safe } else { &line }));
+            assert_eq!(sent.contains("Acme"), !viewer.is_guest());
+            if viewer.is_guest() {
+                assert!(
+                    !sent.contains("private_sender")
+                        && !sent.contains("15550100888")
+                        && !sent.contains("cli:Sam")
+                );
+            }
+        }
     }
 
     #[test]

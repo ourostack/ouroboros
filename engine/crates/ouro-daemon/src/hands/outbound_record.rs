@@ -203,11 +203,16 @@ fn live_guidance(via: &str, from: Option<&str>, sent_at_ms: u64, text: &str) -> 
 }
 
 /// A legacy flat record lacks a sender boundary. New records never parse the message body.
-fn legacy_guest_send(text: &str) -> Option<String> {
-    let (via, rest) = text.strip_prefix(SENT_PREFIX)?.split_once(" from ")?;
+fn legacy_send_span(text: &str) -> std::ops::Range<usize> {
+    let Some((via, rest)) = text
+        .strip_prefix(SENT_PREFIX)
+        .and_then(|s| s.split_once(" from "))
+    else {
+        return 0..0;
+    };
     if via.contains(']') {
         // No sending session: " from " belongs to the message itself.
-        return None;
+        return 0..0;
     }
     // A name and the body can both quote a timestamp. Don't invent a time or show
     // part of a name when a legacy line has no unique boundary.
@@ -219,10 +224,10 @@ fn legacy_guest_send(text: &str) -> Option<String> {
             && ouro_arc::parse_iso8601_utc_ms(stamp).is_ok())
         .then_some(tail)
     });
-    Some(match (suffixes.next(), suffixes.next()) {
-        (Some(tail), None) => format!("{SENT_PREFIX}{via} at {tail}"),
-        _ => format!("{SENT_PREFIX}{via}; original time and text unclear]"),
-    })
+    match (suffixes.next(), suffixes.next()) {
+        (Some(tail), None) => SENT_PREFIX.len() + via.len()..text.len() - tail.len() - " at ".len(),
+        _ => 0..text.len(),
+    }
 }
 
 fn note_sender(id: &str) -> Option<Cow<'_, str>> {
@@ -243,11 +248,15 @@ fn note_span(from: &str, text: &str) -> Option<std::ops::Range<usize>> {
 pub(crate) fn guest_send(text: &str, sender: Option<&std::ops::Range<usize>>) -> Option<String> {
     match sender {
         Some(span) => Some(omit_span(text, span)),
-        None => legacy_guest_send(text),
+        None if text.starts_with(SENT_PREFIX) => Some(omit_span(text, &legacy_send_span(text))),
+        None => None,
     }
 }
 
 fn omit_span(text: &str, span: &std::ops::Range<usize>) -> String {
+    if span.start == 0 && span.end == text.len() {
+        return "[you sent this to this chat; original time and text unclear]".into();
+    }
     if text.get(span.clone()).is_none() {
         return "[invalid sender annotation]".into();
     }
@@ -523,18 +532,30 @@ pub(crate) fn send_id(key: &str, line: &str) -> String {
 /// The sends and notes a chat's turns were handed. The words alone aren't proof.
 #[derive(Debug, Default)]
 pub(crate) struct TakenSends {
-    legacy_sends: HashSet<(usize, String)>,
-    legacy_notes: HashMap<(usize, usize), std::ops::Range<usize>>,
+    legacy: HashMap<(usize, usize), std::ops::Range<usize>>,
 }
 
 impl TakenSends {
     /// Read from a chat's stored `history`. A model's request no longer holds the ids.
     pub(crate) fn of(history: &[Message]) -> Self {
         let mut taken = Self::default();
+        let idle: HashSet<_> = history
+            .iter()
+            .filter(|m| {
+                m.proactive_outbound || m.id.as_deref().is_some_and(|id| id.starts_with("note:"))
+            })
+            .filter_map(|m| m.id.as_deref())
+            .collect();
         let mut start = 0;
         for end in 1..=history.len() {
-            if end == history.len() || ouro_mind::prompt::turn_context_of(&history[end]).is_some() {
-                taken.legacy_turn(start, &history[start..end]);
+            if end == history.len()
+                || ouro_mind::prompt::turn_context_of(&history[end]).is_some()
+                || history[end]
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| idle.contains(id))
+            {
+                taken.legacy_turn(start, &history[start..end], &idle);
                 start = end;
             }
         }
@@ -543,14 +564,17 @@ impl TakenSends {
 
     // Old receipts can be on a later step after approval. Resolve them within that turn
     // only, before request preparation strips the IDs. Never match a later person's quote.
-    fn legacy_turn(&mut self, start: usize, turn: &[Message]) {
+    fn legacy_turn(&mut self, start: usize, turn: &[Message], idle: &HashSet<&str>) {
         let mut lines = HashSet::new();
-        let mut notes = HashSet::new();
+        let mut notes = HashMap::new();
         for id in turn.iter().flat_map(|m| &m.read_notes) {
+            if idle.contains(id.as_str()) {
+                continue;
+            }
             if let Some((_, line)) = id.strip_prefix(SEND_MARK).and_then(|s| s.split_once(':')) {
                 lines.insert(line);
             } else if let Some(from) = note_sender(id) {
-                notes.insert(from);
+                *notes.entry(from).or_insert(0usize) += 1;
             }
         }
         if lines.is_empty() && notes.is_empty() {
@@ -566,8 +590,9 @@ impl TakenSends {
                 if text.starts_with(SENT_PREFIX) {
                     lines.remove(digest(text).as_str());
                 } else if let Some(from) = text.get(span.clone()).and_then(|s| s.strip_suffix(' '))
+                    && let Some(left) = notes.get_mut(from)
                 {
-                    notes.remove(from);
+                    *left = left.saturating_sub(1);
                 }
             }
             if lines.is_empty() && notes.is_empty() {
@@ -595,27 +620,43 @@ impl TakenSends {
                 if !lines.is_empty() && text.starts_with(SENT_PREFIX) {
                     let hash = digest(text);
                     if lines.remove(hash.as_str()) {
-                        self.legacy_sends.insert((start + i, hash));
+                        self.legacy.insert((start + i, j), legacy_send_span(text));
                     }
                 } else if text.starts_with(NOTE_PREFIX)
-                    && let Some(span) = notes
-                        .iter()
-                        .filter_map(|from| note_span(from, text))
-                        .max_by_key(|s| s.end)
+                    && let Some((span, left)) = notes
+                        .iter_mut()
+                        .filter(|(_, left)| **left > 0)
+                        .filter_map(|(from, left)| Some((note_span(from, text)?, left)))
+                        .max_by_key(|(s, _)| s.end)
                 {
-                    self.legacy_notes.insert((start + i, j), span);
+                    self.legacy.insert((start + i, j), span);
+                    *left -= 1;
                 }
             }
         }
     }
 
-    pub(crate) fn holds(&self, index: usize, block: &ContentBlock) -> bool {
-        matches!(block, ContentBlock::Text { text, private_sender, .. }
-            if text.starts_with(SENT_PREFIX) && (private_sender.is_some()
-                || (!self.legacy_sends.is_empty() && self.legacy_sends.contains(&(index, digest(text))))))
+    pub(crate) fn holds(block: &ContentBlock) -> bool {
+        matches!(block, ContentBlock::Text { text, private_sender: Some(_), .. }
+            if text.starts_with(SENT_PREFIX))
     }
 
-    fn guest_text(&self, i: usize, message: &Message, index: usize) -> Option<String> {
+    /// Annotate before the guest filter can move blocks within a message.
+    pub(crate) fn marked<'a>(&self, history: &'a [Message]) -> Cow<'a, [Message]> {
+        let mut marked = Cow::Borrowed(history);
+        for (&(i, j), span) in &self.legacy {
+            if let Some(ContentBlock::Text { private_sender, .. }) = marked
+                .to_mut()
+                .get_mut(i)
+                .and_then(|m| m.content.get_mut(j))
+            {
+                *private_sender = Some(span.clone());
+            }
+        }
+        marked
+    }
+
+    fn guest_text(message: &Message, index: usize) -> Option<String> {
         let block = &message.content[index];
         let ContentBlock::Text {
             text,
@@ -628,25 +669,22 @@ impl TakenSends {
         if let Some(span) = private_sender {
             return Some(omit_span(text, span));
         }
-        if message.proactive_outbound || (message.role == Role::User && self.holds(i, block)) {
-            return legacy_guest_send(text);
+        if message.proactive_outbound {
+            return guest_send(text, None);
         }
         if message.role != Role::User || !text.starts_with(NOTE_PREFIX) {
             return None;
         }
-        let span = if let Some(from) = message.id.as_deref().and_then(note_sender) {
-            note_span(&from, text)?
-        } else {
-            self.legacy_notes.get(&(i, index))?.clone()
-        };
+        let from = message.id.as_deref().and_then(note_sender)?;
+        let span = note_span(&from, text)?;
         Some(omit_span(text, &span))
     }
 
     /// Only the guest's copy changes. A later turn needs the original words to verify a send.
-    pub(crate) fn omit_senders(&self, heard: &mut Cow<'_, [Message]>) {
+    pub(crate) fn omit_senders(heard: &mut Cow<'_, [Message]>) {
         for i in 0..heard.len() {
             for j in 0..heard[i].content.len() {
-                if let Some(words) = self.guest_text(i, &heard[i], j)
+                if let Some(words) = Self::guest_text(&heard[i], j)
                     && let ContentBlock::Text {
                         text,
                         private_sender,
@@ -850,6 +888,14 @@ fn load_pending(
     bundle_root: &Path,
     session: &str,
 ) -> Result<Vec<(PathBuf, PendingRecord)>, String> {
+    read_pending(bundle_root, session, true)
+}
+
+fn read_pending(
+    bundle_root: &Path,
+    session: &str,
+    quarantine: bool,
+) -> Result<Vec<(PathBuf, PendingRecord)>, String> {
     let dir = pending_dir(bundle_root, session);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -867,14 +913,65 @@ fn load_pending(
         match parsed {
             Some(record) if record.session == session => pending.push((path, record)),
             // Another session whose name sanitizes to this folder drains its own records.
-            Some(_) => {}
-            None => {
+            None if quarantine => {
                 let _ = std::fs::rename(&path, path.with_extension("unreadable"));
             }
+            _ => {}
         }
     }
     pending.sort_by(|a, b| (a.1.sent_at_ms, &a.0).cmp(&(b.1.sent_at_ms, &b.0)));
     Ok(pending)
+}
+
+/// Before IDs, a crash could leave the words in a checkpoint and the structured record on
+/// disk. Restore only display metadata, both for readers during an approval and on drain.
+pub(crate) fn mark_checkpointed(
+    root: &Path,
+    session: &str,
+    history: &mut [Message],
+) -> Result<(), String> {
+    if history.iter().any(|m| {
+        m.role == Role::User
+            && m.content.iter().any(|b| {
+                matches!(b, ContentBlock::Text { text, private_sender: None, .. }
+            if text.starts_with(SENT_PREFIX) || text.starts_with(NOTE_PREFIX))
+            })
+    }) {
+        mark_pre_id(&read_pending(root, session, false)?, history);
+    }
+    Ok(())
+}
+
+fn mark_pre_id(pending: &[(PathBuf, PendingRecord)], history: &mut [Message]) -> bool {
+    let mut changed = false;
+    for (_, record) in pending.iter().filter(|(_, record)| !record.tracks_note_id) {
+        let Some(words) = &record.guidance else {
+            continue;
+        };
+        let Some(span) = record.attributed(words.clone()).private_sender else {
+            continue;
+        };
+        for m in history.iter_mut().rev().filter(|m| m.role == Role::User) {
+            let first = if ouro_mind::prompt::turn_context_of(m).is_some() {
+                2
+            } else {
+                usize::from(crate::resume::turn_key(m).is_some())
+            };
+            if let Some(ContentBlock::Text { private_sender, .. }) = m
+                .content
+                .iter_mut()
+                .skip(first)
+                .find(|b| matches!(b, ContentBlock::Text { text, .. } if text == words))
+            {
+                if private_sender.is_none() {
+                    *private_sender = Some(span);
+                    changed = true;
+                }
+                break;
+            }
+        }
+    }
+    changed
 }
 
 /// Gives a turn's first step the guidance waiting for `session` that its history doesn't hold, and
@@ -965,7 +1062,8 @@ pub(crate) fn drain_pending_with_store(
             }
             history.push(record.message());
         }
-        if history.len() == before {
+        let marked = mark_pre_id(&pending, &mut history[..before]);
+        if history.len() == before && !marked {
             committed = true;
             break;
         }
@@ -1015,20 +1113,15 @@ mod tests {
         let body = "Arrive at noon. Bring the note from Jo.";
         let sent = live_guidance("send_message", Some(from), 1_000, body);
         assert_eq!(
-            legacy_guest_send(&sent),
-            Some(
-                "[you sent this to this chat via send_message; original time and text unclear]"
-                    .into()
-            )
+            guest_send(&sent, None),
+            Some("[you sent this to this chat; original time and text unclear]".into())
         );
         assert_eq!(
-            legacy_guest_send(
-                "[you sent this to this chat via send_message from imessage:+15550100555]"
+            guest_send(
+                "[you sent this to this chat via send_message from imessage:+15550100555]",
+                None
             ),
-            Some(
-                "[you sent this to this chat via send_message; original time and text unclear]"
-                    .into()
-            )
+            Some("[you sent this to this chat; original time and text unclear]".into())
         );
     }
 
@@ -1113,12 +1206,11 @@ mod tests {
         let saved = load_session_history_authoritative(&arc, session, root)
             .unwrap()
             .messages;
+        let mut upgraded = history[0].clone();
+        upgraded.content[1] = text.clone().into();
         assert_eq!(
             saved,
-            [
-                history[0].clone(),
-                Message::user(vec![text.into()]).with_id(id)
-            ]
+            [upgraded, Message::user(vec![text.into()]).with_id(id)]
         );
         assert!(!has_pending_records(root, session).unwrap());
     }
