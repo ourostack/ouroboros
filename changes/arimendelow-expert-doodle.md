@@ -1,0 +1,1 @@
+When another copy picks up a chat, it can see what the person said and what the agent replied. It is told when earlier messages may be missing, and it gets no quotes if it cannot verify the same audience.

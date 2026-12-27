@@ -51,6 +51,7 @@ use zeroize::Zeroizing;
 
 mod calls;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+mod conversation;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 
@@ -119,6 +120,11 @@ struct Note {
     without: HashMap<String, u64>,
     #[serde(default)]
     turns: Vec<RecentTurn>,
+    /// The encrypted conversation blob in this note's tree. Older copies have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation: Option<String>,
+    #[serde(skip)]
+    exchanges: Option<Arc<Vec<conversation::Exchange>>>,
     #[serde(default)]
     receipts: Vec<HabitReceipt>,
     #[serde(default)]
@@ -450,6 +456,8 @@ struct State {
     asked: HashMap<String, (u64, u64, u64)>,
     /// The texts timed here lately.
     shown: Vec<texts::ShownText>,
+    /// Reuse the ciphertext while the words and the vault key are unchanged.
+    sealed_conversation: Option<String>,
 }
 
 /// Where the notes go.
@@ -972,6 +980,8 @@ impl Copies {
             without,
             asking: here.asking,
             turns,
+            conversation: None,
+            exchanges: None,
             receipts,
             tasks,
             turns_since_ms,
@@ -994,8 +1004,9 @@ impl Copies {
     fn publish(&self, stopped: bool) -> Result<(), String> {
         let _git = lock(&self.git);
         let now = self.clock.now_ms();
-        let note = self.note(now, stopped)?;
+        let mut note = self.note(now, stopped)?;
         let key = key(&self.place.bundle).ok_or("state/copies.key can't be read")?;
+        let tree = self.conversation_tree(&mut note, &key)?;
         let text = seal(&note, &key).ok_or("the note can't be encrypted")?;
         let senses = note.senses;
         // The remote can show the note before push returns, even if the reply is lost.
@@ -1007,7 +1018,6 @@ impl Copies {
                 state.absences.insert(sense, Absence::Pending(until));
             }
         }
-        let tree = self.git(&["mktree"], Some(""))?;
         let commit = self.git(&["commit-tree", &tree, "-F", "-"], Some(&text))?;
         let to = format!("+{commit}:{REFS}{}", self.place.machine);
         self.git(&["push", "-q", &self.place.remote, &to], None)?;
@@ -1065,7 +1075,8 @@ impl Copies {
             Some(_) => Ok(()),
             None => Err("the notes can't be listed".to_string()),
         });
-        let (notes, mut unread) = read.unwrap_or_default();
+        let (mut notes, mut unread) = read.unwrap_or_default();
+        self.read_conversations(&mut notes);
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);
@@ -1088,7 +1099,10 @@ impl Copies {
             done.extend(ran.map(|t| t.key.clone()));
             shown.push((note.name.clone(), note.shown.clone()));
             match state.peers.get_mut(&note.machine) {
-                Some(peer) if peer.note.at_ms == note.at_ms => {}
+                Some(peer) if peer.note.at_ms == note.at_ms => {
+                    peer.note.conversation = note.conversation;
+                    peer.note.exchanges = note.exchanges;
+                }
                 Some(peer) => {
                     *peer = Peer::new(note, now, Some(peer));
                 }
@@ -1737,6 +1751,12 @@ impl OtherCopies for Copies {
 
     fn connected(&self) {
         self.kick();
+    }
+
+    fn chat_changed(&self) {
+        if !self.alone() {
+            self.kick();
+        }
     }
 
     fn alone_for(&self, sense: &str) -> bool {

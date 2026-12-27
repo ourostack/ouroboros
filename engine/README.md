@@ -235,6 +235,10 @@ What a piece of work gets depends on how it reaches the copies:
 
 The copies tell each other what they did in small encrypted notes on the bundle's git remote, under `refs/ouro/copies/`. `ouro-v2 doctor` reads them and lists each copy and when it was last seen.
 
+**Picking up a chat.** The note also carries a separately encrypted snapshot of the person's words and the agent's confirmed replies. A copy quotes them to the model only for the same chat, thread and audience, not in other sessions or in a later visitor's saved prompt. It needs a matching direct sender or the same complete group roster. A Teams group or channel without a roster gets no quotes. Tool steps, approvals and attachments aren't shared as conversation. The snapshot takes recent exchanges from the last 300 turns, up to 64 KiB, reusing the encrypted blob while unchanged. Older encrypted snapshots can remain in git.
+
+When the notes can't be read, a copy goes quiet or a known exchange is missing, the model is told to say that history may be missing instead of guessing. This isn't live synchronization: a reply made before its copy publishes the next note can still be invisible. `cargo test -p ouro-daemon --test ouro-daemon copies::conversation_` checks the handoff with disposable copies, not live machines.
+
 **If a copy's machine goes down** in the middle of a habit or scheduled task, another copy finishes that run within 4 minutes of the lost copy's last note, when the run itself takes moments; a longer run adds its own length. The 4 minutes are 3 without word from the lost copy, up to 30 seconds to read its last note and up to 30 seconds to the next scheduler tick. A copy that has heard the lost one is on the run starts it only after 3 minutes with no word of progress; one that never heard (the lost copy, alone until then, went down before it noticed company) starts it once it has settled. When the lost machine comes back, it doesn't run it again. `cargo test -p ouro-sim host_lost` and the lived-in gate's scenario V check this.
 
 **`ouro-v2 doctor`'s `copies` line is green only while two copies are alive on two machines.** It is red when fewer than two are alive, when every live one runs on one machine, or when a copy can't say which machine it runs on. An agent with `sync` off is one copy, so its line is red too: an agent on one machine goes dark with it, and doctor says so every time. Machines are told apart by the operating system's own id for each one (macOS `IOPlatformUUID`, Linux `/etc/machine-id`, Windows `MachineGuid`), never by name, so two copies on one Mac count as one machine however they are named. A copy in a container needs the host's `/etc/machine-id` mounted read-only. Two copies that share a machine id in `~/.ouro-cli/machine.json` share one note and count as one copy.
@@ -245,7 +249,7 @@ The copies tell each other what they did in small encrypted notes on the bundle'
 
 **Don't start a second copy whose iMessage or mail sense is on** until someone has checked, on two real Macs, that both give one message the same id. The copies tell a message by its id, so if the ids differ, both answer it.
 
-**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, scheduled-task prompts, when each turn ran and the text and files of messages sent through another machine. Whoever has the key and can push to the remote can also have the agent send a message or phone someone. Then run this on one machine:
+**If the key leaks**, treat every note pushed so far as read by others: they hold chat names, recent conversations, scheduled-task prompts, when each turn ran and the text and files of messages sent through another machine. Whoever has the key and can push to the remote can also have the agent send a message or phone someone. Then run this on one machine:
 
 ```bash
 ouro vault copies-key --agent <agent> --new

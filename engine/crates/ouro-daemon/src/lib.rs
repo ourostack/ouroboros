@@ -1903,6 +1903,8 @@ struct TrimmingExecutor<'a> {
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     viewer: (Trust, Option<&'a ReplyTo>),
+    /// The opening evidence with this audience's quotes from other copies, for requests only.
+    quoted_opening: Option<ContentBlock>,
     state: Mutex<TrimState>,
 }
 
@@ -1938,6 +1940,7 @@ impl<'a> TrimmingExecutor<'a> {
             clock,
             guard,
             viewer,
+            quoted_opening: None,
             state: Mutex::new(TrimState::default()),
         }
     }
@@ -2047,15 +2050,17 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
         let (trust, room) = self.viewer;
-        let heard = match recent_exchange::heard_by(trust, room, &guarded, self.guard.start) {
-            Cow::Owned(heard) => Some(heard),
-            Cow::Borrowed(_) => None,
-        };
-        state.partial = heard.is_some();
-        let differs = heard.is_some() || matches!(guarded, Cow::Owned(_));
+        let mut history = recent_exchange::heard_by(trust, room, &guarded, self.guard.start);
+        if let Some(opening) = &self.quoted_opening
+            && let Some(message) = history.to_mut().get_mut(self.guard.start)
+            && turn_context_of(message).is_some()
+        {
+            message.content[0] = opening.clone();
+        }
+        state.partial = matches!(history, Cow::Owned(_));
+        let differs = state.partial || matches!(guarded, Cow::Owned(_));
         // A refused item is looked up in the stored history, which holds it whole.
-        let stored = heard.is_some().then_some(&*guarded);
-        let history = heard.map_or(Cow::Borrowed(&*guarded), Cow::Owned);
+        let stored = state.partial.then_some(&*guarded);
         let session = (state.dropped > 0 || differs).then(|| {
             without_cache_marks(history.get(state.dropped..).unwrap_or_default().to_vec())
         });
@@ -6487,7 +6492,16 @@ impl Daemon {
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.
-        let new_message = estimate_tokens(std::slice::from_ref(&user_message));
+        let mut new_message = estimate_tokens(std::slice::from_ref(&user_message));
+        let quoted_opening = self
+            .copies()
+            .and_then(|copies| copies.conversation(req, &history))
+            .and_then(|words| {
+                let quote = self.redactor.redact(&words);
+                push_line(&mut evidence, &quote);
+                new_message += estimate_tokens(&[Message::user_text(quote)]);
+                ouro_mind::prompt::render_turn_context(&evidence).map(ContentBlock::text)
+            });
         let (measured, measured_by) = match self.measured_prompt_tokens(&req.session) {
             Some(prompt) => (
                 usize::try_from(prompt)
@@ -6522,7 +6536,7 @@ impl Daemon {
         }
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
-        let looped = TrimmingExecutor::new(
+        let mut looped = TrimmingExecutor::new(
             &model,
             budget,
             &req.session,
@@ -6534,6 +6548,7 @@ impl Daemon {
             },
             (req.trust, answers.as_ref()),
         );
+        looped.quoted_opening = quoted_opening;
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),

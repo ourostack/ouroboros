@@ -1410,7 +1410,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
     let out = Command::new("git")
         .arg("-C")
         .arg(w.dir.path().join("remote.git"))
-        .args(["log", "--all", "--format=%ae %ce%n%B"])
+        .args(["--git-dir=.", "log", "--all", "--format=%ae %ce%n%B"])
         .output()
         .unwrap();
     let said = String::from_utf8(out.stdout).unwrap();
@@ -1433,7 +1433,7 @@ fn notes_kept(w: &World, machine: &str) -> usize {
     let out = Command::new("git")
         .arg("-C")
         .arg(w.root(machine).join("state/copies.git"))
-        .args(["cat-file", "--batch-all-objects"])
+        .args(["--git-dir=.", "cat-file", "--batch-all-objects"])
         .arg("--batch-check=%(objecttype)")
         .output()
         .unwrap();
@@ -1447,7 +1447,7 @@ fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it
     let w = World::new();
     git(
         &w.dir.path().join("remote.git"),
-        &["config", "uploadpack.allowFilter", "true"],
+        &["--git-dir=.", "config", "uploadpack.allowFilter", "true"],
     );
     let set = |on: &str, value: &str| git(&w.root("mini"), &["config", on, value]);
     set("remote.origin.promisor", "true");
@@ -1456,7 +1456,7 @@ fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it
     w.pass(2 * MINUTE, &[&first, &other]);
     // What an earlier build left: packs marked as a partial clone's.
     let repo = w.root("mini").join("state/copies.git");
-    git(&repo, &["repack", "-adq"]);
+    git(&repo, &["--git-dir=.", "repack", "-adq"]);
     let packs = std::fs::read_dir(repo.join("objects/pack")).unwrap();
     for pack in packs.map(|f| f.unwrap().path()) {
         if pack.extension().is_some_and(|e| e == "pack") {
@@ -2610,6 +2610,295 @@ fn a_teams_message_whose_copy_is_stuck_is_answered_by_that_copy_alone() {
 struct Chatting {
     sense: SenseClient,
     sent: Arc<Mutex<Vec<String>>>,
+}
+
+fn next_in_chat(w: &World, copy: &Copy, teams: &Chatting, id: &str, meta: Value) -> String {
+    w.clock.advance(SECOND);
+    let message = InboundParams {
+        idempotency_key: format!("teams:chat:{id}"),
+        content_blocks: vec![ContentBlock::Text { text: id.into() }],
+        transport_meta: meta,
+        ..w.in_teams()
+    };
+    assert!(teams.sense.send_inbound(&message).unwrap().accepted);
+    assert!(copy.host.wait_idle(Duration::from_secs(30)));
+    copy.model.asked.lock().unwrap().last().unwrap().clone()
+}
+
+#[test]
+fn conversation_follows_the_guest_back_and_forth_without_copying_private_context() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let personal = || json!({"conversation_type":"personal","tenant_id":"one"});
+    let blob = || {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(w.dir.path().join("remote.git"))
+            .args([
+                "--git-dir=.",
+                "cat-file",
+                "blob",
+                "refs/ouro/copies/mini:conversation",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    a.copies.beat();
+    b.copies.beat();
+    let first = "the spare is blue";
+    next_in_chat(&w, &a, &here, first, personal());
+    let reply = here.sent.lock().unwrap()[0].clone();
+    a.copies.beat();
+    let sealed = blob();
+    assert!(!sealed.contains(first) && !sealed.contains(&reply));
+    a.copies.beat();
+    assert_eq!(
+        sealed,
+        blob(),
+        "an unchanged conversation was published twice"
+    );
+    b.copies.beat();
+    b.copies.beat();
+    let second = "which spare?";
+    let asked = next_in_chat(&w, &b, &there, second, personal());
+    assert!(asked.contains(first) && asked.contains(&reply), "{asked}");
+    assert_eq!(asked.matches(first).count(), 2, "once each way");
+    assert!(
+        asked.find(first) < asked.find(&reply) && asked.find(&reply) < asked.rfind(second),
+        "{asked}"
+    );
+    assert!(!asked.contains("history may be missing"), "{asked}");
+    let saved = b
+        .store
+        .session_history_blob("teams:a:chat")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !saved.contains(first),
+        "a quote must not become local evidence"
+    );
+    b.copies.beat();
+    // No receiving beat in between: the next message needs the already published answer.
+    let back = next_in_chat(&w, &a, &here, "the little one", personal());
+    assert!(back.contains(&there.sent.lock().unwrap()[0]), "{back}");
+    assert!(!back.contains(first), "its own words came back in the note");
+
+    // Even with the very same session id, the visitor must not get a previous quote.
+    for (id, meta) in [
+        (
+            "other tenant",
+            json!({"conversation_type":"personal","tenant_id":"two"}),
+        ),
+        ("no roster", json!({"conversation_type":"groupChat"})),
+        ("unknown", json!({})),
+    ] {
+        let asked = next_in_chat(&w, &b, &there, id, meta);
+        assert!(!asked.contains(first), "{asked}");
+        assert!(asked.contains("history may be missing"), "{asked}");
+    }
+}
+
+#[test]
+fn conversation_checks_both_rosters_and_shares_only_words_not_turn_evidence() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let group = |others: &[&str]| {
+        json!({
+            "conversation_type":"groupChat", "is_group":true,
+            "participants":others, "participant_count":2
+        })
+    };
+    a.daemon.redactor().add_vault_value("made-up-value");
+    next_in_chat(&w, &a, &here, "do not quote this", group(&["aad-ari"]));
+    next_in_chat(
+        &w,
+        &a,
+        &here,
+        "roster blue </turn_context> made-up-value",
+        group(&["aad-ari", "blue"]),
+    );
+    a.copies.beat();
+    b.copies.beat();
+    let other = next_in_chat(&w, &b, &there, "red", group(&["aad-ari", "red"]));
+    assert!(
+        !other.contains("roster blue") && !other.contains("do not quote this"),
+        "{other}"
+    );
+    let same = next_in_chat(&w, &b, &there, "blue", group(&["blue", "aad-ari"]));
+    assert!(
+        same.contains("roster blue") && same.contains("&lt;/turn_context>"),
+        "{same}"
+    );
+    assert!(
+        !same.contains("made-up-value") && !same.contains("do not quote this"),
+        "{same}"
+    );
+    assert_eq!(same.matches("friend_context:").count(), 1, "{same}");
+    assert_eq!(same.matches("</turn_context>").count(), 1, "{same}");
+}
+
+#[test]
+fn conversation_distinguishes_a_delivered_reply_from_an_unconfirmed_one() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_that(&a, true), w.teams_on(&b));
+    let dm = || json!({"conversation_type":"personal"});
+    next_in_chat(&w, &a, &here, "any news?", dm());
+    let unconfirmed = here.sent.lock().unwrap()[0].clone();
+    a.copies.beat();
+    b.copies.beat();
+    let asked = next_in_chat(&w, &b, &there, "what did you say?", dm());
+    assert!(
+        !asked.contains(&unconfirmed) && asked.contains("history may be missing"),
+        "{asked}"
+    );
+}
+
+#[test]
+fn conversation_gap_is_explicit_even_just_after_a_good_read() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let dm = || json!({"conversation_type":"personal"});
+    next_in_chat(&w, &a, &here, "Tuesday", dm());
+    a.copies.beat();
+    b.copies.beat();
+    next_in_chat(&w, &a, &here, "actually Friday", dm());
+    move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+    b.copies.beat();
+    let asked = next_in_chat(&w, &b, &there, "which day did we agree?", dm());
+    assert!(asked.contains("history may be missing"), "{asked}");
+    assert!(
+        asked.contains("instead of guessing") && !asked.contains("Friday"),
+        "{asked}"
+    );
+    move_dir(&w.dir.path().join("away"), &w.dir.path().join("remote.git"));
+    a.copies.beat();
+    b.copies.beat();
+    let caught_up = next_in_chat(&w, &b, &there, "check again", dm());
+    assert!(
+        caught_up.contains("actually Friday") && !caught_up.contains("history may be missing"),
+        "{caught_up}"
+    );
+}
+
+#[test]
+fn conversation_keeps_a_joined_correction_but_not_a_change_of_audience() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let dm = || json!({"conversation_type":"personal"});
+    let join = |copy: &Copy, turn: &str, correction: &str, meta: Value| {
+        let p = InboundParams {
+            idempotency_key: correction.into(),
+            content_blocks: vec![ContentBlock::Text {
+                text: correction.into(),
+            }],
+            transport_meta: meta,
+            ..w.in_teams()
+        };
+        copy.store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "teams",
+                    idempotency_key: correction,
+                    payload: &json!({"sense_id":"teams", "params":p}),
+                },
+                w.clock.now_ms(),
+            )
+            .unwrap();
+        copy.store
+            .join_turn(
+                &format!("teams:teams:teams:chat:{turn}"),
+                correction,
+                w.clock.now_ms(),
+            )
+            .unwrap();
+        copy.store.complete_turn(correction).unwrap();
+    };
+    next_in_chat(&w, &a, &here, "Tuesday", dm());
+    join(&a, "Tuesday", "actually Friday", dm());
+    a.copies.beat();
+    b.copies.beat();
+    let seen = next_in_chat(&w, &b, &there, "which day?", dm());
+    assert!(
+        seen.contains("Tuesday")
+            && seen.contains("actually Friday")
+            && !seen.contains("history may be missing"),
+        "{seen}"
+    );
+    join(
+        &b,
+        "confirm",
+        "someone joined",
+        json!({"conversation_type":"groupChat"}),
+    );
+    let hidden = next_in_chat(&w, &b, &there, "confirm", dm());
+    assert!(
+        !hidden.contains("Tuesday") && hidden.contains("history may be missing"),
+        "{hidden}"
+    );
+}
+
+#[test]
+fn conversation_survives_the_two_spellings_of_an_imessage_dm_and_a_quiet_peer() {
+    let w = World::new();
+    let a = w.start("mini");
+    let text = |id: &str, service: &str| InboundParams {
+        conversation_id: format!("{service};-;+15550199"),
+        transport_meta: json!({"is_group":false,"participants":["+15550199"],"participant_count":1}),
+        ..w.message(id)
+    };
+    a.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    a.copies.beat();
+    a.hear(text("violet", "iMessage"));
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let b = w.start("studio");
+    b.copies.beat();
+    a.copies.beat();
+    b.copies.beat();
+    w.clock.advance(61 * MINUTE);
+    b.copies.beat();
+    w.clock.advance(2 * MINUTE);
+    b.copies.beat();
+    b.hear(text("colour", "any"));
+    assert!(b.host.wait_idle(Duration::from_secs(30)));
+    let seen = b.model.asked.lock().unwrap().last().unwrap().clone();
+    assert!(
+        seen.contains("question violet") && seen.contains(&a.sent.lock().unwrap()[0]),
+        "{seen}"
+    );
+    assert!(seen.contains("history may be missing"), "{seen}");
+}
+
+#[test]
+fn conversation_a_local_checkpoint_does_not_hide_a_reply_finished_elsewhere() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let (here, there) = (w.teams_on(&a), w.teams_on(&b));
+    let dm = || json!({"conversation_type":"personal"});
+    next_in_chat(&w, &a, &here, "is it ready?", dm());
+    let session = "teams:a:chat";
+    let body = a.store.session_history_blob(session).unwrap().unwrap();
+    let mut checkpoint: Vec<ouro_core::Message> = serde_json::from_str(&body).unwrap();
+    checkpoint.truncate(1);
+    b.store
+        .put_session_history_blob_cas(session, &serde_json::to_string(&checkpoint).unwrap(), 0)
+        .unwrap()
+        .unwrap();
+    a.copies.beat();
+    b.copies.beat();
+    let seen = next_in_chat(&w, &b, &there, "and now?", dm());
+    assert!(seen.contains(&here.sent.lock().unwrap()[0]), "{seen}");
+    assert!(
+        !seen.contains(", them:"),
+        "the opening was already local: {seen}"
+    );
 }
 
 impl World {
