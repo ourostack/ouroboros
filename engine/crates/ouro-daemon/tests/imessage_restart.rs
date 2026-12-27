@@ -681,6 +681,9 @@ impl Chat {
                 )
             }
             p if p.ends_with("/typing") => (200, Value::Null),
+            "/api/v1/icloud/account" | "/api/v1/server/info" if req.method() == &Method::Get => {
+                (200, json!({}))
+            }
             _ => panic!("unexpected BlueBubbles request: {path}"),
         };
         let mut response = json!({"status": status, "data": data});
@@ -848,6 +851,7 @@ fn a_late_imessage_receipt_is_not_a_failed_send() {
     );
     let context = next_turn(&daemon, "answer");
     sense.stop();
+    host.shutdown();
     stop.send(()).unwrap();
     let chat = receiver.join().unwrap();
     assert_eq!(chat.posts, [bytes.as_str(), "Map attached."]);
