@@ -1888,8 +1888,19 @@ impl DaemonTools {
         text: &str,
     ) -> Result<String, String> {
         if let Some(store) = &self.store {
+            // A file that can't be read may hold any line.
+            let files: Option<Vec<_>> = [DeskKind::Diary, DeskKind::Notes]
+                .into_iter()
+                .map(|kind| self.desk.entries(kind).ok())
+                .collect();
+            let written = |line: &str| {
+                files.as_ref().is_none_or(|files| {
+                    let mut lines = files.iter().flatten().flat_map(|f| f.content.lines());
+                    lines.any(|l| l.trim() == line)
+                })
+            };
             let source = store.tool_source(ctx, self.clock.now_ms());
-            if (source.and_then(|source| store.keep_line_sources(text, &source))).is_ok()
+            if (source.and_then(|source| store.keep_line_sources(text, &source, written))).is_ok()
                 && let Some(hook) = &self.on_arc_write
             {
                 hook();

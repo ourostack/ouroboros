@@ -282,10 +282,15 @@ pub fn sweep(arc: &ArcStore, bundle_root: &Path, now_ms: u64) -> Swept {
                 .is_ok()
             {
                 let label = crate::friend_context::kind_label(kind);
-                swept.kept.push(format!(
+                let line = format!(
                     "- {now} closed kept promise [{label}:{}], {evidence}: {promise}",
                     record.id
-                ));
+                );
+                // It repeats the promise's words, so it is from where they are. One that can't be
+                // kept leaves the line's place unknown.
+                let _ = (arc.record_source(kind, &record.id))
+                    .and_then(|source| arc.keep_line_sources(&line, &source, |_| false));
+                swept.kept.push(line);
             }
         }
     }
@@ -503,9 +508,13 @@ mod tests {
         ] {
             let body =
                 json!({"content": id, "status": "pending", "dueAt": "2026-12-30", "keptBy": by});
-            arc.put_record(KIND_OBLIGATIONS, id, &body).unwrap();
+            let room = ouro_arc::Source::session("teams:room", Some(NOW));
+            arc.transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, id, &body, &room))
+                .unwrap();
         }
         let swept = sweep(&arc, &root, NOW);
+        let place = arc.line_source(&swept.kept[0]).unwrap().place;
+        assert_eq!(place, ouro_arc::Place::Chat("teams:room".into()));
         assert_eq!(
             swept.kept,
             [
