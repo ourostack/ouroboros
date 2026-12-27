@@ -1,9 +1,19 @@
+import { mkdtempSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const mockEmitNervesEvent = vi.hoisted(() => vi.fn())
-vi.mock("../../nerves/runtime", () => ({
-  emitNervesEvent: (...args: unknown[]) => mockEmitNervesEvent(...args),
-}))
+vi.mock("../../nerves/runtime", async (importOriginal) => {
+  const runtime = await importOriginal<typeof import("../../nerves/runtime")>()
+  return {
+    ...runtime,
+    emitNervesEvent: (event: import("../../nerves/runtime").NervesEvent) => {
+      mockEmitNervesEvent(event)
+      runtime.emitNervesEvent(event)
+    },
+  }
+})
 
 const mockTellOwner = vi.hoisted(() => vi.fn())
 vi.mock("../../heart/sync", () => ({
@@ -11,7 +21,6 @@ vi.mock("../../heart/sync", () => ({
 }))
 
 import {
-  clearProviderEntryCooldown,
   coolDownProviderEntry,
   fallsBackOn,
   firstReadyChainIndex,
@@ -19,9 +28,7 @@ import {
   noteProviderChainFailed,
   noteProviderServed,
   providerCooldownUntil,
-  providerEntryCoolingDown,
   providerFallbackChain,
-  resetProviderFallbackState,
   setProviderFallbackOwnerNotifier,
 } from "../../heart/provider-fallback"
 
@@ -33,16 +40,22 @@ const OPUS = { provider: "anthropic" as const, model: "claude-opus-5-5" }
 const SONNET = { provider: "anthropic" as const, model: "claude-sonnet-5-5" }
 const MINIMAX = { provider: "minimax" as const, model: "MiniMax-M3" }
 const NOW = Date.parse("2026-11-15T12:00:00.000Z")
+const DAY = 24 * 60 * 60_000
+
+function newBundle(): string {
+  return mkdtempSync(join(tmpdir(), "fallback-"))
+}
 
 function httpError(message: string, status?: number, headers?: Record<string, string>): Error {
   return Object.assign(new Error(message), status === undefined ? {} : { status }, headers ? { headers } : {})
 }
 
 describe("provider fallback chain", () => {
+  let agentRoot: string
   beforeEach(() => {
     mockEmitNervesEvent.mockClear()
     mockTellOwner.mockClear()
-    resetProviderFallbackState()
+    agentRoot = newBundle()
   })
   afterEach(() => {
     setProviderFallbackOwnerNotifier(null)
@@ -83,44 +96,46 @@ describe("provider fallback chain", () => {
 
   it("benches the whole provider for credit and auth, only the model for throttles and outages", () => {
     emitTestEvent("cooldown scope")
-    coolDownProviderEntry(OPUS, "server-error", httpError("overloaded", 529), NOW)
-    expect(providerEntryCoolingDown(OPUS, NOW + 1000)).toBe(true)
-    expect(providerEntryCoolingDown(SONNET, NOW + 1000)).toBe(false)
-    expect(providerEntryCoolingDown(OPUS, NOW + 5 * 60_000 + 1)).toBe(false)
+    const chain = [OPUS, SONNET, MINIMAX]
+    const owner = { agentRoot, agentName: "a", lane: "outward" as const, index: 0 }
+    coolDownProviderEntry(agentRoot, OPUS, "server-error", httpError("overloaded", 529), NOW)
+    expect(firstReadyChainIndex(agentRoot, chain, NOW + 1000)).toBe(1)
+    expect(firstReadyChainIndex(agentRoot, chain, NOW + 5 * 60_000)).toBe(0)
 
-    coolDownProviderEntry(OPUS, "usage-limit", httpError("Your credit balance is too low", 400), NOW)
-    expect(providerEntryCoolingDown(SONNET, NOW + 1000)).toBe(true)
-    expect(providerEntryCoolingDown(MINIMAX, NOW + 1000)).toBe(false)
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", httpError("Your credit balance is too low", 400), NOW)
+    expect(firstReadyChainIndex(agentRoot, chain, NOW + 1000)).toBe(2)
     expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({
       event: "engine.provider_cooldown",
       meta: expect.objectContaining({ provider: "anthropic", model: "claude-opus-5-5", classification: "usage-limit", scope: "provider" }),
     }))
 
-    clearProviderEntryCooldown(SONNET)
-    expect(providerEntryCoolingDown(SONNET, NOW + 1000)).toBe(false)
+    noteProviderServed({ ...owner, chain: [SONNET, OPUS], now: NOW + 1000 })
     // Opus's own outage cooldown is separate from the account-wide one.
-    expect(providerEntryCoolingDown(OPUS, NOW + 1000)).toBe(true)
-    clearProviderEntryCooldown(OPUS)
-    expect(providerEntryCoolingDown(OPUS, NOW + 1000)).toBe(false)
+    expect(firstReadyChainIndex(agentRoot, chain, NOW + 1000)).toBe(1)
+    noteProviderServed({ ...owner, chain, now: NOW + 1000 })
+    expect(firstReadyChainIndex(agentRoot, chain, NOW + 1000)).toBe(0)
   })
 
   it("starts each turn on the first entry that is not cooling down, and the primary when all are", () => {
     emitTestEvent("first ready entry")
     const chain = [OPUS, SONNET, MINIMAX]
-    expect(firstReadyChainIndex(chain, NOW)).toBe(0)
-    coolDownProviderEntry(OPUS, "usage-limit", new Error("credit balance is too low"), NOW)
-    expect(firstReadyChainIndex(chain, NOW + 1)).toBe(2)
-    coolDownProviderEntry(MINIMAX, "rate-limit", new Error("429"), NOW)
-    expect(firstReadyChainIndex(chain, NOW + 1)).toBe(0)
+    expect(firstReadyChainIndex(agentRoot, chain, NOW)).toBe(0)
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit balance is too low"), NOW)
+    expect(firstReadyChainIndex(agentRoot, chain, NOW + 1)).toBe(2)
+    coolDownProviderEntry(agentRoot, MINIMAX, "rate-limit", new Error("429"), NOW)
+    expect(firstReadyChainIndex(agentRoot, chain, NOW + 1)).toBe(0)
   })
 
   it("finds the next entry after the current one, skipping entries that are cooling down", () => {
     emitTestEvent("next ready entry")
     const chain = [OPUS, SONNET, MINIMAX]
-    expect(nextReadyChainIndex(chain, 0, NOW)).toBe(1)
-    coolDownProviderEntry(SONNET, "rate-limit", new Error("429"), NOW)
-    expect(nextReadyChainIndex(chain, 0, NOW + 1)).toBe(2)
-    expect(nextReadyChainIndex(chain, 2, NOW + 1)).toBeNull()
+    expect(nextReadyChainIndex(agentRoot, chain, 0, NOW)).toBe(1)
+    coolDownProviderEntry(agentRoot, SONNET, "rate-limit", httpError("429", 429, { "retry-after": "30" }), NOW)
+    coolDownProviderEntry(agentRoot, SONNET, "rate-limit", httpError("429", 429, { "retry-after": "10" }), NOW + 1)
+    coolDownProviderEntry(agentRoot, SONNET, "server-error", new Error("late failure"), NOW - 1)
+    expect(nextReadyChainIndex(agentRoot, chain, 0, NOW + 29_999)).toBe(2)
+    expect(nextReadyChainIndex(agentRoot, chain, 0, NOW + 30_000)).toBe(1)
+    expect(nextReadyChainIndex(agentRoot, chain, 2, NOW + 1)).toBeNull()
   })
 
   it("records who served each turn and tells the owner once when the backup takes over", async () => {
@@ -128,7 +143,7 @@ describe("provider fallback chain", () => {
     const notices: Array<{ noticeId: string; text: string }> = []
     setProviderFallbackOwnerNotifier((_root, _agent, notice) => { notices.push(notice) })
     const chain = [OPUS, SONNET, MINIMAX]
-    const owner = { agentName: "sanctuary", agentRoot: "/bundles/sanctuary.ouro" }
+    const owner = { agentName: "sanctuary", agentRoot }
 
     noteProviderServed({ ...owner, lane: "outward", chain, index: 0, now: NOW })
     expect(notices).toEqual([])
@@ -137,7 +152,7 @@ describe("provider fallback chain", () => {
       meta: expect.objectContaining({ provider: "anthropic", model: "claude-opus-5-5", lane: "outward", fallback: false }),
     }))
 
-    coolDownProviderEntry(OPUS, "usage-limit", new Error("credit balance is too low"), NOW)
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit balance is too low"), NOW)
     noteProviderServed({ ...owner, lane: "outward", chain, index: 2, now: NOW + 1 })
     noteProviderServed({ ...owner, lane: "inner", chain: [SONNET, OPUS, MINIMAX], index: 2, now: NOW + 2 })
     expect(notices).toHaveLength(1)
@@ -157,9 +172,11 @@ describe("provider fallback chain", () => {
     expect(notices).toHaveLength(1)
 
     // A second outage the same day stays quiet; one a day later is told again.
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit"), NOW + 60_000)
     noteProviderServed({ ...owner, lane: "outward", chain, index: 2, now: NOW + 60_000 })
     expect(notices).toHaveLength(1)
     noteProviderServed({ ...owner, lane: "outward", chain, index: 0, now: NOW + 60_001 })
+    coolDownProviderEntry(agentRoot, OPUS, "server-error", new Error("503"), NOW + DAY)
     noteProviderServed({ ...owner, lane: "outward", chain, index: 1, now: NOW + 25 * 60 * 60_000 })
     expect(notices).toHaveLength(2)
     expect(notices[1].text).toContain("a provider problem")
@@ -168,11 +185,11 @@ describe("provider fallback chain", () => {
   it("says what is known about the way back, and promises a return only when waiting can bring one", () => {
     emitTestEvent("way back")
     const told = (classification: "usage-limit" | "auth-failure" | "server-error"): string => {
-      resetProviderFallbackState()
+      const agentRoot = newBundle()
       const notices: string[] = []
       setProviderFallbackOwnerNotifier((_root, _agent, notice) => { notices.push(notice.text) })
-      coolDownProviderEntry(OPUS, classification, new Error("x"), NOW)
-      noteProviderServed({ agentName: "a", agentRoot: "/a", lane: "outward", chain: [OPUS, MINIMAX], index: 1, now: NOW + 1 })
+      coolDownProviderEntry(agentRoot, OPUS, classification, new Error("x"), NOW)
+      noteProviderServed({ agentName: "a", agentRoot, lane: "outward", chain: [OPUS, MINIMAX], index: 1, now: NOW + 1 })
       return notices[0]
     }
     expect(told("usage-limit")).toContain("I can't see whether Claude will get more credit.")
@@ -185,14 +202,14 @@ describe("provider fallback chain", () => {
     emitTestEvent("chain failed")
     const notices: Array<{ noticeId: string; text: string }> = []
     setProviderFallbackOwnerNotifier((_root, _agent, notice) => { notices.push(notice) })
-    const input = { agentName: "a", agentRoot: "/a", chain: [OPUS, SONNET, MINIMAX] }
+    const input = { agentName: "a", agentRoot, chain: [OPUS, SONNET, MINIMAX] }
 
     // Outages pass by themselves.
-    coolDownProviderEntry(MINIMAX, "server-error", new Error("503"), NOW)
+    coolDownProviderEntry(agentRoot, MINIMAX, "server-error", new Error("503"), NOW)
     noteProviderChainFailed({ ...input, now: NOW + 1 })
     expect(notices).toEqual([])
 
-    coolDownProviderEntry(OPUS, "usage-limit", new Error("credit"), NOW)
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit"), NOW)
     noteProviderChainFailed({ ...input, now: NOW + 2 })
     noteProviderChainFailed({ ...input, now: NOW + 3 })
     expect(notices).toEqual([{
@@ -200,26 +217,120 @@ describe("provider fallback chain", () => {
       text: "I can't answer anyone right now: Claude is out of credit or over its usage limit, and MiniMax is having an outage. I keep trying, and I answer again as soon as one of them does.",
     }])
 
-    const later = NOW + 25 * 60 * 60_000
-    coolDownProviderEntry(OPUS, "usage-limit", new Error("credit"), later)
+    expect(mockEmitNervesEvent).toHaveBeenLastCalledWith(expect.objectContaining({ meta: expect.objectContaining({ ownerTold: false }) }))
+    const later = NOW + DAY + 2
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit"), later - 1)
+    noteProviderChainFailed({ ...input, now: later - 1 })
+    expect(notices).toHaveLength(1)
     noteProviderChainFailed({ ...input, now: later })
     expect(notices).toHaveLength(2)
-    noteProviderChainFailed({ agentName: "b", agentRoot: "/b", chain: [MINIMAX] })
-    expect(notices).toHaveLength(2)
+  })
+
+  it("rearms only after the failed primary answers, not on expiry, an older turn, or another lane's success", () => {
+    emitTestEvent("real recovery")
+    const inbox: string[] = []
+    setProviderFallbackOwnerNotifier((_root, _agent, notice) => { inbox.push(notice.text) })
+    const input = { agentRoot, agentName: "a", lane: "outward" as const, chain: [OPUS, MINIMAX] }
+    const outage = (now: number) => {
+      coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit"), now)
+      noteProviderServed({ ...input, index: 1, now: now + 1 })
+    }
+    outage(NOW)
+    // A turn with an explicit runtime override isn't a probe of the configured primary.
+    noteProviderServed({ ...input, chain: [OPUS], index: 0, now: NOW + 1 })
+    noteProviderServed({ ...input, lane: "inner", chain: [MINIMAX, OPUS], index: 0, now: NOW + 2 })
+    outage(NOW + DAY)
+    noteProviderServed({ ...input, index: 0, now: NOW + DAY - 1 })
+    expect(firstReadyChainIndex(agentRoot, input.chain, NOW + DAY + 2)).toBe(1)
+    outage(NOW + 2 * DAY)
+    expect(inbox).toHaveLength(1)
+    noteProviderServed({ ...input, index: 0, now: NOW + 2 * DAY + 60 * 60_000 })
+    // The backup selected before recovery finishes late. It isn't another outage.
+    noteProviderServed({ ...input, index: 1, now: NOW + 2 * DAY + 60 * 60_000 + 1 })
+    expect(inbox).toHaveLength(1)
+    outage(NOW + 3 * DAY)
+    expect(inbox).toHaveLength(2)
+    noteProviderServed({ ...input, index: 0, now: NOW + 3 * DAY + 60 * 60_000 })
+    outage(NOW + 3 * DAY + 2 * 60 * 60_000)
+    expect(inbox).toHaveLength(2)
+    outage(NOW + 4 * DAY)
+    expect(inbox).toHaveLength(3)
+  })
+
+  it("does not require a retired primary to recover before warning about its replacement", () => {
+    const inbox: string[] = []
+    setProviderFallbackOwnerNotifier((_root, _agent, notice) => { inbox.push(notice.text) })
+    const input = { agentRoot, agentName: "a", lane: "outward" as const, index: 1 }
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit"), NOW)
+    noteProviderServed({ ...input, chain: [OPUS, MINIMAX], now: NOW })
+    coolDownProviderEntry(agentRoot, MINIMAX, "auth-failure", new Error("key"), NOW + DAY)
+    noteProviderServed({ ...input, chain: [MINIMAX, SONNET], now: NOW + DAY })
+    expect(inbox).toEqual([expect.stringContaining("Claude is out of credit"), expect.stringContaining("MiniMax is rejecting its key")])
+  })
+
+  it("retries a failed delivery without discarding a newer claim", async () => {
+    const input = { agentRoot, agentName: "a", chain: [OPUS, MINIMAX] }
+    const inbox: string[] = []
+    const failure = Promise.withResolvers<void>()
+    setProviderFallbackOwnerNotifier(() => failure.promise)
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit"), NOW)
+    const pending = noteProviderChainFailed({ ...input, now: NOW })
+    setProviderFallbackOwnerNotifier((_root, _agent, notice) => { inbox.push(notice.text) })
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit"), NOW + DAY)
+    await noteProviderChainFailed({ ...input, now: NOW + DAY })
+    failure.reject(new Error("old transport failed"))
+    await pending
+    await noteProviderChainFailed({ ...input, now: NOW + DAY + 1 })
+    expect(inbox).toHaveLength(1)
+    expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "engine.provider_notice_failed" }))
+  })
+
+  it("isolates the same provider's cooldowns and both owner notices by bundle", () => {
+    emitTestEvent("agent isolation")
+    const inbox: string[] = []
+    setProviderFallbackOwnerNotifier((_root, agent) => { inbox.push(agent) })
+    for (const agentName of ["one", "two"]) {
+      const input = { agentName, agentRoot: newBundle(), chain: [OPUS, MINIMAX], now: NOW }
+      expect(firstReadyChainIndex(input.agentRoot, input.chain, NOW)).toBe(0)
+      coolDownProviderEntry(input.agentRoot, OPUS, "usage-limit", new Error("credit"), NOW)
+      noteProviderServed({ ...input, lane: "outward", index: 1 })
+      coolDownProviderEntry(input.agentRoot, MINIMAX, "auth-failure", new Error("key"), NOW)
+      noteProviderChainFailed(input)
+    }
+    expect(inbox).toEqual(["one", "one", "two", "two"])
+  })
+
+  it("reports inaccessible state without dropping the turn or sending an unclaimed notice", async () => {
+    emitTestEvent("unavailable state")
+    writeFileSync(join(agentRoot, "state"), "not a directory")
+    const input = { agentRoot, agentName: "a", chain: [OPUS, MINIMAX] }
+    expect(firstReadyChainIndex(agentRoot, input.chain)).toBe(0)
+    expect(nextReadyChainIndex(agentRoot, input.chain, 0)).toBe(1)
+    await noteProviderServed({ ...input, lane: "outward", index: 0 })
+    await noteProviderServed({ ...input, lane: "outward", index: 1 })
+    await noteProviderChainFailed(input)
+    expect(mockEmitNervesEvent).toHaveBeenCalledWith(expect.objectContaining({ event: "engine.provider_fallback_state_error" }))
+    expect(mockTellOwner).not.toHaveBeenCalled()
   })
 
   it("uses the shared owner notice path by default", async () => {
     emitTestEvent("default notifier")
-    noteProviderServed({ agentName: "sanctuary", agentRoot: "/b", lane: "outward", chain: [OPUS, MINIMAX], index: 1 })
-    await vi.waitFor(() => expect(mockTellOwner).toHaveBeenCalledWith("/b", "sanctuary", expect.objectContaining({ noticeId: expect.stringMatching(/^provider-fallback:sanctuary:\d+$/) })))
+    const input = { agentName: "sanctuary", agentRoot, lane: "outward" as const, chain: [OPUS, MINIMAX], index: 1 }
+    coolDownProviderEntry(agentRoot, OPUS, "usage-limit", new Error("credit"))
+    mockTellOwner.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    await noteProviderServed(input)
+    await noteProviderServed(input)
+    await noteProviderServed(input)
+    expect(mockTellOwner).toHaveBeenCalledTimes(2)
+    expect(mockTellOwner).toHaveBeenCalledWith(agentRoot, "sanctuary", expect.objectContaining({ noticeId: expect.stringMatching(/^provider-fallback:sanctuary:\d+$/) }))
   })
 
   it("names unfamiliar providers by their id", () => {
     emitTestEvent("provider labels")
     const notices: Array<{ text: string }> = []
     setProviderFallbackOwnerNotifier((_root, _agent, notice) => { notices.push(notice) })
-    coolDownProviderEntry({ provider: "azure", model: "gpt" }, "server-error", new Error("503"), NOW)
-    noteProviderServed({ agentName: "a", agentRoot: "/a", lane: "outward", chain: [{ provider: "azure", model: "gpt" }, { provider: "github-copilot", model: "" }], index: 1, now: NOW })
+    coolDownProviderEntry(agentRoot, { provider: "azure", model: "gpt" }, "server-error", new Error("503"), NOW)
+    noteProviderServed({ agentName: "a", agentRoot, lane: "outward", chain: [{ provider: "azure", model: "gpt" }, { provider: "github-copilot", model: "" }], index: 1, now: NOW })
     expect(notices[0].text).toContain("azure")
     expect(notices[0].text).toContain("having an outage")
     expect(notices[0].text).toContain("github-copilot as a backup")
