@@ -17,7 +17,7 @@ import sys
 from pathlib import Path
 
 # What an agent runs. Tests, tools and docs change nothing for it.
-ENGINE = re.compile(r"engine/(crates|senses)/(?!.*\btests?(/|\.rs$))")
+ENGINE = re.compile(r"engine/((crates|senses)/(?!.*\btests?(/|\.rs$))|Cargo\.|rust-toolchain)")
 RELEASE = re.compile(r"v2-(\d+)\.(\d+)\.(\d+)")
 
 

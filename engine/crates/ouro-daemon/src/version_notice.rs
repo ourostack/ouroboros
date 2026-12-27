@@ -218,7 +218,7 @@ fn notice(previous: &str, current: &str, log: Changelog) -> String {
     text
 }
 
-/// The change on one line, ending at a sentence when it has to be cut.
+/// The change on one line. A cut one ends at a sentence if it can, and in "…".
 fn short(change: &str) -> String {
     // 240 characters: the delivery agent for #3974, 2026-12-27, an estimate: a sentence or two.
     const LONGEST: usize = 240;
@@ -227,11 +227,11 @@ fn short(change: &str) -> String {
         return line;
     };
     let start = &line[..end];
-    if let Some(stop) = start.rfind(". ") {
-        return start[..=stop].into();
-    }
-    let word = start.rfind(' ').unwrap_or(end);
-    format!("{} …", &start[..word])
+    let kept = match start.rfind(". ") {
+        Some(stop) => stop + 1,
+        None => start.rfind(' ').unwrap_or(end),
+    };
+    format!("{} …", &start[..kept])
 }
 
 #[cfg(test)]
@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn a_long_change_ends_at_a_sentence() {
         let first = format!("{}.", "word ".repeat(30).trim_end());
-        assert_eq!(short(&format!("{first} {first}")), first);
+        assert_eq!(short(&format!("{first} {first}")), format!("{first} …"));
         // Characters of several bytes, and no sentence to end at.
         let cut = short(&"été ".repeat(100));
         assert_eq!(cut, format!("{} …", "été ".repeat(60).trim_end()));
