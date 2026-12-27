@@ -526,7 +526,7 @@ export class DaemonProcessManager {
         if (result.type === EXIT_REASON_MESSAGE && typeof result.reason === "string") {
           // Redacted here because the terminal log, which is a container's only log, prints what it is given.
           const reason = redactString(result.reason)
-          emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_exit_reason", message: `${agent} stopped because of an error: ${reason}`, meta: { error: reason, agent, pid: child.pid ?? null } })
+          emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_exit_reason", message: `${agent} stopped because of an error: ${reason}`, meta: { error: reason, agent, pid: child.pid } })
           return
         }
         if (state.process !== child) return
