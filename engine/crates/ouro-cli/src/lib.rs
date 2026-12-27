@@ -2389,12 +2389,25 @@ fn previous_daemon_exited(root: &Path) -> bool {
     read_descriptor(root).is_some_and(|desc| process_exited(&desc))
 }
 
-fn starting_status(agent: String) -> ExecResult {
-    let text = format!("agent {agent}: daemon is starting");
+fn interruption_line(data: &Value) -> Option<String> {
+    data["last_interruption"]["summary"]
+        .as_str()
+        .or_else(|| data["last_interruption_error"].as_str())
+        .map(|summary| format!("  last interruption: {summary}"))
+}
+
+fn starting_status(daemon: &Daemon, agent: String) -> ExecResult {
+    let mut text = format!("agent {agent}: daemon is starting");
     let mut out = OutcomeBuilder::done("status", &text);
-    out.data = Some(json!({
+    let mut data = json!({
         "agent": agent, "status": "starting", "ready": false, "daemon_running": false,
-    }));
+    });
+    daemon.add_last_interruption(&mut data);
+    if let Some(line) = interruption_line(&data) {
+        text.push('\n');
+        text.push_str(&line);
+    }
+    out.data = Some(data);
     out.target = Some(AxRef {
         kind: "agent".into(),
         id: agent,
@@ -2541,12 +2554,19 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 )));
             }
         };
-        let daemon = if uses_synthetic {
-            daemon
-        } else {
+        let mut daemon = daemon;
+        if let Err(e) = daemon.watch_for_exit() {
+            return refused(Box::new(failure(
+                "up",
+                "control_api_error",
+                format!("cannot watch the daemon run: {e}"),
+                format!("check `{TOOL_NAME} status` and that state/ is writable"),
+            )));
+        }
+        if !uses_synthetic {
             prepare_desk(&daemon, DESK_AT_START);
-            daemon.with_desk(user_home_dir())
-        };
+            daemon = daemon.with_desk(user_home_dir());
+        }
         #[cfg(windows)]
         if let Err(error) = daemon.observe_commands() {
             return refused(Box::new(daemon_error_outcome(
@@ -2654,6 +2674,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         ) {
             Ok(s) => s,
             Err(e) => {
+                daemon.finish_run();
                 if let Some(mut srv) = sense_socket_server {
                     srv.stop();
                 }
@@ -2661,7 +2682,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                     "up",
                     &e,
                     "agent-runnable",
-                    "pass a valid loopback `--addr 127.0.0.1:<port>`",
+                    "check `ouro-v2 status`, that state/ is writable and that `--addr` names a loopback address",
                 );
                 let text = o
                     .error
@@ -2683,7 +2704,10 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
+            ouro_daemon::stop_if_told(|| {
+                drop(daemon.flush_snapshots_now());
+                daemon.finish_run();
+            });
             let _ = daemon.flush_snapshots_if_due();
         }
         if let Some(mut srv) = sense_socket_server {
@@ -2696,6 +2720,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
+        daemon.finish_run();
         let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
         out.data = Some(json!({"agent": agent, "stopped": true}));
         return ExecResult::Outcome {
@@ -4818,7 +4843,7 @@ fn execute_for_bundle(
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
     if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
-        return Ok(starting_status(agent));
+        return Ok(starting_status(&daemon, agent));
     }
     let offline = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
@@ -4905,6 +4930,9 @@ fn execute_for_bundle(
                         }
                     );
                     let mut lines = vec![headline.clone()];
+                    if let Some(line) = interruption_line(&data) {
+                        lines.push(line);
+                    }
                     if live {
                         let build = doctor_build::report(Some(&data), None);
                         lines.push(format!(
