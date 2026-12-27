@@ -182,7 +182,7 @@ impl ShellTools {
         if let Some(monitor) = monitor {
             let id = self
                 .jobs
-                .start(&spec, command, &cwd, &ctx.session_id)
+                .start(&spec, command, &cwd, ctx)
                 .map_err(|e| e.to_string())?;
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
@@ -216,7 +216,7 @@ impl ShellTools {
         {
             let id = self
                 .jobs
-                .start(&spec, command, &cwd, &ctx.session_id)
+                .start(&spec, command, &cwd, ctx)
                 .map_err(|e| e.to_string())?;
             return Ok(ToolOutcome::ok(
                 json!({
@@ -227,9 +227,10 @@ impl ShellTools {
                 .to_string(),
             ));
         }
+        let limit = Some(spec.limits.timeout_ms);
         let cmd = self
             .jobs
-            .shell_command(&ctx.session_id, command, &cwd, None)
+            .shell_command(ctx, limit, command, &cwd, None)
             .map_err(|e| e.to_string())?;
         // A guest can't open what is saved for the agent, so none of theirs is.
         let saved = self.overflow_dir.as_deref();

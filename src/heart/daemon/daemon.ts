@@ -39,6 +39,7 @@ import { getAlwaysOnSenseNames } from "@ouro.bot/friends"
 import { getSharedMcpManager, shutdownSharedMcpManager } from "../../repertoire/mcp-manager"
 import { mcpToolsAsDefinitions } from "../../repertoire/mcp-tools"
 import { leaveCommandsRunning } from "../../repertoire/stop-process-tree"
+import { guardShellMcpCall } from "../../repertoire/mcp-write-guard"
 import type { RuntimeMcpServers } from "../../repertoire/mcp-manager"
 import { buildAgentProviderVisibility, providerVisibilityStatusRows, type ProviderStatusRow } from "../provider-visibility"
 import { resolveEffectiveProviderBinding } from "../provider-binding-resolver"
@@ -562,7 +563,8 @@ export type DaemonCommand =
   | { kind: "message.send"; from: string; to: string; content: string; priority?: string; sessionId?: string; taskRef?: string }
   | { kind: "message.poll"; agent: string }
   | { kind: "mcp.list"; agent?: string }
-  | { kind: "mcp.call"; agent?: string; server: string; tool: string; args?: string }
+  /** `turn` is the OURO_TURN of the agent's shell it was typed in. Without it, a person at a terminal is asking. */
+  | { kind: "mcp.call"; agent?: string; server: string; tool: string; args?: string; turn?: string }
   | LettersCommand
   | import("../letters/answer-command").LettersAnswerCommand
   | import("../letters/seen-command").LettersSeenCommand
@@ -3300,7 +3302,11 @@ export class OuroDaemon {
             if (matches[0].approvalPolicy?.(parsedArgs).kind === "required") {
               return { ok: false, error: `${binding.server}/${binding.rawName} is declared consequential, so it runs only once the person approves it in a conversation; ouro mcp call can't ask them, so nothing ran.` }
             }
-            const result = await mcpCallManager.manager.callTool(binding, parsedArgs, owner)
+            const { inputSchema } = mcpCallManager.entries.find((entry) => entry.server === command.server)!.tools.find((tool) => tool.name === command.tool)!
+            const guarded = command.turn === undefined ? { args: parsedArgs }
+              : guardShellMcpCall({ turn: command.turn, server: command.server, tool: command.tool, surfacedName: binding.surfacedName, inputSchema, args: parsedArgs })
+            if (guarded.rejected !== undefined) return { ok: false, error: guarded.rejected }
+            const result = await mcpCallManager.manager.callTool(binding, guarded.args, owner)
             return { ok: true, data: result }
           } catch (error) {
             return { ok: false, error: error instanceof Error ? error.message : String(error) }

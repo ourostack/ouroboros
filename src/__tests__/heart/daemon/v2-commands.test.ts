@@ -567,6 +567,24 @@ describe("MCP servers and the desk of an agent on ouro-v2", () => {
     expect(last).toEqual(["--json", "--json", expect.stringContaining("slugger.ouro")])
   })
 
+  it("keeps what only v1 knows of the turn whose shell it is, and leaves its trust to ouro-v2", async () => {
+    const { deps, run } = cli(home({ slugger: "v2" }), { runV2Command: vi.fn(async () => 0) })
+    try {
+      vi.stubEnv("OURO_TURN", '{"trust":"family","group":true}')
+      expect(await run("mcp", "call", "browser", "navigate")).toContain("browser/navigate did not run: browser tools are only available in 1:1 conversations")
+      expect(deps.setExitCode).toHaveBeenCalledWith(1)
+      vi.stubEnv("OURO_TURN", '{"trust":"family","tools":["shell"]}')
+      expect(await run("mcp", "call", "mail", "search", "--args", "not json")).toContain("its relationship's profile doesn't list it")
+      vi.stubEnv("OURO_TURN", '{"trust":"family","replay":true}')
+      expect(await run("mcp", "call", "media", "media_request", "--args", "{}")).toContain("Nothing ran")
+      expect(deps.runV2Command).not.toHaveBeenCalled()
+      expect(await run("mcp", "call", "mail", "search")).toBe("")
+      expect(deps.runV2Command).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("asks v1's daemon for an agent on v1, and for a line that names none where one is", async () => {
     const { deps, run } = cli(home({ butler: "v1", slugger: "v2" }))
     await run("mcp", "list", "--agent", "butler")
