@@ -2974,7 +2974,6 @@ impl Host {
         };
         let cancel = CancelToken::new();
         self.open_mailbox(ck, session_id, &cancel);
-        self.typing(ctx.link, &job.params, TypingState::Start);
         let req = TurnRequest {
             session_id: session_id.to_string(),
             text,
@@ -2988,13 +2987,19 @@ impl Host {
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
-        // Keeps the typing indicator up for the whole turn: senses drop it a while after its last
-        // start, and a turn of many tool calls can run far longer than that.
         let link = ctx.link;
+        // A direct chat sees the whole turn. A group sees only the time spent writing a reply.
+        let direct = req.group.is_none();
+        let typing = Mutex::new(direct);
+        if direct {
+            self.typing(link, &job.params, TypingState::Start);
+        }
         let reply = self.renewing(
             self.typing_renewal(),
             || {
-                if !cancel.waits() {
+                // Keep the lock through the notification so a renewal cannot follow a stop.
+                let active = lock(&typing);
+                if *active && !cancel.waits() {
                     self.typing(link, &job.params, TypingState::Start);
                 }
             },
@@ -3002,14 +3007,16 @@ impl Host {
                 self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
                     // Once a barge-in cancels the turn, nothing more of it is shown.
                     if !cancel.is_cancelled() {
-                        self.on_delta(ctx, &mut stream, d);
+                        self.on_delta(ctx, &mut stream, d, (!direct).then_some(&typing));
                     }
                 })
             },
         );
         self.close_mailbox(ck, &reply, &cancel, None);
         self.note_writing(job, false, false);
-        self.typing(ctx.link, &job.params, TypingState::Stop);
+        if *lock(&typing) {
+            self.typing(link, &job.params, TypingState::Stop);
+        }
         let reply = if cancel.is_cancelled()
             && !matches!(reply, TurnReply::Refused { .. } | TurnReply::Deferred)
         {
@@ -3080,9 +3087,15 @@ impl Host {
         }
     }
 
-    fn on_delta(&self, ctx: &mut Ctx<'_>, stream: &mut StreamState, delta: &str) {
+    fn on_delta(
+        &self,
+        ctx: &mut Ctx<'_>,
+        stream: &mut StreamState,
+        delta: &str,
+        group_typing: Option<&Mutex<bool>>,
+    ) {
         if delta == ouro_core::turn::STEP_END {
-            self.end_step(ctx, stream);
+            self.end_step(ctx, stream, group_typing);
             return;
         }
         // A new message starts with its words, not the break before them.
@@ -3096,13 +3109,18 @@ impl Host {
         if starts {
             self.note_writing(ctx.job, true, false);
         }
-        // Hold back what may yet be the silence sentinel, so it is never shown as it is typed.
+        // A sense that only sends the final answer can never show pre-tool words. They
+        // might be followed by rest, so they must not start typing in a group either.
         if !ctx.link.capabilities.streaming_edits
             || (stream.id.is_none() && crate::runner::may_become_silent(&stream.buffer))
         {
             return;
         }
         let kind = if stream.id.is_none() {
+            if let Some(typing) = group_typing {
+                self.typing(ctx.link, &ctx.job.params, TypingState::Start);
+                *lock(typing) = true;
+            }
             stream.id = Some(stream_id(ctx));
             OutboundKind::StreamStart
         } else {
@@ -3118,7 +3136,12 @@ impl Host {
     /// What the agent wrote before calling tools is a finished message in a chat: it is closed
     /// now, and the next words open a new one below anything the person sent meanwhile. Where
     /// the turn itself is on show (the app draws no typing), it stays one reply.
-    fn end_step(&self, ctx: &mut Ctx<'_>, stream: &mut StreamState) {
+    fn end_step(
+        &self,
+        ctx: &mut Ctx<'_>,
+        stream: &mut StreamState,
+        group_typing: Option<&Mutex<bool>>,
+    ) {
         self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
@@ -3126,12 +3149,21 @@ impl Host {
         }
         let said = std::mem::take(stream);
         if !said.buffer.trim().is_empty() && !ouro_core::is_silent_reply(&said.buffer) {
+            if let Some(typing) = group_typing {
+                let mut active = lock(typing);
+                if *active {
+                    self.typing(ctx.link, &ctx.job.params, TypingState::Stop);
+                    *active = false;
+                }
+            }
             let id = said.id.unwrap_or_else(|| stream_id(ctx));
             // Not the turn's answer, so not one of the keys that say it was answered.
             self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
             let p = &ctx.job.params;
             self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
-            self.typing(ctx.link, p, TypingState::Start);
+            if group_typing.is_none() {
+                self.typing(ctx.link, p, TypingState::Start);
+            }
         }
     }
 
@@ -3281,7 +3313,12 @@ impl Host {
                 } else {
                     OutboundKind::Message
                 };
-                self.deliver(ctx, kind, stream_id, &t, None)
+                let p = &ctx.job.params;
+                let type_in = (stream.is_some()
+                    && stream_id.is_none()
+                    && identity::is_group(&p.transport, &p.transport_meta))
+                .then_some(p);
+                self.deliver(ctx, kind, stream_id, &t, type_in)
             }
             TurnReply::Silent | TurnReply::Sent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
@@ -4835,16 +4872,23 @@ impl Host {
         kind: OutboundKind,
         stream_id: Option<String>,
         text: &str,
-        ui: Option<ComposedUi>,
+        type_in: Option<&InboundParams>,
     ) -> bool {
         ctx.sent += 1;
         if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);
+        if let Some(p) = type_in {
+            self.typing(ctx.link, p, TypingState::Start);
+        }
         // A journaled answer is resent under its key until it lands or the agent is told it
         // didn't, so the turn is over either way. Left open, its messages would be answered twice.
-        self.deliver_keyed(ctx, &key, kind, stream_id, text, ui, None) || self.plain_answer(&key)
+        let delivered = self.deliver_keyed(ctx, &key, kind, stream_id, text, None, None);
+        if let Some(p) = type_in {
+            self.typing(ctx.link, p, TypingState::Stop);
+        }
+        delivered || self.plain_answer(&key)
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,
