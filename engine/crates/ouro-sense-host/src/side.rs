@@ -344,7 +344,12 @@ impl Conv {
 
 impl Host {
     pub(super) fn on_conv<T>(&self, ck: &str, f: impl FnOnce(&mut Conv) -> T) -> Option<T> {
-        lock(&self.inner.convs).get_mut(ck).map(f)
+        let mut convs = lock(&self.inner.convs);
+        let Conversations {
+            running, waiting, ..
+        } = &mut *convs;
+        // A side turn may end while its chat waits for a turn.
+        (running.get_mut(ck).or_else(|| waiting.get_mut(ck))).map(f)
     }
 
     /// Whether `job` is a person's message that the agent owes a word: not a control phrase, a
@@ -447,11 +452,20 @@ impl Host {
             self.on_conv(ck, |conv| conv.unheard.heard(at));
             return;
         }
-        if !lock(&self.inner.active_keys).insert(key.clone()) {
-            return;
-        }
-        self.inner.queued.fetch_add(1, Ordering::SeqCst);
-        let errand = self.on_conv(ck, |conv| conv.errand(ck, now)).flatten();
+        let errand = {
+            let mut convs = lock(&self.inner.convs);
+            if convs.full(self.inner.config.max_queued_turns)
+                || !lock(&self.inner.active_keys).insert(key.clone())
+            {
+                return;
+            }
+            convs.beside += 1;
+            self.inner.queued.fetch_add(1, Ordering::SeqCst);
+            convs
+                .running
+                .get_mut(ck)
+                .and_then(|conv| conv.errand(ck, now))
+        };
         errand.iter().for_each(|errand| self.keep_back(errand));
         let (host, ck) = (self.clone(), ck.to_string());
         std::thread::spawn(move || {
@@ -459,7 +473,15 @@ impl Host {
                 let ended = ouro_core::panics::catch(|| host.run_beside(&key, &errand));
                 host.end_beside(&ck, &errand, ended.unwrap_or("panicked"));
             }
+            let next = {
+                let mut convs = lock(&host.inner.convs);
+                convs.beside -= 1;
+                convs.next(host.now())
+            };
             host.release(&key);
+            if let Some((ck, job)) = next {
+                host.drain(ck, job);
+            }
         });
     }
 
