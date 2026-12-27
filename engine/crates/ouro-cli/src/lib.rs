@@ -3400,17 +3400,26 @@ fn run_auth(
 
     if has(p, "delete") {
         let deleted = creds.delete(provider);
+        // The second sign-in leaves the vault first, so nothing else was touched when that fails.
+        let in_vault = provider == SECOND_COPILOT
+            && matches!(
+                &deleted,
+                Err(CredentialError::Backend {
+                    backend: "vaultwarden",
+                    ..
+                })
+            );
         if let Err(e) = &deleted
-            && provider != SECOND_COPILOT
+            && !in_vault
         {
             // Part of it may be gone, so a running daemon looks again.
             let told = ToldDaemon::tell(root, provider);
             return auth_refused(
                 format!(
-                    "the credential for `{provider}` may still be on this machine: {e}.{}",
+                    "the credential for `{named}` may still be on this machine: {e}.{}",
                     told.said
                 ),
-                "fix what that says, then run this again".into(),
+                "fix what that says and run this again, unless it says nothing is left".into(),
                 "agent-runnable",
             );
         }
@@ -6819,6 +6828,50 @@ mod tests {
         let refused = auth(&creds, dir.path(), &["anthropic", "--second"], "");
         let problem = refused["error"]["problem"].as_str().unwrap();
         assert!(problem.contains("only github-copilot"), "{problem}");
+    }
+
+    /// Keeps what it is given, and can't be asked to remove it.
+    struct WontDelete(ouro_daemon::MemoryKeychain);
+
+    impl ouro_daemon::KeychainBackend for WontDelete {
+        fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            self.0.get(service, account)
+        }
+
+        fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+            self.0.set(service, account, secret)
+        }
+
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("the keyring didn't answer".into())
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "wont-delete"
+        }
+    }
+
+    #[test]
+    fn a_second_sign_in_gone_from_the_vault_is_not_called_still_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let removed = Arc::clone(&gone);
+        let creds =
+            CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
+                .with_keychain(Arc::new(WontDelete(ouro_daemon::MemoryKeychain::new())))
+                .with_provider_vault_save(Arc::new(move |_: &str, secret: Option<&str>| {
+                    removed.store(secret.is_none(), std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }));
+        let args = ["github-copilot", "--second", "--delete"];
+        let out = auth(&creds, dir.path(), &args, "");
+        let problem = out["error"]["problem"].as_str().unwrap();
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            problem.contains("`github-copilot --second` may still be on this machine")
+                && problem.contains("the keyring didn't answer"),
+            "{problem}"
+        );
     }
 
     #[test]

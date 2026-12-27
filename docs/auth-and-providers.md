@@ -523,7 +523,7 @@ ouro connect bluebubbles --agent <agent>
 
 Windows DPAPI means a CurrentUser-protected encrypted local unlock file. Windows keeps the protection keys; Ouro stores only the encrypted blob. This fits local unlock caching because the blob is usable by the same Windows user on the same machine, not as a portable credential source.
 
-Linux Secret Service is the freedesktop desktop-secret API usually backed by GNOME Keyring, KWallet, or another `libsecret` provider. It is often unavailable on headless servers, minimal Linux installs, and WSL. There Ouro seals the unlock to the machine and user instead (`sealed-file`, below), which needs nothing installed. A locked keyring is still an error, not a reason to seal. On Linux a sealed unlock is read before the keyring, and saving an unlock in another store removes it, so the newest one is always the one used.
+Linux Secret Service is the freedesktop desktop-secret API usually backed by GNOME Keyring, KWallet, or another `libsecret` provider. It is often unavailable on headless servers, minimal Linux installs, and WSL. There Ouro seals the unlock to the machine and user instead (`sealed-file`, below), which needs nothing installed. A locked keyring is still an error, not a reason to seal. On Linux a sealed unlock is read before the keyring, and saving an unlock in another store removes it, so of those two the newest is always the one used.
 
 If the machine has no usable local secret store, which on Linux means no Secret Service and no readable machine identity, the harness may offer an explicit plaintext unlock fallback in ignored local state. That fallback must be opt-in, clearly labeled, and never selected silently.
 

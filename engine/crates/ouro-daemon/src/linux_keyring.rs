@@ -177,6 +177,28 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    impl crate::credentials::KeychainBackend for LinuxKeyring {
+        fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            self.get(service, account, None)
+        }
+
+        fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+            self.set(service, account, secret)
+        }
+
+        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+            self.delete(service, account)
+        }
+
+        fn is_sealed(&self, service: &str, account: &str) -> bool {
+            self.is_sealed(service, account)
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "linux-secret-service"
+        }
+    }
+
     const SERVICE: &str = "ouroboros-v2.ada";
     const ACCOUNT: &str = "providers/anthropic";
 

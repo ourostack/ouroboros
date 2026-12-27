@@ -291,13 +291,12 @@ export function resolveVaultUnlockStore(
     return { kind: "windows-dpapi", secure: true, location: localSecretFile("windows-dpapi", slot, deps) }
   }
 
-  if (currentPlatform === "linux") {
-    if (secretServiceAnswers(slot, deps)) {
-      return { kind: "linux-secret-service", secure: true, location: "Secret Service via secret-tool" }
-    }
-    if (canSealHere(deps)) {
-      return { kind: "sealed-file", secure: false, location: localSecretFile("sealed-file", slot, deps) }
-    }
+  if (currentPlatform === "linux" && secretServiceAnswers(slot, deps)) {
+    return { kind: "linux-secret-service", secure: true, location: "Secret Service via secret-tool" }
+  }
+
+  if (currentPlatform === "linux" && canSealHere(deps)) {
+    return { kind: "sealed-file", secure: false, location: localSecretFile("sealed-file", slot, deps) }
   }
 
   throw new Error(missingSecureStoreMessage(canonicalConfig))

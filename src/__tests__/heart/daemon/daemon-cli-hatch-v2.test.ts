@@ -202,6 +202,12 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(fs.existsSync(root)).toBe(true)
   })
 
+  it("hatches on the machine it runs on when no platform is named", async () => {
+    const { done, root } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"], { platform: undefined })
+    await done
+    expect(fs.existsSync(root)).toBe(true)
+  })
+
   it("doesn't ask for a Copilot key that its new vault can give", async () => {
     const secret = path.join(home, "secret")
     fs.writeFileSync(secret, "Correct-horse-9\n")
@@ -301,14 +307,15 @@ describe("hatching with the guide on ouro-v2", () => {
     expect(runSerpentGuide).toHaveBeenCalledWith()
   })
 
-  it("doesn't start the guide on Linux when ouro-v2 can't keep a key", async () => {
+  it.each(["", "sealed-file"])("doesn't start the guide on Linux when ouro-v2 can't keep a key (unlock store '%s')", async (store) => {
+    vi.stubEnv("OURO_VAULT_UNLOCK_STORE", store)
     const runSerpentGuide = guide(true)
     const { done } = run(["hatch"], { platform: "linux", canAskPerson: () => true, runSerpentGuide, captureV2Command: async () => ({ exitCode: 4, stdout: "", stderr: '{"error":{"code":"credential_error","problem":"no keyring"}}' }) })
-    await expect(done).rejects.toMatchObject({ code: "key-not-kept" })
+    await expect(done.finally(() => vi.unstubAllEnvs())).rejects.toMatchObject({ code: "key-not-kept" })
     expect(runSerpentGuide).not.toHaveBeenCalled()
   })
 
-  it("leaves the key question to the guide where the person chose where the vault unlock is kept", async () => {
+  it("leaves the key question to the guide where the person chose a plaintext vault unlock", async () => {
     vi.stubEnv("OURO_VAULT_UNLOCK_STORE", "plaintext-file")
     const runSerpentGuide = guide(false)
     const { done, deps } = run(["hatch"], { platform: "linux", canAskPerson: () => true, runSerpentGuide })

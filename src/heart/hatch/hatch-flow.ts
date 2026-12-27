@@ -16,6 +16,7 @@ import {
   pickRandomSpecialistIdentity,
   syncSpecialistIdentities,
 } from "./hatch-specialist"
+import { makeV2Bundle } from "./v2-bundle"
 
 export interface HatchCredentialsInput {
   setupToken?: string
@@ -254,10 +255,7 @@ export async function runHatchFlow(input: HatchFlowInput, deps: HatchFlowDeps = 
   writeRecordScaffold(bundleRoot)
   writeFriendImprint(bundleRoot, input.humanName, now)
   writeHeartbeatHabit(bundleRoot, now)
-  if (onV2) {
-    const { makeV2Bundle } = await import("./v2-bundle")
-    makeV2Bundle(bundleRoot)
-  }
+  if (onV2) makeV2Bundle(bundleRoot)
   setHatchlingEnabled(bundleRoot, true)
 
   emitNervesEvent({
