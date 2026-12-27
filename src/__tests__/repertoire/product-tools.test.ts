@@ -86,6 +86,29 @@ describe("a product's tools", () => {
     expect(offered("reader")).toEqual(["query_active_work", "shell"])
   })
 
+  it("reach a guest only when the profile for guests lists them, in the menu and when called by name", async () => {
+    const listed = probe("house_status"), kept = probe("house_ledger")
+    loadProduct(PATH, () => ({ product: { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"] as [string],
+      relationships: { owner: "boss", household: "guest", event: "alarm", agentPeer: "colleague" },
+      tools: { definitions: [listed.definition, kept.definition], select: () => [listed.definition, kept.definition] } } }))
+    const turn = (trustLevel: string, profileId: string, advertisedToolNames = ["house_status"]) => ({
+      signin: async () => undefined, agentName: "helper", agentRoot: "/bundles/helper.ouro", context: { friend: { id: "maya", name: "Maya", trustLevel }, channel: getChannelCapabilities("telegram") },
+      relationshipAuthorization: { profileId, authorizedContextScopes: [], advertisedToolNames, authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "r", profileVersion: 1 })) },
+    }) as unknown as ToolContext
+    const offered = (ctx: ToolContext) => names(select("telegram", ctx)).filter((name) => name.startsWith("house_"))
+    expect(offered(turn("friend", "guest"))).toEqual(["house_status"])
+    expect(offered(turn("family", "guest", ["house_status", "house_ledger"]))).toEqual(["house_status", "house_ledger"])
+    // A profile the product gives no role is not a grant.
+    expect(offered(turn("friend", "reader"))).toEqual([])
+    expect(offered(turn("family", "reader"))).toEqual(["house_status"])
+
+    const ctx = turn("friend", "guest")
+    ctx.toolSelection = select("telegram", ctx)
+    expect(await executeTool("house_ledger", { value: "x" }, ctx)).toMatchObject({ kind: "rejected_before_handler" })
+    expect(kept.handler).not.toHaveBeenCalled()
+    expect(await executeTool("house_status", { value: "x" }, ctx)).toMatchObject({ text: "house_status ran" })
+  })
+
   it("re-select a relationship turn's tools at dispatch for a relationship-scoped product", async () => {
     useProduct({ definitions: [], relationshipScoped: true })
     const authorizeTool = vi.fn(async () => ({ allowed: true as const, receiptId: "r", profileVersion: 1 }))

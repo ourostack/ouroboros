@@ -50,6 +50,10 @@ describe("commitmentsSection", () => {
     expect(result).toBe("")
   })
 
+  it("returns empty string when the frame has no inner job", () => {
+    expect(commitmentsSection({ activeWorkFrame: makeFrame({ inner: undefined as never }) })).toBe("")
+  })
+
   it("returns empty string when committedTo is empty", () => {
     const result = commitmentsSection({ activeWorkFrame: makeFrame() })
     expect(result).toBe("")

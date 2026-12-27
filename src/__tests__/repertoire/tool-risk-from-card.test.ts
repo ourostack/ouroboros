@@ -13,6 +13,14 @@ const card = (name: string, effect: ToolDoorCard["effect"]): ToolDoorCard => ({ 
 const definition = (name: string, ax?: ToolDoorCard): ToolDefinition => ({ tool: schema(name), handler: () => "", ...(ax ? { ax } : {}) })
 
 describe("risk without a riskProfile", () => {
+  it("judges a shell command that changes files or packages as high risk, and a read as low", () => {
+    const shell = definition("shell")
+    for (const command of ["touch notes.txt", "npm install left-pad", "git commit -m x", "echo hi > notes.txt"]) {
+      expect(riskProfileForTool(shell, "shell", { command }), command).toMatchObject({ risk: "high", mutates: "external_side_effect", reason: expect.stringContaining("appears to mutate files") })
+    }
+    expect(riskProfileForTool(shell, "shell", { command: "ls -la" })).toEqual({ mutates: "none", risk: "low" })
+  })
+
   it("takes a read card at its word", () => {
     expect(riskProfileForTool(definition("peek", card("peek", "read")), "peek", {})).toEqual({ mutates: "none", risk: "low" })
   })
