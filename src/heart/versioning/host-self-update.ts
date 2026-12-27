@@ -111,8 +111,8 @@ export function ownMemoryStat(readFile: (file: string) => string): string | null
  */
 export function updaterPassArgs(selected: { entry: string; version: string | null; recorded: string | null; launcher: string }, exists: (file: string) => boolean): string[] {
   const settled = selected.version !== null && (selected.recorded === null || selected.recorded === selected.version)
-  const start = settled && exists(selected.entry) ? ["--max-semi-space-size=1", "--optimize-for-size", selected.entry] : [selected.launcher]
-  return [...start, "self-update", "--unattended"]
+  const start = settled && exists(selected.entry) ? selected.entry : selected.launcher
+  return [start, "self-update", "--unattended"]
 }
 
 /**
