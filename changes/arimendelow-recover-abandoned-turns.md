@@ -1,0 +1,1 @@
+A chat that loses its model reader or gets stuck in a tool now picks up from the last saved step with the messages you sent while you waited. Quiet commands, active helpers, open model requests and declared waits can keep going.

@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+mod chat;
+pub use chat::Activity;
+
 /// The longest one foreground shell command may run. A turn may make no progress for that long and
 /// still be working, so `scheduler.detachedTurnIdleMinutes` starts above it.
 pub const MAX_SHELL_TIMEOUT_MS: u64 = 600_000;
@@ -231,6 +234,7 @@ impl std::fmt::Debug for ApprovalStop {
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
+    chat: Option<Arc<chat::Watch>>,
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
     beats: AtomicU64,
@@ -355,8 +359,13 @@ impl CancelToken {
     /// steering queue, while allowing local cancellation (such as ownership-fence loss)
     /// without cancelling `self`.
     pub fn child(&self) -> Self {
+        self.child_with(self.0.chat.clone())
+    }
+
+    fn child_with(&self, chat: Option<Arc<chat::Watch>>) -> Self {
         Self(
             Arc::new(TurnSignals {
+                chat,
                 parent: Some(Arc::clone(&self.0)),
                 ..TurnSignals::default()
             }),
@@ -387,6 +396,9 @@ impl CancelToken {
     /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
     /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
     pub fn beat(&self) {
+        if let Some(chat) = &self.0.chat {
+            chat.beat();
+        }
         self.0.root().beat();
     }
 
@@ -403,14 +415,22 @@ impl CancelToken {
     pub fn within(&self, limit: Duration) -> Within {
         let root = self.0.root();
         let call = root.beat();
+        let active = self.activity(Some((call, limit)));
         lock_limits(root).push((call, limit));
-        Within(self.clone(), call)
+        Within {
+            token: self.clone(),
+            call,
+            _active: active,
+        }
     }
 
     /// Says that the turn waits for something outside it, until the returned value is dropped.
     pub fn waiting(&self) -> Waits {
         self.0.root().waiting.fetch_add(1, Ordering::SeqCst);
-        Waits(self.clone())
+        Waits {
+            token: self.clone(),
+            _active: self.activity(None),
+        }
     }
 
     /// Whether the turn only waits, so nothing should show it as being at work.
@@ -648,20 +668,27 @@ pub struct Progress {
 
 /// A tool call that keeps to a limit ([`CancelToken::within`]).
 #[must_use]
-pub struct Within(CancelToken, u64);
+pub struct Within {
+    token: CancelToken,
+    call: u64,
+    _active: Activity,
+}
 
 impl Drop for Within {
     fn drop(&mut self) {
-        lock_limits(self.0.0.root()).retain(|(call, _)| *call != self.1);
+        lock_limits(self.token.0.root()).retain(|(call, _)| *call != self.call);
     }
 }
 
 /// A turn's wait for something outside it ([`CancelToken::waiting`]).
-pub struct Waits(CancelToken);
+pub struct Waits {
+    token: CancelToken,
+    _active: Activity,
+}
 
 impl Drop for Waits {
     fn drop(&mut self) {
-        self.0.0.root().waiting.fetch_sub(1, Ordering::SeqCst);
+        self.token.0.root().waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

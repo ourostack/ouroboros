@@ -115,6 +115,7 @@ pub(crate) fn run(
     let body = build_body_with_limit(request, effort, max_output_tokens_limit)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
+    let _open = cancel.model_open();
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
     Ok(DecodedStream::boxed(
         resp.body,

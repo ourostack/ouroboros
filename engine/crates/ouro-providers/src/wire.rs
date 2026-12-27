@@ -815,6 +815,7 @@ impl<D: Decoder + 'static> Iterator for DecodedStream<D> {
                 self.finished = true;
                 return Some(Err(ModelError::Cancelled));
             }
+            let _open = self.cancel.model_open();
             match self.reader.read(&mut buf) {
                 Ok(0) => self.eof(),
                 Ok(n) => {

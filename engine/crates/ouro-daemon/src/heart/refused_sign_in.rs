@@ -39,6 +39,8 @@ pub(crate) struct SignIns {
 pub(crate) struct Waiter {
     pub(crate) arc: ArcStore,
     pub(crate) key: String,
+    /// The same executor the turn borrowed, when it can be moved to a chat reader.
+    pub(crate) owned_model: Option<Arc<dyn ModelExecutor>>,
     /// Set for a scheduled run, which another copy of the agent may take over meanwhile.
     pub(crate) copies: Option<Arc<Copies>>,
     pub(crate) began_ms: u64,
@@ -191,12 +193,16 @@ where
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
+        let primary = || match self.waiter.as_ref().and_then(|w| w.owned_model.as_ref()) {
+            Some(model) => cancel.complete_model(model, request),
+            None => self.model.complete(request, cancel),
+        };
         let Some(sign_ins) = &self.sign_ins else {
-            return self.model.complete(request, cancel);
+            return primary();
         };
         let ask = || {
             let Some((model, name)) = self.moved() else {
-                return self.model.complete(request, cancel);
+                return primary();
             };
             if let Some(NotYet { provider, why }) = model.not_yet() {
                 let provider = Some(provider);
@@ -206,7 +212,7 @@ where
             if request.model == self.named {
                 request.model = name;
             }
-            model.complete(&request, cancel)
+            cancel.complete_model(&model, &request)
         };
         let tell = |event, level, why: &str| {
             let now = sign_ins.clock.now_ms();

@@ -111,6 +111,11 @@ fn reply_from_report(report: crate::TurnReport, to: Option<&ReplyTo>) -> TurnRep
             already_sent: wrote_to(&report, to),
         },
         "cancelled" => TurnReply::Silent,
+        "stalled" => TurnReply::Failed {
+            retryable: true,
+            outage: false,
+            detail: report.text,
+        },
         other => TurnReply::Failed {
             retryable: false,
             outage: false,

@@ -867,6 +867,33 @@ impl ArcStore {
         })
     }
 
+    /// Restart in place, without making the message available to a reconnect between attempts.
+    /// At the bound the caller still owns the turn and can answer it on a clean context.
+    pub fn retry_stalled_turn(
+        &self,
+        key: &str,
+        attempt: u32,
+        max_attempts: u32,
+        now_ms: u64,
+    ) -> Result<Option<u32>> {
+        self.transaction(|tx| {
+            let Some(turn) = load_turn(tx, key)?
+                .filter(|t| t.status == TurnStatus::Running && t.attempts == attempt)
+            else {
+                return Err(ArcError::Invalid {
+                    what: "stalled turn",
+                    detail: "the stalled attempt no longer owns the turn".into(),
+                });
+            };
+            if turn.fruitless >= max_attempts {
+                return Ok(None);
+            }
+            let next = attempt + 1;
+            set_turn(tx, key, TurnStatus::Running, next, Some(now_ms), None)?;
+            Ok(Some(next))
+        })
+    }
+
     /// Has the pending turn `reader` read the pending messages `behind` it as well, oldest first.
     /// In one step their words move into its journal entry and they are over, each recorded as
     /// joined to it, so its end is theirs whatever happens next. Stops at one that was taken up or
@@ -1984,6 +2011,35 @@ fn set_turn(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_current_attempt_can_resume_and_a_saved_step_renews_its_chances() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        store
+            .record_inbound(
+                &InboundEvent {
+                    transport: "test",
+                    idempotency_key: "chat",
+                    payload: &json!({}),
+                },
+                0,
+            )
+            .unwrap();
+        store.begin_turn("chat", 2, 1).unwrap();
+        let retry = |attempt| store.retry_stalled_turn("chat", attempt, 2, 2);
+        assert_eq!(retry(1).unwrap(), Some(2));
+        assert!(retry(1).is_err());
+        assert_eq!(retry(2).unwrap(), None);
+        store.note_turn_step("chat").unwrap();
+        assert_eq!(retry(2).unwrap(), Some(3));
+        store.complete_turn("chat").unwrap();
+        assert!(retry(3).is_err());
+        assert_eq!(
+            store.turn_attempt("chat").unwrap().unwrap().status,
+            TurnStatus::Completed
+        );
+    }
 
     #[test]
     fn a_group_read_sees_only_committed_members_while_settlement_sees_its_own_writes() {

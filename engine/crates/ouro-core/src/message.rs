@@ -730,6 +730,13 @@ impl Message {
     pub fn has_tool_use(&self) -> bool {
         !self.tool_uses().is_empty()
     }
+
+    /// Execution and saved results put `rest` last, even if the model asked for it first.
+    pub fn calls_in_order(&self) -> Vec<(&str, &str, &Value)> {
+        let mut calls = self.tool_uses();
+        calls.sort_by_key(|(_, name, _)| *name == "rest");
+        calls
+    }
 }
 
 /// Deterministic tool ordering for stable Breakpoint-2 prompt caching: eager tools first,

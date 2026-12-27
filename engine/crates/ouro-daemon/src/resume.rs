@@ -21,6 +21,7 @@ const OUTCOME_UNKNOWN: &str = "interrupted: this call was running when the turn 
      it again.";
 
 const MARK: &str = "turn:";
+pub(crate) const STALLED_BATCH: &str = "interrupted:tool-results";
 const NOTE_MARK: &str = "note:";
 pub(crate) const REFUSED: &str = "model refused the turn";
 
@@ -66,6 +67,67 @@ pub(crate) fn hide_refused(store: &ArcStore, history: &mut [Message]) -> ouro_ar
 
 pub(crate) fn turn_key(message: &Message) -> Option<&str> {
     message.id.as_deref()?.strip_prefix(MARK)
+}
+
+/// Only pair calls with results in the same turn and step. Providers reuse call ids.
+pub(crate) fn changed_files(history: &[Message], key: &str) -> Vec<String> {
+    let mut own = false;
+    let mut calls = Vec::new();
+    let mut files = std::collections::BTreeSet::new();
+    for message in history {
+        if let Some(k) = turn_key(message) {
+            own = k == key;
+            calls.clear();
+        }
+        if !own || message.proactive_outbound || message.removed.is_some() {
+            continue;
+        }
+        if message.role == Role::Assistant {
+            calls = message.calls_in_order();
+            continue;
+        }
+        for block in &message.content {
+            let ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } = block
+            else {
+                continue;
+            };
+            let Some(at) = calls
+                .iter()
+                .position(|(id, ..)| *id == tool_use_id.as_str())
+            else {
+                continue;
+            };
+            let (_, name, input) = calls.remove(at);
+            if *is_error {
+                continue;
+            }
+            match name {
+                "edit_file" | "write_file" | "append_file" => {
+                    if let Some(path) = input["path"].as_str() {
+                        files.insert(path.to_string());
+                    }
+                }
+                "apply_patch" => {
+                    // The patch tool's receipt lists the files it actually touched.
+                    for line in content.lines().skip(1) {
+                        if let Some(path) = ["  A ", "  M ", "  D ", "  R "]
+                            .iter()
+                            .find_map(|p| line.strip_prefix(*p))
+                        {
+                            files.insert(path.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    files.into_iter().collect()
 }
 
 /// The pending file can be gone by the next attempt. Recover only the IDs
@@ -136,6 +198,30 @@ pub(crate) fn span(history: &[Message], key: &str) -> Option<(usize, usize, usiz
     Some((start, latest, later.map_or(history.len(), |n| latest + n)))
 }
 
+/// A crash leaves the calls alone. A stall can also leave results from the same batch.
+fn interrupted_step(
+    history: &[Message],
+    latest: usize,
+    end: usize,
+) -> Option<(usize, Option<usize>)> {
+    let mut steps = history
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(latest + 1)
+        .rev()
+        .filter(|(_, m)| !m.proactive_outbound);
+    let (last, message) = steps.next()?;
+    if message.has_tool_use() {
+        return Some((last, None));
+    }
+    if message.role != Role::User || message.id.as_deref() != Some(STALLED_BATCH) {
+        return None;
+    }
+    let (at, calls) = steps.next()?;
+    calls.has_tool_use().then_some((at, Some(last)))
+}
+
 /// Only the interrupted step's own send can keep this turn waiting. A previous
 /// turn with the same call id or a different session must not delay it.
 pub(crate) fn interrupted_sends(
@@ -149,13 +235,10 @@ pub(crate) fn interrupted_sends(
     let Some((_, latest, end)) = span(history, key) else {
         return Ok(Vec::new());
     };
-    let Some(last) = history[latest + 1..end]
-        .iter()
-        .rev()
-        .find(|m| !m.proactive_outbound)
-    else {
+    let Some((at, _)) = interrupted_step(history, latest, end) else {
         return Ok(Vec::new());
     };
+    let last = &history[at];
     let Some(step) = last.id.as_deref() else {
         return Ok(Vec::new());
     };
@@ -233,17 +316,25 @@ pub(crate) fn find(
     let Some((start, latest, mut end)) = found else {
         return Ok(Found::Nothing);
     };
-    let last = history[..end].iter().rposition(|m| !m.proactive_outbound);
-    if let Some(at) = last.filter(|at| *at > latest && history[*at].has_tool_use()) {
-        let calls = history[at].tool_uses();
+    if let Some((at, partial)) = interrupted_step(history, latest, end) {
+        let calls = history[at].calls_in_order();
         let waiting = store.list_approvals(None)?.into_iter().find(|cp| {
             cp.session_id == req.session && calls.iter().any(|(id, ..)| *id == cp.tool_call.id)
         });
         if let Some(checkpoint) = waiting {
             return Ok(Found::Approval(Box::new(checkpoint)));
         }
-        let mut results = Vec::new();
-        for (id, name, input) in calls {
+        let mut results = partial
+            .map(|i| history[i].content.clone())
+            .unwrap_or_default();
+        for (index, (id, name, input)) in calls.into_iter().enumerate() {
+            // Never replace another call's result, even in an incomplete older checkpoint.
+            if results.get(index).is_some_and(|block| {
+                !matches!(block,
+                ContentBlock::ToolResult { tool_use_id, is_error: true, .. } if tool_use_id == id)
+            }) {
+                continue;
+            }
             let receipt = match name {
                 "send_message" => tools::sent_receipt(
                     store,
@@ -260,6 +351,12 @@ pub(crate) fn find(
                     .and_then(|r| r["result"].as_str().map(str::to_string)),
                 _ => None,
             };
+            if let Some(saved) = results.get_mut(index) {
+                if let Some(receipt) = receipt {
+                    *saved = ContentBlock::tool_result(id, receipt, false);
+                }
+                continue;
+            }
             results.push(match receipt {
                 Some(receipt) => ContentBlock::tool_result(id, receipt, false),
                 None => {
@@ -268,8 +365,13 @@ pub(crate) fn find(
                 }
             });
         }
-        history.insert(at + 1, Message::user(results));
-        end += 1;
+        if let Some(i) = partial {
+            history[i].content = results;
+            history[i].id = None;
+        } else {
+            history.insert(at + 1, Message::user(results));
+            end += 1;
+        }
     }
     if let Some(reply) = ouro_core::turn::finished_reply(&history[start + 1..end]) {
         return Ok(Found::Reply(reply));
@@ -316,6 +418,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ArcStore::open_bundle(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn only_confirmed_file_changes_from_the_resuming_turn_are_reported() {
+        let result =
+            |text, failed| Message::user(vec![ContentBlock::tool_result("a", text, failed)]);
+        let history = [
+            opening("edit", "k"),
+            Message::assistant(vec![
+                ContentBlock::tool_use("a", "edit_file", json!({"path":"failed"})),
+                ContentBlock::tool_use("a", "edit_file", json!({"path":"second"})),
+            ]),
+            Message::user(vec![
+                ContentBlock::tool_result("a", "not found", true),
+                ContentBlock::tool_result("a", "edited", false),
+            ]),
+            call("a", "append_file", json!({"path":"notes"})),
+            result("appended", false),
+            opening("another", "other"),
+            call("a", "write_file", json!({"path":"unrelated"})),
+            result("written", false),
+            opening("continue", "k"),
+            call("a", "apply_patch", json!({})),
+            result(
+                "applied 2 hunk(s) across 2 file(s)\n  M notes\n  A added",
+                false,
+            ),
+            call("a", "edit_file", json!({"path":"unknown"})),
+        ];
+        assert_eq!(changed_files(&history, "k"), ["added", "notes", "second"]);
     }
 
     #[test]
@@ -420,6 +552,24 @@ mod tests {
                 2,
             )
             .unwrap();
+        // Execution moved rest behind the send and the interrupted call. The send's
+        // receipt must not replace the result of either other call.
+        let results = vec![
+            ContentBlock::tool_result("call_0", "sent", false),
+            ContentBlock::tool_result("work", "outcome unknown", true),
+            ContentBlock::tool_result("end", "skipped", true),
+        ];
+        let mut batch = vec![
+            opening("book it", "k"),
+            Message::assistant(vec![
+                ContentBlock::tool_use("end", "rest", json!({})),
+                ContentBlock::tool_use("call_0", "send_message", send.clone()),
+                ContentBlock::tool_use("work", "work", json!({})),
+            ]),
+            Message::user(results.clone()).with_id(STALLED_BATCH),
+        ];
+        assert!(matches!(found(&store, &mut batch), Found::Steps { .. }));
+        assert_eq!(batch[2].content, results);
         // The same fallback call id with other words, or in a call that isn't valid, is not it.
         for (input, sent) in [(send, true), (reply, false), (json!({}), false)] {
             let mut history = vec![
@@ -441,6 +591,27 @@ mod tests {
             assert_eq!(result.contains(OUTCOME_UNKNOWN), !sent, "{result}");
         }
         assert!(delivered(&[], "k").is_empty());
+    }
+
+    #[test]
+    fn an_edit_and_a_skipped_rest_with_the_same_id_still_need_a_reply() {
+        let (_dir, store) = store();
+        let mut history = vec![
+            opening("edit it", "k"),
+            Message::assistant(vec![
+                ContentBlock::tool_use("a", "rest", json!({})),
+                ContentBlock::tool_use("a", "edit_file", json!({"path":"changed"})),
+                ContentBlock::tool_use("b", "work", json!({})),
+            ]),
+            Message::user(vec![
+                ContentBlock::tool_result("a", "saved", false),
+                ContentBlock::tool_result("b", "interrupted", true),
+                ContentBlock::tool_result("a", "skipped", true),
+            ])
+            .with_id(STALLED_BATCH),
+        ];
+        assert!(matches!(found(&store, &mut history), Found::Steps { .. }));
+        assert_eq!(changed_files(&history, "k"), ["changed"]);
     }
 
     #[test]

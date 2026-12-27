@@ -2882,12 +2882,12 @@ impl Host {
         let cancel = CancelToken::new();
         self.open_mailbox(ck, session_id, &cancel);
         self.typing(ctx.link, &job.params, TypingState::Start);
-        let req = TurnRequest {
+        let mut req = TurnRequest {
             session_id: session_id.to_string(),
             text,
             sender: ctx.sender.clone(),
             attempt: ctx.attempt,
-            cancel: cancel.clone(),
+            cancel: cancel.chat_attempt(self.inner.clock.clone()),
             media,
             group: self.group_of(job),
             reply_to: self.reply_to(job, session_id),
@@ -2895,25 +2895,100 @@ impl Host {
             inbound_key: Some(job.key.clone()),
         };
         let mut stream = StreamState::default();
+        let mut clean_restart = false;
         // Keeps the typing indicator up for the whole turn: senses drop it a while after its last
         // start, and a turn of many tool calls can run far longer than that.
         let link = ctx.link;
-        let reply = self.renewing(
-            self.typing_renewal(),
-            || {
-                if !cancel.waits() {
-                    self.typing(link, &job.params, TypingState::Start);
-                }
-            },
-            || {
-                self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
-                    // Once a barge-in cancels the turn, nothing more of it is shown.
-                    if !cancel.is_cancelled() {
-                        self.on_delta(ctx, &mut stream, d);
+        let reply = loop {
+            if cancel.is_cancelled() {
+                break TurnReply::Silent;
+            }
+            let reply = self.renewing(
+                self.typing_renewal(),
+                || {
+                    if !cancel.waits() {
+                        self.typing(link, &job.params, TypingState::Start);
                     }
-                })
-            },
-        );
+                },
+                || {
+                    self.inner.runner.run_inbound(&req, &job.key, &mut |d| {
+                        if !req.cancel.is_cancelled() {
+                            self.on_delta(ctx, &mut stream, d);
+                        }
+                    })
+                },
+            );
+            let Some(what) = req.cancel.stalled().filter(|_| !cancel.is_cancelled()) else {
+                if req.cancel.is_cancelled() {
+                    cancel.cancel();
+                }
+                break reply;
+            };
+            self.emit(
+                "turn_stalled",
+                Level::Warn,
+                &[("attempt", json!(ctx.attempt)), ("step", json!(what))],
+            );
+            self.note_writing(job, false, false);
+            // A StreamFinal also finishes the active client turn. Replace the partial
+            // words on its existing stream, even when the next start needs a clean prompt.
+            stream.buffer.clear();
+            if ctx.recovering {
+                break reply;
+            }
+            // Keep the mailbox open. Read messages are in the checkpoint; unread ones must
+            // reach the next step before any later message can start a turn of its own.
+            let max = self.inner.config.max_turn_attempts;
+            match self
+                .inner
+                .store
+                .retry_stalled_turn(&job.key, ctx.attempt, max, self.now())
+            {
+                Ok(Some(next)) => {
+                    ctx.attempt = next;
+                    req.attempt = next;
+                    self.on_conv(ck, |conv| conv.turn.attempt = Some(next));
+                }
+                Ok(None) => {
+                    let detail = format!(
+                        "The {what} stalled repeatedly. Check what finished before repeating any action."
+                    );
+                    if let Err(error) = self.inner.store.note_turn_error(&job.key, &detail) {
+                        self.alert("stalled_turn_retry_failed", &job.key, &error.to_string());
+                        break TurnReply::Deferred;
+                    }
+                    ctx.wrote |= self.wrote_here(ctx);
+                    self.note_failed_here(&job.key);
+                    req.text = self.recovery_prompt(ctx, &detail, self.failure_streak(&job.params));
+                    // The opening burst is already in the question. Follow-ups read later
+                    // are in the history we're leaving out; unread ones stay on the mailbox.
+                    self.on_conv(ck, |conv| {
+                        for read in conv
+                            .turn
+                            .read()
+                            .filter(|j| j.burst.as_ref() != Some(&job.key))
+                        {
+                            if let Some(said) = read.said() {
+                                req.text.push_str("\nFollow-up from the same person:\n");
+                                for line in said.text.lines() {
+                                    req.text.push_str(&format!("> {line}\n"));
+                                }
+                                req.media.extend(read.read().filter_map(|file| {
+                                    file.picture.as_ref().map(|(staged, _)| staged.clone())
+                                }));
+                            }
+                        }
+                    });
+                    req.clean_context = true;
+                    clean_restart = true;
+                }
+                Err(error) => {
+                    self.alert("stalled_turn_retry_failed", &job.key, &error.to_string());
+                    break TurnReply::Deferred;
+                }
+            }
+            req.cancel = cancel.chat_attempt(self.inner.clock.clone());
+        };
         self.close_mailbox(ck, &reply, &cancel, None);
         self.note_writing(job, false, false);
         self.typing(ctx.link, &job.params, TypingState::Stop);
@@ -2926,7 +3001,11 @@ impl Host {
         } else {
             reply
         };
-        self.finish_reply(ctx, ck, reply, Some(stream))
+        let finished = self.finish_reply(ctx, ck, reply, Some(stream));
+        if clean_restart {
+            self.settle_recovery(ctx, finished);
+        }
+        finished
     }
 
     fn typing_renewal(&self) -> Duration {
@@ -3339,6 +3418,14 @@ impl Host {
     fn recover(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) {
         let p = &ctx.job.params;
         let ck = conv_key(&p.transport, &p.conversation_id);
+        let brief = self.recovery_prompt(ctx, detail, streak);
+        let session_id = ctx.session_id.clone();
+        let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
+        self.settle_recovery(ctx, finished);
+    }
+
+    fn recovery_prompt(&self, ctx: &mut Ctx<'_>, detail: &str, streak: u32) -> String {
+        let p = &ctx.job.params;
         let recent = self.recent_sends(LANDED, &p.transport, &p.conversation_id, 0, RECENT_SENDS);
         let (asked, earlier, check_first) = self.recovery_owed(ctx);
         let earlier = (!earlier.is_empty()).then(|| self.quote_owed(&earlier));
@@ -3362,8 +3449,10 @@ impl Host {
             &[("key", json!(ctx.job.key)), ("attempt", json!(ctx.attempt))],
         );
         ctx.recovering = true;
-        let session_id = ctx.session_id.clone();
-        let finished = self.run_model(ctx, &ck, &session_id, brief, Vec::new());
+        brief
+    }
+
+    fn settle_recovery(&self, ctx: &Ctx<'_>, finished: bool) {
         let answered = !ctx.recovery_failed
             && ctx.sent > 0
             && !self.in_doubt(&answer_key(&ctx.job.key, ctx.sent));

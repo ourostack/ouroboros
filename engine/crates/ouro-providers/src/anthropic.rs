@@ -142,6 +142,7 @@ fn attempt(
         add_beta(&mut h, EFFORT_BETA);
     }
     h.push(("accept".into(), "text/event-stream".into()));
+    let _open = cancel.model_open();
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
     Ok(DecodedStream::boxed(
         resp.body,

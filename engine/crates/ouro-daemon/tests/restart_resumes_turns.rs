@@ -23,14 +23,15 @@ use ouro_sense_host::identity::BoundSender;
 use ouro_sense_host::runner::{Beside, ReplyTo, TurnRequest as SenseTurnRequest, TurnRunner};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
-    SenseHandler,
+    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundKind, OutboundParams, RpcError,
+    SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -333,7 +334,11 @@ const MIN: u64 = 60_000;
 const CHAT: &str = "imessage:imessage:m1";
 
 /// Takes what the agent sends, except [`LOST`], at the clock's time.
-struct Outbox(Mutex<Vec<String>>, Arc<ManualClock>);
+struct Outbox(
+    Mutex<Vec<String>>,
+    Arc<ManualClock>,
+    Mutex<Vec<OutboundParams>>,
+);
 
 /// What a chat never confirms.
 const LOST: &str = "never confirmed";
@@ -344,7 +349,10 @@ impl SenseHandler for Outbox {
             return Err(RpcError::new(-1, "no answer"));
         }
         let mut went = self.0.lock().unwrap();
-        went.push(sent.text);
+        if matches!(sent.kind, OutboundKind::Message | OutboundKind::StreamFinal) {
+            went.push(sent.text.clone());
+        }
+        self.2.lock().unwrap().push(sent);
         Ok(DeliveryReceipt {
             external_message_id: format!("sent-{}", went.len()),
             delivered_at: self.1.now_ms(),
@@ -377,9 +385,26 @@ fn connected(
     Arc<Outbox>,
     Arc<ManualClock>,
 ) {
-    let clock = Arc::new(ManualClock::new(now));
     let tool = NoteTool(root.join("notes.txt"), stuck);
     let daemon = Daemon::open(root).unwrap().with_extra_tools(Arc::new(tool));
+    connect_chat(root, daemon, model, now, false, Arc::default())
+}
+
+fn connect_chat(
+    root: &Path,
+    daemon: Daemon,
+    model: Arc<dyn ModelExecutor>,
+    now: u64,
+    streaming_edits: bool,
+    telemetry: Arc<MemorySink>,
+) -> (
+    Arc<Daemon>,
+    Host,
+    SenseClient,
+    Arc<Outbox>,
+    Arc<ManualClock>,
+) {
+    let clock = Arc::new(ManualClock::new(now));
     let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
     let mut config = host_config_from_daemon(&daemon, vec![]);
     config.typing_renew_ms = 20;
@@ -393,12 +418,16 @@ fn connected(
             LaneName::Outward,
         )),
         clock: daemon.clock(),
-        telemetry: Arc::new(MemorySink::default()),
+        telemetry,
     });
     daemon.attach_sense_host(host.clone());
     let (_, token) = ensure_sense_token(root, "imessage").unwrap();
     let (outbox, serving) = (
-        Arc::new(Outbox(Mutex::default(), Arc::clone(&clock))),
+        Arc::new(Outbox(
+            Mutex::default(),
+            Arc::clone(&clock),
+            Mutex::default(),
+        )),
         host.clone(),
     );
     let connector = move || -> std::io::Result<Connection> {
@@ -408,7 +437,14 @@ fn connected(
         Ok(sense)
     };
     let sense = SenseClient::start(
-        ClientConfig::new("imessage", &token, Capabilities::default()),
+        ClientConfig::new(
+            "imessage",
+            &token,
+            Capabilities {
+                streaming_edits,
+                ..Capabilities::default()
+            },
+        ),
         Arc::new(connector),
         Arc::clone(&outbox) as Arc<dyn SenseHandler>,
         Arc::new(NullSink),
@@ -439,6 +475,505 @@ fn chat_bundle(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(root.join("friends")).unwrap();
     std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
     root
+}
+
+/// The test releases each blocked call itself, even after the chat has moved on.
+struct Held {
+    token: CancelToken,
+    release: Sender<()>,
+    returned: Receiver<()>,
+}
+
+impl Held {
+    fn finish(self) {
+        self.release.send(()).unwrap();
+        assert_eq!(
+            self.returned.recv_timeout(PATIENCE),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+}
+
+fn hold(tx: &Sender<Held>, token: &CancelToken) {
+    // The worker drops this sender on thread exit, after returning its late result.
+    std::thread_local! {
+        static ON_EXIT: std::cell::RefCell<Option<Sender<()>>> = const { std::cell::RefCell::new(None) };
+    }
+    let (release, wait) = channel();
+    let (finished, returned) = channel();
+    ON_EXIT.set(Some(finished));
+    tx.send(Held {
+        token: token.clone(),
+        release,
+        returned,
+    })
+    .unwrap();
+    // Deliberately ignores cancellation.
+    let _ = wait.recv_timeout(PATIENCE);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pause {
+    AfterEdit,
+    SameBatch,
+    BeforeText,
+    UsageOnly,
+    Repeated,
+    Thinking,
+    OpenStream,
+    Command,
+    Expired,
+    Elsewhere,
+    Tool,
+}
+
+struct ChatFixture {
+    pause: Pause,
+    held: Sender<Held>,
+    requests: Mutex<Vec<Vec<Message>>>,
+    edits: AtomicUsize,
+}
+
+/// An open provider response with no bytes before or after the first text event.
+struct QuietResponse {
+    held: Sender<Held>,
+    token: CancelToken,
+    before_text: bool,
+    sent: bool,
+}
+
+impl Read for QuietResponse {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.before_text != self.sent {
+            hold(&self.held, &self.token);
+        }
+        let chunk = if self.sent {
+            "data: [DONE]\n\n".to_owned()
+        } else {
+            self.sent = true;
+            let event = json!({"choices":[{"delta":{"content": REPLY}, "finish_reason":"stop"}]});
+            format!("data: {event}\n\n")
+        };
+        chunk.as_bytes().read(buf)
+    }
+}
+
+impl ModelExecutor for ChatFixture {
+    fn complete(&self, req: &ModelRequest, token: &CancelToken) -> Result<ModelStream, ModelError> {
+        let n = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(req.messages.clone());
+            requests.len()
+        };
+        let tool = match self.pause {
+            Pause::AfterEdit | Pause::SameBatch if n == 1 => {
+                Some(("edit_file", json!({"path": "chores.txt"})))
+            }
+            Pause::Tool | Pause::Command | Pause::Expired | Pause::Elsewhere if n == 1 => {
+                Some(("work", json!({})))
+            }
+            _ => None,
+        };
+        if let Some((name, input)) = tool {
+            let mut events = vec![Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "c", name, input,
+            )))];
+            if self.pause == Pause::SameBatch {
+                events.push(Ok(ModelEvent::Block(ContentBlock::tool_use(
+                    "d",
+                    "work",
+                    json!({}),
+                ))));
+            }
+            events.push(Ok(ModelEvent::Stop(StopReason::ToolUse)));
+            return Ok(Box::new(events.into_iter()));
+        }
+        if matches!(self.pause, Pause::Thinking | Pause::OpenStream) && n == 1 {
+            let reader = QuietResponse {
+                held: self.held.clone(),
+                token: token.clone(),
+                before_text: self.pause == Pause::Thinking,
+                sent: false,
+            };
+            return Ok(ouro_providers::wire::DecodedStream::boxed(
+                Box::new(reader),
+                ouro_providers::chat::ChatDecoder::default(),
+                token.clone(),
+            ));
+        }
+        if (self.pause == Pause::AfterEdit && n == 2)
+            || (self.pause == Pause::Repeated && n <= 3)
+            || (matches!(self.pause, Pause::BeforeText | Pause::UsageOnly) && n == 1)
+        {
+            let (tx, token) = (self.held.clone(), token.clone());
+            let first = match self.pause {
+                Pause::BeforeText => None,
+                Pause::UsageOnly => Some(ModelEvent::Usage(Default::default())),
+                _ => Some(ModelEvent::TextDelta("unfinished".into())),
+            }
+            .into_iter()
+            .map(Ok);
+            return Ok(Box::new(first.chain(std::iter::once_with(move || {
+                // The provider is gone, but a reader between it and the turn never returns.
+                hold(&tx, &token);
+                Ok(ModelEvent::Stop(StopReason::EndTurn))
+            }))));
+        }
+        Ok(Box::new(
+            [
+                Ok(ModelEvent::TextDelta(REPLY.into())),
+                Ok(ModelEvent::Stop(StopReason::EndTurn)),
+            ]
+            .into_iter(),
+        ))
+    }
+}
+
+struct FixtureTools(Arc<ChatFixture>);
+
+impl ToolExecutor for FixtureTools {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        ["edit_file", "work"]
+            .map(|name| {
+                ToolDescriptor::new(name, "Fixture", json!({"type":"object"}))
+                    .with_effect(Effect::Write, false)
+            })
+            .into()
+    }
+
+    fn execute(&self, _: &ToolCall, _: &ToolContext) -> ToolOutcome {
+        panic!("the turn must pass its cancellation token")
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        _: &ToolContext,
+        token: &CancelToken,
+    ) -> ToolOutcome {
+        if call.name == "edit_file" {
+            self.0.edits.fetch_add(1, Ordering::SeqCst);
+            return ToolOutcome::ok("edit saved");
+        }
+        let _command = matches!(self.0.pause, Pause::Command | Pause::Expired)
+            .then(|| token.within(Duration::from_secs(600)));
+        let _wait = (self.0.pause == Pause::Elsewhere).then(|| token.waiting());
+        hold(&self.0.held, token);
+        ToolOutcome::ok("late result")
+    }
+}
+
+fn paused_chat(
+    pause: Pause,
+    check: impl FnOnce(&Host, &SenseClient, &ManualClock, &Receiver<Held>, &ChatFixture, &ArcStore),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let (held, rx) = channel();
+    let fixture = Arc::new(ChatFixture {
+        pause,
+        held,
+        requests: Mutex::default(),
+        edits: AtomicUsize::new(0),
+    });
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_tools(Box::new(FixtureTools(fixture.clone())));
+    let store = daemon.arc_store().unwrap();
+    if pause == Pause::Repeated {
+        save(
+            &store,
+            "imessage:sam",
+            &[
+                Message::user_text("previous question"),
+                Message::assistant_text("previous answer"),
+            ],
+        );
+    }
+    let telemetry = Arc::new(MemorySink::default());
+    let streaming = matches!(pause, Pause::Repeated | Pause::AfterEdit);
+    // Both wrappers can read the first event before returning a stream to the daemon.
+    let entry =
+        ouro_providers::FailoverEntry::new("outward", "synthetic", "synthetic-1", fixture.clone());
+    let clock = Arc::new(ManualClock::new(NOON));
+    let chain = ouro_providers::FailoverChain::new(
+        "outward",
+        vec![entry],
+        telemetry.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+    let model = ouro_providers::RetryingExecutor::new(
+        Arc::new(chain),
+        ouro_providers::RetryPolicy::default(),
+        clock,
+        Arc::new(ouro_core::OsRng),
+        Arc::new(ouro_providers::RecordingSleeper::new()),
+        telemetry.clone(),
+    );
+    let (_daemon, host, sense, outbox, clock) = connect_chat(
+        &root,
+        daemon,
+        Arc::new(model),
+        NOON,
+        streaming,
+        telemetry.clone(),
+    );
+    say(&sense, "m1", "fix the chore list", NOON);
+    check(&host, &sense, &clock, &rx, &fixture, &store);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    let stalls = telemetry
+        .names()
+        .into_iter()
+        .filter(|name| name == "turn_stalled")
+        .count();
+    let expected = match pause {
+        Pause::Repeated => 3,
+        Pause::AfterEdit
+        | Pause::SameBatch
+        | Pause::BeforeText
+        | Pause::UsageOnly
+        | Pause::Expired => 1,
+        Pause::Tool => usize::from(store.turn_attempt(CHAT).unwrap().unwrap().attempts > 1),
+        _ => 0,
+    };
+    assert_eq!(stalls, expected);
+    if streaming {
+        let frames = outbox.2.lock().unwrap();
+        assert_eq!(frames.first().unwrap().kind, OutboundKind::StreamStart);
+        assert_eq!(frames.last().unwrap().kind, OutboundKind::StreamFinal);
+        let id = frames.first().unwrap().stream_id.as_ref().unwrap();
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.stream_id.as_ref() == Some(id))
+        );
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.kind == OutboundKind::StreamFinal)
+                .count(),
+            1
+        );
+    }
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn a_chat_turn_with_nothing_alive_for_three_minutes_goes_on_from_its_last_step() {
+    paused_chat(
+        Pause::AfterEdit,
+        |host, sense, clock, held, fixture, store| {
+            let stuck = held.recv_timeout(PATIENCE).unwrap();
+            say(sense, "m2", READ[0], NOON);
+            say(sense, "m3", READ[1], NOON);
+            clock.advance(3 * MIN - 1);
+            assert!(!host.wait_idle(Duration::from_millis(250)));
+            assert!(!stuck.token.is_cancelled());
+            clock.advance(1);
+            assert!(host.wait_idle(PATIENCE));
+            assert!(stuck.token.is_cancelled());
+            stuck.finish();
+            assert_eq!(store.turn_attempt(CHAT).unwrap().unwrap().attempts, 2);
+            assert_eq!(fixture.edits.load(Ordering::SeqCst), 1);
+            let requests = fixture.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            let last = serde_json::to_string(&requests[2]).unwrap();
+            assert!(
+                last.contains("edit saved") && !last.contains("unfinished"),
+                "{last}"
+            );
+            for (id, words) in ["m2", "m3"].into_iter().zip(READ) {
+                let key = format!("imessage:imessage:{id}");
+                assert_eq!(store.joined_turn(&key).unwrap().as_deref(), Some(CHAT));
+                assert_eq!(
+                    store.turn_attempt(&key).unwrap().unwrap().status,
+                    TurnStatus::Completed
+                );
+                assert_eq!(last.matches(words).count(), 1, "{last}");
+            }
+            assert!(last.find(READ[0]).unwrap() < last.find(READ[1]).unwrap());
+        },
+    );
+}
+
+#[test]
+fn a_reader_lost_before_the_first_words_is_replaced_even_after_usage() {
+    for pause in [Pause::BeforeText, Pause::UsageOnly] {
+        paused_chat(pause, |host, _, clock, held, _, _| {
+            let stuck = held.recv_timeout(PATIENCE).unwrap();
+            clock.advance(3 * MIN);
+            assert!(host.wait_idle(PATIENCE));
+            assert!(stuck.token.is_cancelled());
+            stuck.finish();
+        });
+    }
+}
+
+#[test]
+fn a_stalled_batch_preserves_the_edit_before_the_unfinished_call() {
+    paused_chat(Pause::SameBatch, |host, _, clock, held, fixture, _| {
+        let stuck = held.recv_timeout(PATIENCE).unwrap();
+        clock.advance(3 * MIN);
+        assert!(host.wait_idle(PATIENCE));
+        stuck.finish();
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let resumed = &requests[1];
+        assert!(resumed.last().unwrap().text().contains("chores.txt"));
+        let saved = serde_json::to_string(resumed).unwrap();
+        assert_eq!(saved.matches("edit saved").count(), 1);
+        assert_eq!(saved.matches("may or may not have finished").count(), 1);
+        assert_eq!(fixture.edits.load(Ordering::SeqCst), 1);
+    });
+}
+
+#[test]
+fn the_new_strand_is_told_which_files_the_old_one_had_changed() {
+    paused_chat(Pause::AfterEdit, |host, _, clock, held, fixture, _| {
+        let stuck = held.recv_timeout(PATIENCE).unwrap();
+        clock.advance(3 * MIN);
+        assert!(host.wait_idle(PATIENCE));
+        stuck.finish();
+        let requests = fixture.requests.lock().unwrap();
+        let continuation = requests.last().unwrap().last().unwrap().text();
+        assert!(continuation.contains("chores.txt"), "{continuation}");
+    });
+}
+
+#[test]
+fn the_fourth_start_in_one_place_is_clean_and_is_told_what_failed() {
+    paused_chat(Pause::Repeated, |host, sense, clock, held, fixture, _| {
+        let mut old = Vec::new();
+        for attempt in 1..=3 {
+            old.push(held.recv_timeout(PATIENCE).unwrap());
+            if attempt == 1 {
+                say(sense, "m2", READ[0], NOON);
+                say(sense, "m3", READ[1], NOON);
+            }
+            clock.advance(3 * MIN);
+        }
+        assert!(host.wait_idle(PATIENCE));
+        for stuck in old {
+            assert!(stuck.token.is_cancelled());
+            stuck.finish();
+        }
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[..3]
+                .iter()
+                .all(|r| r.iter().any(|m| m.text() == "previous answer"))
+        );
+        let clean = &requests[3];
+        assert_eq!(clean.len(), 1);
+        let text = clean[0].text();
+        for words in READ {
+            assert_eq!(text.matches(words).count(), 1, "{text}");
+        }
+        assert!(text.find(READ[0]).unwrap() < text.find(READ[1]).unwrap());
+        assert!(
+            text.contains("fix the chore list") && text.contains("model stream"),
+            "{text}"
+        );
+    });
+}
+
+fn stays_alive(pause: Pause) {
+    paused_chat(pause, |host, _, clock, held, _, store| {
+        let live = held.recv_timeout(PATIENCE).unwrap();
+        for minutes in [2, 2, 2, 2, 1] {
+            clock.advance(minutes * MIN);
+            if pause == Pause::Tool {
+                live.token.beat();
+            }
+            assert!(!host.wait_idle(Duration::from_millis(150)));
+            assert!(!live.token.is_cancelled());
+        }
+        live.finish();
+        assert!(host.wait_idle(PATIENCE));
+        assert_eq!(store.turn_attempt(CHAT).unwrap().unwrap().attempts, 1);
+    });
+}
+
+#[test]
+fn a_running_command_is_never_stopped_however_quiet() {
+    stays_alive(Pause::Command);
+}
+
+#[test]
+fn a_call_past_its_own_deadline_gets_three_idle_minutes_before_recovery() {
+    paused_chat(Pause::Expired, |host, _, clock, held, _, _| {
+        let stuck = held.recv_timeout(PATIENCE).unwrap();
+        clock.advance(13 * MIN - 1);
+        assert!(!host.wait_idle(Duration::from_millis(250)));
+        assert!(!stuck.token.is_cancelled());
+        clock.advance(1);
+        assert!(host.wait_idle(PATIENCE));
+        assert!(stuck.token.is_cancelled());
+        stuck.finish();
+    });
+}
+
+#[test]
+fn a_wait_on_another_machine_is_left_alone() {
+    stays_alive(Pause::Elsewhere);
+}
+
+#[test]
+fn a_model_thinking_without_sending_is_left_alone() {
+    stays_alive(Pause::Thinking);
+    stays_alive(Pause::OpenStream);
+}
+
+#[test]
+fn a_helper_that_keeps_moving_is_left_alone() {
+    stays_alive(Pause::Tool);
+}
+
+#[test]
+fn a_tool_that_ignores_cancel_cannot_overwrite_the_recovery() {
+    paused_chat(Pause::Tool, |host, _, clock, held, fixture, store| {
+        let stuck = held.recv_timeout(PATIENCE).unwrap();
+        clock.advance(3 * MIN);
+        assert!(host.wait_idle(PATIENCE));
+        assert!(stuck.token.is_cancelled());
+        let saved = || store.session_history_blob("imessage:sam").unwrap().unwrap();
+        let recovered = saved();
+        assert!(
+            recovered.contains("may or may not have finished"),
+            "{recovered}"
+        );
+        assert!(!recovered.contains("late result"));
+        stuck.finish();
+        assert_eq!(saved(), recovered);
+        assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn talking_over_a_stuck_tool_releases_the_queue_without_restarting_the_cancelled_turn() {
+    paused_chat(Pause::Tool, |host, sense, clock, held, fixture, store| {
+        let stuck = held.recv_timeout(PATIENCE).unwrap();
+        say(sense, "m2", UNREAD, NOON);
+        sense
+            .send_barge_in(&ouro_sense_sdk::BargeIn {
+                transport: "imessage".into(),
+                call_id: "sam".into(),
+            })
+            .unwrap();
+        assert!(host.wait_idle(PATIENCE));
+        assert!(stuck.token.is_cancelled());
+        clock.advance(3 * MIN);
+        stuck.finish();
+        let first = store.turn_attempt(CHAT).unwrap().unwrap();
+        assert_eq!((first.attempts, first.status), (1, TurnStatus::Completed));
+        let requests = fixture.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].last().unwrap().text().contains(UNREAD));
+    });
 }
 
 /// Runs the helper `named` on `root` in a process of its own, and kills it once it is stuck.

@@ -6359,6 +6359,10 @@ impl Daemon {
         let waiter = Waiter {
             arc: (*shared.arc).clone(),
             key: key.into(),
+            owned_model: match &mailbox {
+                TurnMailbox::Caller(_) => child_model.clone(),
+                TurnMailbox::Own { .. } => None,
+            },
             copies: copies.filter(|_| heart::scheduler::is_occurrence(key)),
             began_ms: self.clock.now_ms(),
         };
@@ -6388,7 +6392,16 @@ impl Daemon {
         }
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
             Found::Nothing => None,
-            Found::Steps { start, ask } => Some((start, ask)),
+            Found::Steps { start, mut ask } => {
+                let files = resume::changed_files(&history[start..], key);
+                if !files.is_empty() {
+                    ask.push_str(&format!(
+                        "\nFiles changed by completed calls: {}",
+                        json!(files)
+                    ));
+                }
+                Some((start, ask))
+            }
             Found::Reply(text) => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
                 let mut done = report(key, "completed", &text);
@@ -6503,6 +6516,7 @@ impl Daemon {
         let sense = turn_sense(req);
         // Listed from here, so guidance sent while the turn starts reaches its first step.
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
+        let active_tools = cancel.watch_tools(active_tools);
         let opening = self.deps(
             &model,
             active_tools.as_ref(),
@@ -6628,10 +6642,18 @@ impl Daemon {
         note_ran(&history);
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
-            if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
+            let mut saved = stored(looped.saved(history));
+            // Keep completed calls in this batch, but leave interrupted sends for receipt
+            // reconciliation. An interrupted batch doesn't renew the attempt budget.
+            let stalled = cancel.stalled().is_some();
+            if stalled && let Some(last) = saved.last_mut() {
+                last.id = Some(resume::STALLED_BATCH.into());
+            }
+            if self.checkpoint_history(&req.session, &saved, &history_gen) {
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
-                if since.iter().any(|m| m.role == Role::Assistant)
+                if !stalled
+                    && since.iter().any(|m| m.role == Role::Assistant)
                     && !since.last().is_some_and(Message::has_tool_use)
                     && let Err(error) = shared.arc.note_turn_step(key)
                 {
@@ -6697,6 +6719,9 @@ impl Daemon {
         };
         own_jobs.end(&history, outcome.as_ref().is_ok_and(answered_or_waits));
         ouro_core::turn::turn_end(&deps, &cfg, sense, &outcome);
+        if let Some(what) = cancel.stalled() {
+            return Ok(report(key, "stalled", &format!("The {what} stalled.")));
+        }
         if let Some(result) = refused {
             return result.map(|r| self.finish(&cfg, r));
         }

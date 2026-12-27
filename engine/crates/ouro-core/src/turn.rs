@@ -5640,8 +5640,8 @@ fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
             "history does not end in tool calls".into(),
         ));
     }
-    let mut calls: Vec<ToolCall> = msg
-        .tool_uses()
+    let calls: Vec<ToolCall> = msg
+        .calls_in_order()
         .into_iter()
         .map(|(id, name, input)| ToolCall {
             id: id.into(),
@@ -5649,7 +5649,6 @@ fn message_tool_calls(msg: &Message) -> Result<Vec<ToolCall>, TurnError> {
             input: input.clone(),
         })
         .collect();
-    calls.sort_by_key(|call| call.name == "rest");
     Ok(calls)
 }
 
@@ -6254,10 +6253,23 @@ pub fn finished_reply(turn: &[Message]) -> Option<String> {
     let mut said = turn.iter().rev().filter(|m| !m.proactive_outbound);
     let last = said.next()?;
     if last.role == Role::User {
-        let calls = said.next()?.tool_uses();
+        let mut calls = said.next()?.calls_in_order();
         let rested = last.content.iter().any(|b| {
-            matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
-                if calls.iter().any(|(id, name, _)| *name == "rest" && tool_use_id == id))
+            let ContentBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } = b
+            else {
+                return false;
+            };
+            let Some(at) = calls
+                .iter()
+                .position(|(id, ..)| *id == tool_use_id.as_str())
+            else {
+                return false;
+            };
+            calls.remove(at).1 == "rest" && !*is_error
         });
         return rested.then(|| crate::SILENT_REPLY.into());
     }
