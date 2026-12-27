@@ -105,11 +105,7 @@ fn only_family_writes_what_acts_for_the_owner() {
         std::fs::create_dir_all(dir).unwrap();
     }
     std::fs::write(bundle.join("agent.json"), "{}").unwrap();
-    let place = |root: &Path| Place {
-        root: root.into(),
-        bundle: bundle.clone(),
-        store: None,
-    };
+    let place = |root: &Path| Place::new(root, &bundle, None);
     let write = |root: &Path, trust, path: &str| {
         let patch = format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch");
         let patched = run(

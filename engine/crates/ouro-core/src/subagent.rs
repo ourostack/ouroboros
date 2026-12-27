@@ -420,6 +420,15 @@ impl SubagentTools {
         };
         let allowed = match a.get("allowed_tools") {
             None | Some(Value::Null) => self.read_tools(),
+            // Some models fill every field, so a list of blanks names no tools.
+            Some(Value::Array(names))
+                if !names.is_empty()
+                    && names
+                        .iter()
+                        .all(|n| n.as_str().is_some_and(|n| n.trim().is_empty())) =>
+            {
+                self.read_tools()
+            }
             Some(Value::Array(names)) => {
                 let Some(names) = names
                     .iter()
@@ -447,6 +456,7 @@ impl SubagentTools {
             sandbox_profile: a
                 .get("sandbox_profile")
                 .and_then(Value::as_str)
+                .filter(|profile| !profile.trim().is_empty())
                 .unwrap_or("inherit")
                 .to_string(),
         };

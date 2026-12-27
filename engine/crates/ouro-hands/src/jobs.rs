@@ -7,7 +7,7 @@ use ouro_arc::{ArcStore, JobRecord, JobStatus, NewJob};
 use ouro_core::{OsRng, random_hex};
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec, booted_at,
-    inspect_process, kill_tree,
+    inspect_process, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -60,7 +60,7 @@ fn exit_file(dir: &Path, id: &str) -> PathBuf {
 
 fn read_exit(dir: &Path, id: &str) -> Option<i32> {
     // The command may write this file too, so no more of it is read than an exit code takes.
-    let file = std::fs::File::open(exit_file(dir, id)).ok()?;
+    let file = open_plain(&exit_file(dir, id)).ok()?;
     let code = std::io::read_to_string(file.take(16)).ok()?;
     code.trim().parse().ok()
 }
@@ -166,8 +166,9 @@ impl JobManager {
         Ok(cmd)
     }
 
-    /// Starts `command` in the background under `spec` and returns its job id. The job
-    /// directory is added to the writable scope so the exit code can be recorded.
+    /// Starts `command` in the background under `spec` and returns its job id. Of the job's
+    /// folder it may write only the exit file: the daemon opens the log for it, and reads it back.
+    /// Linux opens the log again for `> /dev/stderr`, and there a command can write it, not replace it.
     pub fn start(
         &self,
         spec: &SandboxSpec,
@@ -181,7 +182,13 @@ impl JobManager {
         let exit = exit_file(&self.dir, &id);
         let mut cmd = self.shell_command(session, command, cwd, Some(&exit))?;
         std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
-        let spec = spec.clone().writes(&job_dir);
+        let mut spec = spec.clone();
+        for (file, writes) in [(&exit, true), (&log, cfg!(target_os = "linux"))] {
+            std::fs::File::create(file).map_err(|e| JobError::Io(e.to_string()))?;
+            if writes {
+                spec = spec.writes(file);
+            }
+        }
         cmd.container_name = Some(format!("ouro-{id}"));
         let mut detached = self.sandbox.spawn_detached(&spec, &cmd, &log)?;
         let token = inspect_process(detached.pid).map_or(0, |i| token(i.start_token));
@@ -240,6 +247,7 @@ impl JobManager {
     pub fn ended_by_restart(&self, job: &JobRecord) -> bool {
         job.status == JobStatus::Exited
             && job.exit_code.is_some_and(|code| code > 128)
+            && read_exit(&self.dir, &job.job_id).is_some()
             && std::fs::metadata(exit_file(&self.dir, &job.job_id))
                 .and_then(|file| file.modified())
                 .is_ok_and(|ended| booted_at().is_some_and(|boot| ended < boot))
@@ -274,7 +282,7 @@ impl JobManager {
         if max_bytes == 0 {
             return String::new();
         }
-        let Ok(mut file) = std::fs::File::open(&job.log_path) else {
+        let Ok(mut file) = open_plain(job.log_path.as_ref()) else {
             return String::new();
         };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);

@@ -344,7 +344,7 @@ fn malformed_or_blocked_rest_does_not_end_the_turn() {
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
     for (session, input) in [
-        ("react", json!({"react":"   "})),
+        ("react", json!({"react":7})),
         ("other", json!({"reason":"ok", "conversation_id":"another"})),
     ] {
         let req = TurnRequest::new(session, &format!("/tool rest {input}"));
@@ -359,6 +359,11 @@ fn malformed_or_blocked_rest_does_not_end_the_turn() {
                 .is_none()
         );
     }
+    // Some models fill every field: blank ones ask for no tapback.
+    let blank = json!({"reason":"ok", "react":" ", "react_to":""});
+    let filled = TurnRequest::new("filled", &format!("/tool rest {blank}"));
+    let report = d.run_turn(&filled, &SyntheticModel).unwrap();
+    assert!(ouro_core::is_silent_reply(&report.text), "{}", report.text);
     // A reason is welcome, not required.
     let bare = d
         .run_turn(&TurnRequest::new("bare", "/tool rest {}"), &SyntheticModel)
@@ -896,7 +901,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     let words = "book the boat, then tell Sam";
     let open = |friend: &str, words: &str| {
         track(json!({"action": "open", "friend": friend, "words": words,
-                     "steps": ["book the boat", "tell Sam"]}))
+                     "steps": ["book the boat", " ", "tell Sam"]}))
     };
     // Only their own words count: not a paraphrase, part of a word, someone else's message,
     // nothing at all, or an agent's.
@@ -913,7 +918,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     for (input, why) in [
         (json!({"promise": "p", "steps": ["a"]}), "go with `words`"),
         (json!({"words": words, "steps": "a"}), "a list of strings"),
-        (json!({"words": words, "steps": [" "]}), "a few words"),
+        (json!({"words": words, "steps": [7]}), "a few words"),
     ] {
         let mut input = input;
         input["action"] = json!("open");
@@ -2304,7 +2309,7 @@ fn a_new_peer_address_keeps_prior_history_but_not_a_refused_turn() {
     write(&root, "friends/friend-peer.json", &peer.to_string());
     for visible in [
         d.read_conversation(&session).unwrap().to_string(),
-        ouro_daemon::recent_exchange::recent_exchange(&d, &session, T1430),
+        ouro_daemon::recent_exchange::recent_exchange(&d, &session, Trust::Own, T1430),
     ] {
         assert!(visible.contains("earlier answer"), "{visible}");
         assert!(!visible.contains("PRIVATE_"), "{visible}");
@@ -2358,7 +2363,8 @@ fn a_refused_message_and_its_idle_note_stay_out_of_peek_and_reminders() {
             .iter()
             .any(|m| m["id"] == note["id"] && m["kind"] == "steer_delivered")
     );
-    let recent = ouro_daemon::recent_exchange::recent_exchange(&d, session, d.clock().now_ms());
+    let recent =
+        ouro_daemon::recent_exchange::recent_exchange(&d, session, Trust::Own, d.clock().now_ms());
     for visible in [peek.to_string(), recent] {
         assert!(visible.contains("keep this"), "{visible}");
         assert!(
@@ -3287,7 +3293,10 @@ fn the_agent_sets_a_persons_time_zone_and_its_guess_yields_to_what_they_say() {
     };
 
     // The agent's own judgement, from a Friend-trust chat with Sam.
-    let out = tool(json!({"time_zone": "Asia/Tokyo"}), Trust::Friend);
+    let out = tool(
+        json!({"time_zone": "Asia/Tokyo", "source": ""}),
+        Trust::Friend,
+    );
     assert!(
         out.contains(r#"Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)"#),
         "{out}"
@@ -4041,9 +4050,16 @@ fn a_limit_a_person_set_is_in_every_family_turn_until_its_date_or_until_it_is_li
     clock.advance(30 * MIN);
     let seen = context(OWNER_CHAT, Trust::Family);
     assert!(!seen.contains(DEFERRED), "past its date: {seen}");
-    std::fs::remove_file(root.join("friends/_impressions/b.json")).unwrap();
-    let seen = context(OWNER_CHAT, Trust::Family);
-    assert!(!seen.contains("limits people set"), "lifted: {seen}");
+    // Lifted on one copy while another touched it: git keeps both lines, in either order, until
+    // friends next reads the file. An older file can still have it too.
+    let sam = limit("friend-sam", "friend-owner", "don't message Sam", None);
+    let gone = json!({"id": "i-1", "forgotten": "2026-12-20T14:50:00.000Z"});
+    for lines in [[&sam, &gone], [&gone, &sam]] {
+        let merged = format!("[\n{},\n{},\n{{\"id\":\"end\"}}]\n", lines[0], lines[1]);
+        write(&root, "friends/_impressions/b.jsonl", &merged);
+        let seen = context(OWNER_CHAT, Trust::Family);
+        assert!(!seen.contains("limits people set"), "lifted: {seen}");
+    }
 }
 
 #[test]

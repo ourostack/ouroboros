@@ -1118,6 +1118,58 @@ fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_o
     });
 }
 
+#[test]
+fn a_side_turn_is_briefed_at_its_own_trust() {
+    for (trust, told) in [(Trust::Friend, false), (Trust::Family, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Gate::default());
+        let model = Arc::new(ScriptedModel::new(Box::new(|_, call| {
+            Ok(match call {
+                0 => vec![
+                    ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                        "t1",
+                        "lookup",
+                        json!({"disk": "photos"}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ],
+                _ => says("Soon."),
+            })
+        })));
+        let trip = TripTools {
+            gate: Arc::clone(&gate),
+            ran: Mutex::default(),
+        };
+        let daemon = Daemon::open(bundle(dir.path()))
+            .unwrap()
+            .with_tools(Box::new(trip));
+        let runner = DaemonTurnRunner::new(Arc::new(daemon), model.clone(), LaneName::Outward);
+        std::thread::scope(|scope| {
+            let busy = scope.spawn(|| {
+                let ask = from_sam(SAM_SESSION, Some("friend-sam"), "copy the photos over");
+                runner.run(&ask, &mut |_| {})
+            });
+            gate.wait_reached(1);
+            let side = format!("{SAM_SESSION}#side");
+            let mut ask = from_sam(&side, None, "what time's the van?");
+            ask.clean_context = true;
+            (ask.sender.friend_trust, ask.sender.effective) = (trust, trust);
+            let beside = Beside {
+                chat: SAM_SESSION.into(),
+                takes: false,
+            };
+            runner.run_beside(&ask, &beside);
+            let asked = model.requests().pop().unwrap();
+            let heard = asked.messages.last().map(own_words).unwrap_or_default();
+            assert!(heard.contains("copy the photos over"), "{heard}");
+            assert_eq!(heard.contains("last tool call"), told, "{heard}");
+            assert_eq!(heard.contains(r#"{"disk""#), told, "{heard}");
+            gate.release();
+            busy.join().unwrap();
+        });
+    }
+}
+
 /// Sam's chat, busy with a lookup when he asks for a booking, which its side turn makes before it
 /// takes `then`. The chat's own turns book whatever they are asked to, unless they are told of a
 /// booking.

@@ -649,6 +649,7 @@ fn rest_reacts_in_its_own_chat_to_the_message_it_names_and_never_sends_text() {
     for (id, sender, to) in [
         ("first", FAMILY_PHONE, ""),
         ("named", FAMILY_PHONE, r#","react_to":"later""#),
+        ("blank", FAMILY_PHONE, r#","react_to":"""#),
         ("second", GUEST_PHONE, ""),
     ] {
         let p = InboundParams {
@@ -676,7 +677,11 @@ fn rest_reacts_in_its_own_chat_to_the_message_it_names_and_never_sends_text() {
         .collect();
     assert_eq!(
         landed,
-        [("club", "first", "heart"), ("club", "later", "heart")]
+        [
+            ("club", "first", "heart"),
+            ("club", "later", "heart"),
+            ("club", "blank", "heart")
+        ]
     );
 }
 

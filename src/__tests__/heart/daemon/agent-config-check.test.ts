@@ -748,3 +748,73 @@ describe("checkAgentConfigWithProviderHealth", () => {
     }
   })
 })
+
+describe("asking the backups when a main provider fails", () => {
+  const spent = { ok: false, classification: "usage-limit", message: "400 Your credit balance is too low" } as const
+  const M3 = { provider: "minimax", model: "MiniMax-M3" }
+  const lanes = { humanFacing: { provider: "anthropic", model: "opus" }, agentFacing: { provider: "anthropic", model: "sonnet" } }
+
+  /** Runs the check with these answers by "provider/model"; an entry left out has spent its credit. */
+  async function check(config: Record<string, unknown>, answers: Record<string, unknown> = {}, tryBackups = true) {
+    mockAgentConfigFixture({ agentConfig: agentJson({ ...lanes, ...config }) })
+    const pingProvider = vi.fn(async (provider: string, _config: unknown, options?: { model?: string }) => answers[`${provider}/${options?.model}`] ?? spent)
+    const result = await checkAgentConfigWithProviderHealth("myagent", BUNDLES, { pingProvider: pingProvider as never, tryBackups })
+    return { result, asked: pingProvider.mock.calls.map(([provider, , options]) => `${provider}/${options?.model}`) }
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    refreshProviderCredentialPoolMock.mockResolvedValue(credentialPool({
+      anthropic: providerRecord("anthropic", { credentials: { setupToken: "tok" } }),
+      minimax: providerRecord("minimax", { credentials: { apiKey: "key" } }),
+    }))
+  })
+
+  it("names the backup that answers beside the provider that failed, and records it for each lane", async () => {
+    const { result, asked } = await check({ providerFallback: [M3] }, { "minimax/MiniMax-M3": { ok: true } })
+    expect(result).toMatchObject({ ok: false, providerFailure: true, error: expect.stringContaining("credit balance is too low"), backup: M3 })
+    expect(asked).toEqual(["anthropic/opus", "anthropic/sonnet", "minimax/MiniMax-M3"])
+    // The backup's key is read after the main one fails, on its own: the pool read fails whole when any asked-for key is missing.
+    expect(refreshProviderCredentialPoolMock.mock.calls.map((call) => call[1])).toEqual([
+      expect.objectContaining({ providers: ["anthropic"] }),
+      { providers: ["minimax"], skipCache: true },
+    ])
+    const written = mockWriteFileSync.mock.calls.map((call) => String(call[1])).join("")
+    expect(written.match(/"provider": "minimax"/g)?.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it("lets the other lane stand in when it answers, without asking the fallbacks", async () => {
+    const { result, asked } = await check({ providerFallback: [M3] }, { "anthropic/sonnet": { ok: true } })
+    expect(result.backup).toEqual({ provider: "anthropic", model: "sonnet" })
+    expect(asked).toEqual(["anthropic/opus", "anthropic/sonnet"])
+  })
+
+  it("says so when no backup answers, or the backup has no credentials", async () => {
+    expect((await check({ providerFallback: [M3] })).result).toMatchObject({ ok: false, backupsFailed: true })
+    for (const missing of [{ ok: false, reason: "missing", poolPath: "vault:myagent:providers/*", error: "missing" }, credentialPool({})]) {
+      refreshProviderCredentialPoolMock.mockResolvedValueOnce(credentialPool({ anthropic: providerRecord("anthropic", {}) })).mockResolvedValueOnce(missing)
+      const { result, asked } = await check({ providerFallback: [M3] }, { "minimax/MiniMax-M3": { ok: true } })
+      expect(result).toMatchObject({ backupsFailed: true })
+      expect(asked).not.toContain("minimax/MiniMax-M3")
+    }
+  })
+
+  it("has no backup for a failure turns don't fall back on", async () => {
+    const malformed = { ok: false, classification: "unknown", message: "400 malformed request" }
+    const { result } = await check({ providerFallback: [M3] }, { "anthropic/opus": malformed, "anthropic/sonnet": malformed, "minimax/MiniMax-M3": { ok: true } })
+    expect(result.providerFailure).toBe(true)
+    expect(result).not.toHaveProperty("backup")
+    expect(result).not.toHaveProperty("backupsFailed")
+  })
+
+  it.each([
+    ["the caller didn't ask for backups", { providerFallback: [M3] }, false],
+    ["the agent lists none", {}, true],
+    ["the entries can't be used", { providerFallback: [null, { provider: "nobody", model: "x" }, { provider: "minimax" }, { model: "x" }] }, true],
+  ])("asks only the main providers when %s", async (_why, config, tryBackups) => {
+    const { result, asked } = await check(config, { "minimax/MiniMax-M3": { ok: true } }, tryBackups)
+    expect(asked).toEqual(["anthropic/opus", "anthropic/sonnet"])
+    expect(result).not.toHaveProperty("backup")
+    expect(result).not.toHaveProperty("backupsFailed")
+  })
+})

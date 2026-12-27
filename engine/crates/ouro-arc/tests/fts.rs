@@ -407,9 +407,22 @@ fn recall_finds_a_friend_by_what_they_work_on_and_care_about() {
     assert_eq!(find("quiet mornings")[0].id, "bot-1");
     assert!(find("grumpy").is_empty() && find("kiln").is_empty());
 
-    // Told to forget it, the agent finds it no more; a file it can't read is no trouble.
-    write(root, kept, "not json");
+    // One entry a line is read before the older file. This is what git makes of two copies when one
+    // forgot the kiln and the other touched it: both lines, until friends next reads them.
+    let lines = r#"[
+{"id":"i-1","kind":"works_on","text":"rewiring the kiln","lastConfirmedAt":"2026-12-21T10:00:00.000Z"},
+{"id":"i-2","kind":"matters","text":"the lighthouse walk","lastConfirmedAt":"2026-12-21T10:00:00.000Z"},
+{"id":"i-1","forgotten":"2026-12-22T10:00:00.000Z"},
+{"id":"end"}]
+"#;
+    write(root, &format!("{kept}l"), lines);
     store.sync_memory_index(Some(root), 2).unwrap();
-    assert!(find("greenhouse").is_empty());
+    assert_eq!(find("lighthouse")[0].id, "bot-1");
+    assert!(find("greenhouse").is_empty() && find("kiln").is_empty());
+
+    // Told to forget it, the agent finds it no more; a file it can't read is no trouble.
+    write(root, &format!("{kept}l"), "not json");
+    store.sync_memory_index(Some(root), 3).unwrap();
+    assert!(find("lighthouse").is_empty());
     assert_eq!(find("biscuit")[0].id, "bot-1");
 }
