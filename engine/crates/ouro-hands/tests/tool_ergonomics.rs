@@ -503,6 +503,10 @@ fn grep_lists_files_or_counts_matches_on_request() {
         ),
         "a.rs:2\nb.rs:1\n[total: 3 matching lines in 2 files]"
     );
+    assert_eq!(
+        ok(&fs, "grep", json!({"pattern": "todo", "output_mode": ""})),
+        ok(&fs, "grep", json!({"pattern": "todo"}))
+    );
     let bad = err(
         &fs,
         "grep",

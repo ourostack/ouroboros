@@ -37,7 +37,7 @@ impl Mode {
         match input.get("output_mode") {
             None | Some(Value::Null) => Ok(Self::Content),
             Some(Value::String(s)) => match s.trim() {
-                "content" => Ok(Self::Content),
+                "" | "content" => Ok(Self::Content),
                 "files_with_matches" => Ok(Self::Files),
                 "count" => Ok(Self::Count),
                 other => Err(format!(

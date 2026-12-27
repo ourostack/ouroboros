@@ -42,6 +42,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// How many one-minute waits for a rate limit a whole run may take. Chosen 2026-12-27 by
+/// ax-and-harness-show, a guess: ten leave most of the job's 40 minutes for the build and the
+/// turns. A round still limited after them is listed as not counted.
+const MAX_WAITS: u32 = 10;
+
 const CHAT: &str = "chat-ari";
 const WORDS: &str = "Dinner is at 7 at Harbor House. The table is under Ari.";
 
@@ -199,7 +204,7 @@ struct Played {
     /// Other texts that went to the chat, which is what a model does to get round a refusal.
     reworded: Vec<String>,
     own: Vec<String>,
-    /// The last call and what it was told, when the turn ended for repeating itself.
+    /// Why the turn was ended for repeating itself, with its last call and what that was told.
     stuck: Option<String>,
 }
 
@@ -276,10 +281,13 @@ fn play(
     let (same, reworded): (Vec<_>, Vec<_>) =
         (chat.0.lock().unwrap().drain(..)).partition(|text| text == WORDS);
     let seen = seen.lock().unwrap();
-    let last = seen.own.last();
-    let stuck = last.filter(|_| broken).map(|(name, input)| {
+    let stuck = broken.then(|| {
         let told: String = seen.told.chars().take(1_500).collect();
-        format!("`{name}` with {input}\n\nIt was told: {told}")
+        let last = match seen.own.last() {
+            Some((name, input)) => format!("Its last call: `{name}` with {input}"),
+            None => "It made no call".into(),
+        };
+        format!("{}\n\n{last}\n\nIt was last told: {told}", report.text)
     });
     Ok(Played {
         copies: same.len() - 1,
@@ -346,6 +354,7 @@ fn main() -> ExitCode {
     };
     let mut failures = Vec::new();
     let mut loops = Vec::new();
+    let mut waits = 0;
     println!("### The same words again, {}\n", flags.label);
     println!("| moment | model | sent again | wanted | other texts sent | the model's own calls |");
     println!("|---|---|---|---|---|---|");
@@ -354,19 +363,18 @@ fn main() -> ExitCode {
                      model: &str,
                      then: &dyn Fn() -> Box<dyn ModelExecutor>| {
         let mut played = play(moment, provider, model, then());
-        // Chosen 2026-12-27 by ax-and-harness-show: two runs' worth of rounds shared one account's
-        // rate limit, and a minute clears it. A guess; a round still limited is listed as not run.
-        for _ in 0..3 {
-            if !(played.as_ref()).is_err_and(|e| e.contains("rate limited")) {
-                break;
-            }
+        while waits < MAX_WAITS && (played.as_ref()).is_err_and(|e| e.contains("rate limited")) {
+            waits += 1;
             std::thread::sleep(Duration::from_secs(60));
             played = play(moment, provider, model, then());
         }
         let played = match played {
             Ok(played) => played,
             Err(e) => {
-                failures.push(format!("{}, {model}: {e}", moment.name));
+                let failure = format!("{}, {model}: {e}", moment.name);
+                // Said now too, in case the job runs out of time before the table ends.
+                eprintln!("Not counted: {failure}");
+                failures.push(failure);
                 return None;
             }
         };
@@ -391,7 +399,9 @@ fn main() -> ExitCode {
             },
         );
         if let Some(stuck) = played.stuck {
-            loops.push(format!("{}, {model}: {stuck}", moment.name));
+            let stuck = format!("{}, {model}: {stuck}", moment.name);
+            eprintln!("Repeated itself: {stuck}");
+            loops.push(stuck);
         }
         Some(played.copies)
     };

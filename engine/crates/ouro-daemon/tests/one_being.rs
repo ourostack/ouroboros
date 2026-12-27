@@ -344,7 +344,7 @@ fn malformed_or_blocked_rest_does_not_end_the_turn() {
     let root = bundle(dir.path());
     let d = Daemon::open(&root).unwrap();
     for (session, input) in [
-        ("react", json!({"react":"   "})),
+        ("react", json!({"react":7})),
         ("other", json!({"reason":"ok", "conversation_id":"another"})),
     ] {
         let req = TurnRequest::new(session, &format!("/tool rest {input}"));
@@ -359,6 +359,11 @@ fn malformed_or_blocked_rest_does_not_end_the_turn() {
                 .is_none()
         );
     }
+    // Some models fill every field: blank ones ask for no tapback.
+    let blank = json!({"reason":"ok", "react":" ", "react_to":""});
+    let filled = TurnRequest::new("filled", &format!("/tool rest {blank}"));
+    let report = d.run_turn(&filled, &SyntheticModel).unwrap();
+    assert!(ouro_core::is_silent_reply(&report.text), "{}", report.text);
     // A reason is welcome, not required.
     let bare = d
         .run_turn(&TurnRequest::new("bare", "/tool rest {}"), &SyntheticModel)
@@ -896,7 +901,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     let words = "book the boat, then tell Sam";
     let open = |friend: &str, words: &str| {
         track(json!({"action": "open", "friend": friend, "words": words,
-                     "steps": ["book the boat", "tell Sam"]}))
+                     "steps": ["book the boat", " ", "tell Sam"]}))
     };
     // Only their own words count: not a paraphrase, part of a word, someone else's message,
     // nothing at all, or an agent's.
@@ -913,7 +918,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     for (input, why) in [
         (json!({"promise": "p", "steps": ["a"]}), "go with `words`"),
         (json!({"words": words, "steps": "a"}), "a list of strings"),
-        (json!({"words": words, "steps": [" "]}), "a few words"),
+        (json!({"words": words, "steps": [7]}), "a few words"),
     ] {
         let mut input = input;
         input["action"] = json!("open");
@@ -3288,7 +3293,10 @@ fn the_agent_sets_a_persons_time_zone_and_its_guess_yields_to_what_they_say() {
     };
 
     // The agent's own judgement, from a Friend-trust chat with Sam.
-    let out = tool(json!({"time_zone": "Asia/Tokyo"}), Trust::Friend);
+    let out = tool(
+        json!({"time_zone": "Asia/Tokyo", "source": ""}),
+        Trust::Friend,
+    );
     assert!(
         out.contains(r#"Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)"#),
         "{out}"

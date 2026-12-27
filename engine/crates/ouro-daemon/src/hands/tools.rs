@@ -926,7 +926,9 @@ impl DaemonTools {
             &person.id,
             &person.name,
             required_str(input, "time_zone")?,
-            input["source"].as_str().unwrap_or("agent"),
+            (input["source"].as_str().map(str::trim))
+                .filter(|source| !source.is_empty())
+                .unwrap_or("agent"),
             self.clock.now_ms(),
         )?;
         Ok(out.to_string())
