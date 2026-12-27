@@ -27,7 +27,7 @@ import { advanceObligation, createObligation, fulfillObligation, readVerifiedObl
 import { parseCadenceToMs } from "../heart/daemon/cadence"
 import { hasRelationshipRole } from "../heart/product/active"
 import { isReplayIdentity } from "../a2a/replay-harness"
-import { awaitDoneFilePath, awaitFilePath, awaitFiler, readAwaitDefinition, readAwaitDoneDefinition } from "../heart/awaiting/await-files"
+import { awaitDoneFilePath, awaitFilePath, awaitFiler, readAwaitDefinition, readAwaitDoneDefinition, tickedReplayFriend } from "../heart/awaiting/await-files"
 import { awaitGuest, guestById } from "./guest-tools"
 
 /**
@@ -64,13 +64,6 @@ function relationshipScopeFor(ctx: ToolContext, awaitName: string): { session: {
       : { session: undefined, requestId: undefined }
   }
   return { session: ctx.currentSession, requestId: ctx.relationshipAuthorization?.requestId }
-}
-
-/** The replay identity whose await this turn ticks, or null. The await may be closed already: its own turn can close it and go on working. */
-export function tickedReplayFriend(agentRoot: string, name: string | undefined): string | null {
-  if (!name) return null
-  const friendId = awaitFiler(agentRoot, name)
-  return friendId && isReplayIdentity(agentRoot, friendId) ? friendId : null
 }
 
 /**
