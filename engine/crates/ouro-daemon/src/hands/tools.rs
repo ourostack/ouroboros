@@ -1972,7 +1972,7 @@ impl ToolExecutor for DaemonTools {
                 json!({
                     "type": "object",
                     "properties": {
-                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Mutually exclusive with `table`."},
+                        "sql": {"type": "string", "description": "One read-only statement. What you sent: `SELECT created_at, sense, conversation_id, text FROM side_effect_journal WHERE kind = 'sense.outbound'`. What you promised: `SELECT status, content FROM obligations`. Background commands: `SELECT command, status, exit_code FROM jobs`. Tokens per monitor wake: `SELECT turn_id, outcome, sum(input_tokens), sum(cached_input_tokens), sum(cache_write_tokens), sum(output_tokens) FROM model_calls WHERE habit_id = 'watch' GROUP BY turn_id, outcome`. Mutually exclusive with `table`."},
                         "table": {"type": "string", "description": format!("A table to read whole rows from: {}. Mutually exclusive with `sql`.", QUERYABLE_TABLES.join(", "))},
                         "id": {"type": "string", "description": "With `table`: only the row with this id."},
                         "lane": {"type": "string", "enum": ["outward", "inner"], "description": "With `table`: only rows in this lane (`obligations`)."},
@@ -2949,6 +2949,17 @@ fn run_child(
 ) -> SubagentResult {
     let approvals = MemoryApprovalStore::default();
     let child_tools = NarrowedTools::new(Arc::clone(&rt.tools), spec.allowed_tools.clone());
+    let calls = Arc::new(crate::nerves::model_calls::TurnCalls {
+        store: rt.store.clone(),
+        clock: rt.clock.clone(),
+        sink: rt.telemetry.clone(),
+        redactor: rt.redactor.clone(),
+        turn: cfg.session_id.clone(),
+        session: cfg.session_id.clone(),
+        requested_model: cfg.model.clone(),
+        account: None,
+    });
+    let cancel = cancel.clone().with_model_calls(calls.clone());
     let model = SessionMediaExecutor::new(
         rt.model.as_ref(),
         &rt.bundle_root,
@@ -2965,7 +2976,7 @@ fn run_child(
         redactor: &rt.redactor,
         clock: rt.clock.as_ref(),
         rng: rt.rng.as_ref(),
-        cancel,
+        cancel: &cancel,
     };
     let mut history: Vec<Message> = spec.context_slice.clone();
     let own_jobs = OwnJobs::of_turn(&rt.store, &rt.redactor, &cfg.session_id, rt.clock.now_ms());
@@ -2979,6 +2990,7 @@ fn run_child(
             ..TurnObserver::default()
         },
     );
+    calls.finish(&result);
     // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
     let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));
     own_jobs.end(&history, finished);

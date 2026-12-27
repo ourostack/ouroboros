@@ -118,7 +118,10 @@ pub(crate) fn run(
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
     Ok(DecodedStream::boxed(
         resp.body,
-        ResponsesDecoder::default(),
+        ResponsesDecoder {
+            report: cancel.call_report(),
+            ..Default::default()
+        },
         cancel.clone(),
     ))
 }
@@ -292,6 +295,7 @@ enum Held {
 
 #[derive(Default)]
 pub struct ResponsesDecoder {
+    report: ouro_core::CallReport,
     held: Vec<Held>,
     /// A function call has started: what the response sends from here on is held with it.
     holding: bool,
@@ -336,9 +340,17 @@ impl ResponsesDecoder {
         Ok(out)
     }
 
-    fn terminal(&mut self, response: &Value, stop: StopReason) -> Vec<ModelEvent> {
+    fn terminal(&mut self, usage: Option<ouro_core::Usage>, stop: StopReason) -> Vec<ModelEvent> {
         self.done = true;
-        let u = &response["usage"];
+        let mut out = Vec::new();
+        if let Some(usage) = usage {
+            out.push(ModelEvent::Usage(usage));
+        }
+        out.push(ModelEvent::Stop(stop));
+        out
+    }
+
+    fn usage(u: &Value) -> Option<ouro_core::Usage> {
         // Responses names them `input_tokens*`; a gateway that relays the chat names
         // (`prompt_tokens*`) still gets its cached tokens counted rather than dropped.
         let get = |names: [&str; 2]| {
@@ -347,19 +359,16 @@ impl ResponsesDecoder {
                 .find_map(|p| u.pointer(p).and_then(Value::as_u64))
                 .unwrap_or(0)
         };
-        let mut out = Vec::new();
-        if u.is_object() {
-            out.push(ModelEvent::Usage(usage_with_cache(
+        u.is_object().then(|| {
+            usage_with_cache(
                 get(["/input_tokens", "/prompt_tokens"]),
                 get(["/output_tokens", "/completion_tokens"]),
                 get([
                     "/input_tokens_details/cached_tokens",
                     "/prompt_tokens_details/cached_tokens",
                 ]),
-            )));
-        }
-        out.push(ModelEvent::Stop(stop));
-        out
+            )
+        })
     }
 }
 
@@ -370,6 +379,12 @@ impl Decoder for ResponsesDecoder {
         }
         let v = parse_json(&ev.data)?;
         let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or("");
+        let response = &v["response"];
+        let usage = Self::usage(&response["usage"]);
+        if response.is_object() {
+            self.report
+                .response(response["id"].as_str(), response["model"].as_str(), usage);
+        }
         if matches!(kind, "response.refusal.delta" | "response.refusal.done")
             || v["part"]["type"] == "refusal"
         {
@@ -443,7 +458,7 @@ impl Decoder for ResponsesDecoder {
                 } else {
                     StopReason::EndTurn
                 };
-                out.extend(self.terminal(&v["response"], stop));
+                out.extend(self.terminal(usage, stop));
             }
             "response.incomplete" => {
                 let stop = match v["response"]["incomplete_details"]["reason"].as_str() {
@@ -451,7 +466,7 @@ impl Decoder for ResponsesDecoder {
                     Some(other) => StopReason::Other(other.to_string()),
                 };
                 out.extend(self.release_calls(Some(&stop))?);
-                out.extend(self.terminal(&v["response"], stop));
+                out.extend(self.terminal(usage, stop));
             }
             "response.failed" => {
                 let e = &v["response"]["error"];

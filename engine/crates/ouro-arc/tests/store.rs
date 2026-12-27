@@ -34,6 +34,28 @@ fn open_sets_wal_and_schema_version_and_reopen_is_idempotent() {
 }
 
 #[test]
+fn an_existing_store_gains_model_calls_without_blocking_rollback() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let version = store.schema_version().unwrap();
+    store.put_record("cares", "keep", &json!({"a":1})).unwrap();
+    drop(store);
+    let raw = Connection::open(bundle_db_path(b.path())).unwrap();
+    raw.execute_batch("DROP TABLE model_calls").unwrap();
+    drop(raw);
+    let upgraded = store_in(b.path());
+    assert_eq!(upgraded.schema_version().unwrap(), version);
+    assert_eq!(upgraded.list("cares").unwrap().len(), 1);
+    assert_eq!(
+        upgraded
+            .query_table_readonly("model_calls", &Default::default(), Default::default())
+            .unwrap()
+            .row_count,
+        0
+    );
+}
+
+#[test]
 fn newer_schema_is_refused() {
     let b = bundle();
     drop(store_in(b.path()));

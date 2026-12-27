@@ -246,13 +246,35 @@ const INBOUND_ACTIVITY: &str = "\
 CREATE INDEX IF NOT EXISTS inbound_activity ON inbound_journal (received_at_ms)
 WHERE json_type(payload, '$.sense_id') IS NOT NULL;";
 
+// Additive, like the indexes above: rolling back the daemon must still open this database.
+const MODEL_CALLS: &str = "
+CREATE TABLE IF NOT EXISTS model_calls (
+    call_id TEXT NOT NULL PRIMARY KEY,
+    turn_id TEXT NOT NULL,
+    session TEXT NOT NULL,
+    habit_id TEXT,
+    requested_model TEXT NOT NULL,
+    model TEXT NOT NULL,
+    actual_model TEXT,
+    account TEXT,
+    input_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    output_tokens INTEGER,
+    started_ms INTEGER NOT NULL,
+    ended_ms INTEGER NOT NULL,
+    outcome TEXT CHECK (outcome IN ('acted','rested'))
+);
+CREATE INDEX IF NOT EXISTS model_calls_turn ON model_calls (turn_id, outcome);
+CREATE INDEX IF NOT EXISTS model_calls_wake ON model_calls (habit_id, started_ms);";
+
 /// Whether the database has what came without a new schema version.
 fn has_unversioned(conn: &Connection) -> Result<bool> {
     let found: usize = conn.query_row(
         "SELECT count(*) FROM pragma_table_info('jobs') j, pragma_table_info('turn_attempts') t \
          WHERE j.name = 'machine_id' AND t.name = 'machine_id' \
-         AND 2 = (SELECT count(*) FROM sqlite_master \
-                  WHERE type = 'index' AND name IN ('inbound_chat', 'inbound_activity'))",
+         AND 4 = (SELECT count(*) FROM sqlite_master WHERE type = 'index' \
+                  AND name IN ('inbound_chat', 'inbound_activity', 'model_calls_turn', 'model_calls_wake'))",
         [],
         |r| r.get(0),
     )?;
@@ -359,6 +381,7 @@ pub(crate) fn migrate(conn: &mut Connection, phase: &mut OpenPhase) -> Result<()
     }
     tx.execute_batch(INBOUND_CHAT)?;
     tx.execute_batch(INBOUND_ACTIVITY)?;
+    tx.execute_batch(MODEL_CALLS)?;
     *phase = OpenPhase::Commit(SCHEMA_VERSION);
     tx.commit()?;
     Ok(())

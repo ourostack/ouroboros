@@ -232,7 +232,10 @@ pub(crate) fn run(
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
     Ok(DecodedStream::boxed(
         resp.body,
-        ChatDecoder::default(),
+        ChatDecoder {
+            report: cancel.call_report(),
+            ..Default::default()
+        },
         cancel.clone(),
     ))
 }
@@ -413,6 +416,7 @@ struct PartialCall {
 
 #[derive(Default)]
 pub struct ChatDecoder {
+    report: ouro_core::CallReport,
     calls: BTreeMap<u64, PartialCall>,
     finish: Option<String>,
     flushed: bool,
@@ -505,6 +509,8 @@ impl Decoder for ChatDecoder {
                 get("/prompt_tokens_details/cached_tokens"),
             ));
         }
+        self.report
+            .response(v["id"].as_str(), v["model"].as_str(), self.usage);
         let Some(choice) = v["choices"].get(0) else {
             return Ok(out);
         };

@@ -1872,11 +1872,12 @@ impl HabitRunner for LiveHabitRunner {
         let tools = self.versions.live_tools(tools, &self.sink, &self.clock);
 
         let session = format!("habit:{habit_id}");
+        let turn = format!("habit-manual:{habit_id}:{}", random_hex(&OsRng, 12));
         let rest = crate::rest::Rest::local(
             self.store.clone(),
             self.clock.clone(),
             self.redactor.clone(),
-            format!("habit-manual:{habit_id}:{}", random_hex(&OsRng, 12)),
+            turn.clone(),
         );
         let tools: Arc<dyn ToolExecutor> =
             Arc::new(ouro_hands::CompositeTools::new(vec![Arc::new(rest), tools]));
@@ -1989,7 +1990,17 @@ impl HabitRunner for LiveHabitRunner {
         }
 
         let rng = OsRng;
-        let cancel = CancelToken::new();
+        let calls = Arc::new(crate::nerves::model_calls::TurnCalls {
+            store: self.store.clone(),
+            clock: self.clock.clone(),
+            sink: self.sink.clone(),
+            redactor: self.redactor.clone(),
+            turn,
+            session: session.clone(),
+            requested_model: model_name.clone(),
+            account: lane_cfg.provider.clone(),
+        });
+        let cancel = CancelToken::new().with_model_calls(calls.clone());
         let model = SessionMediaExecutor::new(
             model.as_ref(),
             bundle.root(),
@@ -2077,6 +2088,7 @@ impl HabitRunner for LiveHabitRunner {
             ouro_mind::prompt::attach_turn_context(&Message::user_text(prompt), &evidence),
             observer,
         );
+        calls.finish(&outcome);
         own_jobs.end(
             &history,
             outcome.as_ref().is_ok_and(crate::answered_or_waits),

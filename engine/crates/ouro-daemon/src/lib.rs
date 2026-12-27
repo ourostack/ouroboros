@@ -31,6 +31,7 @@ mod waiting;
 
 use hands::{chat_history, outbound_record};
 use heart::monitors::OwnJobs;
+use nerves::model_calls::TurnCalls;
 use nerves::{experiments, imessage_health, surface_usage};
 
 use crate::composed_ui::{ViewSnapshot, build_view};
@@ -1768,7 +1769,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         let request = filtered.as_ref().unwrap_or(request);
         let mut handles = request.messages.iter().flat_map(Message::media_handles);
         if handles.next().is_none() {
-            return self.inner.complete(request, cancel);
+            return cancel.call_model(self.inner, request, None);
         }
         let mut request = request.clone();
         let blocks = request.messages.iter_mut();
@@ -1778,7 +1779,7 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
         let mut limit = self.image_bytes.load(Ordering::SeqCst);
         let mut sent = self.fit(&mut request.messages, limit);
         loop {
-            let answer = self.inner.complete(&request, cancel);
+            let answer = cancel.call_model(self.inner, &request, None);
             match answer.and_then(until_first_output) {
                 Err(error) if sent > 0 && is_context_overflow(&error) => {
                     self.sink.emit(
@@ -6276,6 +6277,25 @@ impl Daemon {
         }
     }
 
+    fn turn_calls(
+        &self,
+        shared: &SharedState,
+        req: &TurnRequest,
+        key: &str,
+        model: &str,
+    ) -> Arc<TurnCalls> {
+        Arc::new(TurnCalls {
+            store: shared.arc.clone(),
+            clock: self.clock(),
+            sink: self.telemetry_sink(),
+            redactor: self.redactor(),
+            turn: key.into(),
+            session: req.session.clone(),
+            requested_model: model.into(),
+            account: self.live_lanes().agent.lane(req.lane).provider.clone(),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
@@ -6322,11 +6342,13 @@ impl Daemon {
                 }
             }
         }
+        let calls = self.turn_calls(shared, req, key, model_name);
         let cut_off = match resume::find(&shared.arc, req, key, &mut history)? {
             Found::Nothing => None,
             Found::Steps { start, ask } => Some((start, ask)),
             Found::Reply(text) => {
                 self.save_history_cas(&req.session, &history, loaded.generation)?;
+                calls.replied(&text);
                 let mut done = report(key, "completed", &text);
                 done.delivered = resume::delivered(&history, key);
                 return Ok(done);
@@ -6436,6 +6458,7 @@ impl Daemon {
         let sense = turn_sense(req);
         // Listed from here, so guidance sent while the turn starts reaches its first step.
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
+        let cancel = cancel.with_model_calls(calls.clone());
         let opening = self.deps(
             &model,
             active_tools.as_ref(),
@@ -6622,6 +6645,7 @@ impl Daemon {
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
         let outcome = run_turn_observed(&deps, &cfg, &mut history, user_message, observer);
+        calls.finish(&outcome);
         let refused = match &outcome {
             Err(TurnError::Model(ModelError::Refused(reason))) => {
                 Some(self.settle_refusal(req, key, reason, &history, listing.as_mut(), false))
@@ -7049,6 +7073,15 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        let calls = self.turn_calls(
+            shared,
+            req,
+            original_key
+                .as_deref()
+                .or(req.inbound_key.as_deref())
+                .unwrap_or(&answer.checkpoint_id),
+            &model_name,
+        );
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7102,6 +7135,7 @@ impl Daemon {
         );
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
+        let cancel = cancel.with_model_calls(calls.clone());
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {
@@ -7229,6 +7263,7 @@ impl Daemon {
             observer,
             Some(&mut commit_history),
         );
+        calls.finish(&resume.result);
         #[cfg(test)]
         if resume.checkpoint_retired
             && matches!(

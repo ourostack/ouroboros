@@ -6805,6 +6805,9 @@ fn process_calls(
             // redact model-visible output and mutate `is_error = true`: a succeeded side effect
             // whose output was redacted by a hook still executed and MUST record `Executed`.
             let raw_executor_failed = out.is_error;
+            if !raw_executor_failed && !is_rest(&member.call) && !is_read(&member.call.name) {
+                deps.cancel.acted();
+            }
             settle(deps, cfg, &member.call, out, &member.context, &mut results);
             // Redacting the receipt in a post hook doesn't undo a successful rest or tapback.
             if is_rest(&member.call) && !raw_executor_failed {

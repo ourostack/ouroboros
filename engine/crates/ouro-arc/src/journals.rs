@@ -12,7 +12,8 @@ use crate::error::{ArcError, Result};
 use crate::machine::remembered;
 use crate::owed::{joined_flag, waited_flag};
 use crate::store::{ArcStore, Tx};
-use crate::util::{day_from_ms, from_i64, to_i64};
+use crate::util::{day_from_ms, from_i64, sha256_hex, to_i64};
+use ouro_core::ModelCall;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -446,6 +447,51 @@ fn not_allowed(key: &str, rec: &SideEffectRecord, wanted: &str) -> ArcError {
 }
 
 impl ArcStore {
+    /// One provider attempt, saved before any tools or checkpoints can interrupt the turn.
+    /// A repeated provider response can fill in a partial reading, never add to its totals.
+    pub fn record_model_call(
+        &self,
+        turn_id: &str,
+        session: &str,
+        requested_model: &str,
+        call: &ModelCall,
+        ended_ms: u64,
+    ) -> Result<()> {
+        let habit_id = session
+            .strip_prefix("scheduled:")
+            .or_else(|| session.strip_prefix("habit:"));
+        let call_id = sha256_hex(&serde_json::to_vec(&(turn_id, &call.account, &call.id))?);
+        self.lock_conn().execute(
+            "INSERT INTO model_calls (call_id, turn_id, session, habit_id, requested_model, model, \
+             actual_model, account, input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, \
+             started_ms, ended_ms, outcome) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14, \
+                (SELECT outcome FROM model_calls WHERE turn_id = ?2 AND outcome = 'acted' LIMIT 1)) \
+             ON CONFLICT(call_id) DO UPDATE SET \
+                actual_model = coalesce(actual_model, excluded.actual_model), \
+                input_tokens = coalesce(max(input_tokens, excluded.input_tokens), input_tokens, excluded.input_tokens), \
+                cached_input_tokens = coalesce(max(cached_input_tokens, excluded.cached_input_tokens), cached_input_tokens, excluded.cached_input_tokens), \
+                cache_write_tokens = coalesce(max(cache_write_tokens, excluded.cache_write_tokens), cache_write_tokens, excluded.cache_write_tokens), \
+                output_tokens = coalesce(max(output_tokens, excluded.output_tokens), output_tokens, excluded.output_tokens)",
+            params![
+                call_id, turn_id, session, habit_id, requested_model, call.model, call.actual_model, call.account,
+                call.usage.map(|u| u.input_tokens), call.usage.map(|u| u.cache_read_tokens),
+                call.usage.map(|u| u.cache_write_tokens), call.usage.map(|u| u.output_tokens),
+                call.started_ms, ended_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// An executed write survives later silence, including after a restart or an approval.
+    pub fn note_model_call_outcome(&self, turn_id: &str, acted: bool) -> Result<()> {
+        self.lock_conn().execute(
+            "UPDATE model_calls SET outcome = ?2 WHERE turn_id = ?1 AND outcome IS NOT 'acted'",
+            params![turn_id, if acted { "acted" } else { "rested" }],
+        )?;
+        Ok(())
+    }
+
     /// Durably journals an inbound event before acknowledgement. A repeated idempotency key
     /// is a `Duplicate` and must not run a second turn.
     pub fn record_inbound(&self, ev: &InboundEvent<'_>, now_ms: u64) -> Result<InboundOutcome> {

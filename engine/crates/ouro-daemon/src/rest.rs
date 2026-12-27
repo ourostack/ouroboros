@@ -466,6 +466,15 @@ impl ToolExecutor for Rest {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let reason = call.input["reason"].as_str().unwrap_or_default();
         if call.input.as_object().is_some_and(|args| {
             args.keys()
@@ -493,6 +502,7 @@ impl ToolExecutor for Rest {
             receipt["react"] = json!(self.redactor.redact(name));
             match self.react(name, &call.input["react_to"], ctx.trust) {
                 Ok(id) => {
+                    cancel.acted();
                     receipt["reacted"] = json!(true);
                     result.push_str(&format!("; reacted with {name} to message {id}"));
                     receipt["react_to"] = json!(id);
@@ -508,7 +518,10 @@ impl ToolExecutor for Rest {
                 return ToolOutcome::error("Give hang_up your last words, or an empty string.");
             };
             match self.hang_up(last_words) {
-                Ok(how) => result.push_str(how),
+                Ok(how) => {
+                    cancel.acted();
+                    result.push_str(how);
+                }
                 Err(e) => return ToolOutcome::error(e),
             }
         }

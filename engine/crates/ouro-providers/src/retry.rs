@@ -255,7 +255,10 @@ impl ModelExecutor for RetryingExecutor {
             if cancel.is_cancelled() {
                 return Err(ModelError::Cancelled);
             }
-            let error = match self.inner.complete(request, cancel).and_then(prime_stream) {
+            let error = match cancel
+                .call_model(self.inner.as_ref(), request, None)
+                .and_then(prime_stream)
+            {
                 Ok(stream) => return Ok(stream),
                 Err(e @ ModelError::Unreachable(_)) if !self.retry_connections => return Err(e),
                 Err(e) => e,
