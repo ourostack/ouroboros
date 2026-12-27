@@ -90,7 +90,6 @@ pub(crate) fn recover_silent(daemon: &Daemon, host: &Host, id: &str, reconnected
         id,
         run: &system,
         agents_dir: &agents_dir(),
-        pause: PAUSE,
         connected: &|| host.is_connected(id),
         over: &|wait| {
             reconnected.recv_timeout(wait) != Err(RecvTimeoutError::Timeout)
@@ -105,7 +104,6 @@ struct Recovery<'a> {
     id: &'a str,
     run: Runner<'a>,
     agents_dir: &'a Path,
-    pause: Duration,
     /// Whether the sense has a link, which it does shortly before `over` hears of it.
     connected: &'a dyn Fn() -> bool,
     /// Waits, and says whether the sense reconnected or the daemon is stopping.
@@ -116,7 +114,6 @@ impl Recovery<'_> {
     /// Waits longer before each try, starting with the longest a working sense takes to reconnect.
     /// The agent is told once, and the tries go on.
     fn run(&self) {
-        let mut unloaded = None;
         let mut failed = None;
         loop {
             let tries = self.daemon.silent_restarts(self.id);
@@ -128,16 +125,23 @@ impl Recovery<'_> {
             if (self.connected)() {
                 continue;
             }
-            if tries == TELL_AFTER {
+            let bundle = self.daemon.bundle().root();
+            let job = sense_job(self.run, self.agents_dir, bundle, self.id);
+            // One with no job here may run on another machine, and nothing here was tried.
+            if tries == TELL_AFTER && job.is_ok() {
                 self.tell(failed.as_deref());
             }
-            let done = self.restart(&mut unloaded);
+            let ready = job.and_then(|job| job.loadable(self.run).map(|()| job));
+            // Asking launchd takes seconds on a busy Mac, and it may have reconnected meanwhile.
+            if (self.connected)() {
+                continue;
+            }
+            let done = ready.and_then(|job| self.restart(&job));
             let now_ms = self.daemon.clock().now_ms();
             let all = self.daemon.silent_restarts.lock();
             all.unwrap_or_else(PoisonError::into_inner)
                 .insert(self.id.into(), (tries + 1, now_ms));
-            let redact = |why| self.daemon.redactor().redact(why);
-            let done = done.map_err(|why| redact(&why));
+            let done = done.map_err(|why| self.daemon.redactor().redact(&why));
             failed = done.as_ref().err().cloned();
             let event = restarted(self.id, "its launchd job", done, now_ms);
             self.daemon.sink.emit(event);
@@ -152,22 +156,13 @@ impl Recovery<'_> {
         agent.senses.get(self.id).is_some_and(|sense| sense.enabled)
     }
 
-    /// `unloaded` is a job this let go of and couldn't load again, which nothing else would.
-    fn restart(&self, unloaded: &mut Option<Service>) -> Result<(), String> {
-        let bundle = self.daemon.bundle().root();
-        let service = match unloaded.take() {
-            Some(service) => service,
-            None => sense_job(self.run, self.agents_dir, bundle, self.id)?,
-        };
-        service.loadable(self.run)?;
+    /// Ends the process and has launchd start the same job again. The job stays loaded all along, so
+    /// a daemon that stops partway can't leave the sense without one.
+    fn restart(&self, job: &Service) -> Result<(), String> {
+        let target = job.target();
         // It answers nothing, so it won't end when asked, and launchd would wait 20 s for it.
-        let target = service.target();
         let _ = (self.run)("launchctl", &["kill", "SIGKILL", &target]);
-        let done = service.reload(self.run, self.pause);
-        if done.is_err() && !service.loaded(self.run) {
-            *unloaded = Some(service);
-        }
-        done
+        (self.run)("launchctl", &["kickstart", "-k", &target]).map(|_| ())
     }
 
     fn tell(&self, failed: Option<&str>) {
@@ -214,6 +209,9 @@ mod tests {
         starts: RefCell<Vec<u64>>,
         /// How many of the next starts launchd refuses.
         refuse: Cell<usize>,
+        /// Whether the sense has a link, and whether it gets one while launchd is being asked.
+        connected: Cell<bool>,
+        reconnects: Cell<bool>,
     }
 
     impl Mac {
@@ -242,6 +240,8 @@ mod tests {
                 disabled: Cell::new(false),
                 starts: RefCell::default(),
                 refuse: Cell::new(0),
+                connected: Cell::new(false),
+                reconnects: Cell::new(false),
             }
         }
 
@@ -259,24 +259,23 @@ mod tests {
                 ("launchctl", ["print-disabled", _]) if self.disabled.get() => {
                     Ok("\"ouro.mail\" => disabled".into())
                 }
-                ("launchctl", ["print-disabled", _]) => ok,
-                ("launchctl", [verb, "gui/501/ouro.mail"])
-                    if ["print", "bootout"].contains(verb) =>
-                {
-                    if !self.loaded.get() {
-                        return Err("Could not find service".into());
-                    }
-                    self.loaded.set(*verb == "print");
+                ("launchctl", ["print-disabled", _]) => {
+                    self.connected.set(self.reconnects.get());
                     ok
                 }
-                ("launchctl", ["kill", "SIGKILL", "gui/501/ouro.mail"]) => ok,
-                ("launchctl", ["bootstrap", "gui/501", _]) => {
-                    assert!(!self.disabled.get());
+                ("launchctl", ["print", "gui/501/ouro.mail"]) if self.loaded.get() => ok,
+                ("launchctl", ["print", "gui/501/ouro.mail"]) => {
+                    Err("Could not find service".into())
+                }
+                ("launchctl", ["kill", "SIGKILL", "gui/501/ouro.mail"]) => {
+                    assert!(self.loaded.get() && !self.disabled.get());
+                    ok
+                }
+                ("launchctl", ["kickstart", "-k", "gui/501/ouro.mail"]) => {
                     if self.refuse.get() > 0 {
                         self.refuse.set(self.refuse.get() - 1);
-                        return Err("Bootstrap failed: 5: Input/output error".into());
+                        return Err("Could not kickstart service".into());
                     }
-                    self.loaded.set(true);
                     self.starts.borrow_mut().push(self.clock.now_ms());
                     ok
                 }
@@ -292,8 +291,7 @@ mod tests {
                 id,
                 run: &|program, args| self.launchd(program, args),
                 agents_dir: self.dir.path(),
-                pause: Duration::ZERO,
-                connected: &|| false,
+                connected: &|| self.connected.get(),
                 over: &|wait| {
                     self.clock.advance(as_ms(wait));
                     over() || self.clock.now_ms() > until
@@ -354,13 +352,25 @@ mod tests {
     }
 
     #[test]
-    fn a_job_that_would_not_load_again_is_loaded_by_the_next_try() {
+    fn a_try_launchd_refuses_is_followed_by_another_and_the_agent_hears_why() {
         let mac = Mac::new();
-        // A whole try's worth of refusals.
-        mac.refuse.set(super::super::TRIES as usize);
+        mac.refuse.set(1);
         mac.silent("mail", || !mac.starts.borrow().is_empty());
         assert_eq!(*mac.starts.borrow(), [90_000]);
-        assert!(mac.loaded.get());
+        assert!(mac.told().is_empty());
+        let mac = Mac::new();
+        mac.refuse.set(usize::MAX);
+        mac.silent("mail", || false);
+        assert!(mac.told()[0].1.contains("Could not kickstart service"));
+    }
+
+    #[test]
+    fn a_sense_that_reconnects_while_launchd_is_asked_is_not_killed() {
+        let mac = Mac::new();
+        mac.reconnects.set(true);
+        mac.silent("mail", || false);
+        assert!(mac.starts.borrow().is_empty());
+        assert!(mac.told().is_empty());
     }
 
     #[test]
@@ -370,17 +380,14 @@ mod tests {
             assert!(mac.starts.borrow().is_empty());
             mac.told()
         };
-        // It runs on another machine, or was unloaded on purpose. The agent hears why it's down.
-        let mac = Mac::new();
-        let told = started(&mac, "voice");
-        assert!(told[0].1.contains("no launchd job runs sense-voice"));
+        // It runs on another machine, or was unloaded on purpose: nothing here was tried.
+        assert!(started(&Mac::new(), "voice").is_empty());
         let mac = Mac::new();
         mac.loaded.set(false);
-        assert!(started(&mac, "mail")[0].1.contains("no launchd job"));
+        assert!(started(&mac, "mail").is_empty());
         let mac = Mac::new();
         mac.disabled.set(true);
         assert!(started(&mac, "mail")[0].1.contains("is disabled"));
-        assert!(mac.loaded.get(), "a job that can't be loaded again stays");
         // Off in agent.json: nothing to say either.
         assert!(started(&Mac::new(), "teams").is_empty());
     }
@@ -456,7 +463,6 @@ mod tests {
             id: "mail",
             run: &system,
             agents_dir: dir,
-            pause: Duration::from_millis(100),
             connected: &|| false,
             over: &|_| waits.replace(waits.get() + 1) == 1,
         }
