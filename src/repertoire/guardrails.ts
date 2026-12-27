@@ -322,6 +322,38 @@ function globCouldMatch(word: string, home: string, folder: "psyche" | "friends"
   return fs.readdirSync(home).some((name) => pattern.test(name) && (insideAgentFolder(path.join(home, name), home, folder) || holdsAgentFolder(path.join(home, name), home)))
 }
 
+/** A stretch of shell with nothing in it that could open a quote, a comment, a heredoc or a substitution. */
+const PLAIN_SHELL = String.raw`(?:[\w./~:=,@%+-]|[ \t]|&&|;|\n|\|)*`
+/** Python or Node given its program as text, or that program written to a file of its own kind. */
+const CODE_HEREDOC = new RegExp(String.raw`^(${PLAIN_SHELL}(?:(?:python3?|node)(?:[ \t]+[\w./~-]+)*|cat[ \t]*>[ \t]*[\w./~-]+\.(?:py|js|cjs|mjs|ts)))[ \t]*<<[ \t]*(['"])(\w+)\2[ \t]*\n([\s\S]*?)\n\3(?=\n|$)`)
+const CODE_ARGUMENT = new RegExp(String.raw`^(${PLAIN_SHELL}(?:python3?[ \t]+-c|node[ \t]+(?:-e|--eval)))[ \t]+(?:'([^']*)'|"([^"\\$` + "`" + String.raw`!]*)")(?=[\s;|&]|$)`)
+/** What turns text in a program into file patterns or shell commands. */
+const CODE_USES_PATTERNS = /glob|fnmatch|system|popen|spawn|exec|subprocess|child_process|eval|shell/i
+const RUNS_A_SHELL = /(?:^|[\s;|&/])(?:(?:ba|da|k|z)?sh|source|\.|eval|exec|xargs)(?=\s|$)/
+
+/**
+ * The command without the programs it hands to Python or Node, and those programs. The shell expands nothing inside a heredoc
+ * whose end marker is quoted or inside a quoted argument, so `a ?? b` and `'***'` there are code and never file patterns. Only
+ * forms the shell can read one way count: everything before them is plain, and the rest of the text stays the shell's. A program
+ * that can expand patterns itself or start a shell isn't taken out, nor is any when the command also runs a shell.
+ */
+function withoutPrograms(command: string): { shell: string; programs: string[] } {
+  const programs: string[] = []
+  let shell = command
+  for (;;) {
+    const heredoc = CODE_HEREDOC.exec(shell)
+    const argument = heredoc ? null : CODE_ARGUMENT.exec(shell)
+    const found = heredoc ?? argument
+    if (!found) break
+    const program = heredoc ? heredoc[4]! : argument![2] ?? argument![3]!
+    if (CODE_USES_PATTERNS.test(program)) break
+    programs.push(program)
+    shell = `${found[1]!}${shell.slice(found[0].length)}`
+    // The same opening can't match twice: its heredoc or argument is gone.
+  }
+  return RUNS_A_SHELL.test(shell) ? { shell: command, programs: [] } : { shell, programs }
+}
+
 /** What in a command reaches the friends store: the word, or null when its landing place can't be read, and how it gets there. */
 interface StoreReach { word: string | null; how: string }
 
@@ -332,6 +364,15 @@ interface StoreReach { word: string | null; how: string }
  * and a git message name it only as a path.
  */
 function shellReachesFriendsStore(command: string, agentRoot: string): StoreReach | null {
+  const { shell, programs } = withoutPrograms(command)
+  // A program still reaches the store by naming a path into it, from the agent's home or wherever the command moved to.
+  const moves = shell.split(PSYCHE_SHELL_SEPARATORS).filter((segment) => programOf(shellWordsLoosely(segment)) === "cd").join("\n")
+  return wordsReachFriendsStore(shell, agentRoot, true)
+    ?? programs.map((program) => wordsReachFriendsStore(`${moves}\n${program}`, agentRoot, false)).find((reach) => reach !== null) ?? null
+}
+
+/** `patterns` says whether the text's globs are file patterns, as the shell's are and a program's aren't. */
+function wordsReachFriendsStore(command: string, agentRoot: string, patterns: boolean): StoreReach | null {
   const folder = "friends"
   const segments = command.split(PSYCHE_SHELL_SEPARATORS).map(shellWordsLoosely)
   const piped = segments.some((words) => programOf(words) === "xargs")
@@ -345,7 +386,7 @@ function shellReachesFriendsStore(command: string, agentRoot: string): StoreReac
       if (program === "git" && /^(?:-m|--message|-F|--file)$/.test(words[index - 1] ?? "")) continue
       const word = shellHomeExpanded(raw)
       try {
-        if (!prose && isShellGlob(word)) {
+        if (patterns && !prose && isShellGlob(word)) {
           // The folder the glob starts in, before its first wildcard segment.
           const parts = word.split("/")
           const literal = parts.slice(0, parts.findIndex((part) => SHELL_GLOB.test(part))).join("/")
