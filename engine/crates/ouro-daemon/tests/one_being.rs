@@ -3332,10 +3332,73 @@ fn a_refusal_the_harness_caused_says_to_fix_it_now() {
 }
 
 #[test]
+fn a_retried_group_turn_sees_its_own_step_but_not_an_intervening_family_limit() {
+    use ouro_mind::prompt::attach_turn_context;
+    use ouro_sense_host::identity::{GroupChat, Participant};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    know_peer(&root, "family");
+    let d = Daemon::open(&root).unwrap();
+    let mut req = TurnRequest::new("chat:club", "check the time");
+    req.trust = Trust::Family;
+    req.inbound_key = Some("retry".into());
+    req.group = Some(GroupChat {
+        name: None,
+        participants: vec![
+            Participant {
+                handle: OWNER.into(),
+                friend: Some(("Pat".into(), "friend-owner".into())),
+            },
+            Participant {
+                handle: PEER.into(),
+                friend: Some(("Biscuit".into(), "friend-peer".into())),
+            },
+        ],
+    });
+    let opening = |key: &str, text: &str, context: &str| {
+        attach_turn_context(&Message::user_text(text), context).with_id(format!("turn:{key}"))
+    };
+    let history = [
+        opening(
+            "retry",
+            "check the time",
+            "chat: group\ntrust: Family\n- About Biscuit, Pat said: \"no calls after six\"",
+        ),
+        Message::assistant(vec![ContentBlock::tool_use("c", "sense_status", json!({}))]),
+        opening(
+            "later",
+            "bring a map",
+            "chat: group\ntrust: Family\n- About Biscuit, Pat said: \"keep my job private\"",
+        ),
+        Message::assistant_text("I'll bring a map."),
+    ];
+    d.arc_store()
+        .unwrap()
+        .put_session_history_blob_cas(&req.session, &serde_json::to_string(&history).unwrap(), 0)
+        .unwrap()
+        .unwrap();
+    // The same readers are still in the group, but one is no longer Family.
+    know_peer(&root, "friend");
+    let model = Recording(Mutex::new(Vec::new()));
+    d.run_turn_unjournaled(&req, &model, CancelToken::new())
+        .unwrap();
+    let sent = serde_json::to_string(&model.0.lock().unwrap()[0].messages).unwrap();
+    assert!(
+        sent.contains("sense_status") && sent.contains("bring a map"),
+        "{sent}"
+    );
+    assert!(!sent.contains("no calls after six"), "{sent}");
+    assert!(!sent.contains("keep my job private"), "{sent}");
+}
+
+#[test]
 fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
     use ouro_sense_host::identity::{GroupChat, Participant};
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
+    know_peer(&root, "family");
+    let private = limit("friend-peer", "friend-owner", "keep my job private", None);
+    impressions(&root, "a", json!([private]));
     write(
         &root,
         "desk/home/private/task.md",
@@ -3370,7 +3433,7 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
     let sam = who(SAM, "friend-sam");
     let context = |chat: &str, participants: Vec<Participant>, count: Option<usize>| {
         clock.advance(1);
-        let key = format!("imessage:imessage:bb:msg:{chat}");
+        let key = format!("imessage:imessage:bb:msg:{chat}:{}", clock.now_ms());
         let handles: Vec<_> = participants.iter().map(|p| &p.handle).collect();
         let mut payload = json!({"params":{
             "transport":"imessage", "conversation_id":chat, "sender_external_id":OWNER,
@@ -3389,7 +3452,10 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
         )
         .unwrap();
         arc.begin_turn(&key, 1, clock.now_ms()).unwrap();
-        let mut req = TurnRequest::new(&format!("imessage:{chat}"), "hi");
+        let mut req = TurnRequest::new(
+            &format!("imessage:{chat}"),
+            &format!("hello at {}", clock.now_ms()),
+        );
         req.transport = Some("imessage".into());
         req.inbound_key = Some(key.clone());
         req.trust = Trust::Family;
@@ -3402,16 +3468,31 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
         d.run_turn_unjournaled(&req, &model, CancelToken::new())
             .unwrap();
         arc.complete_turn(&key).unwrap();
-        turn_context(&model.0.lock().unwrap()[0])
+        model.0.into_inner().unwrap().remove(0)
     };
+    let family = context("family", vec![pat.clone()], Some(1));
+    let original = format!("hello at {}", clock.now_ms());
+    let changed = context("family", vec![pat.clone(), sam.clone()], Some(2));
+    let replay = changed
+        .messages
+        .iter()
+        .map(Message::text)
+        .collect::<String>();
+    assert!(
+        replay.contains(&original),
+        "the chat's words stay: {replay}"
+    );
+    assert!(!replay.contains("keep my job private"), "{replay}");
+    let family = turn_context(&family);
     let restricted = [
         context("mixed", vec![pat.clone(), sam], Some(2)),
         context("unnamed", vec![], Some(0)),
         context("partial", vec![pat.clone()], Some(2)),
         context("cached", vec![pat.clone()], None),
-        context("empty-event", vec![pat.clone()], Some(0)),
-    ];
-    let family = context("family", vec![pat], Some(1));
+        context("empty-event", vec![pat], Some(0)),
+    ]
+    .each_ref()
+    .map(turn_context);
     assert!(family.contains("home/private (updated 1h ago)"), "{family}");
     for board in &restricted {
         assert!(!board.contains("home/private"), "{board}");
@@ -3424,6 +3505,7 @@ fn a_chat_a_friend_reads_does_not_get_an_unlinked_send() {
         "title-DUE42",
         "words-CLOSED43",
         "step-CLOSED43",
+        "keep my job private",
     ] {
         assert!(family.contains(marker), "missing Family control: {marker}");
         for board in &restricted {
@@ -4546,7 +4628,8 @@ fn a_limit_a_person_set_is_in_every_family_turn_until_its_date_or_until_it_is_li
     let seen = turn_context(&model.0.lock().unwrap()[0]);
     assert!(seen.contains(DEFERRED), "{seen}");
     // A chat a friend reads is told nothing of it.
-    assert!(!context("chat-sam", Trust::Friend).contains("limits people set"));
+    let restricted = context("chat-sam", Trust::Friend);
+    assert!(!restricted.contains(DEFERRED) && !restricted.contains("don't message Sam"));
 
     clock.advance(30 * MIN);
     let seen = context(OWNER_CHAT, Trust::Family);
@@ -4559,8 +4642,83 @@ fn a_limit_a_person_set_is_in_every_family_turn_until_its_date_or_until_it_is_li
         let merged = format!("[\n{},\n{},\n{{\"id\":\"end\"}}]\n", lines[0], lines[1]);
         write(&root, "friends/_impressions/b.jsonl", &merged);
         let seen = context(OWNER_CHAT, Trust::Family);
-        assert!(!seen.contains("limits people set"), "lifted: {seen}");
+        assert!(!seen.contains("don't message Sam"), "lifted: {seen}");
     }
+}
+
+#[test]
+fn a_limit_about_an_agent_reaches_its_family_chat_and_other_family_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    know_peer(&root, "family");
+    let agent =
+        json!({"id": "friend-scout", "name": "Scout", "kind": "agent", "trustLevel": "family"});
+    write(&root, "friends/friend-scout.json", &agent.to_string());
+    let ends = "2026-12-20T15:00:00Z";
+    let about_peer = limit(
+        "friend-peer",
+        "friend-owner",
+        "keep my job private",
+        Some(ends),
+    );
+    let mut by_agent = limit("friend-scout", "friend-peer", "ask before calling", None);
+    by_agent["id"] = json!("i-2");
+    let mut by_owner = limit("friend-scout", "friend-owner", "ask before calling", None);
+    by_owner["id"] = json!("i-3");
+    let mut dated = limit(
+        "friend-scout",
+        "friend-peer",
+        "ask before calling",
+        Some(ends),
+    );
+    dated["id"] = json!("i-4");
+    impressions(&root, "a", json!([about_peer, by_agent, by_owner, dated]));
+
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let peer_chat = || {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new(&format!("a2a:{PEER}"), "hello");
+        req.friend_id = Some("friend-peer".into());
+        req.trust = Trust::Family;
+        d.run_turn(&req, &model).unwrap();
+        turn_context(&model.0.into_inner().unwrap()[0])
+    };
+    for seen in [
+        peer_chat(),
+        turn_context(&asked(&d, "scheduled:x", Trust::Family, "go on")[0]),
+    ] {
+        let line = format!("- About Biscuit, Pat said, until {ends}: \"keep my job private\"");
+        assert!(seen.contains(&line), "{seen}");
+        assert!(
+            seen.contains("- About Scout, Biscuit said: \"ask before calling\""),
+            "{seen}"
+        );
+        assert!(
+            seen.contains("- About Scout, Pat said: \"ask before calling\""),
+            "{seen}"
+        );
+        assert!(
+            seen.contains(&format!(
+                "- About Scout, Biscuit said, until {ends}: \"ask before calling\""
+            )),
+            "{seen}"
+        );
+    }
+    let restricted = turn_context(&asked(&d, "chat-sam", Trust::Friend, "hi")[0]);
+    assert!(
+        !restricted.contains("keep my job private") && !restricted.contains("ask before calling")
+    );
+
+    clock.advance(30 * MIN);
+    let seen = peer_chat();
+    assert!(!seen.contains("keep my job private"), "{seen}");
+    assert_eq!(seen.matches("ask before calling").count(), 2, "{seen}");
+    impressions(&root, "b", json!([{"id": "i-2", "forgotten": ends}]));
+    clock.advance(1);
+    let seen = peer_chat();
+    assert!(!seen.contains("About Scout, Biscuit said"), "{seen}");
+    assert!(seen.contains("About Scout, Pat said"), "{seen}");
 }
 
 #[test]
@@ -4588,6 +4746,10 @@ fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
     let unknown = limit("friend-owner", "friend-gone", "he hates mornings", None);
     let namesakes = limit("friend-same", "friend-same", "about the other Pat", None);
     impressions(&root, "b", json!([sam, unknown, namesakes]));
+    // Even a peer that serves Pat gets neither a limit about itself nor one it set about Pat.
+    let about_peer = limit("friend-peer", "friend-owner", "keep my job private", None);
+    let by_peer = limit("friend-owner", "friend-peer", "ask before calling", None);
+    impressions(&root, "c", json!([about_peer, by_peer]));
     let clock = Arc::new(ManualClock::new(T1430));
     let d = Daemon::open(&root)
         .unwrap()
@@ -4638,6 +4800,12 @@ fn a_limit_reaches_the_family_agents_who_serve_the_same_person() {
         left(),
         json!([{"about": "Pat", "text": DEFERRED}, {"about": "Pat", "text": "not on Sundays"}])
     );
+    // A limit that never goes on a board doesn't use up a keepOffBoard entry either.
+    let mut agent: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("agent.json")).unwrap()).unwrap();
+    agent["senses"]["a2a"]["keepOffBoard"] = json!(["Biscuit"]);
+    write(&root, "agent.json", &agent.to_string());
+    assert_eq!(d.peer_board()["kept_off"]["unused"], json!(["Biscuit"]));
     impressions(&root, "a", json!([pat("not on Sundays")]));
     assert_eq!(left(), json!([{"about": "Pat", "text": "not on Sundays"}]));
 

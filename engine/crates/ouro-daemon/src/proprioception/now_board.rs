@@ -23,7 +23,7 @@ use ouro_arc::{
     RunningInbound, ScheduledTask, Span, TASK_PAUSED, day_from_ms, lifecycle_open, record_due_ms,
     record_time_ms,
 };
-use ouro_core::{Message, Role};
+use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
     Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Step, Work, Working,
 };
@@ -68,7 +68,7 @@ fn place(on: &str, what: &str) -> String {
 
 impl View<'_> {
     /// The sense may have normalized away an unreadable iMessage address. Check the
-    /// opening event, not today's chat membership. This only narrows the now board.
+    /// opening event, not today's chat membership, before showing the board or limits.
     pub(crate) fn for_board(mut self, req: &crate::TurnRequest) -> Self {
         if let Some(group) = &req.group {
             if self.whole
@@ -82,6 +82,16 @@ impl View<'_> {
             }
         }
         self
+    }
+
+    /// A Family sender in a restricted group may see what was said there, but not a
+    /// previous Family turn's private context. The sender's authority stays the same.
+    pub(crate) fn history_trust(&self, sender: Trust) -> Trust {
+        if !self.whole && sender == Trust::Family {
+            Trust::Friend
+        } else {
+            sender
+        }
     }
 
     fn complete_roster(&self, key: Option<&str>, group: &GroupChat) -> bool {

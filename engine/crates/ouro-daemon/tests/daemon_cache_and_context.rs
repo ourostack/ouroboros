@@ -758,6 +758,7 @@ fn whichever_turn_comes_next_hears_an_unseen_cut_once_and_a_guest_gets_no_dates(
         ),
         ("other", Trust::Friend, "Turn times unknown."),
         ("waiting", Trust::Friend, "Turn times unknown."),
+        ("unknown-roster", Trust::Family, "Turn times unknown."),
     ] {
         check_unseen_cut(next, trust, times);
     }
@@ -781,6 +782,9 @@ fn check_unseen_cut(next: &str, trust: Trust, times: &str) {
     let model = Scripted::new(|_, _| reply("Checked.", usage(900, 12, 0, 0)));
     let mut req = turn("ledger", "Which store did we choose?", next);
     req.trust = trust;
+    if next == "unknown-roster" {
+        req.group = Some(Default::default());
+    }
     for req in [req, turn("ledger", "Next batch?", "later")] {
         let report = d
             .run_turn_unjournaled(&req, model.as_ref(), CancelToken::new())

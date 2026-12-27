@@ -1,17 +1,17 @@
-//! The limits people set ("not before the 4th", "don't message Sam"), in front of every turn that
+//! The limits people and agents set ("not before the 4th", "don't message Sam"), in every turn that
 //! only Family reads, whoever or whatever started it: a chat, another agent's message, a
 //! scheduled task, a monitor, a habit.
 //!
-//! friends keeps them as stated impressions, and its picture of a room shows the ones about who is
-//! in that room. A turn that relays someone's ask, or wakes on a prompt written last week, has no
-//! such room, so it reads them here. A Family peer's come with its board
+//! friends keeps them as stated impressions. Its picture of a room can show limits about people
+//! there, but leaves out agents. A Family turn reads both here, even without a room. A Family
+//! peer's limits about people come with its board
 //! ([`super::peer_board`]), replaced whole by the next one it sends, so one lifted there goes with
 //! its next message, and nothing keeps a copy. It is information; nothing is held.
 //!
 //! A turn reads them once, as it starts: one that waits for an approval goes on with what it had.
 
 use super::now_board::View;
-use super::peer_board::{boards, both, is_agent};
+use super::peer_board::{boards, both, first, is_agent};
 use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms, without_forgotten};
 use ouro_core::redact::SecretRedactor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
@@ -45,14 +45,26 @@ fn ms(at: Option<&str>) -> Option<u64> {
     parse_iso8601_utc_ms(at?).ok()
 }
 
-/// The limits about people that friends has on record in this bundle and that hold now.
-pub(super) fn own(bundle_root: &Path, friends: &[FriendRecord], now_ms: u64) -> Vec<Limit> {
+pub(super) enum Audience {
+    Turn,
+    PeerBoard,
+}
+
+/// A local Family turn can name agents as subjects and speakers. A board names only people.
+pub(super) fn own(
+    bundle_root: &Path,
+    friends: &[FriendRecord],
+    now_ms: u64,
+    audience: Audience,
+) -> Vec<Limit> {
     let name = |id: &Value| {
         let friend = friends
             .iter()
             .find(|f| Some(f.id.as_str()) == id.as_str())?;
-        let first = friend.name.split_whitespace().next()?.to_string();
-        (!is_agent(friend)).then_some(first)
+        if matches!(audience, Audience::PeerBoard) && is_agent(friend) {
+            return None;
+        }
+        first(friend)
     };
     let files = std::fs::read_dir(bundle_root.join("friends/_impressions"));
     let kept: Vec<Value> = files
@@ -85,7 +97,9 @@ pub(super) fn own(bundle_root: &Path, friends: &[FriendRecord], now_ms: u64) -> 
         })
         .collect();
     // The folder lists in any order; the turn and the board read the same each time.
-    limits.sort_by(|a, b| (&a.about, &a.text).cmp(&(&b.about, &b.text)));
+    limits.sort_by(|a, b| {
+        (&a.about, &a.text, &a.said_by, &a.until).cmp(&(&b.about, &b.text, &b.said_by, &b.until))
+    });
     limits
 }
 
@@ -105,7 +119,7 @@ pub(crate) fn told(
         neutralize_turn_context_tags(&redactor.redact(&line)).into_owned()
     };
     let friends = BundleFriends::new(view.bundle_root).records();
-    let own = own(view.bundle_root, &friends, now_ms).into_iter();
+    let own = own(view.bundle_root, &friends, now_ms, Audience::Turn).into_iter();
     let mut limits: Vec<(Limit, String)> = own.map(|limit| (limit, String::new())).collect();
     for board in boards(view) {
         let (_, people) = both(&friends, &board.serves);
@@ -136,7 +150,7 @@ pub(crate) fn told(
                 && line.contains(", limit, in ")
                 && line.contains(&format!("\"{words}\""))
         });
-        if words.is_empty() || pictured || !seen.insert((about.clone(), words.clone())) {
+        if words.is_empty() || pictured {
             continue;
         }
         let by = limit.said_by.map(|by| format!(", {} said", clean(&by)));
@@ -144,17 +158,21 @@ pub(crate) fn told(
             let until = ms(Some(&until)).map_or(until, format_iso8601_utc);
             format!(", until {}", clean(&until))
         });
-        lines.push_str(&format!(
-            "\n- About {about}{}{}: \"{words}\"{}",
+        let line = format!(
+            "\n- About {about}{}{}: \"{words}\"",
             by.unwrap_or_default(),
             until.unwrap_or_default(),
-            from,
-        ));
+        );
+        if seen.insert(line.clone()) {
+            lines.push_str(&line);
+            lines.push_str(&from);
+        }
     }
     (!lines.is_empty()).then(|| {
         format!(
-            "limits people set, as they stand now. Keep to them in what you send, pass on or plan \
-             for that person, whoever asked, unless they have said otherwise since:{lines}"
+            "limits people and agents set, as they stand now. Keep to them in what you send, pass on \
+             or plan for the person or agent named, whoever asked, unless the one who set the limit \
+             has said otherwise since:{lines}"
         )
     })
 }
