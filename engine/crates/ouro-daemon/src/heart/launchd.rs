@@ -204,12 +204,20 @@ impl Service {
 /// The loaded LaunchAgents that run a `sense-<id>` for the bundle at `bundle`, by id: the program
 /// is `sense-<id>` and its `--sense-socket` is the bundle's.
 pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
-    let all = defined_senses(run, agents_dir, bundle).into_iter();
-    all.filter(|(_, service)| service.loaded(run)).collect()
+    sense_jobs(run, agents_dir, bundle, true)
 }
 
-/// [`senses`], loaded or not.
+/// Setup must see even an ambiguous definition, or it might install a competing listener.
 pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
+    sense_jobs(run, agents_dir, bundle, false)
+}
+
+fn sense_jobs(
+    run: Runner<'_>,
+    agents_dir: &Path,
+    bundle: &Path,
+    loaded_only: bool,
+) -> Vec<(String, Service)> {
     let socket = crate::default_sense_socket_path(bundle);
     let files = std::fs::read_dir(agents_dir)
         .into_iter()
@@ -219,15 +227,28 @@ pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<
         .map(|file| file.path())
         // A `.plist.bak` beside the real one holds the same label.
         .filter(|path| path.extension().is_some_and(|e| e == "plist"))
-        .filter_map(|plist| sense_definition(run, plist, &socket).ok().flatten())
+        .filter_map(|plist| {
+            let definition = sense_definition(run, plist, &socket, None).ok()??;
+            if loaded_only && (!definition.unique || !definition.job.loaded(run)) {
+                return None;
+            }
+            Some((definition.id, definition.job))
+        })
         .collect()
+}
+
+struct SenseDefinition {
+    id: String,
+    job: Service,
+    unique: bool,
 }
 
 fn sense_definition(
     run: Runner<'_>,
     plist: PathBuf,
     socket: &Path,
-) -> Result<Option<(String, Service)>, String> {
+    wanted: Option<&str>,
+) -> Result<Option<SenseDefinition>, String> {
     let text = run(
         "plutil",
         &["-convert", "json", "-o", "-", &plist.to_string_lossy()],
@@ -236,36 +257,35 @@ fn sense_definition(
     let Some(args) = program_arguments(&value) else {
         return Ok(None);
     };
-    let Some(id) = sense_id(&args, socket)? else {
+    let Some(id) = sense_id(&args, socket) else {
         return Ok(None);
     };
-    let label = value["Label"].as_str().ok_or("missing launchd job label")?;
-    Ok(Some((id.into(), Service::new(run, label, plist)?)))
-}
-
-fn sense_id<'a>(args: &'a [String], socket: &Path) -> Result<Option<&'a str>, String> {
-    let Some(id) = args
-        .first()
-        .and_then(|p| Path::new(p).file_name())
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("sense-"))
-    else {
-        return Ok(None);
-    };
-    if !args
-        .windows(2)
-        .any(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)
-    {
+    if wanted.is_some_and(|wanted| wanted != id) {
         return Ok(None);
     }
+    let label = value["Label"].as_str().ok_or("missing launchd job label")?;
+    Ok(Some(SenseDefinition {
+        id: id.into(),
+        job: Service::new(run, label, plist)?,
+        unique: unique_endpoint(&args),
+    }))
+}
+
+fn sense_id<'a>(args: &'a [String], socket: &Path) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)?;
+    Path::new(args.first()?)
+        .file_name()?
+        .to_str()?
+        .strip_prefix("sense-")
+}
+
+fn unique_endpoint(args: &[String]) -> bool {
     // A later flag can override the first one. Neither order proves exclusive ownership.
     let endpoints = args
         .iter()
         .filter(|a| *a == "--sense-socket" || *a == "--stdio" || a.starts_with("--sense-socket="));
-    if endpoints.count() != 1 {
-        return Err(format!("sense-{id} has conflicting connection arguments"));
-    }
-    Ok(Some(id))
+    endpoints.count() == 1
 }
 
 /// The daemons running on `bundle`, whoever started them, by pid with their command lines: the
