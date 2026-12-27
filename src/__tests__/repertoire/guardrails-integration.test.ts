@@ -2,43 +2,12 @@ import { describe, it, expect, vi, beforeEach } from "vitest"
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { execTool, getToolsForChannel } from "../../repertoire/tools"
+import { execTool } from "../../repertoire/tools"
 import type { ToolContext } from "../../repertoire/tools"
 import { getChannelCapabilities } from "@ouro.bot/friends"
 
 describe("guardrails integration — full flow", () => {
-  it("acquaintance: ouro whoami passes guardrails (reaches handler)", async () => {
-    const ctx = {
-      signin: async () => undefined,
-      context: {
-        friend: {
-          id: "f1",
-          name: "NewPerson",
-          trustLevel: "acquaintance",
-          externalIds: [],
-          tenantMemberships: [],
-          toolPreferences: {},
-          notes: {},
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          schemaVersion: 1,
-        },
-        channel: getChannelCapabilities("teams"),
-      },
-    } as unknown as ToolContext
-
-    // ouro may not be in PATH in test env, so handler may throw.
-    // The key assertion: it does NOT return a trust-block reason — it reaches the handler.
-    try {
-      const result = await execTool("shell", { command: "echo ouro-whoami-passthrough" }, ctx)
-      // If ouro whoami equivalent is allowed, the handler runs
-      expect(result.trim()).toBe("ouro-whoami-passthrough")
-    } catch {
-      // Handler error is fine — proves guardrail allowed it through
-    }
-  })
-
-  it("acquaintance: ouro task board gets trust-level block reason", async () => {
+  it("an acquaintance's shell command is refused", async () => {
     const ctx = {
       signin: async () => undefined,
       context: {
@@ -59,17 +28,17 @@ describe("guardrails integration — full flow", () => {
     } as unknown as ToolContext
 
     const result = await execTool("shell", { command: "ouro task board" }, ctx)
-    expect(result).toMatch(/friend|vouch|closer/i)
+    expect(result).toContain("shell is only for my family")
   })
 
-  it("trusted friend: npm install succeeds through execTool", async () => {
+  it("runs a family member's shell command", async () => {
     const ctx = {
       signin: async () => undefined,
       context: {
         friend: {
           id: "f1",
-          name: "TrustedFriend",
-          trustLevel: "friend",
+          name: "Family",
+          trustLevel: "family",
           externalIds: [],
           tenantMemberships: [],
           toolPreferences: {},
@@ -148,67 +117,6 @@ describe("guardrails integration — full flow", () => {
       expect(await execTool("write_file", { path: soul, content: "x" }, ctxOn("telegram", "human"))).toContain("psyche edit: I changed psyche/SOUL.md.")
     } finally {
       fs.rmSync(agentRoot, { recursive: true, force: true })
-    }
-  })
-
-  it("getToolsForChannel always returns all base tools regardless of channel/context", () => {
-    const localTools = ["shell", "read_file", "write_file", "edit_file", "glob", "grep"]
-
-    // Teams with stranger
-    const teamsTools = getToolsForChannel(
-      getChannelCapabilities("teams"),
-      undefined,
-      {
-        friend: {
-          id: "f1",
-          name: "Stranger",
-          trustLevel: "stranger",
-          externalIds: [],
-          tenantMemberships: [],
-          toolPreferences: {},
-          notes: {},
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          schemaVersion: 1,
-        },
-        channel: getChannelCapabilities("teams"),
-      },
-    )
-    const teamsNames = teamsTools.map((t) => t.function.name)
-    for (const tool of localTools) {
-      expect(teamsNames).toContain(tool)
-    }
-
-    // BlueBubbles with acquaintance
-    const bbTools = getToolsForChannel(
-      getChannelCapabilities("bluebubbles"),
-      undefined,
-      {
-        friend: {
-          id: "f1",
-          name: "Acquaintance",
-          trustLevel: "acquaintance",
-          externalIds: [],
-          tenantMemberships: [],
-          toolPreferences: {},
-          notes: {},
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          schemaVersion: 1,
-        },
-        channel: getChannelCapabilities("bluebubbles"),
-      },
-    )
-    const bbNames = bbTools.map((t) => t.function.name)
-    for (const tool of localTools) {
-      expect(bbNames).toContain(tool)
-    }
-
-    // CLI with no context
-    const cliTools = getToolsForChannel(getChannelCapabilities("cli"))
-    const cliNames = cliTools.map((t) => t.function.name)
-    for (const tool of localTools) {
-      expect(cliNames).toContain(tool)
     }
   })
 })
