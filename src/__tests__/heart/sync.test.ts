@@ -326,8 +326,9 @@ esac
     expect(read()).toEqual([])
   })
 
-  it("keeps a pending push diagnosis when a local error intervenes during the grace period", async () => {
+  it.each(["push", "preflight"])("keeps a pending push diagnosis when a local error intervenes during the grace period: %s", async (step) => {
     const { bundle, restartAndPush, read } = fakePush()
+    if (step === "preflight") write(bundle, "untracked", "")
     write(bundle, "network", "")
     await restartAndPush()
     await restartAndPush()
@@ -335,18 +336,20 @@ esac
     const sync = await import("../../heart/sync")
     expect(sync.postTurnPush(bundle, CONFIG).error).toContain("busy")
     vi.setSystemTime(Date.now() + 60 * 60_000)
-    write(bundle, "accepted", "")
-    await restartAndPush()
+    write(bundle, step === "preflight" ? "empty" : "accepted", "")
+    const result = await restartAndPush()
+    expect(result.firstPushHeld).toBe(step === "preflight" ? true : undefined)
     expect(read()).toEqual([expect.stringContaining("couldn't reach the remote"), expect.stringContaining("recovered")])
   })
 
-  it("retains a safe diagnostic even after an unusual push failure clears before delivery", async () => {
+  it.each(["push", "preflight"])("retains a safe diagnostic even after an unusual push failure clears before delivery: %s", async (step) => {
     const { bundle, restartAndPush, read } = fakePush()
+    if (step === "preflight") write(bundle, "untracked", "")
     write(bundle, "unusual", "")
     await restartAndPush()
     vi.setSystemTime(Date.now() + 60 * 60_000)
     await restartAndPush()
-    write(bundle, "accepted", "")
+    write(bundle, step === "preflight" ? "empty" : "accepted", "")
     await restartAndPush()
     const messages = read()
     expect(messages).toEqual([expect.stringContaining("exit code 128"), expect.stringContaining("recovered")])

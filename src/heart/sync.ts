@@ -1326,7 +1326,7 @@ export function fetchRemote(agentRoot: string, config: SyncConfig, signal?: Abor
   return fetchUnlocked(agentRoot, config, agentNameFromRoot(agentRoot), signal)
 }
 
-export type RemoteRefsResult = { ok: true; refs: string[] } | { ok: false; error: string }
+export type RemoteRefsResult = { ok: true; refs: string[] } | { ok: false; error: string; exitCode: number | null }
 
 /**
  * `git ls-remote <remote> [patterns]` the way sync's own fetch and push reach
@@ -1337,9 +1337,16 @@ export type RemoteRefsResult = { ok: true; refs: string[] } | { ok: false; error
 export async function listRemoteRefs(agentRoot: string, remote: string, patterns: string[] = [], signal?: AbortSignal): Promise<RemoteRefsResult> {
   const timeoutMs = __testHooks.fetchTimeoutMs ?? SYNC_FETCH_TIMEOUT_MS
   const run = await runGitAsync(agentRoot, agentNameFromRoot(agentRoot), ["ls-remote", remote, ...patterns], timeoutMs, signal)
-  if (run.status !== 0) return { ok: false, error: describeAsyncFailure("ls-remote", run, timeoutMs) }
+  if (run.status !== 0) return { ok: false, error: describeAsyncFailure("ls-remote", run, timeoutMs), exitCode: run.status }
   const refs = run.stdout.split("\n").map((line) => line.split("\t")[1]).filter((ref): ref is string => ref !== undefined && ref.length > 0)
   return { ok: true, refs }
+}
+
+function settleRemoteAttempt(agentRoot: string): void {
+  // A sustained failure may have qualified while the daemon was stopped or between checks.
+  if (fs.existsSync(pendingSyncPath(agentRoot))) reconcileSyncNotices(agentRoot, "writer", true)
+  settlePendingSync(agentRoot)
+  reconcileSyncNotices(agentRoot, "writer", true)
 }
 
 /**
@@ -1354,7 +1361,9 @@ async function holdFirstPush(agentRoot: string, config: SyncConfig, agentName: s
   const listed = await listRemoteRefs(agentRoot, config.remote, [], signal)
   if (!listed.ok) {
     const error = `could not check whether ${config.remote} is empty before pushing to it: ${listed.error}`
-    recordPendingSync(agentRoot, `git push failed: ${error}`, refusedSyncKey(listed.error) ? "auth-failed" : "unknown", [], undefined, { preflight: true })
+    recordPendingSync(agentRoot, `git push failed: ${error}`, refusedSyncKey(listed.error) ? "auth-failed" : "unknown", [], undefined, {
+      preflight: true, exitCode: listed.exitCode,
+    })
     return { ok: false, error }
   }
   if (listed.refs.length > 0) return null
@@ -1369,10 +1378,7 @@ async function holdFirstPush(agentRoot: string, config: SyncConfig, agentName: s
     fs.writeFileSync(firstPushHeldPath(agentRoot), `${JSON.stringify({ remote: config.remote, at: new Date().toISOString() })}\n`)
     tellOwner(agentRoot, agentName, { noticeId: `sync-first-push-held:${agentName}`, text: FIRST_PUSH_HELD_NOTICE })
   }
-  if (readPreviousFailure(agentRoot)?.push?.preflight) {
-    settlePendingSync(agentRoot)
-    reconcileSyncNotices(agentRoot, "writer", true)
-  }
+  if (readPreviousFailure(agentRoot)?.push?.preflight) settleRemoteAttempt(agentRoot)
   return { ok: false, firstPushHeld: true, error: `${config.remote} is empty, so the first push waits for the owner's yes (bundle_first_push_review)` }
 }
 
@@ -1394,11 +1400,8 @@ async function pushUnlocked(agentRoot: string, config: SyncConfig, agentName: st
     const timeoutMs = __testHooks.pushTimeoutMs ?? SYNC_PUSH_TIMEOUT_MS
     const run = await runGitAsync(agentRoot, agentName, ["push", config.remote, `HEAD:refs/heads/${branch}`], timeoutMs, signal)
     if (run.status === 0) {
-      // A sustained failure may have qualified while the daemon was stopped or between checks.
-      if (fs.existsSync(pendingSyncPath(agentRoot))) reconcileSyncNotices(agentRoot, "writer", true)
-      settlePendingSync(agentRoot)
       fs.rmSync(firstPushHeldPath(agentRoot), { force: true })
-      reconcileSyncNotices(agentRoot, "writer", true)
+      settleRemoteAttempt(agentRoot)
       emitNervesEvent({
         component: "heart",
         event: "heart.sync_push_end",
