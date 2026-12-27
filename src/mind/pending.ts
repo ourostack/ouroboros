@@ -401,9 +401,10 @@ export function claimPending(pendingDir: string, options: { allTogether?: boolea
       const failedTries = (earlierFailedTries ?? 0) + (leftByCrash ? 1 : 0)
       if (failedTries >= MAX_PENDING_FAILED_TRIES) {
         // The note is written first, so a message is never out of sight with nobody told. A note that fails too gets none.
+        let notePath: string | null = null
         if (!options.allTogether && !String(message.packetId).startsWith(SET_ASIDE_NOTE)) {
           try {
-            names.push(path.basename(queueSetAsideNote(pendingDir, `${stem}.json.failed`, message)))
+            notePath = queueSetAsideNote(pendingDir, `${stem}.json.failed`, message)
           } catch (error) {
             emitNervesEvent({ level: "warn", event: "mind.pending_set_aside_error", component: "mind", message: "could not write the note about a failed pending message; a later turn tries again", meta: { pendingDir, file: name, error: errorMessage(error) } })
             continue
@@ -411,6 +412,10 @@ export function claimPending(pendingDir: string, options: { allTogether?: boolea
         }
         if (setAside()) {
           emitNervesEvent({ level: "error", event: "mind.pending_message_failed", component: "mind", message: "set aside a pending message that no turn finished; it is kept as .json.failed", meta: { pendingDir, file: name, failedTries } })
+          if (notePath) names.push(path.basename(notePath))
+        } else if (notePath) {
+          // Still in the queue, so the next claim writes the note again: don't tell the agent once a turn.
+          fs.rmSync(notePath, { force: true })
         }
         continue
       }
