@@ -855,10 +855,24 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
             monitor.relaunches
         ),
     };
-    let mut text = format!(
+    let mut text = String::new();
+    // Its prompt was written for a match, so an end without one is said before anything else.
+    if monitor.wake_on == WakeOn::Line && wake.reason != "matched" {
+        let pattern = monitor.pattern.as_deref().unwrap_or_default();
+        let since = if monitor.wakes > 1 {
+            " since it last woke you"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "No line matched `{pattern}`{since}, and the watch is over. Your prompt for this \
+             watch was written for a match, so check whether it still applies.\n"
+        ));
+    }
+    text.push_str(&format!(
         "Watch: background job `{}` running `{}` woke you: {why}.\n",
         monitor.job_id, monitor.command
-    );
+    ));
     if !wake.lines.is_empty() {
         text.push_str(&format!("Matched lines:\n{}\n", wake.lines.join("\n")));
     }
