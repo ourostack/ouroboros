@@ -112,18 +112,21 @@ pub(crate) fn facts(
             Some(name) if named => one_line(name),
             Some(name) => format!("{}, not you", one_line(name)),
             None if named => "you or about you, unclear which".into(),
-            None if let Some(name) = other() => {
-                format!("{name} or about {name}, unclear which")
+            None => {
+                let other = other();
+                let sure = other.as_ref().map_or("by name", |_| "for sure");
+                let after = match said.last() {
+                    Some(before) if before.from_agent => ", right after your message".into(),
+                    Some(before) if before.who != who => {
+                        format!(", right after {}'s message", before.who)
+                    }
+                    _ => String::new(),
+                };
+                let names = other.map_or_else(String::new, |name| {
+                    format!("; it names {name}, who it may be for or about")
+                });
+                format!("nobody {sure}{after}{names}")
             }
-            None => match said.last() {
-                Some(before) if before.from_agent => {
-                    "nobody by name, right after your message".into()
-                }
-                Some(before) if before.who != who => {
-                    format!("nobody by name, right after {}'s message", before.who)
-                }
-                _ => "nobody by name".into(),
-            },
         };
         let named = if named { "is" } else { "isn't" };
         lines.push(format!(
@@ -429,7 +432,7 @@ mod tests {
             ("thanks @nora", "Nora Field, not you", "isn't"),
             (
                 "Can you text Nora?",
-                "Nora Field or about Nora Field, unclear which",
+                "nobody for sure, right after Nora Field's message; it names Nora Field, who it may be for or about",
                 "isn't",
             ),
             (
