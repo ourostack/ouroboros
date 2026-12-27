@@ -1,12 +1,11 @@
 //! A TCP stream that is safe to read with a short timeout, over and over.
 
-use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::io::{Read, Result, Write};
 use std::net::TcpStream;
 
 /// Windows can answer a read that times out just as data arrives with `WSA_IO_PENDING`
 /// ("Overlapped I/O operation is in progress"), and the data is gone: seen on `windows-latest`
-/// and `windows-2022` (#3590). So this waits with a peek, which takes nothing, and reads only
-/// what is already there.
+/// and `windows-2022` (#3590). So this waits first, and reads only what is already there.
 #[derive(Debug)]
 pub struct PolledStream(TcpStream);
 
@@ -24,7 +23,25 @@ impl PolledStream {
 /// Waits, for as long as the stream's read timeout, until it has something to read: `true` for
 /// data, `false` for its end. It takes nothing. "Nothing yet" is `WouldBlock` or `TimedOut`.
 pub fn wait(stream: &TcpStream) -> Result<bool> {
-    stream.peek(&mut [0]).map(|n| n > 0).map_err(quiet)
+    #[cfg(windows)]
+    until_ready(stream)?;
+    stream.peek(&mut [0]).map(|n| n > 0)
+}
+
+/// Asks Windows when the stream is ready, so that no call on it, not even a peek, is ever the one
+/// that times out.
+#[cfg(windows)]
+fn until_ready(stream: &TcpStream) -> Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = stream
+        .read_timeout()?
+        .map(Timespec::try_from)
+        .transpose()
+        .map_err(std::io::Error::other)?;
+    match poll(&mut [PollFd::new(stream, PollFlags::IN)], timeout.as_ref())? {
+        0 => Err(std::io::ErrorKind::WouldBlock.into()),
+        _ => Ok(()),
+    }
 }
 
 impl Read for PolledStream {
@@ -44,20 +61,10 @@ impl Write for PolledStream {
     }
 }
 
-/// A peek that ended early took nothing, so it only means "nothing yet". `WSAEINTR` was seen on
-/// the read after a `WSA_IO_PENDING` one, never yet on a peek.
-fn quiet(e: Error) -> Error {
-    const WSA_IO_PENDING: i32 = 997;
-    const WSAEINTR: i32 = 10004;
-    match e.raw_os_error() {
-        Some(WSA_IO_PENDING | WSAEINTR) => ErrorKind::WouldBlock.into(),
-        _ => e,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use std::net::{Shutdown, TcpListener};
     use std::time::Duration;
 
@@ -88,15 +95,5 @@ mod tests {
         stream.flush().unwrap();
         peer.read_exact(&mut buf[..3]).unwrap();
         assert_eq!(&buf[..3], b"bye");
-    }
-
-    #[test]
-    fn windows_ending_a_peek_early_is_only_a_quiet_moment() {
-        for early in [997, 10004] {
-            let e = quiet(Error::from_raw_os_error(early));
-            assert_eq!(e.kind(), ErrorKind::WouldBlock);
-        }
-        let gone = quiet(ErrorKind::ConnectionReset.into());
-        assert_eq!(gone.kind(), ErrorKind::ConnectionReset);
     }
 }

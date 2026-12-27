@@ -12,27 +12,48 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-2022]
-        code: [before, after]
+        os: [windows-latest]
+        code: [before, after, poll]
+        copy: [1, 2, 3]
+        include:
+          - { os: windows-2022, code: after, copy: 1 }
+          - { os: windows-2022, code: poll, copy: 1 }
     defaults:
       run:
         shell: bash
         working-directory: engine
     env:
-      RACE_SECS: 420
+      RACE_SECS: 300
     steps:
       - run: git config --global core.autocrlf false
         working-directory: .
       - uses: actions/checkout@v6
-      - if: matrix.code == 'before'
+        with:
+          fetch-depth: 0
+      - if: matrix.code != 'poll'
         working-directory: .
-        run: git apply -R fix.patch
-      - run: git diff --stat
+        run: git checkout ${{ matrix.code == 'before' && 'fdbc0e79b' || '5bef6f42c' }} -- engine/crates/ouro-daemon/src/control_api.rs engine/crates/ouro-daemon/src/control_api/turns.rs engine/senses/sense-ahp/src/conn.rs engine/crates/ouro-sense-sdk/src/polled.rs engine/crates/ouro-sense-sdk/Cargo.toml engine/Cargo.toml engine/Cargo.lock
+      - run: cat probe_turns.txt >> crates/ouro-daemon/src/control_api/turns.rs
       - run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo test --locked -p sense-ahp -p ouro-daemon --no-run
+      - name: Keep crash dumps
+        shell: pwsh
+        run: |
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Force -Path $k | Out-Null
+          New-ItemProperty -Force -Path $k -Name DumpFolder -Value 'C:\dumps' -PropertyType ExpandString | Out-Null
+          New-ItemProperty -Force -Path $k -Name DumpType -Value 2 -PropertyType DWord | Out-Null
       - run: cargo test --locked -p sense-ahp --test sense-ahp race -- --ignored --nocapture
-        if: always()
       - run: cargo test --locked -p ouro-daemon --test ouro-daemon race::race -- --ignored --nocapture
         if: always()
       - run: cargo test --locked -p ouro-daemon --lib race_detached -- --ignored --nocapture
         if: always()
+      - name: Read crash dumps
+        if: always()
+        shell: pwsh
+        run: |
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Get-ChildItem C:\dumps -ErrorAction SilentlyContinue | ForEach-Object {
+            "DUMP $($_.Name)"
+            & $cdb -z $_.FullName -c '.lines; .ecxr; r; kv 40; !address @rip; q' 2>&1 | Select-Object -Last 90
+          }
+          exit 0
