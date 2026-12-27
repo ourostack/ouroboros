@@ -456,6 +456,75 @@ fn only_a_listed_verified_peer_can_stage_files_and_bad_parts_never_reach_a_turn(
 }
 
 #[test]
+fn a_missing_card_and_the_old_size_refusal_deliver_the_caption_once() {
+    use crate::delivery::{peer, sealed_in};
+    let (url, log) = peer(vec![
+        (404, "no card"),
+        (413, r#"{"error":"payload_too_large"}"#),
+        (
+            200,
+            r#"{"jsonrpc":"2.0","id":$ID,"result":{"status":{"state":"submitted"}}}"#,
+        ),
+    ]);
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let alice = agent(&a, vec![endpoint(&b.did, Some(&url))], None);
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = message(&b.did, "big-for-old-peer");
+    out.attachments
+        .push(file(dir.path(), "photo.png", "image/png", &picture()));
+    let receipt = alice.sense.handler().outbound(out.clone()).unwrap();
+    assert!(receipt.external_message_id.starts_with("a2a-text-only:"));
+    let requests = log.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    let sealed = serde_json::from_value(sealed_in(&requests[2]).clone()).unwrap();
+    let opened = sense_a2a::open_sealed_envelope(&sealed, &b).unwrap();
+    assert_eq!(opened.envelope["text"], out.text);
+    assert!(opened.envelope.get("attachments").is_none());
+    alice.sense.stop();
+}
+
+#[test]
+fn a_lost_caption_receipt_does_not_tell_the_sender_nothing_went_out() {
+    let (url, log) = crate::delivery::peer(vec![
+        (403, r#"{"error":"bad_send_credential"}"#),
+        (202, "broken receipt"),
+    ]);
+    let [a, b] = [(); 2].map(|()| A2AIdentity::generate().unwrap());
+    let relay = Arc::new(RelayClient::new(&url, &a).unwrap());
+    let handler = sense_a2a::A2AHandler::new(
+        a,
+        HashMap::from([(b.did.clone(), named(&b, "bob"))]),
+        Some(relay),
+        Arc::new(sense_a2a::ShutdownSignal::default()),
+        Arc::new(NullSink),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = message(&b.did, "lost");
+    out.attachments
+        .push(file(dir.path(), "note.txt", "text/plain", b"note"));
+    let err = handler.outbound(out).unwrap_err();
+    assert_eq!(log.lock().unwrap().len(), 2);
+    assert_eq!(err.data.as_ref().unwrap()["may_have_arrived"], true);
+    assert!(err.message.contains("may have been delivered"), "{err:?}");
+}
+
+#[test]
+fn the_relay_sender_list_preserves_text_when_file_digests_do_not_fit() {
+    let relay = FakeRelay::start();
+    let me = A2AIdentity::generate().unwrap();
+    let inbox = relay.join(&me);
+    let peers: Vec<_> = (0..489)
+        .map(|_| A2AIdentity::generate().unwrap().did)
+        .collect();
+    let text = inbox.sender_digests(peers.iter());
+    assert!(json!({"senders":text}).to_string().len() <= 64 * 1024);
+    assert_eq!(text.len(), peers.len());
+    let both = inbox.sender_digests(peers[..488].iter());
+    assert_eq!(both.len(), 976);
+    assert_eq!(both.intersection(&text).count(), 488);
+}
+
+#[test]
 fn two_agents_that_never_had_a_direct_route_talk_even_while_one_is_off() {
     let relay = FakeRelay::start();
     let (a, b) = (

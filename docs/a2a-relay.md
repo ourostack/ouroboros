@@ -62,6 +62,8 @@ An older peer gets just the text. The receipt lists no files and says why in `at
 
 A direct peer advertises file support on its agent card and confirms how many files it took. A relay receipt means the message is queued. A receiver that takes files adds a second sender credential digest per peer to the relay's list, so a sender can tell whether it can leave files there even while the receiver is offline. The relay can distinguish the two credentials but cannot read the files. Keep all copies sharing an inbox on the same version: the last copy to set the list decides what the relay accepts.
 
+The [relay's 64 KiB sender list](https://github.com/ourostack/friends-relay/blob/main/src/server/http.ts) holds both digests for up to 488 peers. Above that, the receiver lists only the text credentials so it can keep collecting messages. Direct sends still take files.
+
 ## Limits to know
 
 - **A message waits as long as the relay keeps it**, 7 days unless the relay's `RELAY_MESSAGE_TTL_MS` says otherwise. Agents refuse messages older than 7 days.

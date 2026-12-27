@@ -260,9 +260,9 @@ impl RelayClient {
         left
     }
 
-    /// The digests of what each of `peers` shows the relay to send here.
+    /// The full set to restore if leaving the relay fails.
     pub fn sender_digests<'a>(&self, peers: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
-        self.digests(peers, false)
+        self.digests(peers, true)
     }
 
     /// The relay has no delivery receipt from the peer. A second, independently scoped
@@ -273,10 +273,19 @@ impl RelayClient {
         peers: impl Iterator<Item = &'a String>,
         files: bool,
     ) -> BTreeSet<String> {
-        peers
-            .filter_map(|peer| self.send_credential(peer, &self.me.did, files))
-            .map(|credential| format!("{:x}", Sha256::digest(credential.as_bytes())))
-            .collect()
+        let peers: Vec<_> = peers.collect();
+        // #4015, 2026-12-27: friends-relay caps PUT /senders at 64 KiB. Each
+        // quoted hex digest with its comma adds 67 bytes. Never crowd out text.
+        let files = files && peers.len() * 2 * 67 + r#"{"senders":[]}"#.len() <= 64 * 1024;
+        let mut digests = BTreeSet::new();
+        for peer in peers {
+            for kind in std::iter::once(false).chain(files.then_some(true)) {
+                if let Some(credential) = self.send_credential(peer, &self.me.did, kind) {
+                    digests.insert(format!("{:x}", Sha256::digest(credential.as_bytes())));
+                }
+            }
+        }
+        digests
     }
 
     /// Has the relay take messages from exactly the senders with these digests.
