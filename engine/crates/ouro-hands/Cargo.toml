@@ -19,6 +19,9 @@ thiserror.workspace = true
 ureq.workspace = true
 url = "2"
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 
