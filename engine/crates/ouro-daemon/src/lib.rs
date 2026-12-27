@@ -7261,7 +7261,10 @@ impl Daemon {
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
-            let saved = looped.saved(history);
+            let mut saved = looped.saved(history).into_owned();
+            if let Some(key) = &original_key {
+                looped.keep_untold(history, &mut saved, key);
+            }
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
