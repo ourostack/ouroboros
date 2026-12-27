@@ -5388,7 +5388,8 @@ def fetch_desk(ctx: Context, into: Path) -> Optional[str]:
         with World(f"desk-{attempt}", ctx) as w:
             try:
                 w.start_daemon(FIRST_START_SECONDS)
-            except (HarnessError, OSError):
+            except (HarnessError, OSError) as err:
+                log(f"no Desk for the scenarios to share: {str(err).splitlines()[0]}")
                 return None
             releases = w.home / DESK_CACHE
 
@@ -5402,11 +5403,31 @@ def fetch_desk(ctx: Context, into: Path) -> Optional[str]:
                 ctx.desk = into
                 log(f"Desk downloaded on try {attempt}")
                 return None
-            why = w.log_tail("ouro-v2", 5)
-        log(f"Desk did not download on try {attempt} of {DESK_FETCH_TRIES}:\n{why}")
+        log(f"Desk did not download on try {attempt} of {DESK_FETCH_TRIES}")
     return (f"could not download Desk from GitHub in {DESK_FETCH_TRIES} tries of "
-            f"{DESK_FETCH_SECONDS:.0f}s, so no scenario ran. This says nothing about the change "
-            "being tested: check this machine's connection to GitHub, then run the gate again")
+            f"{DESK_FETCH_SECONDS:.0f}s, so no scenario ran. {why_no_desk()}")
+
+
+def why_no_desk() -> str:
+    """Whether this machine or the build is why Desk didn't come: `ouro-v2` keeps its own reason
+    in memory, so this asks GitHub for the pinned commit the way it does."""
+    pin = json.loads((ENGINE_DIR / "crates/ouro-daemon/desk.lock.json").read_text())
+    url = f"https://github.com/{pin['repository']}.git"
+    with tempfile.TemporaryDirectory(prefix="ouro-lived-in-pin-") as folder:
+        try:
+            subprocess.run(["git", "init", "-q", folder], check=True, capture_output=True)
+            subprocess.run(["git", "-C", folder, "fetch", "-q", "--depth=1", "--filter=tree:0", url,
+                            pin["commit"]], check=True, capture_output=True, text=True,
+                           timeout=DESK_FETCH_SECONDS, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        except subprocess.TimeoutExpired:
+            said = "no answer"
+        except (OSError, subprocess.CalledProcessError) as err:
+            said = str(getattr(err, "stderr", "") or err).strip()
+        else:
+            return ("git gets the pinned commit here now, so if this repeats, look at how this "
+                    "build fetches Desk (`desk.lock.json` and `hands/desk.rs`)")
+    return (f"git can't get the pinned commit here either ({said}): that is this machine's "
+            "connection to GitHub, unless it says the commit in `desk.lock.json` isn't there")
 
 
 def run_one(sid: str, ctx: Context) -> ScenarioResult:
