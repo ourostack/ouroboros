@@ -150,12 +150,12 @@ export async function stopProcessTree(root: number, list: () => ProcessRow[] = l
 function kill(group: number | undefined, known: number[], list: () => ProcessRow[]): void {
   const { found, listed } = pause(group, known, list)
   const groupRefused = group && refusal(-group, "SIGKILL")
-  if (groupRefused && !listed) throw groupRefused
   const refused = new Map<number, unknown>()
   for (const pid of found) {
     const why = refusal(pid, "SIGKILL")
     if (why) refused.set(pid, why)
   }
+  if (groupRefused && !listed) throw groupRefused
   // macOS also refuses a signal to a process that has ended and waits to be collected. That one needs no stopping.
   const running = refused.size === 0 ? undefined : list().find(({ pid, ended }) => !ended && refused.has(pid))
   if (running) throw refused.get(running.pid)
