@@ -1,0 +1,1 @@
+When a turn moves between machines, Ouro checks for a previous send under both machines' keys. If it finds an attempt without a receipt, it stops and tells you to check the chat rather than passing the message on again.
