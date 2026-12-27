@@ -9,66 +9,118 @@ use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const RECORD: &str = "state/daemon-run.json";
 const PANIC: &str = "state/daemon-panic.json";
+/// Held while the daemon runs. Its modification time says when the daemon was last seen running,
+/// which is all a kill leaves behind.
 const LOCK: &str = "state/daemon-running.lock";
+/// 10 s: Claude 2026-12-27, close enough to say when a killed daemon stopped, and one timestamp
+/// write each time; guess.
+const SEEN_EVERY_MS: u64 = 10_000;
+/// 30 s: Claude 2026-12-27, longer than a stopping daemon's last sync should take. Past it the new
+/// daemon starts anyway, without this record; guess.
+const OUTGOING_WAIT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Run {
     id: u64,
     pid: u32,
     started_at_ms: u64,
     panic_at_ms: Option<u64>,
+    /// The source line that panicked. Its words go only to the daemon's log.
+    panic_at: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Interruption {
     run: Run,
+    /// When a run that left no reason was last seen, to within [`SEEN_EVERY_MS`].
+    last_seen_at_ms: Option<u64>,
     restarted_at_ms: Option<u64>,
 }
 
+fn duration(ms: u64) -> String {
+    let s = ms.div_ceil(1000);
+    match s {
+        0..=119 => format!("{s}s"),
+        120..=7199 => format!("{}m", s / 60),
+        7200..=172_799 => format!("{}h {}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d {}h", s / 86_400, s % 86_400 / 3600),
+    }
+}
+
 impl Interruption {
-    fn downtime_ms(self) -> Option<u64> {
-        self.restarted_at_ms?.checked_sub(self.run.panic_at_ms?)
+    fn new(root: &Path, run: Run, restarted_at_ms: Option<u64>) -> Self {
+        let last_seen_at_ms = run.panic_at_ms.is_none().then(|| {
+            let touched = std::fs::metadata(root.join(LOCK))
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |at| at.as_millis() as u64);
+            touched.max(run.started_at_ms)
+        });
+        Self {
+            run,
+            last_seen_at_ms,
+            restarted_at_ms,
+        }
     }
 
-    fn summary(self) -> String {
-        let stop = match self.run.panic_at_ms {
-            Some(at) => format!(
-                "The daemon stopped after a panic at {}.",
-                format_iso8601_utc(at)
-            ),
-            None => format!(
-                "The daemon started at {} and stopped unexpectedly. Stop time unknown; no reason recorded.",
-                format_iso8601_utc(self.run.started_at_ms)
-            ),
-        };
-        let restart = self.restarted_at_ms.map_or_else(
-            || "It has not restarted.".into(),
-            |at| format!("It restarted at {}.", format_iso8601_utc(at)),
-        );
-        let duration = match self.downtime_ms() {
-            Some(ms) => format!("Downtime: {}.{:03} seconds.", ms / 1000, ms % 1000),
-            None => "Downtime unknown.".into(),
-        };
-        format!("{stop} {restart} {duration}")
+    /// Exact after a panic. After a kill, the longest it can have been.
+    fn downtime_ms(&self) -> Option<u64> {
+        self.restarted_at_ms?
+            .checked_sub(self.run.panic_at_ms.or(self.last_seen_at_ms)?)
     }
 
-    fn status(self) -> Value {
+    fn summary(&self) -> String {
+        let stop = match (self.run.panic_at_ms, self.last_seen_at_ms) {
+            (Some(at), _) => format!(
+                "The daemon panicked at {}{}. Its log has the panic's message.",
+                format_iso8601_utc(at),
+                (self.run.panic_at.as_ref()).map_or_else(String::new, |at| format!(", in {at}"))
+            ),
+            (None, seen) => format!(
+                "The daemon stopped without a clean exit; no reason recorded, as after a kill or a \
+                 power cut. It was last seen running at {}.",
+                format_iso8601_utc(seen.unwrap_or(self.run.started_at_ms))
+            ),
+        };
+        let restart = match (self.restarted_at_ms, self.downtime_ms()) {
+            (None, _) => "It has not restarted.".into(),
+            (Some(at), None) => format!("It restarted at {}.", format_iso8601_utc(at)),
+            (Some(at), Some(down)) => format!(
+                "It restarted at {}, down for {}{}.",
+                format_iso8601_utc(at),
+                if self.run.panic_at_ms.is_some() {
+                    ""
+                } else {
+                    "at most "
+                },
+                duration(down)
+            ),
+        };
+        format!("{stop} {restart}")
+    }
+
+    fn status(&self) -> Value {
         json!({
             "started_at_ms": self.run.started_at_ms,
             "stopped_at_ms": self.run.panic_at_ms,
+            "last_seen_at_ms": self.last_seen_at_ms,
             "restarted_at_ms": self.restarted_at_ms,
             "reason": self.run.panic_at_ms.map(|_| "panic"),
+            "panic_at": self.run.panic_at,
             "downtime_ms": self.downtime_ms(),
             "summary": self.summary(),
         })
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Record {
     active: Option<Run>,
     last: Option<Interruption>,
@@ -101,8 +153,8 @@ impl Record {
         if let Some(panic) = read::<Run>(&root.join(PANIC))?
             && Some(panic.id) != record.seen_panic
         {
-            record.active = Some(panic);
             record.seen_panic = Some(panic.id);
+            record.active = Some(panic);
         }
         Ok(record)
     }
@@ -124,13 +176,10 @@ fn latest(root: &Path) -> io::Result<Option<Interruption>> {
     let record = Record::read(root)?;
     // During startup the lock can already belong to the replacement, while the
     // record still names the process that died.
-    if let Some(run) = record.active
+    if let Some(run) = record.active.clone()
         && (stopped || run.panic_at_ms.is_some() || !ouro_core::turn::is_os_pid_alive(run.pid))
     {
-        return Ok(Some(Interruption {
-            run,
-            restarted_at_ms: None,
-        }));
+        return Ok(Some(Interruption::new(root, run, None)));
     }
     Ok(record.last)
 }
@@ -142,6 +191,7 @@ pub(crate) struct Foreground {
     lock: File,
     run: Run,
     serving: OnceLock<Record>,
+    seen_at_ms: AtomicU64,
     finished: OnceLock<()>,
 }
 
@@ -153,22 +203,23 @@ impl Foreground {
             if ouro_core::panics::caught() {
                 return previous(info);
             }
-            // As in end_process_on_panic, abort on any thread, but don't pass a fatal
-            // payload, path or thread name to the default stderr reporter.
+            // The time and place first, for the next start. Then the usual report, whose words
+            // may be private, goes to the daemon's own log.
             if let Some(active) = active.upgrade()
                 && active.finished.get().is_none()
             {
                 let panic = Run {
                     panic_at_ms: Some(SystemClock.now_ms()),
-                    ..active.run
+                    panic_at: info
+                        .location()
+                        .map(|l| format!("{}:{}", l.file(), l.line())),
+                    ..active.run.clone()
                 };
-                let message = if save(&active.root, PANIC, &panic).is_ok() {
-                    "Daemon panic. See `ouro-v2 status`."
-                } else {
-                    "Daemon panic. Could not save the exit time in state/."
-                };
-                let _ = writeln!(io::stderr(), "{message}");
+                if let Err(e) = save(&active.root, PANIC, &panic) {
+                    let _ = writeln!(io::stderr(), "cannot save the panic in {PANIC}: {e}");
+                }
             }
+            previous(info);
             std::process::abort();
         }));
     }
@@ -176,8 +227,23 @@ impl Foreground {
 
 impl Daemon {
     /// Arm fatal reporting before starting workers. Ordinary startup refusals leave
-    /// the previous record untouched.
-    pub fn watch_for_exit(&mut self) -> io::Result<()> {
+    /// the previous record untouched. Trouble with this record never stops a daemon starting.
+    pub fn watch_for_exit(&mut self) {
+        match self.foreground() {
+            Ok(foreground) => {
+                foreground.watch();
+                self.foreground = Some(foreground);
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "this run won't be recorded, so nothing will say how it ends: {LOCK}: {e}"
+                );
+            }
+        }
+    }
+
+    fn foreground(&self) -> io::Result<Arc<Foreground>> {
         let root = self.bundle().root();
         let lock = File::options()
             .read(true)
@@ -185,14 +251,17 @@ impl Daemon {
             .create(true)
             .truncate(false)
             .open(root.join(LOCK))?;
-        // Startup serializes new writers. With a descriptor, refuse a second live
-        // daemon; without one, let the outgoing process finish its final sync first.
-        if crate::read_descriptor(root).is_some() {
-            lock.try_lock_shared()?;
-            lock.unlock()?;
+        // Let an outgoing process finish its final sync and say that it stopped cleanly.
+        let give_up = Instant::now() + OUTGOING_WAIT;
+        while let Err(e) = lock.try_lock() {
+            match e {
+                std::fs::TryLockError::WouldBlock if Instant::now() < give_up => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                e => return Err(e.into()),
+            }
         }
-        lock.lock()?;
-        let foreground = Arc::new(Foreground {
+        Ok(Arc::new(Foreground {
             root: root.to_owned(),
             lock,
             run: Run {
@@ -200,44 +269,68 @@ impl Daemon {
                 pid: std::process::id(),
                 started_at_ms: self.clock().now_ms(),
                 panic_at_ms: None,
+                panic_at: None,
             },
             serving: OnceLock::new(),
+            seen_at_ms: AtomicU64::new(0),
             finished: OnceLock::new(),
-        });
-        foreground.watch();
-        self.foreground = Some(foreground);
-        Ok(())
+        }))
     }
 
-    pub(crate) fn begin_run(&self, started_at_ms: u64) -> Result<()> {
-        let Some(foreground) = &self.foreground else {
-            return Ok(());
+    /// Tells the agent of an interruption, then records this run in its place.
+    pub(crate) fn begin_run(&self, started_at_ms: u64) {
+        if let Some(foreground) = &self.foreground
+            && let Err(e) = self.record_run(foreground, started_at_ms)
+        {
+            let _ = writeln!(io::stderr(), "cannot record this run in {RECORD}: {e}");
+        }
+    }
+
+    fn record_run(&self, foreground: &Foreground, started_at_ms: u64) -> Result<()> {
+        let root = &foreground.root;
+        let mut record = match Record::read(root) {
+            // Nothing can be read from it, now or at any later start.
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                let _ = writeln!(io::stderr(), "dropped {RECORD} and {PANIC}: {e}");
+                for path in [RECORD, PANIC] {
+                    let _ = std::fs::remove_file(root.join(path));
+                }
+                Record::default()
+            }
+            read => read.map_err(|e| DaemonError::ControlApi(e.to_string()))?,
         };
-        let problem = |e: io::Error| {
-            DaemonError::ControlApi(format!("cannot record the daemon run in {RECORD}: {e}"))
-        };
-        let mut record = Record::read(&foreground.root).map_err(problem)?;
-        if let Some(run) = record.active {
-            let interruption = Interruption {
-                run,
-                restarted_at_ms: Some(started_at_ms),
-            };
+        if let Some(run) = record.active.take() {
+            let id = format!("daemon-interruption-{:016x}", run.id);
+            let interruption = Interruption::new(root, run, Some(started_at_ms));
             // Queue before replacing the marker. Retrying after a failure in between
             // finds the same private one-shot, even if the scheduler already ran it.
             self.wake_agent_as(
-                format!("daemon-interruption-{:016x}", run.id),
+                id,
                 Trust::Family,
                 "Daemon interruption".into(),
                 interruption.summary(),
             )?;
             record.last = Some(interruption);
         }
-        record.active = Some(foreground.run);
-        save(&foreground.root, RECORD, &record).map_err(problem)?;
-        foreground
-            .serving
-            .set(record)
-            .map_err(|_| DaemonError::ControlApi("daemon run already started".into()))
+        record.active = Some(foreground.run.clone());
+        save(root, RECORD, &record).map_err(|e| DaemonError::ControlApi(e.to_string()))?;
+        let _ = foreground.serving.set(record);
+        self.seen_running();
+        Ok(())
+    }
+
+    /// Notes that the daemon still runs, so a kill's time is known. Call it often.
+    pub fn seen_running(&self) {
+        if let Some(active) = &self.foreground
+            && active.serving.get().is_some()
+        {
+            let now = SystemClock.now_ms();
+            // Either way round, since a clock can be set back.
+            if active.seen_at_ms.load(Ordering::Relaxed).abs_diff(now) >= SEEN_EVERY_MS {
+                active.seen_at_ms.store(now, Ordering::Relaxed);
+                let _ = (active.lock).set_modified(UNIX_EPOCH + Duration::from_millis(now));
+            }
+        }
     }
 
     /// Called after foreground cleanup, or before re-raising a handled stop signal.
@@ -250,7 +343,7 @@ impl Daemon {
                         RECORD,
                         &Record {
                             active: None,
-                            ..*record
+                            ..record.clone()
                         },
                     )
                 {
