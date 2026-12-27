@@ -162,6 +162,9 @@ fn receipt(entry: &Value, machine: Option<&str>) -> Value {
             return result;
         }
         result["offer"] = json!(id);
+        if let Some(url) = entry["offer"]["issue_url"].as_str() {
+            result["issue_url"] = json!(url);
+        }
         result["open_since_ms"] = entry["reopened_ms"]
             .as_u64()
             .map_or_else(|| entry["first_seen_ms"].clone(), Value::from);
@@ -295,6 +298,25 @@ pub(crate) fn record(
     out["deduplicated"] = json!(deduplicated);
     out["reopened"] = json!(reopened);
     Ok(out)
+}
+
+/// Filing runs outside the queue lock. Only attach the link to the same still-open offer:
+/// a worker may have accepted or closed it while Desk was talking to the repository.
+pub(crate) fn link_issue(root: &Path, recorded: &Value, url: &str) -> Result<(), String> {
+    let _writer = writer(root)?;
+    let fp = recorded["fingerprint"]
+        .as_str()
+        .ok_or("missing fingerprint")?;
+    let id = recorded["offer"].as_str().ok_or("missing offer")?;
+    let dir = friction_dir(root);
+    let name = format!("{fp}.json");
+    let bytes = std::fs::read(dir.join(&name)).map_err(|e| e.to_string())?;
+    let mut entry: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !is_open(&entry) || offer_id(&entry) != Some(id) {
+        return Err("the offer closed or changed during filing".into());
+    }
+    entry["offer"]["issue_url"] = json!(url);
+    write_entry(&dir, &name, &entry)
 }
 
 /// An explicit worker action on one open occurrence series, never on a stale, reopened offer.
@@ -632,7 +654,12 @@ mod tests {
             assert_ne!(one["receipt"], two["receipt"]);
             one["owner"].as_str().unwrap().to_owned()
         });
+        link_issue(root, &first, "https://github.com/test/harness/issues/17").unwrap();
         let retried = respond(root, "here", id, Some(&winner), 3).unwrap();
+        assert_eq!(
+            retried["issue_url"],
+            "https://github.com/test/harness/issues/17"
+        );
         assert_eq!(retried["owner"], winner);
         assert_eq!(retried["accepted_ms"], 2);
         assert_eq!(retried["occurrences"], 2);
@@ -641,6 +668,8 @@ mod tests {
         assert!(respond(root, "here", id, Some("late"), 5).is_err());
         let reopened = record(root, job(), "reporter", 6).unwrap();
         assert_eq!(reopened["ownership"], "unclaimed");
+        assert!(link_issue(root, &first, "https://github.com/test/harness/issues/18").is_err());
+        assert!(read(root, fp)["offer"]["issue_url"].is_null());
         assert_ne!(reopened["offer"], id);
         assert!(respond(root, "here", id, Some("late"), 7).is_err());
         assert_eq!(

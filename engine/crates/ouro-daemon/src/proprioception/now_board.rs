@@ -195,6 +195,7 @@ impl View<'_> {
             let list = match accepted_by(&entry) {
                 Some(owner) if owner == self.session => &mut problems.mine,
                 Some(_) => continue,
+                None if entry["offer"]["issue_url"].is_string() => &mut problems.filed,
                 None => &mut problems.unclaimed,
             };
             let title = entry["offer"]["title"]
@@ -1196,6 +1197,13 @@ mod tests {
         let pending = board("cli:worker", true);
         println!("Reporter: {first}\nWorker board: {pending}");
         assert_eq!(first["recorded"], true);
+        assert_eq!(first["issue"]["result"], "not_filed");
+        assert!(
+            first["issue"]["note"]
+                .as_str()
+                .unwrap()
+                .contains("public_title")
+        );
         assert_eq!(first["ownership"], "unclaimed");
         assert!(first["receipt"].as_str().unwrap().contains("Nobody"));
         let offer = first["offer"].as_str().unwrap();
@@ -1251,6 +1259,22 @@ mod tests {
         assert_eq!(restricted["ownership"], "accepted");
         assert!(!restricted.to_string().contains("cli:worker"));
         assert!(restricted["offer"].is_null());
+        let public = json!({
+            "component":"daemon", "severity":"high", "symptom":"private conversation",
+            "public_title":"Review queue stalled", "public_body":"Reviews stop moving after restart."
+        });
+        for result in [
+            call("cli:mixed", Trust::Family, public.clone()),
+            call("cli:reporter", Trust::Friend, public.clone()),
+            execute("cli:reporter", Trust::Family, 1, public.clone()),
+        ] {
+            assert_eq!(result["recorded"], true);
+            assert_eq!(result["issue"]["result"], "not_filed");
+            assert!(result["issue"]["note"].as_str().unwrap().contains("Family"));
+        }
+        let no_desk = call("cli:reporter", Trust::Family, public);
+        assert_eq!(no_desk["issue"]["result"], "not_filed");
+        assert!(no_desk["issue"]["note"].as_str().unwrap().contains("Desk"));
         let printer = json!({"component":"env:printer", "severity":"low",
             "symptom":"Printer feeds blank pages", "fingerprint":"printer-9"});
         let local = call("cli:mixed", Trust::Friend, printer.clone());
@@ -1266,6 +1290,18 @@ mod tests {
         assert!(text.contains(second["offer"].as_str().unwrap()));
         assert!(!text.contains("printer-9") && !text.contains("Printer"));
         assert!(text.contains("Accepted by this board's session, still open: Stalled reviews"));
+        crate::nerves::friction::link_issue(
+            root.path(),
+            &second,
+            "https://github.com/test/harness/issues/17",
+        )
+        .unwrap();
+        let filed = board("cli:reader", true);
+        assert!(
+            filed.contains("Filed in a repository")
+                && filed.contains(second["offer"].as_str().unwrap())
+        );
+        assert!(!filed.contains("Printer") && !filed.contains("github.com"));
         arc.set_machine("there").unwrap();
         let other_board = board("cli:reader", true);
         assert!(other_board.contains("another machine") && !other_board.contains(offer));
