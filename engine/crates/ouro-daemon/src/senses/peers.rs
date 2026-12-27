@@ -1195,7 +1195,10 @@ mod tests {
         }
         let mut seen = Doctor::default();
         let both = read(&lock);
-        assert_eq!(turned_red(&mut seen, &both, 0).len(), 2);
+        let told = turned_red(&mut seen, &both, 0);
+        assert_eq!(told.len(), 2);
+        // The running agent picks each repair up by itself.
+        assert!(!told.iter().chain(&conflict).any(|n| n.contains("restart")));
         lock["plugins"]["fake-1"]["commit"] = json!("invalid");
         assert!(turned_red(&mut seen, &read(&lock), 1).is_empty());
         assert_eq!(seen.red.len(), 2);
