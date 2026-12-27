@@ -1853,6 +1853,28 @@ impl DaemonTools {
         .map(|v| v.to_string())
     }
 
+    /// Appends `text` to a diary or friend file, once it is kept which chat it is from. A line
+    /// whose place can't be kept is saved all the same, and has none.
+    fn note_down(
+        &self,
+        ctx: &ToolContext,
+        kind: DeskKind,
+        name: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        if let Some(store) = &self.store {
+            let source = store.tool_source(ctx, self.clock.now_ms());
+            if (source.and_then(|source| store.keep_line_sources(text, &source))).is_ok()
+                && let Some(hook) = &self.on_arc_write
+            {
+                hook();
+            }
+        }
+        (self.desk.append(kind, name, text))
+            .map(|p| format!("appended to {}", p.display()))
+            .map_err(|e| e.to_string())
+    }
+
     /// A note that starts with its day, today's unless it names one, so a search can tell its age.
     fn dated(&self, text: &str) -> String {
         let first = text.lines().next().unwrap_or_default();
@@ -2156,26 +2178,15 @@ impl ToolExecutor for DaemonTools {
                 .as_str()
                 .ok_or_else(|| "`text` is required".to_string())
                 .and_then(|text| {
-                    self.desk
-                        .append(
-                            DeskKind::Diary,
-                            &ouro_arc::day_from_ms(self.clock.now_ms()),
-                            text,
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string())
+                    let today = ouro_arc::day_from_ms(self.clock.now_ms());
+                    self.note_down(ctx, DeskKind::Diary, &today, text)
                 }),
             "friend_note_write" => {
                 match (call.input["friend"].as_str(), call.input["text"].as_str()) {
-                    (Some(friend), Some(text)) => self
-                        .desk
-                        .append(
-                            DeskKind::Notes,
-                            &format!("friend-{friend}"),
-                            &self.dated(text),
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string()),
+                    (Some(friend), Some(text)) => {
+                        let name = format!("friend-{friend}");
+                        self.note_down(ctx, DeskKind::Notes, &name, &self.dated(text))
+                    }
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }
