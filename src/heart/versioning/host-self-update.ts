@@ -85,6 +85,26 @@ export function memAvailableBytes(meminfo: string): number | null {
 }
 
 /**
+ * What this process can still use, in bytes: MemAvailable, or less where a cgroup limits it. The kernel counts file
+ * cache against that limit and drops it on demand, so `inactive_file` from the group's memory.stat is available too.
+ * Without it, a container that has just unpacked a release looks full for good.
+ */
+export function usableMemoryBytes(memAvailable: number, cgroupFree: number, memoryStat: string | null): number {
+  const cache = /^inactive_file (\d+)$/m.exec(memoryStat ?? "")
+  return Math.min(memAvailable, cgroupFree + Number(cache?.[1] ?? 0))
+}
+
+/** This process's memory.stat under cgroup v2, or null where there is none. */
+export function ownMemoryStat(readFile: (file: string) => string): string | null {
+  try {
+    const group = /^0::(.*)$/m.exec(readFile("/proc/self/cgroup"))
+    return group ? readFile(path.posix.join("/sys/fs/cgroup", group[1]!, "memory.stat")) : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * The updater's command line: `ionice -c 3` and `nice -n 19` in front of node
  * when this host has them, so an install yields CPU and disk to everything else.
  */

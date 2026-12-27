@@ -1408,6 +1408,37 @@ fn asked(request: &ouro_core::ModelRequest) -> String {
         .unwrap_or_default()
 }
 
+/// "Yes" to something else isn't the "Yes" it was handed.
+#[test]
+fn a_one_word_line_is_not_called_said_for_turning_up_in_another_answer() {
+    let chat = Conversation::new(&[]);
+    let handed = Handed {
+        from: "imessage:chat-iris",
+        text: "Yes",
+        in_reply_to: None,
+        key: "yes",
+    };
+    let reply = "Yes, still looking for a table".to_string();
+    (chat.runner)
+        .left_out(
+            "imessage",
+            SAM_CHAT,
+            &handed,
+            Trust::Friend,
+            &[reply],
+            false,
+        )
+        .unwrap();
+    let woken = (chat.daemon.arc_store().unwrap())
+        .list_scheduled_tasks()
+        .unwrap();
+    let [woken] = &woken[..] else {
+        panic!("one wake-up expected");
+    };
+    assert!(!woken.prompt.contains("most likely have it"), "{woken:?}");
+    assert!(woken.prompt.contains("something else"), "{woken:?}");
+}
+
 /// The turn that judges a left-out line is trusted as much as the session that wrote it, and only
 /// Family is shown what the person was told.
 #[test]

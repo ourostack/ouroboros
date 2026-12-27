@@ -12,6 +12,7 @@ if (!agentName) {
 
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import { exitSense } from "./entry-failure"
 
 configureDaemonRuntimeLogger("telegram")
 emitNervesEvent({
@@ -20,6 +21,9 @@ emitNervesEvent({
   message: "booting Telegram entrypoint",
   meta: { entry: "telegram", agentName },
 })
+
+// An error thrown outside the start below ends the process too; this says why first.
+process.once("uncaughtException", (error) => { exitSense("telegram", "Telegram", agentName, error) })
 
 Promise.all([
   import("../heart/runtime-credentials"),
@@ -44,15 +48,4 @@ Promise.all([
     await app.run()
     await stopping
   })
-  .catch((error) => {
-    emitNervesEvent({
-      level: "error",
-      component: "senses",
-      event: "senses.entry_error",
-      message: "Telegram entrypoint failed",
-      meta: { entry: "telegram", agentName, error: error instanceof Error ? error.message : String(error) },
-    })
-    // eslint-disable-next-line no-console -- fatal startup guard for sense process
-    console.error(error instanceof Error ? error.message : String(error))
-    process.exit(1)
-  })
+  .catch((error) => { exitSense("telegram", "Telegram", agentName, error) })

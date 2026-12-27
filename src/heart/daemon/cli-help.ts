@@ -94,8 +94,8 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
   },
   update: {
     category: "Lifecycle",
-    description: "Update Ouro on this machine to the newest release: `ouro`, and ouro-v2 where it is installed. Agents running an older build restart on the new one and go on with their turns. --check says what is available and changes nothing",
-    usage: "ouro update [--check]",
+    description: "Update Ouro on this machine to the newest release: `ouro`, and ouro-v2 where it is installed. Agents running an older build restart on the new one and go on with their turns. --check says what is available and changes nothing. Name an installed version from `ouro version` to switch only `ouro` to it without downloading",
+    usage: "ouro update [--check] | ouro update <installed-version>",
     example: "ouro update --check",
   },
   rollback: {
@@ -448,6 +448,12 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     description: "Restart an ouro-v2 agent and its senses on the settings and program now on disk",
     usage: "ouro restart [--agent <name>] [--json]",
     example: "ouro restart",
+  },
+  mind: {
+    category: "Lifecycle",
+    description: "Restart an ouro-v2 agent whose daemon has frozen, as its every-minute minder does",
+    usage: "ouro mind [--agent <name>] [--wait <seconds>] [--json]",
+    example: "ouro mind",
   },
   cancel: {
     category: "Lifecycle",

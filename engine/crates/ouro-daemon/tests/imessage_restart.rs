@@ -162,6 +162,86 @@ fn daemon(root: &Path, host: &Host) -> Daemon {
     daemon
 }
 
+#[test]
+fn send_message_explains_an_ambiguous_reply_before_uploading_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("testagent.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    let lane = json!({"provider":"synthetic","model":"synthetic-1"});
+    let agent = json!({"name":"testagent","outward":lane,"inner":lane,
+        "senses":{"imessage":{"enabled":true}}});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    std::fs::write(root.join("meeting.txt"), FILE).unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let host = new_host(&root, Arc::default(), Arc::default());
+    let sense = connect(&root, port, &host);
+    let daemon = daemon(&root, &host);
+    let input = json!({
+        "sense":"imessage", "conversation_id":CHAT, "in_reply_to":"garden",
+        "text":"Here is the plan.", "attachments":[root.join("meeting.txt")]
+    });
+    let model = ScriptedModel::new(Box::new(move |_, step| {
+        Ok(if step == 0 {
+            vec![
+                ModelEvent::Block(Block::tool_use("share", "send_message", input.clone())),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            vec![ModelEvent::Stop(StopReason::EndTurn)]
+        })
+    }));
+    let mut turn = RequestTurn::new("trip", "Reply with the plan.");
+    turn.trust = Trust::Family;
+    turn.inbound_key = Some("trip:reply".into());
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut request = server.recv_timeout(WAIT).unwrap().unwrap();
+            assert!(request.url().starts_with("/api/v1/message/query?"));
+            let ask: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(ask["chatGuid"], CHAT);
+            assert_eq!(ask["where"][0]["args"]["prefix"], "garden%");
+            let reply = json!({"status":200, "metadata":{
+                "offset":0, "limit":ask["limit"], "total":2, "count":2
+            }, "data":[
+                {"originalROWID":1,"guid":"garden-east","chats":[{"guid":CHAT}]},
+                {"originalROWID":2,"guid":"garden-west","chats":[{"guid":CHAT}]}
+            ]});
+            request
+                .respond(Response::from_string(reply.to_string()))
+                .unwrap();
+        });
+        let report = daemon.run_turn(&turn, &model).unwrap();
+        assert!(report.delivered.is_empty());
+        worker.join().unwrap();
+    });
+    let requests = model.requests();
+    let refusal = requests[1]
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            Block::ToolResult {
+                is_error: true,
+                content,
+                ..
+            } => Some(content),
+            _ => None,
+        })
+        .expect("the caller should hear why the send was stopped");
+    eprintln!("send_message tool result: {refusal}");
+    for expected in ["Nothing was sent", "garden-east", "garden-west", "full ID"] {
+        assert!(refusal.contains(expected), "{refusal}");
+    }
+    assert!(
+        server.try_recv().unwrap().is_none(),
+        "the service saw another request"
+    );
+    sense.stop();
+    host.shutdown();
+}
+
 fn use_tool(root: &Path, host: &Host, text: &str, send: Send) {
     let daemon = daemon(root, host);
     // As on server startup, mark this as a served turn, not a one-shot CLI command.
@@ -169,6 +249,9 @@ fn use_tool(root: &Path, host: &Host, text: &str, send: Send) {
     let mut input = json!({
         "sense": "imessage", "conversation_id": format!("imessage:{CHAT}"), "in_reply_to": "original", "text": text
     });
+    if send == Send::Files {
+        input["in_reply_to"] = json!("orig");
+    }
     if !send.files().is_empty() {
         input["attachments"] = json!(
             send.files()
@@ -624,6 +707,22 @@ impl Chat {
     ) -> Option<Request> {
         let path = req.url().split('?').next().unwrap().to_owned();
         let (status, data) = match path.as_str() {
+            "/api/v1/message/query" => {
+                let ask: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                assert_eq!(ask["chatGuid"], CHAT);
+                let prefix = if send == Send::Files {
+                    "orig%"
+                } else {
+                    "original%"
+                };
+                assert_eq!(ask["where"][0]["args"]["prefix"], prefix);
+                let reply = json!({"status":200, "metadata":{
+                    "offset":0, "limit":ask["limit"], "total":1, "count":1
+                }, "data":[{"originalROWID":100,"guid":"original","chats":[{"guid":CHAT}]}]});
+                req.respond(Response::from_string(reply.to_string()))
+                    .unwrap();
+                return None;
+            }
             "/api/v1/message/text" | "/api/v1/message/attachment" => {
                 let row = self.accept(&mut req, send);
                 if self.posts.len() == stop_at {

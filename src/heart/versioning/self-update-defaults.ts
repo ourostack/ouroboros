@@ -7,6 +7,11 @@ import { Readable } from "stream"
 import { pipeline } from "stream/promises"
 import type { ReadableStream } from "stream/web"
 import { emitNervesEvent } from "../../nerves/runtime"
+import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
+import { listHomeBundleAgents } from "../daemon/agent-discovery"
+import { schedulerAgentAmong } from "../product/active"
+import { readMachineIdentity } from "../machine-identity"
+import { readLocalPresenceSettings } from "../daemon/presence"
 import { parseStatusPayload } from "../daemon/cli-render"
 import { DEFAULT_DAEMON_SOCKET_PATH, checkDaemonSocketAlive, sendDaemonCommand } from "../daemon/socket-client"
 import { DAEMON_PLIST_LABEL } from "../daemon/launchd"
@@ -15,13 +20,13 @@ import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../d
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
 import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
-import { agentsOnV2OnlyMachine } from "../daemon/v2-daemon"
+import { agentsOnV2OnlyMachine, runsOnOuroV2 } from "../daemon/v2-daemon"
 import { macUpdates, type MacUpdates } from "./mac-updates"
 import { acquireSelfUpdateLock, isSelfUpdateLockHeld } from "./self-update-lock"
-import { readUpdateState, writeUpdateState } from "./update-state"
+import { DEFERRED_NOTICE_MS, readUpdateState, writeUpdateState } from "./update-state"
 import { chooseUpdaterNodePath, ensureUpdaterAgent, isHostUserHome, restoreUpdaterAgentIfMissing, UPDATER_PLIST_LABEL, type UpdaterAgentRestoreResult, type UpdaterAgentResult } from "./updater-launchd"
-import { readVersionIntent, writeVersionIntent } from "./version-intent"
-import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvailableBytes, readHostSelfUpdateConfig } from "./host-self-update"
+import { readVersionIntent, versionIntentPath, writeVersionIntent } from "./version-intent"
+import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvailableBytes, ownMemoryStat, readHostSelfUpdateConfig, usableMemoryBytes } from "./host-self-update"
 
 const DAEMON_UP_TIMEOUT_MS = 10 * 60_000
 const DAEMON_HEALTH_WAIT_MS = 90_000
@@ -135,39 +140,62 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
     ? path.join(cliHome, "e2e-no-daemon.sock")
     : options.socketPath ?? DEFAULT_DAEMON_SOCKET_PATH
   const launcher = path.join(cliHome, "bin", "ouro-launcher.js")
+  // #3856, 2026-12-27: a 1 MiB V8 semi-space cut the measured Linux overlap by ~10 MiB.
+  // Child arguments only: the daemon and its workers keep their own heap settings.
+  const directRestart = process.platform === "linux"
+  const childArgs = directRestart ? ["--max-semi-space-size=1", "--optimize-for-size"] : []
   return {
     now: () => Date.now(),
     getCurrentVersion: () => getCurrentVersion({ homeDir }),
     readIntent: () => readVersionIntent({ homeDir }),
-    writeIntent: (intent) => writeVersionIntent(intent, { homeDir }),
+    writeIntent: (intent) => intent ? writeVersionIntent(intent, { homeDir }) : fs.unlinkSync(versionIntentPath(homeDir)),
     readState: () => readUpdateState({ homeDir }),
     writeState: (state) => writeUpdateState(state, { homeDir }),
+    notifyDeferred: (content, since) => {
+      const bundlesRoot = path.join(homeDir, "AgentBundles")
+      const managed = listHomeBundleAgents({
+        bundlesRoot, machineId: readMachineIdentity(homeDir)?.machineId ?? null, presenceEnabled: readLocalPresenceSettings(homeDir).enabled,
+      }).filter((name) => !runsOnOuroV2(path.join(bundlesRoot, `${name}.ouro`)))
+      const agent = schedulerAgentAmong(managed)
+      if (!agent) throw new Error("no local agent manages this machine; check `ouro status`")
+      queuePendingMessageOnce(getPrivateRuntimePendingDir(agent, path.join(bundlesRoot, `${agent}.ouro`)), {
+        ...PRIVATE_RUNTIME_PENDING, from: "ouro-self-update", content,
+        timestamp: Date.parse(since) + DEFERRED_NOTICE_MS, packetId: `self-update:${since}`,
+      })
+      return agent
+    },
     lookupLatest: () => lookupLatestRelease(releaseSourceDeps),
     isInstalled: (version) => fs.existsSync(versionEntry(cliHome, version)) && validateInstalledVersionForActivation(version, { homeDir }).ok,
     install: (version, lookup, beforeNpm) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, beforeNpm }),
     validate: (version) => validateInstalledVersionForActivation(version, { homeDir }),
     smokeTest: async (version) => {
       try {
-        const output = (await execFileText(process.execPath, [versionEntry(cliHome, version), "--version"], { timeoutMs: 60_000 })).trim()
-        return output.includes(version) ? { ok: true } : { ok: false, detail: `--version printed "${output.slice(0, 120)}"` }
+        const output = (await execFileText(process.execPath, [...childArgs, versionEntry(cliHome, version), "--version"], { timeoutMs: 60_000 })).trim()
+        return output === version ? { ok: true } : { ok: false, detail: `--version printed "${output.slice(0, 120)}"` }
       } catch (error) {
         return { ok: false, detail: failureTail(error instanceof Error ? error.message : String(error)) }
       }
     },
-    activate: (version) => {
-      activateVersion(version, { homeDir })
-      pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir })
-    },
-    pruneWaiting: (waiting) => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir, waiting }) },
+    activate: (version) => activateVersion(version, { homeDir }),
+    pruneAfterUpdate: () => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir }) },
+    pruneWaiting: (waiting, preserve) => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir, waiting, preserve }) },
     isDaemonRunning: () => checkDaemonSocketAlive(socketPath),
     runningDaemonVersion: async () => (await checkDaemonSocketAlive(socketPath)) ? runningDaemonVersion(socketPath) : null,
+    directRestart,
     restartDaemon: async (expectedVersion) => {
       // What already blocks handoff on the daemon being replaced: a release is not at fault for those.
       const before = (await checkDaemonSocketAlive(socketPath)) ? await daemonHandoffSnapshot(socketPath) : EMPTY_HANDOFF_SNAPSHOT
       let upFailure: string | null = null
       let upRefusedOnHandoffHealth = false
       try {
-        await runDetachedFromStdin(process.execPath, [launcher, "up"], DAEMON_UP_TIMEOUT_MS)
+        // The updater holds the install lock and just selected the checked entry. Don't keep
+        // a second launcher process resident throughout `up`, or follow a conflicting intent.
+        const intent = readVersionIntent({ homeDir })
+        if (directRestart && (getCurrentVersion({ homeDir }) !== expectedVersion || (intent && intent.targetVersion !== expectedVersion))) {
+          throw new Error("the selected version changed before restart; check `ouro status`")
+        }
+        const entry = directRestart ? versionEntry(cliHome, expectedVersion) : launcher
+        await runDetachedFromStdin(process.execPath, [...childArgs, entry, "up"], DAEMON_UP_TIMEOUT_MS)
       } catch (error) {
         upFailure = error instanceof Error ? error.message : String(error)
         upRefusedOnHandoffHealth = (error as { exitCode?: unknown }).exitCode === HANDOFF_HEALTH_REFUSED_EXIT_CODE
@@ -237,8 +265,8 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         return null
       }
     },
-    reclaimDisk: () => {
-      const pruned = pruneOldVersions(0, { homeDir })
+    reclaimDisk: (preserve) => {
+      const pruned = pruneOldVersions(0, { homeDir, preserve })
       emitNervesEvent({ component: "daemon", event: "daemon.self_update_reclaimed_disk", message: "removed versions other than current and previous to make room for an update", meta: { deleted: pruned.deleted } })
     },
     memory: () => {
@@ -247,7 +275,8 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         const availableBytes = memAvailableBytes(fs.readFileSync("/proc/meminfo", "utf8"))
         if (availableBytes === null) return null
         const floorMb = readHostSelfUpdateConfig(cliHome)?.minMemAvailableMb ?? DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB
-        return { availableBytes, floorBytes: floorMb * 1024 * 1024 }
+        // /proc/meminfo can describe the entire host even in a 1 GiB cgroup.
+        return { availableBytes: usableMemoryBytes(availableBytes, process.availableMemory(), ownMemoryStat((file) => fs.readFileSync(file, "utf8"))), floorBytes: floorMb * 1024 * 1024 }
       } catch {
         return null
       }

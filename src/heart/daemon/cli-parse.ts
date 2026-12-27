@@ -8,6 +8,7 @@
 import type { ServiceSupervision } from "./linux-service"
 import * as fs from "fs"
 import * as path from "path"
+import valid from "semver/functions/valid"
 import type { AgentProvider } from "../identity"
 import type { ProviderLane } from "../provider-lanes"
 import type { VaultUnlockStoreKind } from "../../repertoire/vault-unlock"
@@ -441,6 +442,7 @@ export function usage(): string {
     "  ouro backup verify <file or name> [--agent <name>] [--json]",
     "  ouro backup [--agent <name>] [--keep <n>] [--out <path>] [--json]",
     "  ouro restart [--agent <name>] [--json]",
+    "  ouro mind [--agent <name>] [--wait <seconds>] [--json]",
     "  ouro cancel --session <id> [--agent <name>] [--json]",
     "  ouro approvals [--agent <name>] [--json]",
     "  ouro approvals decide --checkpoint <id> --digest <digest> --why <reason> [--deny] [--session <id>] [--lane <outward|inner>] [--trust <stranger|acquaintance|friend|family>] [--agent <name>] [--dry-run] [--json]",
@@ -460,6 +462,7 @@ export function usage(): string {
     "  ouro mcp-serve [--agent <name>] [--friend <id>]",
     "  ouro acp-serve [--agent <name>] [--friend-id <id>] [--workbench-mcp [path]] [--observe-only]",
     "  ouro update [--check]",
+    "  ouro update <installed-version>",
     "  ouro rollback [<version>] [--force]",
     "  ouro version",
     "  ouro clone <remote> [--agent <name>]",
@@ -3150,6 +3153,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     return parseV2Command("backup", args)
   }
   if (head === "restart") return parseV2Command("restart", args)
+  if (head === "mind") return parseV2Command("mind", args)
   if (head === "cancel") return parseV2Command("cancel", args)
   if (head === "models") return parseV2Command("models", args)
   if (head === "senses") return parseV2Command("senses", args)
@@ -3262,8 +3266,9 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   }
   if (head === "update") {
     // Not a plain literal, which would put it in PARSER_FLAGS: `ouro dev --check` would then pass the gate and start a build.
+    if (args.length === 2 && second && valid(second) === second) return { kind: "update", version: second }
     const isCheck = (token: string) => /^--check$/.test(token)
-    if (!args.slice(1).every(isCheck)) throw new Error("Usage: ouro update [--check]")
+    if (!args.slice(1).every(isCheck)) throw new Error("Usage: ouro update [--check] | ouro update <installed-version>")
     return { kind: "update", ...(args.length > 1 ? { check: true as const } : {}) }
   }
   if (head === "self-update") {

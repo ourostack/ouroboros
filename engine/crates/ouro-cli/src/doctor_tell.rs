@@ -8,7 +8,7 @@
 //! agent's own [`peers::doctor_said`], so neither repeats the other. A line is written there just
 //! before it is sent and taken out if the send fails, so the next run tries again. Each red line is
 //! read again just before it is sent. What a `--probe` run told, only a `--probe` run can clear,
-//! since the others don't look at all it did.
+//! since the others don't look at all it did. Nor does a green read before the telling.
 //!
 //! The first run after this Mac restarted finds services that haven't started yet. It names them
 //! in one line, and the next run sends the ones still red. A restart is one since that file was
@@ -29,11 +29,31 @@ fn told_before(home: &Path) -> PathBuf {
     home.join(".ouro-cli").join("doctor-told.json")
 }
 
+/// Each red line told in the file at `path`, by its [`key`], until it clears.
+fn kept(path: &Path) -> BTreeMap<String, Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// The red [`INFRA`] lines the agent in `root` was told of and that haven't cleared: which problem
+/// each is, and what it said, both from the service's name on.
+pub(crate) fn infra_told(root: &Path) -> BTreeMap<String, String> {
+    let bare = |s: &str| Some(s.strip_prefix(INFRA)?.trim_start().to_string());
+    kept(&peers::doctor_said(root))
+        .iter()
+        .filter_map(|(k, v)| Some((bare(k)?, bare(v["says"].as_str()?)?)))
+        .collect()
+}
+
 /// How a run read what it tells.
 #[derive(Default)]
 pub(crate) struct Run {
     /// Each model was called live, and custody was checked.
     pub probe: bool,
+    /// When it began to read.
+    pub read_ms: u64,
     /// When this Mac started, for a run that may find services still starting.
     pub booted_ms: Option<u64>,
 }
@@ -51,8 +71,15 @@ fn key(agent: &str, l: &Line) -> String {
     format!("{agent} {problem}")
 }
 
+/// Whether `area` is the one line of an agent whose doctor gave no report. An infra service may be
+/// called that too.
+fn no_report(m: &Member, area: &str) -> bool {
+    m.agent != INFRA && area == "doctor"
+}
+
 /// Whether this run could not read the line told as `key`: it didn't look at that agent, the
-/// agent's doctor gave no report, or that area says part of it went unread.
+/// agent's doctor gave no report, or that area says part of it went unread. Nor has an infra
+/// service cleared while its one line is red for another reason.
 fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
     let of = |m: &Member| key.strip_prefix(&format!("{} ", m.agent));
     if results.iter().all(|(m, _)| of(m).is_none()) {
@@ -64,10 +91,13 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
         };
         let reported = m.agent == INFRA || lines.iter().any(|l| l.area == "lanes");
         !reported
-            || lines.iter().filter(|l| l.unread).any(|l| match &l.problem {
-                Some(p) if l.ok => line == peers::problem(&l.area, Some(p), ""),
-                _ => line.starts_with(&format!("{}:", l.area)),
-            })
+            || lines
+                .iter()
+                .filter(|l| l.unread || (m.agent == INFRA && !l.ok))
+                .any(|l| match &l.problem {
+                    Some(p) if l.ok => line == peers::problem(&l.area, Some(p), ""),
+                    _ => line.starts_with(&format!("{}:", l.area)),
+                })
     })
 }
 
@@ -221,10 +251,7 @@ pub(crate) fn tell(
         None => told_before(home),
     };
     let last_run = modified(&from);
-    let kept: BTreeMap<String, Value> = std::fs::read_to_string(&from)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
+    let kept = kept(&from);
     let now = now_ms();
     // Only a run that probes clears what one told. Older versions kept only what it said, so that
     // may be one of those.
@@ -262,9 +289,20 @@ pub(crate) fn tell(
     doubted.dedup();
     if !doubted.is_empty() {
         // A second look that got no report says nothing about what the first one read.
-        let reported = |(_, lines): &(Member, Vec<Line>)| !lines.iter().any(|l| l.area == "doctor");
-        for (m, lines) in again(&doubted).into_iter().filter(reported) {
+        // Nor does a service it couldn't check.
+        let reported =
+            |(m, lines): &(Member, Vec<Line>)| !lines.iter().any(|l| no_report(m, &l.area));
+        for (m, mut lines) in again(&doubted).into_iter().filter(reported) {
             if let Some(read) = results.iter_mut().find(|(r, _)| *r == m) {
+                for l in lines.iter_mut().filter(|l| m.agent == INFRA && l.unread) {
+                    if let Some(red) = read
+                        .1
+                        .iter()
+                        .find(|r| r.area == l.area && !r.ok && !r.unread)
+                    {
+                        *l = red.clone();
+                    }
+                }
                 read.1 = lines;
             }
         }
@@ -272,12 +310,13 @@ pub(crate) fn tell(
     let results = &*results;
     let mut fresh = to_say(results, &at, now);
     let mut cleared = news(results, &told).1;
-    cleared.retain(|k| run.probe || !probed[k]);
+    // Another run may have told of a failure since this one read that line as green.
+    cleared.retain(|k| (run.probe || !probed[k]) && at[k] <= run.read_ms);
     // Red both times, though a fault may word itself anew. A first look that got no report
     // (`doctor`) can't say which of these it would have seen.
     fresh.retain(|(_, m, l)| {
         let mut seen = was_red.iter().filter(|(was, _)| was == *m);
-        seen.any(|(_, area)| *area == l.area || area == "doctor")
+        seen.any(|(_, area)| *area == l.area || no_report(m, area))
     });
     let restarted = run
         .booted_ms
@@ -339,6 +378,8 @@ pub(crate) fn tell(
     for k in &cleared {
         next.remove(k);
     }
+    // Later than the second look, so a run that read a green before it clears nothing.
+    let now = now_ms();
     for (k, m, l) in &fresh {
         at.insert(k.clone(), now);
         probed.insert(k.clone(), run.probe);
@@ -749,6 +790,8 @@ mod tests {
         home: tempfile::TempDir,
         sent: std::cell::RefCell<Vec<String>>,
         probe: std::cell::Cell<bool>,
+        /// When the run began to read, if not just now.
+        read_ms: std::cell::Cell<Option<u64>>,
     }
 
     impl Runs {
@@ -775,6 +818,7 @@ mod tests {
                 self.home.path(),
                 Run {
                     probe: self.probe.get(),
+                    read_ms: self.read_ms.get().unwrap_or_else(now_ms),
                     booted_ms,
                 },
                 &again,
@@ -785,11 +829,7 @@ mod tests {
 
     #[test]
     fn a_red_line_that_a_second_look_finds_green_is_not_sent() {
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let runs = runs();
         let of = |mail: bool, voice: bool| {
             vec![(
                 member("slugger"),
@@ -819,11 +859,7 @@ mod tests {
 
     #[test]
     fn a_line_still_red_hours_later_is_said_again_unless_it_needs_a_person() {
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let runs = runs();
         let mut choice = line("copies", false, "one copy");
         choice.actor = Some("human-choice".into());
         let mut required = line("custody", false, "login unverified");
@@ -879,11 +915,7 @@ mod tests {
 
     #[test]
     fn an_open_owner_stops_only_reminders_and_closure_resumes_them_without_a_false_clear() {
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let runs = runs();
         let red = |status: &str| {
             let mut required = line("custody", false, "login unverified");
             required.actor = Some("human-required".into());
@@ -1014,11 +1046,7 @@ mod tests {
 
     #[test]
     fn the_agent_hears_what_doctor_repaired_though_nothing_is_red() {
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let runs = runs();
         let habit = "added frontmatter to habits/x.md (title \"X\", status: paused)";
         let green = vec![(member("slugger"), vec![line("lanes", true, "ok")])];
         let mut mended = green.clone();
@@ -1035,11 +1063,7 @@ mod tests {
 
     #[test]
     fn a_dark_peer_has_woken_the_agent_already_and_another_one_clears_nothing() {
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let runs = runs();
         for dark in ["dark: Butler", "dark: Butler, Ouroboros"] {
             let mut peers = line("peers", false, dark);
             peers.problem = Some(PEER_DARK.into());
@@ -1055,11 +1079,7 @@ mod tests {
 
     #[test]
     fn a_failed_send_leaves_what_was_told_as_it_was_and_as_old() {
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let runs = runs();
         let found = |area: &str| vec![(member("slugger"), vec![line(area, false, "is off")])];
         runs.run(None, &found("mail"), &found("mail"));
         let path = said(runs.home.path());
@@ -1099,11 +1119,7 @@ mod tests {
             (of("mail", "mail is off"), silent.clone(), "mail is off"),
             (silent.clone(), silent, "no answer in 90 s"),
         ] {
-            let runs = Runs {
-                home: tempfile::tempdir().unwrap(),
-                sent: Default::default(),
-                probe: Default::default(),
-            };
+            let runs = runs();
             assert_eq!(runs.run(None, &first, &second)["new_red"], 1);
             assert!(runs.sent.borrow()[0].contains(sent));
         }
@@ -1114,21 +1130,13 @@ mod tests {
         };
         let mut both = of("copies", "alone here");
         both.push((there, vec![line("a2a", false, "a2a is off")]));
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let runs = runs();
         assert_eq!(runs.run(None, &both, &both)["new_red"], 2);
     }
 
     #[test]
     fn after_a_restart_what_has_not_started_is_one_line_and_what_stays_red_is_sent_next() {
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let runs = runs();
         let away = Member {
             ssh: Some("box".into()),
             ..member("ouroboros")
@@ -1193,5 +1201,103 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert!(sent[1].contains("- infra vault: no answer"), "{}", sent[1]);
         assert!(!sent[1].contains("restarted"), "{}", sent[1]);
+    }
+
+    /// The `infra mail-mx` line when the newest probe says `says`, `Some(true)` when it passed and
+    /// `None` when GitHub couldn't be asked, beside a service that is called `doctor`.
+    fn mail_mx(passed: Option<bool>, says: &str) -> Read {
+        let mut mail = line("mail-mx", passed != Some(false), says);
+        mail.unread = passed.is_none();
+        vec![(member(INFRA), vec![line("doctor", true, "answers"), mail])]
+    }
+
+    fn runs() -> Runs {
+        Runs {
+            home: tempfile::tempdir().unwrap(),
+            sent: Default::default(),
+            probe: Default::default(),
+            read_ms: Default::default(),
+        }
+    }
+
+    const FAILED: &str =
+        "the newest mx-probe.yml run (2026-12-27T05:30:00Z) failure: https://run/1";
+
+    #[test]
+    fn a_failed_probe_stays_told_until_one_passes() {
+        let runs = runs();
+        let failed = mail_mx(Some(false), FAILED);
+        let refused = mail_mx(None, "couldn't check: GitHub gave no run (HTTP 503)");
+        // Refused from the start, it wakes nobody.
+        assert_eq!(runs.run(None, &refused, &refused)["sent"], false);
+        // Refused only on the second look, what the first one read stands.
+        assert_eq!(runs.run(None, &failed, &refused)["new_red"], 1);
+        let quiet = |found: &Read| {
+            let did = runs.run(None, found, found);
+            assert_eq!(
+                (&did["sent"], &did["cleared"]),
+                (&json!(false), &json!(0)),
+                "{did}"
+            );
+        };
+        quiet(&refused);
+        quiet(&failed);
+        // Red for another reason, it is told, and "cleared, now green" isn't said of the first.
+        let mut unreadable = mail_mx(Some(false), "couldn't check: Not Found (HTTP 404)");
+        unreadable[0].1[1].unread = true;
+        let did = runs.run(None, &unreadable, &unreadable);
+        assert_eq!(
+            (&did["new_red"], &did["cleared"]),
+            (&json!(1), &json!(0)),
+            "{did}"
+        );
+        let passed = mail_mx(Some(true), "succeeded");
+        assert_eq!(runs.run(None, &passed, &passed)["cleared"], 2);
+    }
+
+    #[test]
+    fn a_pass_read_before_the_failure_was_told_does_not_clear_it() {
+        let runs = runs();
+        let before = now_ms() - 60_000;
+        let failed = mail_mx(Some(false), FAILED);
+        assert_eq!(runs.run(None, &failed, &failed)["new_red"], 1);
+        let passed = mail_mx(Some(true), "succeeded");
+        // Read before another run told of the failure.
+        runs.read_ms.set(Some(before));
+        assert_eq!(runs.run(None, &passed, &passed)["cleared"], 0);
+        runs.read_ms.set(None);
+        assert_eq!(runs.run(None, &passed, &passed)["cleared"], 1);
+    }
+
+    #[test]
+    fn what_an_older_version_told_is_not_told_again_and_keeps_its_time() {
+        let runs = runs();
+        let path = said(runs.home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // As v2-alpha.121 kept it, an hour ago.
+        let key = "infra mail-mx: the newest mx-probe.yml run failure:";
+        let told_ms = now_ms() - 3_600_000;
+        let kept = json!({key: {"says": format!("infra mail-mx: {FAILED}"), "at_ms": told_ms, "probe": false}});
+        std::fs::write(&path, kept.to_string()).unwrap();
+        let later = "the newest mx-probe.yml run (2026-12-27T06:00:00Z) failure: https://run/2";
+        for found in [mail_mx(Some(false), later), mail_mx(None, "couldn't check")] {
+            assert_eq!(runs.run(None, &found, &found)["sent"], false);
+            let now: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(now, kept);
+        }
+    }
+
+    #[test]
+    fn a_service_called_doctor_does_not_swallow_the_second_look_at_another() {
+        let runs = runs();
+        let failed = mail_mx(Some(false), FAILED);
+        let passed = mail_mx(Some(true), "succeeded");
+        assert_eq!(runs.run(None, &failed, &passed)["sent"], false);
+        // Red itself, it says nothing of a service that only the second look finds red.
+        let mut only_doctor = passed.clone();
+        only_doctor[0].1[0] = line("doctor", false, "no answer");
+        let mut both = failed;
+        both[0].1[0] = line("doctor", false, "no answer");
+        assert_eq!(runs.run(None, &only_doctor, &both)["new_red"], 1);
     }
 }

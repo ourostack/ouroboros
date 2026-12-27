@@ -1,7 +1,7 @@
 //! The host owns the logical send. This book owns the individual BlueBubbles posts.
 //! Never hold a SQLite transaction across HTTP: the reservation must survive a kill.
 
-use crate::api::BlueBubblesApi;
+use crate::api::{BlueBubblesApi, ReplyTarget};
 use crate::format::Bubble;
 use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -67,12 +67,13 @@ impl Part {
 
     fn matching_guid(
         &self,
-        api: &BlueBubblesApi,
-        p: &OutboundParams,
+        delivery: &Delivery<'_>,
         since: u64,
         until: u64,
         deadline: Instant,
     ) -> Result<String, RpcError> {
+        let (api, p) = (delivery.api, delivery.p);
+        let reply = delivery.reply_to.as_ref().map(ReplyTarget::guid);
         let unknown = || uncertain(&format!("could not identify {} in the chat", self.label()));
         let left = || {
             deadline
@@ -100,18 +101,23 @@ impl Part {
                 || ["dateRetracted", "dateEdited"]
                     .iter()
                     .any(|&field| !row[field].is_null() && !row[field].is_u64())
-                || !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
+            {
+                return Err(unknown());
+            }
+            if !row["chatGuid"].is_null() && row["chatGuid"] != p.conversation_id
                 || !row["chats"].is_null()
                     && !row["chats"].as_array().is_some_and(|chats| {
                         !chats.is_empty() && chats.iter().all(|c| c["guid"] == p.conversation_id)
                     })
             {
-                return Err(unknown());
+                return Err(uncertain(
+                    "the chat address could not be verified; check the current conversation_id",
+                ));
             }
             if !row["associatedMessageGuid"].is_null()
                 || !row["dateRetracted"].is_null()
                 || !row["dateEdited"].is_null()
-                || row["threadOriginatorGuid"] != serde_json::json!(p.in_reply_to)
+                || row["threadOriginatorGuid"] != serde_json::json!(reply)
             {
                 continue;
             }
@@ -275,6 +281,7 @@ impl Book {
             key,
             request,
             plan,
+            reply_to: None,
             receipt: None,
         };
         if let Some(saved) = receipt {
@@ -294,6 +301,7 @@ pub(super) struct Delivery<'a> {
     key: String,
     request: String,
     plan: Option<String>,
+    pub reply_to: Option<ReplyTarget>,
     pub receipt: Option<DeliveryReceipt>,
 }
 
@@ -352,13 +360,35 @@ impl Delivery<'_> {
         fingerprint((&self.request, plan, facts, receipt))
     }
 
-    pub fn prepare(&self, parts: &[Part]) -> Result<(), RpcError> {
-        let plan = fingerprint(parts)?;
+    pub fn prepare(&mut self, parts: &[Part]) -> Result<(), RpcError> {
+        // Keep the caller's original request for receipt replay, but bind every part,
+        // including recovery after a restart, to the same full message ID.
+        let asked = self.p.in_reply_to.as_deref();
+        if self.reply_to.is_none() {
+            self.reply_to = self
+                .api
+                .reply_target(&self.p.conversation_id, asked)
+                .map_err(|e| {
+                    if self.plan.is_some() {
+                        uncertain("could not verify the original reply target")
+                    } else {
+                        e
+                    }
+                })?;
+        }
+        let reply = self.reply_to.as_ref().map(ReplyTarget::guid);
+        let plan = if reply == asked {
+            fingerprint(parts)?
+        } else {
+            fingerprint((parts, reply))?
+        };
         if let Some(saved) = &self.plan {
             return if saved == &plan {
                 Ok(())
             } else {
-                Err(uncertain("the files or rendered parts changed"))
+                Err(uncertain(
+                    "the reply target, files or rendered parts changed",
+                ))
             };
         }
         let tx = self.db.unchecked_transaction().map_err(storage)?;
@@ -373,7 +403,7 @@ impl Delivery<'_> {
                 Part::Text { bubble, .. } => &bubble.text,
                 Part::File { digest, .. } => digest,
             };
-            let identity = fingerprint((&self.p.conversation_id, &self.p.in_reply_to, content))?;
+            let identity = fingerprint((&self.p.conversation_id, reply, content))?;
             tx.execute(
                 "INSERT INTO parts(key,slot,content) VALUES(?1,?2,?3)",
                 params![self.key, slot, identity],
@@ -413,7 +443,7 @@ impl Delivery<'_> {
         }
         let guid = if let Some(since) = since {
             let until = until.ok_or_else(|| uncertain("the send window is missing"))?;
-            let guid = part.matching_guid(self.api, self.p, since, until, deadline)?;
+            let guid = part.matching_guid(self, since, until, deadline)?;
             let ambiguous: bool = self
                 .db
                 .query_row(

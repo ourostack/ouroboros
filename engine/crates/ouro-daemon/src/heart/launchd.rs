@@ -312,6 +312,20 @@ pub fn runs_daemon(
     defined(run, agents_dir, agent, bundle).map(|found| found.is_some())
 }
 
+/// Whether launchd starts `agent`'s daemon again once it is stopped: a LaunchAgent runs it, and is
+/// loaded or can be. It asks nothing of the agent, whose database a frozen daemon may hold.
+pub fn starts(
+    run: Runner<'_>,
+    agents_dir: &Path,
+    agent: &str,
+    bundle: &Path,
+) -> Result<bool, String> {
+    match defined(run, agents_dir, agent, bundle)? {
+        Some((service, false, _)) => service.loadable(run).map(|()| true),
+        found => Ok(found.is_some()),
+    }
+}
+
 /// The LaunchAgent that runs `agent`'s daemon and the program it starts, once that program would
 /// start again, so nothing is stopped that would not come back.
 pub fn find(

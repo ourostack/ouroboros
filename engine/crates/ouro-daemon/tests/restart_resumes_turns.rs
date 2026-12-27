@@ -627,7 +627,8 @@ fn a_chat_turn_reads_no_message_twice_after_a_restart_and_hears_how_old_the_othe
     }
     assert_eq!(last.matches(UNREAD).count(), 1, "{last}");
     assert!(
-        last.contains(&format!("[Sent 6 min ago]\\n[message m4]\\n{UNREAD}")),
+        last.contains("[Sent 6 min ago]\\n[message m4, reply_to: ")
+            && last.contains(&format!("}}]\\n{UNREAD}")),
         "{last}"
     );
     assert!(

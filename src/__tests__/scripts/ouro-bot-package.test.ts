@@ -3,6 +3,7 @@ import { spawnSync } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { OURO_RECOVERY_LAUNCHER_SCRIPT } from "../../heart/versioning/ouro-recovery-launcher"
 
 const wrapperPath = path.resolve(__dirname, "../../../packages/ouro.bot/index.js")
 const wrapperPackagePath = path.resolve(__dirname, "../../../packages/ouro.bot/package.json")
@@ -191,7 +192,17 @@ describe("ouro.bot package bootstrap", () => {
       fs.unlinkSync(currentLink)
       fs.symlinkSync(path.join(result.home, ".ouro-cli", "versions", otherVersion), currentLink)
 
-      const recovery = spawnSync(process.execPath, [path.join(result.home, ".ouro-cli", "bin", "ouro-launcher.js"), "--version"], {
+      const launcher = path.join(result.home, ".ouro-cli", "bin", "ouro-launcher.js")
+      expect(fs.readFileSync(launcher, "utf8")).toBe(OURO_RECOVERY_LAUNCHER_SCRIPT)
+      const intent = path.join(result.home, ".ouro-cli", "version-intent.json")
+      const before = [fs.lstatSync(currentLink).ino, fs.statSync(intent).mtimeMs]
+      for (const args of [["status"], ["status", "--json"], ["--agent", "tester", "status"], ["update", "--check"]]) {
+        const read = spawnSync(process.execPath, [launcher, ...args], { env: { HOME: result.home }, encoding: "utf8" })
+        expect(read.status, read.stderr).toBe(0)
+        expect(fs.readlinkSync(currentLink)).toContain(otherVersion)
+        expect([fs.lstatSync(currentLink).ino, fs.statSync(intent).mtimeMs]).toEqual(before)
+      }
+      const recovery = spawnSync(process.execPath, [launcher, "--version"], {
         env: { ...process.env, HOME: result.home },
         encoding: "utf8",
       })

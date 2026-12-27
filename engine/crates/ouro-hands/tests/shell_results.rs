@@ -262,3 +262,50 @@ fn cancelling_a_turn_stops_the_shell_command_it_is_running() {
         true
     );
 }
+
+/// A background job's record and `job_status` say what the job could really reach.
+#[test]
+fn a_background_job_is_recorded_with_the_access_it_had() {
+    let Some((shell, _work, _state)) = sandboxed() else {
+        return;
+    };
+    let elsewhere = tempfile::tempdir().unwrap();
+    for (trust, owner) in [(Trust::Family, true), (Trust::Friend, false)] {
+        let ctx = ToolContext { trust, ..ctx() };
+        let file = elsewhere.path().canonicalize().unwrap().join("made");
+        let command = format!("echo started; echo made > '{}'", file.display());
+        let started = body(&shell.execute(
+            &shell_call(json!({"command": command, "background": true})),
+            &ctx,
+        ));
+        let id = started["job_id"].as_str().unwrap();
+        let status = ToolCall {
+            name: "job_status".into(),
+            ..shell_call(json!({"job_id": id}))
+        };
+        let deadline = Instant::now() + STOPPED_WITHIN;
+        let mut shown = body(&shell.execute(&status, &ctx));
+        while shown["status"] == "running" && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            shown = body(&shell.execute(&status, &ctx));
+        }
+        assert_eq!(shown["status"], "exited", "{shown}");
+        let log = shown["log_tail"].as_str().unwrap();
+        assert!(log.starts_with("started"), "{shown}");
+        assert_eq!(file.exists(), owner, "{shown}");
+        assert_eq!(shown["sandbox"], started["sandbox"], "{shown}");
+        let says = shown["sandbox"].as_str().unwrap();
+        let record = shell.jobs().status(id).unwrap().sandbox_profile;
+        if owner {
+            assert_eq!(record, "none:owner");
+            assert!(says.starts_with("none: "), "{says}");
+            std::fs::remove_file(&file).unwrap();
+        } else {
+            assert!(!record.starts_with("none:"), "{record}");
+            assert!(
+                says.ends_with(": workspace files only, no network"),
+                "{says}"
+            );
+        }
+    }
+}

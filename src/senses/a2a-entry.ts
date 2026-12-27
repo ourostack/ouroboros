@@ -17,6 +17,7 @@ function argValue(name: string): string | undefined {
 
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import { exitSense } from "./entry-failure"
 import { getAgentRoot } from "../heart/identity"
 
 configureDaemonRuntimeLogger("a2a")
@@ -97,15 +98,4 @@ Promise.all([
     // process exits within the grace period even if one of them does not.
     installSenseShutdown({ sense: "a2a", stop: () => handle.close() })
   })
-  .catch((error) => {
-    emitNervesEvent({
-      level: "error",
-      component: "senses",
-      event: "senses.entry_error",
-      message: "A2A entrypoint failed",
-      meta: { entry: "a2a", agentName, error: error instanceof Error ? error.message : String(error) },
-    })
-    // eslint-disable-next-line no-console -- fatal startup guard for sense process
-    console.error(error instanceof Error ? error.message : String(error))
-    process.exit(1)
-  })
+  .catch((error) => { exitSense("a2a", "A2A", agentName, error) })

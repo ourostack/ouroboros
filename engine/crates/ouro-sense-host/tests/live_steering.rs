@@ -222,7 +222,8 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert!(rig.host.wait_idle(T));
     // The model saw the guidance, framed like the person's own message, in its next step;
     // the booking it had planned never ran.
-    let heard = "[message m8, replying to a message: \"the 7pm slot\" (message m7)]\n\
+    let heard = "[message m8, replying to a message: \"the 7pm slot\" (message m7), \
+                 reply_to: {\"conversation_id\":\"c1\",\"in_reply_to\":\"m8\",\"sense\":\"chat\"}]\n\
                  just compare prices, don't book";
     assert_eq!(model.call_count(), 2);
     assert_eq!(rec.texts(), vec![format!("re-planned with: {heard}")]);
@@ -235,6 +236,58 @@ fn a_follow_up_reaches_the_running_turn_before_its_next_step() {
     assert_eq!(status(&rig, "chat:chat-dm:k2"), Some(TurnStatus::Completed));
     assert!(rig.host.active_turns_snapshot().is_empty());
     client.shutdown();
+}
+
+/// The turn's own `reply_to` leads to where it opened, so a message that joins it from somewhere
+/// else in the chat brings its own.
+#[test]
+fn a_message_that_joins_a_turn_says_where_its_answer_goes() {
+    for (opened, joins) in [
+        (None, Some("t1")),
+        (Some("t1"), None),
+        (Some("t1"), Some("t2")),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let (g, h) = (gate.clone(), heard.clone());
+        let rig = rig_with(
+            Scripted::new(move |req, _| {
+                g.pass();
+                let to = req.reply_to.as_ref().and_then(|to| to.in_reply_to.clone());
+                h.lock().unwrap().push((to, req.cancel.take_steering()));
+                TurnReply::Silent
+            }),
+            |_| {},
+        );
+        let (client, _rec) = connected(&rig, text_caps());
+        let written = |key: &str, id: &str, thread: Option<&str>| {
+            let mut p = steering(dm(key, "about this"));
+            p.transport_meta["message_id"] = json!(id);
+            if let Some(thread) = thread {
+                p.transport_meta["reply_to"] = json!({"message_id": thread});
+            }
+            client.send_inbound(&p).unwrap();
+        };
+        written("k1", "m1", opened);
+        gate.wait_reached(1);
+        written("k2", "m2", joins);
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        let heard = heard.lock().unwrap();
+        let [(to, read)] = &heard[..] else {
+            panic!("one turn expected: {heard:?}");
+        };
+        assert_eq!(to.as_deref(), opened.map(|_| "m1"));
+        let mut address = json!({"sense": "chat", "conversation_id": "c1"});
+        if joins.is_some() {
+            address["in_reply_to"] = json!("m2");
+        }
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert!(read[0].starts_with("[message m2"), "{read:?}");
+        let said = format!(", reply_to: {address}]\nabout this");
+        assert!(read[0].ends_with(&said), "{read:?}");
+        client.shutdown();
+    }
 }
 
 #[test]
@@ -1445,7 +1498,10 @@ fn a_quick_correction_is_part_of_the_message_it_corrects() {
 /// The turn's `send_message` address names a thread only when all it opens with was written there.
 #[test]
 fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
-    let runner = Scripted::new(|req, _| {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let a = asked.clone();
+    let runner = Scripted::new(move |req, _| {
+        a.lock().unwrap().push(req.text.clone());
         let to = req.reply_to.as_ref().unwrap();
         TurnReply::Text(to.in_reply_to.clone().unwrap_or("main chat".into()))
     });
@@ -1471,6 +1527,16 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts(), turns.map(|(_, to)| to));
+    // Each message is headed once, and where two were written apart, each says its own address.
+    for ((burst, _), asked) in turns.iter().zip(asked.lock().unwrap().iter()) {
+        let apart = burst.iter().any(|(_, thread)| *thread != burst[0].1);
+        for (id, thread) in burst.iter().filter(|(_, thread)| thread.is_some()) {
+            let heading = format!("[message {id}, replying to message {}", thread.unwrap());
+            assert_eq!(asked.matches(&heading).count(), 1, "{asked}");
+            let to = asked.contains(&format!("\"in_reply_to\":\"{id}\""));
+            assert_eq!(to, apart, "{asked}");
+        }
+    }
 
     // One another machine brought isn't here to answer, so the answer goes under what it answers.
     for (key, thread) in [("m9", Some("a1")), ("m10", None)] {
