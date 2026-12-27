@@ -2662,7 +2662,11 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
+            ouro_daemon::stop_if_told(|| {
+                let _ = daemon.flush_snapshots_now();
+                // The signal then ends the process at once, so its stop is recorded here.
+                drop(inventory.take());
+            });
             if let Some(inventory) = inventory.as_mut() {
                 inventory.pulse(&daemon);
             }

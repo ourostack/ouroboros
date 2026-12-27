@@ -105,11 +105,11 @@ pub(crate) fn belongs_to(root: &Path, desc: &DaemonDescriptor, health: &Value) -
         return false;
     }
     match health["bundle"].as_str() {
-        Some(path) => root.canonicalize().is_ok_and(|here| {
-            Path::new(path)
-                .canonicalize()
-                .is_ok_and(|there| here == there)
-        }),
+        Some(path) => match Path::new(path).canonicalize() {
+            Ok(there) => root.canonicalize().is_ok_and(|here| here == there),
+            // The folder was moved while the daemon ran, so no other folder has a claim to it.
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        },
         // Windows has no `ps` to ask, so there the descriptor's word is all there is.
         None => {
             cfg!(windows)
@@ -305,7 +305,7 @@ pub(crate) struct Running {
     ending: Arc<AtomicBool>,
 }
 
-/// However the daemon ends short of a crash, also when it never got to serve.
+/// However the daemon ends short of a crash or a kill, also when it never got to serve.
 impl Drop for Running {
     fn drop(&mut self) {
         self.ending.store(true, Ordering::SeqCst);

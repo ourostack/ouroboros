@@ -85,7 +85,12 @@ impl Observation {
 /// The line of git's answer that says what went wrong, without a sign-in from the address.
 fn reason(said: &str) -> String {
     let said = said.strip_prefix("git: ").unwrap_or(said);
-    let mut lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+    // GitLab frames its reason in bare and ruled-off `remote:` lines.
+    let says = |l: &&str| {
+        let words = l.strip_prefix("remote:").unwrap_or(l);
+        words.contains(char::is_alphanumeric)
+    };
+    let mut lines = said.lines().map(str::trim).filter(says);
     // SSH can put warnings and a banner before what went wrong.
     let fault = |l: &&str| {
         ["ERROR:", "remote:", "error:", "fatal:", "ssh:"]
@@ -170,6 +175,11 @@ impl Board {
         c.arg(format!("--git-dir={}", self.repo.display()));
         c.args(args);
         c.env("LC_ALL", "C");
+        // Nobody is there to answer ssh, which would ask on the terminal and wait.
+        if std::env::var_os("SSH_ASKPASS").is_none() {
+            c.env("SSH_ASKPASS", "false")
+                .env("SSH_ASKPASS_REQUIRE", "force");
+        }
         run_until(c, input, self.left(), &self.ending)
             .map(|s| s.trim().to_string())
             .map_err(|why| reason(&why))
@@ -591,5 +601,12 @@ mod tests {
             "fatal: unable to access 'https://host.invalid/b.git/': The requested URL returned error: 403"
         );
         assert_eq!(reason("git: no answer in 8 s"), "no answer in 8 s");
+        let said = "remote: \nremote: =====\nremote: ERROR: You may not push.\nfatal: unable to access 'https://host.invalid/b.git/'";
+        assert_eq!(reason(said), "remote: ERROR: You may not push");
+        let said = "fatal: unable to access 'https://me:s3/cr3t@host.invalid/b.git/': no";
+        assert_eq!(
+            reason(said),
+            "fatal: unable to access 'https://host.invalid/b.git/': no"
+        );
     }
 }
