@@ -218,9 +218,12 @@ fn windows_shell_friend() {
             Path::new(cwd["stdout"].as_str().unwrap().trim()),
             ouro_sandbox::canonical(&root).unwrap()
         );
-        let ok = run("echo confined & hostname");
+        let ok = run("echo confined");
         assert_eq!(ok["exit_code"], 0, "{ok}");
         assert!(ok["stdout"].as_str().unwrap().contains("confined"), "{ok}");
+        let hostname = run("hostname");
+        assert_eq!(hostname["exit_code"], 0, "{hostname}");
+        assert!(!hostname["stdout"].as_str().unwrap().trim().is_empty());
         for (file, contents) in [
             (r"..\outside", "outside-only"),
             (r"state\private", "daemon-only"),

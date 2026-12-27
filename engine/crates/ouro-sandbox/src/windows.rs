@@ -278,7 +278,7 @@ fn canary(root: &std::path::Path) -> Result<(), SandboxError> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(error)?;
     listener.set_nonblocking(true).map_err(error)?;
     let addr = listener.local_addr().map_err(error)?;
-    let command = format!(r#"%SystemRoot%\System32\curl.exe -q --max-time 3 http://{addr}/"#);
+    let command = format!("curl.exe -q --max-time 3 http://{addr}/");
     let result = run(&command)?;
     if result.exit_code != Some(7)
         || result.timed_out

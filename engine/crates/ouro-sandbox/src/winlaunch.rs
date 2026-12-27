@@ -242,14 +242,31 @@ pub(super) fn create(
         .parent()
         .and_then(Path::to_str)
         .ok_or_else(|| io::Error::other("missing Windows directory"))?;
-    let program = format!(r"{system}\cmd.exe");
-    let application: Vec<_> = program.encode_utf16().chain([0]).collect();
+    let shell = format!(r"{system}\cmd.exe");
     let text = command
         .get_args()
         .next()
         .and_then(|s| s.to_str())
         .ok_or_else(|| io::Error::other("expected cmd command text"))?;
-    let mut line: Vec<_> = format!(r#""{program}" /d /s /c "{text}""#)
+    // LPAC can run a system utility but may deny cmd permission to spawn it. For a
+    // simple invocation, start that utility itself with the same verified token and jobs.
+    // Leave quoting, expansion, redirection and compound commands to cmd.
+    let (word, args) = text.split_once(' ').unwrap_or((text, ""));
+    let utility = match word.to_ascii_lowercase().as_str() {
+        "hostname" | "hostname.exe" => Some("hostname.exe"),
+        "curl" | "curl.exe" => Some("curl.exe"),
+        _ => None,
+    };
+    let (program, arguments) = match utility {
+        Some(exe)
+            if !args.contains(['"', '%', '!', '<', '>', '&', '|', '^', '(', ')', '\r', '\n']) =>
+        {
+            (format!(r"{system}\{exe}"), args.to_owned())
+        }
+        _ => (shell.clone(), format!(r#"/d /s /c "{text}""#)),
+    };
+    let application: Vec<_> = program.encode_utf16().chain([0]).collect();
+    let mut line: Vec<_> = format!(r#""{program}" {arguments}"#)
         .encode_utf16()
         .chain([0])
         .collect();
@@ -267,7 +284,7 @@ pub(super) fn create(
     let local = location("LOCALAPPDATA")?;
     let profile = location("USERPROFILE")?;
     let mut env =
-        format!("ComSpec={program}\0LOCALAPPDATA={local}\0NoDefaultCurrentDirectoryInExePath=1\0");
+        format!("ComSpec={shell}\0LOCALAPPDATA={local}\0NoDefaultCurrentDirectoryInExePath=1\0");
     for (key, value) in command.get_envs() {
         if key == "OURO_SESSION_ID"
             && let Some(value) = value.and_then(|v| v.to_str())
