@@ -210,7 +210,7 @@ function titleOf(host: string): string {
   return /^\d/.test(word) ? host : word.charAt(0).toUpperCase() + word.slice(1)
 }
 
-/** Bitwarden's limit on an item's notes, a secure note's included, once encrypted (bitwarden/server, CipherRequestModel.cs, read 2026-12-27). */
+/** 10,000 characters: Bitwarden's server as read 2026-12-27, the most it takes for an item's notes once encrypted, a secure note's included; documented in bitwarden/server's CipherRequestModel.cs */
 const NOTES_LIMIT = 10_000
 
 /** What was too long to share, and how to keep it with the agent's people anyway. */
