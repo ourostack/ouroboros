@@ -9,7 +9,7 @@ use ouro_mind::now::gist;
 use ouro_mind::prompt::{render_turn_context, turn_context_of};
 use serde::Deserialize;
 use std::fs::{File, TryLockError};
-use std::io::{self, BufReader};
+use std::io;
 
 pub(super) struct Claim {
     _lock: File,
@@ -64,22 +64,7 @@ impl Daemon {
                 return None;
             }
         };
-        let log = match changelog() {
-            Ok(log) => log,
-            Err(error) => {
-                self.sink.emit(
-                    TelemetryEvent::new(
-                        "daemon",
-                        "changelog_unreadable",
-                        Level::Warn,
-                        self.clock.now_ms(),
-                    )
-                    .attr("error", error.to_string()),
-                );
-                None
-            }
-        };
-        let text = notice(&previous, &build, log);
+        let text = notice(&previous, &build, changelog());
         let before = render_turn_context(evidence);
         push_line(evidence, &self.redactor.redact(&text));
         Some(Claim {
@@ -114,7 +99,7 @@ fn claim(arc: &ArcStore, build: &str) -> io::Result<Option<(File, String)>> {
 /// What every build outside a release job calls its version.
 const UNRELEASED: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Changelog {
     versions: Vec<Entry>,
 }
@@ -125,16 +110,11 @@ struct Entry {
     changes: Vec<String>,
 }
 
-fn changelog() -> io::Result<Option<Changelog>> {
-    // Only the installation's notes, never a file in the caller's working directory.
-    let path = std::env::current_exe()?.with_file_name("changelog.json");
-    match File::open(path) {
-        Ok(file) => serde_json::from_reader(BufReader::new(file))
-            .map(Some)
-            .map_err(io::Error::other),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
+/// What this release and the ones before it changed, as its release job collected it.
+fn changelog() -> Changelog {
+    // `tools/release_changes.py` writes it. A turn never fails over it.
+    serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/changes.json")))
+        .unwrap_or_default()
 }
 
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
@@ -189,7 +169,7 @@ fn release(tag: &str) -> Option<([u64; 3], Stage)> {
     Some((numbers, stage))
 }
 
-fn notice(previous: &str, current: &str, log: Option<Changelog>) -> String {
+fn notice(previous: &str, current: &str, log: Changelog) -> String {
     let (Some(from), Some(to)) = (release(previous), release(current)) else {
         // Builds from before the notice left only this version, which no release ever had.
         let previous = match previous {
@@ -201,17 +181,15 @@ fn notice(previous: &str, current: &str, log: Option<Changelog>) -> String {
     if from == to {
         return format!("Ouroboros changed from {previous} to {current}.");
     }
-    let back = from > to;
-    let verb = if back { "went back" } else { "updated" };
+    // A build knows nothing of the releases after it, so going back has no changes to name.
+    let verb = if from > to { "went back" } else { "updated" };
     let mut text = format!("Ouroboros {verb} from {previous} to {current}.");
-    let Some(log) = log else { return text };
-    let (low, high) = if back { (to, from) } else { (from, to) };
     let mut entries: Vec<_> = log
         .versions
         .into_iter()
         .filter_map(|entry| {
             let version = release(&entry.version)?;
-            (low < version && version <= high).then_some((version, entry.changes))
+            (from < version && version <= to).then_some((version, entry.changes))
         })
         .collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0));
@@ -224,8 +202,7 @@ fn notice(previous: &str, current: &str, log: Option<Changelog>) -> String {
         .filter(|line| !line.is_empty())
         .take(2)
     {
-        let label = if back { "Rolled back: " } else { "- " };
-        push_line(&mut text, &format!("{label}{line}"));
+        push_line(&mut text, &format!("- {line}"));
     }
     text
 }
@@ -245,7 +222,7 @@ mod tests {
             {"version":"2.0.0","changes":["", "A lost\nreply is retried."]}
         ]}"#,
             )
-            .ok()
+            .unwrap()
         };
         assert_eq!(
             notice("v2-alpha.9", "v2-2.0.0", log()),
@@ -253,7 +230,7 @@ mod tests {
         );
         assert_eq!(
             notice("v2-2.0.1", "v2-2.0.0", log()),
-            "Ouroboros went back from v2-2.0.1 to v2-2.0.0.\nRolled back: Not installed."
+            "Ouroboros went back from v2-2.0.1 to v2-2.0.0."
         );
         assert_eq!(
             notice("v2-2.0.9", "v2-2.0.10", log()),
