@@ -168,6 +168,155 @@ fn teams_binding() -> SenseBinding {
     )
 }
 
+fn imessage_binding() -> SenseBinding {
+    SenseBinding::new(
+        "imessage",
+        "tok",
+        vec![TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: Trust::Family,
+        }],
+        true,
+    )
+}
+
+fn friend(id: &str, trust_level: Trust, external_ids: Vec<ExternalId>) -> FriendRecord {
+    FriendRecord {
+        admission_state: Some("active".into()),
+        kind: Some("human".into()),
+        id: id.into(),
+        name: id.into(),
+        trust_level,
+        external_ids,
+    }
+}
+
+fn imessage_id(external_id: &str) -> ExternalId {
+    ExternalId {
+        provider: "imessage".into(),
+        external_id: external_id.into(),
+        tenant_id: None,
+    }
+}
+
+#[test]
+fn a_known_friend_writing_from_a_new_number_is_answered() {
+    let friends = StaticFriends(vec![friend(
+        "kit",
+        Trust::Friend,
+        vec![imessage_id("kit@example.test")],
+    )]);
+    let contact_card = json!({
+        "name": "Kit",
+        "phones": ["+15550100001"],
+        "emails": ["kit@example.test"]
+    });
+    let mut inbound = crate::common::inbound(
+        "imessage",
+        "group-1",
+        "+15550100001",
+        "kit-from-phone",
+        "hi",
+    );
+    inbound.transport_meta = json!({
+        "is_group": true,
+        "participants": ["+15550100001", "+15550100002"],
+        "contact_card": contact_card
+    });
+
+    let sender = bind_inbound(&imessage_binding(), &friends, &inbound, || false).unwrap();
+    assert_eq!(sender.friend_id.as_deref(), Some("kit"));
+    assert_eq!(sender.friend_trust, Trust::Friend);
+}
+
+#[test]
+fn a_group_shows_the_names_its_family_member_saved() {
+    let meta = json!({
+        "is_group": true,
+        "participants": ["+15550100001", "+15550100002"],
+        "saved_contact_names": {
+            "+15550100001": "Kit",
+            "+15550100002": "Pat"
+        }
+    });
+    let group = group_chat(&StaticFriends::default(), "imessage", None, &meta).unwrap();
+
+    assert_eq!(
+        group
+            .participants
+            .iter()
+            .map(Participant::label)
+            .collect::<Vec<_>>(),
+        [
+            "Kit (saved as in the family member's contacts)",
+            "Pat (saved as in the family member's contacts)"
+        ]
+    );
+}
+
+#[test]
+fn a_saved_name_gives_nobody_trust() {
+    let friends = StaticFriends(vec![friend(
+        "known-by-email",
+        Trust::Family,
+        vec![imessage_id("kit@example.test")],
+    )]);
+    let mut inbound = crate::common::inbound(
+        "imessage",
+        "group-1",
+        "+15550100001",
+        "unknown-number",
+        "hi",
+    );
+    inbound.transport_meta = json!({
+        "is_group": true,
+        "participants": ["+15550100001"],
+        "saved_contact_names": {"+15550100001": "Kit"}
+    });
+
+    let sender = bind_inbound(&imessage_binding(), &friends, &inbound, || false).unwrap();
+    assert_eq!(sender.friend_id, None);
+    assert_eq!(sender.effective, Trust::Stranger);
+}
+
+#[test]
+fn two_possible_matches_merge_nothing() {
+    let friends = StaticFriends(vec![
+        friend("kit", Trust::Friend, vec![imessage_id("+15550100001")]),
+        friend("pat", Trust::Family, vec![imessage_id("+15550100001")]),
+    ]);
+    let inbound = crate::common::inbound(
+        "imessage",
+        "group-1",
+        "+15550100001",
+        "ambiguous-number",
+        "hi",
+    );
+
+    let sender = bind_inbound(&imessage_binding(), &friends, &inbound, || false).unwrap();
+    assert_eq!(sender.friend_id, None);
+    assert_eq!(sender.effective, Trust::Stranger);
+    assert_eq!(friends.records().len(), 2);
+}
+
+#[test]
+fn the_same_person_by_email_or_phone_is_one_record() {
+    let friends = StaticFriends(vec![friend(
+        "kit",
+        Trust::Friend,
+        vec![
+            imessage_id("+15550100001"),
+            imessage_id("kit@example.test"),
+        ],
+    )]);
+
+    let phone = bind(&imessage_binding(), &friends, "imessage", "+15550100001").unwrap();
+    let email = bind(&imessage_binding(), &friends, "imessage", "kit@example.test").unwrap();
+    assert_eq!(phone.friend_id.as_deref(), Some("kit"));
+    assert_eq!(email.friend_id.as_deref(), Some("kit"));
+    assert_eq!(friends.records().len(), 1);
+}
+
 #[test]
 fn teams_senders_match_migrated_aad_records_within_their_tenant() {
     let dir = tempfile::tempdir().unwrap();
