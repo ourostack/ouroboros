@@ -2,7 +2,7 @@ import * as fs from "node:fs"
 import { Socket } from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
-import { PassThrough } from "node:stream"
+import { Writable } from "node:stream"
 import { FileFriendStore } from "@ouro.bot/friends"
 import { parse } from "shell-quote"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -100,7 +100,7 @@ describe("ouro vault item get", () => {
 
   it("refuses a terminal or ordinary file before opening the vault and shows a pipeline", async () => {
     const terminal = Object.assign(new Socket(), { isTTY: true })
-    for (const target of [{ isTTY: true }, { writePipe: stdoutPipeWriter(terminal) }, { writePipe: stdoutPipeWriter(new PassThrough()) }]) {
+    for (const target of [{ isTTY: true }, { writePipe: stdoutPipeWriter(terminal) }, { writePipe: stdoutPipeWriter(new Writable()) }]) {
       await expect(runOuroCli([...get, "--secret-field", "sample"], { ...deps, ...target })).rejects.toMatchObject({
         code: "private-protocol-required", message: expect.stringMatching(/ouro vault item get .* --secret-field sample \| /),
       })
