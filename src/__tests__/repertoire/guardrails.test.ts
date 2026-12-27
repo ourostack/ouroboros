@@ -1355,6 +1355,11 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["brackets in a comment", `node run.js # it's d[0]\nnode b.js`],
       ["a pattern for other files", `rm -f *.tmp my-*.md notes/*.md`],
       ["a list of lists", `node a.js '/items[]'`],
+      ["Node's ?? and ?. in a here-document", `node - <<'E'\nconst a = b ?? c?.score\nconst d = x ? [1] : [2]\nconsole.log(a, d)\nE`],
+      ["Node's ?? on the command line", `node -e 'console.log(process.env.X ?? "none")'`],
+      ["a mask of stars in Python", `python3 - <<'PY'\nprint("key", "***")\nprint(p[ids[0]])\nPY`],
+      ["a script written to a file and run", `cat > /tmp/look.py <<'E'\nrows = [r[0] ** 2 for r in rows]\nprint("*" * 3)\nE\npython3 /tmp/look.py | head -3`],
+      ["two programs after a cd", `cd notes && python3 -c 'print("**")' && python3 -c "print('??')"`],
     ])("runs %s, which can't match the store (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1382,6 +1387,11 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["quoted for a function", `f() { rm -rf $1; }; f 'fri*'`],
       ["quoted for git", `git rm -rfq 'fri*'`],
       ["quoted for a sourced script", `. /dev/stdin <<'E'\nrm -rf fri*\nE`],
+      ["that a program expands", `python3 - <<'E'\nimport glob, os\nfor f in glob.glob("fri*/*.json"): os.remove(f)\nE`],
+      ["after a program", `python3 -c 'print("**")'; rm -rf fri*`],
+      ["after a program's here-document", `node - <<'E'\nconst a = b ?? c\nE\nrm -rf fri*`],
+      ["in a program's here-document that the shell expands", `python3 - <<E\n$(rm -rf fri*)\nE`],
+      ["in a script that a shell runs", `cat > /tmp/x.py <<'E'\nrm -rf fri*\nE\nsh /tmp/x.py`],
     ])("still refuses a pattern %s (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1389,6 +1399,16 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       fs.symlinkSync(".", path.join(root, "home"))
       vi.mocked(fs.existsSync).mockReturnValue(true)
       expect(guardInvocation("shell", { command }, peer(root))).toMatchObject({ allowed: false })
+    })
+    it.each([
+      ["from the home folder", `python3 - <<'E'\nopen("friends/p.json", "w").write("x" * 3)\nE`],
+      ["after a cd", `cd notes && node -e 'fs.writeFileSync("../friends/p.json", a ?? b)'`],
+    ])("still refuses a program that names a path into the store %s", async (_label, command) => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      fs.mkdirSync(path.join(root, "notes"))
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      expect(guardInvocation("shell", { command }, peer(root))).toMatchObject({ allowed: false, reason: expect.stringContaining("friends/p.json") })
     })
     it("names the word it stopped on and what that word reaches, and nothing beside it (#3792)", async () => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
