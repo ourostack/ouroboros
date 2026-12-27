@@ -495,14 +495,12 @@ fn a_wrong_agent_or_a_line_in_no_form_of_v1s_is_refused_with_nothing_suggested_f
         &["presence", "location", "--json"],
     ] {
         let ran = ouro_v2(home, args);
-        assert_eq!(ran.exit, EXIT_USAGE, "{args:?}: {}", ran.err);
-        assert!(ran.err.contains("unknown command"), "{args:?}: {}", ran.err);
-        assert!(!ran.err.contains("need no roster"), "{args:?}: {}", ran.err);
-        assert!(
-            !ran.err.contains("run it with v1's"),
-            "{args:?}: {}",
-            ran.err
-        );
+        // With --json the refusal is the JSON answer on stdout; without, a line on stderr.
+        let said = format!("{}{}", ran.out, ran.err);
+        assert_eq!(ran.exit, EXIT_USAGE, "{args:?}: {said}");
+        assert!(said.contains("unknown command"), "{args:?}: {said}");
+        assert!(!said.contains("need no roster"), "{args:?}: {said}");
+        assert!(!said.contains("run it with v1's"), "{args:?}: {said}");
     }
     assert_eq!(files(home), before, "an answer wrote something");
 }
