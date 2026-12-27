@@ -250,12 +250,48 @@ describe("runSelfUpdate", () => {
     expect(m.deps.smokeTest).not.toHaveBeenCalled()
     free = 333
     vi.mocked(m.deps.isDaemonRunning).mockResolvedValue(true)
-    vi.mocked(m.deps.restartDaemon).mockImplementation(async () => { free = 190; return { ok: false } })
+    vi.mocked(m.deps.restartDaemon).mockImplementationOnce(async () => {
+      free = 190
+      vi.mocked(m.deps.runningDaemonVersion).mockResolvedValue("0.1.0-alpha.896")
+      return { ok: false }
+    })
     const failed = await runSelfUpdate(m.deps)
     expect(failed.outcome).toBe("rolled-back")
-    expect(failed.summary).toContain("did not restart: 190 MB available")
+    expect(failed.summary).toContain("left the daemon on 0.1.0-alpha.896 for now: 190 MB available")
     expect(m.deps.restartDaemon).toHaveBeenCalledOnce()
     expect(m.intent?.targetVersion).toBe("0.1.0-alpha.805")
+
+    // The failed release is still the newest one, and it is what runs. Each later pass must keep trying to leave it.
+    expect((await runSelfUpdate(m.deps)).outcome).toBe("deferred")
+    expect(m.deps.restartDaemon).toHaveBeenCalledOnce()
+    free = 333
+    const left = await runSelfUpdate(m.deps)
+    expect(left.summary).toContain("daemon was still running 0.1.0-alpha.896; restarted it on 0.1.0-alpha.805")
+    expect(m.deps.restartDaemon).toHaveBeenLastCalledWith("0.1.0-alpha.805")
+  })
+
+  it("starts the old version after a failed update that left nothing running, even when memory stays low", async () => {
+    const MB = 1024 * 1024
+    const m = machine({ daemonRunning: true })
+    let free = 400
+    m.deps.memory = () => ({ availableBytes: free * MB, floorBytes: 250 * MB })
+    m.deps.sleep = vi.fn(async () => {})
+    vi.mocked(m.deps.restartDaemon).mockImplementationOnce(async () => { free = 190; return { ok: false } })
+    const failed = await runSelfUpdate(m.deps)
+    // No later pass starts a stopped daemon, so leaving it here would leave the device without its agent.
+    expect(m.deps.sleep).toHaveBeenCalled()
+    expect(m.deps.restartDaemon).toHaveBeenLastCalledWith("0.1.0-alpha.805")
+    expect(failed.outcome).toBe("rolled-back")
+  })
+
+  it("takes its own advice to switch back when the daemon runs a release that failed here", async () => {
+    const m = machine({
+      daemonRunning: true, daemonVersion: "0.1.0-alpha.896",
+      state: { schemaVersion: 1, lastRunAt: new Date(NOW).toISOString(), currentVersion: "0.1.0-alpha.805", outcome: "rolled-back", failedVersions: ["0.1.0-alpha.896"], consecutiveFailures: 1 },
+    })
+    m.deps.isInstalled = () => true
+    expect((await runSelfUpdate(m.deps, "0.1.0-alpha.805")).outcome).toBe("updated")
+    expect(m.deps.restartDaemon).toHaveBeenCalledWith("0.1.0-alpha.805")
   })
 
   it("keeps both the daemon's and the launcher's releases during a long wait with two-version retention", async () => {

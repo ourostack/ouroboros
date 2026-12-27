@@ -262,9 +262,10 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
       })
     }
     const low = await memoryShortfall()
-    if (low) {
+    // Only a daemon that still answers can wait: no later pass starts a stopped one, so with nothing running the old version starts now.
+    if (low && await deps.runningDaemonVersion()) {
       return finish("rolled-back", {
-        summary: `${target} did not come up healthy (${why}); selected ${fallback} but did not restart: ${low}. Run \`ouro up\` when there is room`,
+        summary: `${target} did not come up healthy (${why}); selected ${fallback} but left the daemon on ${target} for now: ${low}. Trying again next pass`,
         latestVersion: target, source,
       })
     }
@@ -343,13 +344,13 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
     if (!deps.isInstalled?.(installedVersion)) {
       return { outcome: "rejected", summary: `${installedVersion} is not a usable installed release; run \`ouro version\` to see what is here` }
     }
-    if ([currentVersion, daemonVersion].some((v) => v && v !== "unknown" && compareCliVersions(v, installedVersion) > 0)) {
+    if ([currentVersion, daemonVersion].some((v) => v && v !== "unknown" && !failedVersions.includes(v) && compareCliVersions(v, installedVersion) > 0)) {
       return { outcome: "rejected", summary: `to go back to ${installedVersion}, run \`ouro rollback ${installedVersion}\`` }
     }
     if (installedVersion === currentVersion) {
       fallback = daemonVersion && daemonVersion !== installedVersion && !failedVersions.includes(daemonVersion) && deps.isInstalled(daemonVersion) ? daemonVersion : null
     }
-  } else if (currentVersion && compareCliVersions(latest, currentVersion) <= 0) {
+  } else if (currentVersion && (compareCliVersions(latest, currentVersion) <= 0 || failedVersions.includes(latest))) {
     // A pass killed between activation and restart leaves the old daemon
     // running; finish the job instead of reporting "current" forever.
     // A daemon ahead of CurrentVersion was updated by someone else and stays, unless it runs a release that failed here.
@@ -369,6 +370,8 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
         source: lookupSource,
       })
     }
+  }
+  if (!installedVersion && currentVersion && compareCliVersions(latest, currentVersion) <= 0) {
     const failedSources = lookup.answers.filter((answer) => !answer.version).map((answer) => `${answer.source}: ${answer.error}`)
     // A mirror can lag for weeks. When it is the only source that answered,
     // nothing confirms this version is the newest, so the pass is not "current".
