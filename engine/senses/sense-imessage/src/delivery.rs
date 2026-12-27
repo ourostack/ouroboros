@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::error::Error;
 use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ pub(super) fn uncertain(why: &str) -> RpcError {
     )
 }
 
-fn storage(error: impl std::fmt::Display) -> RpcError {
+pub(super) fn storage(error: impl std::fmt::Display) -> RpcError {
     uncertain(&format!("could not record or read send progress ({error})"))
 }
 
@@ -198,24 +199,20 @@ struct SavedReceipt {
 }
 
 impl Book {
-    pub fn open(dir: Option<&Path>) -> Result<Self, RpcError> {
+    pub fn open(dir: Option<&Path>) -> Result<Self, Box<dyn Error>> {
         let (db, owner) = if let Some(dir) = dir {
-            std::fs::create_dir_all(dir).map_err(storage)?;
+            std::fs::create_dir_all(dir)?;
             let owner = File::options()
                 .write(true)
                 .create(true)
                 .truncate(false)
-                .open(dir.join("deliveries.lock"))
-                .map_err(storage)?;
-            owner.try_lock().map_err(storage)?;
-            (
-                Connection::open(dir.join("deliveries.db")).map_err(storage)?,
-                Some(owner),
-            )
+                .open(dir.join("deliveries.lock"))?;
+            owner.try_lock()?;
+            (Connection::open(dir.join("deliveries.db"))?, Some(owner))
         } else {
-            (Connection::open_in_memory().map_err(storage)?, None)
+            (Connection::open_in_memory()?, None)
         };
-        db.busy_timeout(Duration::ZERO).map_err(storage)?;
+        db.busy_timeout(Duration::ZERO)?;
         // Each commit is still flushed before the post it guards. A write-ahead log usually does
         // that with one flush where a rollback journal takes several, and one transaction makes
         // a new log's tables together. On a slow disk they held a first text for seconds (#3691).
@@ -235,7 +232,7 @@ impl Book {
              CREATE INDEX IF NOT EXISTS claimed ON parts(guid);
              CREATE INDEX IF NOT EXISTS pending ON parts(content) WHERE since IS NOT NULL AND guid IS NULL;
              COMMIT;"
-        ).map_err(storage)?;
+        )?;
         Ok(Self { db, _owner: owner })
     }
 

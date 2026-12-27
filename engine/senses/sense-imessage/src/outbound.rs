@@ -10,7 +10,7 @@
 //! in flight is cleared again once it lands.
 
 use crate::api::{BlueBubblesApi, ReplyTarget, SendTo, canonical_to_tapback};
-use crate::delivery::{Book, Delivery, Part, hash, uncertain};
+use crate::delivery::{Book, Delivery, Part, hash, storage, uncertain};
 use crate::find_my;
 use crate::format::{Bubble, render_imessage};
 use ouro_chat_sense::stream::{StreamSession, StreamThrottle};
@@ -222,15 +222,23 @@ impl IMessageHandler {
     /// Opens the delivery log before anyone waits on a text: creating it is most of a first
     /// send's disk waits (#3691). A failure is logged here, and the first send tries again.
     pub(crate) fn open_delivery_book(&self) {
-        if let Err(e) = self.delivery_book(&mut lock(&self.deliveries)) {
-            self.emit("delivery_log_not_open", Level::Warn, &e.message);
+        match Book::open(self.delivery_dir.as_deref()) {
+            Ok(book) => *lock(&self.deliveries) = Some(book),
+            Err(why) => self.emit(
+                "delivery_log_not_open",
+                Level::Warn,
+                &format!(
+                    "The log of sent texts couldn't be opened at startup: {why}. \
+                     The next text tries again, and isn't sent unless the log opens"
+                ),
+            ),
         }
     }
 
     fn delivery_book<'a>(&self, book: &'a mut Option<Book>) -> Result<&'a Book, RpcError> {
         match book {
             Some(open) => Ok(open),
-            None => Ok(book.insert(Book::open(self.delivery_dir.as_deref())?)),
+            None => Ok(book.insert(Book::open(self.delivery_dir.as_deref()).map_err(storage)?)),
         }
     }
 
@@ -1512,6 +1520,9 @@ mod tests {
         std::fs::write(broken.path().join("deliveries.db"), b"not a database").unwrap();
         start(broken.path()).stop();
         assert!(not_open(), "{:?}", telemetry.names());
+        let warning = format!("{:?}", telemetry.events());
+        assert!(warning.contains("at startup"), "{warning}");
+        assert!(!warning.contains("delivery is uncertain"), "{warning}");
     }
 
     #[test]
