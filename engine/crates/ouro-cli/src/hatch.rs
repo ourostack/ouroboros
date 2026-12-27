@@ -79,6 +79,9 @@ struct Talk {
     id: String,
 }
 
+/// A credential kept from before, if there is one, or why it can't be read.
+type Held = Result<Option<Zeroizing<String>>, String>;
+
 /// What a hatch reaches outside the bundle for. A test stands in for each.
 struct Hands<'a> {
     computer: &'a str,
@@ -91,7 +94,7 @@ struct Hands<'a> {
     /// Keeps the credential on this computer.
     keep: &'a dyn Fn(&Daemon, &str, &str) -> Result<(), String>,
     /// The credential this computer already keeps for an agent of that name.
-    held: &'a dyn Fn(&Daemon, &str) -> Result<Option<Zeroizing<String>>, String>,
+    held: &'a dyn Fn(&Daemon, &str) -> Held,
     /// Keeps the one from before again, or none, and says whether that worked.
     put_back: &'a dyn Fn(&Daemon, &str, Option<&str>) -> bool,
     /// Asks the model a test request, and puts the agent on it once it answers.
@@ -148,7 +151,7 @@ pub(crate) fn run(p: &Parsed) -> ExecResult {
     hatch(file, &hands).unwrap_or_else(refused)
 }
 
-fn held(daemon: &Daemon, provider: &str) -> Result<Option<Zeroizing<String>>, String> {
+fn held(daemon: &Daemon, provider: &str) -> Held {
     let kept = daemon.credentials();
     match kept.resolve(provider, &CredentialLookup::default()) {
         Ok(found) => Ok(Some(found.secret)),
