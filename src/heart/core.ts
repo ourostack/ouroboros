@@ -95,6 +95,7 @@ import {
   providerFallbackChain,
   type ProviderChainEntry,
 } from "./provider-fallback";
+import { printedCallCorrection } from "./printed-tool-calls";
 import { resolveHabitReturnRoute } from "./habits/habit-session";
 import {
   ProviderAttemptAbortError,
@@ -2643,6 +2644,17 @@ async function runCountedTurn(
         "type" in item && (item.type === "thinking" || item.type === "redacted_thinking"));
       if (thinkingItems.length > 0) {
         (msg as unknown as Record<string, unknown>)._thinking_blocks = thinkingItems;
+      }
+      const printedCall = printedCallCorrection(result, providerRuntime.id, activeTools.length > 0)
+      if (printedCall) {
+        streamCallbackBuffer?.discard();
+        callbacks.onClearText?.();
+        if (noToolCallRetries >= NO_TOOL_CALL_MAX_RETRIES) throw new Error("the model kept writing its tool calls out as text instead of making them")
+        noToolCallRetries++;
+        // A provider refuses an assistant message with nothing in it.
+        if (!msg.content && !msg.tool_calls) msg.content = "(nothing was sent)";
+        queueRequiredCorrection(msg, printedCall, "after a tool call written as text");
+        continue;
       }
       if (result.settleFinalization && !result.settleFinalization.ok) {
         // An unparseable settle is the agent's own output: nothing reached anyone, so the agent reads why and settles again.
