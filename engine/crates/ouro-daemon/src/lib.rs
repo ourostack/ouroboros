@@ -6971,6 +6971,7 @@ impl Daemon {
                 Some(provider),
                 self.clock.now_ms(),
                 desk.as_ref(),
+                Some(key),
             ) {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }

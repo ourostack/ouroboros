@@ -438,3 +438,4 @@ Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
 - `engine/crates/ouro-daemon/examples/on_a_call.rs`: `rest` on a phone call, with the caller still talking, after a goodbye, and after a goodbye when nothing can be spoken.
+- `engine/crates/ouro-daemon/examples/own_time.rs`: eight heartbeats of an agent that owes nothing, and what each left behind. `gh workflow run moments.yml -f play=own-time -f rounds=1` plays only these.
