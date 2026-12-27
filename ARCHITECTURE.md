@@ -92,6 +92,7 @@ Canonical paths:
 - `psyche/LORE.md`
 - `psyche/TACIT.md` — private notes: ouro-v2 shows a guest (anyone below family) the other four psyche files and never this one
 - `psyche/ASPIRATIONS.md`
+- `cares.md` — what the agent cares about, its own to write; ouro-v2 shows it on the heartbeats that are the agent's own
 - `desk/_record/diary/` — durable facts and conclusions the agent chose to keep
 - `desk/_record/notes/` — canonical markdown reference notes
 - `habits/` — autonomous rhythms: heartbeat, reflections, check-ins (extracted from `tasks/habits/`)

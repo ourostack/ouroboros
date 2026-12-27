@@ -1,14 +1,15 @@
 //! What changed since this habit last felt the body. The Now board still holds the work.
 
 pub(crate) mod fix;
+mod own;
 
 use crate::heart::notes::{self, Past};
 use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
 use crate::proprioception::now_board::View;
 use crate::proprioception::related::Desk;
 use ouro_arc::{
-    ArcStore, JobStatus, KIND_HABITS, OwedChat, extract_habit_status, lifecycle_open,
-    record_due_ms, record_time_ms,
+    ArcStore, JobStatus, KIND_HABITS, KIND_OBLIGATIONS, OwedChat, extract_habit_status,
+    lifecycle_open, record_due_ms, record_time_ms,
 };
 use ouro_core::ModelExecutor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
@@ -29,14 +30,16 @@ pub(crate) fn shared_now(
     inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
 ) -> Vec<String> {
-    with_desk(view, inner, now_ms, None)
+    with_desk(view, inner, now_ms, None, None)
 }
 
+/// `turn` is the key of the turn this is for, the same when a restart runs it again.
 pub(crate) fn with_desk(
     view: &View<'_>,
     inner: Option<&dyn ModelExecutor>,
     now_ms: u64,
     desk: Option<&Desk>,
+    turn: Option<&str>,
 ) -> Vec<String> {
     let board = view.board(now_ms, desk);
     let body = inner.map(|model| {
@@ -45,6 +48,7 @@ pub(crate) fn with_desk(
             view.bundle_root,
             &view.steering.active(None),
             view.session,
+            turn,
             disk_of(view.bundle_root),
             model.cached_token_expiry_ms(),
             &|| notes::past(view.arc, view.bundle_root, now_ms, &notes::on_github),
@@ -92,6 +96,31 @@ struct Baseline {
     unknown: Level,
     open: BTreeSet<String>,
     disk: Option<u64>,
+    /// Heartbeats since the last that was the agent's own. An older build's reading has none.
+    #[serde(default)]
+    since_own: u64,
+    /// The last heartbeat with a key, and whether it was the agent's own.
+    #[serde(default)]
+    last_beat: Option<(String, bool)>,
+}
+
+impl Baseline {
+    /// Counts this heartbeat, and says whether it is the agent's own. One that somebody waiting
+    /// takes is still due at the next. A beat run again after a restart is what it was before.
+    fn own_beat(&mut self, turn: Option<&str>, every: Option<u64>, somebody_waiting: bool) -> bool {
+        if let Some((last, own)) = &self.last_beat
+            && turn == Some(last.as_str())
+        {
+            return *own;
+        }
+        self.since_own = self.since_own.saturating_add(1);
+        let own = every.is_some_and(|n| self.since_own >= n) && !somebody_waiting;
+        if own {
+            self.since_own = 0;
+        }
+        self.last_beat = turn.map(|turn| (turn.into(), own));
+        own
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -136,6 +165,26 @@ fn key(fields: &[&str]) -> String {
         digest.update(field.as_bytes());
     }
     format!("{:x}", digest.finalize())
+}
+
+fn chat_tag(inbound_key: &str) -> String {
+    key(&["chat", inbound_key])
+}
+
+fn chat_label(chat: &OwedChat) -> String {
+    label(&format!("{}:{}", chat.transport, chat.conversation_id))
+}
+
+/// One telling of a promise: heard again when it goes from soon to late, and when what kept it
+/// falls through.
+fn promise_tag(at: u64, kind: &str, id: &str, unkept: bool, now: u64) -> String {
+    key(&[
+        kind,
+        id,
+        &at.to_string(),
+        if at <= now { "late" } else { "soon" },
+        if unkept { "unkept" } else { "" },
+    ])
 }
 
 fn label(text: &str) -> String {
@@ -198,12 +247,16 @@ fn sense(
     root: &Path,
     active: &[ActiveTurn],
     session: &str,
+    turn: Option<&str>,
     disk: Option<Disk>,
     expires: Option<u64>,
     past: &dyn Fn() -> Vec<Past>,
     now: u64,
 ) -> String {
-    read_body(arc, root, active, session, disk, expires, past, now).unwrap_or_else(|_| {
+    read_body(
+        arc, root, active, session, turn, disk, expires, past, now,
+    )
+    .unwrap_or_else(|_| {
         "body: incomplete — check unanswered turns and open promises with arc_query before resting.".into()
     })
 }
@@ -214,6 +267,7 @@ fn read_body(
     root: &Path,
     active: &[ActiveTurn],
     session: &str,
+    turn: Option<&str>,
     disk: Option<Disk>,
     expires: Option<u64>,
     past: &dyn Fn() -> Vec<Past>,
@@ -261,8 +315,15 @@ fn read_body(
         now,
         heartbeat,
     };
-    let changes = arc.observe_body(session, |last| reading.compare(last))?;
-    Ok(changes.render(arc, heartbeat))
+    let page = heartbeat.then(|| own::Page::read(root));
+    let felt = arc.observe_body(session, |last: &mut Baseline| match &page {
+        // What changed is left unread, so the next beat still tells it.
+        Some(page) if last.own_beat(turn, page.every(), reading.somebody_waiting(last)) => {
+            Err(page.render(&reading.waiting()))
+        }
+        _ => Ok(reading.compare(last)),
+    })?;
+    Ok(felt.map_or_else(|own| own, |changes| changes.render(arc, heartbeat)))
 }
 
 struct Reading {
@@ -282,6 +343,29 @@ struct Reading {
 }
 
 impl Reading {
+    /// An unanswered message, or a promise to somebody that is overdue with nothing set to keep
+    /// it, that this habit hasn't been told of. One it has been told of stays in sight, and would
+    /// otherwise take every beat for as long as it stood.
+    fn somebody_waiting(&self, last: &Baseline) -> bool {
+        self.chats
+            .iter()
+            .filter_map(OwedChat::newest)
+            .any(|m| !last.open.contains(&chat_tag(&m.inbound_key)))
+            || self.due.iter().any(|(at, kind, id, unkept)| {
+                *at <= self.now
+                    && *kind == KIND_OBLIGATIONS
+                    && unkept.is_some()
+                    && !last
+                        .open
+                        .contains(&promise_tag(*at, kind, id, true, self.now))
+            })
+    }
+
+    /// The chats still waiting for an answer.
+    fn waiting(&self) -> Vec<String> {
+        self.chats.iter().map(chat_label).collect()
+    }
+
     fn compare(self, last: &mut Baseline) -> Changes {
         let Self {
             running,
@@ -310,11 +394,8 @@ impl Reading {
                 .is_some_and(|at| now.saturating_sub(at) >= OWED_ORIENT_AFTER_MS)
                 && let Some(message) = chat.newest()
             {
-                new += u64::from(fresh(key(&["chat", &message.inbound_key])));
-                waiting.push(label(&format!(
-                    "{}:{}",
-                    chat.transport, chat.conversation_id
-                )));
+                new += u64::from(fresh(chat_tag(&message.inbound_key)));
+                waiting.push(chat_label(chat));
             }
         }
         if !waiting.is_empty() {
@@ -346,14 +427,7 @@ impl Reading {
         let mut shown = 0;
         for (at, kind, id, unkept) in &due {
             let overdue = *at <= now;
-            let tag = key(&[
-                kind,
-                id,
-                &at.to_string(),
-                if overdue { "late" } else { "soon" },
-                // Heard again when what kept it falls through.
-                if unkept.is_some() { "unkept" } else { "" },
-            ]);
+            let tag = promise_tag(*at, kind, id, unkept.is_some(), now);
             if (shown < 3 || last.open.contains(&tag)) && fresh(tag) {
                 shown += 1;
                 let when = if overdue {
@@ -504,6 +578,11 @@ impl Reading {
 mod tests {
     use super::*;
 
+    /// Turns own beats off, so that every beat here tells what changed.
+    fn no_own_beats(root: &Path) {
+        std::fs::write(root.join("cares.md"), "---\nown_beat_every: never\n---\n").unwrap();
+    }
+
     #[test]
     fn reads_df_and_refuses_what_it_cannot_parse() {
         let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 1000 900 100 90% /\n";
@@ -539,6 +618,7 @@ mod tests {
     fn disk_and_expiry_crossings_survive_restart_and_rearm_after_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        no_own_beats(root);
         let read = |now, free_bytes, expiry| {
             let arc = ArcStore::open(&root.join("body.db")).unwrap();
             sense(
@@ -546,6 +626,7 @@ mod tests {
                 root,
                 &[],
                 "habit:heartbeat",
+                None,
                 Some(Disk {
                     free_bytes,
                     total_bytes: 100,
@@ -577,8 +658,28 @@ mod tests {
     }
 
     #[test]
+    fn a_beat_run_again_after_a_restart_is_what_it_was() {
+        let mut last = Baseline::default();
+        let mut own = |turn: &str| last.own_beat(Some(turn), Some(2), false);
+        assert_eq!(
+            ["a", "a", "b", "b", "c", "d"].map(&mut own),
+            [false, false, true, true, false, true]
+        );
+    }
+
+    #[test]
+    fn a_reading_an_older_build_kept_still_loads() {
+        let old = r#"{"at":1,"running":{"recent":[],"last_high":null,"shown":0},
+            "abandoned":{"recent":[],"last_high":null,"shown":0},
+            "unknown":{"recent":[],"last_high":null,"shown":0},"open":["x"],"disk":9}"#;
+        let last: Baseline = serde_json::from_str(old).unwrap();
+        assert_eq!((last.since_own, last.disk), (0, Some(9)));
+    }
+
+    #[test]
     fn only_a_send_that_became_unknown_in_the_last_day_shows_and_a_stale_one_is_given_up() {
         let dir = tempfile::tempdir().unwrap();
+        no_own_beats(dir.path());
         let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
         let blind = |key: &str, at: u64| {
             let attempt = ouro_arc::SideEffectAttempt {
@@ -597,6 +698,7 @@ mod tests {
                 dir.path(),
                 &[],
                 "habit:heartbeat",
+                None,
                 None,
                 None,
                 &Vec::new,
@@ -630,7 +732,7 @@ mod tests {
                 ago: None,
             };
             let past = || vec![note()];
-            sense(&arc, dir.path(), &[], session, None, None, &past, 1)
+            sense(&arc, dir.path(), &[], session, None, None, None, &past, 1)
         };
         assert!(!read("habit:other", 5).contains("TACIT"));
         let first = read("habit:heartbeat", 5);
@@ -664,8 +766,18 @@ mod tests {
         arc.put_record("obligations", "p1", &promise).unwrap();
         let now = ouro_arc::parse_iso8601_utc_ms("2026-12-20T12:00:00Z").unwrap();
         let told = |session: &str| {
-            sense(&arc, dir.path(), &[], session, None, None, &Vec::new, now)
-                .contains("coming due: promise [p1] overdue")
+            sense(
+                &arc,
+                dir.path(),
+                &[],
+                session,
+                None,
+                None,
+                None,
+                &Vec::new,
+                now,
+            )
+            .contains("coming due: promise [p1] overdue")
         };
         // With no heartbeat to run, whichever habit runs hears it.
         assert!(told("habit:other"));

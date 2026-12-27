@@ -13,11 +13,17 @@ on:
       rounds:
         description: "How many times each model meets each moment"
         default: "3"
+      only:
+        description: "Which moments to play"
+        type: choice
+        options: [all, tools, own-time]
+        default: all
   pull_request:
     paths:
       - .github/workflows/moments.yml
       - .github/moments/**
       - engine/crates/ouro-daemon/examples/repeated_send.rs
+      - engine/crates/ouro-daemon/examples/own_time.rs
 
 permissions:
   contents: read
@@ -25,6 +31,7 @@ permissions:
 jobs:
   moment:
     name: ${{ matrix.tool }}, ${{ matrix.version }}
+    if: inputs.only != 'own-time'
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 short live turns, with room.
     timeout-minutes: 40
@@ -104,3 +111,61 @@ jobs:
           else
             subject/engine/target/debug/examples/repeated_send --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  own-time:
+    name: own time, ${{ matrix.version }}
+    # After the moments above, which share its model account's rate limit.
+    needs: moment
+    if: ${{ !cancelled() && inputs.only != 'tools' }}
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 by the session that built #4133: a cold engine build, then 48 live turns for each model at three rounds. A guess, not measured.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # `own` is how many of eight heartbeats this version gives the agent.
+          - { version: before, ref: 00f7778eb0ae9bc826e92a5aa21d69e1344adcc9, own: 0 } # before #4133
+          - { version: now, own: 2 }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      OWN: ${{ matrix.own }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - name: Check out the trial
+        uses: actions/checkout@v6
+
+      - name: Check out the version to put the model in
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+
+      - name: Build the engine
+        working-directory: subject/engine
+        run: |
+          mkdir -p crates/ouro-daemon/examples
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/own_time.rs" crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example own_time
+
+      - name: Play eight beats with a stand-in model
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/own_time --label "$LABEL" --own "$OWN" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret and pattern as the moments above. The trial deletes the file once it has read it.
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/own-time-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/own_time --label "$LABEL" --own "$OWN" --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
