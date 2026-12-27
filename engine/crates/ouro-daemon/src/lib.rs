@@ -4666,7 +4666,8 @@ impl Daemon {
         req.transport = Some("subagent".into());
         // A sub-agent works on its parent's task; the parent's turn carries the board.
         let evidence = self.turn_evidence(&req);
-        let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
+        let turn = self.lane_turn_config(&req, &model_name);
+        let cfg = self.subagent_turn_config(&req, &turn, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
             .descriptors()
@@ -5905,9 +5906,17 @@ impl Daemon {
     }
 
     /// The config sub-agents start from. A sub-agent's first message is its task, with no
-    /// evidence on it, so the turn's `evidence` goes in an uncached second system block.
-    fn subagent_turn_config(&self, req: &TurnRequest, model: &str, evidence: &str) -> TurnConfig {
-        let mut cfg = self.lane_turn_config(req, model);
+    /// evidence on it, so the turn's `evidence` goes in an uncached second system block. It counts
+    /// its calls together with `turn`, its parent's: the same call from both is meant twice.
+    fn subagent_turn_config(
+        &self,
+        req: &TurnRequest,
+        turn: &TurnConfig,
+        evidence: &str,
+    ) -> TurnConfig {
+        let mut cfg = self.lane_turn_config(req, &turn.model);
+        cfg.cause.clone_from(&turn.cause);
+        cfg.message.clone_from(&turn.message);
         let mut input = self.prompt_input(&cfg);
         input.volatile_context = Some(evidence);
         cfg.system = ouro_mind::assemble(&input).system;
@@ -6613,6 +6622,8 @@ impl Daemon {
         };
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none());
+        let mut cfg = self.conversation_turn_config(req, model_name);
+        cfg.message = Some(key.into());
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -6627,7 +6638,7 @@ impl Daemon {
                         self.tools_with_subagents(
                             shared,
                             &hooks,
-                            self.subagent_turn_config(req, model_name, &evidence),
+                            self.subagent_turn_config(req, &cfg, &evidence),
                             child_model,
                         ),
                     )),
@@ -6635,9 +6646,8 @@ impl Daemon {
                 ])),
             )
         };
-        let mut cfg = self.conversation_turn_config(req, model_name);
         if cut_off.is_some() {
-            resume::restore_imessage_calls(&history, key, &cfg);
+            resume::restore_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;
@@ -7277,6 +7287,9 @@ impl Daemon {
             Some(opened),
             &mut evidence,
         ));
+        // The resumed turn goes on under the evidence its own user message already carries.
+        let mut cfg = self.conversation_turn_config(req, &model_name);
+        cfg.message = original_key.as_deref().map(Into::into);
         let active_tools = self.with_experiments(
             shared,
             &req.session,
@@ -7285,13 +7298,11 @@ impl Daemon {
                 rest.watch(self.tools_with_subagents(
                     shared,
                     &hooks,
-                    self.subagent_turn_config(req, &model_name, &evidence),
+                    self.subagent_turn_config(req, &cfg, &evidence),
                     child_model,
                 )),
             ])),
         );
-        // The resumed turn goes on under the evidence its own user message already carries.
-        let mut cfg = self.conversation_turn_config(req, &model_name);
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
@@ -8266,6 +8277,19 @@ mod approval_durability_tests {
         std::fs::write(path, format!("{waiting}exited\n")).unwrap();
         assert_eq!(decide().unwrap().status, "completed");
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_subagent_and_its_parent_ordering_the_same_thing_use_two_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::open(&make_test_bundle(dir.path())).unwrap();
+        let mut req = TurnRequest::new("s", "order a lamp for each of us");
+        req.inbound_key = Some("m1".into());
+        let parent = daemon.lane_turn_config(&req, "m");
+        let child = daemon.subagent_turn_config(&req, &parent, "");
+        let lamp = json!({"item": "lamp"});
+        let key = |cfg: &TurnConfig| cfg.cause.as_ref().unwrap().action_key("order", &lamp);
+        assert_ne!(key(&parent), key(&child));
     }
 
     #[test]

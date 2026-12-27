@@ -105,6 +105,8 @@ pub struct TurnConfig {
     pub rest_enabled: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
+    /// The key of the message the turn answers, for [`CancelToken::message`].
+    pub message: Option<Arc<str>>,
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.
@@ -129,7 +131,7 @@ impl Cause {
 
     /// The key of the next call of `tool` with `input`. A turn that makes the same call twice
     /// means it twice, so each gets its own.
-    fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
+    pub fn action_key(&self, tool: &str, input: &serde_json::Value) -> String {
         let call = format!("{}\0{tool}\0{}", self.key, input);
         let digest = Sha256::digest(call.as_bytes());
         let digest: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
@@ -164,6 +166,7 @@ impl TurnConfig {
             chat: None,
             rest_enabled: false,
             cause: None,
+            message: None,
         }
     }
 }
@@ -6681,6 +6684,9 @@ fn process_calls(
         ownership_fence,
     } = batch;
     deps.cancel.next_reply();
+    if let Some(message) = &cfg.message {
+        deps.cancel.answers(Arc::clone(message));
+    }
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {

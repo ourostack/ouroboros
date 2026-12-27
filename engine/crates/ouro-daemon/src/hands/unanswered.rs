@@ -5,7 +5,8 @@
 //! off is still there for the next try, in another turn or after a restart, with the number it
 //! went out under. A `.lock` file beside it is held while the call runs, and that ends with the
 //! process: a call whose lock nobody holds is one nobody is waiting on any more. One that is
-//! answered after another conversation was shown it stays until that conversation knows.
+//! answered after another conversation was shown it stays until that conversation knows, and any
+//! answered one stays until its turn is over, because a restart before that can lose the answer.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -13,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Arguments services take as the number of one order, compared without case or punctuation.
 const NUMBER_FIELDS: [&str; 5] = [
@@ -126,6 +127,25 @@ fn names_a_server_error(error: &str) -> bool {
     })
 }
 
+/// A conversation, and the message it was answering when it was shown a call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Shown {
+    session: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Who a call is shown to.
+#[derive(Clone, Copy)]
+pub(super) struct Reader<'a> {
+    pub session: &'a str,
+    /// The message its turn answers. A call still open is shown again under the next one: by then
+    /// asking for the same thing may mean another.
+    pub message: Option<&'a str>,
+    /// The model reply that made the call.
+    pub reply: Option<u64>,
+}
+
 /// A call sent once or more that nobody has an answer to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Unanswered {
@@ -141,15 +161,18 @@ pub(super) struct Unanswered {
     pub key: String,
     pub first_sent_ms: u64,
     /// Its tries that weren't turned down. None are left once it was answered, and then it is
-    /// kept only for the conversations in `saw`.
+    /// kept only for the conversations in `saw` and the turn in `heard`.
     #[serde(default)]
     open: u32,
-    /// The conversations that were shown it since it was last sent.
+    /// Who was shown it since it was last sent.
     #[serde(default)]
-    shown: Vec<String>,
+    shown: Vec<Shown>,
     /// The conversations that were ever shown it unanswered, and don't know it was answered.
     #[serde(default)]
     saw: Vec<String>,
+    /// The turn that got its answer, until that turn is over.
+    #[serde(default)]
+    heard: Option<Shown>,
     /// Somebody is still waiting for its answer.
     #[serde(skip)]
     pub under_way: bool,
@@ -158,13 +181,20 @@ pub(super) struct Unanswered {
 }
 
 impl Unanswered {
-    /// It was answered in another conversation after this one was shown it.
+    /// It was answered, in another conversation or before a restart.
     pub fn answered(&self) -> bool {
         self.open == 0
     }
 
-    fn concerns(&self, session: &str) -> bool {
-        !self.answered() || self.saw.iter().any(|s| s == session)
+    /// `session` was shown it unanswered, and doesn't know it was answered.
+    pub fn answered_elsewhere(&self, session: &str) -> bool {
+        self.answered() && self.saw.iter().any(|s| s == session)
+    }
+
+    /// The turn that answers `message` got its answer.
+    fn heard_for(&self, message: Option<&str>) -> bool {
+        let heard = self.heard.as_ref().and_then(|h| h.message.as_deref());
+        message.is_some() && heard == message
     }
 }
 
@@ -224,7 +254,7 @@ pub(super) struct Sent {
     call: Unanswered,
     session: String,
     /// Who had been shown the earlier try this one repeats.
-    had_shown: Vec<String>,
+    had_shown: Vec<Shown>,
     _under_way: File,
 }
 
@@ -238,6 +268,7 @@ pub(super) struct New<'a> {
     pub key: &'a str,
     pub now_ms: u64,
     pub session: &'a str,
+    pub message: Option<&'a str>,
     /// The calls of the same thing this one was decided on.
     pub known: &'a [Unanswered],
 }
@@ -249,7 +280,7 @@ pub(super) struct Overtaken;
 /// What a conversation was shown that the files alone don't say.
 struct Told {
     path: PathBuf,
-    session: String,
+    to: Shown,
     /// The model reply whose call it was shown to: the reply's other calls were written before.
     reply: Option<u64>,
     /// The file says it too.
@@ -260,6 +291,8 @@ struct Told {
 pub(super) struct Book {
     dir: PathBuf,
     told: Mutex<Vec<Told>>,
+    /// The answered calls whose turns got the answer from this process, each with its turn.
+    heard: Mutex<Vec<(PathBuf, Weak<str>)>>,
 }
 
 impl Book {
@@ -267,6 +300,7 @@ impl Book {
         Self {
             dir: bundle_root.join("state").join("mcp").join("unanswered"),
             told: Mutex::default(),
+            heard: Mutex::default(),
         }
     }
 
@@ -281,20 +315,52 @@ impl Book {
         self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn heard(&self) -> std::sync::MutexGuard<'_, Vec<(PathBuf, Weak<str>)>> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lets go of the answered calls whose turns are over: their answers are saved.
+    fn forget_heard(&self) {
+        let mut over = Vec::new();
+        self.heard().retain(|(path, turn)| {
+            let going = turn.strong_count() > 0;
+            if !going {
+                over.push(path.clone());
+            }
+            going
+        });
+        for mut call in over.iter().filter_map(|path| read(path)) {
+            call.heard = None;
+            if call.answered() {
+                self.keep_answered(&call);
+            }
+        }
+    }
+
+    /// Whether whoever `to` is should know of `call`: it is open, or was answered without them
+    /// learning of it.
+    fn concerns(&self, call: &Unanswered, session: &str, message: Option<&str>) -> bool {
+        !call.answered()
+            || call.answered_elsewhere(session)
+            || (call.heard_for(message) && !self.heard().iter().any(|(path, _)| *path == call.path))
+    }
+
     /// The unanswered calls of `tool`, oldest first: of the same `thing`, and of others. Among
-    /// the same are those `session` was shown and doesn't know were answered since.
+    /// the same are those that were answered without `session` learning of it.
     pub fn of(
         &self,
         server: &str,
         tool: &str,
         thing: &str,
         session: &str,
+        message: Option<&str>,
     ) -> (Vec<Unanswered>, Vec<Unanswered>) {
         let _turn = self.turn();
+        self.forget_heard();
         let (same, mut others): (Vec<_>, Vec<_>) = self
             .all(server, tool)
             .into_iter()
-            .filter(|u| u.concerns(session))
+            .filter(|u| self.concerns(u, session, message))
             .partition(|u| u.thing == thing);
         others.retain(|u| !u.answered());
         (same, others)
@@ -315,20 +381,29 @@ impl Book {
         found
     }
 
-    /// Whether `session` was shown `call` since it was last sent, in time for `reply` to know.
-    pub fn was_shown(&self, call: &Unanswered, session: &str, reply: Option<u64>) -> bool {
+    /// Whether `to` was shown `call` since it was last sent, in time for its reply to know.
+    pub fn was_shown(&self, call: &Unanswered, to: Reader<'_>) -> bool {
         let told = self.told();
         let told = told
             .iter()
-            .find(|t| t.path == call.path && t.session == session);
-        if told.is_some_and(|t| reply.is_some() && t.reply == reply) {
+            .find(|t| t.path == call.path && t.to.session == to.session);
+        if told.is_some_and(|t| to.reply.is_some() && t.reply == to.reply) {
             return false;
         }
-        told.is_some_and(|t| !t.saved) || call.shown.iter().any(|s| s == session)
+        let unsaved = told.filter(|t| !t.saved).map(|t| &t.to);
+        let mut shown = call.shown.iter().chain(unsaved);
+        shown.any(|s| {
+            s.session == to.session && (to.message.is_none() || s.message.as_deref() == to.message)
+        })
     }
 
-    /// Notes that `session` is being shown `call`, in answer to a call of `reply`.
-    pub fn show(&self, call: &Unanswered, session: &str, reply: Option<u64>) {
+    /// Notes that `to` is being shown `call`.
+    pub fn show(&self, call: &Unanswered, to: Reader<'_>) {
+        let session = to.session;
+        let shown = Shown {
+            session: session.into(),
+            message: to.message.map(Into::into),
+        };
         let _turn = self.turn();
         let mut now = read(&call.path).unwrap_or_else(|| Unanswered {
             open: 0,
@@ -340,18 +415,19 @@ impl Book {
             // Answered while it was being looked up, which this conversation has yet to learn.
             add(&mut now.saw, session);
         } else {
-            add(&mut now.shown, session);
+            now.shown.retain(|s| s.session != session);
+            now.shown.push(shown.clone());
             if !now.answered() {
                 add(&mut now.saw, session);
             }
         }
         let saved = write(&now).is_ok();
         let mut told = self.told();
-        told.retain(|t| t.path != call.path || t.session != session);
+        told.retain(|t| t.path != call.path || t.to.session != session);
         told.push(Told {
             path: call.path.clone(),
-            session: session.into(),
-            reply,
+            to: shown,
+            reply: to.reply,
             saved,
         });
     }
@@ -369,6 +445,8 @@ impl Book {
             ..call.clone()
         });
         now.open += 1;
+        now.heard = None;
+        self.heard().retain(|(path, _)| *path != call.path);
         let had_shown = std::mem::take(&mut now.shown);
         sending(now, session, had_shown)
     }
@@ -380,7 +458,7 @@ impl Book {
         }
         let _turn = self.turn();
         let mut all = self.all(new.server, new.tool);
-        all.retain(|u| u.thing == new.thing && u.concerns(new.session));
+        all.retain(|u| u.thing == new.thing && self.concerns(u, new.session, new.message));
         let known = |u: &Unanswered| {
             let mut known = new.known.iter();
             known.any(|k| k.path == u.path && k.answered() == u.answered())
@@ -391,6 +469,9 @@ impl Book {
         // This conversation knows of these now.
         for mut answered in all.into_iter().filter(Unanswered::answered) {
             answered.saw.retain(|s| s != new.session);
+            if answered.heard_for(new.message) {
+                answered.heard = None;
+            }
             self.keep_answered(&answered);
         }
         let name = hex(&format!("{}\0{}\0{}", new.server, new.tool, new.key));
@@ -405,24 +486,26 @@ impl Book {
             open: 1,
             shown: Vec::new(),
             saw: Vec::new(),
+            heard: None,
             under_way: false,
             path: self.dir.join(format!("{name}.json")),
         };
         Ok(sending(call, new.session, Vec::new()))
     }
 
-    /// Keeps an answered call for the conversations that still think it wasn't, if any.
+    /// Keeps an answered call for whoever may not know it was, if anyone.
     fn keep_answered(&self, call: &Unanswered) {
-        if call.saw.is_empty() || write(call).is_err() {
+        if (call.saw.is_empty() && call.heard.is_none()) || write(call).is_err() {
             // Still there, it only shows the agent one call too many.
             let _ = std::fs::remove_file(&call.path);
             let _ = std::fs::remove_file(lock_path(&call.path));
         }
     }
 
-    /// It was done: nothing is left open.
-    pub fn settle(&self, sent: &Sent) {
+    /// It was done: nothing is left open. `turn` is the message of the turn that got the answer.
+    pub fn settle(&self, sent: &Sent, turn: Option<&Arc<str>>) {
         let _turn = self.turn();
+        self.forget_heard();
         self.forget_told(&sent.call.path);
         let Some(mut now) = read(&sent.call.path) else {
             return;
@@ -430,6 +513,14 @@ impl Book {
         now.open = 0;
         now.shown.clear();
         now.saw.retain(|s| *s != sent.session);
+        now.heard = turn.map(|message| Shown {
+            session: sent.session.clone(),
+            message: Some(message.to_string()),
+        });
+        if let Some(turn) = turn {
+            let mut heard = self.heard();
+            heard.push((now.path.clone(), Arc::downgrade(turn)));
+        }
         self.keep_answered(&now);
     }
 
@@ -444,6 +535,8 @@ impl Book {
         if now.answered() {
             now.open = 1;
             now.shown.clear();
+            now.heard = None;
+            self.heard().retain(|(path, _)| *path != now.path);
             let _ = write(&now);
         }
     }
@@ -465,8 +558,10 @@ impl Book {
             self.keep_answered(&now);
             return;
         }
-        for session in &sent.had_shown {
-            add(&mut now.shown, session);
+        for had in &sent.had_shown {
+            if !now.shown.iter().any(|s| s.session == had.session) {
+                now.shown.push(had.clone());
+            }
         }
         let _ = write(&now);
     }
@@ -489,7 +584,7 @@ fn open_lock(path: &Path) -> Option<File> {
 }
 
 /// Two tries of one call can be on their way at once, so each holds a share of the lock.
-fn sending(call: Unanswered, session: &str, had_shown: Vec<String>) -> Option<Sent> {
+fn sending(call: Unanswered, session: &str, had_shown: Vec<Shown>) -> Option<Sent> {
     let lock = open_lock(&lock_path(&call.path))?;
     lock.try_lock_shared().ok()?;
     if write(&call).is_err() {
@@ -620,6 +715,7 @@ mod tests {
             key,
             now_ms: 1,
             session,
+            message: None,
             known,
         })
     }
@@ -629,11 +725,19 @@ mod tests {
     }
 
     fn left_to(book: &Book, session: &str) -> Vec<Unanswered> {
-        book.of("shop", "buy", "t", session).0
+        book.of("shop", "buy", "t", session, None).0
     }
 
     fn left(book: &Book) -> Vec<Unanswered> {
         left_to(book, "a")
+    }
+
+    fn to(session: &str, reply: Option<u64>) -> Reader<'_> {
+        Reader {
+            session,
+            message: None,
+            reply,
+        }
     }
 
     #[test]
@@ -663,18 +767,18 @@ mod tests {
         drop(sent);
         let open = left(&book);
         assert!(open.len() == 1 && !open[0].under_way);
-        assert!(book.of("shop", "sell", "t", "a").0.is_empty());
-        assert_eq!(book.of("shop", "buy", "other", "a").1, open);
+        assert!(book.of("shop", "sell", "t", "a", None).0.is_empty());
+        assert_eq!(book.of("shop", "buy", "other", "a", None).1, open);
 
         // Two tries of it at once, under its number: one is answered, the other never.
         let one = book.again(&open[0], "a").unwrap();
         let two = book.again(&open[0], "a").unwrap();
-        book.settle(&one);
+        book.settle(&one, None);
         assert_eq!(left(&book), []);
         book.leave_open(&two);
         drop((one, two));
         assert_eq!(left(&book), open);
-        book.settle(&book.again(&open[0], "a").unwrap());
+        book.settle(&book.again(&open[0], "a").unwrap(), None);
         assert_eq!(left(&book), []);
     }
 
@@ -683,8 +787,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let book = Book::new(root.path());
         drop(shop(&book, "k"));
-        let shown_to = |who: &str, reply| book.was_shown(&left(&book)[0], who, Some(reply));
-        book.show(&left(&book)[0], "a", Some(1));
+        let shown_to = |who: &str, reply| book.was_shown(&left(&book)[0], to(who, Some(reply)));
+        book.show(&left(&book)[0], to("a", Some(1)));
         // The reply it was shown to had already written its other calls.
         assert!(!shown_to("a", 1));
         assert!(shown_to("a", 2) && !shown_to("b", 2));
@@ -701,19 +805,19 @@ mod tests {
         let book = Book::new(root.path());
         let sent = shop(&book, "k").unwrap();
         let open = left(&book).remove(0);
-        book.show(&open, "b", None);
-        book.settle(&sent);
+        book.show(&open, to("b", None));
+        book.settle(&sent, None);
         // Answered while "c" was having it looked up.
-        book.show(&open, "c", None);
+        book.show(&open, to("c", None));
         assert_eq!(left(&book), []);
         for who in ["b", "c"] {
             let news = left_to(&book, who);
-            assert!(news[0].answered() && !book.was_shown(&news[0], who, None));
-            book.show(&news[0], who, None);
+            assert!(news[0].answered() && !book.was_shown(&news[0], to(who, None)));
+            book.show(&news[0], to(who, None));
             let news = left_to(&book, who);
-            assert!(book.was_shown(&news[0], who, None));
+            assert!(book.was_shown(&news[0], to(who, None)));
             // Its next one is a new call, and nothing of the first is left for it.
-            book.settle(&try_it(&book, who, who, &news).unwrap().unwrap());
+            book.settle(&try_it(&book, who, who, &news).unwrap().unwrap(), None);
             assert_eq!(left_to(&book, who), []);
         }
         let mut files = std::fs::read_dir(&book.dir).unwrap().flatten();
@@ -779,11 +883,11 @@ mod tests {
         };
         allow(0o500);
         let call = left(&book).remove(0);
-        book.show(&call, "a", None);
-        let shown = book.was_shown(&left(&book)[0], "a", None);
+        book.show(&call, to("a", None));
+        let shown = book.was_shown(&left(&book)[0], to("a", None));
         allow(0o700);
         assert!(shown);
         book.again(&call, "a").unwrap();
-        assert!(!book.was_shown(&left(&book)[0], "a", None));
+        assert!(!book.was_shown(&left(&book)[0], to("a", None)));
     }
 }

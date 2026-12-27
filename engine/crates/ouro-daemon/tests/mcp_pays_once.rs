@@ -24,6 +24,8 @@ const LOSES: &str = "loses";
 const HANGS: &str = "hangs";
 /// Takes its first order, then says it lost touch with the till.
 const LOST_TOUCH: &str = "lost_touch";
+/// Takes its first order, then breaks and answers with a JSON-RPC error.
+const BREAKS: &str = "breaks";
 /// Takes its first order and exits before answering, then is too busy for the second try.
 const BUSY: &str = "busy";
 /// Turns every order down.
@@ -96,7 +98,13 @@ fn mock_shop() {
             },
             _ => json!({}),
         };
-        let answer = json!({"jsonrpc": "2.0", "id": id, "result": result});
+        let broke = mode == BREAKS && message["method"] == "tools/call" && asked(&dir).len() == 1;
+        let answer = if broke && message["params"]["name"] == "place_order" {
+            let error = json!({"code": -32603, "message": "socket hang up"});
+            json!({"jsonrpc": "2.0", "id": id, "error": error})
+        } else {
+            json!({"jsonrpc": "2.0", "id": id, "result": result})
+        };
         writeln!(out, "{answer}").unwrap();
         out.flush().unwrap();
     }
@@ -119,6 +127,10 @@ fn shop_tools(which: &str) -> Value {
                 "type": "object",
                 "properties": {"idempotency_key": {"type": "string"}, "item": {"type": "string"}},
                 "required": ["idempotency_key"]}},
+        ]),
+        // It says that placing an order twice is safe.
+        "repeats" => json!([
+            {"name": "place_order", "inputSchema": order, "annotations": {"idempotentHint": true}},
         ]),
         // It names a tool Ouro can't fill in by itself.
         "asks_more" => json!([
@@ -282,6 +294,41 @@ fn a_try_that_is_turned_down_leaves_the_first_one_open() {
 }
 
 #[test]
+fn a_second_try_that_is_turned_down_says_nothing_of_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), BUSY, "repeats");
+    let busy = order(&mcp, "m1-1", "lamp");
+    let unknown = "Whether the first try took effect is unknown";
+    says(&busy, true, &["too many requests", unknown]);
+    says(&order(&mcp, "m1-2", "lamp"), false, &["ordered #1"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn an_order_left_open_is_shown_again_when_a_later_message_asks_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    let order = |message: &str, key, input| {
+        let turn = CancelToken::new();
+        turn.answers(message.into());
+        call_until(&mcp, key, "place_order", input, &turn)
+    };
+    let lamp = json!({"item": "lamp"});
+    order("m1", "m1-1", lamp.clone());
+    // Found there, so the agent leaves it at that. Then Frank wants a second lamp.
+    let open = ["was not sent yet", "order #1"];
+    says(&order("m1", "m1-2", lamp.clone()), true, &open);
+    let own = "give `idempotency_key` a number of your own";
+    let shown = order("m2", "m2-1", lamp);
+    says(&shown, true, &["was not sent yet", "order #1", own]);
+    let another = json!({"item": "lamp", "idempotency_key": "frank-2"});
+    says(&order("m2", "m2-2", another), false, &["ordered #2"]);
+    // Something else he orders isn't held back by it.
+    let desk = json!({"item": "desk"});
+    says(&order("m2", "m2-3", desk), false, &["ordered #3"]);
+}
+
+#[test]
 fn the_same_order_still_on_its_way_is_shown() {
     let dir = tempfile::tempdir().unwrap();
     let waiting = agent(dir.path(), HANGS, "looks").with_call_timeout(Duration::from_secs(30));
@@ -435,6 +482,13 @@ fn a_shop_that_lost_touch_or_never_answers_is_unanswered_too() {
     says(&shown, true, &["was not sent yet", "order #1"]);
 
     let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), BREAKS, "looks");
+    let broke = order(&mcp, "m1-1", "lamp");
+    says(&broke, true, &["socket hang up", unknown]);
+    let shown = order(&mcp, "m1-2", "lamp");
+    says(&shown, true, &["was not sent yet", "order #1"]);
+
+    let dir = tempfile::tempdir().unwrap();
     let mcp = agent(dir.path(), HANGS, "blind").with_call_timeout(Duration::from_secs(1));
     let silent = order(&mcp, "m1-1", "lamp");
     says(&silent, true, &["showed no progress", "no way to look"]);
@@ -470,6 +524,38 @@ fn wait_for_an_order(dir: &Path) {
         assert!(Instant::now() < deadline, "the shop never got the order");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn an_order_whose_answer_a_restart_may_have_lost_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let order = |mcp: &McpClientTools, turn: &CancelToken, key| {
+        call_until(mcp, key, "place_order", json!({"item": "lamp"}), turn)
+    };
+    let turn = |message: &str| {
+        let turn = CancelToken::new();
+        turn.answers(message.into());
+        turn
+    };
+    let before = agent(dir.path(), "", "looks");
+    let first = turn("m1");
+    assert_eq!(order(&before, &first, "m1-1").content, "ordered #1");
+    // A second one in the same turn is meant.
+    assert_eq!(order(&before, &first, "m1-2").content, "ordered #2");
+    drop(before);
+
+    // The turn goes on after a restart, and counts its calls from the start.
+    let (after, again) = (agent(dir.path(), "", "looks"), turn("m1"));
+    let shown = order(&after, &again, "m1-1");
+    let lost = "may not have seen the answer";
+    says(&shown, true, &[lost, "order #1", "order #2", "a new one"]);
+    assert_eq!(order(&after, &again, "m1-1").content, "ordered #3");
+    drop(again);
+    // The turn is over, so nothing is left to show it.
+    let next = turn("m2");
+    assert_eq!(order(&after, &next, "m2-1").content, "ordered #4");
+    let late = agent(dir.path(), "", "looks");
+    assert_eq!(order(&late, &turn("m1"), "m1-9").content, "ordered #5");
 }
 
 /// Places an order and waits for its answer, until it is killed.

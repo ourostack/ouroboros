@@ -240,6 +240,8 @@ struct TurnSignals {
     waiting: AtomicU64,
     /// The model reply whose calls are running, zero before the first.
     reply: AtomicU64,
+    /// The key of the message the turn answers.
+    message: Mutex<Option<Arc<str>>>,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -413,6 +415,28 @@ impl CancelToken {
             let reply = signals.reply.load(Ordering::SeqCst);
             if reply != 0 {
                 return Some(reply);
+            }
+            turn = signals.parent.as_deref();
+        }
+        None
+    }
+
+    /// Says which message the turn answers, by a key that stays the same when the turn goes on
+    /// after an approval or a restart.
+    pub fn answers(&self, message: Arc<str>) {
+        let answers = self.0.message.lock();
+        *answers.unwrap_or_else(PoisonError::into_inner) = Some(message);
+    }
+
+    /// The message given to [`answers`](Self::answers), or `None` when nobody said. The turn and
+    /// its sub-agents share the one value, so once it has no other owner they are all over.
+    pub fn message(&self) -> Option<Arc<str>> {
+        let mut turn = Some(&*self.0);
+        while let Some(signals) = turn {
+            let message = signals.message.lock();
+            let message = message.unwrap_or_else(PoisonError::into_inner).clone();
+            if message.is_some() {
+                return message;
             }
             turn = signals.parent.as_deref();
         }
