@@ -256,11 +256,16 @@ fn not_found(
         );
     }
     if typed.form != Form::Move {
+        // Doctor's own answer, redacted like every answer here: it repeats the name given.
         return match found {
-            Ok(mut outcome) => {
-                outcome.action = typed.form.name().to_string();
-                render_outcome(&outcome, String::new(), typed.json)
-            }
+            Ok(outcome) => match outcome.error.clone() {
+                Some(shape) => answer_with(typed, shape, outcome.next.clone()),
+                None => {
+                    let mut outcome = outcome;
+                    outcome.action = typed.form.name().to_string();
+                    render_outcome(&outcome, String::new(), typed.json)
+                }
+            },
             Err(usage) => crate::usage_output(usage, typed.json),
         };
     }
