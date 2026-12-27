@@ -225,7 +225,7 @@ pub struct Had {
     pub on: String,
     /// How long ago that machine last had it working.
     pub ago_ms: u64,
-    /// That machine hasn't said it stopped and was heard from lately.
+    /// That machine is up, and it still worked there when its last note was written.
     pub alive: bool,
 }
 
@@ -2031,11 +2031,12 @@ pub fn had_elsewhere_at(place: &Place, now: u64) -> Elsewhere {
                 name,
                 on: note.name.clone(),
                 ago_ms: now.saturating_sub(at),
-                alive: *alive,
+                alive: *alive && at >= note.at_ms,
             };
             let mut known = had.iter_mut();
             match known.find(|h| h.kind == this.kind && h.name == this.name) {
-                Some(known) if known.ago_ms <= this.ago_ms => {}
+                // One that still does it says more than one that did it last and is gone.
+                Some(known) if (!known.alive, known.ago_ms) <= (!this.alive, this.ago_ms) => {}
                 Some(known) => *known = this,
                 None => had.push(this),
             }

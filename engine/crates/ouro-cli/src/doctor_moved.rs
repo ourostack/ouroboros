@@ -178,6 +178,14 @@ fn abilities(data: &Value, facts: &Facts) -> Vec<Ability> {
             .fix("run the tool here, and sign it in if it asks")
     }));
     all.extend(programs(&data["tools"]["missing"]));
+    if !facts.mac {
+        let says =
+            "the programs the agent needs, such as git and node, are only looked for on a Mac";
+        all.push(
+            Ability::new("programs", State::Untried, says)
+                .fix("run `git --version` and `node --version` here, and install what is missing"),
+        );
+    }
     let of_the_machine = |l: &&Line| !l.ok && OF_THE_MACHINE.contains(&l.area.as_str());
     let of_the_machine = lines.iter().filter(of_the_machine);
     all.extend(of_the_machine.map(|l| Ability::of(&l.area, State::Not, l)));
@@ -217,6 +225,13 @@ fn of_sense(sense: &Value, lines: &[Line], facts: &Facts) -> Ability {
     if let Some(on) = sense["runs_on"].as_str() {
         let says = text(&sense["says"]);
         if let Some(fix) = sense["fix"].as_str() {
+            let fix = if stays {
+                format!(
+                    "it can't be brought here: it needs Messages, which only a Mac has. Get {on} running again, or run a copy of the agent with this sense on another Mac"
+                )
+            } else {
+                fix.to_string()
+            };
             return Ability::new(name, State::Not, says).fix(fix);
         }
         let fix = if stays {
@@ -316,7 +331,7 @@ fn of_server(name: &str, data: &Value, lines: &[Line]) -> Ability {
         return Ability::new(here, State::Works, says);
     }
     let says = format!("running here with {tools} tools, but it can't say whether it is signed in");
-    let fix = "have the agent use one of its tools that only reads";
+    let fix = "only using it tells: have the agent use one of its tools that only reads. It stays on this list either way";
     Ability::new(here, State::Untried, says).fix(fix)
 }
 
@@ -342,13 +357,23 @@ fn readers(senses: &[Value], facts: &Facts) -> Vec<Ability> {
         let had = had?;
         if had.alive {
             let on = &had.on;
-            let says = format!("{on} does it for this machine while it runs");
+            // Its machine says the chats are set up there, and not that macOS lets it read them.
+            let (state, says) = match tool {
+                For::Whereabouts => (
+                    State::Through,
+                    format!("{on} does it for this machine while it runs"),
+                ),
+                _ => (
+                    State::Untried,
+                    format!("set up on {on}, which does it for this machine while it runs, but it wasn't tried from here"),
+                ),
+            };
             let fix = if facts.mac {
                 format!("if {on} is going away, {}", bring(tool))
             } else {
                 format!("leave {on} running: it needs a Mac")
             };
-            return Some(Ability::new(name, State::Through, says).fix(fix));
+            return Some(Ability::new(name, state, says).fix(fix));
         }
         let left = if !facts.mac {
             let what = match tool {
@@ -643,10 +668,10 @@ mod tests {
 
     #[test]
     fn a_reader_left_behind_is_named() {
-        // The old Mac is gone, or still on and doing it for this one until it goes.
+        // The old Mac is gone, or still on with the reader set up, which nothing here tried.
         for (alive, state, headline) in [
             (false, State::Not, "1 doesn't work here"),
-            (true, State::Through, "1 works only through another machine"),
+            (true, State::Untried, "1 couldn't be tried"),
         ] {
             let facts = facts(alive, true);
             let all = abilities(&report(), &facts);
@@ -656,7 +681,7 @@ mod tests {
             let text = rendered(&all, &facts.elsewhere);
             assert!(text.contains(headline), "{text}");
             assert!(text.contains("connect-messages"), "{text}");
-            assert_eq!(to_json(&all, &facts.elsewhere)["ok"], alive, "{text}");
+            assert_eq!(to_json(&all, &facts.elsewhere)["ok"], false, "{text}");
         }
 
         // From a Mac to Linux it can't come along at all.
@@ -669,10 +694,27 @@ mod tests {
         let mut data = report();
         data["senses"] = json!([{"sense": "imessage", "ok": true, "runs_on": "old-mac",
             "says": "runs on old-mac, not here"}]);
-        let all = abilities(&data, &facts(true, false));
+        let mut facts_there = facts(true, false);
+        let people = had(Kind::Reader, "whereabouts", true);
+        facts_there.elsewhere.had.push(people);
+        let all = abilities(&data, &facts_there);
         let texts = one(&all, "imessage");
         assert_eq!(texts.state, State::Through);
         assert!(texts.fix.as_ref().unwrap().contains("leave it on old-mac"));
+        assert_eq!(one(&all, "whereabouts").state, State::Through);
+        assert_eq!(one(&all, "programs").state, State::Untried);
+        // Nor once that Mac has gone quiet.
+        data["senses"][0]["fix"] = json!("start sense-imessage here");
+        let all = abilities(&data, &facts(true, false));
+        let texts = one(&all, "imessage");
+        assert_eq!(texts.state, State::Not);
+        assert!(
+            texts
+                .fix
+                .as_ref()
+                .unwrap()
+                .contains("can't be brought here")
+        );
 
         // An agent that never had it is told nothing of it.
         let never = Facts {

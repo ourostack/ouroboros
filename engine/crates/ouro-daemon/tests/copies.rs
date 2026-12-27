@@ -1616,11 +1616,15 @@ fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
     );
     w.clock.advance(2 * DAYS);
     again.beat();
+    // It is up, which is no word that it still does what it did two days ago.
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    let texts = found.find(Kind::Sense, "imessage").unwrap();
+    assert!(texts.ago_ms >= 2 * DAYS && !texts.alive, "{texts:?}");
     w.clock.advance(30 * DAYS);
 
     let a = w.start("mini");
     a.copies.beat();
-    let place = w.place("mini", "mini", "host-mini");
     let found = had_elsewhere_at(&place, w.clock.now_ms());
     assert_eq!(found.machines, ["studio"]);
     let texts = found.had.iter().find(|h| h.name == "imessage").unwrap();
