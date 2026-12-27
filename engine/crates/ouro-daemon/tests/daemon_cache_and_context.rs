@@ -570,7 +570,7 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
 }
 
 #[test]
-fn a_pre_turn_cut_and_overflow_give_one_combined_notice_until_the_step_gets_through() {
+fn a_pre_turn_cut_and_overflow_give_one_combined_notice_for_the_rest_of_the_turn() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
     let earlier: Vec<_> = (0..12)
@@ -627,8 +627,12 @@ fn a_pre_turn_cut_and_overflow_give_one_combined_notice_until_the_step_gets_thro
             format!("{CUT} Known turn times: 2025-12-31T00:00:00Z to 2025-12-31T{last:02}:00:00Z.")
         );
     }
+    assert_eq!(cut_notice(&calls[3]), cut_notice(&calls[2]), "same turn");
+    assert!(
+        !unmarked(&calls[4].messages).contains(CUT),
+        "told last turn"
+    );
     for call in &calls[3..] {
-        assert!(!unmarked(&call.messages).contains(CUT), "already seen");
         assert_eq!(call.system, calls[0].system);
     }
 }
@@ -699,12 +703,51 @@ fn a_cut_before_a_guidance_checkpoint_reaches_the_same_key_retry_once() {
 }
 
 #[test]
-fn whichever_turn_comes_next_hears_an_unseen_cut_once_and_a_lower_trust_gets_no_dates() {
+fn a_turn_cancelled_before_the_model_runs_leaves_its_cut_for_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    let mut earlier = earlier_turns(200);
+    earlier[1] = Message::assistant_text("Progress. ".repeat(11_000));
+    seed_history(&root, "ledger", &earlier);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("Checked.", usage(900, 12, 0, 0)));
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let stopped = d
+        .run_turn_unjournaled(
+            &turn("ledger", "Which store?", "k1"),
+            model.as_ref(),
+            cancelled,
+        )
+        .unwrap();
+    assert_eq!(stopped.status, "cancelled");
+    assert!(stopped.trimmed_messages > 0);
+    assert!(model.requests(Call::Loop).is_empty());
+    for key in ["k2", "k3"] {
+        let report = d
+            .run_turn(&turn("ledger", "Which store?", key), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.trimmed_messages, 0);
+    }
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 2);
+    assert!(cut_notice(&calls[0]).contains("2025-12-31T09:00:00Z"));
+    assert!(!unmarked(&calls[1].messages).contains(CUT));
+}
+
+#[test]
+fn whichever_turn_comes_next_hears_an_unseen_cut_once_and_a_guest_gets_no_dates() {
     for (next, trust, times) in [
         (
             "other",
             Trust::Family,
             "Known turn times: 2025-12-31T00:00:00Z to 2025-12-31T12:00:00Z. Check this chat's timeline with peek_session if needed.",
+        ),
+        (
+            "other",
+            Trust::Own,
+            "Known turn times: 2025-12-31T00:00:00Z to 2025-12-31T12:00:00Z.",
         ),
         ("other", Trust::Friend, "Turn times unknown."),
         ("waiting", Trust::Friend, "Turn times unknown."),
@@ -771,7 +814,7 @@ fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
         format!("{CUT} Known turn time: 2025-12-31T09:00:00Z.")
     );
     let (rejected, retried) = (&calls[2], &calls[3]);
-    assert!(!unmarked(&rejected.messages).contains(CUT));
+    assert_eq!(cut_notice(rejected), cut_notice(&calls[1]));
     assert_eq!(retried.system, rejected.system);
     assert_eq!(retried.messages[..2], rejected.messages[4..6]);
     let tail = &retried.messages[2].content;
@@ -781,7 +824,7 @@ fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
         tail[1],
         ContentBlock::text(
             ouro_mind::prompt::render_turn_context(&format!(
-                "{CUT} Known turn time: 2025-12-31T12:00:00Z."
+                "{CUT} Known turn times: 2025-12-31T09:00:00Z to 2025-12-31T12:00:00Z."
             ))
             .unwrap()
         )
