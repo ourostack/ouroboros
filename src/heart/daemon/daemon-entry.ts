@@ -2,6 +2,7 @@
 import { execSync } from "child_process"
 import * as fs from "fs"
 import * as path from "path"
+import { startPrivateRuntimeInProcess } from "../private-runtime-host"
 import { DaemonProcessManager, type RuntimeCredentialBootstrap } from "./process-manager"
 import { readServiceRecord, resolveDaemonWorkerLimits } from "./linux-service"
 import { OuroDaemon, type DaemonHealthResult, type DaemonResponse } from "./daemon"
@@ -305,6 +306,8 @@ const processManager = new DaemonProcessManager({
     entry: "heart/agent-entry.js",
     channel: "private-runtime",
     autoStart: config.autoStart,
+    // A daemon told to unload idle workers is on a machine too small to hold a second runtime beside it.
+    ...(workerLimits.workerIdleMs !== undefined ? { startInProcess: () => startPrivateRuntimeInProcess(agent) } : {}),
     getRuntimeCredentialBootstrap: () => privateRuntimeCredentialBootstrapFor(agent),
     /* v8 ignore next 4 -- wiring: the refreshes keep the cached config when the vault can't be read; both are unit-tested @preserve */
     refreshRuntimeCredentials: async () => {

@@ -74,3 +74,12 @@ export async function withTurnExecutionLease<T>(work: () => Promise<T>, signal?:
     }
   })
 }
+
+/**
+ * Run `work` outside the queue: the turns it starts neither wait for the process's other turns nor hold them up. For
+ * work that carries its own agent name (`runAsAgent`), since the queue exists to keep one agent's turn from running
+ * under another's name.
+ */
+export function runBesideTurnQueue<T>(work: () => Promise<T>): Promise<T> {
+  return leaseContext.run(true, work)
+}
