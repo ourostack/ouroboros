@@ -2056,19 +2056,18 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
     }
     let mut week = imessage_week(data);
-    if let Some(line) = out
-        .iter_mut()
-        .find(|l| l.ok && matches!(l.area.as_str(), "imessage" | "bluebubbles"))
-    {
-        let push = data["self_healing"]["imessage_probe"]["apple_push"].as_str();
-        if let Some(reason) = match push {
-            Some("quiet") => Some("Apple push is quiet; delivery is unproven"),
-            Some("connecting") => Some("Apple push is still connecting"),
-            Some("unavailable") => Some("this Mac's Apple push counters are unavailable"),
-            _ => None,
-        } {
+    let push = data["self_healing"]["imessage_probe"]["apple_push"].as_str();
+    let unproven = match push {
+        Some("quiet") => Some("Apple push is quiet; delivery is unproven"),
+        Some("connecting") => Some("Apple push is still connecting"),
+        Some("unavailable") => Some("this Mac's Apple push counters are unavailable"),
+        _ => None,
+    };
+    let problem = imessage_health::codes::IMESSAGE_PUSH_RETRYING;
+    if let Some(line) = out.iter_mut().find(|l| l.ok && l.area == "imessage") {
+        if let Some(reason) = unproven {
             if !line.unread {
-                line.problem = Some(imessage_health::codes::IMESSAGE_PUSH_RETRYING.into());
+                line.problem = Some(problem.into());
             }
             line.unread = true;
             line.says += &format!("; {reason}");
@@ -2076,6 +2075,13 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         if let Some(week) = week.take() {
             line.says += &format!(". {week}");
         }
+    } else if let Some(reason) = unproven {
+        // Another red finding must neither hide this check nor clear a prior push warning.
+        out.push(Line {
+            unread: true,
+            problem: Some(problem.into()),
+            ..Line::green("imessage", reason)
+        });
     }
     // Keep a red line's words identical to its finding so doctor --fix matches it.
     if let Some(week) = week {
@@ -3383,6 +3389,20 @@ mod tests {
         assert!(!imessage[0].ok);
         assert_eq!(imessage[0].says, "Apple push keeps retrying");
         assert!(found.iter().any(|l| l.says.contains("0 of 17")));
+        d["senses"][0] = json!({"sense":"imessage","ok":false,"says":"one unanswered message"});
+        d["diagnostics"] = json!([]);
+        d["self_healing"]["imessage_probe"]["apple_push"] = json!("unavailable");
+        let found = lines(&d);
+        assert!(
+            found
+                .iter()
+                .any(|l| !l.ok && l.says == "one unanswered message")
+        );
+        assert!(
+            found.iter().any(|l| l.ok
+                && l.unread
+                && l.problem.as_deref() == Some("imessage_push_retrying"))
+        );
     }
 
     #[test]

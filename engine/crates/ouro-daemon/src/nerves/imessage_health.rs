@@ -929,6 +929,7 @@ const A_TEXT: &str = "transport = 'imessage' \
     AND idempotency_key NOT GLOB 'owed:*' \
     AND json_type(payload, '$.side_turn') IS NULL \
     AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
+    AND json_extract(payload, '$.params.transport_meta.late_transcript') IS NULL \
     AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1 \
     AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL";
 
@@ -2300,6 +2301,7 @@ mod tests {
             ("edit", NOW, 2 * MIN, json!({"edited":true})),
             ("tapback", NOW, 2 * MIN, json!({"reaction":{"name":"love"}})),
             ("relay", NOW, 2 * MIN, json!({"relay":{"from":"cli"}})),
+            ("heard:audio", NOW, 2 * MIN, json!({"late_transcript":true})),
         ] {
             let event = ouro_arc::InboundEvent {
                 transport: "imessage",

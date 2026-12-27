@@ -76,7 +76,12 @@ impl CatchUp {
     pub fn poll(&mut self, now: u64, interval: Duration, push_retrying: bool) -> Duration {
         if push_retrying {
             self.retry_since.get_or_insert(now);
-        } else {
+        } else if self
+            .retry_since
+            .is_some_and(|at| now.saturating_sub(at) >= QUICK_POLL_MS)
+        {
+            // Messages can publish its first row after the connection has recovered.
+            // Finish the bounded burst of polls even when retries have stopped.
             self.retry_since = None;
         }
         let outcome = self.try_pass(now);

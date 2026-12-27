@@ -521,7 +521,7 @@ impl Rig {
 }
 
 #[test]
-fn a_single_mac_catches_a_text_when_the_stalled_path_recovers_at_54_seconds() {
+fn a_single_mac_catches_a_text_visible_at_54_seconds_after_the_path_recovers() {
     let rows: Rows = Arc::default();
     let bb = QueryServer::new(&rows, true);
     let host = Arc::new(Host::default());
@@ -539,7 +539,8 @@ fn a_single_mac_catches_a_text_when_the_stalled_path_recovers_at_54_seconds() {
     let mut elapsed = 0;
     let mut released = false;
     // The local server answers throughout. A healthy, quiet connection and the
-    // first retry give no evidence of a stall. No row is visible until recovery.
+    // first retry give no evidence of a stall. Push resumes at 52s, but the
+    // first row only shows up at 54s, without a webhook.
     while host.texts().is_empty() && elapsed < 60_000 {
         if elapsed >= 54_000 && !released {
             rows.lock().unwrap().push(late.clone());
@@ -548,7 +549,7 @@ fn a_single_mac_catches_a_text_when_the_stalled_path_recovers_at_54_seconds() {
         let delay = rig.catch_up.poll(
             sent + elapsed,
             interval,
-            (20_000..54_000).contains(&elapsed),
+            (20_000..52_000).contains(&elapsed),
         );
         if elapsed < 20_000 {
             assert_eq!(delay, interval);
@@ -557,7 +558,6 @@ fn a_single_mac_catches_a_text_when_the_stalled_path_recovers_at_54_seconds() {
             assert!(host.texts().is_empty(), "wait for a second sighting");
         }
         if !host.texts().is_empty() {
-            assert_eq!(delay, interval);
             break;
         }
         assert!(!delay.is_zero());
@@ -569,11 +569,12 @@ fn a_single_mac_catches_a_text_when_the_stalled_path_recovers_at_54_seconds() {
     rig.catch_up.pass();
     assert_eq!(host.texts(), ["still there?"]);
     assert_eq!(rig.logged("inbound_caught_up"), 1);
-    assert!(rig.catch_up.poll(sent + 70_000, interval, true) < interval);
-    assert_eq!(rig.catch_up.poll(sent + 130_000, interval, true), interval);
-    bb.refuse.store(true, Ordering::SeqCst);
-    rig.catch_up.poll(sent + 140_000, interval, false);
+    assert_eq!(rig.catch_up.poll(sent + 80_000, interval, false), interval);
+    assert!(rig.catch_up.poll(sent + 90_000, interval, true) < interval);
     assert_eq!(rig.catch_up.poll(sent + 150_000, interval, true), interval);
+    bb.refuse.store(true, Ordering::SeqCst);
+    rig.catch_up.poll(sent + 160_000, interval, false);
+    assert_eq!(rig.catch_up.poll(sent + 170_000, interval, true), interval);
 }
 
 #[test]
