@@ -11,6 +11,8 @@
 
 #[path = "child_registry.rs"]
 pub(crate) mod child_registry;
+#[path = "family_request.rs"]
+mod family_request;
 
 use crate::DaemonError;
 use crate::ENGINE_NAME;
@@ -1740,19 +1742,22 @@ impl DaemonTools {
         self.redactor.redact_value(&result).to_string()
     }
 
-    fn report_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        ctx.needs_friend("report_friction")?;
-        let whole = ctx.trust == Trust::Family
+    fn family_board(&self, ctx: &ToolContext) -> bool {
+        ctx.trust == Trust::Family
             && ctx.subagent_depth == 0
             && !ctx.session_id.trim().is_empty()
             && self
                 .steering
                 .as_ref()
-                .is_some_and(|s| s.whole(&ctx.session_id));
+                .is_some_and(|s| s.whole(&ctx.session_id))
+    }
+
+    fn report_friction(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        ctx.needs_friend("report_friction")?;
         let machine = self
             .store
             .as_ref()
-            .filter(|_| whole)
+            .filter(|_| self.family_board(ctx))
             .and_then(|s| s.machine());
         let now = self.clock.now_ms();
         if input.get("check").is_some() || input.get("accept").is_some() {
@@ -2069,6 +2074,7 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Write, false),
+            family_request::descriptor(),
             ToolDescriptor::new(
                 "steer_session",
                 "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A running turn reads it before its next step; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
@@ -2189,6 +2195,7 @@ impl ToolExecutor for DaemonTools {
             "resolve_friction" => self.resolve_friction(&call.input, ctx),
             "send_message" => self.send_message(&call.input, &call.id, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
+            "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
             "peek_session" => self.peek_session(&call.input, &call.id, ctx, cancel),
             "whereabouts" => self.whereabouts(call, ctx, cancel),

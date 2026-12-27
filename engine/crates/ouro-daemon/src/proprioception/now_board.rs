@@ -154,6 +154,10 @@ impl View<'_> {
             ..said
         };
         if self.whole {
+            match arc.pending_family_requests() {
+                Ok(ids) => board.family_requests = ids,
+                Err(_) => board.family_requests_unknown = true,
+            }
             board.problems = self.problems();
             let cards;
             let open = match desk {
