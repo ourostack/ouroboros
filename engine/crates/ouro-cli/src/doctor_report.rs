@@ -1421,8 +1421,9 @@ fn and_list(names: &[String]) -> String {
 /// bot's one address points at, whether it works, and which others are ready for a handoff by
 /// hand, since the copies don't move the bot themselves. Green only when a live copy proving its
 /// own address holds it, the copies agree on that, and another live one is ready for the same
-/// bot. It names no address and no Azure detail. `None` when no copy says anything about Teams,
-/// and for a lone copy that isn't set up for handoffs.
+/// bot or no other is set up for it. It names no address and no Azure detail. `None` when no copy
+/// says anything about Teams, and for a lone copy that isn't set up for handoffs and has no
+/// tunnel job loaded.
 fn teams_bot_line(copies: &Value) -> Option<Line> {
     fn teams(c: &Value) -> &Value {
         &c["teams"]
@@ -1508,24 +1509,6 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         ));
     };
     let verdict = &teams(view)["verdict"];
-    // A machine moving off a tunnel job can't be ready yet, so where its move stands comes first
-    // while the bot points at it or at no copy.
-    let moving = |c: &&Value| {
-        c["alive"] == true
-            && teams(c)["offers"].is_string()
-            && teams(c)["why"] == "other_controller"
-            && matches!(teams(c)["controller"].as_str(), Some("v1" | "other"))
-    };
-    let tunnel = words
-        .iter()
-        .copied()
-        .filter(moving)
-        .max_by_key(|c| c["here"] == true);
-    let bot_nowhere = verdict["kind"] == "unclaimed";
-    let bot_on = |c: &Value| teams(c)["verdict"]["kind"] == "here";
-    if let Some(copy) = tunnel.filter(|c| bot_nowhere || bot_on(c)) {
-        return Some(moving_off_a_tunnel_job(copy));
-    }
     let (looker, holder) = (name(view), text(&verdict["holder"]));
     let looks = verdict["looks"].as_u64().unwrap_or(0);
     let disagree = || {
@@ -1535,6 +1518,43 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             agent,
         )
     };
+    // A machine moving off a tunnel job can't be ready yet, so where its move stands comes first
+    // while the view's own read has the bot on it or on no copy of the view's bot. Any other
+    // verdict is shown as it is, and another copy's word about where the bot points never counts.
+    let (bot, points_at) = (&teams(view)["bot"], &teams(view)["points_at"]);
+    let moving = |c: &&Value| {
+        c["alive"] == true
+            && bot.is_string()
+            && teams(c)["bot"] == *bot
+            && teams(c)["offers"].is_string()
+            && teams(c)["why"] == "other_controller"
+            && matches!(teams(c)["controller"].as_str(), Some("v1" | "other"))
+    };
+    let tunnel = match verdict["kind"].as_str() {
+        Some("unclaimed") if points_at.is_string() => {
+            let tunnels = words.iter().copied().filter(moving);
+            if tunnels.clone().any(|c| teams(c)["offers"] == *points_at) {
+                return Some(disagree());
+            }
+            tunnels
+                .max_by_key(|c| c["here"] == true)
+                .map(|c| (c, false))
+        }
+        Some("here") if teams(view)["offers"] == *points_at => {
+            Some(view).filter(moving).map(|c| (c, true))
+        }
+        Some("held") if verdict["holder_machine"].is_string() => words
+            .iter()
+            .copied()
+            .find(|c| c["machine"] == verdict["holder_machine"])
+            .filter(moving)
+            .filter(|c| teams(c)["offers"] == *points_at)
+            .map(|c| (c, true)),
+        _ => None,
+    };
+    if let Some((copy, bot_on_it)) = tunnel {
+        return Some(moving_off_a_tunnel_job(copy, bot_on_it));
+    }
     let holder_copy = match verdict["kind"].as_str() {
         Some("here")
             if teams(view)["offers"].is_string()
@@ -1668,6 +1688,20 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         .into_iter()
         .filter_map(|c| cannot(c, bot).map(|why| format!("{}: {why}", name(c))))
         .collect();
+    // One stable address with one copy behind it is a setup of its own: nobody else was meant to
+    // take over unless another copy is set up for this bot.
+    let alone = !words.iter().any(|c| {
+        !std::ptr::eq(*c, holder_copy) && teams(c)["offers"].is_string() && teams(c)["bot"] == *bot
+    });
+    if standby.is_empty() && alone {
+        let mut says = format!(
+            "{held_by} holds it and its address reaches its sense-teams; no other copy is set up for this bot, so none can take Teams over if it goes down"
+        );
+        if !others.is_empty() {
+            says.push_str(&format!("; {}", others.join("; ")));
+        }
+        return Some(Line::green("teams bot", says));
+    }
     if standby.is_empty() {
         return Some(red(
             format!(
@@ -1690,14 +1724,14 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
 
 /// What a cutover off v1's tunnel job can't avoid.
 const CUTOVER_GAP: &str = "Messages sent while the bot is switched can be missed; stopping the \
-     job before the bot points elsewhere leaves it on an address that no longer answers; and until \
-     the job is retired, it may point the bot back at its own tunnel when it restarts";
+     job first takes Teams down while the bot still points at its tunnel; and until the job is \
+     retired, it may point the bot back at its own tunnel when it restarts";
 
 /// The `teams bot` line for a copy set up for Teams whose machine still has a tunnel job that
-/// moves the bot, while the bot points at it or at no copy: where the move off that job stands.
-/// The copy can't report ready until the job is retired, so the line follows its own proof of the
-/// address and where the bot points instead.
-fn moving_off_a_tunnel_job(copy: &Value) -> Line {
+/// moves the bot, while the bot points at it (`bot_on_it`) or at no copy of its bot: where the
+/// move off that job stands. The copy can't report ready until the job is retired, so the line
+/// follows its own proof of the address and where the bot points instead.
+fn moving_off_a_tunnel_job(copy: &Value, bot_on_it: bool) -> Line {
     let w = &copy["teams"];
     let here = if copy["here"] == true { " (here)" } else { "" };
     let n = format!("{}{here}", text(&copy["name"]));
@@ -1722,16 +1756,20 @@ fn moving_off_a_tunnel_job(copy: &Value) -> Line {
             Some("health_unreadable") => "its sense-teams' health can't be read",
             _ => "it doesn't reach its sense-teams",
         };
+        let (on_it, leave) = match bot_on_it {
+            true => ("; the bot points at that address", ""),
+            false => ("", " and the bot where it points"),
+        };
         return line(
             format!(
-                "{n} is set up for Teams while launchd there still has {job} loaded, and its stable address isn't proved yet: {why}"
+                "{n} is set up for Teams while launchd there still has {job} loaded, and its stable address isn't proved yet: {why}{on_it}"
             ),
             format!(
-                "make {n}'s stable address reach its sense-teams first; leave {job} as it is and the bot where it points until this line says the address works"
+                "make {n}'s stable address reach its sense-teams first; leave {job} as it is{leave} until this line says the address works"
             ),
         );
     }
-    if w["verdict"]["kind"] == "here" {
+    if bot_on_it {
         return line(
             format!(
                 "the bot points at {n}'s stable address, which reaches its sense-teams, but launchd there still has {job} loaded, so {n} can't report ready until it is retired"
@@ -3934,7 +3972,7 @@ mod tests {
         // It promises no unbroken service.
         for gap in [
             "Messages sent while the bot is switched can be missed",
-            "stopping the job before the bot points elsewhere leaves it on an address that no longer answers",
+            "stopping the job first takes Teams down while the bot still points at its tunnel",
             "it may point the bot back at its own tunnel when it restarts",
         ] {
             assert!(fix.contains(gap), "{gap}: {fix}");
@@ -3942,20 +3980,38 @@ mod tests {
         for never in ["az bot", "launchctl bootout", "unload"] {
             assert!(!fix.contains(never), "{never}: {fix}");
         }
+        // A lone copy speaks only for a loaded tunnel job; otherwise its `teams` line is enough.
+        let lone = |c: Value| teams_bot_line(&json!([c]));
+        assert_eq!(
+            lone(copy("mini", true, true, Some("v1"))).unwrap().fix,
+            Some(fix)
+        );
+        for quiet in [
+            copy("mini", true, true, None),
+            copy("mini", true, true, Some("none")),
+            copy("mini", true, true, Some("unknown")),
+            copy("mini", false, false, Some("v1")),
+        ] {
+            assert_eq!(lone(quiet.clone()), None, "{quiet}");
+        }
+        let studio = copy("studio", false, true, Some("none"));
 
         // A dead copy's word is old news; with nothing else known, the line is as it was.
-        let dead = line(json!([copy("mini", false, false, Some("v1"))]));
+        let dead = line(json!([
+            copy("mini", false, false, Some("v1")),
+            studio.clone()
+        ]));
         assert_eq!(
             dead.says,
             "no copy is set up to take Teams, so nobody can tell whether the bot's address works"
         );
         for absent in [None, Some("none")] {
-            let plain = line(json!([copy("mini", true, true, absent)]));
+            let plain = line(json!([copy("mini", true, true, absent), studio.clone()]));
             assert_eq!(plain.says, dead.says, "{absent:?}");
         }
 
         // launchd can't be asked: no claim either way.
-        let unknown = line(json!([copy("mini", true, true, Some("unknown"))]));
+        let unknown = line(json!([copy("mini", true, true, Some("unknown")), studio]));
         assert_eq!(
             unknown.says,
             "no copy is set up to take Teams, and launchd on mini (here) can't be asked whether \
@@ -4018,6 +4074,14 @@ mod tests {
              doesn't reach its sense-teams"
         );
         assert!(first.fix.unwrap().starts_with("make mini (here)'s stable address reach its sense-teams first; leave v1's Teams tunnel job"));
+        // Already on the unproved address, the bot isn't to be left there as if it were fine.
+        let on_it = line(mini(false, "here"));
+        assert!(
+            on_it.says.ends_with("; the bot points at that address"),
+            "{}",
+            on_it.says
+        );
+        assert!(!on_it.fix.unwrap().contains("the bot where it points"));
 
         // Proved, with the bot on no copy: the cutover, and its gap.
         let ready = line(mini(true, "unclaimed"));
@@ -4064,17 +4128,131 @@ mod tests {
             named.says
         );
 
-        // Once the job is retired, the copy is judged as any other.
+        // Once the job is retired, the copy is judged as any other: one copy behind one stable
+        // address.
         let mut done = mini(true, "here");
         done["why"] = json!(null);
         done["controller"] = json!("none");
         let after = line(done);
+        assert!(after.ok);
+        assert_eq!(
+            after.says,
+            "mini (here) holds it and its address reaches its sense-teams; no other copy is set up \
+             for this bot, so none can take Teams over if it goes down"
+        );
+    }
+
+    #[test]
+    fn the_teams_bot_line_pairs_a_tunnel_copy_only_with_its_own_bot_and_never_hides_what_the_view_read()
+     {
+        let copy = |name: &str, here: bool, teams: Value| {
+            json!({"machine": format!("m-{name}"), "name": name, "here": here, "alive": true,
+                "seen_s_ago": 5, "teams": teams})
+        };
+        // mini is moving off v1's tunnel job; its own note says the bot points at it.
+        let mini = |bot: &str| {
+            copy(
+                "mini",
+                false,
+                json!({"bot": bot, "offers": "a-mini", "points_at": "a-mini", "proved": true,
+                    "why": "other_controller", "controller": "v1", "verdict": {"kind": "here"}}),
+            )
+        };
+        // studio, here, read the bot itself.
+        let studio = |verdict: Value, points_at: &str| {
+            copy(
+                "studio",
+                true,
+                json!({"bot": "b1", "offers": "a-studio", "points_at": points_at,
+                    "verdict": verdict}),
+            )
+        };
+        let line = |copies: Value| teams_bot_line(&copies).unwrap();
+        let moving = "mini's stable address reaches its sense-teams";
+
+        // A tunnel copy set up for another bot is never offered as this bot's way out.
+        let red = line(json!([
+            studio(json!({"kind": "unclaimed"}), "a-tunnel"),
+            mini("b2")
+        ]));
+        assert_eq!(
+            red.says,
+            "the bot points at an address no copy of this bot offers"
+        );
+        assert!(!red.fix.unwrap().contains("mini"));
+        let held = json!({"kind": "held", "holder": "mini", "holder_machine": "m-mini",
+            "answers": true, "proves": false});
+        let other = line(json!([studio(held.clone(), "a-mini"), mini("b2")]));
+        assert!(!other.says.contains(moving), "{}", other.says);
+        assert!(!other.ok);
+
+        // What studio read comes first; mini's own word that the bot is on it never hides it.
+        for (kind, says) in [
+            (
+                "unreadable",
+                "studio (here) can't read where the bot points",
+            ),
+            (
+                "invalid",
+                "the bot points at something that isn't a Teams address",
+            ),
+            (
+                "ambiguous",
+                "the bot points at an address more than one copy offers",
+            ),
+        ] {
+            let shown = line(json!([studio(json!({"kind": kind}), "a-mini"), mini("b1")]));
+            assert!(shown.says.starts_with(says), "{kind}: {}", shown.says);
+            assert!(!shown.ok);
+        }
+        let attic = copy(
+            "attic",
+            false,
+            json!({"bot": "b1", "offers": "a-attic", "points_at": "a-attic",
+                "verdict": {"kind": "here"}}),
+        );
+        let elsewhere = json!({"kind": "held", "holder": "attic", "holder_machine": "m-attic",
+            "answers": true, "proves": true});
+        let attics = line(json!([studio(elsewhere, "a-attic"), mini("b1"), attic]));
         assert!(
-            after
+            attics
                 .says
-                .starts_with("mini (here) holds it; no other copy is ready for a handoff"),
+                .starts_with("attic holds it; if it goes down, studio (here)"),
             "{}",
-            after.says
+            attics.says
+        );
+        assert!(
+            attics
+                .says
+                .ends_with("mini: another job there moves the bot")
+        );
+
+        // studio read the bot on mini's address, so mini's move is where it stands.
+        let on_mini = line(json!([studio(held.clone(), "a-mini"), mini("b1")]));
+        assert!(
+            on_mini.says.starts_with(
+                "the bot points at mini's stable address, which reaches its sense-teams"
+            ),
+            "{}",
+            on_mini.says
+        );
+        // A setup that changed since studio's read, either way round, is a disagreement.
+        let mut moved = mini("b1");
+        moved["teams"]["offers"] = json!("a-new");
+        let changed = line(json!([studio(held, "a-mini"), moved]));
+        assert!(
+            changed.says.starts_with("the copies don't agree"),
+            "{}",
+            changed.says
+        );
+        let stale = line(json!([
+            studio(json!({"kind": "unclaimed"}), "a-mini"),
+            mini("b1")
+        ]));
+        assert!(
+            stale.says.starts_with("the copies don't agree"),
+            "{}",
+            stale.says
         );
     }
 

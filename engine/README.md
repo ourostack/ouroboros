@@ -255,9 +255,11 @@ The other copies fetch the new key within about 20 minutes. Until then `ouro-v2 
 
 #### Teams on several copies
 
-A Teams bot sends every message to one address, so one copy at a time takes Teams. Each copy set up for it tells the others which copy the bot points at, whether that copy works, and which copies are ready to take Teams over by hand, and `ouro-v2 doctor` has a `teams bot` line that says so. An agent with one copy that is not set up for handoffs has no such line. The line is green only when a live copy that proves its own address holds Teams, the copies agree on which one that is, and another live copy is ready for a handoff for the same bot.
+A Teams bot sends every message to one address, so one copy at a time takes Teams. Each copy set up for it tells the others which copy the bot points at, whether that copy works, and which copies are ready to take Teams over by hand, and `ouro-v2 doctor` has a `teams bot` line that says so. An agent with one copy that is not set up for handoffs has no such line unless launchd there has a tunnel job loaded (below). The line is green only when a live copy that proves its own address holds Teams, the copies agree on which one that is, and either another live copy is ready for a handoff for the same bot or no other copy is set up for that bot.
 
 A holder counts as lost only on proof. Its address must fail outright 3 looks in a row, 30 seconds apart: its name doesn't resolve, nothing takes the connection, or the tunnel in front of it says its machine is gone. The copy that sees this must prove its own address, read the bot and hear the other copies, the holder must not be heard proving its own address, and no other copy may reach it. A timeout, a silent copy or a copy's note is never proof. Doctor then names the copy first in the copies' order that is ready to take Teams for that bot. In the simulation a dead holder is found lost 3 minutes after its last note; on real machines the reads and answers add their own time.
+
+**One stable address with one copy behind it** is supported: set up one machine as below and point the bot at its address. The line is green while that copy holds the bot and proves its address, and says no copy can take Teams over if it goes down. If two copies offer the address the bot points at, nobody can tell which one gets a message, and the line says so; a second copy needs an address of its own (ourostack/ouroboros#2996).
 
 **No copy moves the bot.** The interfaces that could move it document no conditional write: the Bot Service API's `Bots_Update` (2022-09-15) takes no `If-Match`, and `az bot update` reads the bot and then writes it whole, so a move could undo another made in between. Pointing the bot at the copy doctor names stays a person's decision, and automatic failover waits for a conditional write (ourostack/ouroboros#2996).
 
@@ -279,7 +281,9 @@ It must be a regular file, in a folder, both owned by you and writable by nobody
 2. Its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` with that address. The copy still can't report ready while v1's job is loaded, but it checks the address anyway, and the `teams bot` line says whether the address reaches sense-teams.
 3. Cut over in one sitting: point the bot at the stable address, check that a message arrives through it, then retire v1's job. Only then does the copy report ready.
 
-The cutover isn't seamless. Messages sent while the bot is switched can be missed. Stopping the job before the bot points elsewhere leaves the bot on an address that no longer answers, and until the job is retired it may point the bot back at its own tunnel when it restarts.
+The cutover isn't seamless. Messages sent while the bot is switched can be missed. Stopping the job first takes Teams down while the bot still points at its tunnel, and until the job is retired it may point the bot back at its own tunnel when it restarts.
+
+The line follows a move only for a copy set up for the same bot as the copy that read the bot, and only when that read has the bot on the moving copy or on no copy of that bot. A read that failed, a bot pointing at something that isn't a Teams address, an address two copies offer, or a setup that changed since the read is shown as such, never as a move in progress or as ready.
 
 **Not proved live yet**: no real bot, tunnel or second machine has run this. The tests use a made-up registration and made-up addresses.
 
