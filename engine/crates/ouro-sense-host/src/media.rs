@@ -57,7 +57,7 @@ impl MediaPolicy {
             max_bytes: 25 * 1024 * 1024,
             max_vlm_bytes: DEFAULT_MAX_VLM_BYTES,
             transcriber: None,
-            set_up_retry: Duration::from_secs(60),
+            set_up_retry: crate::transcribe::SET_UP_RETRY,
             ffmpeg: || Err("ffmpeg is not set up".into()),
             get_ffmpeg: None,
         }

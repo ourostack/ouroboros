@@ -21,20 +21,10 @@ pub(crate) struct Missing {
 enum State {
     /// The daemon downloads it.
     Downloads(Waiting),
-    SpeechFailed(String),
     /// Someone installs it, like this.
     Install(&'static str),
     /// The same, and `ouro-v2` runs without it.
     Optional(&'static str),
-}
-
-// Until a note arrives there is nothing to repair, and a restart won't fetch speech files.
-fn speech(waiting: Waiting) -> Option<State> {
-    match waiting {
-        Waiting::NotStarted => None,
-        Waiting::Failed(why) => Some(State::SpeechFailed(why)),
-        other => Some(State::Downloads(other)),
-    }
 }
 
 pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
@@ -53,9 +43,13 @@ pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
     if agent.senses.values().any(|sense| sense.enabled) {
         add("ffmpeg", "seeing videos", downloads("ffmpeg"));
         add("ffprobe", "seeing videos", downloads("ffprobe"));
-        let cli = ear.tools.waiting("whisper-cli").and_then(speech);
+        // These come with the first voice note, so nothing is missing before it.
+        let wanted = |waiting: Option<Waiting>| {
+            (waiting.filter(|w| *w != Waiting::NotStarted)).map(State::Downloads)
+        };
+        let cli = wanted(ear.tools.waiting("whisper-cli"));
         add("whisper-cli", "hearing voice notes", cli);
-        let model = ear.waiting_for_model().and_then(speech);
+        let model = wanted(ear.waiting_for_model());
         add("the whisper model", "hearing voice notes", model);
     }
     let how = "install Apple's command line tools with `xcode-select --install`, which asks on the Mac's screen";
@@ -234,10 +228,6 @@ impl Missing {
     /// How it stands, and what fixes that. `coming` is whether a download is under way.
     fn reads(&self, coming: bool) -> (String, Option<&'static str>) {
         match &self.state {
-            State::SpeechFailed(why) => (
-                why.clone(),
-                Some("clear what stops the download, then read the voice note again"),
-            ),
             State::Downloads(Waiting::Coming(bytes)) => {
                 let so_far = format!("downloading, {} MB so far", bytes / 1_000_000);
                 (so_far, None)
@@ -308,24 +298,6 @@ mod tests {
             state,
         });
         line(&all.collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn a_saved_note_failure_does_not_promise_a_retry_worker() {
-        assert!(speech(Waiting::NotStarted).is_none());
-        let missing = [Missing {
-            name: "the whisper model",
-            without: "hearing voice notes",
-            state: speech(Waiting::Failed("offline".into())).unwrap(),
-        }];
-        let report = line(&missing);
-        assert!(!report.ok && report.says.contains("offline"));
-        let fix = report.fix.unwrap();
-        assert!(
-            fix.contains("voice note") && !fix.contains("every minute"),
-            "{fix}"
-        );
-        assert_eq!(to_json(&missing, &[])[0]["fix"], fix);
     }
 
     #[test]
