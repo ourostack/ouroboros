@@ -476,6 +476,43 @@ esac
     expect(git(remote, ["--git-dir", remote, "show", "main:notes.md"])).toBe("owner")
   })
 
+  it("announces no recovery when a conflict clears while pushes still fail", async () => {
+    const { bundle, owner, remote } = bundleWithRemote()
+    const heard = () => {
+      const claim = claimPending(syncNoticeDir(getPrivateRuntimePendingDir(AGENT, bundle)))
+      claim.settle()
+      return claim.messages.map((message) => message.content)
+    }
+    const push = async () => (await settled(postTurnPush(bundle, CONFIG))).ok
+    // Like a read-only key: fetches work and pushes don't.
+    git(bundle, ["remote", "set-url", "--push", "origin", path.join(root, "missing.git")])
+    write(bundle, "notes.md", "agent\n")
+    expect(await push()).toBe(false)
+    const firstFailedAt = new Date(Date.now() - 60 * 60_000).toISOString()
+    const record = pending(bundle)!
+    write(bundle, "state/pending-sync.json", JSON.stringify({ ...record, firstFailedAt, push: { ...(record.push as object), firstFailedAt } }))
+    expect(await push()).toBe(false)
+    expect(heard()).toEqual([expect.stringContaining("had been failing for 1 h")])
+
+    ownerPush(owner, "notes.md", "owner\n")
+    expect((await preTurnPull(bundle, CONFIG)).ok).toBe(false)
+    expect(pending(bundle)).toMatchObject({ classification: "pull_rebase_conflict", push: { firstFailedAt } })
+    ownerPush(owner, "notes.md", "agent\n")
+    expect(await preTurnPull(bundle, CONFIG)).toEqual({ ok: true })
+    expect(pending(bundle)).toMatchObject({
+      error: expect.stringMatching(/^git push failed:/), classification: "unknown", conflictFiles: [],
+      firstFailedAt, consecutiveFailures: 2, push: { firstFailedAt, consecutiveFailures: 2 },
+    })
+    expect(await push()).toBe(false)
+    expect(pending(bundle)).toMatchObject({ push: { firstFailedAt, consecutiveFailures: 3 } })
+    expect(heard()).toEqual([])
+
+    git(bundle, ["remote", "set-url", "--push", "origin", remote])
+    expect(await push()).toBe(true)
+    expect(pending(bundle)).toBeNull()
+    expect(heard()).toEqual([expect.stringContaining("recovered")])
+  })
+
   it("a push to an unreachable remote is recorded as unknown", async () => {
     const { bundle } = bundleWithRemote()
     git(bundle, ["remote", "set-url", "origin", path.join(root, "missing.git")])
