@@ -481,6 +481,21 @@ esac
     expect(git(remote, ["--git-dir", remote, "show", "main:notes.md"])).toBe("owner")
   })
 
+  it("forgets a conflict that clears before its commits are pushed when no push had failed", async () => {
+    const { bundle, owner } = bundleWithRemote()
+    ownerPush(owner, "notes.md", "owner\n")
+    write(bundle, "notes.md", "agent\n")
+    expect((await preTurnPull(bundle, CONFIG)).ok).toBe(false)
+    expect(pending(bundle)).toMatchObject({ classification: "pull_rebase_conflict" })
+    expect(pending(bundle)).not.toHaveProperty("push")
+    write(bundle, "journal.md", "later\n")
+    expect(postTurnPush(bundle, CONFIG)).toEqual({ ok: true })
+    ownerPush(owner, "notes.md", "agent\n")
+    expect(await preTurnPull(bundle, CONFIG)).toEqual({ ok: true })
+    expect(Number(git(bundle, ["rev-list", "--count", "origin/main..HEAD"]))).toBeGreaterThan(0)
+    expect(pending(bundle)).toBeNull()
+  })
+
   it("announces no recovery when a conflict clears while pushes still fail", async () => {
     const { bundle, owner, remote } = bundleWithRemote()
     const heard = () => {
