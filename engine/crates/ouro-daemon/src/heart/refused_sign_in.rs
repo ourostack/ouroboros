@@ -214,7 +214,13 @@ where
         for (name, as_of, result) in readings {
             match result {
                 Ok(found) => {
-                    if sign_ins.credentials.take_repair(&name, as_of, found) {
+                    // This turn was refused the first of these, whatever another turn heard since,
+                    // and `up` is never given a second sign-in, so a store has it.
+                    let keep_working = name != provider && name != SECOND_COPILOT;
+                    if sign_ins
+                        .credentials
+                        .take_repair(&name, as_of, found, keep_working)
+                    {
                         sign_ins.rebuild(&name);
                     }
                 }

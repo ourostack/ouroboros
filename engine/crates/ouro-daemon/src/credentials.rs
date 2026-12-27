@@ -285,7 +285,7 @@ fn a_retry_reads_the_supported_vault_afresh_without_writing_back_a_stale_answer(
             .is_none()
     );
     credentials.delete(SECOND_COPILOT).unwrap();
-    assert!(!credentials.take_repair(SECOND_COPILOT, before, found));
+    assert!(!credentials.take_repair(SECOND_COPILOT, before, found, false));
     assert!(credentials.held_providers().is_empty());
     assert!(matches!(
         credentials.read_for_retry("anthropic", budget),
@@ -330,7 +330,7 @@ fn a_retry_takes_no_older_copy_from_the_vault_while_the_keychain_cannot_be_read(
 #[cfg(test)]
 #[test]
 #[allow(clippy::unwrap_used)]
-fn a_repair_replaces_only_a_sign_in_that_was_refused() {
+fn a_working_sign_in_beside_the_refused_one_is_kept() {
     let keychain = Arc::new(MemoryKeychain::new());
     let name = "github-copilot";
     keychain
@@ -341,23 +341,28 @@ fn a_repair_replaces_only_a_sign_in_that_was_refused() {
     // As `up --credential-stdin` gives it.
     credentials.cache_secret(name, "handed", None);
     let standing = credentials.standing(name);
-    let repair = || {
+    let repair = |keep_working| {
         let as_of = credentials.times_forgotten(name);
         let found = credentials
             .read_for_retry(name, crate::providers::LOOK_AGAIN)
             .unwrap();
-        credentials.take_repair(name, as_of, found)
+        credentials.take_repair(name, as_of, found, keep_working)
     };
     let held = || credentials.memory.read().unwrap()[name].to_string();
     standing.answered(1);
-    assert!(!repair());
+    assert!(!repair(true));
     assert_eq!(held(), "handed");
     let refused = ModelError::SignInRefused {
         provider: None,
         why: "401".into(),
     };
     standing.refused(&refused, 2, false);
-    assert!(repair());
+    assert!(repair(true));
+    assert_eq!(held(), "stored");
+    // Another turn's answer can clear the refusal of the sign-in this turn waits for.
+    credentials.cache_secret(name, "handed", None);
+    credentials.standing(name).answered(3);
+    assert!(repair(false));
     assert_eq!(held(), "stored");
 }
 
@@ -1396,12 +1401,13 @@ impl CredentialManager {
     }
 
     /// Keep an unchanged sign-in's refusal history. A concurrent reload or another waiter's
-    /// repair wins over a slow read.
+    /// repair wins over a slow read. With `keep_working`, one the provider hasn't refused stays.
     pub(crate) fn take_repair(
         &self,
         provider: &str,
         as_of: u64,
         found: ResolvedCredential,
+        keep_working: bool,
     ) -> bool {
         let mut memory = self.memory.write().unwrap_or_else(PoisonError::into_inner);
         if self.times_forgotten(provider) != as_of {
@@ -1415,13 +1421,15 @@ impl CredentialManager {
                 .get(provider)
                 .is_none_or(|s| std::mem::take(&mut s.taken().missing));
         }
-        // The sign-in beside the refused one may work, as when it is only out of quota, and one
-        // given to `up` is stored nowhere else.
+        // One given to `up` is stored nowhere else.
         let works = |s: &Arc<Standing>| {
             let taken = s.taken();
             taken.refused.is_none() && !taken.missing
         };
-        if memory.contains_key(provider) && self.standings().get(provider).is_some_and(works) {
+        if keep_working
+            && memory.contains_key(provider)
+            && self.standings().get(provider).is_some_and(works)
+        {
             return false;
         }
         memory.insert(provider.into(), found.secret);
