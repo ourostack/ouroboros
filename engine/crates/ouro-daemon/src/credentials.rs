@@ -161,6 +161,10 @@ impl VaultSecretBackend for MemoryVaultBackend {
 
 /// OS native keychain / credential manager abstraction.
 pub trait KeychainBackend: Send + Sync {
+    /// False where the vault is the only provider store, not when a local store is locked.
+    fn stores_providers(&self) -> bool {
+        true
+    }
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
     fn get_before(
         &self,
@@ -218,7 +222,7 @@ impl KeychainBackend for MemoryKeychain {
 /// Native OS keychain adapter:
 /// - macOS: `security` Keychain
 /// - Linux: `secret-tool` (freedesktop Secret Service)
-/// - Windows: PowerShell DPAPI / Credential Manager helper (or clean unavailable error if absent)
+/// - Windows: DPAPI protects the vault unlock, not a local copy of provider credentials
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsKeychain;
 
@@ -231,15 +235,26 @@ pub(crate) fn is_copilot(provider: &str) -> bool {
     matches!(provider, "github-copilot" | "copilot")
 }
 
-/// The Copilot credentials in an agent's own vault, read, saved and removed with this machine's
-/// saved unlock. It is how a machine whose keychain lost v2's copy gets it back.
-pub(crate) fn provider_vault(
-    vault: AgentVault,
-) -> (Arc<ProviderVaultReader>, Arc<ProviderVaultSaver>) {
+/// The vault item for a v2 model provider. Other credentials, including tool keys, stay local.
+pub fn vault_provider(provider: &str) -> Option<&str> {
+    match provider {
+        "github-copilot" | "copilot" => Some("github-copilot"),
+        SECOND_COPILOT => Some(SECOND_COPILOT),
+        _ if ouro_vault::takes_api_key(provider) => Some(provider),
+        _ => None,
+    }
+}
+
+/// Provider credentials in an agent's own vault, using this machine's saved unlock.
+fn provider_vault(vault: AgentVault) -> (Arc<ProviderVaultReader>, Arc<ProviderVaultSaver>) {
     // 30 s: a first vault sync takes seconds (Ari's agents, 2026-12-23).
     const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     let keep = vault.clone();
     let read = move |name: &str| {
+        if ouro_vault::takes_api_key(name) {
+            let provider = name.to_owned();
+            return Ok(vault.within(WAIT, move |v| v.provider_api_key(&provider))?);
+        }
         let item = CredentialManager::item_path(name);
         let Some(text) = vault.within(WAIT, move |v| v.copilot_credential(&item))? else {
             return Ok(None);
@@ -249,11 +264,14 @@ pub(crate) fn provider_vault(
         Ok(Some(text))
     };
     let save = move |name: &str, secret: Option<&str>| {
-        let item = CredentialManager::item_path(name);
+        let name = name.to_owned();
         let secret = secret.map(|secret| Zeroizing::new(secret.to_owned()));
         Ok(keep.within(WAIT, move |v| match &secret {
-            Some(secret) => v.save_copilot_credential(&item, secret),
-            None => v.remove(&item),
+            Some(secret) if ouro_vault::takes_api_key(&name) => {
+                v.save_provider_api_key(&name, secret)
+            }
+            Some(secret) => v.save_copilot_credential(&CredentialManager::item_path(&name), secret),
+            None => v.remove(&CredentialManager::item_path(&name)),
         })?)
     };
     (Arc::new(read), Arc::new(save))
@@ -288,7 +306,7 @@ fn a_retry_reads_the_supported_vault_afresh_without_writing_back_a_stale_answer(
     assert!(!credentials.take_repair(SECOND_COPILOT, before, found, false));
     assert!(credentials.held_providers().is_empty());
     assert!(matches!(
-        credentials.read_for_retry("anthropic", budget),
+        credentials.read_for_retry("unsupported", budget),
         Err(CredentialError::Missing { .. })
     ));
 }
@@ -664,6 +682,10 @@ impl KeychainBackend for ouro_vault::stand_in::security::Security {
 }
 
 impl KeychainBackend for OsKeychain {
+    fn stores_providers(&self) -> bool {
+        !cfg!(windows)
+    }
+
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
         self.lookup(service, account, None)
     }
@@ -762,7 +784,7 @@ impl KeychainBackend for OsKeychain {
         }
         #[cfg(target_os = "windows")]
         {
-            "windows-credential-manager"
+            "none"
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
@@ -1103,7 +1125,13 @@ impl CredentialManager {
         self
     }
 
-    /// How [`Self::save_to_provider_vault`] puts a Copilot credential in the agent's vault.
+    pub fn with_agent_vault(self, vault: AgentVault) -> Self {
+        let (read, save) = provider_vault(vault);
+        self.with_provider_vault(read)
+            .with_provider_vault_save(save)
+    }
+
+    /// How [`Self::save_to_provider_vault`] puts a provider credential in the agent's vault.
     pub fn with_provider_vault_save(mut self, save: Arc<ProviderVaultSaver>) -> Self {
         self.provider_vault_save = Some(save);
         self
@@ -1310,6 +1338,7 @@ impl CredentialManager {
             });
         }
         let item = Self::item_path(provider);
+        let local = self.keychain.stores_providers();
         let since = retry_budget.map(|_| Instant::now());
         let keychain = || match retry_budget {
             Some(budget) => {
@@ -1318,15 +1347,15 @@ impl CredentialManager {
             }
             None => self.keychain.get(&self.service_name(), &item),
         };
-        let keychain_error = match keychain() {
-            Ok(Some(val)) if !val.trim().is_empty() => {
+        let keychain_error = match local.then(&keychain) {
+            Some(Ok(Some(val))) if !val.trim().is_empty() => {
                 return Ok(ResolvedCredential {
                     secret: Zeroizing::new(val),
                     source: CredentialSource::Keychain,
                 });
             }
-            Ok(_) => None,
-            Err(detail) => Some(CredentialError::Backend {
+            None | Some(Ok(_)) => None,
+            Some(Err(detail)) => Some(CredentialError::Backend {
                 backend: self.keychain.backend_name(),
                 detail,
             }),
@@ -1342,7 +1371,7 @@ impl CredentialManager {
             // Put the vault's copy back where this machine keeps v2's, so the next start doesn't
             // need the vault. A keychain that can't take it costs only that. The vault can take many
             // seconds, and one stored here meanwhile is newer than what it answered.
-            if keychain_error.is_none() {
+            if local && keychain_error.is_none() {
                 if let Ok(Some(newer)) = keychain()
                     && !newer.trim().is_empty()
                 {
@@ -1479,8 +1508,7 @@ impl CredentialManager {
 
     pub fn vault_reads_provider(&self, provider: &str) -> bool {
         self.vault_connected()
-            || (matches!(provider, "github-copilot" | SECOND_COPILOT)
-                && self.provider_vault.is_some())
+            || (vault_provider(provider).is_some() && self.provider_vault.is_some())
     }
 
     fn read_provider_vault(
@@ -1488,9 +1516,9 @@ impl CredentialManager {
         provider: &str,
         since: Option<Instant>,
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
-        match (&self.provider_vault, provider) {
-            (Some(vault), "github-copilot" | SECOND_COPILOT) => vault
-                .get(provider, self.times_forgotten(provider), since)
+        match (&self.provider_vault, vault_provider(provider)) {
+            (Some(vault), Some(name)) => vault
+                .get(name, self.times_forgotten(provider), since)
                 .map_err(|detail| CredentialError::Backend {
                     backend: "vaultwarden",
                     detail,
@@ -1542,6 +1570,21 @@ impl CredentialManager {
                     detail,
                 })?;
             CredentialSource::Vault
+        } else if !self.keychain.stores_providers() {
+            let unavailable = || CredentialError::Backend {
+                backend: "vaultwarden",
+                detail: "no writable agent vault for this provider on Windows".into(),
+            };
+            if !self.vault_reads_provider(provider) {
+                return Err(unavailable());
+            }
+            self.save_to_provider_vault(provider, trimmed)
+                .ok_or_else(unavailable)?
+                .map_err(|detail| CredentialError::Backend {
+                    backend: "vaultwarden",
+                    detail,
+                })?;
+            CredentialSource::Vault
         } else {
             self.keychain
                 .set(&self.service_name(), &item, trimmed)
@@ -1557,23 +1600,18 @@ impl CredentialManager {
         Ok(source)
     }
 
-    /// Saves a copy of `secret` in the agent's vault through the provider vault, after
-    /// [`Self::store`] kept it on this machine. `None` when there is no such vault for `provider`
-    /// (or [`Self::store`] already wrote to a connected vault).
+    /// Saves `secret` in the provider vault. On Windows this is the primary write; elsewhere
+    /// `auth` asks for a backup after [`Self::store`] has kept it locally.
     pub fn save_to_provider_vault(
         &self,
         provider: &str,
         secret: &str,
     ) -> Option<Result<(), String>> {
         let save = self.provider_vault_save.as_ref()?;
-        if self.vault.is_some() || !(is_copilot(provider) || provider == SECOND_COPILOT) {
+        if self.vault.is_some() {
             return None;
         }
-        let name = if is_copilot(provider) {
-            "github-copilot"
-        } else {
-            provider
-        };
+        let name = vault_provider(provider)?;
         let saved = save(name, Some(secret.trim()));
         if saved.is_ok() {
             self.vault_answer_is_old(name);
@@ -1646,7 +1684,7 @@ impl CredentialManager {
                 provider: provider.into(),
             });
         };
-        if cfg!(windows) {
+        if !self.keychain.stores_providers() {
             // A Windows copy reads the vault itself and keeps nothing in the keychain.
             self.cache_secret(provider, &secret, None);
             return Ok(CredentialSource::Vault);
@@ -1678,7 +1716,7 @@ impl CredentialManager {
         provider: &str,
         secret: Zeroizing<String>,
     ) -> Zeroizing<String> {
-        if provider == SECOND_COPILOT {
+        if !is_copilot(provider) {
             return secret;
         }
         let object = |text: &str| serde_json::from_str::<serde_json::Map<String, Value>>(text).ok();
