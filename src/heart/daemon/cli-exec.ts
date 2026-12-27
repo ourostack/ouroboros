@@ -1241,6 +1241,39 @@ export async function runOnV2(agent: string, name: string, args: string[], witho
   return ""
 }
 
+/** Whether the bundle in `folder` was cloned from `remote`, however its address is spelled at the end. */
+function clonedFrom(folder: string, remote: string): boolean {
+  const plain = (url: string): string => (fs.existsSync(url) ? fs.realpathSync(url) : url).trim().replace(/\/+$/, "").replace(/\.git$/, "")
+  try {
+    const origin = execFileSync("git", ["config", "--file", path.join(folder, ".git", "config"), "--get", "remote.origin.url"], { stdio: "pipe" })
+    return plain(String(origin).trim()) === plain(remote)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Finishes `ouro clone` for an ouro-v2 agent whose bundle is here: a person at the terminal unlocks its vault, then
+ * `ouro-v2 clone` turns its sync on, starts it and says what it can't do here. Run again, it goes on from where it stopped.
+ */
+async function cloneOnV2(agent: string, remote: string, deps: OuroCliDeps): Promise<string> {
+  const { config } = readAgentConfigForAgent(agent, deps.bundlesRoot)
+  if (config.vault && canAskPerson(deps)) {
+    const { email, serverUrl } = resolveVaultConfig(agent, config.vault)
+    if (!getVaultUnlockStatus({ agentName: agent, email, serverUrl }, { homeDir: deps.homeDir }).stored) {
+      deps.writeStdout(`${agent} is here. Its vault is locked on this machine, so unlock it first.`)
+      await runOuroCli(["vault", "unlock", "--agent", agent], deps)
+    }
+  }
+  const line = ["clone", remote, "--agent", agent]
+  /* v8 ignore next -- production default: tests stand in for ouro-v2 @preserve */
+  const exitCode = await (deps.runV2Command ?? runV2Command)("clone", line)
+  if (exitCode === null) throw v2Missing(`${agent} runs on ouro-v2`, "it is here but can't start", line.map(shellArg).join(" "))
+  if (exitCode === 2) deps.writeStdout(`${agent} is here, but this ouro-v2 may be too old to finish. Update it with \`ouro-v2 update\`, then run the same \`ouro clone\` again.`)
+  if (exitCode !== 0) deps.setExitCode?.(exitCode)
+  return ""
+}
+
 const noSuchAgent = (named: string, here: string[]): Error =>
   Object.assign(new Error(`There is no agent named ${named} here. Agents here: ${here.join(", ")}.`), { code: "no-agent" })
 
@@ -11110,15 +11143,16 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
     const targetPath = path.join(bundlesRoot, agentName + ".ouro")
 
-    // 3. Check target path does not exist
-    if (fs.existsSync(targetPath)) {
-      return returnCliFailure(deps, `${targetPath} already exists. Remove it first or use --agent to pick a different name.`)
-    }
+    // 3. A folder that is there already is only gone on with when it came from this remote
+    const already = fs.existsSync(targetPath)
+    const taken = `${targetPath} already exists. Remove it first or use --agent to pick a different name.`
+    if (already && !clonedFrom(targetPath, command.remote)) return returnCliFailure(deps, taken)
 
     // 4. Check remote accessible
     emitNervesEvent({ component: "daemon", event: "daemon.clone_remote_check", message: "checking remote accessibility", meta: { remote: command.remote } })
+    let refs = ""
     try {
-      execFileSync("git", ["ls-remote", "--exit-code", command.remote], { stdio: "pipe", timeout: 15000 })
+      refs = String(execFileSync("git", ["ls-remote", "--exit-code", command.remote], { stdio: "pipe", timeout: 15000 }))
     } catch (lsErr) {
       const stderr = (lsErr as { stderr?: Buffer })?.stderr?.toString() ?? ""
       const isAuth = stderr.includes("Authentication failed")
@@ -11132,6 +11166,10 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       return returnCliFailure(deps, hint)
     }
 
+    // Only ouro-v2 leaves notes there. An agent can keep the file that says it runs on ouro-v2 out of git.
+    const onV2 = (): boolean => refs.includes("refs/ouro/copies/") || runsOnV2(agentName, deps)
+    if (already) return onV2() ? cloneOnV2(agentName, command.remote, deps) : returnCliFailure(deps, taken)
+
     // 5. Clone
     emitNervesEvent({ component: "daemon", event: "daemon.clone_git_clone", message: "cloning agent bundle", meta: { remote: command.remote, targetPath } })
     execFileSync("git", ["clone", command.remote, targetPath], { stdio: "pipe" })
@@ -11144,7 +11182,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     const agentJsonPath = path.join(targetPath, "agent.json")
     let syncEnabled = false
     let needsPush = false
-    let hasVault = false
     if (fs.existsSync(agentJsonPath)) {
       const read = (): Record<string, unknown> => JSON.parse(fs.readFileSync(agentJsonPath, "utf-8")) as Record<string, unknown>
       let config = read()
@@ -11159,6 +11196,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         }
         config = read()
       }
+      if (onV2()) return cloneOnV2(agentName, command.remote, deps)
       const sync = typeof config.sync === "object" && config.sync !== null ? config.sync as Record<string, unknown> : {}
       // Written only when it changes something: the write is pushed to every other copy of the agent.
       needsPush = sync.enabled !== true || (sync.remote ?? "origin") !== "origin"
@@ -11167,7 +11205,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         fs.writeFileSync(agentJsonPath, JSON.stringify(config, null, 2) + "\n")
       }
       syncEnabled = true
-      hasVault = Boolean(config.vault)
       emitNervesEvent({ component: "daemon", event: "daemon.clone_sync_enabled", message: "sync enabled in agent.json", meta: { agentName } })
     } else {
       emitNervesEvent({ level: "warn", component: "daemon", event: "daemon.clone_no_agent_json", message: "cloned repo has no agent.json — may not be a valid bundle", meta: { agentName, targetPath } })
@@ -11181,9 +11218,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
     deps.writeStdout(`cloned ${agentName} to ${targetPath}${syncMsg}${syncPushMsg}`)
 
     // 9. Guided post-clone flow (when interactive)
-    const onV2 = runsOnV2(agentName, deps)
-    const name = shellArg(agentName)
-    const startIt = onV2 ? ["up", "--agent", agentName] : ["up"]
     if (deps.promptInput && canAskPerson(deps)) {
       // Auth
       const authAnswer = await deps.promptInput(`\nSet up provider auth now? (y/n): `) ?? ""
@@ -11199,14 +11233,14 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       }
 
       // Daemon
-      const upAnswer = await deps.promptInput(onV2 ? `\nStart ${agentName} now? (y/n): ` : `\nStart the daemon now? (y/n): `) ?? ""
+      const upAnswer = await deps.promptInput(`\nStart the daemon now? (y/n): `) ?? ""
       if (upAnswer.trim().toLowerCase() === "y") {
         emitNervesEvent({ component: "daemon", event: "daemon.clone_chain_up", message: "chaining daemon start from clone flow", meta: { agentName } })
         try {
-          await runOuroCli(startIt, deps)
+          await runOuroCli(["up"], deps)
         /* v8 ignore start -- chained command failures: defensive catch @preserve */
         } catch (e) {
-          deps.writeStdout(`start failed: ${e instanceof Error ? e.message : String(e)}\nYou can retry later with: ouro ${startIt.map(shellArg).join(" ")}`)
+          deps.writeStdout(`start failed: ${e instanceof Error ? e.message : String(e)}\nYou can retry later with: ouro up`)
         }
         /* v8 ignore stop */
       }
@@ -11223,8 +11257,6 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
         }
         /* v8 ignore stop */
       }
-    } else if (onV2) {
-      deps.writeStdout(`\n${agentName} runs on ouro-v2. Next steps:\n${hasVault ? `  ouro vault unlock --agent ${name}\n` : ""}  ouro auth verify --agent ${name}    (no credential here yet: ouro auth --agent ${name})\n  ouro up --agent ${name}\n  ouro chat ${name}`)
     } else {
       deps.writeStdout(`\nnext steps:\n  ouro vault unlock --agent ${agentName}\n  ouro provider refresh --agent ${agentName}\n  ouro auth verify --agent ${agentName}\n  ouro up\n  ouro setup --tool claude-code --agent ${agentName}`)
     }
