@@ -1,10 +1,8 @@
-use ouro_arc::{KIND_CARES, KIND_OBLIGATIONS};
+use ouro_arc::KIND_OBLIGATIONS;
 use ouro_core::{
     CancelToken, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Trust,
 };
-use ouro_daemon::{
-    Daemon, DaemonTurnRunner, MAX_FRIEND_CONTEXT_CHARS, SyntheticModel, TurnRequest,
-};
+use ouro_daemon::{Daemon, DaemonTurnRunner, SyntheticModel, TurnRequest};
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{TURN_CONTEXT_CLOSE, turn_context_of};
 use ouro_sense_host::identity::BoundSender;
@@ -273,19 +271,9 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
             "obl-1",
             &json!({
                 "friendId": "friend-ari",
-                "title": "Follow up with Ari on search benchmarks",
+                "title": "Follow up with Ari on search benchmarks (secret check: leak-me-not-555)",
                 "status": "open",
                 "dueAt": "2026-12-11"
-            }),
-        )
-        .unwrap();
-    store
-        .put_record(
-            KIND_CARES,
-            "care-1",
-            &json!({
-                "person": "Ari",
-                "summary": "Preserve prompt cache Breakpoint 1 (secret check: leak-me-not-555)"
             }),
         )
         .unwrap();
@@ -370,24 +358,10 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         "{volatile_ari}"
     );
     assert!(
-        volatile_ari.contains("[care] Preserve prompt cache Breakpoint 1"),
-        "{volatile_ari}"
-    );
-    assert!(
         !volatile_ari.contains("leak-me-not-555"),
         "secret leaked into volatile friend context: {volatile_ari}"
     );
     assert!(volatile_ari.contains("[REDACTED:vault]"), "{volatile_ari}");
-
-    let friend_block = volatile_ari
-        .split_once("friend_context:")
-        .map(|(_, rest)| format!("friend_context:{rest}"))
-        .unwrap();
-    assert!(
-        friend_block.chars().count() <= MAX_FRIEND_CONTEXT_CHARS,
-        "friend block exceeded {MAX_FRIEND_CONTEXT_CHARS} chars: {}",
-        friend_block.chars().count()
-    );
 
     // Turn 2 (no friend_id) does NOT contain Ari's friend context.
     let volatile_other = turn_context(&seen[1]);

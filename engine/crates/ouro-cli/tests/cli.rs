@@ -519,10 +519,10 @@ fn status_of_live_daemon_does_not_wait_for_another_writer() {
     )
     .unwrap();
     store.set_flag("paused", true, 1).unwrap();
-    store.put_record("cares", "first", &json!({})).unwrap();
+    store.put_record("episodes", "first", &json!({})).unwrap();
     let writer = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root)).unwrap();
     writer
-        .execute_batch("BEGIN IMMEDIATE; DELETE FROM cares;")
+        .execute_batch("BEGIN IMMEDIATE; DELETE FROM episodes;")
         .unwrap();
     let (exit, text) = status_process(&root, true);
     assert_eq!(exit, EXIT_DONE, "{text}");
@@ -530,7 +530,7 @@ fn status_of_live_daemon_does_not_wait_for_another_writer() {
     assert_eq!(v["data"]["daemon_running"], true);
     assert_eq!(v["data"]["waiting_for_home"], json!([]));
     assert_eq!(v["data"]["paused"], true);
-    assert_eq!(v["data"]["state"]["records"]["cares"], 1);
+    assert_eq!(v["data"]["state"]["records"]["episodes"], 1);
 }
 
 #[test]

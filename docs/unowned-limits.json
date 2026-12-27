@@ -76,10 +76,6 @@
     "MAX_CONNECTIONS": 1
   },
   "engine/crates/ouro-daemon/src/friend_context.rs": {
-    "MAX_FRIEND_CONTEXT_CHARS": 1,
-    "MAX_HEADER_CHARS": 1,
-    "MAX_ITEM_CHARS": 1,
-    "MAX_OPEN_ITEMS": 1,
     "MAX_LISTED_FRIENDS": 1
   },
   "engine/crates/ouro-daemon/src/hands/child_registry.rs": {

@@ -1,0 +1,1 @@
+- What an agent cares about lives in one place. The care records it could no longer add to or close are added to its own page, `cares.md`, where it can edit or cut them, and they no longer sit in front of it in every conversation with the person they mention.

@@ -846,6 +846,12 @@ impl BackgroundScheduler {
                     .attr("error", error),
             );
         }
+        if let Some(error) = promises.cares_error.take() {
+            self.emit(
+                TelemetryEvent::new("scheduler", "old_cares_not_moved", Level::Warn, now_ms)
+                    .attr("error", error),
+            );
+        }
         if promises != crate::heart::obligations::Swept::default() {
             self.daemon.mark_snapshots_dirty();
         }
@@ -859,7 +865,8 @@ impl BackgroundScheduler {
                     .attr("bytes_freed", swept.bytes_freed)
                     .attr("promises_kept", promises.kept.len() as u64)
                     .attr("promises_pruned", promises.pruned as u64)
-                    .attr("promises_folded", promises.folded as u64),
+                    .attr("promises_folded", promises.folded as u64)
+                    .attr("cares_moved", promises.cares_moved as u64),
             );
         }
     }
