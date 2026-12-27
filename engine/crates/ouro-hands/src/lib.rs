@@ -11,6 +11,7 @@ pub mod jobs;
 mod monitor;
 pub use monitor::Request as MonitorRequest;
 pub mod patch;
+mod plain;
 pub mod plugins;
 pub mod search;
 pub mod shell;

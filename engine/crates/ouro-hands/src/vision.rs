@@ -2,6 +2,7 @@
 //! WebP files (up to 5 MiB) directly into the conversation as `ContentBlock::Media` pixels.
 
 use crate::fs::{Access, Place, reach};
+use crate::plain::{self, How};
 use ouro_core::{
     ContentBlock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome,
 };
@@ -73,8 +74,8 @@ impl VisionTools {
         }
 
         let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-        let file =
-            std::fs::File::open(&path).map_err(|e| format!("cannot open `{requested}`: {e}"))?;
+        let file = plain::open(&path, ctx.trust, How::Read)
+            .map_err(|e| format!("cannot open `{requested}`: {e}"))?;
         file.take(MAX_IMAGE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("cannot read `{requested}`: {e}"))?;
