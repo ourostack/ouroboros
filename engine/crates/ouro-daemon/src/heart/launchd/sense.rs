@@ -57,14 +57,15 @@ impl Daemon {
         Ok(())
     }
 
-    /// How often `id` was restarted for being silent, unless it has been well for a while since.
-    fn silent_restarts(&self, id: &str) -> u32 {
+    /// How often `id` was restarted for being silent and whether the agent was told, unless it has
+    /// been well for a while since.
+    fn silent_restarts(&self, id: &str) -> (u32, bool) {
         let all = self.silent_restarts.lock();
         let all = all.unwrap_or_else(PoisonError::into_inner);
         let recent = |at: u64| self.clock().now_ms().saturating_sub(at) <= as_ms(LONGEST);
         all.get(id)
-            .filter(|(_, at)| recent(*at))
-            .map_or(0, |(n, _)| *n)
+            .filter(|(_, at, _)| recent(*at))
+            .map_or((0, false), |(n, _, told)| (*n, *told))
     }
 }
 
@@ -90,6 +91,7 @@ pub(crate) fn recover_silent(daemon: &Daemon, host: &Host, id: &str, reconnected
         id,
         run: &system,
         agents_dir: &agents_dir(),
+        pause: PAUSE,
         connected: &|| host.is_connected(id),
         over: &|wait| {
             reconnected.recv_timeout(wait) != Err(RecvTimeoutError::Timeout)
@@ -104,6 +106,7 @@ struct Recovery<'a> {
     id: &'a str,
     run: Runner<'a>,
     agents_dir: &'a Path,
+    pause: Duration,
     /// Whether the sense has a link, which it does shortly before `over` hears of it.
     connected: &'a dyn Fn() -> bool,
     /// Waits, and says whether the sense reconnected or the daemon is stopping.
@@ -115,8 +118,10 @@ impl Recovery<'_> {
     /// The agent is told once, and the tries go on.
     fn run(&self) {
         let mut failed = None;
+        // A job a failed reload let go of, which nothing else would load again.
+        let mut unloaded = None;
         loop {
-            let tries = self.daemon.silent_restarts(self.id);
+            let (tries, told) = self.daemon.silent_restarts(self.id);
             let first = ReconnectPolicy::default().max;
             let wait = first.saturating_mul(1 << tries.min(7)).min(LONGEST);
             if (self.over)(wait) || !self.enabled() {
@@ -126,21 +131,33 @@ impl Recovery<'_> {
                 continue;
             }
             let bundle = self.daemon.bundle().root();
-            let job = sense_job(self.run, self.agents_dir, bundle, self.id);
-            // One with no job here may run on another machine, and nothing here was tried.
-            if tries == TELL_AFTER && job.is_ok() {
-                self.tell(failed.as_deref());
-            }
-            let ready = job.and_then(|job| job.loadable(self.run).map(|()| job));
+            let job = match unloaded.take() {
+                Some(job) => Ok(job),
+                None => sense_job(self.run, self.agents_dir, bundle, self.id),
+            };
+            let able = job.as_ref().map(|job| job.loadable(self.run));
             // Asking launchd takes seconds on a busy Mac, and it may have reconnected meanwhile.
             if (self.connected)() {
                 continue;
             }
-            let done = ready.and_then(|job| self.restart(&job));
+            // One with no job here may run on another machine, and nothing here was tried.
+            let tell = !told && tries >= TELL_AFTER && job.is_ok();
+            if tell {
+                self.tell(failed.as_deref());
+            }
+            let done = job.and_then(|job| {
+                let done = able
+                    .unwrap_or(Ok(()))
+                    .and_then(|()| self.restart(&job, tries));
+                if done.is_err() && !job.loaded(self.run) {
+                    unloaded = Some(job);
+                }
+                done
+            });
             let now_ms = self.daemon.clock().now_ms();
             let all = self.daemon.silent_restarts.lock();
             all.unwrap_or_else(PoisonError::into_inner)
-                .insert(self.id.into(), (tries + 1, now_ms));
+                .insert(self.id.into(), (tries + 1, now_ms, told || tell));
             let done = done.map_err(|why| self.daemon.redactor().redact(&why));
             failed = done.as_ref().err().cloned();
             let event = restarted(self.id, "its launchd job", done, now_ms);
@@ -156,13 +173,18 @@ impl Recovery<'_> {
         agent.senses.get(self.id).is_some_and(|sense| sense.enabled)
     }
 
-    /// Ends the process and has launchd start the same job again. The job stays loaded all along, so
-    /// a daemon that stops partway can't leave the sense without one.
-    fn restart(&self, job: &Service) -> Result<(), String> {
+    /// Ends the process and has launchd start the job again. The first try keeps the job loaded, so
+    /// nothing is lost if the daemon stops partway. Later ones load it afresh, since a job whose
+    /// program was replaced can refuse to start.
+    fn restart(&self, job: &Service, tries: u32) -> Result<(), String> {
         let target = job.target();
         // It answers nothing, so it won't end when asked, and launchd would wait 20 s for it.
         let _ = (self.run)("launchctl", &["kill", "SIGKILL", &target]);
-        (self.run)("launchctl", &["kickstart", "-k", &target]).map(|_| ())
+        if tries > 0 {
+            return job.reload(self.run, self.pause);
+        }
+        // Without -k, which would also end the process launchd may have started by now.
+        (self.run)("launchctl", &["kickstart", &target]).map(drop)
     }
 
     fn tell(&self, failed: Option<&str>) {
@@ -207,6 +229,11 @@ mod tests {
         loaded: Cell<bool>,
         disabled: Cell<bool>,
         starts: RefCell<Vec<u64>>,
+        /// Whether the hung process is still there: launchd starts no second one beside it.
+        hung: Cell<bool>,
+        reloads: Cell<usize>,
+        /// How many looks at the job launchd fails.
+        unread: Cell<usize>,
         /// How many of the next starts launchd refuses.
         refuse: Cell<usize>,
         /// Whether the sense has a link, and whether it gets one while launchd is being asked.
@@ -239,6 +266,9 @@ mod tests {
                 loaded: Cell::new(true),
                 disabled: Cell::new(false),
                 starts: RefCell::default(),
+                hung: Cell::new(true),
+                reloads: Cell::new(0),
+                unread: Cell::new(0),
                 refuse: Cell::new(0),
                 connected: Cell::new(false),
                 reconnects: Cell::new(false),
@@ -263,20 +293,36 @@ mod tests {
                     self.connected.set(self.reconnects.get());
                     ok
                 }
-                ("launchctl", ["print", "gui/501/ouro.mail"]) if self.loaded.get() => ok,
                 ("launchctl", ["print", "gui/501/ouro.mail"]) => {
-                    Err("Could not find service".into())
+                    if self.unread.get() > 0 {
+                        self.unread.set(self.unread.get() - 1);
+                        return Err("launchd is busy".into());
+                    }
+                    match self.loaded.get() {
+                        true => ok,
+                        false => Err("Could not find service".into()),
+                    }
                 }
                 ("launchctl", ["kill", "SIGKILL", "gui/501/ouro.mail"]) => {
-                    assert!(self.loaded.get() && !self.disabled.get());
+                    assert!(!self.disabled.get());
+                    self.hung.set(false);
                     ok
                 }
-                ("launchctl", ["kickstart", "-k", "gui/501/ouro.mail"]) => {
+                ("launchctl", ["bootout", "gui/501/ouro.mail"]) => {
+                    assert!(!self.hung.get(), "launchd would wait 20 s for it");
+                    self.loaded.set(false);
+                    self.reloads.set(self.reloads.get() + 1);
+                    ok
+                }
+                ("launchctl", ["kickstart", "gui/501/ouro.mail"] | ["bootstrap", "gui/501", _]) => {
                     if self.refuse.get() > 0 {
                         self.refuse.set(self.refuse.get() - 1);
-                        return Err("Could not kickstart service".into());
+                        return Err("Input/output error".into());
                     }
-                    self.starts.borrow_mut().push(self.clock.now_ms());
+                    self.loaded.set(true);
+                    if !self.hung.replace(true) {
+                        self.starts.borrow_mut().push(self.clock.now_ms());
+                    }
                     ok
                 }
                 _ => panic!("unexpected: {program} {args:?}"),
@@ -291,6 +337,7 @@ mod tests {
                 id,
                 run: &|program, args| self.launchd(program, args),
                 agents_dir: self.dir.path(),
+                pause: Duration::ZERO,
                 connected: &|| self.connected.get(),
                 over: &|wait| {
                     self.clock.advance(as_ms(wait));
@@ -321,6 +368,8 @@ mod tests {
         let doctor = "`ouro-v2 doctor --agent sample --sense mail`";
         assert!(told[0].1.contains(doctor), "{told:?}");
         assert!(!told[0].1.contains("failed"), "{told:?}");
+        // The first try leaves the job loaded, and each later one loads it afresh.
+        assert_eq!(mac.reloads.get(), starts.len() - 1);
     }
 
     #[test]
@@ -354,14 +403,34 @@ mod tests {
     #[test]
     fn a_try_launchd_refuses_is_followed_by_another_and_the_agent_hears_why() {
         let mac = Mac::new();
-        mac.refuse.set(1);
+        // The first try, and a whole reload's worth after it.
+        mac.refuse.set(1 + super::super::TRIES as usize);
         mac.silent("mail", || !mac.starts.borrow().is_empty());
-        assert_eq!(*mac.starts.borrow(), [90_000]);
-        assert!(mac.told().is_empty());
+        assert_eq!(
+            *mac.starts.borrow(),
+            [210_000],
+            "the unloaded job is loaded"
+        );
+        assert!(mac.loaded.get() && mac.told().is_empty());
         let mac = Mac::new();
         mac.refuse.set(usize::MAX);
         mac.silent("mail", || false);
-        assert!(mac.told()[0].1.contains("Could not kickstart service"));
+        assert!(mac.told()[0].1.contains("Input/output error"));
+    }
+
+    #[test]
+    fn a_job_launchd_could_not_show_when_the_agent_was_due_to_hear_only_delays_that() {
+        let mac = Mac::new();
+        mac.silent("mail", || {
+            if mac.starts.borrow().len() == 3 && mac.told().is_empty() {
+                // Fails the look before the fourth try.
+                mac.unread.set(usize::from(mac.clock.now_ms() < 8 * MIN));
+            }
+            false
+        });
+        let told = mac.told();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].0, 15 * MIN + 30_000);
     }
 
     #[test]
@@ -398,8 +467,8 @@ mod tests {
         assert_eq!(e, "no launchd job runs sense-teams for this bundle");
     }
 
-    /// The real launchd, and a stand-in sense that stops dead on its first start, as a hung one
-    /// does: still running, answering nothing.
+    /// The real launchd, and a stand-in sense that stops dead on its first two starts, as a hung
+    /// one does: still running, answering nothing. One try starts the job, the next loads it afresh.
     #[cfg(target_os = "macos")]
     #[test]
     fn launchd_brings_a_frozen_sense_back_with_nobody_touching_it() {
@@ -413,13 +482,14 @@ mod tests {
         let (dir, root) = (mac.dir.path(), mac.daemon.bundle().root());
         let (program, starts) = (dir.join("sense-mail"), dir.join("starts"));
         let script = format!(
-            "#!/bin/sh\necho $$ >> '{0}'\n[ $(wc -l < '{0}') -gt 1 ] || kill -STOP $$\nexec sleep 600\n",
+            "#!/bin/sh\necho $$ >> '{0}'\n[ $(wc -l < '{0}') -gt 2 ] || kill -STOP $$\nexec sleep 600\n",
             starts.display()
         );
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let label = format!("bot.ouro.test.frozen-sense.{}", std::process::id());
-        let job = json!({"Label": label, "RunAtLoad": true, "ProgramArguments":
+        let job = json!({"Label": label, "RunAtLoad": true, "KeepAlive": true,
+            "ThrottleInterval": 5, "ProgramArguments":
             [program, "--sense-socket", root.join("state/sense.sock")]});
         let plist = dir.join("mail.plist");
         std::fs::write(&plist, job.to_string()).unwrap();
@@ -450,27 +520,36 @@ mod tests {
             }
             panic!("not within 30 s: {what}");
         };
-        until("it froze", &|| {
-            pids()
-                .first()
-                .is_some_and(|pid| state(pid).starts_with('T'))
-        });
-        let frozen = pids()[0].clone();
-
+        let froze = |n: usize| {
+            until("it froze", &|| {
+                pids().get(n).is_some_and(|pid| state(pid).starts_with('T'))
+            });
+        };
         let waits = Cell::new(0);
         Recovery {
             daemon: &mac.daemon,
             id: "mail",
             run: &system,
             agents_dir: dir,
+            pause: Duration::from_millis(100),
             connected: &|| false,
-            over: &|_| waits.replace(waits.get() + 1) == 1,
+            over: &|_| {
+                let tries = waits.replace(waits.get() + 1);
+                if tries < 2 {
+                    froze(tries);
+                }
+                tries == 2
+            },
         }
         .run();
         until("it is running again", &|| {
-            pids().get(1).is_some_and(|pid| state(pid).starts_with('S'))
+            pids().get(2).is_some_and(|pid| state(pid).starts_with('S'))
         });
-        assert_eq!(state(&frozen), "", "the frozen one is gone");
+        let pids = pids();
+        assert_eq!(pids.len(), 3, "each try starts it once");
+        for frozen in &pids[..2] {
+            assert_eq!(state(frozen), "", "the frozen one is gone");
+        }
         assert!(service.loaded(&system));
     }
 }
