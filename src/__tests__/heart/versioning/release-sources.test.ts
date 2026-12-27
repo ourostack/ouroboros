@@ -22,6 +22,8 @@ import {
   type ReleaseSourceDeps,
 } from "../../../heart/versioning/release-sources"
 import { writeHostSelfUpdateConfig } from "../../../heart/versioning/host-self-update"
+import { runSelfUpdate } from "../../../heart/versioning/self-update"
+import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
 
 const LEAN = { schemaVersion: 1 as const, enabled: true, lean: true, minMemAvailableMb: 0, reserveMb: 0 }
 
@@ -493,7 +495,7 @@ describe("installRelease beside a version with the same dependencies", () => {
 
   /** A machine with 895 as npm installs it, and 896 as published: its own files, and the copy of one dependency it brings. */
   function machine(options: { lock?: string; ink?: boolean } = {}) {
-    const cliHome = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-shared-"))
+    const cliHome = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ouro-shared-")), ".ouro-cli")
     const installed = root(cliHome, INSTALLED)
     write(path.join(installed, "npm-shrinkwrap.json"), lock(INSTALLED))
     write(path.join(installed, "package.json"), pkg(INSTALLED))
@@ -592,6 +594,60 @@ describe("installRelease beside a version with the same dependencies", () => {
     await expect(installRelease(VERSION, m.github, m.cliHome, m.deps)).rejects.toThrow("not enough free disk")
     expect(m.npm).not.toHaveBeenCalled()
     expect(fs.readdirSync(path.join(m.cliHome, "staging"))).toEqual([])
+  })
+
+  it.each([
+    { free: 170, healthy: true, keepsPrevious: false, outcome: "updated" },
+    { free: 170, healthy: false, keepsPrevious: false, outcome: "rolled-back" },
+    { free: 184, healthy: true, keepsPrevious: true, outcome: "updated" },
+  ])("installs changed dependencies with $free MiB free: $outcome", async ({ free, healthy, keepsPrevious, outcome }) => {
+    const m = machine({ lock: lock(VERSION, "14.0.0") })
+    const homeDir = path.dirname(m.cliHome)
+    const previous = "0.1.0-alpha.893"
+    const spare = "0.1.0-alpha.894"
+    const dir = (v: string) => path.join(m.cliHome, "versions", v)
+    for (const v of [previous, spare]) fs.mkdirSync(dir(v))
+    fs.symlinkSync(dir(INSTALLED), path.join(m.cliHome, "CurrentVersion"))
+    fs.symlinkSync(dir(previous), path.join(m.cliHome, "previous"))
+    writeHostSelfUpdateConfig(m.cliHome, { ...LEAN, keepVersions: 2, reserveMb: 64 })
+    const local = createDefaultSelfUpdateDeps({ homeDir, socketPath: path.join(homeDir, "no-daemon.sock") })
+    const restarts: string[] = []
+    const result = await runSelfUpdate({
+      ...local,
+      lookupLatest: async () => m.github,
+      isDaemonRunning: async () => true,
+      runningDaemonVersion: async () => restarts.at(-1) ?? INSTALLED,
+      memory: () => null,
+      diskSpace: (withNpm) => {
+        // Shared dependencies stay on disk: each removed copy frees only its own files.
+        const freed = [previous, spare].filter(v => !fs.existsSync(dir(v))).length * 36
+        return { freeBytes: (free + freed) * 1024 ** 2, neededBytes: (withNpm ? 220 : 160) * 1024 ** 2 }
+      },
+      install: (version, found, beforeNpm) => installRelease(version, found, m.cliHome, {
+        ...m.deps, beforeNpm,
+        execFile: async (command, args) => {
+          if (command === "npm") write(path.join(args[2]!, "node_modules", "@ouro.bot", "cli", "package.json"), pkg(version))
+          return m.deps.execFile(command, args)
+        },
+      }),
+      smokeTest: async () => {
+        expect(fs.existsSync(dir(previous))).toBe(keepsPrevious)
+        expect(fs.existsSync(dir(spare))).toBe(false)
+        return { ok: true }
+      },
+      restartDaemon: async version => {
+        restarts.push(version)
+        expect(local.getCurrentVersion()).toBe(version)
+        expect(local.validate(version).ok).toBe(true)
+        return { ok: healthy || version === INSTALLED }
+      },
+    })
+    expect(result.outcome).toBe(outcome)
+    expect(m.npm).toHaveBeenCalledOnce()
+    expect(restarts).toEqual(healthy ? [VERSION] : [VERSION, INSTALLED])
+    expect(local.getCurrentVersion()).toBe(healthy ? VERSION : INSTALLED)
+    expect(fs.existsSync(dir(INSTALLED))).toBe(true)
+    if (!healthy) expect(local.readIntent()).toMatchObject({ reason: "auto-rollback", targetVersion: INSTALLED })
   })
 })
 

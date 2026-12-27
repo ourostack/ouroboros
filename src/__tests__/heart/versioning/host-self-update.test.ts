@@ -65,7 +65,7 @@ describe("host self-update config", () => {
       "  install: lean (no optional dependencies), at the lowest CPU and I/O priority",
       "  waits while MemAvailable is below 250 MB",
       "  keeps 0 MB free beyond the new version and its 64 MiB headroom",
-      "  keeps 5 versions, current and previous first; when an install would not fit, first removes all but current and previous",
+      "  keeps 5 versions; when space is tight, removes spare versions first, then the previous one if needed; keeps the current version for rollback",
     ].join("\n"))
     expect(renderHostSelfUpdateConfig({ ...ON, keepVersions: 2 })).toContain("keeps 2 versions")
     expect(renderHostSelfUpdateConfig({ ...ON, lean: false })).toContain("install: full,")

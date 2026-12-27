@@ -46,8 +46,9 @@ export interface SelfUpdateDeps {
   writeIntent: (intent: VersionIntent | null) => void
   readState: () => SelfUpdateState | null
   writeState: (state: SelfUpdateState) => void
-  /** Queue a private notice without cold-starting a worker on a memory-starved device. */
+  /** Return the agent whose private queue received the notice. */
   notifyDeferred?: (message: string, since: string) => string
+  wakeDeferred?: (agent: string, since: string, attempt: string) => Promise<void>
   lookupLatest: () => Promise<ReleaseLookup>
   /** An earlier pass can install a version and then wait to switch to it. */
   isInstalled?: (version: string) => boolean
@@ -82,11 +83,8 @@ export interface SelfUpdateDeps {
    * install can leave no room for anything else.
    */
   diskSpace?: (withNpm: boolean) => { freeBytes: number; neededBytes: number } | null
-  /**
-   * Frees disk by removing installed versions other than the current and previous ones. Called when an install would
-   * not fit, before giving up: otherwise old versions on a small disk would stop every later update for good.
-   */
-  reclaimDisk?: (preserve: string[]) => void
+  /** Keep the current release for rollback. Give up the previous one only if removing spares didn't suffice. */
+  reclaimDisk?: (preserve: string[], releasePrevious: boolean) => void
   /**
    * Memory this machine has available and the floor below which an install
    * must not start, or null when unknown or not limited. An install peaks at
@@ -141,19 +139,31 @@ async function trackWait(deps: SelfUpdateDeps, previous: SelfUpdateState | null,
   const since = previous?.currentVersion === state.currentVersion
     ? previous.deferredSince ?? (previous.outcome === "deferred" ? previous.lastRunAt : undefined) : undefined
   state.deferredSince = since && Date.parse(since) <= now ? since : state.lastRunAt
-  if (since === state.deferredSince && previous?.notifiedAgent) state.notifiedAgent = previous.notifiedAgent
-  if (!waiting || state.notifiedAgent || !updateOverdue(state, now) || !deps.notifyDeferred) return
+  if (since === state.deferredSince && previous?.notifiedAgent) {
+    state.notifiedAgent = previous.notifiedAgent
+    state.noticeWoken = previous.noticeWoken
+  }
+  if (state.noticeWoken || !updateOverdue(state, now)) return
 
   try {
-    const running = await deps.runningDaemonVersion()
-    // Don't forward npm output or URLs from an installer into an agent's private turn.
-    const reason = state.outcome === "deferred"
-      ? (state.waitingInstalled ? state.detail : "release not served yet")
-      : (summary.startsWith("not enough free") ? summary : "installation failed; see `ouro status`")
-    state.notifiedAgent = deps.notifyDeferred(
-      `Ouro update needs attention: running ${running ?? "unknown"}, waiting for ${state.latestVersion} since ${state.deferredSince}. ${reason}. Check \`ouro status\` for a newer release before retrying: \`${retryUpdate(state)}\``,
-      state.deferredSince,
-    )
+    if (!state.notifiedAgent) {
+      if (!waiting || !deps.notifyDeferred) return
+      const running = await deps.runningDaemonVersion()
+      // Don't forward npm output or URLs from an installer into an agent's private turn.
+      const reason = state.outcome === "deferred"
+        ? (state.waitingInstalled ? state.detail : "release not served yet")
+        : (summary.startsWith("not enough free") ? summary : "installation failed; see `ouro status`")
+      state.notifiedAgent = deps.notifyDeferred(
+        `Ouro update needs attention: running ${running ?? "unknown"}, waiting for ${state.latestVersion} since ${state.deferredSince}. ${reason}. Check \`ouro status\` for a newer release before retrying: \`${retryUpdate(state)}\``,
+        state.deferredSince,
+      )
+      // A turn can drain the queue before the wake returns. Remember the recipient before dispatch.
+      deps.writeState(state)
+    }
+    if (deps.wakeDeferred) {
+      await deps.wakeDeferred(state.notifiedAgent, state.deferredSince, state.lastRunAt)
+      state.noticeWoken = true
+    }
   } catch (error) {
     state.noticeError = errorText(error)
   }
@@ -291,6 +301,7 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const waitForRoom = async (target: string, source?: ReleaseSourceName): Promise<SelfUpdateResult | null> => {
     const low = await memoryShortfall()
     if (!low) return null
+    if (target !== currentVersion) deps.pruneWaiting?.(target, preserve)
     // A person's pin holds the hourly passes, so only they can try this again.
     const held = deps.readIntent()
     const pinned = held?.mode === "pinned" && held.reason !== "auto-rollback"
@@ -337,6 +348,7 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   }
   const lookupSource = lookup.answers.find((answer) => answer.version === latest)?.source
   const daemonVersion = deps.isDevMode() ? null : await deps.runningDaemonVersion()
+  const preserve = [daemonVersion, intent?.targetVersion].filter((version): version is string => Boolean(version))
   let fallback = currentVersion
   if (installedVersion) {
     if (!deps.isInstalled?.(installedVersion)) {
@@ -405,13 +417,17 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   }
 
   // 3. Install (when there is room), validate, smoke test.
-  const preserve = [daemonVersion, intent?.targetVersion].filter((version): version is string => Boolean(version))
   /** Why another version doesn't fit now, or null. npm needs room for the dependencies too, so this is asked again before it runs. */
   const shortage = (withNpm: boolean): string | null => {
     let space = deps.diskSpace?.(withNpm) ?? null
     if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
-      deps.reclaimDisk(preserve)
+      deps.reclaimDisk(preserve, false)
       space = deps.diskSpace!(withNpm)
+      // Shared files don't free their blocks until the last link goes. Measure before giving up the older copy.
+      if (space && space.freeBytes < space.neededBytes && currentVersion) {
+        deps.reclaimDisk(preserve, true)
+        space = deps.diskSpace!(withNpm)
+      }
     }
     if (space && space.freeBytes < space.neededBytes) {
       return `not enough free disk to install ${latest}: ${mb(space.freeBytes)} MiB free, about ${mb(space.neededBytes)} MiB needed; staying on ${currentVersion}`
@@ -446,7 +462,6 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   }
   const daemonWasRunning = !deps.isDevMode() && await deps.isDaemonRunning()
   if ((daemonWasRunning || deps.directRestart) && deps.memory) {
-    if (latest !== currentVersion) deps.pruneWaiting?.(latest, preserve)
     const wait = await waitForRoom(latest, installSource)
     if (wait) return wait
   }
