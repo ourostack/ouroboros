@@ -1307,9 +1307,12 @@ pub(crate) fn friction_add(p: &Parsed, daemon: &Daemon, agent: &str) -> ExecResu
         "recorded new friction"
     };
     let summary = format!(
-        "{did} `{fingerprint}` ({}, seen {})",
+        "{did} `{fingerprint}` ({}, seen {}). {}",
         reply["severity"].as_str().unwrap_or_default(),
-        count(occurrences as usize, "time", "times")
+        count(occurrences as usize, "time", "times"),
+        reply["receipt"]
+            .as_str()
+            .unwrap_or("Worker acceptance unknown.")
     );
     let mut out = OutcomeBuilder::done("friction add", &summary);
     out.target = Some(AxRef {
