@@ -456,10 +456,11 @@ fn execute_readonly_stmt(
     let mut columns: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
     let col_count = columns.len();
     // `SELECT *` also returns the names a table was given; one that only repeats a column is noise.
-    let repeats: Vec<Option<usize>> = (columns.iter())
-        .map(|name| {
+    let repeats: Vec<Option<usize>> = (columns.iter().enumerate())
+        .map(|(at, name)| {
             let sql = given.values().find_map(|names| names.get(name))?;
-            columns.iter().position(|column| column == sql)
+            let column = columns.iter().position(|column| column == sql);
+            column.filter(|column| *column != at)
         })
         .collect();
     let mut rows_iter = stmt.query(params_from_iter(bind))?;
@@ -665,7 +666,7 @@ fn find_name(conn: &Connection, table: &str, name: &str) -> Result<Option<Found>
         return Ok(None);
     }
     // A view has no `rowid` unless it is given one.
-    if wanted == "rowid" {
+    if wanted == "rowid" || wanted == "oid" {
         return found("rowid".into());
     }
     if let Some(column) = (columns(conn, table)?.into_iter()).find(|c| plain(c) == wanted) {
