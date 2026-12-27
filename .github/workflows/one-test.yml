@@ -30,4 +30,8 @@ jobs:
           cargo clippy --locked -p ouro-sense-host --all-targets -- -D warnings 2>&1 | tail -60
           cargo test --locked -p ouro-sense-host 2>&1 | grep -v '^test .*ok$' | tail -90
           cargo test --locked -p ouro-daemon --test '*' side 2>&1 | grep -v ' 0 passed' | tail -30
+          echo "=== the code before, expected to fail the follow-up tests"
+          git fetch -q --depth 1 origin arimendelow/side-reply-within-the-minute
+          git checkout -q FETCH_HEAD -- crates/ouro-sense-host/src
+          cargo test --locked --no-fail-fast -p ouro-sense-host --test '*' -- a_promise_the_busy a_message_the_busy_turn_read a_promise_is_not_followed a_daemon_that_stops_during 2>&1 | grep -E '^test |panicked' || true
 

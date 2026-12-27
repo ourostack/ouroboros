@@ -1,0 +1,1 @@
+- On MiniMax, a tool call that the model writes out as text instead of making is never shown to anyone. The model is asked again, and if it keeps doing it the person gets the usual error message. MiniMax is also no longer told to call a tool when there is none to call.

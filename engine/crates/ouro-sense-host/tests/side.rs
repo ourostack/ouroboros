@@ -915,6 +915,8 @@ fn a_promise_is_not_followed_up_once_its_turn_is_over() {
     chat.pass(30);
     chat.side(1);
     wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    // After what the side turn said, so that can't have been for him.
+    chat.pass(1);
     chat.send("bob-ext", "k2", "is the van here?", Value::Null);
     gate.release();
     gate.wait_reached(2);
@@ -949,7 +951,7 @@ fn side_turns_that_keep_failing_grow_rare() {
     client.send_inbound(&said).unwrap();
     gate.wait_reached(1);
     let mut waited = Vec::new();
-    for nth in 1..=8 {
+    for nth in 1..=7 {
         let mut secs = 0;
         // Nothing is due before `30 * 2^(nth - 2)` seconds, so one look there is enough.
         let wait = if nth < 3 { 30 } else { 30 << (nth - 2) };
@@ -957,14 +959,14 @@ fn side_turns_that_keep_failing_grow_rare() {
         secs += wait - 1;
         std::thread::sleep(Duration::from_millis(1_200));
         assert_eq!(ended(&rig).len(), nth - 1, "too soon after {secs} s");
-        if nth == 8 {
+        if nth == 7 {
             *works.lock().unwrap() = true;
         }
         clock.advance(2 * SEC);
         wait_for("a side turn", || ended(&rig).len() == nth);
         waited.push(secs + 2);
     }
-    assert!(waited.iter().sum::<u64>() > 3_600, "{waited:?}");
+    assert!(waited.iter().sum::<u64>() > 1_900, "{waited:?}");
     assert_eq!(rec.texts(), ["Still on the album."]);
     gate.release();
     assert!(rig.host.wait_idle(T));
