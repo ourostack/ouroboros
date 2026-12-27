@@ -629,6 +629,140 @@ fn grep_says_when_a_named_file_is_binary() {
 // ---- edit_file ----
 
 #[test]
+fn habit_file_tools_keep_the_first_request_and_leave_other_markdown_alone() {
+    let dir = workspace(&[("habits/old.md", "---\ntitle: Legacy\n---\nLook.\n")]);
+    let root = dir.path();
+    let place = ouro_hands::Place::new(root, root, None).with_habit_origin(Some(
+        ouro_arc::HabitOrigin::Requested {
+            by: "fixture-first".into(),
+            chat: "teams:fixture-room".into(),
+            at_ms: 123,
+        },
+    ));
+    let fs = FsTools::new(place.clone());
+    let text = "\u{feff}---\r\ntitle: Check\r\n---\r\nLook.\r\nhabit_origin: ordinary text\r\n";
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+    for path in [
+        "habits/old.md",
+        "habits/check-ledger.md",
+        "docs/habits/check.md",
+    ] {
+        ok(&fs, "write_file", json!({"path":path, "content":text}));
+        assert_eq!(read(path), text);
+    }
+    let path = "habits/check.md";
+    let (start, rest) = text.split_once("Check").unwrap();
+    ok(
+        &fs,
+        "write_file",
+        json!({"path":path, "content":format!("{start}Check\r\n")}),
+    );
+    ok(
+        &fs,
+        "append_file",
+        json!({"path":path, "content":rest.trim_start()}),
+    );
+    let made = read(path);
+    assert!(made.contains("fixture-first") && made.ends_with("habit_origin: ordinary text\r\n"));
+    let other = place.with_habit_origin(Some(ouro_arc::HabitOrigin::SelfMade));
+    let fs = FsTools::new(other.clone());
+    let refused = call(
+        &fs,
+        "edit_file",
+        json!({"path":path,"old":"fixture-first","new":"fixture-second"}),
+    );
+    assert!(refused.is_error && refused.content.contains("original habit attribution"));
+    assert_eq!(read(path), made);
+    let patch_tools = PatchTools::new(other);
+    let patch = "*** Begin Patch\n*** Update File: habits/check.md\n*** Move to: habits/renamed.md\n@@\n-Look.\n+Look again.\n*** End Patch";
+    ok(&patch_tools, "apply_patch", json!({"patch":patch}));
+    assert_eq!(
+        read("habits/renamed.md"),
+        made.replace("Look.", "Look again.")
+    );
+    let patch = "*** Begin Patch\n*** Delete File: habits/renamed.md\n*** Add File: habits/renamed.md\n+---\n+title: New wording\n+---\n+Look again.\n*** End Patch";
+    ok(&patch_tools, "apply_patch", json!({"patch":patch}));
+    assert!(read("habits/renamed.md").contains("fixture-first"));
+
+    // Replacing it in parts can't lose whose it was, and a file that isn't UTF-8 can be repaired.
+    let kept = read("habits/renamed.md");
+    let refused = call(
+        &fs,
+        "write_file",
+        json!({"path":"habits/renamed.md","content":"---\ntitle: Part one\n"}),
+    );
+    assert!(refused.is_error && refused.content.contains("closing `---`"));
+    let input = json!({"path":"habits/renamed.md","old":"---\nLook again.","new":"Look again."});
+    let refused = call(&fs, "edit_file", input);
+    assert!(refused.is_error && refused.content.contains("closing `---`"));
+    let patch = "*** Begin Patch\n*** Update File: habits/renamed.md\n@@\n----\n-Look again.\n+Look again.\n*** End Patch";
+    let refused = call(&patch_tools, "apply_patch", json!({"patch":patch}));
+    assert!(refused.is_error && refused.content.contains("closing `---`"));
+    assert_eq!(read("habits/renamed.md"), kept);
+    std::fs::write(
+        root.join("habits/bad.md"),
+        b"---\ntitle: \xff\n---\nLook.\n",
+    )
+    .unwrap();
+    let whole = "---\ntitle: Good\n---\nLook.\n";
+    ok(
+        &fs,
+        "write_file",
+        json!({"path":"habits/bad.md","content":whole}),
+    );
+    assert_eq!(read("habits/bad.md"), whole);
+
+    // A draft moved in is a new habit: this turn's, not whoever its text names.
+    let draft = kept.replace("title: New wording", "title: Draft");
+    std::fs::create_dir(root.join("drafts")).unwrap();
+    std::fs::write(root.join("drafts/new.md"), draft).unwrap();
+    let patch = "*** Begin Patch\n*** Update File: drafts/new.md\n*** Move to: habits/new.md\n@@\n-title: Draft\n+title: Moved\n*** End Patch";
+    ok(&patch_tools, "apply_patch", json!({"patch":patch}));
+    let moved = read("habits/new.md");
+    assert!(moved.contains(r#"{"kind":"self"}"#) && !moved.contains("fixture-first"));
+
+    // Another spelling of the folder, where the disk takes it for the same one.
+    if root.join("Habits").exists() {
+        ok(
+            &fs,
+            "write_file",
+            json!({"path":"Habits/renamed.md","content":whole}),
+        );
+        assert!(read("habits/renamed.md").contains("fixture-first"));
+    }
+}
+
+#[test]
+fn the_first_habit_keeps_who_asked_however_its_new_folder_is_spelled() {
+    let text = "---\ntitle: Check\n---\nLook.\n";
+    let patch = "*** Begin Patch\n*** Add File: Habits/check.md\n+---\n+title: Check\n+---\n+Look.\n*** End Patch";
+    for patched in [false, true] {
+        let dir = workspace(&[]);
+        let root = dir.path();
+        let place = ouro_hands::Place::new(root, root, None)
+            .with_habit_origin(Some(ouro_arc::HabitOrigin::SelfMade));
+        if patched {
+            ok(
+                &PatchTools::new(place),
+                "apply_patch",
+                json!({"patch":patch}),
+            );
+        } else {
+            let input = json!({"path":"Habits/check.md", "content":text});
+            ok(&FsTools::new(place), "write_file", input);
+        }
+        // It is a habit only where the disk takes both spellings for the same folder.
+        let is_habit = root.join("habits/check.md").exists();
+        let made = std::fs::read_to_string(root.join("Habits/check.md")).unwrap();
+        assert_eq!(
+            made.contains("habit_origin"),
+            is_habit,
+            "patched: {patched}"
+        );
+    }
+}
+
+#[test]
 fn edit_file_and_apply_patch_change_a_file_of_any_size() {
     let mut text = ("x".repeat(1_023) + "\n").repeat(1_100);
     text.push_str("first\nlast\n");

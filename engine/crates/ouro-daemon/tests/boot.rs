@@ -613,6 +613,93 @@ impl ModelExecutor for Heard {
 }
 
 #[test]
+fn a_habit_written_after_approval_keeps_the_asker_not_the_approver() {
+    check_habit_after_approval("fixture-chat", false, "fixture-asker");
+}
+
+#[test]
+fn a_habit_written_after_approval_in_a_run_of_your_own_is_yours() {
+    check_habit_after_approval("habit:nightly", false, r#"{"kind":"self"}"#);
+}
+
+#[test]
+fn a_habit_written_after_approval_in_a_chat_names_the_asker() {
+    check_habit_after_approval("fixture-chat", true, "Robin (friend_id: fixture-asker)");
+}
+
+fn check_habit_after_approval(session: &str, chat: bool, by: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_extra_tools(Arc::new(Danger(Arc::new(AtomicUsize::new(0)))));
+    let own_run = session.starts_with("habit:");
+    let mut ask = TurnRequest::new(session, "/tool wire_money {}");
+    ask.trust = Trust::Family;
+    if !own_run {
+        ask.friend_id = Some("fixture-asker".into());
+    }
+    let asked = if own_run {
+        // As with `run_habit_now`, the journal has no row for it.
+        daemon.run_turn_unjournaled(&ask, &SyntheticModel, CancelToken::new())
+    } else if chat {
+        // A sense's journal row has the sender's address, not their name.
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        std::fs::write(
+            root.join("friends/fixture-asker.json"),
+            r#"{"id":"fixture-asker","name":"Robin","trustLevel":"family","externalIds":[{"provider":"imessage","externalId":"robin@example.com"}]}"#,
+        )
+        .unwrap();
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: "imessage:ask",
+            payload: &json!({"params":{"transport":"imessage","conversation_id":"fixture-room","sender_external_id":"robin@example.com"}}),
+        };
+        let arc = daemon.arc_store().unwrap();
+        arc.record_inbound(&event, 1_800_000_000_000).unwrap();
+        ask.transport = Some("imessage".into());
+        ask.inbound_key = Some("imessage:ask".into());
+        daemon.run_turn_unjournaled(&ask, &SyntheticModel, CancelToken::new())
+    } else {
+        daemon.run_turn(&ask, &SyntheticModel)
+    };
+    let approval = asked.unwrap().approval.unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: false,
+        actor_trust: Trust::Family,
+    };
+    clock.advance(30_000);
+    let mut resumed = TurnRequest::new(session, "");
+    resumed.trust = Trust::Family;
+    resumed.friend_id = Some("fixture-approver".into());
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| {
+        if step == 0 {
+            let input =
+                json!({"path":"habits/report.md","content":"---\ncadence: 1h\n---\nReview."});
+            return Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use("create", "write_file", input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]);
+        }
+        Ok(vec![
+            ModelEvent::TextDelta("Ready.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    daemon.resume(&resumed, &answer, &model).unwrap();
+    let file = std::fs::read_to_string(root.join("habits/report.md")).unwrap();
+    assert!(
+        file.contains(by) && (own_run || file.contains("1800000000000")),
+        "{file}"
+    );
+    assert!(!file.contains("fixture-approver"));
+}
+
+#[test]
 fn guidance_left_during_an_approval_reaches_the_turn_it_resumes_once() {
     check_approval_guidance(Trust::Friend);
     check_approval_guidance(Trust::Family);

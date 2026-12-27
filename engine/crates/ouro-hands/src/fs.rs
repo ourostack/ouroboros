@@ -79,6 +79,7 @@ pub struct Place {
     real: PathBuf,
     bundle: PathBuf,
     store: Option<Arc<ArcStore>>,
+    habit_origin: Option<ouro_arc::HabitOrigin>,
 }
 
 impl<P: Into<PathBuf>> From<P> for Place {
@@ -100,7 +101,64 @@ impl Place {
             root,
             bundle: bundle.into(),
             store,
+            habit_origin: None,
         }
+    }
+
+    pub fn with_habit_origin(mut self, origin: Option<ouro_arc::HabitOrigin>) -> Self {
+        self.habit_origin = origin;
+        self
+    }
+
+    /// Whether `path` is a habit's file, however its folder is spelled: most Macs ignore case, and
+    /// an editor's session gives the bundle's path as the person typed it.
+    pub(crate) fn is_habit(&self, path: &Path) -> bool {
+        if self.store.is_none() && self.habit_origin.is_none() {
+            return false;
+        }
+        let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
+            return false;
+        };
+        if ouro_arc::is_operational_habit_file(file) || path.is_symlink() {
+            return false;
+        }
+        let habits = self.bundle().join("habits");
+        let Some(dir) = path.parent().filter(|_| !habits.is_symlink()) else {
+            return false;
+        };
+        match (dir.canonicalize(), habits.canonicalize()) {
+            (Ok(dir), Ok(habits)) => dir == habits,
+            // The first habit's folder isn't there yet.
+            _ => {
+                let above = dir.parent().and_then(|p| p.canonicalize().ok());
+                // The new folder will be `habits` where the disk usually ignores case.
+                let named = dir.file_name().is_some_and(|name| {
+                    if cfg!(any(target_os = "macos", windows)) {
+                        name.eq_ignore_ascii_case("habits")
+                    } else {
+                        name == "habits"
+                    }
+                });
+                named && above == Some(self.bundle())
+            }
+        }
+    }
+
+    pub(crate) fn for_write(
+        &self,
+        path: &Path,
+        text: String,
+        previous: Option<&str>,
+    ) -> Result<String, String> {
+        if !self.is_habit(path) {
+            return Ok(text);
+        }
+        if previous.is_some_and(|p| ouro_arc::cuts_habit_header(p, &text)) {
+            return Err(
+                "this would leave the habit's header open; keep its closing `---` line".into(),
+            );
+        }
+        Ok(ouro_arc::with_habit_origin(&text, previous, self.habit_origin.as_ref()).into_owned())
     }
 
     /// The workspace's real path. Below Family it must still be the folder it was at the start.
@@ -699,8 +757,45 @@ impl FsTools {
         let path = reach(&self.place, str_arg(a, "path")?, ctx, Access::Write)?;
         let content = str_arg(a, "content")?;
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
+        let content = if self.place.is_habit(&path) && (!append || content.contains("---")) {
+            // Lossy, so a file that isn't UTF-8 can still be replaced with one that is.
+            let previous = match plain::read(&path, ctx.trust) {
+                Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("cannot read the original habit: {e}")),
+            };
+            let origin = self.place.habit_origin.as_ref();
+            if append && let Some(mut prefix) = previous {
+                // A later part may close the header. Only change the bytes being appended.
+                if !prefix.is_empty() && !prefix.ends_with('\n') && !content.starts_with('\n') {
+                    prefix.push('\n');
+                }
+                let combined = format!("{prefix}{content}");
+                match ouro_arc::with_habit_origin(&combined, Some(&prefix), origin) {
+                    Cow::Borrowed(_) => Cow::Borrowed(content),
+                    Cow::Owned(text) => Cow::Owned(
+                        text.strip_prefix(&prefix)
+                            .ok_or_else(|| {
+                                "write the full habit with write_file, leaving out habit_origin"
+                                    .to_string()
+                            })?
+                            .to_string(),
+                    ),
+                }
+            } else if previous
+                .as_deref()
+                .is_some_and(|p| ouro_arc::cuts_habit_header(p, content))
+            {
+                return Err("this would replace a habit with an unfinished header; send everything up to the closing `---` in this first part".into());
+            } else {
+                ouro_arc::with_habit_origin(content, previous.as_deref(), origin)
+            }
+        } else {
+            Cow::Borrowed(content)
+        };
+        let adjusted = matches!(content, Cow::Owned(_));
         let (bytes, shown) = (content.len(), rel(&self.place.root(ctx.trust)?, &path));
-        let said = if append {
+        let mut said = if append {
             let file = plain::open(&path, ctx.trust, How::Append);
             let mut last = *b"\n";
             file.and_then(|mut f| {
@@ -721,11 +816,15 @@ impl FsTools {
             plain::replace(&path, ctx.trust, content.as_bytes()).map_err(|e| e.to_string())?;
             match had {
                 0 => format!("wrote {bytes} bytes to {shown}"),
+                _ if adjusted => format!("replaced {had} bytes with {bytes} bytes in {shown}"),
                 had => format!(
                     "overwritten: the {had} bytes this file had are gone, and it now holds only the {bytes} you just sent. If you meant to add to it, write the lost part again, then send each next part with append_file. ({shown})"
                 ),
             }
         };
+        if adjusted {
+            said.push_str("; the harness manages habit_origin in the frontmatter");
+        }
         Ok(ask_if_every_agent(said, [path.as_path()]))
     }
 
@@ -779,6 +878,10 @@ impl FsTools {
                 } else {
                     text.replacen(wanted.as_ref(), &replacement, 1)
                 };
+                let updated = self.place.for_write(&path, updated, Some(&text))?;
+                if updated == text && wanted != replacement {
+                    return Err("the original habit attribution is kept; edit the habit's instructions or rhythm instead".into());
+                }
                 plain::replace(&path, ctx.trust, updated.as_bytes()).map_err(|e| e.to_string())?;
                 // Where each replacement now starts: earlier ones shift the later ones.
                 let shift =
@@ -859,7 +962,7 @@ impl ToolExecutor for FsTools {
             ),
             ToolDescriptor::new(
                 "write_file",
-                "Create or overwrite a UTF-8 text file, creating parent directories. Returns the bytes written and replaced. To add to a file, use append_file.",
+                "Create or overwrite a UTF-8 text file, creating parent directories. Returns the bytes written and replaced. To add to a file, use append_file. For a new habit, write habits/<id>.md under your agent bundle with --- frontmatter; the harness records who asked, not you.",
                 schema(
                     &["path", "content"],
                     json!({

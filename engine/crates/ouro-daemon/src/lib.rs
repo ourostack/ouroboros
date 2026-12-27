@@ -395,6 +395,9 @@ pub struct TurnRequest {
     /// Where `send_message` reaches this conversation mid-turn, rendered into `<turn_context>` as
     /// `reply_to:`.
     pub reply_to: Option<ReplyTo>,
+    /// For the habit's private evidence only. Never bind its requester as this turn's sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    habit_origin: Option<ouro_arc::HabitOrigin>,
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
@@ -427,6 +430,7 @@ impl TurnRequest {
             media: Vec::new(),
             group: None,
             reply_to: None,
+            habit_origin: None,
             clean_context: false,
             beside: None,
         }
@@ -661,6 +665,8 @@ fn said_in(send: &Value, receipt: &Value) -> String {
 }
 
 struct SharedState {
+    /// Where a turn's own file writers write; see [`heart::scheduler::writing_for`].
+    files: ouro_hands::Place,
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
     exporter: Arc<DebouncedSnapshotExporter>,
@@ -2847,6 +2853,11 @@ impl Daemon {
             },
             Arc::clone(&self.clock),
         ));
+        let files = ouro_hands::Place::new(
+            &self.workspace_root,
+            self.bundle().root(),
+            Some(Arc::clone(&arc)),
+        );
         let dirty_exporter = Arc::clone(&exporter);
         let on_write: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             dirty_exporter.mark_dirty();
@@ -2892,9 +2903,11 @@ impl Daemon {
             exporter: Arc::downgrade(&exporter),
             steering: Arc::clone(&self.steering),
             copies: Arc::clone(&self.copies),
+            files: self.custom_tools.is_none().then(|| files.clone()),
         });
         self.habit_runner_slot.set(runner);
         let shared = Arc::new(SharedState {
+            files,
             arc,
             jobs,
             exporter,
@@ -5698,6 +5711,9 @@ impl Daemon {
             lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
         }
         lines.push(format!("sense: {sense}"));
+        if let Some(line) = req.habit_evidence(&self.redactor) {
+            lines.push(line);
+        }
         if let Some((_, _, tips)) = MID_TURN_CHATS.iter().find(|(id, ..)| *id == sense)
             && !tips.is_empty()
         {
@@ -6054,6 +6070,11 @@ impl Daemon {
                    FROM inbound_journal WHERE idempotency_key = ?1";
         let asked = (req.inbound_key.as_deref()).and_then(|key| {
             let arc = self.arc_store().ok()?;
+            let key = if req.beside.is_some() {
+                key.strip_prefix("side:").unwrap_or(key)
+            } else {
+                key
+            };
             arc.find_payload(sql, &[ouro_arc::answers(key)]).ok()?
         });
         let times = asked.as_ref().and_then(Value::as_array).into_iter();
@@ -6102,7 +6123,9 @@ impl Daemon {
     fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
-        cfg.waiting = waiting(req, self.asked_at(req));
+        if req.reply_to.is_some() {
+            cfg.waiting = waiting(req, self.asked_at(req));
+        }
         cfg.rest_enabled = true;
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
             "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
@@ -6877,6 +6900,7 @@ impl Daemon {
         };
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none());
+        let mut cfg = self.conversation_turn_config(req, model_name);
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -6889,6 +6913,10 @@ impl Daemon {
                     rest.watch(beside_tools(
                         req,
                         self.tools_with_subagents(
+                            self.new_habit_origin(
+                                req,
+                                cfg.waiting.as_ref().map(|w| w.wait.since_ms),
+                            ),
                             shared,
                             &hooks,
                             self.subagent_turn_config(req, model_name, &evidence),
@@ -6899,7 +6927,6 @@ impl Daemon {
                 ])),
             )
         };
-        let mut cfg = self.conversation_turn_config(req, model_name);
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -7318,6 +7345,7 @@ impl Daemon {
 
     fn tools_with_subagents(
         &self,
+        origin: Option<ouro_arc::HabitOrigin>,
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
@@ -7327,6 +7355,7 @@ impl Daemon {
             return Arc::clone(&shared.base_tools);
         }
         let base = self.live_tools(shared);
+        let base = heart::scheduler::writing_for(origin, &shared.files, base);
         let Some(model) = child_model else {
             return base;
         };
@@ -7543,6 +7572,11 @@ impl Daemon {
                     .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
             });
         let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
+        let asked = history.get(opened).and_then(resume::turn_key);
+        let habit_origin = match self.resumed_habit_origin(&shared.arc, &req.session, asked) {
+            Ok(origin) => origin,
+            Err(err) => return early_err(err.into()),
+        };
         let original_key = history
             .get(opened)
             .and_then(resume::turn_key)
@@ -7587,6 +7621,7 @@ impl Daemon {
             Arc::new(CompositeTools::new(vec![
                 rest.clone(),
                 rest.watch(self.tools_with_subagents(
+                    habit_origin,
                     shared,
                     &hooks,
                     self.subagent_turn_config(req, &model_name, &evidence),

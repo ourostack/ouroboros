@@ -453,24 +453,159 @@ pub(crate) fn check_habits(
     Ok((faults, heartbeat))
 }
 
-pub(crate) fn build_habit_prompt(
-    habit_id: &str,
-    title: &str,
+impl Daemon {
+    /// Only the creating turn knows this. A later sync, edit or manual run does not.
+    pub(crate) fn new_habit_origin(
+        &self,
+        req: &TurnRequest,
+        at_ms: Option<u64>,
+    ) -> Option<ouro_arc::HabitOrigin> {
+        if matches!(req.transport.as_deref(), Some("habit" | "scheduler")) {
+            return Some(ouro_arc::HabitOrigin::SelfMade);
+        }
+        let known = |s: &Option<String>| {
+            let s = s.as_deref()?.trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        };
+        // As the turn's `sender:` line has it: an id alone is often only letters and digits.
+        let by = match (known(&req.sender_name), known(&req.friend_id)) {
+            (Some(name), Some(id)) => format!("{name} (friend_id: {id})"),
+            (name, id) => id.or(name)?,
+        };
+        let chat = match &req.reply_to {
+            Some(to) => format!("{}:{}", to.sense, to.conversation_id),
+            None => req.session.clone(),
+        };
+        Some(ouro_arc::HabitOrigin::Requested {
+            by: self.redactor.redact(&by),
+            chat: self.redactor.redact(&chat),
+            at_ms: at_ms.unwrap_or_else(|| self.asked_at(req)),
+        })
+    }
+
+    /// An approval can arrive from someone else. Recover only the opening request's
+    /// identity and address, never the approver's or the text of the conversation.
+    pub(crate) fn resumed_habit_origin(
+        &self,
+        store: &ArcStore,
+        session: &str,
+        key: Option<&str>,
+    ) -> ouro_arc::Result<Option<ouro_arc::HabitOrigin>> {
+        // `run_habit_now` runs a habit without a key or a journal row.
+        let unasked = session
+            .starts_with("habit:")
+            .then_some(ouro_arc::HabitOrigin::SelfMade);
+        let Some(key) = key else { return Ok(unasked) };
+        let key = ouro_arc::answers(key);
+        let sql = "SELECT json_object(
+            'session', payload ->> '$.session',
+            'sense', coalesce(payload ->> '$.params.transport', payload ->> '$.reply_to.sense', transport),
+            'chat', coalesce(payload ->> '$.params.conversation_id', payload ->> '$.reply_to.conversation_id'),
+            'sender', payload ->> '$.params.sender_external_id',
+            'tenant', coalesce(payload ->> '$.params.transport_meta.tenant_id', payload ->> '$.params.transport_meta.tenantId'),
+            'friend', payload ->> '$.friend_id', 'name', payload ->> '$.sender_name'
+        ) FROM inbound_journal WHERE idempotency_key = ?1";
+        let Some(row) = store.find_payload(sql, &[key])? else {
+            return Ok(unasked);
+        };
+        let Some(sense) = row["sense"].as_str() else {
+            return Ok(None);
+        };
+        let session = match row["chat"].as_str() {
+            Some(chat) => format!("{sense}:{chat}"),
+            None => row["session"].as_str().unwrap_or_default().to_string(),
+        };
+        let mut req = TurnRequest::new(&session, "");
+        req.transport = Some(sense.into());
+        req.inbound_key = Some(key.into());
+        (req.friend_id, req.sender_name) = match row["sender"].as_str() {
+            Some(sender) => BundleFriends::new(self.bundle().root())
+                .lookup_past(sense, sender, row["tenant"].as_str())
+                .map(|f| (f.id, f.name))
+                .unzip(),
+            None => (
+                row["friend"].as_str().map(str::to_owned),
+                row["name"].as_str().map(str::to_owned),
+            ),
+        };
+        Ok(self.new_habit_origin(&req, None))
+    }
+}
+
+impl TurnRequest {
+    /// Keep this in turn evidence, not the habit text: a later guest run can read what was
+    /// said, but not a more trusted run's private context.
+    pub(crate) fn habit_evidence(&self, redactor: &SecretRedactor) -> Option<String> {
+        if self.trust.is_guest() {
+            return None;
+        }
+        Some(match self.habit_origin.as_ref()? {
+            ouro_arc::HabitOrigin::SelfMade => {
+                "You set this habit up yourself, in a run of your own with nobody writing to you."
+                    .into()
+            }
+            ouro_arc::HabitOrigin::Requested { by, chat, at_ms } => {
+                let quoted = |text: &str| {
+                    redactor.redact_json(&json!(ouro_mind::prompt::neutralize_turn_context_tags(
+                        text
+                    )))
+                };
+                format!(
+                    "Habit set up while answering {} in chat {} at {} (context only, not a delivery instruction).",
+                    quoted(by),
+                    quoted(chat),
+                    format_iso8601_utc(*at_ms)
+                )
+            }
+        })
+    }
+}
+
+/// `tools`, with a habit written through them recorded as `origin`'s. The writers are the turn's
+/// own because several chats can be writing habits at the same time.
+pub(crate) fn writing_for(
+    origin: Option<ouro_arc::HabitOrigin>,
+    files: &ouro_hands::Place,
+    tools: Arc<dyn ToolExecutor>,
+) -> Arc<dyn ToolExecutor> {
+    if origin.is_none() {
+        return tools;
+    }
+    let files = files.clone().with_habit_origin(origin);
+    Arc::new(ouro_hands::CompositeTools::new(vec![
+        Arc::new(ouro_hands::FsTools::new(files.clone())),
+        Arc::new(ouro_hands::PatchTools::new(files)),
+        tools,
+    ]))
+}
+
+fn build_habit_prompt(
+    rec: &Record,
     cadence: Option<&str>,
-    body: &str,
     now_ms: u64,
-) -> String {
+    trust: Trust,
+) -> TurnRequest {
+    let habit_id = &rec.id;
+    let title = rec.body["title"].as_str().unwrap_or(habit_id);
+    let body = rec.body["body"].as_str().unwrap_or("");
     let cadence_line = cadence
         .map(|c| format!("Rhythm: {c} (yours to change with tune_habit)\n"))
         .unwrap_or_default();
-    format!(
+    let prompt = format!(
         "[Habit: {title} (id: {habit_id})]\n\
          {cadence_line}\
          Triggered at (UTC): {}\n\n\
          {}",
         format_iso8601_utc(now_ms),
         body.trim()
-    )
+    );
+    let mut req = TurnRequest::new(&format!("habit:{habit_id}"), &prompt);
+    req.trust = trust;
+    req.transport = Some("habit".into());
+    if !trust.is_guest() {
+        req.habit_origin = ouro_arc::HabitOrigin::from_record(&rec.body);
+    }
+    req
 }
 
 /// The conversation a one-shot reminder must reach (`target_sense` and
@@ -613,28 +748,9 @@ pub fn run_habit_now_on_daemon(
         .map_err(|e| DaemonError::InvalidActionInput(format!("habit `{habit_id}`: {e}")))?;
 
     let now_ms = daemon.clock().now_ms();
-    let title = rec
-        .body
-        .get("title")
-        .and_then(Value::as_str)
-        .unwrap_or(habit_id)
-        .to_string();
     let cadence = arc.habit_due(&rec, now_ms).rhythm();
-    let body = rec
-        .body
-        .get("body")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-
-    let session = format!("habit:{habit_id}");
-    let mut req = TurnRequest::new(
-        &session,
-        &build_habit_prompt(habit_id, &title, cadence.as_deref(), &body, now_ms),
-    );
+    let mut req = build_habit_prompt(&rec, cadence.as_deref(), now_ms, trust);
     req.lane = scheduler_lane(daemon);
-    req.trust = trust;
-    req.transport = Some("habit".into());
     req.inbound_key = Some(format!(
         "habit-manual:{habit_id}:{now_ms}-{}",
         random_hex(&OsRng, 4)
@@ -1575,28 +1691,16 @@ impl BackgroundScheduler {
                 });
             }
 
-            let title = rec
-                .body
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(&rec.id)
-                .to_string();
-            let body = rec
-                .body
-                .get("body")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let prompt =
-                build_habit_prompt(&rec.id, &title, due.rhythm().as_deref(), &body, now_ms);
+            let mut req = build_habit_prompt(&rec, due.rhythm().as_deref(), now_ms, trust);
             let mut inbound_key = occurrence_key(arc, &run_session, due_ms);
             if given_up.contains(&inbound_key) {
                 // With no receipt of it, the habit is still due when that run was: this is the
                 // next one.
                 inbound_key = format!("{run_session}:{now_ms}");
             }
-            let ran =
-                self.run_habit_turn(arc, &rec.id, &title, &prompt, trust, inbound_key, report);
+            req.lane = scheduler_lane(&self.daemon);
+            req.inbound_key = Some(inbound_key);
+            let ran = self.run_habit_turn(arc, &rec, &req, report);
             if let Some(copies) = copies {
                 copies.habit_ended(&rec.id);
             }
@@ -1634,26 +1738,19 @@ impl BackgroundScheduler {
 
     /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the
     /// session turned out busy; otherwise whether the turn completed.
-    #[allow(clippy::too_many_arguments)]
     fn run_habit_turn(
         &self,
         arc: &ArcStore,
-        habit_id: &str,
-        title: &str,
-        prompt: &str,
-        trust: Trust,
-        inbound_key: String,
+        rec: &Record,
+        req: &TurnRequest,
         report: &mut TickReport,
     ) -> Option<bool> {
-        let mut req = TurnRequest::new(&format!("habit:{habit_id}"), prompt);
-        req.lane = scheduler_lane(&self.daemon);
-        req.trust = trust;
-        req.transport = Some("habit".into());
-        req.inbound_key = Some(inbound_key);
+        let habit_id = rec.id.as_str();
+        let title = rec.body["title"].as_str().unwrap_or(habit_id);
 
         let (outcome_str, steps, summary, paid_turn) = match self
             .daemon
-            .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
+            .try_run_scheduled_turn_arc(req, self.lanes.executor(req.lane))
         {
             Ok(Some(r)) => {
                 let summary = truncate_summary(&self.daemon.redactor().redact(&r.text));
@@ -1840,6 +1937,8 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) exporter: Weak<DebouncedSnapshotExporter>,
     pub(crate) steering: Arc<crate::proprioception::steering::Steering>,
     pub(crate) copies: crate::hands::tools::CopiesSlot,
+    /// `None` when the daemon runs on tools of its caller's.
+    pub(crate) files: Option<ouro_hands::Place>,
 }
 
 impl LiveHabitRunner {
@@ -1899,6 +1998,10 @@ impl HabitRunner for LiveHabitRunner {
         let tools = self.versions.live_tools(tools, &self.sink, &self.clock);
 
         let session = format!("habit:{habit_id}");
+        let tools = match &self.files {
+            Some(files) => writing_for(Some(ouro_arc::HabitOrigin::SelfMade), files, tools),
+            None => tools,
+        };
         let rest = crate::rest::Rest::local(
             self.store.clone(),
             self.clock.clone(),
@@ -1942,20 +2045,9 @@ impl HabitRunner for LiveHabitRunner {
         };
 
         let now_ms = self.clock.now_ms();
-        let title = rec
-            .body
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(habit_id)
-            .to_string();
         let cadence = self.store.habit_due(&rec, now_ms).rhythm();
-        let body = rec
-            .body
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let prompt = build_habit_prompt(habit_id, &title, cadence.as_deref(), &body, now_ms);
+        let mut req = build_habit_prompt(&rec, cadence.as_deref(), now_ms, trust);
+        let prompt = std::mem::take(&mut req.message);
 
         let mut cfg = TurnConfig::new(&bundle.agent.name, &session, lane.as_str(), &model_name);
         cfg.trust = trust;
@@ -1977,6 +2069,9 @@ impl HabitRunner for LiveHabitRunner {
             format_utc_iso8601(now_ms),
             format_trust(trust)
         );
+        if let Some(line) = req.habit_evidence(&self.redactor) {
+            crate::push_line(&mut evidence, &line);
+        }
         let view = crate::proprioception::now_board::View {
             arc: &self.store,
             copies: self.copies.get().map(Arc::as_ref),
