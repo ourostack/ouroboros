@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { execFileSync } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
@@ -24,6 +24,8 @@ import {
 } from "../../heart/sync"
 import { readBundleSyncHealth } from "../../heart/sync-health"
 import { tryAcquireSyncLockSync, type SyncLockHandle } from "../../heart/sync-lock"
+import { claimPending, getPrivateRuntimePendingDir } from "../../mind/pending"
+import { checkBundleSyncHealth, readBundleSyncFailure, syncNoticeDir } from "../../heart/sync-health"
 
 // Real git throughout. The scenarios the M1c brief names live in
 // sync-integrate.test.ts; this file covers the edges: failure records, the
@@ -250,39 +252,87 @@ describe("commitLocalChanges", () => {
 })
 
 describe("postTurnPush", () => {
-  it("preserves the first refused push across a restart and clears it on success", async () => {
+  function fakePush() {
     const bundle = path.join(root, `${AGENT}.ouro`)
-    fs.mkdirSync(bundle)
+    fs.mkdirSync(path.join(bundle, ".git"), { recursive: true })
     const fakeGit = path.join(root, "git")
     fs.writeFileSync(fakeGit, `#!/bin/sh
 case "$*" in
   *" remote") echo origin ;;
+  *" rev-parse "*) test ! -f untracked ;;
+  *" ls-remote "*) if test ! -f empty; then echo 'Permission denied (publickey).' >&2; exit 1; fi ;;
   *" push "*) if test ! -f accepted; then echo 'Permission denied (publickey).' >&2; exit 1; fi ;;
 esac
 `, { mode: 0o755 })
     vi.doMock("../../heart/git-binary", () => ({ resolveGitBinary: () => fakeGit, gitRuntimeEnv: () => ({}) }))
+    onTestFinished(() => {
+      vi.useRealTimers()
+      vi.doUnmock("../../heart/git-binary")
+      vi.resetModules()
+    })
     const restartAndPush = async () => {
       vi.resetModules()
       const sync = await import("../../heart/sync")
       sync.__testHooks.syncSecretDir = path.join(root, "no-key-mount")
+      sync.setSyncOwnerNotifier((_agent, notice) => { notices.push(notice) })
       return sync.pushAsync(bundle, CONFIG, { release: vi.fn() })
     }
-    try {
-      const firstFailedAt = "2026-12-25T08:12:00.000Z"
-      vi.setSystemTime(Date.parse(firstFailedAt))
-      expect((await restartAndPush()).ok).toBe(false)
-      vi.setSystemTime(Date.parse("2026-12-25T17:09:00.000Z"))
-      expect((await restartAndPush()).ok).toBe(false)
-      expect(pending(bundle)).toMatchObject({ firstFailedAt, classification: "auth-failed", consecutiveFailures: 2 })
-      write(bundle, "accepted", "")
-      expect((await restartAndPush()).ok).toBe(true)
-      expect(pending(bundle)).toBeNull()
-      expect(notices).toEqual([])
-    } finally {
-      vi.useRealTimers()
-      vi.doUnmock("../../heart/git-binary")
-      vi.resetModules()
+    const read = () => {
+      const claim = claimPending(syncNoticeDir(getPrivateRuntimePendingDir(AGENT, bundle)))
+      claim.settle()
+      return claim.messages.map((message) => message.content)
     }
+    const check = () => checkBundleSyncHealth([{
+      agent: AGENT, enabled: true, gitInitialized: true, remoteUrl: "fake", failure: readBundleSyncFailure(bundle) ?? undefined,
+    }], root)
+    return { bundle, restartAndPush, check, read }
+  }
+
+  it("records a refused first-push preflight but not a deliberate approval hold", async () => {
+    const { bundle, restartAndPush, read } = fakePush()
+    write(bundle, "untracked", "")
+    write(bundle, "empty", "")
+    expect(await restartAndPush()).toMatchObject({ ok: false, firstPushHeld: true })
+    expect(pending(bundle)).toBeNull()
+    fs.renameSync(path.join(bundle, "empty"), path.join(bundle, "inaccessible"))
+    expect((await restartAndPush()).error).toContain("git ls-remote failed")
+    expect((await restartAndPush()).error).toContain("git ls-remote failed")
+    expect(pending(bundle)).toMatchObject({ classification: "auth-failed", consecutiveFailures: 2 })
+    expect(read()).toEqual([expect.stringContaining("SSH key")])
+    expect(notices.map((notice) => notice.noticeId)).toEqual(["sync-first-push-held:agent"])
+  })
+
+  it("preserves the first refused push across a restart and both edges between health checks", async () => {
+    const { bundle, restartAndPush, check, read } = fakePush()
+    const firstFailedAt = "2026-12-25T08:12:00.000Z"
+    vi.setSystemTime(Date.parse(firstFailedAt))
+    expect((await restartAndPush()).ok).toBe(false)
+    vi.setSystemTime(Date.parse("2026-12-25T17:09:00.000Z"))
+    expect((await restartAndPush()).ok).toBe(false)
+    expect(pending(bundle)).toMatchObject({ firstFailedAt, classification: "auth-failed", consecutiveFailures: 2 })
+    write(bundle, "accepted", "")
+    expect((await restartAndPush()).ok).toBe(true)
+    expect(pending(bundle)).toBeNull()
+    expect(check().status).toBe("ok")
+    expect(read()).toEqual([expect.stringMatching(/8 h 57 min.*SSH key/), expect.stringContaining("recovered")])
+    check()
+    expect(read()).toEqual([])
+    expect(notices).toEqual([])
+  })
+
+  it("counts only failed pushes, not earlier local commit failures, for the notice and its age", async () => {
+    const { bundle, restartAndPush, check, read } = fakePush()
+    const firstFailedAt = "2026-12-25T08:12:00.000Z"
+    write(bundle, "state/pending-sync.json", JSON.stringify({ error: "git commit failed: busy", failedAt: firstFailedAt }))
+    vi.setSystemTime(Date.parse("2026-12-25T17:09:00.000Z"))
+    await restartAndPush()
+    check()
+    expect(read()).toEqual([])
+    vi.setSystemTime(Date.parse("2026-12-25T17:11:00.000Z"))
+    await restartAndPush()
+    check()
+    expect(pending(bundle)).toMatchObject({ firstFailedAt, consecutiveFailures: 3 })
+    expect(read()).toEqual([expect.stringMatching(/2 min.*17:09:00.*SSH key/)])
   })
 
   it("records a commit failure, counting repeats from the first one", () => {

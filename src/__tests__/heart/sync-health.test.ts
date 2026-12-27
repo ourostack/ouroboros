@@ -2,7 +2,8 @@ import { describe, it, expect, onTestFinished, vi } from "vitest"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
-import { claimPending, getPrivateRuntimePendingDir } from "../../mind/pending"
+import { claimPending, getPrivateRuntimePendingDir, hasPendingMessages, queuePendingMessage } from "../../mind/pending"
+import { tryAcquireSyncLockSync } from "../../heart/sync-lock"
 import {
   checkBundleSyncHealth,
   describeSkippedFiles,
@@ -12,6 +13,8 @@ import {
   parseBundleSyncSkippedFiles,
   readBundleSyncHealth,
   summarizeSyncError,
+  syncNoticeDir,
+  type BundleSyncHealthRow,
 } from "../../heart/sync-health"
 
 function makeBundles(records: Record<string, { pending?: unknown; skipped?: unknown }>): string {
@@ -165,7 +168,8 @@ describe("checkBundleSyncHealth", () => {
       })
       const agentRoot = path.join(root, "agent.ouro")
       const state = path.join(agentRoot, "state")
-      const pending = getPrivateRuntimePendingDir("agent", agentRoot)
+      const pending = syncNoticeDir(getPrivateRuntimePendingDir("agent", agentRoot))
+      for (const agent of ["agent", "other"]) fs.mkdirSync(path.join(root, `${agent}.ouro`, ".git"))
       const row = { agent: "agent", enabled: true, gitInitialized: true, remoteUrl: "fake" }
       const failure = (error: string, age = 60_000, classification = "unknown") => ({
         error, classification, firstFailedAt: new Date(now - age).toISOString(),
@@ -176,64 +180,97 @@ describe("checkBundleSyncHealth", () => {
         claim.settle()
         return claim.messages.map((message) => message.content)
       }
-      return { root, state, pending, row, failure, read }
+      const check = (...rows: BundleSyncHealthRow[]) => {
+        for (const current of rows) {
+          if (current.failure) fs.writeFileSync(path.join(root, `${current.agent}.ouro`, "state", "pending-sync.json"), JSON.stringify(current.failure))
+        }
+        return checkBundleSyncHealth(rows, root)
+      }
+      return { root, state, pending, row, failure, read, check }
     }
 
     it("waits out a transient outage but flags a repeated key refusal, once, without quoting stderr", () => {
-      const { root, row, failure, read } = fixture()
+      const { root, state, row, failure, read, check } = fixture()
       const refused = failure(refusal, 10_000)
-      checkBundleSyncHealth([
+      check(
         { ...row, failure: { ...refused, consecutiveFailures: 1 } },
         { ...row, agent: "other", enabled: false, failure: refused },
-      ], root)
-      checkBundleSyncHealth([{ ...row, failure: failure("git push failed: Connection refused") }], root)
-      checkBundleSyncHealth([row], root)
+      )
+      check({ ...row, failure: failure("git push failed: Connection refused") })
+      fs.renameSync(path.join(state, "pending-sync.json"), path.join(state, "cleared"))
+      check(row)
       expect(read()).toEqual([])
-      checkBundleSyncHealth([{ ...row, failure: refused }], root)
+      check({ ...row, failure: refused })
       const notices = read()
       expect(notices).toEqual([expect.stringMatching(/less than a minute.*refused my SSH key/)])
       expect(notices[0]).not.toContain("do not quote")
-      checkBundleSyncHealth([{ ...row, failure: { ...refused, error: "git push timed out" } }], root)
+      check({ ...row, failure: { ...refused, error: "git push timed out" } })
       expect(read()).toEqual([])
       expect(fs.existsSync(path.join(root, "other.ouro", "state", "pending"))).toBe(false)
     })
 
     it("keeps a prolonged outage distinct from a new incident and never infers recovery from an unreadable record", () => {
-      const { root, state, row, failure, read } = fixture()
+      const { state, row, failure, read, check } = fixture()
       const network = failure("git push failed: Could not resolve host", 15 * 60_000)
-      checkBundleSyncHealth([{ ...row, failure: network }], root)
+      check({ ...row, failure: network })
       expect(read()).toEqual([expect.stringMatching(/15 min.*couldn't reach the remote/)])
       fs.writeFileSync(path.join(state, "pending-sync.json"), "{")
-      checkBundleSyncHealth([row], root)
-      checkBundleSyncHealth([{ ...row, failure: { ...network, firstFailedAt: "unknown" } }], root)
+      check(row)
+      check({ ...row, failure: { ...network, firstFailedAt: "unknown" } })
       fs.unlinkSync(path.join(state, "pending-sync.json"))
-      checkBundleSyncHealth([{ ...row, remoteUrl: undefined }], root)
+      check({ ...row, remoteUrl: undefined })
       expect(read()).toEqual([])
-      checkBundleSyncHealth([{ ...row, failure: failure(refusal) }], root)
+      check({ ...row, failure: failure(refusal) })
       expect(read()).toEqual([expect.stringContaining("recovered"), expect.stringContaining("SSH key")])
     })
 
     it.each([
       ["push_rejected", "non-fast-forward", "branch moved ahead"],
       ["auth-failed", "Authentication failed", "refused authentication"],
-      ["unknown", "remote: do not quote this", "bundle_check_sync_status"],
+      ["unknown", "remote: do not quote this", "ouro status"],
     ])("gives a safe reason for a persistent %s push while another agent's notice state is broken", (kind, reason, expected) => {
-      const { root, row, failure, read } = fixture()
+      const { root, row, failure, read, check } = fixture()
       fs.writeFileSync(path.join(root, "other.ouro", "state", "bundle-sync-notice.json"), "{}")
       const down = { ...row, failure: failure(`git push failed: ${reason}`, 60 * 60_000, kind) }
-      checkBundleSyncHealth([{ ...down, agent: "other" }, down], root)
+      check({ ...down, agent: "other" }, down)
       const notices = read()
       expect(notices).toEqual([expect.stringContaining(expected)])
       expect(notices[0]).not.toContain("do not quote")
     })
 
+    it("does not treat sync advisories as heartbeat or continuation work", () => {
+      const { root, row, failure, read, check } = fixture()
+      const dir = getPrivateRuntimePendingDir("agent", path.join(root, "agent.ouro"))
+      check({ ...row, failure: failure(refusal) })
+      expect(hasPendingMessages(dir)).toBe(false)
+      expect(read()).toEqual([expect.stringContaining("SSH key")])
+      queuePendingMessage(dir, { from: "other", content: "work", timestamp: now })
+      expect(hasPendingMessages(dir)).toBe(true)
+    })
+
+    it("skips an active writer and rechecks the record rather than publishing a stale discovery row", () => {
+      const { root, state, row, failure, read, check } = fixture()
+      const stale = { ...row, failure: failure(refusal) }
+      const lock = tryAcquireSyncLockSync(path.dirname(state))
+      if ("busy" in lock) throw new Error("unexpected sync lock")
+      try {
+        expect(check(stale).status).toBe("warn")
+        expect(read()).toEqual([])
+        fs.writeFileSync(path.join(state, "pending-sync.json"), JSON.stringify(failure("git commit failed")))
+      } finally {
+        lock.release()
+      }
+      checkBundleSyncHealth([stale], root)
+      expect(read()).toEqual([])
+    })
+
     it("resumes an interrupted publication and a crashed claim without repeating either edge after restart", async () => {
-      const { root, pending, row, failure, read } = fixture()
+      const { root, state, pending, row, failure, read, check } = fixture()
       const down = { ...row, failure: failure(refusal) }
       // Fail after staging but before the cursor can be committed.
       fs.mkdirSync(path.dirname(pending), { recursive: true })
       fs.writeFileSync(pending, "unavailable")
-      expect(checkBundleSyncHealth([down], root).status).toBe("warn")
+      expect(check(down).status).toBe("warn")
       fs.unlinkSync(pending)
       vi.resetModules()
       const restarted = await import("../../heart/sync-health")
@@ -245,6 +282,7 @@ describe("checkBundleSyncHealth", () => {
       // A directory in the queue prevents only the final rename, after the recovery cursor is durable.
       const blocked = path.join(pending, `${now + 1}-bundle-sync.json`)
       fs.mkdirSync(blocked)
+      fs.renameSync(path.join(state, "pending-sync.json"), path.join(state, "cleared"))
       restarted.checkBundleSyncHealth([row], root)
       fs.rmdirSync(blocked)
       vi.resetModules()

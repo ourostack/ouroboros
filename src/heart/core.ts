@@ -536,6 +536,8 @@ export interface RunAgentOptions {
   isReactionSignal?: boolean;
   /** Pending messages from other sessions/private runtime, rendered in system prompt. */
   pendingMessages?: BuildSystemOptions["pendingMessages"];
+  /** Acknowledge only advisories that reached a successful provider request, not a fallback prompt. */
+  onAdvisoriesDelivered?: () => void;
   /** Rendered start-of-turn packet for continuity-aware prompt. */
   startOfTurnPacket?: string;
   /** Skip pre-model kept-note judging for latency-critical live senses. */
@@ -2468,8 +2470,9 @@ async function runCountedTurn(
           emitNervesEvent({ level: "info", component: "engine", event: "engine.request_bytes_fitted", message: "fitted the request under the provider's size limit", meta: { provider: providerRuntime.id, model: providerRuntime.model, budget: byteBudget, bytes: fittedRequest.bytes, imagesDropped: fittedRequest.imagesDropped, messagesDropped: fittedRequest.messagesDropped, resultsShortened: fittedRequest.resultsShortened, scale: requestByteScale } })
         }
         try {
-          return await providerRuntime.streamTurn({
-            messages: joinAdjacentUserMessages(attemptMessages),
+          const requestMessages = joinAdjacentUserMessages(attemptMessages)
+          const result = await providerRuntime.streamTurn({
+            messages: requestMessages,
             activeTools,
             // A step narrowed to one tool (a step report, a forced repeat) sends no held-back doors either.
             ...(deferralPool.length > 0 && activeTools === candidateActiveTools ? { deferredTools: deferralPool } : {}),
@@ -2481,6 +2484,14 @@ async function runCountedTurn(
             eagerSettleStreaming: true,
             systemPrompt: structuredSystemPrompt,
           });
+          if (options?.onAdvisoriesDelivered && structuredSystemPrompt && !signal?.aborted) {
+            const system = requestMessages.find((message) => message.role === "system")?.content
+            const advisories = options.pendingMessages?.filter((message) => message.advisory)
+            if (typeof system === "string" && advisories?.length && advisories.every((message) => system.includes(message.content))) {
+              options.onAdvisoriesDelivered()
+            }
+          }
+          return result
         } catch (error) {
           turnCallbackBufferRef.current?.discard();
           turnCallbackBufferRef.current = null;

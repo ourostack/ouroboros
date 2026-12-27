@@ -51,7 +51,7 @@ import { detectBundleState } from "../heart/bundle-state"
 import { preTurnPull, postTurnPush } from "../heart/sync"
 import type { SyncConfig } from "../heart/config"
 import { readAgentHomeElsewhere } from "../heart/daemon/agent-discovery"
-import { describeSyncFailure, isBundlePushFailure, readBundleSyncFailure, refusedSyncKey } from "../heart/sync-health"
+import { describeSyncFailure, isBundlePushFailure, pushReason, readBundleSyncFailure, refusedSyncKey, syncNoticeDir } from "../heart/sync-health"
 import { getSyncConfig } from "../heart/config"
 import { describeCurrentSessionTiming, stampIngressTime, type SessionEvent } from "../heart/session-events"
 import { describeSessionActivityTiming, selectFreshestFriendFacingActivity } from "../heart/session-activity"
@@ -1157,11 +1157,12 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   // Step 3b: Pre-turn sync pull (opt-in) — MUST happen before any continuity state reads
   // so that obligations, episodes, cares, etc. reflect the latest remote state.
   let syncFailure: string | undefined
-  let pendingPush = false
+  let pendingPush: string | undefined
   let syncConfig: import("../heart/config").SyncConfig = { enabled: false, remote: "origin" }
   const liveLatencyMode = input.latencyMode === "live"
   let declinedForHome = false
   let pendingClaim: PendingClaim | undefined
+  let syncClaim: PendingClaim | undefined
   let heldNoticeClaim: PendingClaim | undefined
   let handedOffHeldNotices = false
   let turnActed = false
@@ -1181,7 +1182,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     if (fs.existsSync(path.join(agentRoot, "state", "pending-sync.json"))) {
       const failure = readBundleSyncFailure(agentRoot)
       if (failure && isBundlePushFailure(failure)) {
-        pendingPush = true
+        pendingPush = pushReason(failure)
         if (syncFailure && refusedSyncKey(syncFailure) && refusedSyncKey(failure.error)) syncFailure = undefined
       } else if (!syncFailure) {
         syncFailure = failure ? `bundle ${describeSyncFailure(failure)}` : "bundle sync failed earlier; state/pending-sync.json is unreadable"
@@ -1213,6 +1214,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     friendStore: input.friendStore,
   })
   // Propagate sync failure from pre-turn pull
+  if (input.channel === "cli" && !ctx.daemonRunning && !syncFailure) syncFailure = pendingPush
   ctx.syncFailure = syncFailure
   const { activeBridges, sessionActivity, pendingObligations, codingSessions, otherCodingSessions, backgroundOperations } = ctx
   const bridgeContext = formatBridgeContext(activeBridges) || undefined
@@ -1250,11 +1252,10 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     ? [renderHeldNoticeSummary(heldNoticeClaim.messages)]
     : []
   pendingClaim = input.claimPending?.(input.pendingDir)
-  // Relationship-scoped prompts omit pending messages. Leave private notices for a turn that can see them.
-  if (pendingClaim && input.channel === "inner" && input.runAgentOptions?.toolContext?.relationshipAuthorization) {
-    const claim = pendingClaim
-    const messages = claim.messages.filter((message) => message.disposition !== "sync_notice")
-    pendingClaim = { messages, settle: (only = messages) => claim.settle(only), release: (options) => claim.release(options) }
+  // Scoped prompts omit pending messages. Never claim or charge a retry for an advisory they cannot see.
+  if (input.channel === "inner" && !input.runAgentOptions?.toolContext?.relationshipAuthorization) {
+    const notices = syncNoticeDir(input.pendingDir)
+    if (fs.existsSync(notices)) syncClaim = input.claimPending?.(notices)
   }
   const sessionPending = pendingClaim ? pendingClaim.messages : input.drainPending(input.pendingDir)
   // A deferred return was saved for the friend's next message, whenever that comes, so a
@@ -1300,6 +1301,10 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   const backgroundPendingMessages = promotedPendingUserMessages.length > 0
     ? pending.filter((message) => message.from !== "ouro-cli")
     : pending
+  const promptMessages = [
+    ...backgroundPendingMessages.map(({ from, content }) => ({ from, content })),
+    ...(syncClaim?.messages ?? []).map(({ from, content }) => ({ from, content, advisory: true })),
+  ]
 
   // Assemble messages: session messages + pending + inbound user messages
   // NOTE: live world-state checkpoint and pending messages are rendered via buildSystem (system prompt sections)
@@ -1428,9 +1433,8 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     activeWorkFrame,
     delegationDecision,
     startOfTurnPacket: renderedStartOfTurnPacket,
-    pendingMessages: backgroundPendingMessages.length > 0 ? backgroundPendingMessages.map(({ from, content, disposition }) => ({
-      from, content, ...(disposition === "sync_notice" ? { advisory: true } : {}),
-    })) : undefined,
+    pendingMessages: promptMessages.length ? promptMessages : undefined,
+    ...(syncClaim?.messages.length ? { onAdvisoriesDelivered: () => syncClaim?.settle() } : {}),
     currentSessionKey: currentSession.key,
     currentObligation,
     mustResolveBeforeHandoff,
@@ -1828,6 +1832,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     // error fails the whole turn, whatever the batch holds, and must not use up every message in it.
     // After the first tool start the claim holds nothing, so this is a no-op.
     pendingClaim?.release({ failed: turnThrew })
+    syncClaim?.release()
     if (!(handedOffHeldNotices && !turnThrew)) heldNoticeClaim?.release()
     // Step 6b: Post-turn sync (opt-in). The commit is synchronous, so the
     // turn's edits are recorded before the reply goes out; the push runs on
