@@ -363,28 +363,33 @@ fn a_hand_off_the_turn_leaves_out_wakes_the_agent() {
     }
 }
 
-/// Alice's chat after its turn read a line, on a clock each look moves on by `minutes` until the
-/// line is settled. Returns what she got and what the agent was woken with.
-fn settled(chat: Chat, clock: &ManualClock, minutes: u64) -> (Vec<String>, Vec<LeftOut>) {
-    let host = &chat.rig.host;
-    let pending = || {
-        let line = chat.rig.store.turn_attempt("chat:chat-dm:relay:h7");
-        line.unwrap().unwrap().status != TurnStatus::Completed
-    };
+fn pending(chat: &Chat) -> bool {
+    let line = chat.rig.store.turn_attempt("chat:chat-dm:relay:h7");
+    line.unwrap().unwrap().status != TurnStatus::Completed
+}
+
+fn awaiting_retry(chat: &Chat) {
     chat.hold.release();
-    assert!(host.wait_idle(T));
+    assert!(chat.rig.host.wait_idle(T));
     assert!(
-        pending(),
+        pending(chat),
         "it was settled before anyone knew how that ended"
     );
     assert!(chat.runner.left_out.lock().unwrap().is_empty());
     *chat.rec.refusal.lock().unwrap() = None;
+}
+
+/// Alice's chat after its turn read a line, on a clock each look moves on by `minutes` until the
+/// line is settled. Returns what she got and what the agent was woken with.
+fn settled(chat: Chat, clock: &ManualClock, minutes: u64) -> (Vec<String>, Vec<LeftOut>) {
+    awaiting_retry(&chat);
+    let host = &chat.rig.host;
     wait_for("the line to be settled", || {
         clock.advance(minutes * 60_000);
         host.sweep_stuck_outbound();
         host.poll_outage_replays();
         assert!(host.wait_idle(T));
-        !pending()
+        !pending(&chat)
     });
     chat.client.shutdown();
     let woken = chat.runner.left_out.lock().unwrap().clone();
@@ -438,10 +443,53 @@ fn a_hand_off_stays_with_a_turn_that_is_tried_again() {
     }
 }
 
-/// The reply says it, and nobody knows yet whether that arrived. The host is still trying, and
-/// once it has, the person has the line.
+/// Both sweeps have read the failed attempt by the time they ask about another copy's answer.
+/// Let the host timer retry first, then return the manual sweep's answer mid-send.
+struct OverlappingSweeps {
+    timer: Hold,
+    manual: Hold,
+    answer: Say,
+}
+
+impl Copies for OverlappingSweeps {
+    fn given(&self, key: &str) -> Say {
+        assert_eq!(key, "chat:chat-dm:k2");
+        if std::thread::current().name() == Some("ouro-outage-replay") {
+            self.timer.arrive_and_wait();
+            Say::Act
+        } else {
+            self.manual.arrive_and_wait();
+            self.answer
+        }
+    }
+    fn alone(&self) -> bool {
+        true
+    }
+    fn done(&self, _: &str) -> bool {
+        false
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
 #[test]
 fn a_hand_off_in_a_reply_still_being_sent_waits_for_it() {
+    overlapping_sweeps(Say::Act, 0);
+}
+
+#[test]
+fn a_stale_sweep_cannot_retire_the_retry_of_a_reply_carrying_a_hand_off() {
+    overlapping_sweeps(Say::Done, 0);
+    // The manual sweep sees the original attempt past its resend window.
+    overlapping_sweeps(Say::Act, 10);
+}
+
+fn overlapping_sweeps(answer: Say, minutes_later: u64) {
+    const KEY: &str = "out:chat:chat-dm:k2:1";
     let reply = format!("It works. {LINK}");
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
     let then: Then = Box::new(move |_, _| TurnReply::Text(format!("It works. {LINK}")));
@@ -449,10 +497,69 @@ fn a_hand_off_in_a_reply_still_being_sent_waits_for_it() {
     let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
     *chat.rec.refusal.lock().unwrap() = Some(lost);
     assert_eq!(relay(&chat.rig, LINK, "h7"), Relayed::Handed);
-    let (got, woken) = settled(chat, &clock, 1);
+    awaiting_retry(&chat);
+    let store = &chat.rig.store;
+    let send = || store.get_side_effect(KEY).unwrap().unwrap();
+    let original = send();
+    assert_eq!(original.attempts, 1);
+    assert!(original.receipt.is_none());
+
+    let sweeps = Arc::new(OverlappingSweeps {
+        timer: Hold::default(),
+        manual: Hold::default(),
+        answer,
+    });
+    chat.rig.host.set_copies(sweeps.clone());
+    let receipt = Arc::new(Hold::default());
+    let held = receipt.clone();
+    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.arrive_and_wait()));
+    clock.advance(60_000);
+    sweeps.timer.wait_arrived();
+    clock.advance(minutes_later * 60_000);
+    let host = chat.rig.host.clone();
+    let manual = std::thread::spawn(move || host.sweep_stuck_outbound());
+    sweeps.manual.wait_arrived();
+    sweeps.timer.release();
+    receipt.wait_arrived();
+    sweeps.manual.release();
+    // The sense reads one request at a time. A third request would wait behind this receipt.
+    wait_for("the stale sweep to finish or send again", || {
+        manual.is_finished() || send().attempts > 2
+    });
+    let in_flight = send();
+    receipt.release();
+    let swept = manual.join().unwrap();
+    wait_for("the hand-off to settle", || !pending(&chat));
+    assert!(chat.rig.host.wait_idle(T));
+    assert!(!chat.client.counters().contains_key("reconnects"));
+    chat.client.shutdown();
+    let got = chat.rec.texts().split_off(1);
     // The one that was lost, and the same send tried again.
     assert_eq!(got, [&reply[..], &reply[..]]);
+    assert!(
+        chat.rec.outbound.lock().unwrap()[1..]
+            .iter()
+            .all(|p| p.idempotency_key == KEY)
+    );
+    assert_eq!(in_flight.attempts, 2);
+    assert_eq!(in_flight.status, SideEffectStatus::Attempted);
+    assert!(in_flight.receipt.is_none());
+    assert_eq!(swept, 0);
+    let settled = send();
+    assert_eq!(settled.attempts, 2);
+    assert_eq!(settled.status, SideEffectStatus::Receipt);
+    assert_eq!(settled.receipt.unwrap()["external_message_id"], "ext-1");
+    let events = store
+        .flight_events(&ouro_arc::day_from_ms(clock.now_ms()))
+        .unwrap();
+    let receipts = events
+        .iter()
+        .filter(|e| e["event"] == "side_effect.receipt" && e["idempotency_key"] == KEY);
+    assert_eq!(receipts.count(), 1);
+    assert!(store.get_side_effect("h7").unwrap().is_none());
+    let woken = chat.runner.left_out.lock().unwrap();
     assert!(woken.is_empty(), "{woken:?}");
+    assert!(chat.rig.host.take_alerts().is_empty());
 }
 
 /// The reply that says it is given up, at once or when it is too old to try again, and nobody
