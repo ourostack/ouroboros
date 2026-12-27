@@ -353,7 +353,7 @@ const COMMANDS: &[Command] = &[
                 "Seconds the daemon has to answer each look, 1 to 120 (default: 30)",
             ),
         ],
-        refusals: &["bundle_unreadable", "restart_failed"],
+        refusals: &["bundle_unreadable", "restart_failed", "unsupported_target"],
         example: "ouro-v2 mind --agent me --json",
     },
     Command {

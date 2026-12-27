@@ -234,6 +234,15 @@ fn bring_back(
 
 /// `ouro-v2 mind --bundle <b>`. The job's log gets a line only when there is something to say.
 pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
+    // It finds a daemon's process with `ps` and stops it with `kill`.
+    if !cfg!(unix) {
+        let what = format!("`{TOOL_NAME} mind` works only on macOS and Linux; nothing was checked");
+        let fix = format!(
+            "`{TOOL_NAME} status --bundle {}` says whether the daemon answers",
+            bundle.display()
+        );
+        return reply(failure("mind", "unsupported_target", what, fix), String::new());
+    }
     let here = Here {
         bundle,
         exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from(TOOL_NAME)),
@@ -551,7 +560,7 @@ pub(crate) fn keep(
     Ok(Some(format!("{said} ({timer})")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
