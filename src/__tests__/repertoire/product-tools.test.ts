@@ -63,6 +63,27 @@ describe("a product's tools", () => {
     expect(() => select("inner")).toThrow(ToolSelectionError)
   })
 
+  it("may describe a core tool in the product's own words, in its place on an ordinary turn and on a relationship's, where it runs", async () => {
+    const relationships = { owner: "boss", household: "guest", event: "alarm", agentPeer: "colleague" }
+    const words = "Reads what this house shares."
+    const describe = (input: ProductToolSelectionInput) => {
+      const core = input.core.find((definition) => definition.tool.function.name === "read_file")!
+      return [{ ...core, tool: { ...core.tool, function: { ...core.tool.function, description: words } } }]
+    }
+    const load = (tools: NonNullable<OuroProduct["tools"]>) => loadProduct(PATH, () => ({ product: { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], relationships, tools } }))
+    const readFile = (selection: ReturnType<typeof select>) => selection.ordinary.filter((definition) => definition.tool.function.name === "read_file").map((definition) => definition.tool.function.description)
+    load({ definitions: [] })
+    const plain = names(select("inner"))
+    load({ definitions: [], relationshipScoped: true, select: describe })
+    expect(readFile(select("inner"))).toEqual([words])
+    expect(names(select("inner"))).toEqual(plain)
+    const ctx = { signin: async () => undefined, agentName: "helper", agentRoot: "/bundles/helper.ouro",
+      relationshipAuthorization: { profileId: "boss", authorizedContextScopes: [], advertisedToolNames: ["read_file"], authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "r", profileVersion: 1 })) } } as unknown as ToolContext
+    ctx.toolSelection = select("telegram", ctx)
+    expect(readFile(ctx.toolSelection)).toEqual([words])
+    expect(await executeTool("read_file", { path: "/bundles/helper.ouro/not-there" }, ctx)).not.toMatchObject({ kind: "rejected_before_handler" })
+  })
+
   it("scope the agent's remote and relationship turns to a relationship when the product says so", () => {
     useProduct({ definitions: [] })
     expect(select("telegram").ordinary.length).toBeGreaterThan(0)

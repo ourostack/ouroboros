@@ -171,7 +171,7 @@ export function selectToolsForChannel(
     core: native, mcp,
   })
   for (const definition of added) {
-    const own = productDefinitions.find((candidate) => candidate.tool.function.name === definition.tool.function.name)
+    const own = [...native, ...productDefinitions].find((candidate) => candidate.tool.function.name === definition.tool.function.name)
     if (!native.includes(definition) && !mcp.includes(definition) && own?.handler !== definition.handler) {
       emitNervesEvent({
         level: "error", component: "tools", event: "tool.product_selection_rejected",
@@ -181,8 +181,12 @@ export function selectToolsForChannel(
     }
   }
   // A product adds to a turn's menu but never widens one core scoped to nothing: a scoped turn without a known profile gets none.
-  // It may name a core tool the turn already has, which stays listed once.
-  if (!scoped || knownProfile) ordinary.push(...added.filter((definition) => !ordinary.includes(definition)))
+  // It may name a core tool the turn already has, which stays listed once, and its copy of one takes that tool's place.
+  if (!scoped || knownProfile) {
+    const copies = new Map(added.filter((definition) => !native.includes(definition)).map((definition) => [definition.tool.function.name, definition]))
+    ordinary = ordinary.map((definition) => (native.includes(definition) && copies.get(definition.tool.function.name)) || definition)
+    ordinary.push(...added.filter((definition) => !ordinary.includes(definition)))
+  }
   const inner = capabilities?.channel === "inner"
   const habit = context?.habitSession
   if (inner) {
