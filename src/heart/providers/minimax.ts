@@ -19,6 +19,7 @@ export function classifyMinimaxError(error: Error): ProviderErrorClassification 
   if (SPENT_BALANCE.test(error.message)) return "usage-limit"
   return classifyHttpError(error)
 }
+import { MINIMAX_CALL_MARKS } from "../printed-tool-calls";
 import { streamChatCompletion } from "../streaming";
 import { getModelCapabilities } from "../model-capabilities";
 
@@ -61,13 +62,15 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
       };
       if (this.model) params.model = this.model;
       if (request.traceId) params.metadata = { trace_id: request.traceId };
-      if (request.toolChoiceRequired) params.tool_choice = "required";
+      // Asked for a call with no tools to call, MiniMax writes one out as text.
+      if (request.toolChoiceRequired && request.activeTools.length > 0) params.tool_choice = "required";
       return streamChatCompletion(
         this.client as OpenAI,
         params,
         request.callbacks,
         request.signal,
         request.eagerSettleStreaming,
+        MINIMAX_CALL_MARKS,
       );
     },
     /* v8 ignore start -- ping: tested via provider-ping.test.ts @preserve */
