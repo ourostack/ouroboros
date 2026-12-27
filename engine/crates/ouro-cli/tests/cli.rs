@@ -1869,8 +1869,22 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
             .unwrap()
             .success()
     );
+    // The minder remembers when it last looked; moving that back is a minute going by.
+    let a_minute_later = || {
+        let path = root.join("state/minder.json");
+        let mut state: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        state["looked_ms"] = (state["looked_ms"].as_u64().unwrap() - 60_000).into();
+        std::fs::write(&path, state.to_string()).unwrap();
+    };
     assert!(mind().contains("frozen at look 1 of 3"));
+    for _ in 0..3 {
+        let said = mind();
+        assert!(said.contains("not counted"), "{said}");
+    }
+    a_minute_later();
     assert!(mind().contains("frozen at look 2 of 3"));
+    a_minute_later();
     let third = mind();
     assert!(third.contains("a new daemon answers"), "{third}");
     let back = ouro_daemon::read_descriptor(&root).unwrap();
