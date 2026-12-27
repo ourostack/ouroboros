@@ -166,11 +166,16 @@ impl ShellTools {
             let cap = self.spec.limits.timeout_ms.max(MAX_SHELL_TIMEOUT_MS);
             spec = spec.timeout_ms(ms.clamp(1, cap));
         }
+        let background = || {
+            // Not knowing it is no reason to refuse the job.
+            let source = self.jobs.store().tool_source(ctx, self.clock.now_ms());
+            let source = source.unwrap_or_default();
+            self.jobs
+                .start(&spec, command, &cwd, &ctx.session_id, source)
+                .map_err(|e| e.to_string())
+        };
         if let Some(monitor) = monitor {
-            let id = self
-                .jobs
-                .start(&spec, command, &cwd, &ctx.session_id)
-                .map_err(|e| e.to_string())?;
+            let id = background()?;
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
             return match monitor.register(self.jobs.store(), ctx, now_ms, &id, command, &cwd) {
@@ -190,10 +195,7 @@ impl ShellTools {
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            let id = self
-                .jobs
-                .start(&spec, command, &cwd, &ctx.session_id)
-                .map_err(|e| e.to_string())?;
+            let id = background()?;
             return Ok(ToolOutcome::ok(
                 json!({
                     "job_id": id,
