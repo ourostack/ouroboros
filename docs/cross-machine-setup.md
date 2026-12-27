@@ -79,7 +79,7 @@ ouro clone <bundle-git-remote>
 
 ## Which machine runs the agent
 
-This section is for agents on v1. An agent on ouro-v2 has no home or roster: each copy runs where it is started and the copies share the work ([One agent on several machines](../engine/README.md#one-agent-on-several-machines-ouro-v2)). For such an agent, `ouro move` and `ouro presence join`, `handoff`, `status` and `failover` (and `ouro-v2`, asked the same) change nothing and name the `ouro doctor` line that lists its copies and how each is.
+This section is for agents on v1. An agent on ouro-v2 has no home or roster: each copy runs where it is started and the copies share the work ([One agent on several machines](../engine/README.md#one-agent-on-several-machines-ouro-v2)). For such an agent, `ouro move` and `ouro presence join`, `handoff`, `status` and `failover` change nothing and name the `ouro doctor` line that lists its copies and how each is; `ouro-v2`, asked the same, names the `ouro-v2 doctor` line.
 
 Each agent runs on exactly one machine, its home. The home is recorded as `home` in the bundle's synced `agent.json` and names a machine by its stable id from `~/.ouro-cli/machine.json`. The daemon starts only agents whose home is this machine, so once an agent has a home, cloning its bundle onto another machine does not make it run there.
 
