@@ -1,0 +1,1 @@
+`ouro vault item status` now shows how to pipe a value saved with `ouro vault item set` into another command. `ouro vault item get` passes one secret field without adding a newline and refuses to display it at a terminal.

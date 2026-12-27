@@ -344,6 +344,7 @@ export function usage(): string {
     "  ouro vault provider-credential [--agent <name>] [--save-from <file>]",
     "  ouro vault a2a-key [--agent <name>] (--did <did> | --save-from <file>)",
     "  ouro vault item set [--agent <name>] --item <path> --secret-field <name> [--secret-stdin] [--public-field <key=value>] [--note <text>]",
+    "  ouro vault item get --agent <name> --item <path> [--secret-field <name>]",
     "  ouro vault item status [--agent <name>] --item <path>",
     "  ouro vault item list [--agent <name>] [--prefix <path-prefix>]",
     "  ouro vault ops porkbun set [--agent <name>] --account <account>",
@@ -1259,8 +1260,23 @@ function parseVaultSharedLoginCommand(args: string[]): OuroCliCommand {
 
 function parseVaultItemCommand(args: string[]): OuroCliCommand {
   const action = args[0]
+  if (action === "get") {
+    const usage = "Usage: ouro vault item get --agent <name> --item <path> [--secret-field <name>] | your-command"
+    const flags = new Map<string, string>()
+    for (let i = 1; i < args.length; i += 2) {
+      const flag = args[i]!
+      const value = args[i + 1]?.trim()
+      if (!["--agent", "--item", "--secret-field"].includes(flag) || flags.has(flag) || !value || value.startsWith("--")) throw new Error(usage)
+      flags.set(flag, value)
+    }
+    const agent = flags.get("--agent")
+    if (!agent || !/^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(agent) || !flags.has("--item")) throw new Error(usage)
+    const item = normalizeVaultItemName(flags.get("--item"))
+    const field = flags.get("--secret-field")
+    return { kind: "vault.item.get", agent, item, ...(field ? { secretField: normalizeVaultItemFieldName(field) } : {}) }
+  }
   if (action !== "set" && action !== "status" && action !== "list") {
-    throw new Error("Usage: ouro vault item set|status|list [--agent <name>] --item <path>")
+    throw new Error("Usage: ouro vault item set|status|list|get [--agent <name>] --item <path>")
   }
 
   const secretStdin = args.includes("--secret-stdin")

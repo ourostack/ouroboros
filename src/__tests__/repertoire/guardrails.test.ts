@@ -203,6 +203,28 @@ describe("guardInvocation — structural guardrails", () => {
     expect(guardInvocation("shell", { command }, { readPaths: new Set() })).toEqual({ allowed: true })
   })
 
+  it("allows an ordinary vault item only through the owning family's explicit pipeline, not shell capture", async () => {
+    const { guardInvocation } = await import("../../repertoire/guardrails")
+    const get = "ouro vault item get --agent fixture --item examples/sample"
+    const shell = (command: string, trustLevel?: "family" | "friend") =>
+      guardInvocation("shell", { command }, { agentRoot: "/test/fixture.ouro", trustLevel }).allowed
+    expect(shell(`${get} | shasum`, "family")).toBe(true)
+    expect(shell(`${get.replace("examples/sample", "'examples/a|b'")} | shasum`, "family")).toBe(true)
+    expect(shell(get, "family")).toBe(false)
+    expect(shell(`${get} | shasum | head`, "family")).toBe(false)
+    expect(shell(`${get} | `, "family")).toBe(false)
+    expect(shell(`${get} | ${get}`, "family")).toBe(false)
+    expect(shell(`${get} | $recipient`, "family")).toBe(false)
+    expect(shell("ouro vault item get --help", "friend")).toBe(true)
+    expect(shell("ouro help vault item get", "friend")).toBe(true)
+    expect(shell(`${get} | shasum`, "friend")).toBe(false)
+    expect(shell(`${get} | shasum`)).toBe(false)
+    expect(shell(`${get.replace("fixture", "different")} | shasum`, "family")).toBe(false)
+    expect(shell(`sh -c '${get}'`, "family")).toBe(false)
+    expect(shell(`${get.replace("item get", "'item' 'get'")} | shasum`, "friend")).toBe(false)
+    expect(shell("ouro vault item status --agent fixture --item examples/sample", "friend")).toBe(true)
+  })
+
   it("keeps the owner's terminals to family trust", async () => {
     const { guardInvocation } = await import("../../repertoire/guardrails")
     for (const tool of ["shepherd_overview", "shepherd_read", "shepherd_signal", "shepherd_send"]) {
