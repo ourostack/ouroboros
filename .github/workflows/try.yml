@@ -5,7 +5,7 @@ permissions:
 env:
   TAG: v2-2.0.10
   CLI: latest
-  SHA: 053fff9c582dc4c3396a4fe71a29aaf0e9b8cefe
+  SHA: c8fbff5ef67a7cdddc2d156a3ff135cb88473294
 jobs:
   build:
     runs-on: ubuntu-24.04

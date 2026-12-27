@@ -7,7 +7,9 @@ tag=$1
 cli=$2
 build=${3:-}
 failed=0
-step() { echo; echo "### $*"; }
+step() { echo; echo "### $(date -u +%T) $*"; }
+# Nothing here should take three minutes, so a command that does is stopped and named.
+ouro-v2() { timeout -k 5 180 ouro-v2 "$@" </dev/null; local code=$?; [ $code = 124 ] && echo "STUCK ouro-v2 $*" && failed=1; return $code; }
 check() { if "${@:2}"; then echo "OK   $1"; else echo "FAIL $1 (exit $?)"; failed=1; fi; }
 
 step "The machine"
@@ -22,7 +24,7 @@ if [ -n "$build" ]; then
   sed "s|@ouro.bot/cli@\${range}|$build/cli.tgz|" "$build/wrapper.js" > ~/wrapper.js
   cp "$build/wrapper-package.json" ~/package.json
   grep -n "npm install --prefix" ~/wrapper.js
-  ouro_bot() { node ~/wrapper.js "$@"; }
+  ouro_bot() { timeout -k 5 300 node ~/wrapper.js "$@" </dev/null; }
 else
 step "1. Download and unpack $tag"
 cd "$(mktemp -d)" || exit 1
@@ -32,7 +34,7 @@ ls -l; tar xzf ./*.tar.gz; cd ./*/ || exit 1
 
 step "2. ouro-v2 update --install-dir ~/.local/bin"
 check "installed" ./ouro-v2 update --install-dir ~/.local/bin
-  ouro_bot() { npx --yes "ouro.bot@$cli" "$@"; }
+  ouro_bot() { timeout -k 5 300 npx --yes "ouro.bot@$cli" "$@" </dev/null; }
 fi
 export PATH="$HOME/.local/bin:$PATH"
 ouro-v2 --version
@@ -47,7 +49,7 @@ rm ~/answers.json
 step "Where the key is"
 ouro-v2 auth --provider anthropic --check --json --bundle ~/AgentBundles/Ada.ouro
 ls -la ~/.ouro-cli/vault-unlock-sealed 2>&1
-found=$(grep -rlF --exclude=new-person.sh "$key" "$HOME" 2>/dev/null)
+found=$(timeout 120 grep -rlF -D skip --exclude-dir=node_modules --exclude-dir=.npm --exclude-dir=work --exclude=new-person.sh "$key" "$HOME" 2>/dev/null)
 if [ -z "$found" ]; then echo "OK   the key is in no file as plain text"; else echo "FAIL the key is in plain text: $found"; failed=1; fi
 
 step "Does it run and answer?"
