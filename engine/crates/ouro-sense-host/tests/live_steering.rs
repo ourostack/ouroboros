@@ -1498,7 +1498,10 @@ fn a_quick_correction_is_part_of_the_message_it_corrects() {
 /// The turn's `send_message` address names a thread only when all it opens with was written there.
 #[test]
 fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
-    let runner = Scripted::new(|req, _| {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let a = asked.clone();
+    let runner = Scripted::new(move |req, _| {
+        a.lock().unwrap().push(req.text.clone());
         let to = req.reply_to.as_ref().unwrap();
         TurnReply::Text(to.in_reply_to.clone().unwrap_or("main chat".into()))
     });
@@ -1524,6 +1527,16 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
         assert!(rig.host.wait_idle(T));
     }
     assert_eq!(rec.texts(), turns.map(|(_, to)| to));
+    // Each message is headed once, and where two were written apart, each says its own address.
+    for ((burst, _), asked) in turns.iter().zip(asked.lock().unwrap().iter()) {
+        let apart = burst.iter().any(|(_, thread)| *thread != burst[0].1);
+        for (id, thread) in burst.iter().filter(|(_, thread)| thread.is_some()) {
+            let heading = format!("[message {id}, replying to message {}", thread.unwrap());
+            assert_eq!(asked.matches(&heading).count(), 1, "{asked}");
+            let to = asked.contains(&format!("\"in_reply_to\":\"{id}\""));
+            assert_eq!(to, apart, "{asked}");
+        }
+    }
 
     // One another machine brought isn't here to answer, so the answer goes under what it answers.
     for (key, thread) in [("m9", Some("a1")), ("m10", None)] {

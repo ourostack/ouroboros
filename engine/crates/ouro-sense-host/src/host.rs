@@ -2813,8 +2813,9 @@ impl Host {
             return true;
         }
         // After control and approval matching, so an inline `/pause` or `1` still works.
+        // One a burst gave it already may go on to say its address.
         if let Some(heading) = self.heading(p, false)
-            && !text.contains(&heading)
+            && !text.contains(heading.strip_suffix(']').unwrap_or(&heading))
         {
             text = if text.is_empty() {
                 heading
