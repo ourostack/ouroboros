@@ -71,7 +71,7 @@ impl Host {
                 std::thread::spawn(move || {
                     let key = job.key.clone();
                     let mime = job.params.attachments.first().map(|a| a.mime.clone());
-                    if host.wait_to_open(&mime.unwrap_or_default()) {
+                    if host.wait_to_open(Some(&mime.unwrap_or_default())) {
                         host.read_files(&job);
                         host.enqueue(job);
                     }

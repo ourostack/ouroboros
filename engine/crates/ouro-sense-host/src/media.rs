@@ -45,6 +45,8 @@ pub struct MediaPolicy {
     /// Finds what makes pictures of videos and of images a vision model can't take, or says why
     /// not. Asked for each file, so an ffmpeg installed since the start is found.
     pub ffmpeg: fn() -> Result<Ffmpeg, String>,
+    /// An older pair can still open videos while the photo decoder downloads.
+    pub basic_ffmpeg: Option<fn() -> Result<Ffmpeg, String>>,
     /// Gets a missing ffmpeg; none where there is none to get.
     pub get_ffmpeg: Option<fn() -> Result<(), String>>,
 }
@@ -59,9 +61,24 @@ impl MediaPolicy {
             transcriber: None,
             set_up_retry: Duration::from_secs(60),
             ffmpeg: || Err("ffmpeg is not set up".into()),
+            basic_ffmpeg: None,
             get_ffmpeg: None,
         }
     }
+
+    pub(crate) fn decoder(&self, mime: &str) -> Result<Ffmpeg, String> {
+        if !needs_photo_decoder(mime)
+            && let Some(basic) = self.basic_ffmpeg
+            && let Ok(installed) = basic()
+        {
+            return Ok(installed);
+        }
+        (self.ffmpeg)()
+    }
+}
+
+pub(crate) fn needs_photo_decoder(mime: &str) -> bool {
+    matches!(mime, "image/heic" | "image/heif" | "image/avif")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

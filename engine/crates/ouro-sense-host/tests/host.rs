@@ -2109,6 +2109,93 @@ fn ffmpeg_is_looked_for_when_a_file_comes_not_only_at_the_start() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
+    use ouro_sense_host::preview::Ffmpeg;
+    static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PROGRAM: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s = seen.clone();
+    let runner = FnRunner::new(move |req, _| {
+        let pictures: Vec<_> = req.media.iter().map(|m| m.mime.clone()).collect();
+        s.lock().unwrap().push((req.text.clone(), pictures));
+        TurnReply::Text("ok".into())
+    });
+    let rig = rig_with(runner, |cfg| {
+        cfg.media.set_up_retry = Duration::from_millis(20);
+        cfg.media.get_ffmpeg = Some(|| Err("no network".into()));
+        cfg.media.basic_ffmpeg = Some(|| {
+            Ok(Ffmpeg {
+                ffmpeg: "/old/ffmpeg".into(),
+                ffprobe: "/old/ffprobe".into(),
+                timeout: T,
+            })
+        });
+        cfg.media.ffmpeg = || {
+            if !READY.load(Ordering::SeqCst) {
+                return Err("ffmpeg 6.1 is too old".into());
+            }
+            let program = PROGRAM.get().unwrap();
+            Ok(Ffmpeg {
+                ffmpeg: program.clone(),
+                ffprobe: program.clone(),
+                timeout: T,
+            })
+        };
+    });
+    let (client, _rec) = connected(&rig, text_caps());
+    let mut p = dm("pictures", "look");
+    for (name, mime, bytes) in [
+        ("phone", "image/heic", &b"\0\0\0\x18ftypheic\0\0\0\0"[..]),
+        ("small", "image/png", &b"\x89PNG\r\n\x1a\n"[..]),
+        (
+            "video",
+            "video/quicktime",
+            &b"\0\0\0\x18ftypqt  \0\0\0\0"[..],
+        ),
+    ] {
+        let path = rig.dir.path().join("staging").join(name);
+        std::fs::write(&path, bytes).unwrap();
+        p.attachments.push(AttachmentRef {
+            handle: format!("attachment:chat-dm:{name}"),
+            mime: mime.into(),
+            bytes: bytes.len() as u64,
+            name: None,
+            path: Some(path.to_string_lossy().into()),
+        });
+    }
+    client.send_inbound(&p).unwrap();
+    assert!(rig.host.wait_idle(T));
+    let first = seen.lock().unwrap()[0].clone();
+    assert!(
+        first.0.contains("[image:") && first.0.contains("will follow"),
+        "{first:?}"
+    );
+    assert_eq!(first.1, ["image/png"]);
+    // The older pair was used right away for the video. This stand-in can't run.
+    assert!(first.0.contains("ffprobe could not start"), "{first:?}");
+    wait_for("the daemon's setup failure", || {
+        rig.host
+            .photo_setup()
+            .is_some_and(|state| state.failure.as_deref() == Some("no network"))
+    });
+    let stand_in = crate::transcribe::script(
+        rig.dir.path(),
+        "ffmpeg",
+        r#"for a; do last=$a; done; printf '\377\330\377\331' > "$last""#,
+    );
+    PROGRAM.set(stand_in).unwrap();
+    READY.store(true, Ordering::SeqCst);
+    wait_for("the photo", || seen.lock().unwrap().len() == 2);
+    assert!(rig.host.wait_idle(T));
+    let late = seen.lock().unwrap()[1].clone();
+    assert!(late.0.contains("image they sent earlier"), "{late:?}");
+    assert_eq!(late.1, ["image/jpeg"]);
+    assert!(rig.host.photo_setup().unwrap().missing.is_none());
+    client.shutdown();
+}
+
+#[test]
 fn a_video_sent_while_ffmpeg_is_still_coming_is_opened_once_it_is_there() {
     static HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -2196,7 +2283,9 @@ fn a_mac_shows_a_photo_whole_and_the_right_way_up() {
 fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
     // An iPhone sends video as QuickTime `.mov` and photos as HEIC: neither may be refused, and
     // the model, which takes neither, gets pictures of them, the video's sound and its length.
-    if ouro_sense_host::preview::Ffmpeg::discover().is_err() {
+    use ouro_sense_host::preview::Ffmpeg;
+    let photos = Ffmpeg::discover().is_ok();
+    if !photos && Ffmpeg::installed().is_err() {
         eprintln!("skipped: ffmpeg is not installed here");
         return;
     }
@@ -2211,7 +2300,8 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
         }),
         |cfg| {
             cfg.media.transcriber = Some(t);
-            cfg.media.ffmpeg = ouro_sense_host::preview::Ffmpeg::discover;
+            cfg.media.ffmpeg = Ffmpeg::discover;
+            cfg.media.basic_ffmpeg = Some(Ffmpeg::installed);
         },
     );
     let (client, _rec) = connected(&rig, text_caps());
@@ -2267,10 +2357,17 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
         text.contains("[attached below: a contact sheet of 9 frames across this 2.0 s video]"),
         "{text}"
     );
-    assert!(
-        text.contains("[attached below: IMG_0525.heic as JPEG]"),
-        "{text}"
-    );
+    if photos {
+        assert!(
+            text.contains("[attached below: IMG_0525.heic as JPEG]"),
+            "{text}"
+        );
+    } else {
+        assert!(
+            text.contains("iPhone photos need ffmpeg and ffprobe"),
+            "{text}"
+        );
+    }
     assert!(
         text.contains("[video: no picture of it, ffprobe failed"),
         "{text}"
@@ -2283,13 +2380,11 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
     );
     assert_eq!(*heard.0.lock().unwrap(), vec!["IMG_0524.mov", "trick.mp4"]);
     let handles: Vec<&str> = media.iter().map(|m| m.handle.as_str()).collect();
-    assert_eq!(
-        handles,
-        vec![
-            "attachment:chat-dm:v1:preview",
-            "attachment:chat-dm:h1:preview"
-        ]
-    );
+    let mut expected = vec!["attachment:chat-dm:v1:preview"];
+    if photos {
+        expected.push("attachment:chat-dm:h1:preview");
+    }
+    assert_eq!(handles, expected);
     for m in &media {
         let bytes = std::fs::read(&m.original).unwrap();
         assert!(m.vlm_safe && m.mime == "image/jpeg", "{m:?}");

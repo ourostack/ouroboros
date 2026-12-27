@@ -103,6 +103,12 @@ While the daemon opens the store, `ouro-v2 status --json` reports `data.status: 
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
 
+### iPhone photos on Linux
+
+With a sense enabled, the daemon looks for `ffmpeg` and `ffprobe` 7.1 or later together on its search path. On x86-64 and ARM64 Linux with glibc, if either program is missing or too old, it uses `curl`, `tar` and `xz` to get a [pinned FFmpeg build](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45) under `~/.ouro-cli/tools`. It checks the archive's SHA-256 and runs both programs before using them. The system installation stays in place and can still open videos.
+
+If a photo arrives during setup, its message goes ahead and the photo follows when the decoder is ready. `ouro-v2 doctor` shows progress or the last error under `tools`. It uses the daemon's last check when available, since a shell can have different programs on its `PATH`. The running daemon retries every minute. On other Linux targets, put both programs together on the daemon's `PATH`.
+
 ### Updates at a lull
 
 `ouro update` updates `ouro` and then runs `ouro-v2 update`, so both are current without waiting for a lull; `ouro update --check` changes nothing.
