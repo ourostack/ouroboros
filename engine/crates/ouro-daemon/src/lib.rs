@@ -570,13 +570,10 @@ fn send_results(turn: &[Message]) -> impl Iterator<Item = (&Value, &str, bool)> 
 const SETTLED_NEWS_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Whether what became of an iMessage is left out for a turn that hasn't been told of it: it is
-/// settled and `old`, and either reached nobody or is `on_record` for another turn here.
+/// settled, `old`, and `on_record` for another turn here. A verdict no turn has heard is always
+/// told, however late it came.
 fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() -> bool) -> bool {
-    match kind {
-        ouro_arc::MomentKind::Unconfirmed => false,
-        ouro_arc::MomentKind::NotSent => old,
-        _ => old && on_record(),
-    }
+    kind != ouro_arc::MomentKind::Unconfirmed && old && on_record()
 }
 
 /// What a send said, for a guest. A file is only mentioned: its name may be private.
@@ -9059,7 +9056,8 @@ mod imessage_verdict_tests {
             (Sent, true, false, false),
             (Sent, true, true, true),
             (NotSent, false, false, false),
-            (NotSent, true, false, true),
+            (NotSent, true, false, false),
+            (NotSent, true, true, true),
         ] {
             assert_eq!(stale_news(kind, old, || on_record), stale, "{kind:?}");
         }
