@@ -6808,7 +6808,9 @@ impl Daemon {
             if private_notice {
                 return Ok(Vec::new());
             }
-            let mut news = waiting(history)?;
+            // Clean recovery saves after the old history. Consult it for delivery
+            // ownership without putting its contents back into the model's request.
+            let mut news = waiting(if req.clean_context { &kept } else { history })?;
             news.extend(self.news(req, &shared.arc));
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(related.into_iter().flatten());
@@ -6858,7 +6860,8 @@ impl Daemon {
             // A clean turn's prompt left the stored history out, so it measures none of it.
             self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         }
-        self.drain_at_boundary(&req.session, Some(key));
+        let finished = matches!(outcome, TurnOutcome::Completed { .. }).then_some(key);
+        self.drain_at_boundary(&req.session, finished);
         // The loop's own history keeps every message of the turn, trimmed or not.
         let own = own - trim.messages_dropped;
         let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome);
@@ -7505,7 +7508,10 @@ impl Daemon {
             }
         };
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
-        self.drain_at_boundary(&req.session, original_key.as_deref());
+        let finished = original_key
+            .as_deref()
+            .filter(|_| matches!(outcome, TurnOutcome::Completed { .. }));
+        self.drain_at_boundary(&req.session, finished);
         self.after_turn();
         let delivered = delivered_by(history.get(opened..).unwrap_or_default(), &outcome);
         let mut report = self.render("resume", outcome, 0);
