@@ -1425,7 +1425,7 @@ mod tests {
         for history in [vec![opening.clone()], vec![opening, other]] {
             let cancel = CancelToken::new();
             let mut news = waiting_guidance(root, &store, session, Trust::Family, &cancel);
-            assert_eq!(news(&history).unwrap(), [two.clone()]);
+            assert_eq!(news(&history).unwrap(), std::slice::from_ref(&two));
         }
     }
 
