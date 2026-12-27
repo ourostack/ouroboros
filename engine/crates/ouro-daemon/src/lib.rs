@@ -961,6 +961,7 @@ impl TurnMailbox {
 /// A turn running on a token the daemon made.
 pub(crate) struct OwnTurn {
     token: CancelToken,
+    key: Option<String>,
     transport: String,
     attempt: Option<u32>,
     started_ms: u64,
@@ -5163,6 +5164,7 @@ impl Daemon {
         req: &TurnRequest,
         brief: &str,
         mailbox: TurnMailbox,
+        key: Option<&str>,
     ) -> (CancelToken, Option<OwnTurnListing<'_>>) {
         let session = req.session.as_str();
         let (token, listing) = match mailbox {
@@ -5179,6 +5181,7 @@ impl Daemon {
                     session.to_string(),
                     OwnTurn {
                         token: token.clone(),
+                        key: key.map(str::to_string),
                         transport,
                         attempt,
                         started_ms: self.clock.now_ms(),
@@ -6991,7 +6994,7 @@ impl Daemon {
         let view = view.for_board(req);
         // List the turn before it reads the board, so a named lane sees the
         // steps it has taken on its very first call.
-        let (cancel, mut listing) = self.open_mailbox(req, &req.message, mailbox);
+        let (cancel, mut listing) = self.open_mailbox(req, &req.message, mailbox, Some(key));
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         if !private_notice && inner_model.is_none() {
@@ -7830,7 +7833,8 @@ impl Daemon {
         );
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
-        let (cancel, mut listing) = self.open_mailbox(req, &brief, mailbox);
+        let (cancel, mut listing) =
+            self.open_mailbox(req, &brief, mailbox, original_key.as_deref());
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {

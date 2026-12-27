@@ -64,6 +64,7 @@ enum Direct {
     Refused {
         code: i64,
         reason: String,
+        whole_busy: bool,
         /// The key changes it says it made since.
         handoffs: Value,
     },
@@ -92,11 +93,7 @@ fn never_sent(kind: ureq::ErrorKind) -> bool {
 
 /// The peer's JSON-RPC answer, when the body is one. On a success status it must answer this
 /// request; an error status may carry a `null` id, from a peer that could not read the request.
-fn json_rpc_answer(
-    status: u16,
-    body: &str,
-    id: &str,
-) -> Option<Result<Value, (i64, String, Value)>> {
+fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Direct> {
     let answer: Value = serde_json::from_str(body).ok()?;
     if answer.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return None;
@@ -117,9 +114,19 @@ fn json_rpc_answer(
             .and_then(Value::as_str)
             .unwrap_or("no reason given");
         let handoffs = error["data"][KEY_HANDOFFS_FIELD].clone();
-        return Some(Err((code, reason.to_string(), handoffs)));
+        // Only the complete reply our intake sends is a refusal of the entire message.
+        // Extra fields can describe partial acceptance; leave those to reconciliation.
+        let whole_busy = status == 429
+            && code == code::BACKPRESSURE
+            && answer == json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":reason}});
+        return Some(Direct::Refused {
+            code,
+            reason: reason.to_string(),
+            handoffs,
+            whole_busy,
+        });
     }
-    answer.get("result").cloned().map(Ok)
+    answer.get("result").map(judge_result)
 }
 
 /// The address of the agent card served at `public_url`'s origin.
@@ -150,6 +157,7 @@ fn judge_result(result: &Value) -> Direct {
     };
     Direct::Refused {
         code: code::TERMINAL,
+        whole_busy: false,
         reason: format!("{reason} (task state `{state}`)"),
         handoffs: Value::Null,
     }
@@ -475,6 +483,7 @@ impl A2AHandler {
                         "the sealed message is {} bytes; the direct limit is 1 MiB. Send less text or smaller files",
                         body.len()
                     ),
+                    whole_busy: false,
                     handoffs: Value::Null,
                 };
             }
@@ -507,29 +516,26 @@ impl A2AHandler {
                 return Direct::Refused {
                     code: code::TERMINAL,
                     reason: "HTTP 413: the receiver's size limit is below the 1 MiB default. Send a smaller message".into(),
+                    whole_busy: false,
                     handoffs: Value::Null,
                 };
             }
             match json_rpc_answer(status, &text, id) {
-                Some(Err((METHOD_NOT_FOUND, ..))) if method == "message/send" => {
+                Some(Direct::Refused {
+                    code: METHOD_NOT_FOUND,
+                    ..
+                }) if method == "message/send" => {
                     method = "SendMessage";
                 }
                 // It took this message before: it remembers only what its host accepted. An agent
                 // on the v1 engine also says "replayed" of what it refused, so that is a refusal.
-                Some(Err((_, reason, _))) if reason == REPLAYED => {
+                Some(Direct::Refused { reason, .. }) if reason == REPLAYED => {
                     return Direct::Accepted {
                         state: reason,
                         files: None,
                     };
                 }
-                Some(Err((code, reason, handoffs))) => {
-                    return Direct::Refused {
-                        code,
-                        reason,
-                        handoffs,
-                    };
-                }
-                Some(Ok(result)) => return judge_result(&result),
+                Some(answer) => return answer,
                 None => {
                     return Direct::NotReached {
                         detail: format!("HTTP {status} that is not a JSON-RPC answer"),
@@ -644,6 +650,7 @@ impl SenseHandler for A2AHandler {
         let delivered = self.deliver(&p, &to, true);
         match &delivered {
             Ok(_) => self.health.record_send_ok(now_ms()),
+            Err(e) if e.is_whole_peer_busy() => {}
             Err(_) => self.health.record_send_failure(now_ms()),
         }
         delivered
@@ -823,6 +830,7 @@ impl A2AHandler {
                     code: peer_code,
                     reason,
                     handoffs,
+                    whole_busy,
                 } => {
                     let newest = handoffs
                         .as_array()
@@ -854,7 +862,11 @@ impl A2AHandler {
                             format!("peer `{did}` at {url} refused the message: {reason}"),
                         )
                     };
-                    err.data = Some(json!({"verdict": "refused", "peer_code": peer_code}));
+                    let mut data = json!({"verdict": "refused", "peer_code": peer_code});
+                    if whole_busy {
+                        data["whole_message"] = json!(true);
+                    }
+                    err.data = Some(data);
                     return Err(err);
                 }
                 Direct::NotReached {
