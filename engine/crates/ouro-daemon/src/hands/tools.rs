@@ -3174,6 +3174,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
             Some(scope) => cancel.with_foreground_scope(scope),
             None => cancel,
         };
+        let source = self.children.source(parent, now);
         // Held under the id every lookup of this spawner uses, so it reaches what it starts.
         self.children.start(
             &id,
@@ -3186,6 +3187,7 @@ impl SubagentSpawner for DaemonSubagentSpawner {
                 "sandbox_profile": spec.sandbox_profile,
                 "started_at_ms": now,
             }),
+            source,
         );
 
         let mut cfg = self.rt.base.clone();
