@@ -86,7 +86,11 @@ export function refreshInstalledLauncher(options: { homeDir: string; runningFrom
     fs.writeFileSync(next, OURO_RECOVERY_LAUNCHER_SCRIPT, { mode: 0o755 })
     fs.renameSync(next, launcherPath)
   } catch (error) {
-    fs.rmSync(next, { recursive: true, force: true })
+    try {
+      fs.unlinkSync(next)
+    } catch {
+      // It was never written, or something else has that name.
+    }
     emitNervesEvent({
       level: "warn",
       component: "daemon",
