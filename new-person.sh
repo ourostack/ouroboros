@@ -1,9 +1,11 @@
 #!/bin/bash
 # The README's "Install v2" steps as a new person runs them, with a made-up key and no keyring.
 # $1: the v2 release tag to try, $2: the ouro.bot version.
+# $3: a folder with an unreleased build to use instead (ouro-v2 and its senses, cli.tgz, wrapper.js).
 set -u
 tag=$1
 cli=$2
+build=${3:-}
 failed=0
 step() { echo; echo "### $*"; }
 check() { if "${@:2}"; then echo "OK   $1"; else echo "FAIL $1 (exit $?)"; failed=1; fi; }
@@ -13,6 +15,15 @@ uname -a; id -un; . /etc/os-release; echo "$PRETTY_NAME"; node --version
 command -v secret-tool gnome-keyring-daemon || echo "no keyring tools here"
 echo "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unset}"
 
+command -v make gcc || echo "no compiler here"
+if [ -n "$build" ]; then
+  step "1 and 2. The build under test, in place of a release"
+  mkdir -p ~/.local/bin && cp "$build"/bin/* ~/.local/bin/ && chmod +x ~/.local/bin/*
+  sed "s|@ouro.bot/cli@\${range}|$build/cli.tgz|" "$build/wrapper.js" > ~/wrapper.js
+  cp "$build/wrapper-package.json" ~/package.json
+  grep -n "npm install --prefix" ~/wrapper.js
+  ouro_bot() { node ~/wrapper.js "$@"; }
+else
 step "1. Download and unpack $tag"
 cd "$(mktemp -d)" || exit 1
 file="ouro-v2-$tag-x86_64-unknown-linux-gnu.tar.gz"
@@ -21,6 +32,8 @@ ls -l; tar xzf ./*.tar.gz; cd ./*/ || exit 1
 
 step "2. ouro-v2 update --install-dir ~/.local/bin"
 check "installed" ./ouro-v2 update --install-dir ~/.local/bin
+  ouro_bot() { npx --yes "ouro.bot@$cli" "$@"; }
+fi
 export PATH="$HOME/.local/bin:$PATH"
 ouro-v2 --version
 
@@ -28,7 +41,7 @@ step "3. Hatch with ouro.bot@$cli, answers from a file and a made-up key"
 key="sk-ant-api03-made-up-4150"
 printf '{"agentName":"Ada","humanName":"Sam","provider":"anthropic","credentials":{"apiKey":"%s"}}' "$key" > ~/answers.json
 cd ~ || exit 1
-check "hatched" npx --yes "ouro.bot@$cli" hatch --answers ~/answers.json --no-chat
+check "hatched" ouro_bot hatch --answers ~/answers.json --no-chat
 rm ~/answers.json
 
 step "Where the key is"
