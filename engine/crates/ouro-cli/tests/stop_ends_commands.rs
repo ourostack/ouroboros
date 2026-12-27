@@ -91,7 +91,7 @@ fn panicking_process() {
     let mut daemon = ouro_daemon::Daemon::open(&root)
         .unwrap()
         .with_clock(clock.clone());
-    daemon.watch_for_exit().unwrap();
+    daemon.watch_for_exit();
     if phase == "startup" {
         panic!("private startup text");
     }
@@ -158,7 +158,7 @@ fn panic_and_recover(phase: &str) {
     assert_eq!(exit.signal(), Some(6));
     let log = std::io::read_to_string(child.0.stderr.take().unwrap()).unwrap();
     assert!(
-        log.contains("Daemon panic.") && !log.contains("private"),
+        log.contains("panicked at") && log.contains("private"),
         "{phase}: {log}"
     );
     let record = std::fs::read_to_string(root.join("state/daemon-panic.json")).unwrap();
@@ -167,6 +167,9 @@ fn panic_and_recover(phase: &str) {
     let down =
         &serde_json::from_str::<serde_json::Value>(&text).unwrap()["data"]["last_interruption"];
     assert_eq!(down["reason"], "panic");
+    let place = down["panic_at"].as_str().unwrap();
+    assert!(place.contains("stop_ends_commands.rs:"), "{place}");
+    assert!(down["summary"].as_str().unwrap().contains(place));
     let stopped = down["stopped_at_ms"].as_u64().unwrap();
     assert!(down["downtime_ms"].is_null());
     let (mut next, client) = start(&root);
@@ -234,13 +237,25 @@ fn a_daemon_interruption_reaches_the_agent_once_even_after_reading_status() {
     assert_eq!(down["daemon_running"], false);
     let last = &down["last_interruption"];
     assert_eq!(status()["last_interruption"], *last);
-    assert!(last["started_at_ms"].is_number());
+    // A kill leaves no note, only when the daemon was last seen running.
+    let started = last["started_at_ms"].as_u64().unwrap();
+    assert!(last["last_seen_at_ms"].as_u64().unwrap() >= started);
+    let seen = started + 1;
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("state/daemon-running.lock"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(seen))
+        .unwrap();
+    let down = status();
+    let last = &down["last_interruption"];
+    assert_eq!(last["last_seen_at_ms"], seen);
     for key in ["stopped_at_ms", "restarted_at_ms", "downtime_ms", "reason"] {
         assert_eq!(last.get(key), Some(&serde_json::Value::Null));
     }
     let (_, text) = crate::cli::status_process(&root, false);
     assert!(
-        text.contains("no reason recorded") && text.contains("Downtime unknown"),
+        text.contains("no reason recorded") && text.contains("last seen running at"),
         "{text}"
     );
 
@@ -259,7 +274,17 @@ fn a_daemon_interruption_reaches_the_agent_once_even_after_reading_status() {
         recovered["restarted_at_ms"],
         read_descriptor(&root).unwrap().started_at_ms
     );
-    assert!(recovered["downtime_ms"].is_null());
+    assert_eq!(recovered["last_seen_at_ms"], seen);
+    assert_eq!(
+        recovered["downtime_ms"],
+        recovered["restarted_at_ms"].as_u64().unwrap() - seen
+    );
+    assert!(
+        recovered["summary"]
+            .as_str()
+            .unwrap()
+            .contains("down for at most ")
+    );
     assert_eq!(client.status().unwrap()["last_interruption"], recovered);
     let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
         .unwrap()
@@ -285,6 +310,25 @@ fn a_daemon_interruption_reaches_the_agent_once_even_after_reading_status() {
     assert!(wait_for("clean restart exits", || third.0.try_wait().unwrap()).success());
     assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
     assert_eq!(store.list_habit_receipts(Some(&task.id)).unwrap().len(), 1);
+}
+
+#[test]
+fn a_damaged_run_record_never_stops_the_daemon_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    for path in ["state/daemon-run.json", "state/daemon-panic.json"] {
+        std::fs::write(root.join(path), "{\"act").unwrap();
+    }
+    std::fs::write(root.join("state/daemon-running.lock"), "").unwrap();
+    let (_, text) = crate::cli::status_process(&root, false);
+    assert!(text.contains("invalid daemon exit evidence"), "{text}");
+    let (mut first, _) = start(&root);
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    // The record works again from that start on.
+    let (_next, client) = start(&root);
+    assert!(client.status().unwrap()["last_interruption"]["downtime_ms"].is_number());
 }
 
 #[cfg(unix)]

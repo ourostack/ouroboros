@@ -2403,14 +2403,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             }
         };
         let mut daemon = daemon;
-        if let Err(e) = daemon.watch_for_exit() {
-            return refused(Box::new(failure(
-                "up",
-                "control_api_error",
-                format!("cannot watch the daemon run: {e}"),
-                format!("check `{TOOL_NAME} status` and that state/ is writable"),
-            )));
-        }
+        daemon.watch_for_exit();
         if !uses_synthetic {
             prepare_desk(&daemon, DESK_AT_START);
             daemon = daemon.with_desk(user_home_dir());
@@ -2530,7 +2523,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                     "up",
                     &e,
                     "agent-runnable",
-                    "check `ouro-v2 status`, that state/ is writable and that `--addr` names a loopback address",
+                    "pass a valid loopback `--addr 127.0.0.1:<port>`",
                 );
                 let text = o
                     .error
@@ -2552,6 +2545,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 daemon.finish_run();
             });
             let _ = daemon.flush_snapshots_if_due();
+            daemon.seen_running();
         }
         if let Some(mut srv) = sense_socket_server {
             srv.stop();
