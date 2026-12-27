@@ -605,14 +605,16 @@ impl PendingRecord {
                     .rev()
                     .find_map(crate::resume::turn_key)
             {
-                // The runner releases the chat before the host commits the outcome.
-                // During approval the original attempt is already completed: a
-                // retired refusal leaves a read marker before the host marks the turn.
+                // A pending retry can still refuse. For an approval the original
+                // attempt is already completed: retirement records the IDs read
+                // before the host commits the refusal. Unread IDs aren't receipts.
                 let awaiting = finished != Some(key)
-                    && (arc
-                        .poll_turn_attempt(key)?
-                        .is_some_and(|t| t.is_in_progress())
-                        || arc.refused_steer_read(&id)?.is_some());
+                    && (arc.poll_turn_attempt(key)?.is_some_and(|t| {
+                        matches!(
+                            t.status,
+                            ouro_arc::TurnStatus::Running | ouro_arc::TurnStatus::Pending
+                        )
+                    }) || arc.refused_steer_read(&id)? == Some(true));
                 if arc.turn_refused(key)? {
                     continue;
                 }
@@ -836,13 +838,13 @@ pub(crate) fn waiting_guidance(
         let pending = load_pending(root, session)?;
         let mut ready = Vec::new();
         for (_, record) in pending {
-            if !matches!(
-                record
-                    .settlement(arc, history, None)
-                    .map_err(|e| e.to_string())?,
-                Settlement::Missing
-            ) {
-                continue;
+            match record
+                .settlement(arc, history, None)
+                .map_err(|e| e.to_string())?
+            {
+                Settlement::Recorded => continue,
+                Settlement::AwaitingDecision => break,
+                Settlement::Missing => {}
             }
             let id = record.history_id();
             // Left in the queue: the history keeps it once the turn is over.
@@ -1326,10 +1328,12 @@ mod tests {
                 1_000,
             )
             .unwrap();
-        store.begin_turn("refused", 1, 1_000).unwrap();
+        store.begin_turn("refused", 2, 1_000).unwrap();
         // The runner returned, but the host has not journaled the refusal yet.
         // A second sender draining the same chat must not claim the first line.
-        let second = record(session, "later", "another send", 1_500);
+        let mut second = record(session, "later", "another send", 1_500);
+        second.guidance = Some(live_guidance("send_message", None, 1_500, "another send"));
+        second.tracks_note_id = true;
         write_pending(root, &second).unwrap();
         drain_pending_with_store(root, &store, session).unwrap();
         assert!(
@@ -1338,6 +1342,10 @@ mod tests {
                 .iter()
                 .any(|(_, p)| p == &pending)
         );
+        store.fail_turn("refused", "offline", 2).unwrap();
+        drain_pending_with_store(root, &store, session).unwrap();
+        assert_eq!(load_pending(root, session).unwrap().len(), 2);
+        store.begin_turn("refused", 2, 1_900).unwrap();
         store
             .refuse_turn("refused", "safety", None, &[], &Default::default(), 2_000)
             .unwrap();
@@ -1354,6 +1362,47 @@ mod tests {
             ouro_core::message::sendable_messages(&saved),
             [pending.message(), second.message()]
         );
+    }
+
+    #[test]
+    fn a_competing_turn_does_not_take_later_guidance_ahead_of_an_unsettled_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = ArcStore::open_bundle(root).unwrap();
+        let session = "imessage:bridge";
+        store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "imessage",
+                    idempotency_key: "first",
+                    payload: &json!({"session": session}),
+                },
+                1,
+            )
+            .unwrap();
+        store.begin_turn("first", 2, 1).unwrap();
+        let mut opening = Message::user_text("earlier").with_id("turn:first");
+        for (key, time) in [("one", 2), ("two", 3)] {
+            let mut pending = record(session, key, key, time);
+            pending.guidance = Some(live_guidance("send_message", None, time, key));
+            pending.tracks_note_id = true;
+            if key == "one" {
+                opening.read_notes.push(pending.history_id());
+                opening.content.push(ContentBlock::text(pending.words()));
+            }
+            write_pending(root, &pending).unwrap();
+        }
+        let cancel = CancelToken::new();
+        let mut news = waiting_guidance(root, &store, session, Trust::Family, &cancel);
+        assert!(
+            news(&[
+                opening,
+                Message::user_text("competing").with_id("turn:other")
+            ])
+            .unwrap()
+            .is_empty()
+        );
+        assert!(cancel.steer_notes().read.is_empty());
     }
 
     #[test]
