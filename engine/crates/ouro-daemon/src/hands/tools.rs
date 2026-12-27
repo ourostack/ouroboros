@@ -2738,11 +2738,7 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.redactor),
     );
     let skill_tools = SkillTools::new(spec.skills);
-    let place = Place {
-        root: spec.workspace_root.into(),
-        bundle: spec.bundle_root.into(),
-        store: Some(spec.store),
-    };
+    let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());
     let patch = PatchTools::new(place.clone());
     let shell = ShellTools::new(

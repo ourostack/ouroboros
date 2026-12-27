@@ -9,16 +9,17 @@ use std::process::Command;
 
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-fn quote(path: &Path) -> String {
-    let text = path
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    format!("(subpath \"{text}\")")
+fn quoted(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn filters(paths: &[std::path::PathBuf]) -> String {
-    paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ")
+    paths
+        .iter()
+        .map(|p| format!("(subpath {})", quoted(p)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Apple's bash (`/bin/sh` too) ignores `TMPDIR` for heredocs and here-strings: it takes the first
@@ -89,6 +90,13 @@ pub fn profile(
             "(allow file-write* {})\n",
             filters(&resolved.write)
         ));
+        // A command changes what is in a folder, never which folder it is.
+        for path in &resolved.write {
+            p.push_str(&format!(
+                "(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal {})))\n",
+                quoted(path)
+            ));
+        }
     }
     match network {
         NetworkScope::Deny => {}

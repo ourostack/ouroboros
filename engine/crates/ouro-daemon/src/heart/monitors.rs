@@ -389,7 +389,7 @@ fn read_lines(
 
 /// Up to [`MAX_READ_BYTES`] of the file at `path` from `offset`.
 fn read_from(path: &std::path::Path, offset: u64) -> Option<Vec<u8>> {
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = ouro_sandbox::open_plain(path).ok()?;
     file.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_READ_BYTES).read_to_end(&mut buf).ok()?;
