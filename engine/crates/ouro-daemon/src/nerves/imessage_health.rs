@@ -884,10 +884,12 @@ fn failed_turns_sql(cutoff_ms: u64) -> String {
 }
 
 /// The rows of `inbound_journal` that are an iMessage somebody wrote. An edit carries its first
-/// text's sent time, and a tapback is no text, so neither is one.
+/// text's sent time, and a tapback is no text, so neither is one, nor is a message another of the
+/// agent's sessions handed to the chat.
 const A_TEXT: &str = "transport = 'imessage' \
     AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1 \
-    AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL";
+    AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL \
+    AND json_type(payload, '$.params.transport_meta.relay') IS NULL";
 
 /// How late iMessages received since `since_ms` came in, and how many of them another machine
 /// handed over, which say nothing of how late the text itself is.

@@ -1060,6 +1060,10 @@ impl DaemonTools {
                         (kind, Some(from.to_string()))
                     }
                     MomentKind::Rested => ("rested", None),
+                    MomentKind::Handed => (
+                        "handed",
+                        m.sender.map(|from| labels.session(&from).to_string()),
+                    ),
                     MomentKind::Received => (
                         "received",
                         m.sender.map(|ext| {
@@ -1072,7 +1076,7 @@ impl DaemonTools {
                     "at": crate::format_utc_iso8601(m.at_ms),
                     "kind": kind,
                     "id": m.message_id.unwrap_or(m.key),
-                    "text": self.redactor.redact(&m.text),
+                    "text": self.redactor.redact_elsewhere(&m.text),
                 });
                 if let Some(by) = by {
                     entry["by"] = json!(by);
@@ -1627,7 +1631,7 @@ impl DaemonTools {
 
         let raw_json = serde_json::to_value(&result).map_err(|e| e.to_string())?;
         let scrubbed = self.redactor.redact_value(&raw_json);
-        Ok(self.redactor.redact(&scrubbed.to_string()))
+        Ok(self.redactor.redact_elsewhere(&scrubbed.to_string()))
     }
 
     fn sense_status(&self, ctx: &ToolContext) -> Result<String, String> {
@@ -2149,7 +2153,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, newest first, and whether a turn runs there now. One on another of your machines is read there (`on`; `also_on` lists more). `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived (naming its chat rechecks it); `not_sent` reached nobody; `received` came in, `by` whom; `rested` is why you said nothing; guidance is `steer_pending`, `steer_delivered` (read) or `steer_undelivered` (never). `since`, `until` and `limit` have no maximum; `older` calls the next page. To pass one on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read what happened in a session, newest first, and whether a turn runs there. `on` is another machine; `also_on` lists more. `kind`: `sent` is yours, `by` which session; `handed` is yours for its turn to say; `unconfirmed` may have arrived (naming its chat rechecks); `not_sent` reached nobody; `received` came in, `by` whom; `rested` is why you said nothing; guidance is `steer_pending`, `steer_delivered` (read) or `steer_undelivered` (never). `since`, `until` and `limit` have no maximum; `older` calls the next page. To pass one on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
