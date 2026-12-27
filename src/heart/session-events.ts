@@ -380,6 +380,7 @@ export interface SessionEnvelopeParseOptions {
 export interface SessionChronology {
   lastInboundAt: string | null
   lastOutboundAt: string | null
+  lastReplyAt: string | null
   lastActivityAt: string | null
   unansweredInboundCount: number
 }
@@ -1374,8 +1375,9 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
   events = selectEffectiveSessionEvents(events)
   let lastInboundAt: string | null = null
   let lastOutboundAt: string | null = null
+  let lastReplyAt: string | null = null
   let lastActivityAt: string | null = null
-  let lastAssistantSequence = -1
+  let lastReplySequence = -1
 
   for (const event of events) {
     if (event.role === "system") continue
@@ -1384,19 +1386,22 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     if (event.role === "user") {
       lastInboundAt = at
     }
-    // A tool step or an out-of-turn notice is not an answer to the waiting sender.
-    if (event.role === "assistant" && event.toolCalls.length === 0 && !event.provenance.outbound
-      && (contentText(event.content).trim() || event.attachments.length > 0)) {
+    if (event.role === "assistant") {
+      // A notice restarts the quiet period without answering a waiting sender.
       lastOutboundAt = at
-      lastAssistantSequence = event.sequence
+      if (event.provenance.outbound || event.toolCalls.length > 0) continue
+      if (!contentText(event.content).trim() && event.attachments.length === 0) continue
+      lastReplyAt = at
+      lastReplySequence = event.sequence
     }
   }
 
-  const unansweredInboundCount = events.filter((event) => event.role === "user" && event.sequence > lastAssistantSequence).length
+  const unansweredInboundCount = events.filter((event) => event.role === "user" && event.sequence > lastReplySequence).length
 
   return {
     lastInboundAt,
     lastOutboundAt,
+    lastReplyAt,
     lastActivityAt,
     unansweredInboundCount,
   }
@@ -1408,8 +1413,8 @@ export function describeCurrentSessionTiming(events: SessionEvent[], nowMs = Dat
   if (chronology.lastInboundAt) {
     parts.push(`last inbound ${formatElapsed(nowMs - Date.parse(chronology.lastInboundAt))}`)
   }
-  if (chronology.lastOutboundAt) {
-    parts.push(`i last replied ${formatElapsed(nowMs - Date.parse(chronology.lastOutboundAt))}`)
+  if (chronology.lastReplyAt) {
+    parts.push(`i last replied ${formatElapsed(nowMs - Date.parse(chronology.lastReplyAt))}`)
   }
   if (chronology.unansweredInboundCount > 0) {
     const count = chronology.unansweredInboundCount

@@ -393,6 +393,7 @@ describe("session activity", () => {
       friendId: "friend-1",
       lastInboundAt: new Date(now - 1000 * 60).toISOString(),
       lastOutboundAt: new Date(now - 1000 * 60 * 5).toISOString(),
+      lastReplyAt: new Date(now - 1000 * 60 * 5).toISOString(),
       unansweredInboundCount: 1,
     })
   })
@@ -575,6 +576,7 @@ describe("session activity", () => {
         activitySource: "friend-facing" as const,
         lastInboundAt: "2026-07-08T20:59:00.000Z",
         lastOutboundAt: null,
+        lastReplyAt: null,
         unansweredInboundCount: 0,
       },
       {
@@ -588,6 +590,7 @@ describe("session activity", () => {
         activitySource: "friend-facing" as const,
         lastInboundAt: "2026-07-08T20:48:25.328Z",
         lastOutboundAt: "2026-07-08T20:48:51.709Z",
+        lastReplyAt: "2026-07-08T20:48:51.709Z",
         unansweredInboundCount: 0,
       },
     ]
@@ -616,6 +619,7 @@ describe("session activity", () => {
         activitySource: "mtime-fallback" as const,
         lastInboundAt: null,
         lastOutboundAt: null,
+        lastReplyAt: null,
         unansweredInboundCount: 0,
       },
       {
@@ -629,6 +633,7 @@ describe("session activity", () => {
         activitySource: "friend-facing" as const,
         lastInboundAt: null,
         lastOutboundAt: null,
+        lastReplyAt: null,
         unansweredInboundCount: 0,
       },
     ]
@@ -653,6 +658,7 @@ describe("session activity", () => {
         activitySource: "mtime-fallback" as const,
         lastInboundAt: null,
         lastOutboundAt: null,
+        lastReplyAt: null,
         unansweredInboundCount: 0,
       },
     ]
@@ -677,6 +683,7 @@ describe("session activity", () => {
       activitySource: "friend-facing",
       lastInboundAt: "2026-07-08T20:59:00.000Z",
       lastOutboundAt: null,
+      lastReplyAt: null,
       unansweredInboundCount: 1,
     }, {
       nowMs: Date.parse("2026-07-08T21:00:00.000Z"),
@@ -699,6 +706,7 @@ describe("session activity", () => {
       activitySource: "friend-facing",
       lastInboundAt: "2026-07-08T20:59:00.000Z",
       lastOutboundAt: null,
+      lastReplyAt: null,
       unansweredInboundCount: 2,
     }, {
       nowMs: Date.parse("2026-07-08T21:00:00.000Z"),

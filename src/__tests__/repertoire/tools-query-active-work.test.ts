@@ -40,6 +40,7 @@ const listSessionActivityMock = vi.fn<typeof import("../../heart/session-activit
     activitySource: "friend-facing",
     lastInboundAt: "2026-03-21T17:36:03.760Z",
     lastOutboundAt: "2026-03-21T17:40:03.760Z",
+    lastReplyAt: "2026-03-21T17:40:03.760Z",
     unansweredInboundCount: 0,
   },
   {
@@ -53,6 +54,7 @@ const listSessionActivityMock = vi.fn<typeof import("../../heart/session-activit
     activitySource: "friend-facing",
     lastInboundAt: "2026-03-21T19:36:03.760Z",
     lastOutboundAt: null,
+    lastReplyAt: null,
     unansweredInboundCount: 1,
   },
 ])
@@ -233,6 +235,7 @@ describe("query_active_work tool", () => {
         activitySource: "friend-facing",
         lastInboundAt: "2026-03-21T17:36:03.760Z",
         lastOutboundAt: "2026-03-21T17:40:03.760Z",
+        lastReplyAt: "2026-03-21T17:40:03.760Z",
         unansweredInboundCount: 0,
       },
       {
@@ -246,6 +249,7 @@ describe("query_active_work tool", () => {
         activitySource: "friend-facing",
         lastInboundAt: "2026-03-21T19:36:03.760Z",
         lastOutboundAt: null,
+        lastReplyAt: null,
         unansweredInboundCount: 1,
       },
     ])
@@ -379,6 +383,8 @@ describe("query_active_work tool", () => {
     chat("peer/cli/empty", [])
     expect(await tool.handler({})).not.toMatch(/other active sessions|contact timing|peer\//)
 
+    // Match the size of the release peer's directory in #3795.
+    for (let i = 0; i < 3842; i++) chat(`peer/a2a/release-${i}`, [question, reply])
     chat("peer/a2a/waiting", [question])
     chat("peer/teams/reopened", [question, reply, question])
     chat("other/a2a/last-week", [question], old)
@@ -392,8 +398,10 @@ describe("query_active_work tool", () => {
     readPendingObligationsMock.mockReturnValue([{
       id: "owed", origin, owedTo: origin, status: "pending", content: "send the report", createdAt: new Date(old).toISOString(),
     }])
+    sessionFs.readFileSync.mockClear()
     const result = await tool.handler({})
-    expect(result).not.toMatch(/finished|filed|settled|empty/)
+    expect(sessionFs.readFileSync.mock.calls.filter(([file]) => file === "/mock/agent-root/friends/peer.json")).toHaveLength(1)
+    expect(result).not.toMatch(/release-\d+|finished|filed|settled|empty/)
     expect(result).toContain("send the report")
     const sessions = result.split("## other active sessions\n")[1]!.split("\n\n")[0]!
     expect(sessions.split("\n").map((row) => row.split(": [")[0]).sort()).toEqual([
