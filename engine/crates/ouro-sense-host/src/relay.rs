@@ -141,12 +141,13 @@ impl<'a> Handed<'a> {
     /// Whether `text` has its words in a row, even inside a sentence that says something else.
     pub fn has_words_in(&self, text: &str) -> bool {
         let (own, text) = (words(self.own()), words(text));
+        // One or two words turn up in other answers ("Yes, still looking").
         let same = |said: &[Word]| {
             said.iter()
                 .zip(&own)
                 .all(|(said, own)| said.word == own.word)
         };
-        !own.is_empty() && text.windows(own.len()).any(same)
+        own.len() > 2 && text.windows(own.len()).any(same)
     }
 
     fn own(&self) -> &str {
@@ -181,7 +182,8 @@ struct Word {
 }
 
 /// The words of `text`, however they are set. A sign or a mark inside a word or a number counts:
-/// "-5" isn't "5". A line ends a sentence unless it leads on to the next one ("Not confirmed:").
+/// "-5" isn't "5". A line ends a sentence unless it leads on to the next one ("Not confirmed:"),
+/// past any blank lines.
 fn words(text: &str) -> Vec<Word> {
     const AROUND: &[char] = &[
         '*', '_', '`', '"', '\'', '(', ')', '[', ']', '\u{201c}', '\u{201d}',
@@ -190,13 +192,13 @@ fn words(text: &str) -> Vec<Word> {
     const ENDS: &[char] = &['.', '!', '?', '\u{2026}'];
     let text = text.replace(['\u{2018}', '\u{2019}'], "'").to_lowercase();
     let mut all = Vec::new();
+    let mut leads_on = false;
     for line in text.lines() {
-        let mut leads_on = false;
         for raw in line.split_whitespace() {
             let raw = raw.trim_start_matches(AROUND);
             let word = raw.trim_end_matches(|c| [AROUND, LEADS_ON, ENDS].concat().contains(&c));
             let after = &raw[word.len()..];
-            leads_on = after.contains(LEADS_ON);
+            leads_on = after.contains(LEADS_ON) || (leads_on && word.is_empty());
             let ends = after.contains(ENDS).then_some('.');
             if !word.is_empty() {
                 all.push(Word {

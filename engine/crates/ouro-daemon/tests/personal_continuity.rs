@@ -636,7 +636,7 @@ fn episodes_are_recalled_on_request_with_provenance_and_never_injected() {
     );
     let this_month = h.ok(
         "recall_memory",
-        json!({"friend": "Jordan", "kinds": ["episodes"], "since": "2026-11-20"}),
+        json!({"friend": "Jordan", "kinds": ["episodes", ""], "since": "2026-11-20"}),
     );
     assert_eq!(this_month["order"], "newest first");
     assert_eq!(

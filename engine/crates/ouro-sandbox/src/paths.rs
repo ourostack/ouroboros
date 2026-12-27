@@ -22,6 +22,23 @@ pub fn canonical(path: &Path) -> Result<PathBuf, SandboxError> {
     Ok(real)
 }
 
+/// Opens a file that a command could have replaced: a plain one only, and never through a link.
+pub fn open_plain(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        // A pipe would wait here for someone to write to it.
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
 pub struct ResolvedPaths {
     pub read: Vec<PathBuf>,
     pub write: Vec<PathBuf>,
@@ -33,18 +50,29 @@ fn dedup(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths
 }
 
-/// Declared paths made canonical. Writable paths are also readable.
+/// `path`, which must be the real one: a link in its place would open where it leads.
+pub(crate) fn still_real(path: &Path) -> Result<PathBuf, SandboxError> {
+    let real = canonical(path)?;
+    let given = path.to_str().and_then(|p| p.strip_prefix(r"\\?\"));
+    if real != given.map_or(path, Path::new) {
+        return Err(SandboxError::InvalidSpec(format!(
+            "allowlist path {} is, or is under, a link, so nothing ran. Fix: name the real path, or have the owner remove the link",
+            path.display()
+        )));
+    }
+    Ok(real)
+}
+
+/// Declared paths, checked to be real. Writable paths are also readable.
 pub fn resolve(spec: &SandboxSpec) -> Result<ResolvedPaths, SandboxError> {
-    let write = spec
-        .write_paths
-        .iter()
-        .map(|p| canonical(p))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut read = spec
-        .read_paths
-        .iter()
-        .map(|p| canonical(p))
-        .collect::<Result<Vec<_>, _>>()?;
+    let all = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|p| still_real(p))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let write = all(&spec.write_paths)?;
+    let mut read = all(&spec.read_paths)?;
     read.extend(write.iter().cloned());
     Ok(ResolvedPaths {
         read: dedup(read),

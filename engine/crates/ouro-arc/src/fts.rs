@@ -687,16 +687,33 @@ fn format_friend_body(val: &Value) -> String {
     out.trim().to_string()
 }
 
+/// Entries `@ouro.bot/friends` keeps, without those that were forgotten. Git keeps both sides' lines
+/// when it merges two copies, so until friends next reads the file it can hold something and, on
+/// any other line, `{"id", "forgotten"}` for it.
+pub fn without_forgotten(mut entries: Vec<Value>) -> Vec<Value> {
+    let gone: HashSet<String> = entries
+        .iter()
+        .filter(|e| !e["forgotten"].is_null())
+        .filter_map(|e| e["id"].as_str().map(str::to_string))
+        .collect();
+    entries.retain(|e| e["id"].as_str().is_none_or(|id| !gone.contains(id)));
+    entries
+}
+
 /// What a friend works on and what matters to them, one line each with the day it last held, from
-/// the impressions `@ouro.bot/friends` keeps beside the friend records, in a file it names by hash.
+/// the impressions `@ouro.bot/friends` keeps beside the friend records, in a file it names by hash:
+/// `.jsonl`, or `.json` from before it kept one entry a line. Either is one JSON array.
 fn friend_world(friends_dir: &Path, id: &str) -> String {
     let mut name = sha256_hex(format!("person:{id}").as_bytes());
     name.truncate(32);
-    let path = friends_dir
-        .join("_impressions")
-        .join(format!("{name}.json"));
-    let kept = std::fs::read_to_string(path).unwrap_or_default();
-    let kept: Vec<Value> = serde_json::from_str(&kept).unwrap_or_default();
+    let kept = ["jsonl", "json"].iter().find_map(|kind| {
+        let path = friends_dir
+            .join("_impressions")
+            .join(format!("{name}.{kind}"));
+        std::fs::read_to_string(path).ok()
+    });
+    let kept = serde_json::from_str(&kept.unwrap_or_default()).unwrap_or_default();
+    let kept = without_forgotten(kept);
     let lines = kept.iter().filter_map(|i| {
         let label = match i["kind"].as_str()? {
             "works_on" => "works on",

@@ -90,7 +90,7 @@ Canonical paths:
 - `psyche/SOUL.md`
 - `psyche/IDENTITY.md`
 - `psyche/LORE.md`
-- `psyche/TACIT.md`
+- `psyche/TACIT.md` — private notes: ouro-v2 shows a guest (anyone below family) the other four psyche files and never this one
 - `psyche/ASPIRATIONS.md`
 - `desk/_record/diary/` — durable facts and conclusions the agent chose to keep
 - `desk/_record/notes/` — canonical markdown reference notes

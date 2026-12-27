@@ -44,6 +44,12 @@ fn make_bundle(dir: &Path, name: &str, extra_agent: Value) -> PathBuf {
     write_file(&root, ".gitignore", "state/\n");
     write_file(&root, "agent.json", &cfg.to_string());
     write_file(&root, "psyche/SOUL.md", "Helpful, truthful, reversible.");
+    // Only the test's own habits run.
+    write_file(
+        &root,
+        "habits/heartbeat.md",
+        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+    );
     root
 }
 
@@ -552,6 +558,57 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
         trust: Some("friend".into()),
         machine_id: None,
     }
+}
+
+/// Can't be reached until `back`.
+struct ModelOut {
+    inner: RecordingModel,
+    back: std::sync::atomic::AtomicBool,
+}
+
+impl ModelExecutor for ModelOut {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        if self.back.load(Ordering::SeqCst) {
+            return self.inner.complete(r, c);
+        }
+        Err(ModelError::Unavailable("down for now".into()))
+    }
+}
+
+/// What such a task has to tell reaches no one else, so an outage longer than its three tries
+/// must not end it.
+#[test]
+fn a_one_shot_that_tells_no_one_waits_out_a_model_that_cannot_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "outage", json!({}));
+    let start = parse_iso8601_utc_ms("2026-12-10T00:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(start));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&due_task("wake", start, true))
+        .unwrap();
+    let model = Arc::new(ModelOut {
+        inner: RecordingModel::new(),
+        back: false.into(),
+    });
+    let executor = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let scheduler = BackgroundScheduler::new(daemon, executor, SchedulerConfig::default());
+    let task = || store.get_scheduled_task("wake").unwrap().unwrap().body;
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        assert_eq!(scheduler.tick().tasks_ran, ["wake"]);
+        let task = task();
+        assert_eq!(task.status, "active", "given up on after {waits:?}");
+        let wait_ms = task.next_run_ms.unwrap() - ouro_core::Clock::now_ms(&*clock);
+        waits.push(wait_ms / 60_000);
+        clock.advance(wait_ms);
+    }
+    assert_eq!(waits, [1, 5, 5, 5, 5, 5]);
+    model.back.store(true, Ordering::SeqCst);
+    assert_eq!(scheduler.tick().tasks_ran, ["wake"]);
+    assert_eq!(task().status, "completed");
+    assert_eq!(model.inner.count(), 1);
 }
 
 const HEARTBEAT: &str =
@@ -2067,4 +2124,82 @@ fn a_bundle_that_runs_friends_reflects_after_conversations_and_dreams_daily() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A turn of Family's, or a run of the agent's own, that said less than it wrote and read.
+fn a_turn_above_guests(asked: &str) -> String {
+    let evidence = "time_utc: 2026-12-10T08:00:00Z\nsender: Robin\ntrust: Family (saved)\nBOARD";
+    let opening =
+        ouro_mind::prompt::attach_turn_context(&ouro_core::Message::user_text(asked), evidence);
+    let look = ContentBlock::tool_use("look", "read_file", json!({"path": "LOOKED"}));
+    let history = [
+        opening,
+        ouro_core::Message::assistant(vec![ContentBlock::text("THINKING ALOUD"), look]),
+        ouro_core::Message::user(vec![ContentBlock::tool_result("look", "FOUND", false)]),
+        ouro_core::Message::assistant_text("It is in."),
+    ];
+    serde_json::to_string(&history).unwrap()
+}
+
+#[test]
+fn a_guests_reminder_is_told_only_what_was_said_in_its_chat() {
+    for (trust, whole) in [("friend", false), ("family", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "group", json!({}));
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+        let store = daemon.arc_store().unwrap();
+        let said = a_turn_above_guests("Is Robin's order in?");
+        let saved = store.put_session_history_blob_cas("teams:group", &said, 0);
+        saved.unwrap().unwrap();
+        let task = serde_json::from_value(json!({
+            "id": "rem", "title": "Order", "prompt": "Remind us.", "schedule": "1h",
+            "next_run_ms": 1_800_000_000_000u64, "enabled": true, "one_shot": true,
+            "status": "active", "trust": trust, "target_sense": "teams",
+            "target_conversation_id": "group", "created_by_session": "teams:group",
+        }));
+        store.create_scheduled_task(&task.unwrap()).unwrap();
+        let model = Arc::new(RecordingModel::new());
+        let runs = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        BackgroundScheduler::new(daemon, runs, SchedulerConfig::default()).tick();
+        let prompt = model.prompts().join("\n");
+        for said in ["Robin: Is Robin's order in?", "you: It is in."] {
+            assert!(prompt.contains(said), "{trust}: {prompt}");
+        }
+        assert_eq!(prompt.contains("THINKING ALOUD"), whole, "{prompt}");
+    }
+}
+
+#[test]
+fn a_habit_reads_its_history_at_its_present_trust() {
+    for (trust, whole) in [("acquaintance", false), ("family", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = make_bundle(dir.path(), "lowered", json!({}));
+        let habit =
+            format!("---\ntitle: Round\nstatus: active\ntrust: {trust}\n---\nLook round.\n");
+        std::fs::create_dir_all(root.join("habits")).unwrap();
+        std::fs::write(root.join("habits/round.md"), habit).unwrap();
+        let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+        let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+        let store = daemon.arc_store().unwrap();
+        let ran = a_turn_above_guests("Look round.").replace("sender: Robin", "sense: habit");
+        let saved = store.put_session_history_blob_cas("habit:round", &ran, 0);
+        saved.unwrap().unwrap();
+        let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ouro_core::ModelEvent::Block(ContentBlock::text("Looked.")),
+                ouro_core::ModelEvent::Stop(ouro_core::StopReason::EndTurn),
+            ])
+        })));
+        let lanes = ouro_daemon::LaneExecutorRegistry::new(model.clone());
+        daemon.set_lane_executors(lanes.with_inner(model.clone()));
+        let mut by_hand = TurnRequest::new("owner", r#"/tool run_habit_now {"id":"round"}"#);
+        by_hand.trust = Trust::Family;
+        daemon.run_turn(&by_hand, &SyntheticModel).unwrap();
+        let sent = format!("{:?}", model.requests());
+        for kept in ["FOUND", "It is in."] {
+            assert_eq!(sent.contains(kept), whole, "{trust}: {sent}");
+        }
+        assert_eq!(sent.contains("body: "), whole, "{trust}: {sent}");
+    }
 }

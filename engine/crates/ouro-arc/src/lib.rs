@@ -51,7 +51,7 @@ pub use fts::{
     DEFAULT_MEMORY_LIMIT, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
     MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt,
     build_fts_query_candidates, dated_lines, lifecycle_open, record_due_ms, record_file_ms,
-    record_time_ms,
+    record_time_ms, without_forgotten,
 };
 pub use habits::{
     HabitInput, HabitSyncReceipt, is_operational_habit_file, is_valid_habit_definition,

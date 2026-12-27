@@ -354,6 +354,14 @@ impl Scan {
                 "Leave it as it is, or move it out of habits/ to clear this warning.".to_string(),
             );
         }
+        // Pausing it would leave the agent with no heartbeat at all.
+        if name == "heartbeat.md" {
+            return self.skip_habit(
+                rel,
+                "the built-in heartbeat runs in its place",
+                "To make it the agent's own, start habits/heartbeat.md with frontmatter that has title, cadence and status.".to_string(),
+            );
+        }
         let Ok(text) = std::str::from_utf8(&original) else {
             return self.skip_habit(
                 rel,
