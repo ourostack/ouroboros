@@ -126,6 +126,21 @@ struct Phone {
 type Chat = Arc<Mutex<Vec<u64>>>;
 
 impl SenseHandler for Phone {
+    fn reaction(&self, p: ouro_sense_sdk::ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push(format!("{} on {}", p.name, p.target_external_id));
+        if self.unconfirmed {
+            return Err(RpcError::new(code::INTERNAL_ERROR, "tapback receipt lost"));
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "reaction".into(),
+            delivered_at: 1,
+            other_message_ids: vec![],
+        })
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let files = p.attachments.iter().map(|file| {
             let held = std::fs::read_to_string(file.path.as_ref().unwrap()).unwrap();
@@ -2627,6 +2642,7 @@ impl World {
         };
         let capabilities = Capabilities {
             media_upload: true,
+            reactions: true,
             ..Capabilities::default()
         };
         let sense = self.connect(copy, capabilities, Arc::new(phone));
@@ -3614,6 +3630,90 @@ fn a_message_the_other_copy_sent_for_the_same_turn_is_not_sent_again() {
         (&json!(true), &json!("sent"), &json!("mini"))
     );
     assert_eq!(sent_by(&teams), 1);
+}
+
+fn tapback_from(copy: &Copy, input: &Value) -> JoinHandle<ouro_core::ToolOutcome> {
+    use ouro_core::{ToolCall, ToolExecutor};
+    let tools =
+        ouro_daemon::DaemonTools::new(copy.daemon.bundle().root().into(), copy.daemon.clock())
+            .with_sense_host(Arc::new(Mutex::new(Some(copy.host.clone()))))
+            .with_store(Arc::new(copy.store.clone()))
+            .with_copies(Arc::new(std::sync::OnceLock::from(copy.copies.clone())));
+    let mut ctx = ouro_mind::testing::tool_context();
+    ctx.action_key = Some("same-turn-action".into());
+    let call = ToolCall {
+        id: "call_0".into(),
+        name: "send_message".into(),
+        input: input.clone(),
+    };
+    std::thread::spawn(move || tools.execute(&call, &ctx))
+}
+
+#[test]
+fn a_tapback_made_before_takeover_is_not_toggled_by_the_other_copy() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let mut input =
+        json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+    for text in [false, true] {
+        if text {
+            input["text"] = json!("At seven.");
+            input["react_to"] = json!("map");
+        }
+        let local = tapback_from(&first, &input).join().unwrap();
+        assert!(!local.is_error, "{}", local.content);
+        let again = until_sent(&w, &[&first, &second], tapback_from(&second, &input));
+        println!(
+            "Takeover: {}; posts: {:?}",
+            again.content,
+            teams.sent.lock().unwrap()
+        );
+        assert!(!again.is_error, "{}", again.content);
+        let receipt: Value = serde_json::from_str(&again.content).unwrap();
+        assert_eq!(receipt["via"], "mini");
+        assert_eq!(receipt["reacted"], true);
+        assert_eq!(receipt["react_to"], input["react_to"]);
+        assert_eq!(receipt["delivered"] == true, text);
+        assert_eq!(sent_by(&teams), if text { 3 } else { 1 });
+    }
+    // If the sense moves, the original machine still knows what it sent locally.
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let moved = w.teams_on(&second);
+    w.pass(MINUTE, &[&first, &second]);
+    let again = until_sent(&w, &[&first, &second], tapback_from(&first, &input));
+    let receipt: Value = serde_json::from_str(&again.content).unwrap();
+    assert_eq!(receipt["reacted"], true);
+    assert_eq!(receipt["message_id"], "sent");
+    assert_eq!(sent_by(&moved), 0);
+}
+
+#[test]
+fn a_forwarded_tapback_with_a_lost_receipt_stays_uncertain_and_is_not_repeated() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_that(&first, true);
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let input =
+        json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+    for copy in [&second, &second, &first] {
+        let out = until_sent(&w, &up, tapback_from(copy, &input));
+        println!(
+            "Lost receipt: {}; posts: {:?}",
+            out.content,
+            teams.sent.lock().unwrap()
+        );
+        assert!(out.is_error && out.content.contains("unconfirmed"));
+        assert!(!out.content.contains("Nothing was sent"));
+        assert_eq!(*teams.sent.lock().unwrap(), ["heart on photo"]);
+    }
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let moved = w.teams_on(&second);
+    w.pass(MINUTE, &up);
+    let again = until_sent(&w, &up, tapback_from(&first, &input));
+    assert!(again.is_error && again.content.contains("unconfirmed"));
+    assert_eq!(sent_by(&moved), 0);
 }
 
 /// Windows moves no folder while a file in it is open, and the copies' git may have one open.

@@ -13,9 +13,11 @@
 //! holds up another call.
 
 use super::*;
-use crate::hands::tools::{phone_key, said_receipt, sent_key};
+use crate::hands::tools::{
+    TAPBACK_UNCONFIRMED, destination, phone_key, said_receipt, sent_key, tapback,
+};
 use crate::heart::monitors::ANOTHER_MACHINE;
-use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
+use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
 use ouro_core::{CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -534,6 +536,16 @@ impl Copies {
         let going_up = FILES_LIMIT * u32::from(!files.is_empty());
         let _within = cancel.within(going_up + Duration::from_millis(WAIT) + GIT_LIMIT);
         let sent = self.store.get_side_effect(key).ok().flatten();
+        if tool == For::SendMessage
+            && input.get("react").is_some()
+            && let Some(result) =
+                self.previous_tapback(input, &Self::call_id(session, key), sent.as_ref())
+        {
+            return result.map_err(|why| NoReceipt {
+                why,
+                never_sent: false,
+            });
+        }
         if let Some(receipt) = sent.and_then(|s| s.receipt) {
             return Ok(receipt.to_string());
         }
@@ -937,6 +949,12 @@ impl Copies {
         cancel.is_cancelled() || self.calls.stop.load(Ordering::SeqCst)
     }
 
+    /// The same whichever machine asks, including one that takes over another's turn.
+    pub(crate) fn call_id(session: &str, key: &str) -> String {
+        let id = Sha256::digest(format!("{session}\n{key}"));
+        id[..16].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// The call to leave, and whether another machine had left it before.
     #[allow(clippy::too_many_arguments)]
     fn new_call(
@@ -950,9 +968,7 @@ impl Copies {
         now: u64,
         cancel: &CancelToken,
     ) -> Result<(Call, bool), NoReceipt> {
-        // The same whichever machine asks, for one that takes over another's turn.
-        let id = Sha256::digest(format!("{session}\n{key}"));
-        let id: String = id[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let id = Self::call_id(session, key);
         let has = self.who_has(tool, sense, has_files(input), now);
         let before = match self.left_before(&id, has.is_ok(), cancel) {
             Ok(before) => before,
@@ -1159,6 +1175,21 @@ impl Copies {
                 };
             }
             let why = why.trim_end_matches('.');
+            if call.tool == For::SendMessage
+                && !ouro_core::waiting::sends_message(&call.input)
+                && let Ok(Some(tap)) = tapback(&call.input)
+            {
+                return if made_before.is_none()
+                    && matches!(tap.confirmed(&self.store, &call.id), Ok(None))
+                {
+                    call.tool.undone(why)
+                } else {
+                    NoReceipt {
+                        why: TAPBACK_UNCONFIRMED.into(),
+                        never_sent: false,
+                    }
+                };
+            }
             if untried() == Some(true) {
                 call.tool.undone(why)
             } else {
@@ -1170,6 +1201,35 @@ impl Copies {
             left_ms: call.left_ms,
             said,
         })
+    }
+
+    /// A tapback may already have gone out here before either copy took over the call.
+    fn previous_tapback(
+        &self,
+        input: &Value,
+        dispatch: &str,
+        primary: Option<&SideEffectRecord>,
+    ) -> Option<Result<String, String>> {
+        let tap = tapback(input).ok()??;
+        let to = destination(input).ok()?;
+        if let Some(row) = primary
+            && row.action == SENT_ELSEWHERE
+        {
+            return Some(Ok(row.receipt.as_ref()?.to_string()));
+        }
+        let confirmed = match tap.confirmed(&self.store, dispatch) {
+            Ok(status) => status,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        let mut receipt = if ouro_core::waiting::sends_message(input) {
+            said_receipt(input, primary?.receipt.as_ref()?)
+        } else if confirmed? {
+            json!({"sense":to.sense,"conversation_id":to.conversation_id})
+        } else {
+            return Some(Err(TAPBACK_UNCONFIRMED.into()));
+        };
+        tap.replay(&mut receipt, confirmed == Some(true));
+        Some(Ok(receipt.to_string()))
     }
 
     /// What came of `call` when this machine made it for a turn of its own, which the machine that
@@ -1185,17 +1245,23 @@ impl Copies {
         }
         let unsure = || Err("it was tried here before, and nothing says how it ended".into());
         if call.tool == For::SendMessage
+            && ouro_core::waiting::sends_message(&call.input)
             && host.is_some_and(|h| h.was_handed(sense, &call.key).unwrap_or(true))
         {
             return Some(unsure());
         }
         let row = match self.store.get_side_effect(&call.key) {
-            Ok(row) => row.filter(|row| row.status != SideEffectStatus::Cleared)?,
+            Ok(row) => row.filter(|row| row.status != SideEffectStatus::Cleared),
             Err(e) => return Some(Err(e.to_string())),
         };
-        Some(row.receipt.map_or_else(unsure, |receipt| {
+        if call.tool == For::SendMessage
+            && let Some(result) = self.previous_tapback(&call.input, &call.id, row.as_ref())
+        {
+            return Some(result);
+        }
+        Some(row?.receipt.map_or_else(unsure, |receipt| {
             Ok(match call.tool {
-                For::SendMessage => said_receipt(&call.input, &receipt),
+                For::SendMessage => said_receipt(&call.input, &receipt).to_string(),
                 _ => receipt.to_string(),
             })
         }))

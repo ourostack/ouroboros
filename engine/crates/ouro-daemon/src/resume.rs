@@ -248,6 +248,12 @@ pub(crate) fn find(
             };
             results.push(match receipt {
                 Some(receipt) => ContentBlock::tool_result(id, receipt, false),
+                None if name == "send_message"
+                    && !ouro_core::waiting::sends_message(input)
+                    && matches!(tools::tapback(input), Ok(Some(_))) =>
+                {
+                    ContentBlock::tool_result(id, tools::TAPBACK_UNCONFIRMED, true)
+                }
                 None => {
                     let why = cut_off_call(input).unwrap_or_else(|| OUTCOME_UNKNOWN.into());
                     ContentBlock::tool_result(id, why, true)

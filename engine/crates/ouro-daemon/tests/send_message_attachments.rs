@@ -34,10 +34,14 @@ struct Phone {
     sent: Mutex<Vec<OutboundParams>>,
     reactions: Mutex<Vec<ReactionParams>>,
     lose_receipt: AtomicBool,
+    lose_reaction: AtomicBool,
 }
 
-impl Phone {
-    fn receipt(&self, external_message_id: String) -> Result<DeliveryReceipt, RpcError> {
+impl SenseHandler for Phone {
+    fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let mut sent = self.sent.lock().unwrap();
+        let parts = params.attachments.len() + usize::from(!params.text.trim().is_empty());
+        sent.push(params);
         if self.lose_receipt.load(Ordering::SeqCst) {
             return Err(RpcError::new(
                 ouro_sense_sdk::code::INTERNAL_ERROR,
@@ -45,23 +49,27 @@ impl Phone {
             ));
         }
         Ok(DeliveryReceipt {
-            external_message_id,
+            external_message_id: format!("imsg-{}", sent.len()),
+            delivered_at: 1_000,
+            other_message_ids: (1..parts)
+                .map(|part| format!("imsg-{}-{part}", sent.len()))
+                .collect(),
+        })
+    }
+
+    fn reaction(&self, params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        self.reactions.lock().unwrap().push(params);
+        if self.lose_reaction.load(Ordering::SeqCst) {
+            return Err(RpcError::new(
+                ouro_sense_sdk::code::INTERNAL_ERROR,
+                "no receipt",
+            ));
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "tapback".into(),
             delivered_at: 1_000,
             other_message_ids: vec![],
         })
-    }
-}
-
-impl SenseHandler for Phone {
-    fn reaction(&self, params: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
-        self.reactions.lock().unwrap().push(params);
-        self.receipt("tapback".into())
-    }
-
-    fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        let mut sent = self.sent.lock().unwrap();
-        sent.push(params);
-        self.receipt(format!("imsg-{}", sent.len()))
     }
 }
 
@@ -365,7 +373,7 @@ fn retrying_a_tapback_never_toggles_it_or_repeats_the_text() {
     assert_eq!(only["react"], "heart");
     assert!(only.get("delivered").is_none() && only.get("message_id").is_none());
     assert_eq!(send(&tap).receipt()["reacted"], true);
-    w.phone.lose_receipt.store(true, Ordering::SeqCst);
+    w.phone.lose_reaction.store(true, Ordering::SeqCst);
     tap["react"] = json!("laugh");
     for _ in 0..2 {
         assert!(send(&tap).refusal().contains("unconfirmed"));
@@ -391,6 +399,98 @@ fn retrying_a_tapback_never_toggles_it_or_repeats_the_text() {
         landed,
         [("photo", "heart"), ("map", "heart"), ("map", "laugh")]
     );
+}
+
+#[test]
+fn interrupted_tapbacks_recover_only_the_confirmed_parts_without_resending() {
+    use ouro_core::{ContentBlock, Message, ModelEvent, StopReason, ToolCall, ToolExecutor};
+    use ouro_mind::testing::ScriptedModel;
+    for (with_text, lost) in [(false, false), (false, true), (true, false), (true, true)] {
+        let w = World::with_reactions(true);
+        w.phone.lose_reaction.store(lost, Ordering::SeqCst);
+        let mut req = TurnRequest::new("trip", "Acknowledge the photo.");
+        req.inbound_key = Some("arrival".into());
+        req.trust = Trust::Family;
+        let mut input =
+            json!({"sense":"imessage","conversation_id":CHAT,"react_to":"photo","react":"heart"});
+        if with_text {
+            input["text"] = json!("See you there.");
+        }
+        // The step made it to disk. The host ran the call but its result never reached the step.
+        let saved = json!([
+            Message::user_text(&req.message).with_id("turn:arrival"),
+            Message::assistant(vec![ContentBlock::tool_use(
+                "call_0",
+                "send_message",
+                input.clone()
+            )])
+            .with_id("step_1"),
+        ]);
+        let store = w.daemon.arc_store().unwrap();
+        store
+            .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
+            .unwrap();
+        let tools = ouro_daemon::DaemonTools::new(w.root.clone(), w.daemon.clock())
+            .with_sense_host(Arc::new(Mutex::new(w.daemon.sense_host())))
+            .with_store(Arc::new(store));
+        let mut ctx = ouro_mind::testing::tool_context();
+        ctx.session_id = req.session.clone();
+        ctx.action_key = Some("original-action".into());
+        let out = tools.execute(
+            &ToolCall {
+                id: "call_0".into(),
+                name: "send_message".into(),
+                input,
+            },
+            &ctx,
+        );
+        assert_eq!(out.is_error, lost && !with_text, "{}", out.content);
+        let model = ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("Noted.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let report = w.daemon.run_turn(&req, &model).unwrap();
+        let seen = model.requests();
+        let (result, error) = seen[0]
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|b| match b {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } if tool_use_id == "call_0" => Some((content, *is_error)),
+                _ => None,
+            })
+            .expect("missing resumed result");
+        println!("Resumed (text={with_text}, lost={lost}): {result}");
+        assert_eq!(error, lost && !with_text);
+        if error {
+            assert!(result.contains("unconfirmed") && result.contains("check"));
+        } else {
+            let receipt: Value = serde_json::from_str(result).unwrap();
+            assert_eq!(receipt["reacted"], !lost);
+            assert_eq!(receipt["react_to"], "photo");
+            assert_eq!(receipt["react"], "heart");
+            assert_eq!(receipt["replayed"], true);
+            assert_eq!(receipt["delivered"] == true, with_text);
+            if lost {
+                assert!(
+                    receipt["reaction_error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("unconfirmed")
+                );
+            }
+        }
+        assert_eq!(report.delivered.len(), usize::from(with_text));
+        assert_eq!(w.sent().len(), usize::from(with_text));
+        assert_eq!(w.phone.reactions.lock().unwrap().len(), 1);
+    }
 }
 
 #[test]
