@@ -1,0 +1,1 @@
+One long conversation no longer shuts out other people. Messages from known senders are saved even when every turn is busy. Follow-ups can join a running turn, and chats waiting for a turn get a turn each in order.
