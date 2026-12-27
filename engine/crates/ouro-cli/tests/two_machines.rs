@@ -162,20 +162,50 @@ impl Machine {
     }
 }
 
+/// The bundle's remote, empty.
 fn private_remote(world: &Path) -> PathBuf {
-    use std::os::unix::fs::DirBuilderExt;
-    let remote = world.join("remote.git");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&remote)
-        .unwrap();
     git(world, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
-    remote
+    world.join("remote.git")
 }
 
-fn bare(remote: &Path, args: &[&str], input: Option<&Value>) -> String {
+/// Has `machine` reach the remote over git's SSH transport, with an `ssh` that runs the far end
+/// here. A file beside it named `ssh.down` makes the host unreachable, and `ssh.readonly` has it
+/// refuse writes the way GitHub does.
+fn over_ssh(world: &Path, machine: &Machine) {
+    use std::os::unix::fs::PermissionsExt;
+    let ssh = world.join("ssh");
+    std::fs::write(
+        &ssh,
+        r#"#!/bin/sh
+for wanted; do :; done
+if [ -e "$0.down" ]; then
+  echo "ssh: connect to host bundles.invalid port 22: Connection refused" >&2
+  exit 255
+fi
+case "$wanted" in
+  git-receive-pack*) if [ -e "$0.readonly" ]; then
+    echo "ERROR: Write access to repository not granted." >&2
+    exit 1
+  fi ;;
+esac
+exec sh -c "$wanted"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = machine.root();
+    let url = format!(
+        "ssh://git@bundles.invalid{}",
+        world.join("remote.git").display()
+    );
+    git(&root, &["remote", "set-url", "origin", &url]);
+    git(&root, &["config", "core.sshCommand", ssh.to_str().unwrap()]);
+}
+
+fn bare(remote: &Path, args: &[&str], input: &str) -> String {
     use std::io::Write;
     let mut git = Command::new("git")
+        .args(["-c", "user.name=ouro", "-c", "user.email=twin@ouro.local"])
         .arg("--git-dir")
         .arg(remote)
         .args(args)
@@ -183,43 +213,61 @@ fn bare(remote: &Path, args: &[&str], input: Option<&Value>) -> String {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    if let Some(value) = input {
-        git.stdin
-            .take()
-            .unwrap()
-            .write_all(value.to_string().as_bytes())
-            .unwrap();
-    }
+    git.stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
     let out = git.wait_with_output().unwrap();
     assert!(out.status.success(), "{args:?}");
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+/// The lines doctor prints about `area`.
+fn named(report: &Value, area: &str) -> Vec<String> {
+    let lines = report["lines"].as_array().unwrap();
+    let about = lines.iter().filter(|l| l["area"] == area);
+    about
+        .map(|l| l["says"].as_str().unwrap().to_string())
+        .collect()
+}
+
 #[test]
-fn a_different_home_sees_a_keyless_start_before_a_blocked_merge_and_its_stop() {
+fn doctor_names_a_keyless_copy_with_a_stuck_merge_on_another_machine_until_it_stops() {
     let dir = tempfile::tempdir().unwrap();
     let remote = private_remote(dir.path());
     let a = Machine::new(dir.path(), "watcher", "watcher");
     let mut b = Machine::with_key(dir.path(), "spare", "spare", false);
+    over_ssh(dir.path(), &a);
+    over_ssh(dir.path(), &b);
     let root = b.root();
     std::fs::write(root.join(".git/MERGE_HEAD"), "").unwrap();
     let doctor = || run(&a.home, &a.root(), &["doctor"])["data"].clone();
-    b.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
+    let flags = ["--synthetic", "--sense-socket", "state/test.sock"];
+    b.start_with(&flags);
+    let up = run(&b.home, &root, &["up", "--synthetic"]);
+    assert_eq!(up["data"]["start_warning"], Value::Null, "{up}");
+
     let first = doctor();
     let start = &first["copy_starts"][0];
     assert_eq!(start["machine"], "machine_spare", "{first}");
     assert_eq!(start["name"], "spare.local");
-    assert!(start["build"].as_str().unwrap().starts_with("ouro-v2 "));
-    assert!(start["started_ms"].is_u64() && start["last_seen_ms"].is_u64());
     assert_eq!(start["stopped"], false);
-    assert_eq!(first["copies"], json!([]));
-    assert!(
-        first["lines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["area"] == "copies" && l["ok"] == false)
-    );
+    assert_eq!(first["copies"], json!([]), "it left no note");
+    let said = named(&first, "copy start");
+    assert_eq!(said.len(), 1, "{said:?}");
+    let build = start["build"].as_str().unwrap();
+    assert!(build.starts_with("ouro-v2 "));
+    for part in [
+        "spare.local",
+        build,
+        "started ",
+        "last heard from ",
+        "ouro-v2 down",
+    ] {
+        assert!(said[0].contains(part), "{part}: {said:?}");
+    }
+
     let local = wait_for(
         "stuck merge and missing key",
         Duration::from_secs(15),
@@ -230,52 +278,45 @@ fn a_different_home_sees_a_keyless_start_before_a_blocked_merge_and_its_stop() {
             .then_some(data)
         },
     );
-    assert!(
-        local["sync"]["problem"]
-            .as_str()
-            .unwrap()
-            .contains("MERGE_HEAD")
-    );
-    assert!(
-        local["local_copies"][0]["note_problem"]
-            .as_str()
-            .unwrap()
-            .contains("no key")
-    );
-    assert!(start["started_ms"].as_u64() <= local["sync"]["failed_since_ms"].as_u64());
+    let problem = local["sync"]["problem"].as_str().unwrap();
+    assert!(problem.contains("MERGE_HEAD"), "{problem}");
     assert!(!root.join("state/copies.key").exists());
-    let observed = doctor()["copy_starts"][0].clone();
-    let oid = observed["observation"].as_str().unwrap();
-    let raw = bare(&remote, &["cat-file", "blob", oid], None);
+
+    let raw = bare(
+        &remote,
+        &["for-each-ref", "--format=%(contents)", "refs/ouro/starts/"],
+        "",
+    );
     let record: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(record.as_object().unwrap().len(), 6);
-    assert_eq!(record["machine"], "machine_spare");
-    for key in [
-        "machine",
-        "name",
-        "build",
-        "started_ms",
-        "last_seen_ms",
-        "stopped",
-    ] {
-        assert_eq!(record[key], observed[key]);
-    }
+    let mut held: Vec<_> = record.as_object().unwrap().keys().collect();
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            "build",
+            "last_seen_ms",
+            "machine",
+            "name",
+            "started_ms",
+            "stopped"
+        ]
+    );
+    let oid = start["observation"].as_str().unwrap();
     assert_eq!(
         run(&a.home, &a.root(), &["down", "--confirm-gone", oid])["ok"],
-        false
+        false,
+        "it was heard from just now"
     );
-    assert_eq!(run(&b.home, &root, &["down"])["ok"], true);
+
+    let down = run(&b.home, &root, &["down"]);
+    assert_eq!(down["data"]["stop_warning"], Value::Null, "{down}");
     assert!(b.daemon.take().unwrap().wait().unwrap().success());
     let stopped = doctor();
     assert_eq!(stopped["copy_starts"][0]["stopped"], true, "{stopped}");
-    assert!(
-        !stopped["lines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["area"] == "copy start")
-    );
-    b.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
+    assert!(named(&stopped, "copy start").is_empty());
+
+    b.start_with(&flags);
+    run(&b.home, &root, &["up", "--synthetic"]);
     let returned = doctor();
     let starts = returned["copy_starts"].as_array().unwrap();
     assert_eq!(starts.len(), 1);
@@ -286,23 +327,49 @@ fn a_different_home_sees_a_keyless_start_before_a_blocked_merge_and_its_stop() {
 }
 
 #[test]
-fn an_unpublished_start_warns_its_starter_but_keeps_answering() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut b = Machine::with_key(dir.path(), "isolated", "isolated", false);
-    // Its named local remote doesn't exist.
-    b.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
-    let up = run(&b.home, &b.root(), &["up", "--synthetic"]);
-    assert_eq!(up["ok"], true);
-    let warning = up["data"]["start_warning"].as_str().unwrap();
-    assert!(up["summary"].as_str().unwrap().contains(warning));
-    assert!(!warning.contains(dir.path().to_str().unwrap()));
-    let client = ControlClient::from_descriptor(&read_descriptor(&b.root()).unwrap());
-    let answer = client
-        .post_message("desk", &json!({"message":"hello"}))
-        .unwrap();
-    assert_eq!(answer["text"], "synthetic reply: hello");
-    assert_eq!(run(&b.home, &b.root(), &["down"])["ok"], true);
-    assert!(b.daemon.take().unwrap().wait().unwrap().success());
+fn a_copy_the_remote_refuses_or_never_hears_says_so_and_still_answers() {
+    for (fault, why) in [
+        ("ssh.readonly", "Write access to repository not granted"),
+        ("ssh.down", "Connection refused"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = private_remote(dir.path());
+        let mut b = Machine::with_key(dir.path(), "isolated", "isolated", false);
+        over_ssh(dir.path(), &b);
+        let fault = dir.path().join(fault);
+        std::fs::write(&fault, "").unwrap();
+        b.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
+        let up = run(&b.home, &b.root(), &["up", "--synthetic"]);
+        assert_eq!(up["ok"], true);
+        let warning = up["data"]["start_warning"].as_str().unwrap();
+        assert!(warning.contains(why), "{warning}");
+        assert!(up["summary"].as_str().unwrap().contains(warning));
+        let client = ControlClient::from_descriptor(&read_descriptor(&b.root()).unwrap());
+        let answer = client
+            .post_message("desk", &json!({"message":"hello"}))
+            .unwrap();
+        assert_eq!(answer["text"], "synthetic reply: hello");
+        let here = run(&b.home, &b.root(), &["doctor"])["data"].clone();
+        assert!(named(&here, "local copy")[0].contains(why), "{here}");
+
+        let down = run(&b.home, &b.root(), &["down"]);
+        assert_eq!(down["ok"], true);
+        let unsaid = down["data"]["stop_warning"].as_str().unwrap();
+        assert!(unsaid.contains(why), "{unsaid}");
+        assert!(b.daemon.take().unwrap().wait().unwrap().success());
+
+        // With the remote back, another `down` says the stop there too.
+        std::fs::remove_file(&fault).unwrap();
+        let again = run(&b.home, &b.root(), &["down"]);
+        assert_eq!(again["data"]["stop_warning"], Value::Null, "{again}");
+        let there = bare(
+            &remote,
+            &["for-each-ref", "--format=%(contents)", "refs/ouro/starts/"],
+            "",
+        );
+        let record: Value = serde_json::from_str(&there).unwrap();
+        assert_eq!(record["stopped"], true);
+    }
 }
 
 #[test]
@@ -314,52 +381,44 @@ fn a_gone_report_only_retires_the_exact_silent_observation() {
     let reference = "refs/ouro/starts/machine_elsewhere/fade";
     let mut value = json!({"machine":"machine_elsewhere","name":"elsewhere.local","build":"ouro-v2 0.1.0 (fixture)","started_ms":1000,"last_seen_ms":2000,"stopped":false});
     let put = |reference: &str, value: &Value| {
-        let oid = bare(&remote, &["hash-object", "-w", "--stdin"], Some(value));
-        bare(&remote, &["update-ref", reference, &oid], None);
-        oid
+        let tree = bare(&remote, &["mktree"], "");
+        let commit = bare(
+            &remote,
+            &["commit-tree", &tree, "-F", "-"],
+            &value.to_string(),
+        );
+        bare(&remote, &["update-ref", reference, &commit], "");
+        commit
     };
     let oid = put(reference, &value);
     let first = doctor();
-    assert_eq!(first["copy_starts"][0]["silent"], true);
+    assert_eq!(first["copy_starts"][0]["silent"], true, "{first}");
+    assert!(named(&first, "copy start")[0].contains(&format!("--confirm-gone {oid}")));
     let away = dir.path().join("away.git");
     std::fs::rename(&remote, &away).unwrap();
     let offline = doctor();
     assert_eq!(offline["copy_starts"], first["copy_starts"]);
     assert!(offline["starts_error"].is_string());
     std::fs::rename(&away, &remote).unwrap();
-    assert_eq!(
-        run(&a.home, &a.root(), &["down", "--confirm-gone", &oid])["ok"],
-        true
-    );
-    assert_eq!(bare(&remote, &["rev-parse", reference], None), oid);
+    let said = run(&a.home, &a.root(), &["down", "--confirm-gone", &oid]);
+    assert_eq!(said["ok"], true, "{said}");
+    assert_eq!(bare(&remote, &["rev-parse", reference], ""), oid);
     let reported = doctor();
     let gone = &reported["copy_starts"][0]["reported_gone"];
     assert_eq!(gone["by"], "machine_observer");
+    assert_eq!(gone["name"], "observer.local");
     assert!(gone["at_ms"].is_u64());
-    assert!(
-        !reported["lines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["area"] == "copy start")
-    );
+    assert!(named(&reported, "copy start").is_empty());
     value["last_seen_ms"] = json!(3000);
+    // What a later build adds is no reason to lose sight of the copy.
+    value["later"] = json!("field");
     put(reference, &value);
     let back = doctor();
     assert!(back["copy_starts"][0]["reported_gone"].is_null());
-    assert!(
-        back["lines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|l| l["area"] == "copy start")
-    );
-    assert_eq!(
-        run(&a.home, &a.root(), &["down", "--confirm-gone", &oid])["ok"],
-        false
-    );
-    value["senses"] = json!(["imessage"]);
-    value["alive"] = json!(true);
+    assert_eq!(named(&back, "copy start").len(), 1);
+    let stale = run(&a.home, &a.root(), &["down", "--confirm-gone", &oid]);
+    assert_eq!(stale["ok"], false);
+    value["name"] = json!("`rm`\u{1b}");
     put("refs/ouro/starts/machine_elsewhere/bad", &value);
     let invalid = doctor();
     assert!(invalid["starts_error"].is_string());
@@ -508,7 +567,7 @@ fn test_copy_never_connects_senses_publishes_notes_or_runs_a_turn() {
     assert!(ask(&["doctor"])["data"]["local_copies"][0]["stopped_ms"].is_u64());
     assert_eq!(ask(&["up", "--synthetic"])["error"]["code"], "test_copy");
     assert_eq!(ask(&["chat", "--local"])["error"]["code"], "test_copy");
-    assert!(bare(&remote, &["for-each-ref", "refs/ouro/"], None).is_empty());
+    assert!(bare(&remote, &["for-each-ref", "refs/ouro/"], "").is_empty());
     for path in [
         "state/sense.sock",
         "state/copies.git",

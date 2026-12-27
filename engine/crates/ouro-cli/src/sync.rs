@@ -891,7 +891,7 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn safe_problem(why: &str) -> String {
+pub(crate) fn safe_problem(why: &str) -> String {
     // Git can echo the full remote URL, including user information, in its error.
     if why.contains("://") && why.contains('@') {
         return "git could not sync the bundle; check the remote address and sign-in".into();

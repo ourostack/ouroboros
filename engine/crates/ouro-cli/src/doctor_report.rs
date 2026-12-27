@@ -2167,12 +2167,17 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         out.extend(teams_bot_line(&data["copies"]));
     }
     out.extend(crate::copy_inventory::lines(data));
+    // A start record says more about the same machine.
+    let named = crate::copy_inventory::named(data);
     let remote = data["copies"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|c| c["here"] != true && c["stopped"] != true && c["alive"] != true);
-    for copy in remote.chain(data["silent_copies"].as_array().into_iter().flatten()) {
+    for copy in remote
+        .chain(data["silent_copies"].as_array().into_iter().flatten())
+        .filter(|c| c["machine"].is_null() || named.iter().all(|n| n["machine"] != c["machine"]))
+    {
         let machine = if copy["unreadable"] == true {
             text(&copy["machine"])
         } else {
