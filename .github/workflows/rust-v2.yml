@@ -201,8 +201,12 @@ jobs:
         if: ${{ !startsWith(matrix.part, 'daemon') }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # Most of these tests wait for a clock, a retry or another process, so one per processor, Cargo's
+      # default, leaves Linux's 4 processors idle and takes 20 minutes instead of 11.
+      # 16: Claude 12-27, #3998; measured, five full runs of the daemon's tests at 16 without a failure.
+      # macOS and Windows start processes more slowly and aren't measured yet.
       - name: Test
-        run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}
+        run: cargo test ${{ matrix.tests }} --locked ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || matrix.only }}
 
       # It replaces the runner's own login keychain, so it goes last.
       - name: Set the login keychain aside, as macOS can at a restart
