@@ -91,7 +91,7 @@ pub(crate) fn backup_problem(d: &Value) -> Option<String> {
 }
 
 /// Whether a backup with the problem `now` may still have the one it was `told` of. An unread
-/// vault settles nothing. An untested backup may still be refused, but it isn't missing.
+/// vault settles only that there is one. An untested backup may still be refused, but it isn't missing.
 pub(crate) fn may_still_be(now: &str, told: &str) -> bool {
     match now.strip_suffix(" untested") {
         Some(backup) => told.strip_suffix(" refused") == Some(backup),
@@ -99,7 +99,7 @@ pub(crate) fn may_still_be(now: &str, told: &str) -> bool {
             now.ends_with(" vault backup")
                 && told
                     .strip_prefix(now)
-                    .is_some_and(|rest| rest.starts_with(' '))
+                    .is_some_and(|rest| rest.starts_with(' ') && rest != " without a vault")
         }
     }
 }
@@ -738,6 +738,24 @@ mod tests {
             assert!(crate::doctor_tell::news(&unconfirmed, &told).1.is_empty());
         }
         assert_eq!(crate::doctor_tell::news(&check(None, 200), &told).1, [key]);
+    }
+
+    #[test]
+    fn a_backup_result_settles_only_what_it_proves() {
+        let holds = |now: &str, told: &str| {
+            may_still_be(
+                &format!("`p` vault backup{now}"),
+                &format!("`p` vault backup{told}"),
+            )
+        };
+        assert!(holds("", " refused") && holds("", " missing") && holds("", " untested"));
+        assert!(!holds("", " without a vault"));
+        assert!(holds(" untested", " refused") && !holds(" untested", " missing"));
+        assert!(!holds(" missing", " refused") && !holds(" without a vault", " refused"));
+        assert!(!may_still_be(
+            "`p` vault backup",
+            "`q` vault backup refused"
+        ));
     }
 
     #[test]
