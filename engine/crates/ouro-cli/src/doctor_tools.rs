@@ -72,7 +72,7 @@ pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
 pub(crate) struct OneMac {
     pub line: Line,
     /// Whether it is known not to work, from here or through another of the agent's machines.
-    lacking: bool,
+    pub lacking: bool,
 }
 
 /// `copies` is what the report says of the agent's machines.

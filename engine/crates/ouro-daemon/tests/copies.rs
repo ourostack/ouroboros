@@ -13,8 +13,8 @@ use ouro_core::{
 use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
-    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report,
-    report_at,
+    AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Kind, Place, had_elsewhere_at,
+    health, report, report_at,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -1597,6 +1597,38 @@ fn a_copy_stopped_while_it_reads_the_notes_still_says_that_it_stopped() {
     let mut studio = said.as_array().unwrap().iter();
     let studio = studio.find(|c| c["name"] == "studio").unwrap();
     assert_eq!(studio["stopped"], true, "{studio}");
+}
+
+/// A daemon that stops has closed its senses, and the machine an agent left may be gone for good.
+#[test]
+fn a_machine_gone_for_weeks_still_says_what_last_worked_there() {
+    const DAYS: u64 = 24 * 60 * MINUTE;
+    let w = World::new();
+    let b = w.start("studio");
+    b.copies.beat();
+    // It comes up again with nothing connected, and says so.
+    let again = Copies::new(
+        w.place("studio", "studio", "host-studio"),
+        b.store.clone(),
+        w.clock.clone(),
+        Box::new(Here::default),
+        b.daemon.telemetry_sink(),
+    );
+    w.clock.advance(2 * DAYS);
+    again.beat();
+    w.clock.advance(30 * DAYS);
+
+    let a = w.start("mini");
+    a.copies.beat();
+    let place = w.place("mini", "mini", "host-mini");
+    let found = had_elsewhere_at(&place, w.clock.now_ms());
+    assert_eq!(found.machines, ["studio"]);
+    let texts = found.had.iter().find(|h| h.name == "imessage").unwrap();
+    assert_eq!((texts.kind, texts.on.as_str()), (Kind::Sense, "studio"));
+    assert!(texts.ago_ms >= 32 * DAYS && !texts.alive, "{texts:?}");
+    // Every machine lists its own tasks, so a move can't lose that.
+    let tasks = For::ListScheduledTasks.tool();
+    assert!(found.had.iter().all(|h| h.name != tasks), "{found:?}");
 }
 
 /// Copies on one machine go down together, and two that share a machine id share one note, so

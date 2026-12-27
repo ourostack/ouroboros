@@ -723,6 +723,7 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
             continue;
         };
         if let Some(says) = answer["says"].as_str() {
+            s["tried"] = json!(true);
             if s["ok"] == false {
                 continue;
             }
@@ -1796,8 +1797,7 @@ fn stderr_tail(kept: &std::path::Path, file: &std::path::Path) -> Option<String>
     Some(format!("…{}", &tail[cut..]))
 }
 
-fn is_desk_server(server: &Value) -> bool {
-    let name = text(&server["name"]);
+pub(crate) fn is_desk_server(name: &str) -> bool {
     name == "desk" || name.starts_with("desk-")
 }
 
@@ -1809,7 +1809,9 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
     let Some(servers) = mcp["servers"].as_array() else {
         return Vec::new();
     };
-    let servers: Vec<&Value> = servers.iter().filter(|s| !is_desk_server(s)).collect();
+    let servers: Vec<&Value> = (servers.iter())
+        .filter(|s| !is_desk_server(&text(&s["name"])))
+        .collect();
     if servers.is_empty() {
         return Vec::new();
     }
