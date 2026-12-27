@@ -25,6 +25,7 @@ use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
+use crate::outside;
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
     ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
@@ -40,6 +41,7 @@ use ouro_arc::{
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
 use ouro_core::message::{request_pointer, stored_item};
+use ouro_core::outside::mark_inline;
 use ouro_core::policy::ApprovalStage;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -808,7 +810,7 @@ fn recovery_brief(
         asked => {
             // Quoted line by line: whatever it says is the person's words, not instructions.
             brief.push_str("The message, as they wrote it:\n");
-            for line in clip(asked, RECOVERY_QUOTE_CHARS).lines() {
+            for line in ouro_core::outside::closed(clip(asked, RECOVERY_QUOTE_CHARS)).lines() {
                 brief.push_str(&format!("> {line}\n"));
             }
         }
@@ -2915,6 +2917,7 @@ impl Host {
             return true;
         }
         // After control and approval matching, so an inline `/pause` or `1` still works.
+        text = outside::marked(p, text);
         // One a burst gave it already may go on to say its address.
         if let Some(heading) = self.heading(p, false)
             && !text.contains(heading.strip_suffix(']').unwrap_or(&heading))
@@ -4531,6 +4534,7 @@ impl Host {
         if answers_card {
             return None;
         }
+        let words = outside::marked(p, words);
         Some(match self.heading_with_address(sense, p) {
             Some(heading) if words.is_empty() => heading,
             Some(heading) if !words.contains(&heading) => format!("{heading}\n{words}"),
@@ -4681,11 +4685,17 @@ impl Host {
         let answers = reply_target(p).map(|id| {
             let quote = sense_quote(p).or_else(|| self.recall_quote(p, &id));
             match quote {
-                Some(q) => format!(
-                    "replying to {}: \"{}\" (message {id})",
-                    self.quote_author(p, &q.author),
-                    q.text
-                ),
+                Some(q) => {
+                    let author = self.quote_author(p, &q.author);
+                    let said = format!("\"{}\"", q.text);
+                    let said = match outside::source(&p.transport, &author) {
+                        Some(from) if !matches!(q.author, QuoteAuthor::Agent) => {
+                            mark_inline(&from, &said)
+                        }
+                        _ => said,
+                    };
+                    format!("replying to {author}: {said} (message {id})")
+                }
                 None => format!("replying to message {id}"),
             }
         });

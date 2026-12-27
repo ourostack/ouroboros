@@ -849,6 +849,10 @@ pub struct ToolDescriptor {
     /// count: a delete is idempotent, and "don't delete it" must still stop it.
     #[serde(default)]
     pub takes_repeatable: bool,
+    /// Where its results' words come from, when nobody in the chat and not the agent wrote
+    /// them: each result is marked with it, or with the exact place the result names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<String>,
 }
 
 /// The argument a call sets when running it twice does no harm.
@@ -864,12 +868,19 @@ impl ToolDescriptor {
             confirm: false,
             defer_loading: false,
             takes_repeatable: false,
+            outside: None,
         }
     }
 
     /// Lets a call of this tool say it is [`REPEATABLE`].
     pub fn with_repeatable(mut self) -> Self {
         self.takes_repeatable = true;
+        self
+    }
+
+    /// Says its results hold words `from` outside the chat (see [`crate::outside`]).
+    pub fn with_outside(mut self, from: impl Into<String>) -> Self {
+        self.outside = Some(from.into());
         self
     }
 
