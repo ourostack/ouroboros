@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod backup_model;
 mod boot;
 mod capabilities;
 mod child_registry;

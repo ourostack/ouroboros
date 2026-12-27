@@ -4,6 +4,7 @@
 use crate::message::{ContentBlock, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -836,6 +837,41 @@ pub struct ModelRequest {
     pub thinking: Option<ThinkingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Who words what a backup model is told. Never sent or saved.
+    #[serde(skip)]
+    pub on_backup: Option<BackupTeller>,
+}
+
+/// A lane's backup model that is about to be asked, because those before it didn't answer.
+pub struct StandIn<'a> {
+    /// Each as `provider/model`.
+    pub backup: &'a str,
+    /// The models asked before it, the lane's own first, each with why it didn't answer.
+    pub out: &'a [(String, ModelError)],
+}
+
+/// What a turn wants to say and hear when its lane has backup models.
+pub trait OnBackup: Send + Sync {
+    /// A line for the backup's copy of the request.
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String>;
+    /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step, from
+    /// that model or `by_backup`. `ends_turn` when the answer asks for no tool.
+    fn answered(&self, main: &str, by_backup: bool, ends_turn: bool);
+}
+
+#[derive(Clone)]
+pub struct BackupTeller(pub Arc<dyn OnBackup>);
+
+impl fmt::Debug for BackupTeller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BackupTeller")
+    }
+}
+
+impl PartialEq for BackupTeller {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl ModelRequest {
@@ -849,6 +885,7 @@ impl ModelRequest {
             max_tokens: DEFAULT_MAX_TOKENS,
             thinking: None,
             effort: None,
+            on_backup: None,
         }
     }
 
@@ -870,6 +907,7 @@ impl ModelRequest {
             max_tokens: self.max_tokens,
             thinking: self.thinking.clone(),
             effort: self.effort,
+            on_backup: self.on_backup.clone(),
         }
     }
 

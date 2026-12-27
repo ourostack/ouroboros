@@ -105,6 +105,8 @@ pub struct TurnConfig {
     pub rest_enabled: bool,
     /// What the turn answers, which its calls' [`ToolContext::action_key`]s come from.
     pub cause: Option<Arc<Cause>>,
+    /// Who words what a backup model is told when it answers a step of this turn.
+    pub on_backup: Option<crate::BackupTeller>,
 }
 
 /// The message or occurrence a turn answers, and how often it has made each call.
@@ -164,6 +166,7 @@ impl TurnConfig {
             chat: None,
             rest_enabled: false,
             cause: None,
+            on_backup: None,
         }
     }
 }
@@ -5928,6 +5931,7 @@ fn drive(
         request.max_tokens = cfg.max_tokens;
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
+        request.on_backup = cfg.on_backup.clone();
 
         if let Some(fence) = dctx.ownership_fence {
             fence.verify_still_owner()?;
