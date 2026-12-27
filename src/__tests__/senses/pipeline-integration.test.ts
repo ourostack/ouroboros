@@ -169,6 +169,20 @@ describe("pipeline integration — full UX/AX scenarios", () => {
       pull.mockResolvedValue({ ok: false, error: "git fetch failed: Permission denied (publickey)." })
       expect(await warning("git push timed out")).toContain("git fetch failed")
       expect(await warning("merge conflict")).toContain("git fetch failed")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: Could not resolve host: fake.invalid" })
+      expect(await warning("git push failed: Could not resolve host: fake.invalid")).toBe("I couldn't reach the remote.")
+      expect(await warning("git push failed: Connection refused")).toContain("Could not resolve host")
+      expect(await warning("git push failed: Could not resolve host: elsewhere.invalid")).toContain("fake.invalid")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: unknown failure" })
+      expect(await warning("git push failed: unknown failure")).toContain("git fetch failed")
+      pull.mockResolvedValue({ ok: false, error: "git merge failed: Connection refused" })
+      expect(await warning("git push failed: Connection refused")).toContain("git merge failed")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: git@one.invalid: Permission denied (publickey)." })
+      expect(await warning("git push failed: git@two.invalid: Permission denied (publickey).")).toContain("one.invalid")
+      pull.mockResolvedValue({ ok: false, error: "git fetch timed out after 10000 ms" })
+      expect(await warning("git push timed out after 60000 ms")).toBe("I couldn't reach the remote.")
+      pull.mockResolvedValue({ ok: false, error: "git fetch failed: Connection refused" })
+      expect(await warning("git push failed: could not check whether origin is empty before pushing to it: git ls-remote failed: Connection refused")).toBe("I couldn't reach the remote.")
     } finally {
       render.mockRestore()
       pull.mockRestore()
@@ -176,7 +190,10 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     }
   })
 
-  it.each(["interrupted", "prompt fallback", "hidden failures", "repeated crash", "daemonless CLI", "stale socket", "heartbeat"])("private bundle sync notice delivery: %s", async (scenario) => {
+  it.each([
+    "interrupted", "prompt fallback", "hidden failures", "repeated crash", "daemonless CLI", "stale socket", "heartbeat",
+    "due before health", "due after skipped pull", "matching DNS failures",
+  ])("private bundle sync notice delivery: %s", async (scenario) => {
     const bundlesRoot = path.dirname(agentRoot)
     const pendingDir = getPrivateRuntimePendingDir(getAgentName(), agentRoot)
     const pendingSync = sync.pendingSyncPath(agentRoot)
@@ -210,7 +227,7 @@ describe("pipeline integration — full UX/AX scenarios", () => {
         async streamTurn({ messages }) {
           const prompt = messages.find((message) => message.role === "system")?.content
           if (typeof prompt !== "string") throw new Error("missing system prompt")
-          requests.push(prompt.split("\n").filter((line) => /bundle sync:|2 h 14 min|publickey|SSH key|pending sync from a prior turn/i.test(line)))
+          requests.push(prompt.split("\n").filter((line) => /bundle sync:|2 h 14 min|publickey|SSH key|pending sync from a prior turn|could not resolve host|couldn't reach the remote/i.test(line)))
           if (outcome === "aborted" || requests.length > 1) {
             controller.abort()
             throw new Error("interrupted")
@@ -242,6 +259,30 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     }
     try {
       vi.setSystemTime(now)
+      if (scenario.startsWith("due ") || scenario === "matching DNS failures") {
+        const start = now - 16 * 60_000
+        const reason = "Could not resolve host: fake.invalid"
+        fs.writeFileSync(pendingSync, JSON.stringify({
+          firstFailedAt: new Date(start).toISOString(), failedAt: new Date(start + 60_000).toISOString(),
+          consecutiveFailures: 2, error: `git push failed: ${reason}`, classification: "unknown",
+        }))
+        if (scenario === "matching DNS failures") {
+          pull.mockResolvedValue({ ok: false, error: `git fetch failed: ${reason}` })
+          expect(check().status).toBe("warn")
+        } else {
+          pull.mockResolvedValue({ ok: true, busy: scenario === "due after skipped pull" })
+          vi.setSystemTime(start + 60_000)
+          expect(check().status).toBe("warn")
+          expect(await turn("rested")).toEqual([])
+          vi.setSystemTime(now)
+          expect(await turn("rested", true)).toEqual([])
+        }
+        const first = await turn("rested")
+        check()
+        expect(await turn("rested")).toEqual([])
+        expect(first).toEqual([expect.stringMatching(/16 min.*couldn't reach the remote/)])
+        return
+      }
       if (scenario === "heartbeat") {
         const { createPrivateRuntimeWorker } = await import("../../senses/private-runtime-worker")
         fs.mkdirSync(path.join(agentRoot, "habits"), { recursive: true })
