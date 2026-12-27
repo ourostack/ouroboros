@@ -32,9 +32,16 @@ fn pattern(text: &str) -> Regex {
 static ON_REFS: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(
         "(?i)\\b(?:until|once|when|not before|this line after)\\s+\
-        (?:(?:the )?(?:revert|merge) of )?(?:(?:the )?(?:PR|pull request|issue) )?\
+        (?:(?:the )?(?:revert|merge) of )?(?:(?:the )?(?:PR|pull request|issue) )?[\\[*`]*\
         (?P<refs>{REF}(?:(?:, and |, | and ){REF})*)"
     ))
+});
+/// What follows a reference when the wait is for something later than its merge, which GitHub's
+/// answer about it can't settle: `#12's tests finish`, `#12 is released`.
+static LATER: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?i)^(?:['’]s\b|[^.;:\w]*(?:is|are|has been|have been) (?:released|published|installed|deployed|live)\b)",
+    )
 });
 static ON_DAY: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
@@ -159,6 +166,13 @@ fn notes(arc: &ArcStore, root: &Path) -> Vec<Note> {
     notes
 }
 
+/// The waits in `text` that end when their references do.
+fn on_refs(text: &str) -> impl Iterator<Item = regex::Captures<'_>> {
+    ON_REFS
+        .captures_iter(text)
+        .filter(|c| c.get(0).is_some_and(|m| !LATER.is_match(&text[m.end()..])))
+}
+
 /// Only a bare number can be tried in several repositories, and only on its own card.
 fn candidates(
     c: &regex::Captures<'_>,
@@ -182,12 +196,16 @@ fn candidates(
     }
 }
 
-/// One confirmed issue or pull request and a confirmed absence in every other repository.
+/// The only repository there is, or one confirmed issue or pull request and a confirmed absence in
+/// every other repository.
 fn bare_number<'a>(
     names: &'a [String],
     found: &BTreeMap<&String, Ended>,
     rules_out: &mut impl FnMut(&str, u64) -> bool,
 ) -> Option<&'a String> {
+    if let [only] = names {
+        return Some(only);
+    }
     let mut matches = names.iter().filter(|name| found[*name].is_ok());
     let only = matches.next()?;
     if matches.next().is_some() {
@@ -227,7 +245,7 @@ pub(crate) fn past(
     };
     let waited: BTreeSet<String> = notes
         .iter()
-        .flat_map(|n| ON_REFS.captures_iter(&n.text).map(move |c| (n, c)))
+        .flat_map(|n| on_refs(&n.text).map(move |c| (n, c)))
         .flat_map(|(n, c)| references(n, &c["refs"]))
         .flat_map(|(_, names)| names)
         .collect();
@@ -275,7 +293,7 @@ pub(crate) fn past(
             asks.is_some_and(|at| c.get(0).is_some_and(|wait| wait.start() >= at))
         };
         let (mut done, mut waits) = (None, false);
-        for c in ON_REFS.captures_iter(&note.text) {
+        for c in on_refs(&note.text) {
             let (words, refs) = (&c[0], &c["refs"]);
             waits |= says_when(&c);
             let mut last: Option<u64> = Some(0);
@@ -483,6 +501,13 @@ mod tests {
                     "once a report from a build with #3 arrives",
                 ),
                 ("test", "processing", "when tests on a/tool#5 finish"),
+                ("app", "processing", "When #3's app tests finish"),
+                ("ship", "processing", "When a/tool#5 is released, point"),
+                (
+                    "link",
+                    "processing",
+                    "once [a/tool#1](https://github.com/a/tool/pull/1) merges",
+                ),
             ],
         );
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
@@ -496,9 +521,25 @@ mod tests {
             past.iter().map(Past::to_string).collect::<Vec<_>>(),
             [
                 "card work/direct: \"once #1\", but a/tool#1 merged 3h ago",
+                "card work/link: \"once [a/tool#1\", but a/tool#1 merged 3h ago",
                 "card work/undo: \"once the revert of #1\", but a/tool#1 merged 3h ago",
                 "card work/until: \"until #1\", but a/tool#1 merged 3h ago",
             ]
+        );
+    }
+
+    #[test]
+    fn a_bare_number_on_a_card_with_one_repository_is_that_ones_even_when_github_fails() {
+        let dir = agent("", &[("go", "processing", "When #1 merges")]);
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let says = |why: &str| {
+            let past = past(&arc, dir.path(), NOW, &|_| Err(why.to_string()));
+            past.iter().map(Past::to_string).collect::<Vec<_>>()
+        };
+        assert!(says("gh: no answer in 20 s").is_empty());
+        assert_eq!(
+            says("gh: Not Found (HTTP 404)"),
+            ["card work/go: waits on a/tool#1, which can't be read: gh: Not Found (HTTP 404)"]
         );
     }
 
