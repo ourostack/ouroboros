@@ -5566,10 +5566,7 @@ impl Host {
                 .checked_sends(&conv_key("imessage", conversation_id))
                 .map_err(|e| e.to_string())?
             {
-                if previous.key == idempotency_key
-                    || previous.kind == MomentKind::Sent
-                        && self.now().saturating_sub(previous.at_ms) > REPEAT_WINDOW_MS
-                {
+                if previous.key == idempotency_key || !self.may_be_repeated(&previous) {
                     continue;
                 }
                 if let (_, Some(stored)) = store
@@ -5617,14 +5614,24 @@ impl Host {
                     if record.status == SideEffectStatus::Cleared {
                         return Err("iMessage refused this send; nothing was sent.".into());
                     }
-                    if record.status == SideEffectStatus::Unknown
-                        && record.digest == digest
-                        && let Ok(v) = link.imessage_receipt(params, SEND_TIMEOUT)
-                    {
-                        store
-                            .record_receipt(idempotency_key, &v, self.now())
-                            .map_err(|e| e.to_string())?;
-                        return Ok((receipt_message_id(&v, idempotency_key), true));
+                    if record.status == SideEffectStatus::Unknown && record.digest == digest {
+                        match link.imessage_receipt(params, SEND_TIMEOUT) {
+                            Ok(v) => {
+                                store
+                                    .record_receipt(idempotency_key, &v, self.now())
+                                    .map_err(|e| e.to_string())?;
+                                return Ok((receipt_message_id(&v, idempotency_key), true));
+                            }
+                            Err(e) if e.imessage_refused() => {
+                                store
+                                    .refuse_unconfirmed(idempotency_key, self.now())
+                                    .map_err(|e| e.to_string())?;
+                                return Err(format!(
+                                    "iMessage refused this send; nothing was sent: {e}"
+                                ));
+                            }
+                            Err(_) => {}
+                        }
                     }
                     return Err(format!("iMessage delivery unconfirmed. {CHECK_IMESSAGE}"));
                 }
@@ -5749,6 +5756,45 @@ impl Host {
         }
     }
 
+    /// Whether saying `send` again would be a repeat: it went, or may have, within
+    /// [`REPEAT_WINDOW_MS`]. After that the same words are a new message, as for any other send.
+    fn may_be_repeated(&self, send: &Moment) -> bool {
+        send.kind != MomentKind::NotSent
+            && self.now().saturating_sub(send.at_ms) <= REPEAT_WINDOW_MS
+    }
+
+    /// Why `text` may not be handed to the turn running in this iMessage chat: the same words,
+    /// answering the same message, may already have arrived.
+    pub fn unsettled_repeat(
+        &self,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+    ) -> Result<Option<String>, String> {
+        let store = &self.inner.store;
+        for send in store
+            .checked_sends(&conv_key("imessage", conversation_id))
+            .map_err(|e| e.to_string())?
+        {
+            if send.kind != MomentKind::Unconfirmed || !self.may_be_repeated(&send) {
+                continue;
+            }
+            let (_, stored) = store
+                .get_side_effect_and_payload(&send.key)
+                .map_err(|e| e.to_string())?;
+            if let Some(StoredSideEffectPayload { payload, .. }) = stored
+                && payload["text"] == text
+                && payload["in_reply_to"].as_str() == in_reply_to
+                && payload["attachments"].as_array().is_none_or(Vec::is_empty)
+            {
+                return Ok(Some(format!(
+                    "An identical iMessage is still unconfirmed. {CHECK_IMESSAGE}"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     /// Recheck just this chat's uncertain sends. Never use crash recovery here:
     /// that can finish a partially posted message after the caller was told to stop.
     pub fn check_imessage_sends(&self, session: &str) -> ouro_arc::Result<Vec<Moment>> {
@@ -5806,6 +5852,11 @@ impl Host {
             match link.imessage_receipt(&params, left) {
                 Ok(receipt) => {
                     store.record_receipt(key, &receipt, self.now())?;
+                    changed = true;
+                }
+                // The sense gives this verdict once, then forgets the parts that failed.
+                Err(error) if error.imessage_refused() => {
+                    store.refuse_unconfirmed(key, self.now())?;
                     changed = true;
                 }
                 Err(error) => {

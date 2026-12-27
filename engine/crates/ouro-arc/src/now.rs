@@ -14,6 +14,8 @@ pub enum MomentKind {
     Sent,
     /// A send the caller was told may already have reached this chat.
     Unconfirmed,
+    /// A send first reported as unconfirmed that turned out to have reached nobody.
+    NotSent,
     /// A message that arrived in the session.
     Received,
     /// The session's turn ended on a decision to say nothing.
@@ -98,7 +100,7 @@ pub const UNIFIED_THREAD_TRANSPORTS: &[&str] = &["imessage"];
 /// [`UNIFIED_THREAD_TRANSPORTS`] as JSON.
 const MOMENTS_SQL: &str = "\
 WITH moments AS (
-  SELECT iif(j.status = 'unknown', 'unconfirmed', j.action) AS kind, j.idempotency_key AS key,
+  SELECT CASE j.status WHEN 'unknown' THEN 'unconfirmed' WHEN 'cleared' THEN 'not_sent' ELSE j.action END AS kind, j.idempotency_key AS key,
          CAST(json_extract(j.receipt, '$.external_message_id') AS TEXT) AS message_id,
          json_extract(j.receipt, '$.session') AS named,
          json_extract(p.payload, '$.transport') AS transport,
@@ -120,7 +122,7 @@ WITH moments AS (
   FROM side_effect_journal j LEFT JOIN side_effect_payloads p USING (idempotency_key)
   LEFT JOIN runtime_blobs check_note ON check_note.key = 'send-check:' || j.idempotency_key
   WHERE (j.action IN ('sense.outbound', 'rest') OR j.action = 'steer' AND NOT ?6)
-    AND (j.status = 'receipt' OR (NOT ?6 AND j.status = 'unknown' AND check_note.key IS NOT NULL))
+    AND (j.status = 'receipt' OR (NOT ?6 AND j.status IN ('unknown', 'cleared') AND check_note.key IS NOT NULL))
     AND at BETWEEN ?2 AND ?4
   UNION ALL
   SELECT 'received', idempotency_key,
@@ -202,7 +204,7 @@ WHERE transport = ?1 AND json_extract(payload, '$.params.conversation_id') = ?2
 ORDER BY seq DESC LIMIT 1";
 
 impl ArcStore {
-    /// Sends originally reported as uncertain, including any later confirmation.
+    /// Sends originally reported as uncertain, including any later verdict.
     /// The same journal key, chat and time survive that change of verdict.
     pub fn checked_sends(&self, session: &str) -> Result<Vec<Moment>> {
         self.moments(
@@ -305,6 +307,7 @@ impl ArcStore {
                     "rest" => MomentKind::Rested,
                     "steer" => MomentKind::Steered,
                     "unconfirmed" => MomentKind::Unconfirmed,
+                    "not_sent" => MomentKind::NotSent,
                     _ => MomentKind::Sent,
                 },
                 key: r.get(1)?,

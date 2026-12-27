@@ -1559,6 +1559,27 @@ impl ArcStore {
         })
     }
 
+    /// A send already reported as unconfirmed turns out to have reached nobody. The same key never
+    /// sends it later: the agent decides whether to say it again.
+    pub fn refuse_unconfirmed(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.status != SideEffectStatus::Unknown {
+                return Err(not_allowed(
+                    key,
+                    &rec,
+                    "only an unconfirmed send can be refused late",
+                ));
+            }
+            set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            tx.conn().execute(
+                "INSERT OR REPLACE INTO control_flags (name, value, changed_at_ms) VALUES (?1, 1, ?2)",
+                params![format!("refused:{key}"), to_i64(now_ms, "now_ms")?],
+            )?;
+            flight(tx, now_ms, "side_effect.cleared", &rec)
+        })
+    }
+
     /// The target says this attempt at `key` never happened, so the next one may go ahead.
     pub fn clear_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
         self.transaction(|tx| {

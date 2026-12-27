@@ -790,6 +790,10 @@ fn tool(daemon: &Daemon, id: &str, name: &'static str, input: Value) -> (bool, S
 }
 
 fn next_turn(daemon: &Daemon, id: &str) -> Vec<Message> {
+    next_turn_as(daemon, id, Trust::Friend)
+}
+
+fn next_turn_as(daemon: &Daemon, id: &str, trust: Trust) -> Vec<Message> {
     let model = ScriptedModel::new(Box::new(|_, _| {
         Ok(vec![
             ModelEvent::TextDelta("Noted.".into()),
@@ -797,6 +801,7 @@ fn next_turn(daemon: &Daemon, id: &str) -> Vec<Message> {
         ])
     }));
     let mut turn = RequestTurn::new(&format!("imessage:{CHAT}"), "Which dock?");
+    turn.trust = trust;
     turn.transport = Some("imessage".into());
     turn.inbound_key = Some(id.into());
     daemon.run_turn(&turn, &model).unwrap();
@@ -935,6 +940,36 @@ fn an_imessage_receipt_check_can_find_the_file_but_must_not_send_its_caption() {
             let context = next_turn(daemon, "after-upload");
             assert!(context.last().unwrap().text().contains("Accepted: file 1"));
             eprintln!("partial receipt: {found}");
+        },
+    );
+}
+
+#[test]
+fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
+    live_send(
+        Some(History::MissingLast),
+        2,
+        |daemon, view, error, _, _| {
+            assert!(error);
+            let last = |id: &str, trust| {
+                let context = next_turn_as(daemon, id, trust);
+                context.last().unwrap().text()
+            };
+            // A guest's turn is not sent what a Family turn was told, so it is told itself.
+            for (id, trust) in [("family", Trust::Family), ("friend", Trust::Friend)] {
+                let told = last(id, trust);
+                assert!(
+                    told.contains("Map attached.") && told.contains("Do not resend"),
+                    "{told}"
+                );
+            }
+            assert!(!last("friend-again", Trust::Friend).contains("Map attached."));
+            *view.lock().unwrap() = History::Actual;
+            for (id, trust) in [("family-2", Trust::Family), ("friend-2", Trust::Friend)] {
+                let told = last(id, trust);
+                assert!(told.contains("now confirmed (message message-2)"), "{told}");
+                assert!(!told.contains("Map attached."), "{told}");
+            }
         },
     );
 }

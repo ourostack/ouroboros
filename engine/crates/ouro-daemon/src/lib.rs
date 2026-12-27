@@ -6268,10 +6268,25 @@ impl Daemon {
                 Some(host) => host.check_imessage_sends(&req.session)?,
                 None => shared.arc.checked_sends(&req.session)?,
             };
+            // What this turn's model will be sent. A guest's turn gets no other trust's evidence, and
+            // a clean one gets no history, so what only they left out has to be said again.
+            let mine = format!("trust: {} (", format_trust(req.trust));
+            let told: Vec<&str> = history
+                .iter()
+                .filter(|_| !req.clean_context)
+                .filter_map(turn_context_of)
+                .filter(|block| {
+                    !req.trust.is_guest() || block.lines().any(|line| line.starts_with(&mine))
+                })
+                .collect();
             for send in sends.iter().rev() {
                 let at = format_utc_iso8601(send.at_ms);
                 let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
+                let settled = send.kind != ouro_arc::MomentKind::Unconfirmed;
                 let status = match &send.message_id {
+                    _ if send.kind == ouro_arc::MomentKind::NotSent => {
+                        "not sent after all: it reached nobody".into()
+                    }
                     Some(id) => format!("now confirmed (message {id})"),
                     None => format!(
                         "delivery unconfirmed. {}",
@@ -6284,19 +6299,13 @@ impl Daemon {
                 let header = format!("{attempt}{}]", clean(&status));
                 let words = clean(&send.text);
                 let seen = |prefix: &str| {
-                    history
-                        .iter()
-                        .filter_map(turn_context_of)
+                    told.iter()
                         .any(|text| text.contains(prefix) && text.contains(&words))
                 };
-                if send.message_id.is_some() && seen(&attempt) {
+                if settled && seen(&attempt) {
                     // The earlier turn already holds the actual words. Only add
                     // the change of verdict, not another copy of the message.
-                    if !history
-                        .iter()
-                        .filter_map(turn_context_of)
-                        .any(|text| text.contains(&header))
-                    {
+                    if !told.iter().any(|text| text.contains(&header)) {
                         push_line(&mut evidence, &header);
                     }
                 } else if !seen(&header) {

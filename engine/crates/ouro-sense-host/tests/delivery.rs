@@ -703,6 +703,113 @@ fn an_unconfirmed_imessage_tool_send_is_not_echoed_as_final_text() {
     rig.host.shutdown();
 }
 
+/// A phone that never says whether a message went. A later check answers with `verdict`.
+struct Unsure {
+    posts: Mutex<usize>,
+    verdict: Mutex<RpcError>,
+}
+
+impl SenseHandler for Unsure {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        *self.posts.lock().unwrap() += 1;
+        Err(RpcError::new(code::UNCONFIRMED, "no answer"))
+    }
+
+    fn outbound_receipt(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        Err(self.verdict.lock().unwrap().clone())
+    }
+}
+
+fn unsure_phone() -> (Rig, Arc<ouro_core::ManualClock>, Arc<Unsure>, SenseClient) {
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(|_, _| TurnReply::Silent),
+        |c| {
+            c.senses[0] = ouro_sense_host::config::SenseBinding::new(
+                "imessage",
+                "tok-imessage",
+                vec![ouro_sense_host::config::TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: ouro_core::exec::Trust::Friend,
+                }],
+                true,
+            );
+        },
+    );
+    let phone = Arc::new(Unsure {
+        posts: Mutex::new(0),
+        verdict: Mutex::new(RpcError::new(code::UNCONFIRMED, "still no answer")),
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    (rig, clock, phone, client)
+}
+
+#[test]
+fn an_unconfirmed_imessage_holds_its_words_back_for_ten_minutes_and_not_for_good() {
+    let (rig, clock, phone, client) = unsure_phone();
+    let send = |key: &str| {
+        rig.host
+            .send_proactive("imessage", "room", ANSWER, key)
+            .unwrap_err()
+    };
+    let repeat = || rig.host.unsettled_repeat("room", None, ANSWER).unwrap();
+    assert!(send("tool:send_message:trip:1:d").contains("unconfirmed"));
+    assert!(repeat().is_some());
+    assert!(
+        rig.host
+            .unsettled_repeat("room", Some("other"), ANSWER)
+            .unwrap()
+            .is_none()
+    );
+    assert!(send("tool:send_message:trip:2:d").contains("identical"));
+    assert_eq!(*phone.posts.lock().unwrap(), 1);
+
+    clock.advance(ouro_sense_host::host::REPEAT_WINDOW_MS + 1);
+    assert!(repeat().is_none());
+    assert!(!send("tool:send_message:trip:3:d").contains("identical"));
+    assert_eq!(*phone.posts.lock().unwrap(), 2);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
+    // The word can come from a look at the chat, or from the same call made again.
+    for by_the_same_call in [false, true] {
+        let (rig, _clock, phone, client) = unsure_phone();
+        let key = "tool:send_message:trip:1:d";
+        let send = |key: &str| {
+            rig.host
+                .send_proactive("imessage", "room", ANSWER, key)
+                .unwrap_err()
+        };
+        assert!(send(key).contains("unconfirmed"));
+        let mut refused = RpcError::new(code::RETRYABLE, "Messages failed it");
+        refused.data = Some(serde_json::json!({"nothing_sent": true}));
+        *phone.verdict.lock().unwrap() = refused;
+        if by_the_same_call {
+            assert!(send(key).contains("nothing was sent"));
+        }
+        let sends = rig.host.check_imessage_sends("imessage:room").unwrap();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].kind, ouro_arc::MomentKind::NotSent);
+
+        // The sense says it once, then knows of no such send.
+        *phone.verdict.lock().unwrap() = RpcError::new(code::UNCONFIRMED, "no pending post");
+        assert_eq!(
+            rig.host.check_imessage_sends("imessage:room").unwrap(),
+            sends
+        );
+        assert!(send(key).contains("nothing was sent"));
+        assert_eq!(*phone.posts.lock().unwrap(), 1);
+        assert!(!send("tool:send_message:trip:2:d").contains("identical"));
+        assert_eq!(*phone.posts.lock().unwrap(), 2);
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
 #[test]
 fn an_imessage_sender_without_recovery_never_gets_a_normal_replay() {
     for reconnect in [true, false] {
