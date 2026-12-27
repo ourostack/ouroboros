@@ -252,7 +252,7 @@ describe("send_message tool", () => {
     const { baseToolDefinitions } = await import("../../repertoire/tools-base")
     const tool = baseToolDefinitions.find(d => d.tool.function.name === "send_message")!
     const result = await tool.handler({ friendId: "agent-1", channel, content: "hello peer" }, makeTrustedBlueBubblesTurnContext())
-    expect(mockDeliverToAgentPeer).toHaveBeenCalledWith({ agentName: "testagent", agentRoot: "/mock/agent-root", friendId: "agent-1", content: "hello peer" })
+    expect(mockDeliverToAgentPeer).toHaveBeenCalledWith({ agentName: "testagent", agentRoot: "/mock/agent-root", friendId: "agent-1", content: "Ari (friend) asked me to pass this on: hello peer" })
     expect(result).toContain("message delivered to Slugger")
     expect(fs.writeFileSync).not.toHaveBeenCalled()
   })
@@ -394,7 +394,7 @@ describe("send_message tool", () => {
     expect(mockSendProactiveBlueBubblesMessageToSession).toHaveBeenCalledWith(expect.objectContaining({
       friendId: "group-uuid",
       sessionKey: "chat:any;+;project-group-123",
-      text: "tell the group the plan changed",
+      text: "Ari (friend) asked me to pass this on: tell the group the plan changed",
       intent: "explicit_cross_chat",
       authorizingSession: expect.objectContaining({
         friendId: "friend-uuid-1",
@@ -884,7 +884,7 @@ describe("send_message tool", () => {
 
     expect(result).toContain("sent to the active teams chat now")
     expect(mockSendTeamsOffTurn).toHaveBeenCalledWith(
-      expect.objectContaining({ friendId: "friend-uuid-4", key: "target-thread", text: "post this to Ari on Teams", origin: "send_message" }),
+      expect.objectContaining({ friendId: "friend-uuid-4", key: "target-thread", text: "Ari (friend) asked me to pass this on: post this to Ari on Teams", origin: "send_message" }),
       { agentRoot: "/mock/agent-root" },
     )
     expect(mockSendProactiveTeamsMessageToSession).not.toHaveBeenCalled()
@@ -1598,7 +1598,7 @@ describe("send_message tool", () => {
             sessionPath: "/mock/agent-root/state/sessions/self/inner/dialog.json",
           },
           context: {
-            friend: {} as any,
+            friend: { id: "self" } as any,
             channel: { channel: "inner" } as any,
           },
           signin: async () => undefined,
