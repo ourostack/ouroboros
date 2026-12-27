@@ -1760,7 +1760,6 @@ impl Drop for SchedulerHandle {
 pub(crate) struct LiveHabitRunner {
     /// The daemon's own, so a habit runs on the bundle as it is now.
     pub(crate) versions: Arc<crate::BundleVersion>,
-    pub(crate) instructions: Arc<str>,
     pub(crate) store: Arc<ArcStore>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) redactor: Arc<SecretRedactor>,
@@ -1768,7 +1767,7 @@ pub(crate) struct LiveHabitRunner {
     pub(crate) policy: PolicyEngine,
     pub(crate) session_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     pub(crate) lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
-    pub(crate) base_tools: Weak<dyn ToolExecutor>,
+    pub(crate) base_tools: Weak<crate::TurnTools>,
     pub(crate) exporter: Weak<DebouncedSnapshotExporter>,
     pub(crate) steering: Arc<crate::proprioception::steering::Steering>,
     pub(crate) copies: crate::hands::tools::CopiesSlot,
@@ -1828,7 +1827,7 @@ impl HabitRunner for LiveHabitRunner {
             .base_tools
             .upgrade()
             .ok_or_else(|| "daemon toolset is no longer active".to_string())?;
-        let tools = self.versions.live_tools(tools, &self.sink, &self.clock);
+        let tools = self.versions.live_tools(tools(), &self.sink, &self.clock);
 
         let session = format!("habit:{habit_id}");
         let rest = crate::rest::Rest::local(
@@ -1928,7 +1927,7 @@ impl HabitRunner for LiveHabitRunner {
         ) {
             crate::push_line(&mut evidence, &self.redactor.redact(&text));
         }
-        let instructions = version.instructions(&self.instructions);
+        let instructions = version.instructions();
         let prompt_input = ouro_mind::PromptInput::new(
             bundle,
             instructions,

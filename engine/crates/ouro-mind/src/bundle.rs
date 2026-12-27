@@ -200,6 +200,8 @@ pub struct Skill {
 pub struct Bundle {
     root: PathBuf,
     pub agent: AgentConfig,
+    /// The server declarations from this accepted `agent.json`, not a later read of the file.
+    pub mcp_servers: Value,
     pub meta: Option<BundleMeta>,
     pub psyche: Vec<PsycheFile>,
     /// Relative `/`-joined paths: listed, not interpreted.
@@ -621,7 +623,7 @@ pub struct DeskRoots {
 
 impl DeskRoots {
     pub fn read(bundle_root: &Path) -> Self {
-        let mut roots = vec![(None, bundle_root.join("desk"))];
+        let roots = vec![(None, bundle_root.join("desk"))];
         let agent = fs::read(bundle_root.join("agent.json"))
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok());
@@ -643,6 +645,13 @@ impl DeskRoots {
                 partial: true,
             };
         };
+        Self::with_named(roots, named)
+    }
+
+    fn with_named<'a>(
+        mut roots: Vec<(Option<String>, PathBuf)>,
+        named: impl IntoIterator<Item = (&'a String, &'a Value)>,
+    ) -> Self {
         let home = user_home_dir();
         let mut partial = false;
         for (name, dir) in named {
@@ -852,7 +861,7 @@ impl Bundle {
                 path: agent_path.clone(),
                 message: e.to_string(),
             })?;
-        let Value::Object(obj) = value else {
+        let Value::Object(mut obj) = value else {
             return Err(BundleError::NotAnObject { path: agent_path });
         };
 
@@ -925,6 +934,7 @@ impl Bundle {
         Ok(Self {
             root,
             agent,
+            mcp_servers: obj.remove("mcpServers").unwrap_or_default(),
             meta,
             psyche,
             friends,
@@ -1022,6 +1032,11 @@ impl Bundle {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// As `desk_roots`, from the same accepted configuration as the agent's own servers.
+    pub fn desk_roots(&self) -> Vec<(Option<String>, PathBuf)> {
+        DeskRoots::with_named(vec![(None, self.root.join("desk"))], &self.agent.desks).roots
     }
 
     /// The psyche files a turn of `trust` is shown: all of them, or [`GUEST_PSYCHE`] for a guest.
