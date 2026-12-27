@@ -338,6 +338,29 @@ fn an_occupied_download_path_requires_repair_not_more_downloads() {
 }
 
 #[test]
+fn an_occupied_cli_destination_is_not_a_download_to_wait_for() {
+    let rig = Rig::new();
+    for kind in ["directory", "dangling"] {
+        let dir = rig.dir.path().join(kind);
+        std::fs::create_dir(&dir).unwrap();
+        let cli = dir.join("whisper-cli");
+        if kind == "directory" {
+            std::fs::create_dir(&cli).unwrap();
+        } else {
+            std::os::unix::fs::symlink(dir.join("absent"), &cli).unwrap();
+        }
+        let mut ear = Whisper::new(vec![dir.join("models")]);
+        ear.tools.dirs = vec![dir];
+        ear.tools.builds = vec![("whisper-cli", download(&rig.audio))];
+        assert!(!ear.needs_setup());
+        let why = ear.transcribe(&rig.audio).unwrap_err();
+        assert!(why.contains("move it aside"), "{why}");
+        assert_eq!(ear.tools.waiting("whisper-cli"), Some(Waiting::Failed(why)));
+        assert!(cli.is_dir() || cli.is_symlink());
+    }
+}
+
+#[test]
 fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     let (rig, server) = (Rig::new(), tempfile::tempdir().unwrap());
     let bin = rig.dir.path().join("bin");
