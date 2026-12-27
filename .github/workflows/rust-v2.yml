@@ -162,7 +162,10 @@ jobs:
       # 16 seeds (#2523). rust-v2-sim runs the 16-seed sweep (400 on main) on Linux.
       OURO_SIM_SEEDS: ${{ matrix.os == 'windows-latest' && '4' || '16' }}
     strategy:
-      fail-fast: false
+      # In the merge queue, the first failure stops the rest: the entry leaves at once, and the ones behind it start again
+      # without it. Before, one failed at 16:09 and stayed until its last Mac job ended at 17:14 (#4033). A pull request
+      # still shows every failure.
+      fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         # GitHub has too few Macs for every pull request (#3074), so there the macOS jobs wait for the merge
         # queue, which still runs them all before a change to engine/ merges. To run them on a branch sooner:
