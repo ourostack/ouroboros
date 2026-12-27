@@ -74,6 +74,45 @@ pub enum InboundOutcome {
     Duplicate { turn_status: TurnStatus },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ReminderRelay {
+    Waiting,
+    Delivered,
+    Unconfirmed,
+}
+
+/// Holding machine, send key and, for an unanswered call, its admission deadline.
+pub type ForwardedReminder = (String, String, Option<u64>);
+
+/// All the lines sent to the target in one occurrence, including any held on another
+/// machine. Waiting takes precedence: an early send cannot speak for a later one.
+#[derive(Default)]
+pub struct ReminderHandoffs {
+    pub outcome: Option<ReminderRelay>,
+    pub forwarded: Vec<ForwardedReminder>,
+}
+
+impl ReminderHandoffs {
+    fn include(&mut self, next: ReminderRelay) {
+        use ReminderRelay::*;
+        self.outcome = Some(match (self.outcome, next) {
+            (Some(Waiting), _) | (_, Waiting) => Waiting,
+            (Some(Unconfirmed), _) | (_, Unconfirmed) => Unconfirmed,
+            _ => Delivered,
+        });
+    }
+}
+
+fn bind_relay(tx: &Tx<'_>, run: &str, binding: &Value) -> Result<()> {
+    tx.conn().execute(
+        "INSERT INTO runtime_blobs (key, body) VALUES ('reminder-relay:' || ?1, json_array(json(?2))) \
+         ON CONFLICT(key) DO UPDATE SET body = json_insert(body, '$[#]', json(?2)), generation = generation + 1 \
+         WHERE NOT EXISTS (SELECT 1 FROM json_each(body) WHERE value = json(?2))",
+        params![run, serde_json::to_string(binding)?],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnStart {
     Started { attempt: u32 },
@@ -449,6 +488,17 @@ impl ArcStore {
     /// Durably journals an inbound event before acknowledgement. A repeated idempotency key
     /// is a `Duplicate` and must not run a second turn.
     pub fn record_inbound(&self, ev: &InboundEvent<'_>, now_ms: u64) -> Result<InboundOutcome> {
+        self.record_inbound_for_reminder(ev, now_ms, None)
+    }
+
+    /// Link a reminder's (occurrence, send key) to the relay in the commit that queues it.
+    /// The process can stop before the tool returns or saves its result.
+    pub fn record_inbound_for_reminder(
+        &self,
+        ev: &InboundEvent<'_>,
+        now_ms: u64,
+        reminder: Option<(&str, &str)>,
+    ) -> Result<InboundOutcome> {
         self.transaction(|tx| {
             let c = tx.conn();
             let inserted = c.execute(
@@ -468,6 +518,19 @@ impl ArcStore {
                      VALUES (?1, 0, 'pending', 1, ?2)",
                     params![ev.idempotency_key, remembered(tx)?],
                 )?;
+                if let Some((run, send)) = reminder {
+                    bind_relay(tx, run, &json!({"relay":ev.idempotency_key, "send":send}))?;
+                    if run.starts_with("forwarded:") {
+                        // The caller may stop before publishing its note. The holder
+                        // must know which occurrence it owns as soon as it accepts it.
+                        c.execute(
+                            "INSERT OR IGNORE INTO runtime_blobs (key,body) \
+                             SELECT 'holding-reminder:' || json_extract(body, '$.run'), body \
+                             FROM runtime_blobs WHERE key = 'incoming-reminder:' || ?1",
+                            [send],
+                        )?;
+                    }
+                }
                 return Ok(InboundOutcome::Fresh {
                     seq: from_i64(seq, "inbound_journal", ev.idempotency_key, "seq")?,
                 });
@@ -480,6 +543,140 @@ impl ArcStore {
             Ok(InboundOutcome::Duplicate {
                 turn_status: TurnStatus::parse(&status, ev.idempotency_key)?,
             })
+        })
+    }
+
+    /// The chat said the handed words in its own answer, under a different send key.
+    pub fn confirm_relay(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("relay-sent:{key}"), true, now_ms)
+    }
+
+    /// Retire a sender made replayable by recovery, never a live attempt that won the race.
+    pub fn retire_recovered_sender(&self, run: &str) -> Result<()> {
+        self.transaction(|tx| {
+            if let Some(turn) = load_turn(tx, run)?
+                && turn.status == TurnStatus::Pending
+            {
+                set_turn(tx, run, TurnStatus::Completed, turn.attempts, None, None)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Only a request without an answer has a last possible start. A confirmed
+    /// hand-off can wait in the chat as long as it needs.
+    pub fn forward_reminder(
+        &self,
+        run: &str,
+        machine: &str,
+        send: &str,
+        start_before: Option<u64>,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            bind_relay(
+                tx,
+                run,
+                &json!({"machine":machine, "send":send, "start_before":start_before}),
+            )
+        })
+    }
+
+    /// The receiving copy knows who asked even before it knows the task. This does
+    /// not reserve the occurrence: only actually journaling a relay does that.
+    pub fn expect_forwarded_reminder(&self, run: &str, sender: &str, send: &str) -> Result<()> {
+        let Some((session, _)) = run.rsplit_once(':') else {
+            return Err(ArcError::Invalid {
+                what: "forwarded reminder",
+                detail: run.into(),
+            });
+        };
+        let Some(task) = session.strip_prefix("scheduled:") else {
+            return Err(ArcError::Invalid {
+                what: "forwarded reminder",
+                detail: run.into(),
+            });
+        };
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT OR IGNORE INTO runtime_blobs (key, body) \
+                 VALUES ('incoming-reminder:' || ?1, json_object('run', ?2, 'sender', ?3, 'task', ?4))",
+                params![send, run, sender, task],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The runs held for other senders, until their completed or cancelled task arrives.
+    pub fn held_reminders(&self) -> Result<std::collections::HashMap<String, String>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT json_extract(b.body, '$.run'), json_extract(b.body, '$.sender') \
+                 FROM runtime_blobs b LEFT JOIN scheduled_tasks t ON t.id = json_extract(b.body, '$.task') \
+                 WHERE b.key >= 'holding-reminder:' AND b.key < 'holding-reminder;' \
+                 AND (t.id IS NULL OR json_extract(t.body, '$.enabled') = 1)",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Store another copy's final verdict only against the send we asked it about.
+    pub fn settle_forwarded_reminder(
+        &self,
+        machine: &str,
+        send: &str,
+        status: ReminderRelay,
+    ) -> Result<()> {
+        if status == ReminderRelay::Waiting {
+            return Ok(());
+        }
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body) VALUES ('relay-answer:' || json_array(?1, ?2), ?3) \
+                 ON CONFLICT(key) DO NOTHING",
+                params![machine, send, serde_json::to_string(&status)?],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// A relay that woke the agent about a missing line also ends `completed`. Look for
+    /// the host's confirmation or the exact outbound receipt, even after a crash mid-send.
+    pub fn reminder_handoffs(&self, run: &str) -> Result<ReminderHandoffs> {
+        self.read_transaction(|tx| {
+            let sql = "SELECT t.status, coalesce(f.value, 0) OR j.receipt IS NOT NULL, \
+                 json_extract(r.value, '$.machine'), json_extract(r.value, '$.send'), a.body, \
+                 json_extract(r.value, '$.start_before') \
+                 FROM runtime_blobs b, json_each(b.body) r \
+                 LEFT JOIN turn_attempts t ON t.inbound_key = json_extract(r.value, '$.relay') \
+                 LEFT JOIN control_flags f ON f.name = 'relay-sent:' || json_extract(r.value, '$.relay') \
+                 LEFT JOIN side_effect_journal j ON j.idempotency_key = json_extract(r.value, '$.send') \
+                   AND j.action = 'sense.outbound' AND j.status = 'receipt' \
+                 LEFT JOIN runtime_blobs a ON a.key = 'relay-answer:' || \
+                   json_array(json_extract(r.value, '$.machine'), json_extract(r.value, '$.send')) \
+                 WHERE b.key = 'reminder-relay:' || ?1";
+            let mut stmt = tx.conn().prepare(sql)?;
+            let mut rows = stmt.query([run])?;
+            let mut result = ReminderHandoffs::default();
+            while let Some(row) = rows.next()? {
+                if let Some(machine) = row.get::<_, Option<String>>(2)? {
+                    if let Some(answer) = row.get::<_, Option<String>>(4)? {
+                        result.include(serde_json::from_str(&answer)?);
+                    } else {
+                        result.forwarded.push((machine, row.get(3)?, row.get(5)?));
+                        result.include(ReminderRelay::Waiting);
+                    }
+                    continue;
+                }
+                let status: Option<String> = row.get(0)?;
+                let sent: bool = row.get(1)?;
+                result.include(match (sent, status.as_deref()) {
+                    (true, _) => ReminderRelay::Delivered,
+                    (_, Some("running" | "pending")) => ReminderRelay::Waiting,
+                    _ => ReminderRelay::Unconfirmed,
+                });
+            }
+            Ok(result)
         })
     }
 

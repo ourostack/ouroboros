@@ -14,8 +14,8 @@ use ouro_core::{
     Trust,
 };
 use ouro_daemon::{
-    ControlConfig, ControlServer, Daemon, DaemonTurnRunner, MemoryTools, TurnRequest,
-    build_sense_host, ensure_sense_token,
+    BackgroundScheduler, ControlConfig, ControlServer, Daemon, DaemonTurnRunner, MemoryTools,
+    SchedulerConfig, TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
 use ouro_mind::prompt::{TURN_CONTEXT_OPEN, turn_context_of};
@@ -1244,6 +1244,157 @@ fn what_a_side_turn_finished_is_not_done_again() {
 }
 
 const TRAIN: &str = "Your train is at 9, from platform 2.";
+
+/// The reminder hands its message to Sam's chat while the lookup is still running.
+fn busy_reminder(
+    reply: &'static str,
+) -> (
+    SenseWorld,
+    Arc<ManualClock>,
+    Arc<ScriptedModel>,
+    BackgroundScheduler,
+) {
+    let clock = Arc::new(ManualClock::new(NOW));
+    let chat = ScriptedModel::new(Box::new(move |_, step| {
+        Ok(if step == 0 {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            says(reply)
+        })
+    }));
+    let w = SenseWorld::with(Arc::new(chat), clock.clone());
+    write(
+        w.daemon.bundle().root(),
+        "habits/heartbeat.md",
+        "---\ncadence: 30m\nstatus: paused\n---\nBeat.\n",
+    );
+    w.sam_writes("table", "Find a table for tonight.");
+    w.gate.wait_reached(1);
+    let store = w.daemon.arc_store().unwrap();
+    let mut task = store.wake_task("train".into(), "Train".into(), TRAIN.into(), "family", NOW);
+    task.target_sense = Some("imessage".into());
+    task.target_conversation_id = Some(SAM_CHAT.into());
+    store.create_scheduled_task(&task).unwrap();
+    let model = Arc::new(ScriptedModel::new(Box::new(|_, step| {
+        Ok(if step == 0 {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                    "send",
+                    "send_message",
+                    json!({"sense": "imessage", "conversation_id": SAM_CHAT, "text": TRAIN}),
+                )),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            says("Handed over.")
+        })
+    })));
+    let scheduler =
+        BackgroundScheduler::new(w.daemon.clone(), model.clone(), SchedulerConfig::default());
+    let first = scheduler.tick();
+    assert_eq!(first.tasks_ran, ["train"], "{first:?}");
+    assert_eq!(events(&w.daemon, "sense_host", "relay_handed").len(), 1);
+    assert!(w.outbox.sent().is_empty());
+    (w, clock, model, scheduler)
+}
+
+#[test]
+fn a_handed_reminder_waits_for_its_words_in_the_busy_chats_reply() {
+    let (w, clock, model, scheduler) = busy_reminder(TRAIN);
+    let store = w.daemon.arc_store().unwrap();
+    let task = || store.get_scheduled_task("train").unwrap().unwrap().body;
+    let receipt = || store.latest_habit_receipt("train").unwrap().unwrap();
+    w.host
+        .send_proactive("imessage", SAM_CHAT, "Still looking.", "unrelated")
+        .unwrap();
+    clock.advance(360_000);
+    let waiting = scheduler.tick();
+    w.gate.release();
+    assert!(waiting.tasks_ran.is_empty(), "{waiting:?}");
+    assert_eq!(task().status, "running");
+    assert_eq!(receipt().outcome, "handed");
+    assert!(w.host.wait_idle(WAIT));
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(task().status, "completed");
+    assert_eq!(receipt().outcome, "completed");
+    assert_eq!(store.list_habit_receipts(Some("train")).unwrap().len(), 1);
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(model.requests().len(), 2);
+    let texts: Vec<_> = w.outbox.sent().into_iter().map(|(_, text)| text).collect();
+    assert_eq!(texts, ["Still looking.", TRAIN]);
+}
+
+#[test]
+fn a_handed_reminder_left_out_of_the_reply_is_reported_once() {
+    let (w, _, _, scheduler) = busy_reminder("There's a table at 8.");
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    let store = w.daemon.arc_store().unwrap();
+    let report = scheduler.tick();
+    assert!(!report.tasks_ran.iter().any(|id| id == "train"));
+    assert_eq!(
+        store
+            .get_scheduled_task("train")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "failed"
+    );
+    let receipt = store.latest_habit_receipt("train").unwrap().unwrap();
+    assert_eq!(receipt.outcome, "undelivered");
+    assert!(receipt.summary.contains("Not delivered"), "{receipt:?}");
+    scheduler.tick();
+    assert_eq!(
+        events(&w.daemon, "scheduler", "reminder_delivery_failed").len(),
+        1
+    );
+    assert_eq!(
+        w.outbox.sent(),
+        [(SAM_CHAT.to_owned(), "There's a table at 8.".to_owned())]
+    );
+}
+
+#[test]
+fn a_handed_reminder_outlives_the_daemon_before_its_send() {
+    let (mut w, clock, model, scheduler) = busy_reminder("NO_REPLY");
+    let store = w.daemon.arc_store().unwrap();
+    store.set_flag("paused", true, NOW).unwrap();
+    w.gate.release();
+    assert!(w.host.wait_idle(WAIT));
+    assert!(w.outbox.sent().is_empty());
+    drop(scheduler);
+    w.plugin.take().unwrap().shutdown();
+    w.daemon.detach_sense_host();
+    w.host.shutdown();
+    store.set_flag("paused", false, NOW).unwrap();
+    let root = w.daemon.bundle().root();
+    let daemon = Arc::new(Daemon::open(root).unwrap().with_clock(clock.clone()));
+    let scheduler =
+        BackgroundScheduler::new(daemon.clone(), model.clone(), SchedulerConfig::default());
+    clock.advance(360_000);
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    let store = daemon.arc_store().unwrap();
+    let task = || store.get_scheduled_task("train").unwrap().unwrap().body;
+    assert_eq!(task().status, "running");
+    let host =
+        build_sense_host(daemon.clone(), w.model.clone(), LaneName::Outward, vec![]).unwrap();
+    daemon.attach_sense_host(host.clone());
+    let (_, token) = ensure_sense_token(root, "imessage").unwrap();
+    let plugin = connect(&host, &token, w.outbox.clone());
+    w.outbox.wait_for(1);
+    assert!(host.wait_idle(WAIT));
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(task().status, "completed");
+    assert_eq!(model.requests().len(), 2);
+    assert_eq!(w.outbox.sent(), [(SAM_CHAT.to_owned(), TRAIN.to_owned())]);
+    plugin.shutdown();
+    daemon.detach_sense_host();
+    host.shutdown();
+}
 
 /// Sam's chat, busy with a lookup when another session gives it the train line to say. The turn
 /// reads the line, then takes `steps`. Returns what Sam got and what the agent is woken with.
