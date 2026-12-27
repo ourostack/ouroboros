@@ -174,6 +174,24 @@ esac
 
 // Each test starts dozens of git processes, which a busy Mac runs slowly.
 describe("engine/tools/cargo", { timeout: 60_000 }, () => {
+  it("warns before pushing that anyone can still read a public commit after cleanup", () => {
+    const { bare, repo, cargo } = setUp()
+    const publicUrl = "https://github.com/ourostack/ouroboros.git"
+    git(repo, "remote", "set-url", "origin", publicUrl)
+    git(repo, "config", "--add", `url.${bare}.insteadOf`, publicUrl)
+    fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "edited\n")
+    fs.writeFileSync(path.join(repo, ".git/hooks/pre-push"), "#!/bin/bash\necho pushing >&2\n", { mode: 0o755 })
+
+    const run = cargo(["check"])
+    expect(run.status, run.stderr).toBe(0)
+    const [notice, pushed] = run.stderr.split("pushing")
+    expect(pushed).toBeDefined()
+    expect(notice).toContain("uncommitted changes")
+    expect(notice).toContain("public repository ourostack/ouroboros")
+    expect(notice).toMatch(/anyone can still read the commit after/i)
+    expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
+  })
+
   it("never invokes local Cargo when --remote-only cannot use the runner", () => {
     const { base, cargo, calls } = setUp({ workflowOnMain: false })
     for (const run of [

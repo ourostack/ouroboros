@@ -296,7 +296,9 @@ Both native desktop companions share one action declaration ([`actions/ouro-v2.a
 
 ## Verification & Release Packaging
 
-On a Mac that agents share, install [`tools/cargo`](tools/cargo) as `cargo` (its first lines say how). `cargo test`, `check` and `clippy` then run on a GitHub runner with your uncommitted files and print the result here, usually within a minute. `cargo on-macos test …` picks a macOS runner, for code Linux doesn't compile, and `cargo on-host test …` stays on the Mac. It pushes your uncommitted changes to tracked files, and new files under `engine/`, to this public repository. Setting `RUSTFLAGS` or another toolchain variable keeps the run on the Mac.
+On a Mac that agents share, install [`tools/cargo`](tools/cargo) as `cargo` (its first lines say how). **Off-host runs send your code to `origin`.** In this public repository, anyone can still read the commit after the launcher deletes its temporary ref. It includes your uncommitted changes to tracked files and new files under `engine/`.
+
+`cargo test`, `check` and `clippy` run on a GitHub runner and print the result here, usually within a minute. `cargo on-macos test …` picks a macOS runner, for code Linux doesn't compile, and `cargo on-host test …` stays on the Mac. Setting `RUSTFLAGS` or another toolchain variable keeps the run on the Mac.
 
 When a local build is off limits, put `--remote-only` first: `cargo --remote-only check` or `cargo --remote-only on-macos test -p ouro-cli`. This mode needs `gh` and `timeout` or `gtimeout`. If the runner can't honor the request, the launcher exits without running Cargo locally. It allows 30 seconds per network call, checks status at most four times at least five minutes apart, and allows one minute to fetch the output. On timeout or interruption it requests cancellation of a known active run. A quota refusal stops further API calls, including cancellation. If GitHub didn't confirm a dispatch or cancellation, check the printed link before retrying.
 
