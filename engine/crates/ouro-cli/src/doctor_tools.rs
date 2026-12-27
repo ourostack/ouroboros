@@ -72,7 +72,7 @@ pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
 pub(crate) struct OneMac {
     pub line: Line,
     /// Whether it is known not to work, from here or through another of the agent's machines.
-    lacking: bool,
+    pub lacking: bool,
 }
 
 /// `copies` is what the report says of the agent's machines.
@@ -248,8 +248,9 @@ impl Missing {
 
 /// Every tool that doesn't work here or through another machine, for a move to compare two Macs by.
 pub(crate) fn to_json(missing: &[Missing], one_mac: &[OneMac]) -> Value {
+    let coming = coming(missing);
     let programs = missing.iter().map(|m| {
-        let (problem, fix) = m.reads(false);
+        let (problem, fix) = m.reads(coming);
         json!({"name": m.name, "problem": format!("{} for {}", problem, m.without), "fix": fix})
     });
     let lacking = one_mac.iter().filter(|t| t.lacking).map(|t| &t.line);
@@ -257,13 +258,17 @@ pub(crate) fn to_json(missing: &[Missing], one_mac: &[OneMac]) -> Value {
     programs.chain(tools).collect()
 }
 
+/// Whether a download is under way. One comes after another, so an earlier failure waits its turn.
+fn coming(missing: &[Missing]) -> bool {
+    (missing.iter()).any(|m| matches!(m.state, State::Downloads(Waiting::Coming(_))))
+}
+
 /// Red when something `ouro-v2` can't do its work without is missing and isn't on its way.
 pub(crate) fn line(missing: &[Missing]) -> Line {
     if missing.is_empty() {
         return Line::green("tools", "this Mac has every program the agent needs");
     }
-    // One thing is downloaded after another, so an earlier failure waits for its turn.
-    let coming = (missing.iter()).any(|m| matches!(m.state, State::Downloads(Waiting::Coming(_))));
+    let coming = coming(missing);
     let mut says = Vec::new();
     let mut fixes = Vec::new();
     for m in missing {
