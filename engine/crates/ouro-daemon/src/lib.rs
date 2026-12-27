@@ -5477,6 +5477,9 @@ impl Daemon {
             "source per message".into()
         };
         lines.push(format!("trust: {} ({source})", format_trust(req.trust)));
+        if req.trust == Trust::Family && req.lane == LaneName::Outward {
+            lines.push("When asked to check a charge, purchase or account, first call `shared_login` with no arguments to see what's already shared, even if you can't see transactions. Do this before answering, asking for access or sending the person to look. A login isn't proof of a charge. Say what's missing and leave unrelated items private.".into());
+        }
         lines.join("\n")
     }
 

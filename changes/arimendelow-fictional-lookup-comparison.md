@@ -1,1 +1,1 @@
-The `moments` workflow can now show whether a model checks a fictional list of shared logins before asking for access, without using a real account.
+When you ask about a charge, purchase or account in a Family chat, the agent gets a reminder to check what's already shared before asking for access. The reminder includes no names or secrets.
