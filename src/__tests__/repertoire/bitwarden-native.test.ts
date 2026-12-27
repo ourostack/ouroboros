@@ -14,6 +14,7 @@ import {
   NativeVaultReader,
   type NativeVaultReaderOptions,
   NativeVaultUnsupportedError,
+  bytesThatFit,
   decryptCipherString,
   decryptSyncItems,
   encryptCipherString,
@@ -480,6 +481,62 @@ describe("NativeVaultReader writes", () => {
     }))
     await silent.items()
     await expect(silent.saveLogin(write, "e")).rejects.toThrow("vault update for Agent@Example.test returned no item id")
+  })
+
+  describe("a write refused with validationErrors", () => {
+    const refusing = async (validationErrors: unknown, message = "The model state is invalid.") =>
+      reader(fakeServer(await vaultKeys(), { write: () => new Response(JSON.stringify({ message, validationErrors, object: "error" }), { status: 400 }) }))
+    const tooLong = (name: string, limit: number) => [`The field ${name} exceeds the maximum encrypted value length of ${limit} characters.`]
+
+    it("says how many bytes fit, exactly", () => {
+      const key = crypto.randomBytes(64)
+      for (const limit of [1000, 5000, 10_000]) {
+        expect(encryptCipherString("a".repeat(bytesThatFit(limit)), key).length).toBeLessThanOrEqual(limit)
+        expect(encryptCipherString("a".repeat(bytesThatFit(limit) + 1), key).length).toBeGreaterThan(limit)
+      }
+    })
+
+    it("names the value that is too long, its size and what fits, and never the value", async () => {
+      const long = "made-up-".repeat(546)
+      const failed = "vault create for Agent@Example.test failed"
+      const cases: Array<[string, Partial<typeof write> & { fields?: Array<{ name: string; value: string; hidden: boolean }> }, number, string]> = [
+        ["Cipher.Login.Password", { password: long }, 5000, "the password is too long. It is 4368 bytes, and at most 3695 fit (5000 characters once encrypted)."],
+        ["Login.Username", { username: long }, 1000, "the username is too long. It is 4368 bytes, and at most 687 fit (1000 characters once encrypted)."],
+        ["Name", { name: long }, 1000, "the item's name is too long."],
+        ["Ciphers[0].Notes", { notes: long.repeat(2) }, 10_000, "the notes text is too long. It is 8736 bytes, and at most 7439 fit"],
+        ["Cipher.Fields[1].Value", { fields: [{ name: "a", value: "b", hidden: false }, { name: "recovery", value: long, hidden: true }] }, 5000, 'the field "recovery" is too long. It is 4368 bytes'],
+      ]
+      for (const [path, given, limit, said] of cases) {
+        const error = await (await refusing({ [path]: tooLong("X", limit) })).saveLogin({ ...write, ...given }).catch((caught: Error) => caught) as Error
+        expect(error.message).toContain(`${failed}: ${said}`)
+        expect(error.message).not.toContain("made-up")
+      }
+    })
+
+    it("counts the custom fields an update keeps before the ones it writes", async () => {
+      const keys = await vaultKeys()
+      const vault = reader(fakeServer(keys, {
+        sync: () => new Response(JSON.stringify({ ciphers: [{ id: "c", type: 1, name: encrypt("n", keys.userKey), fields: [{ type: 0, name: encrypt("theirs", keys.userKey), value: encrypt("x", keys.userKey) }] }] }), { status: 200 }),
+        write: () => new Response(JSON.stringify({ validationErrors: { "Fields[1].Value": tooLong("Value", 5000) } }), { status: 400 }),
+      }))
+      await vault.items()
+      await expect(vault.saveLogin({ ...write, fields: [{ name: "mine", value: "made up", hidden: true }] }, "c")).rejects.toThrow('vault update for Agent@Example.test failed: the field "mine" is too long.')
+    })
+
+    it("gives the field and reason of any other refusal, and drops an encrypted value the server repeats", async () => {
+      const failed = "vault create for Agent@Example.test failed: HTTP 400"
+      await expect((await refusing({ "Cipher.OrganizationId": ["The field OrganizationId must be a string."], "": "Try again.", odd: [3] })).saveLogin(write))
+        .rejects.toThrow(`${failed} The model state is invalid. Cipher.OrganizationId: The field OrganizationId must be a string. Try again.`)
+      // Too long, but not one of the values this wrote: the server's own words.
+      await expect((await refusing({ "Cipher.Fields[7].Value": tooLong("Value", 5000) })).saveLogin(write)).rejects.toThrow(`${failed} The model state is invalid. Cipher.Fields[7].Value: The field Value exceeds`)
+      // A custom field's own name, and an old password, aren't the item's name or its password.
+      for (const path of ["Cipher.Fields[0].Name", "Cipher.PasswordHistory[0].Password"]) {
+        await expect((await refusing({ [path]: tooLong("X", 1000) })).saveLogin(write)).rejects.toThrow(`${failed} The model state is invalid. ${path}: The field X exceeds`)
+      }
+      await expect((await refusing({ "": ["Nope."] }, "Nope.")).saveLogin(write)).rejects.toThrow(/HTTP 400 Nope\.$/)
+      const echo = encryptCipherString("made up", crypto.randomBytes(64))
+      await expect((await refusing({ Key: [`The value '${echo}' is not valid.`] })).saveLogin(write)).rejects.toThrow("Key: The value '[encrypted value]' is not valid.")
+    })
   })
 
   it("moves an item to the trash", async () => {
