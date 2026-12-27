@@ -349,9 +349,6 @@ impl View<'_> {
     ) -> ouro_arc::Result<(Vec<Work>, Vec<String>)> {
         // A paused card can still keep a person's ask. Leave the ask visible, not an idle warning.
         since.retain(|id, _| !id.contains('/') || open.updated.contains_key(id));
-        if since.is_empty() && open.updated.is_empty() {
-            return Ok(Default::default());
-        }
         let mut targets: BTreeMap<_, _> =
             since.into_iter().map(|(id, at)| (id, Some(at))).collect();
         for id in open.updated.keys() {
@@ -364,14 +361,12 @@ impl View<'_> {
             .flat_map(|ask| &mut ask.left)
             .filter_map(|step| step.row.as_mut())
             .filter(|row| matches!(row.state, RowState::Recorded(_)))
-            .filter(|row| {
-                row.id
-                    .split_once('#')
-                    .is_some_and(|(card, _)| open.updated.contains_key(card))
-            })
             .collect();
         for row in &rows {
             targets.insert(row.id.clone(), None);
+        }
+        if targets.is_empty() {
+            return Ok(Default::default());
         }
         // A malformed row must not silently disappear and make a card look idle.
         let mut watches = HashMap::new();
