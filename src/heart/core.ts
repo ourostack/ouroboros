@@ -63,14 +63,6 @@ export function validateToolCallBatchAtProductionBoundary(calls: ToolCallBoundar
   })
 }
 
-// A batch has no dependency graph. After a refusal, only a declared read with its own
-// validated inputs can proceed; never infer that a change, send or unknown tool is independent.
-function independentRead(name: string, args: Record<string, string>, selection: ToolSelection): boolean {
-  return name === FIND_TOOLS_NAME || (resolveToolDefinition(name, selection)?.ax?.effect === "read"
-    && riskProfileForToolName(name, args, selection)?.mutates === "none")
-}
-
-const UNPROVEN_DEPENDENCY = "rejected: another call was refused and this call may depend on it. Check the prerequisite before retrying this call separately."
 import { trimMessages } from "../mind/context";
 import { estimateTokensForMessages, isImageContentPart, learnTokenScale, tokenScale } from "../mind/token-estimate";
 import { withdrawDeferredReturn } from "../mind/pending";
@@ -1094,6 +1086,23 @@ function requiredToolResultSucceeded(name: string, content: string, args: Record
   return validate?.(name, content, args) ?? true
 }
 
+type ToolRefusal = {
+  reason: "profile_excluded" | "invalid_arguments" | "authorization" | "dependency_rejected" | "inadmissible"
+  text: string
+}
+
+const UNPROVEN_DEPENDENCY: ToolRefusal = {
+  reason: "dependency_rejected",
+  text: "rejected: another call was refused and this call may depend on it. Check the prerequisite before retrying this call separately.",
+}
+
+// A batch has no dependency graph. After the turn's explicit prerequisite checks, only
+// a declared read can proceed beside a refusal. Never guess about changes or sends.
+function independentRead(name: string, args: Record<string, string>, selection: ToolSelection): boolean {
+  return name === FIND_TOOLS_NAME || (resolveToolDefinition(name, selection)?.ax?.effect === "read"
+    && riskProfileForToolName(name, args, selection)?.mutates === "none")
+}
+
 function effectFingerprint(name: string, rawArguments: string, selection: ToolSelection): string | null {
   let args: Record<string, string>
   try {
@@ -2105,7 +2114,8 @@ async function runCountedTurn(
   let stepBudgetExhaustedWithProgress = false;
   // The one tool a turn may call after its step budget is used up: settle for conversations, rest for private turns.
   let stepReportTool: "settle" | "rest" = "settle";
-  // A pre-dispatch contract check may reject the same call twice in a turn; after that it is advisory, so a check no call can satisfy never traps the turn.
+  // A sole call's contract becomes advisory after two rejections. A batch must never
+  // spend that allowance or treat another call as proof of an unmet prerequisite.
   const requiredDispatchRejectionCounts = new Map<string, number>();
   const budgetExhausted = (): boolean => {
     if (providerIterations < stepBudget) return false
@@ -2935,22 +2945,16 @@ async function runCountedTurn(
         const callableTools = [...activeTools, ...calledHeldBack]
         const callableToolNames = new Set(callableTools.map((tool) => tool.function.name))
         const validatedCalls = validateToolCallBatchAtProductionBoundary(result.toolCalls, callableTools)
-        const refusals = new Map<string, string>()
+        const refusals = new Map<ToolCallBoundaryCall, ToolRefusal>()
         const validCalls = validatedCalls.flatMap((entry) => {
           if (!("error" in entry)) return [entry]
           const { name, id } = entry.call
-          const advertised = callableToolNames.has(name)
           const note = refusedCallReplayNote(entry.call, callableToolNames)
-          refusals.set(id, advertised
-            ? withCode(`invalid tool arguments: ${entry.error}${note}`, "invalid-arguments")
-            : withCode(`rejected: this tool was not advertised for this channel; no handler was executed.${note}`, "unknown-tool"))
-          turnTally.rejected(name)
-          options?.toolBoundaryObserver?.({
-            name, reason: advertised ? "invalid_arguments" : "profile_excluded",
-            globallyResolvable: typeof resolveToolDefinition(name)?.handler === "function",
-            invoked: false, sideEffect: false,
-          })
-          if (!advertised) {
+          if (!callableToolNames.has(name)) {
+            refusals.set(entry.call, {
+              reason: "profile_excluded",
+              text: withCode(`rejected: this tool was not advertised for this channel; no handler was executed.${note}`, "unknown-tool"),
+            })
             emitNervesEvent({
               level: "warn",
               component: "engine",
@@ -2959,6 +2963,10 @@ async function runCountedTurn(
               meta: { channel: String(channel), toolName: name },
             })
           } else {
+            refusals.set(entry.call, {
+              reason: "invalid_arguments",
+              text: withCode(`invalid tool arguments: ${entry.error}${note}`, "invalid-arguments"),
+            })
             emitNervesEvent({
               level: "warn",
               component: "engine",
@@ -2969,29 +2977,60 @@ async function runCountedTurn(
           }
           return []
         })
-        const refusalTexts = (fallback: string) => result.toolCalls.map((call) => refusals.get(call.id) ?? fallback)
-        // Duplicate ids cannot be paired with results, even if a third call has a unique id.
-        if (validCalls.length + refusals.size < result.toolCalls.length) {
-          streamCallbackBuffer?.discard()
-          rejectToolBatch(msg, refusalTexts("rejected: duplicate tool call id in this batch. Retry with distinct ids."))
-          continue
-        }
         const validatedCallArguments = new Map(validCalls.map((entry) => [
           entry.call,
           entry.validated.arguments as Record<string, string>,
         ]))
+        // Report in provider order, not the order in which the gates happened to reject calls.
+        const reportRefusal = (call: ToolCallBoundaryCall): string | undefined => {
+          const refusal = refusals.get(call)
+          if (!refusal) return undefined
+          const { name } = call
+          const { reason, text } = refusal
+          if (reason === "dependency_rejected" || reason === "inadmissible") {
+            const args = validatedCallArguments.get(call)!
+            callbacks.onToolStart(name, args)
+            callbacks.onToolEnd(name, summarizeArgs(name, args, toolSelection), false)
+          } else {
+            turnTally.rejected(name)
+          }
+          if (reason === "dependency_rejected") {
+            emitNervesEvent({
+              level: "warn", component: "engine", event: "engine.required_tool_dispatch_rejected",
+              message: "tool dependency rejected before handler dispatch", meta: { toolName: name },
+            })
+          }
+          if (reason !== "authorization" && reason !== "inadmissible") {
+            options?.toolBoundaryObserver?.({
+              name, reason, globallyResolvable: typeof resolveToolDefinition(name)?.handler === "function",
+              invoked: false, sideEffect: false,
+            })
+          }
+          return text
+        }
+        const refusalTexts = (fallback: string) => result.toolCalls.map((call) => reportRefusal(call) ?? fallback)
+        // Duplicate ids cannot be paired with results, even if a third call has a unique id.
+        if (new Set(result.toolCalls.map((call) => call.id)).size < result.toolCalls.length) {
+          streamCallbackBuffer?.discard()
+          rejectToolBatch(msg, refusalTexts("rejected: duplicate tool call id in this batch. Retry with distinct ids."))
+          continue
+        }
         for (const entry of validCalls) {
           if (entry.call.name === FIND_TOOLS_NAME) continue
           if (!relationship && !toolSelection.engine.some((tool) => tool.function.name === entry.call.name)) continue
           const prepared = await preflightToolCall(entry.call.name, validatedCallArguments.get(entry.call)!, augmentedToolContext)
-          if (prepared.kind !== "ready") refusals.set(entry.call.id, prepared.text)
+          if (prepared.kind !== "ready") refusals.set(entry.call, { reason: "authorization", text: prepared.text })
         }
-        const keepRefusals = refusals.size > 0
-        if (keepRefusals && (habitSession || refusals.size === result.toolCalls.length)) {
+        // Schema and authorization refusals stay in history. A wholly rejected retry
+        // for the loop or prerequisite guards remains local to the provider attempt.
+        const rejectRefused = refusals.size ? keepRefusedToolBatch : rejectToolBatch
+        const stopRefusedBatch = (): boolean => {
+          if (!refusals.size || (!habitSession && refusals.size < result.toolCalls.length)) return false
           streamCallbackBuffer?.discard()
-          keepRefusedToolBatch(msg, refusalTexts(UNPROVEN_DEPENDENCY))
-          continue
+          rejectRefused(msg, refusalTexts("rejected: another call in this habit step was refused. Retry this call separately."))
+          return true
         }
+        if (stopRefusedBatch()) continue
         const habitBlockReason = await habitToolBatchBlockReason(
           habitSession,
           result.toolCalls,
@@ -3368,7 +3407,7 @@ async function runCountedTurn(
             startedAt: turnStartedAt,
           })
         }
-        const keepInTouchHold = keepInTouch?.hold(result.toolCalls.filter((call) => !refusals.has(call.id)).map((call) => call.name)) ?? null
+        const keepInTouchHold = keepInTouch?.hold(result.toolCalls.filter((call) => !refusals.has(call)).map((call) => call.name)) ?? null
         if (keepInTouchHold) {
           // The person has waited long enough: nothing runs until the agent tells them something in its own words.
           streamCallbackBuffer?.discard()
@@ -3378,26 +3417,8 @@ async function runCountedTurn(
           rejectToolBatch(msg, refusalTexts(reason))
           continue
         }
-        const refuseDispatch = (call: ToolCallBoundaryCall, message: string, dependency: boolean) => {
-          refusals.set(call.id, message)
-          const args = validatedCallArguments.get(call)!
-          callbacks.onToolStart(call.name, args)
-          callbacks.onToolEnd(call.name, summarizeArgs(call.name, args, toolSelection), false)
-          if (dependency) {
-            options?.toolBoundaryObserver?.({
-              name: call.name, reason: "dependency_rejected",
-              globallyResolvable: typeof resolveToolDefinition(call.name)?.handler === "function",
-              invoked: false, sideEffect: false,
-            })
-            emitNervesEvent({
-              level: "warn", component: "engine", event: "engine.required_tool_dispatch_rejected",
-              message: "required tool dependency rejected before approval and handler dispatch",
-              meta: { toolName: call.name },
-            })
-          }
-        }
         for (const entry of validCalls) {
-          if (refusals.has(entry.call.id)) continue
+          if (refusals.has(entry.call)) continue
           const args = validatedCallArguments.get(entry.call)!
           const rejection = options?.requiredToolCalls?.validateToolCallBeforeDispatch?.(entry.call.name, args)
           if (!rejection) continue
@@ -3411,44 +3432,38 @@ async function runCountedTurn(
             })
             continue
           }
-          // A rejected companion must not spend a later sole call's retry allowance.
           if (result.toolCalls.length === 1) requiredDispatchRejectionCounts.set(rejectionKey, priorRejections + 1)
-          refuseDispatch(entry.call, rejection, true)
+          refusals.set(entry.call, { reason: "dependency_rejected", text: rejection })
         }
         for (const entry of validCalls) {
-          if (refusals.has(entry.call.id)) continue
+          if (refusals.has(entry.call)) continue
           const args = validatedCallArguments.get(entry.call)!
           const fingerprint = effectFingerprint(entry.call.name, entry.call.arguments, toolSelection)
           if (forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
-            refuseDispatch(entry.call, "rejected: this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect.", false)
+            refusals.set(entry.call, { reason: "inadmissible", text: "rejected: this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
-            refuseDispatch(entry.call, "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued.", false)
+            refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
             const loop = detectToolLoop(toolLoopState, entry.call.name, args)
             if (loop.stuck) {
               lastLoopGuardIteration = providerIterations
-              refuseDispatch(entry.call, `loop guard: ${loop.message}`, false)
+              refusals.set(entry.call, { reason: "inadmissible", text: `loop guard: ${loop.message}` })
             }
           }
         }
-        const candidates = validCalls.filter(({ call }) => !refusals.has(call.id))
-        if (refusals.size && (habitSession || !candidates.length)) {
-          streamCallbackBuffer?.discard()
-          rejectToolBatch(msg, refusalTexts(UNPROVEN_DEPENDENCY))
-          continue
-        }
-        const approvalCalls = await Promise.all(candidates.map(async (entry) => {
-          const classification = await classifyApprovalForInvocation(entry.call.name, entry.validated.arguments, augmentedToolContext)
+        if (stopRefusedBatch()) continue
+        const approvalCalls = await Promise.all(validCalls.map(async (entry) => {
+          // A protected call still cannot share a step. Never look up a standing grant for a refused batch.
+          const classification = refusals.size
+            ? { policy: approvalPolicyForToolName(entry.call.name, entry.validated.arguments, toolSelection) }
+            : await classifyApprovalForInvocation(entry.call.name, entry.validated.arguments, augmentedToolContext)
           return {
             ...entry,
             ...classification,
           }
         }))
         const protectedCall = approvalCalls.find((entry) => entry.policy.kind === "required")
-        // A refused protected call still cannot share a step. Never look up a standing grant for it.
-        const protectedMember = protectedCall ?? validCalls.find(({ call, validated }) => refusals.has(call.id)
-          && approvalPolicyForToolName(call.name, validated.arguments, toolSelection).kind === "required")
-        if (protectedMember && result.toolCalls.length !== 1) {
+        if (protectedCall && result.toolCalls.length !== 1) {
           streamCallbackBuffer?.discard()
           rejectToolBatch(msg, refusalTexts("rejected: approval-eligible tool must be the sole call; no call in this batch was executed."))
           emitNervesEvent({
@@ -3456,7 +3471,7 @@ async function runCountedTurn(
             component: "engine",
             event: "engine.approval_mixed_batch_rejected",
             message: "protected tool batch rejected before every handler",
-            meta: { toolCallCount: result.toolCalls.length, protectedToolName: protectedMember.call.name },
+            meta: { toolCallCount: result.toolCalls.length, protectedToolName: protectedCall.call.name },
           })
           continue
         }
@@ -3516,18 +3531,15 @@ async function runCountedTurn(
           continue
         }
 
+        const holdUnlessIndependent = (call: ToolCallBoundaryCall) => {
+          if (!refusals.has(call) && !independentRead(call.name, validatedCallArguments.get(call)!, toolSelection)) {
+            refusals.set(call, UNPROVEN_DEPENDENCY)
+          }
+        }
         if (refusals.size) {
+          for (const { call } of validCalls) holdUnlessIndependent(call)
+          if (stopRefusedBatch()) continue
           streamCallbackBuffer?.discard()
-          for (const { call } of candidates) {
-            if (!independentRead(call.name, validatedCallArguments.get(call)!, toolSelection)) {
-              refuseDispatch(call, UNPROVEN_DEPENDENCY, true)
-            }
-          }
-          if (refusals.size === result.toolCalls.length) {
-            const reject = keepRefusals ? keepRefusedToolBatch : rejectToolBatch
-            reject(msg, refusalTexts(UNPROVEN_DEPENDENCY))
-            continue
-          }
           msg.content = null
         } else {
           await streamCallbackBuffer?.flush()
@@ -3535,14 +3547,18 @@ async function runCountedTurn(
         boundaries.endStep()
         pushGenerated(msg);
         const batchToolImages: ToolCallImages[] = [];
+        let refusedAtDispatch = false
         const isLastCall = (tc: object): boolean => tc === result.toolCalls[result.toolCalls.length - 1]
         for (const tc of result.toolCalls) {
           if (signal?.aborted) break;
-          const refusal = refusals.get(tc.id)
+          // executeTool rechecks the binding and current authority immediately before invocation.
+          if (refusedAtDispatch) holdUnlessIndependent(tc)
+          const refusal = reportRefusal(tc)
           if (refusal !== undefined) {
             const content = withBudgetNote(refusal, isLastCall(tc), candidateToolNames)
             pushGenerated({ role: "tool", tool_call_id: tc.id, content })
             providerRuntime.appendToolOutput(tc.id, content)
+            callbacks.onToolResult?.(messages)
             continue
           }
           if (options?.isFollowUpWaiting?.()) {
@@ -3828,6 +3844,7 @@ async function runCountedTurn(
             } else {
               const execution = await executeTool(tc.name, args, withToolImageSink(withDispatchNotice(executionToolContext, tc.name)), options?.execTool)
               invoked = execution.kind !== "rejected_before_handler"
+              if (!invoked) refusedAtDispatch = true
               success = execution.kind === "handler_succeeded"
               toolResult = "error" in execution ? `error: ${execution.error}` : execution.text
             }
