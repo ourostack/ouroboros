@@ -931,7 +931,7 @@ mod tests {
         for text in [
             "busy",
             "2 min",
-            "3 refused",
+            "3 messages from people it doesn't know refused",
             "a2a:example",
             "3 h",
             "100 joined",
