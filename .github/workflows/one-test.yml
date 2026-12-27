@@ -1,0 +1,37 @@
+name: one-test
+on:
+  push:
+    branches: ["scratch/late-tapback"]
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: |
+          set -o pipefail
+          cargo clippy --locked -p ouro-daemon --all-targets -- -D warnings 2>&1 | tail -40
+          cargo test --locked -p ouro-daemon --lib -- imessage_health 2>&1 | tail -50
+          echo "=== without the reaction filter, expected to fail both tests"
+          sed -i "s/transport_meta.reaction') IS NULL/transport_meta.nothing') IS NULL/" crates/ouro-daemon/src/nerves/imessage_health.rs
+          cargo test --locked -p ouro-daemon --lib -- late_imessages_are handed_over_are 2>&1 | grep -E '^test |left|right|panicked' > /tmp/old.txt || true
+          cat /tmp/old.txt
+          test "$(grep -c '^test .*::.*FAILED' /tmp/old.txt)" = 2
+
