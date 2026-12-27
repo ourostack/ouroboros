@@ -13,6 +13,7 @@ mod acp;
 mod auto_update;
 pub mod ax;
 mod backup_cli;
+mod can_answer;
 mod cancel_cli;
 pub mod chat;
 mod doctor_build;
@@ -2341,6 +2342,9 @@ fn starting_status(agent: String) -> ExecResult {
         format!("{TOOL_NAME} status --json"),
         "check whether the daemon is ready",
     ));
+    if let Some(data) = &mut out.data {
+        can_answer::settle(data);
+    }
     ExecResult::Outcome {
         outcome: Box::new(out),
         text,
@@ -4707,6 +4711,13 @@ fn execute_for_bundle(
                             lines.push(format!("    Fix: {fix}"));
                         }
                         data["build"] = build;
+                    }
+                    can_answer::settle(&mut data);
+                    let mut headline = headline;
+                    if let Some(why) = can_answer::signed_out_line(daemon.bundle().root(), &data) {
+                        headline = headline.replacen(": ready", ": can't answer new messages", 1);
+                        lines[0].clone_from(&headline);
+                        lines.insert(1, why);
                     }
                     for view in &lanes {
                         lines.push(format!(

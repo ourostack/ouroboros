@@ -206,7 +206,8 @@ impl<P> SignedIn<P> {
     }
 }
 
-fn is_about_the_request(error: &ModelError) -> bool {
+/// Whether the request itself caused `error`, which then says nothing about the next one.
+pub(crate) fn is_about_the_request(error: &ModelError) -> bool {
     matches!(
         error,
         ModelError::Refused(_)

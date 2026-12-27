@@ -93,6 +93,22 @@ pub(crate) struct WaitsForSignIn<M> {
     left: AtomicBool,
 }
 
+/// A turn's looks at the credential store. Once it is stopped, nobody looks for it any more.
+struct Looks<'a> {
+    sign_ins: &'a SignIns,
+    lane: LaneName,
+    cancel: &'a CancelToken,
+}
+
+impl Drop for Looks<'_> {
+    fn drop(&mut self) {
+        if self.cancel.is_cancelled() || self.sign_ins.stopping.is_cancelled() {
+            let now = self.sign_ins.clock.now_ms();
+            LiveLanes::current(&self.sign_ins.lanes).looked(self.lane, None, now);
+        }
+    }
+}
+
 impl<'a, M> WaitsForSignIn<M>
 where
     M: Deref<Target = dyn ModelExecutor + 'a>,
@@ -126,18 +142,49 @@ where
         moved.clone()
     }
 
+    /// Which model is asked now ([`ModelExecutor::identity`]).
+    fn asked(&self) -> *const () {
+        let moved = self.moved();
+        moved.map_or_else(|| self.model.identity(), |(model, _)| model.identity())
+    }
+
+    /// `answer`, once status knows what it says about the next one. That of a model the lane has
+    /// left since says nothing.
+    fn noted(
+        &self,
+        sign_ins: &SignIns,
+        answer: Result<ModelStream, ModelError>,
+    ) -> Result<ModelStream, ModelError> {
+        let live = LiveLanes::current(&sign_ins.lanes);
+        let on_it = |now: Arc<dyn ModelExecutor>| now.identity() == self.asked();
+        if !live.executor(self.lane).is_none_or(on_it) {
+            return answer;
+        }
+        let now = sign_ins.clock.now_ms();
+        // `complete` tells a model that can't be asked yet as refused.
+        let unread = match (&answer, self.moved()) {
+            (Err(ModelError::SignInRefused { .. }), Some((model, _))) => model.not_yet(),
+            _ => None,
+        };
+        if unread.is_some() {
+            live.looked(self.lane, unread.as_ref(), now);
+        } else if let Some(notes) = live.notes_of(self.lane) {
+            let provider = live.agent.lane(self.lane).provider.as_deref();
+            notes.heard(answer.as_ref().err(), provider.unwrap_or_default(), now);
+        }
+        answer
+    }
+
     /// Takes up the lane's model if it isn't the one asked last.
     fn move_on(&self, sign_ins: &SignIns) -> bool {
         let live = sign_ins.live();
         let mut moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
         let asked = moved
             .as_ref()
-            .map_or(std::ptr::from_ref(&*self.model).cast::<()>(), |(m, _)| {
-                Arc::as_ptr(m).cast()
-            });
+            .map_or_else(|| self.model.identity(), |(m, _)| m.identity());
         match (live.executor(self.lane), &live.agent.lane(self.lane).model) {
-            (Some(now), Some(name)) if Arc::as_ptr(&now).cast::<()>() != asked => {
-                *moved = Some((now, name.clone()));
+            (Some(now), Some(name)) if now.identity() != asked => {
+                *moved = Some((self.model.hand_over(now), name.clone()));
                 true
             }
             _ => false,
@@ -308,6 +355,14 @@ where
         self.model.stopped()
     }
 
+    fn hand_over(&self, other: Arc<dyn ModelExecutor>) -> Arc<dyn ModelExecutor> {
+        self.model.hand_over(other)
+    }
+
+    fn identity(&self) -> *const () {
+        self.model.identity()
+    }
+
     fn cached_token_expiry_ms(&self) -> Option<u64> {
         self.model.cached_token_expiry_ms()
     }
@@ -341,10 +396,15 @@ where
                 .attr("why", why);
             sign_ins.sink.emit(event);
         };
+        let _looks = Looks {
+            sign_ins,
+            lane: self.lane,
+            cancel,
+        };
         // Dropping the last look's wait only after the next one is noted keeps when it began.
         let mut waiting = None;
         loop {
-            let (provider, why) = match ask() {
+            let (provider, why) = match self.noted(sign_ins, ask()) {
                 Err(ModelError::SignInRefused { provider, why }) => (provider, why),
                 answered if waiting.is_none() => return answered,
                 answered => {

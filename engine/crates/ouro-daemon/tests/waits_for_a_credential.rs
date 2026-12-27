@@ -211,6 +211,9 @@ fn turns_wait_for_an_unreadable_credential_and_run_once_it_opens() {
         let wait = waiting(daemon, 3);
         assert_eq!(wait["provider"], "github-copilot");
         assert_eq!(wait["why"], "the vault is locked");
+        let status = daemon.status().unwrap();
+        assert_eq!(status["can_answer"], false, "{status}");
+        assert_eq!(status["cannot_answer"]["reason"], "credential_store");
         unstarted(store);
         assert!(asked.lock().unwrap().is_empty());
 
@@ -730,6 +733,9 @@ fn quota_alone_does_not_start_a_sign_in_wait_or_try_the_spare() {
 #[test]
 fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() {
     let r = Revoked::new();
+    let status = r.w.daemon.status().unwrap();
+    assert_eq!(status["can_answer"], Value::Null, "nothing was asked yet");
+    assert_eq!(status["cannot_answer"], Value::Null);
     let server = serve(&r.w);
     let client = server.client();
     let again = "mcp-v1:desk:2";
@@ -738,6 +744,16 @@ fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() 
         // The habit, the reminder and the message.
         let wait = waiting(&r.w.daemon, 3);
         assert_eq!(wait["refused"], true);
+        let status = r.w.daemon.status().unwrap();
+        assert_eq!(status["ready"], true);
+        assert_eq!(status["can_answer"], false, "{status}");
+        let cannot = &status["cannot_answer"];
+        assert_eq!(cannot["reason"], "sign_in");
+        assert_eq!(cannot["provider"], "github-copilot");
+        assert!(
+            cannot["why"].as_str().unwrap().contains("HTTP 401"),
+            "{cannot}"
+        );
         assert!(wait["why"].as_str().unwrap().contains("HTTP 401"), "{wait}");
         let second = s.spawn(|| client.post_message("desk", &message(again)));
         until("the second is there", || r.turn(again));
@@ -763,6 +779,56 @@ fn turns_wait_out_a_refused_sign_in_and_a_message_sent_twice_is_answered_once() 
     });
     let status = r.w.daemon.status().unwrap();
     assert_eq!(status["credential_waits"], json!([]), "nothing waits now");
+    assert_eq!(status["can_answer"], true, "{status}");
+    assert_eq!(status["cannot_answer"], Value::Null);
+}
+
+/// The agent of [`Revoked`] with this `agent.json`, after one message was answered or refused:
+/// what status then says of the next. It also holds a `copilot` credential that works.
+fn after_a_message(agent: &Value) -> Value {
+    let mut r = Revoked::new();
+    let root = r.w.daemon.bundle().root().to_path_buf();
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    std::fs::remove_file(root.join("habits/pulse.md")).unwrap();
+    let works = json!({"token": WORKS, "base_url": r.url}).to_string();
+    let (service, item) = ("ouroboros-v2.throwaway", "providers/copilot");
+    r.keychain.set(service, item, &works).unwrap();
+    r.next_start();
+    let server = serve(&r.w);
+    let client = server.client();
+    std::thread::scope(|s| {
+        s.spawn(|| drop(client.post_message("desk", &message(MESSAGE))));
+        let status = until("status knows", || {
+            let status = r.w.daemon.status().unwrap();
+            (!status["can_answer"].is_null()).then_some(status)
+        });
+        client.cancel_turn("desk").unwrap();
+        status
+    })
+}
+
+/// The inner lane has no fallback, and the refusal its reminder gets says nothing about a reply.
+#[test]
+fn a_refused_sign_in_with_a_working_fallback_can_still_answer() {
+    let lane = json!({"provider": "github-copilot", "model": "gemini-4-neon"});
+    let mut agent = json!({"name": "throwaway", "outward": lane, "inner": lane});
+    assert_eq!(after_a_message(&agent)["can_answer"], false);
+
+    let fallback = json!([{"provider": "copilot", "model": "gemini-4-neon"}]);
+    agent["providerFallback"] = json!({"enabled": true, "outward": fallback});
+    let status = after_a_message(&agent);
+    assert_eq!(status["can_answer"], true, "{status}");
+    assert_eq!(status["cannot_answer"], Value::Null);
+}
+
+#[test]
+fn a_lane_with_no_stored_sign_in_cannot_answer() {
+    let lane = json!({"provider": "minimax", "model": "MiniMax-M2"});
+    let agent = json!({"name": "throwaway", "outward": lane, "inner": lane});
+    let status = after_a_message(&agent);
+    assert_eq!(status["can_answer"], false, "{status}");
+    assert_eq!(status["cannot_answer"]["reason"], "sign_in");
+    assert_eq!(status["cannot_answer"]["provider"], "minimax");
 }
 
 #[test]

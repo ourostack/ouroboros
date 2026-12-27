@@ -260,6 +260,7 @@ fn status_is_starting_while_preparing_the_desk() {
     assert!(!up.status.success());
     let reply: Value = serde_json::from_slice(&std::fs::read(home.join("reply")).unwrap()).unwrap();
     assert_eq!(reply["data"]["status"], "starting");
+    assert_eq!(reply["data"]["can_answer"], Value::Null);
     assert!(!root.join("state/daemon.starting.owner").exists());
     assert!(!ouro_arc::bundle_db_path(&root).exists());
 }
@@ -370,6 +371,8 @@ fn status_reads_committed_work_beside_a_writer_without_upgrading_the_store() {
     assert_eq!(v["data"]["senses"]["senses"][0]["paused"], true);
     assert!(db.with_extension("db-wal").metadata().unwrap().len() > 0);
     assert_eq!(v["data"]["daemon_running"], false);
+    assert_eq!(v["data"]["can_answer"], false);
+    assert_eq!(v["data"]["cannot_answer"], json!({"reason": "not_running"}));
     assert!(!root.join("state/daemon.starting").exists());
     drop(store);
     writer

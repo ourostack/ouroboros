@@ -3254,6 +3254,13 @@ impl Daemon {
                 status["waiting_for_foreground_exit"] = json!(waiting);
             }
         }
+        (status["can_answer"], status["cannot_answer"]) = if ready {
+            self.live_lanes()
+                .can_answer()
+                .told(self.clock.now_ms(), |why| self.redactor.redact(why))
+        } else {
+            (json!(false), json!({"reason": "bundle"}))
+        };
         Ok(status)
     }
 
@@ -4629,7 +4636,7 @@ impl Daemon {
         model: Arc<dyn ModelExecutor>,
         read_only: Option<&[&str]>,
     ) -> Result<Value> {
-        let (model_name, pinned) = self.pin_lane(lane)?;
+        let (model_name, pinned) = self.pin_turn(lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
         let hooks = Arc::new(self.hooks()?);
@@ -5354,6 +5361,16 @@ impl Daemon {
         }
     }
 
+    /// [`Self::pin_lane`] for a turn handed `model`, which goes on seeing to the turn's calls.
+    fn pin_turn(
+        &self,
+        lane: LaneName,
+        model: &dyn ModelExecutor,
+    ) -> Result<(String, Option<Arc<dyn ModelExecutor>>)> {
+        let (name, pinned) = self.pin_lane(lane)?;
+        Ok((name, pinned.map(|now| model.hand_over(now))))
+    }
+
     /// What a turn that waits for a sign-in looks at. `None` for a command, which waits for nothing.
     fn sign_ins(&self) -> Option<SignIns> {
         self.serves
@@ -5379,7 +5396,10 @@ impl Daemon {
         model: &dyn ModelExecutor,
     ) -> Option<ouro_core::NotYet> {
         let pinned = self.pin_lane(lane).ok().and_then(|(_, pinned)| pinned);
-        pinned.as_deref().unwrap_or(model).not_yet()
+        let unread = pinned.as_deref().unwrap_or(model).not_yet();
+        self.live_lanes()
+            .looked(lane, unread.as_ref(), self.clock.now_ms());
+        unread
     }
 
     /// Waits while `lane`'s model can't be asked yet, however long that takes, and looks again at
@@ -5399,6 +5419,10 @@ impl Daemon {
                 return false;
             }
             self.refresh_bundle();
+        }
+        if model.stopped() {
+            // Nobody looks at the credential store for this turn any more.
+            self.live_lanes().looked(lane, None, self.clock.now_ms());
         }
         true
     }
@@ -5968,7 +5992,7 @@ impl Daemon {
         if !self.serves.load(Ordering::SeqCst) {
             self.admit_foreground(&req.session, Some(&cancel))?;
         }
-        let (model_name, pinned) = self.pin_lane(req.lane)?;
+        let (model_name, pinned) = self.pin_turn(req.lane, model)?;
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
         let shared = self.ensure_state()?;
@@ -6018,7 +6042,7 @@ impl Daemon {
         self.check_ready()?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
-        let (model_name, pinned) = self.pin_lane(req.lane)?;
+        let (model_name, pinned) = self.pin_turn(req.lane, model)?;
         let model: &dyn ModelExecutor = pinned.as_deref().unwrap_or(model);
         let child_model = pinned.clone().or(child_model);
         let shared = self.ensure_state()?;
@@ -6078,7 +6102,7 @@ impl Daemon {
             return Ok(report(&key, "in_progress", ""));
         }
         // The lane may have been edited while it waited.
-        let (model_name, pinned) = match self.pin_lane(req.lane) {
+        let (model_name, pinned) = match self.pin_turn(req.lane, model) {
             Ok((name, pinned)) => (name, pinned),
             Err(_) => (model_name.to_string(), None),
         };
@@ -6334,7 +6358,7 @@ impl Daemon {
         self.check_ready_for_scheduled_lane(req.lane)?;
         let canonical = self.canonical_request(req);
         let req: &TurnRequest = &canonical;
-        let (model_name, pinned) = self.pin_lane(req.lane)?;
+        let (model_name, pinned) = self.pin_turn(req.lane, model.as_ref())?;
         let model = pinned.unwrap_or(model);
         let shared = self.ensure_state()?;
         let session_lock = self.session_lock(&req.session);
@@ -7188,7 +7212,7 @@ impl Daemon {
         if model.stopped() {
             return early_err(TurnError::Model(ModelError::Cancelled).into());
         }
-        let (model_name, pinned) = match self.pin_lane(req.lane) {
+        let (model_name, pinned) = match self.pin_turn(req.lane, model) {
             Ok(pin) => pin,
             Err(err) => return early_err(err),
         };

@@ -1000,7 +1000,11 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                         obj.insert("sense_socket".into(), json!(sock));
                     }
                     let now_ms = state.daemon.clock().now_ms();
-                    obj.insert("detached_turns".into(), json!(state.turns.detached(now_ms)));
+                    let active = state.daemon.active_turns(state.sense_host.as_ref());
+                    obj.insert(
+                        "detached_turns".into(),
+                        json!(state.turns.detached(&active, now_ms)),
+                    );
                 }
                 HttpResp::json(200, "OK", &data)
             }
@@ -2135,6 +2139,18 @@ impl ModelExecutor for TurnModel {
 
     fn stopped(&self) -> bool {
         self.turn.stopped()
+    }
+
+    fn hand_over(&self, other: Arc<dyn ModelExecutor>) -> Arc<dyn ModelExecutor> {
+        Arc::new(Self {
+            inner: other,
+            turn: self.turn.clone(),
+            narration: self.narration.clone(),
+        })
+    }
+
+    fn identity(&self) -> *const () {
+        self.inner.identity()
     }
 
     fn complete(
@@ -3695,6 +3711,7 @@ mod tests {
         });
         step("reading the detached turn's status");
         let seen = server.client().status().unwrap()["detached_turns"][0].clone();
+        assert_eq!(seen["state"], "running");
         assert_eq!(seen["model_steps"], 2);
         assert_eq!(seen["last_tool"], "arc_query");
         assert_eq!(seen["running_ms"], 15 * 60_000);
@@ -4050,6 +4067,76 @@ mod tests {
         );
         // As above: shutting down waits for the task that tells the agent.
         model.go.store(true, Ordering::SeqCst);
+    }
+
+    /// On 2026-12-27 a watch took the queued one for a turn that had stalled.
+    #[test]
+    fn a_turn_queued_behind_a_working_one_says_so_and_has_no_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, clock, _daemon, server, working) = stalled(dir.path());
+        let body = json!({"message": "and then this"}).to_string();
+        let mut queued = TcpStream::connect(server.local_addr()).unwrap();
+        write!(
+            queued,
+            "POST /v1/conversations/desk/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+            server.bearer_token(),
+            body.len()
+        )
+        .unwrap();
+        drop(working);
+        let detached = || server.client().status().unwrap()["detached_turns"].clone();
+        until("the working turn's client gone", || {
+            detached().as_array().unwrap().len() == 1
+        });
+        assert_eq!(detached()[0]["state"], "running");
+        until("the second turn listed", || {
+            server.state.turns.listed("desk") == 2
+        });
+        clock.advance(50 * 60_000);
+        drop(queued);
+        until("both clients gone", || {
+            detached().as_array().unwrap().len() == 2
+        });
+        let seen = detached();
+        assert_eq!(seen[0]["state"], "running", "{seen}");
+        assert_eq!(seen[0]["model_steps"], 2);
+        assert!(seen[0]["since_progress_ms"].is_number(), "{seen}");
+        let waits = &seen[1];
+        assert_eq!(waits["state"], "queued", "{seen}");
+        assert_eq!(waits["waiting_ms"], 50 * 60_000);
+        assert_eq!(waits["waits_for_session"], "desk");
+        assert_eq!(waits["model_steps"], 0);
+        for left_out in ["since_progress_ms", "running_ms"] {
+            assert!(waits.get(left_out).is_none(), "{left_out}: {seen}");
+        }
+        model.go.store(true, Ordering::SeqCst);
+        until("both turns done", || server.state.turns.listed("desk") == 0);
+    }
+
+    /// After `ouro-v2 auth` or a lane edit the daemon gives the lane another executor.
+    #[test]
+    fn a_turn_on_a_replaced_executor_is_still_counted_and_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _clock, daemon, server, first) = stalled(dir.path());
+        model.go.store(true, Ordering::SeqCst);
+        until("the first turn done", || {
+            server.state.turns.listed("desk") == 0
+        });
+        drop(first);
+        let replaced = daemon.live_lanes().on_outward(Arc::new(Stalls::default()));
+        *lock(&daemon.live_lanes) = Arc::new(replaced);
+        std::thread::scope(|s| {
+            let client = server.client();
+            let asked = s.spawn(move || {
+                let body = json!({"session": "den", "message": "again"});
+                drop(client.post_message("den", &body));
+            });
+            until("its two model steps", || {
+                server.state.turns.steps("den") == Some(2)
+            });
+            assert!(server.client().cancel_turn("den").is_ok());
+            asked.join().unwrap();
+        });
     }
 
     #[test]
