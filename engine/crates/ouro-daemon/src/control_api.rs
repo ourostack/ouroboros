@@ -2723,20 +2723,22 @@ fn percent_encode_segment(s: &str) -> String {
 fn parse_client_resp(
     resp: std::result::Result<ureq::Response, ureq::Error>,
 ) -> std::result::Result<(u16, Value), String> {
-    match resp {
-        Ok(r) => {
-            let status = r.status();
-            let text = r.into_string().unwrap_or_default();
-            let v = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
-            Ok((status, v))
+    let response = match resp {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(t)) => return Err(t.to_string()),
+    };
+    let status = response.status();
+    let text = response.into_string().map_err(|e| {
+        let problem = format!("could not read the daemon's reply: {e}");
+        // Callers distinguish a refusal from a lost answer by the HTTP prefix.
+        if (200..300).contains(&status) {
+            problem
+        } else {
+            format!("HTTP {status}: {problem}")
         }
-        Err(ureq::Error::Status(code, r)) => {
-            let text = r.into_string().unwrap_or_default();
-            let v = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
-            Ok((code, v))
-        }
-        Err(ureq::Error::Transport(t)) => Err(t.to_string()),
-    }
+    })?;
+    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+    Ok((status, value))
 }
 
 fn expect_200(
@@ -4064,7 +4066,11 @@ mod tests {
                 if end < head.len() {
                     assert!(!result.starts_with("HTTP "), "partial header: {result}");
                 } else {
-                    assert_eq!(result, "HTTP 500: request failed", "after {end} bytes");
+                    assert!(
+                        result.starts_with("HTTP 500: could not read the daemon's reply: "),
+                        "after {end} bytes: {result}"
+                    );
+                    assert!(!result.contains("turn failed: cancelled"), "{result}");
                 }
             }
         }
