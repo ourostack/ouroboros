@@ -1,0 +1,1 @@
+Claude replies that end with `[DONE]` after a stop reason now arrive whole. If a provider interrupts a reply or sends a malformed event, Ouro retries the unfinished step within its existing wait budget, without running partial tool calls. `ouro-v2 doctor` identifies the interrupted reply instead of suggesting a configuration change.

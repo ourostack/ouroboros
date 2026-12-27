@@ -176,22 +176,20 @@ struct FailoverStream {
     done: bool,
 }
 
-impl FailoverStream {
-    fn continuation_request(&self, model: &str) -> ModelRequest {
-        let mut req = self.original_request.clone();
-        req.model = model.to_string();
-        if !self.emitted_text.is_empty() {
-            req.messages
-                .push(Message::assistant(vec![ContentBlock::text(
-                    self.emitted_text.clone(),
-                )]));
-            req.messages.push(Message::user_text(
-                "Continue seamlessly from where the previous response was interrupted without repeating any text already emitted.",
-            ));
-        }
-        req
+/// Continue from what the reader saw, never from the interrupted call's arguments.
+pub(crate) fn continuation_request(original: &ModelRequest, emitted_text: &str) -> ModelRequest {
+    let mut req = original.clone();
+    if !emitted_text.is_empty() {
+        req.messages
+            .push(Message::assistant(vec![ContentBlock::text(emitted_text)]));
+        req.messages.push(Message::user_text(
+            "Continue seamlessly from where the previous response was interrupted without repeating any text already emitted.",
+        ));
     }
+    req
+}
 
+impl FailoverStream {
     fn switch_after_outage(&mut self, initial_err: ModelError) -> Result<(), ModelError> {
         let failed_entry = &self.state.entries[self.index];
         self.state.record(
@@ -204,7 +202,8 @@ impl FailoverStream {
         let mut last = initial_err;
         for next_idx in (self.index + 1)..self.state.entries.len() {
             let entry = &self.state.entries[next_idx];
-            let req = self.continuation_request(&entry.model);
+            let mut req = continuation_request(&self.original_request, &self.emitted_text);
+            req.model.clone_from(&entry.model);
             let asked = Some(self.state.clock.now_ms());
             match entry
                 .executor
