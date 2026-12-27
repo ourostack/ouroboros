@@ -1239,8 +1239,15 @@ impl Host {
     /// Whether [`Self::relay`] has handed over the message with this `key`.
     pub fn was_handed(&self, sense_id: &str, key: &str) -> ouro_arc::Result<bool> {
         let transport = self.unprompted_transport(sense_id);
-        let key = format!("{sense_id}:{transport}:{}", relay::journal_key(key));
+        let key = relay::turn_key(sense_id, &transport, key);
         Ok(self.inner.store.turn_attempt(&key)?.is_some())
+    }
+
+    /// The hand-off's worker still owns the send and will record either its receipt or
+    /// uncertainty. Recovery must not race it to send the same words on a new connection.
+    fn handing_off(&self, sense_id: &str, params: &OutboundParams) -> bool {
+        let key = relay::turn_key(sense_id, &params.transport, &params.idempotency_key);
+        lock(&self.inner.active_keys).contains(&key)
     }
 
     /// Hands a message to the turn running in a chat instead of sending it past that turn (see
@@ -1258,7 +1265,7 @@ impl Host {
         let transport = self.unprompted_transport(sense_id);
         let conversation_id = &self.address_now(&transport, conversation_id);
         let ck = conv_key(&transport, conversation_id);
-        let key = format!("{sense_id}:{transport}:{}", handed.journal_key());
+        let key = relay::turn_key(sense_id, &transport, handed.key);
         let unread = |e| format!("could not read the hand-off journal: {e}");
         let store = &self.inner.store;
         if self.was_handed(sense_id, handed.key).map_err(unread)? {
@@ -5829,6 +5836,7 @@ impl Host {
             let in_flight_ms = 2 * patience.as_millis() as u64 + longest_wait.unwrap_or(0);
             if now.saturating_sub(rec.attempted_at_ms) < in_flight_ms
                 || self.inner.recovering.load(Ordering::SeqCst) > 0
+                || self.handing_off(&link.sense_id, &params)
             {
                 waiting = true;
                 continue;
@@ -5919,6 +5927,9 @@ impl Host {
                     );
                     continue;
                 };
+                if self.handing_off(sense_id, &params) {
+                    continue;
+                }
                 if params.transport == "imessage"
                     && !self.owns_transport(sense_id, &params.transport)
                 {

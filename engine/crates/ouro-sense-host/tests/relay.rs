@@ -3,7 +3,7 @@
 //! itself. The host can say whether the same text went to a chat lately; it never refuses one.
 
 use crate::common::*;
-use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, TurnStatus};
+use ouro_arc::{ArcStore, InboundEvent, SideEffectAttempt, SideEffectStatus, TurnStatus};
 use ouro_core::exec::{Clock, ManualClock, SystemClock, Trust};
 use ouro_core::telemetry::MemorySink;
 use ouro_sense_host::config::{SenseBinding, TransportBinding};
@@ -13,7 +13,7 @@ use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
 use ouro_sense_sdk::{RpcError, code};
 use serde_json::json;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const FROM: &str = "a2a:did:key:zPeer";
 const LINK: &str = "approve this: https://x/2fa";
@@ -758,6 +758,24 @@ fn a_hand_off_the_turn_never_read_is_said_only_by_the_same_message() {
     }
 }
 
+/// Stop just the chat worker at its next journal timestamp, after the sense has the text
+/// but before the worker can settle the lost receipt. Let reconnect recovery run first.
+#[derive(Default)]
+struct LostReceipt {
+    sender: OnceLock<std::thread::ThreadId>,
+    settlement: Hold,
+    time: ManualClock,
+}
+
+impl Clock for LostReceipt {
+    fn now_ms(&self) -> u64 {
+        if self.sender.get() == Some(&std::thread::current().id()) {
+            self.settlement.arrive_and_wait();
+        }
+        self.time.now_ms()
+    }
+}
+
 /// The turn rests, so the host sends the line as written, and that send is refused or never
 /// answered. It may have arrived: the agent judges, once, and the host sends no second copy.
 #[test]
@@ -765,19 +783,39 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
     let refused = [code::INTERNAL_ERROR, code::TERMINAL, code::UNCONFIRMED].map(Some);
     for code in refused.into_iter().chain([None]) {
         for in_doubt in [false, true] {
-            let chat = Chat::running(true, Box::new(|_, _| TurnReply::Silent));
-            let replaced = Arc::new(Mutex::new(None));
-            if let Some(code) = code {
+            let (replacement, replaced) = std::sync::mpsc::channel();
+            let chat = if let Some(code) = code {
+                let chat = Chat::running(true, Box::new(|_, _| TurnReply::Silent));
                 *chat.rec.refusal.lock().unwrap() = Some(RpcError::new(code, "it didn't go"));
+                chat
             } else {
-                // The sense connects again in the middle of it, so no answer ever comes.
-                let (rig, replaced) = (chat.rig.clone(), replaced.clone());
+                let clock = Arc::new(LostReceipt {
+                    time: ManualClock::new(SystemClock.now_ms()),
+                    ..LostReceipt::default()
+                });
+                let worker = Arc::new(OnceLock::new());
+                let turn = worker.clone();
+                let then: Then = Box::new(move |_, _| {
+                    turn.set(std::thread::current().id()).unwrap();
+                    TurnReply::Silent
+                });
+                let chat = Chat::on(clock.clone(), true, then);
+                let rig = chat.rig.clone();
                 *chat.rec.during.lock().unwrap() = Some(Box::new(move || {
+                    clock.sender.set(*worker.get().unwrap()).unwrap();
                     let again = connect(&rig.host, "chat", "tok-chat", text_caps());
                     assert!(again.0.wait_connected(T));
-                    *replaced.lock().unwrap() = Some(again);
+                    // The handshake alone doesn't mean the old link has closed.
+                    clock.settlement.wait_arrived();
+                    wait_for("replacement recovery", || rig.host.idle_counts().1 == 0);
+                    // Even past the sweep's in-flight window, the sender is still live.
+                    clock.time.advance(60_000);
+                    let swept = rig.host.sweep_stuck_outbound();
+                    replacement.send((again, swept)).unwrap();
+                    clock.settlement.release();
                 }));
-            }
+                chat
+            };
             let from = format!("scheduled:{IN_DOUBT}1");
             let mut item = handed(LINK, "h7");
             if in_doubt {
@@ -787,10 +825,16 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
             assert_eq!(relayed, Ok(Relayed::Handed));
             let (rig, runner) = (chat.rig.clone(), chat.runner.clone());
             assert_eq!(chat.end(), [LINK], "{code:?}");
-            if let Some((client, rec)) = replaced.lock().unwrap().take() {
+            let send = rig.store.get_side_effect("h7").unwrap().unwrap();
+            if code.is_none() {
+                let ((client, rec), swept) = replaced.recv_timeout(T).unwrap();
                 assert!(rec.texts().is_empty(), "{:?}", rec.texts());
+                assert_eq!(swept, 0);
                 client.shutdown();
             }
+            assert_eq!(send.attempts, 1);
+            assert_eq!(send.status, SideEffectStatus::Unknown);
+            assert!(send.receipt.is_none());
             let line = rig.store.turn_attempt("chat:chat-dm:relay:h7").unwrap();
             assert_eq!(line.map(|l| l.status), Some(TurnStatus::Completed));
             // The sense comes back: nothing is sent or told again.
@@ -801,7 +845,17 @@ fn a_hand_off_whose_own_send_is_lost_wakes_the_agent_once() {
             client.shutdown();
             let woken = runner.left_out.lock().unwrap();
             assert_eq!(woken.len(), usize::from(!in_doubt), "{code:?}: {woken:?}");
-            assert!(woken.iter().all(|told| told.2), "{code:?}: {woken:?}");
+            assert!(
+                woken.iter().all(|told| told.0 == LINK && told.2),
+                "{code:?}: {woken:?}"
+            );
+            let alerts = rig.host.take_alerts();
+            assert_eq!(alerts.len(), usize::from(in_doubt));
+            assert!(
+                alerts
+                    .iter()
+                    .all(|a| a.kind == "handed_message_unconfirmed")
+            );
         }
     }
 }
