@@ -3835,7 +3835,8 @@ async function runCountedTurn(
           // The card calls every shell command a change; one that plainly only reads is a lookup.
           const bringsChange = changesState && !(tc.name === "shell" && shellCommandOnlyReads(String(args.command)))
           if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange)) lastProgressIteration = providerIterations
-          if (success && stepReportIteration !== null && tc.name === "report_failure") wrapUpReportTries = WRAP_UP_REPORT_TRIES
+          // A refused report comes back as text with an error code; only one that was filed or saved ends the tries.
+          if (success && stepReportIteration !== null && tc.name === "report_failure" && !/\(code: [a-z0-9-]+\)$/.test(toolResult)) wrapUpReportTries = WRAP_UP_REPORT_TRIES
           const modelResult = withBudgetNote(fittedResult, isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });
           providerRuntime.appendToolOutput(tc.id, modelResult);

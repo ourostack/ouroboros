@@ -2370,8 +2370,9 @@ describe("runAgent tool loop guard", () => {
       ["came with the settle", () => reportCall("r1", { summary: "stuck" }, [{ index: 1, id: "s1", function: { name: "settle", arguments: JSON.stringify({ answer: "early", intent: "complete" }) } }])],
       ["was missing a field", () => reportCall("r1", {})],
       ["threw", () => reportCall("r1", { summary: "offline" })],
+      ["was refused for a blank field", () => reportCall("r1", { summary: "" })],
     ])("lets the wrap-up step try its report again when the first %s", async (_name, first) => {
-      const execTool = vi.fn(async (_tool: string, args: any) => { if (args.summary === "offline") throw new Error("offline"); return "filed" })
+      const execTool = vi.fn(async (_tool: string, args: any) => { if (args.summary === "offline") throw new Error("offline"); return args.summary ? "filed" : "Not filed (invalid): summary is required. (code: report-not-filed)" })
       const result = await stuckThen([probeCall("over", "same"), first(), reportCall("r2", { summary: "again" }), settleCall("filed it")], execTool)
       expect(result.completion?.answer).toBe("filed it")
       expect(reportsIn(execTool).at(-1)![1]).toEqual({ summary: "again" })
