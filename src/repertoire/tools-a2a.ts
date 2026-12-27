@@ -477,7 +477,7 @@ export const a2aToolDefinitions: ToolDefinition[] = [
       { code: "untrusted-requester", means: "The person on this turn is below friend trust, and A2A tools need friend or family.", fix: "Tell them you can't reach other agents for them; your owner can raise their trust." },
       { code: "peer-not-found", means: "friend_id names no onboarded A2A agent peer.", fix: "Call a2a_list_peers and pass one of the ids it shows." },
       { code: "untrusted-peer", means: "That agent peer is below friend trust, so I won't talk to it.", fix: "Ask your owner to raise the peer's trust, or pick a trusted peer from a2a_list_peers." },
-      { code: "send-failed", means: "The message didn't reach the peer; the transport's reason follows the colon.", fix: "Try once more later; if it fails again, tell your owner that peer can't be reached." },
+      { code: "send-failed", means: "Sending failed or the reply was lost. The peer may already have acted.", fix: "Check with the peer before sending again unless the error says the message was not delivered." },
     ] },
     summaryKeys: ["friend_id", "session_key"],
     riskProfile: { mutates: "external_side_effect", risk: "high", reason: "sends a message to a remote agent peer" },

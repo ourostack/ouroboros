@@ -6,6 +6,11 @@ export const A2A_DEFAULT_PROTOCOL_VERSION = "1.0"
 export const A2A_DEFAULT_HOST = "127.0.0.1"
 export const A2A_DEFAULT_PATH = "/a2a"
 
+/** One deadline to enter the turn queue, then another to answer (the iMessage turn deadline). */
+export const A2A_TURN_TIMEOUT_MS = 10 * 60_000
+// 30 s: Copilot 2026-12-27, well inside Node fetch's five-minute header and body idle windows (#3953); derived with margin.
+export const A2A_REPLY_HEARTBEAT_MS = 30_000
+
 /** The chat a peer's messages land in when they name none, as an answer to something this agent sent does. */
 export const A2A_DEFAULT_CONTEXT = "default"
 

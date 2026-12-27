@@ -332,7 +332,7 @@ describe("ouro A2A client commands (identity + sealed message)", () => {
       const reply = sealChatMessage({ sodium, from: mint(), recipientDid: client.did, recipientEd25519Pub: client.ed25519Pub, text: "done" })
       const card = { name: "Agent", url: "https://agent.example/a2a", preferredTransport: "JSONRPC", did: agent.did }
       const rpc = { jsonrpc: "2.0", id: "1", result: { id: "t", status: { message: { role: "ROLE_AGENT", parts: reply.parts } } } }
-      const fetchImpl: typeof fetch = async (_input, init) => new Response(JSON.stringify(init?.method === "POST" ? rpc : card), { status: 200, headers: { "content-type": "application/json" } })
+      const fetchImpl: typeof fetch = async (_input, init) => Response.json(init?.method === "POST" ? { ...rpc, id: JSON.parse(String(init.body)).id } : card)
       await expect(runOuroCli(["a2a", "message", "--to", "https://agent.example/card", "--text", "books on", "--delegated", "--identity-file", identityFile], createMockDeps({ fetchImpl })))
         .rejects.toThrow("A2A chat reply rejected: resolve_failed; the call may already have run on the peer")
     } finally {
@@ -349,7 +349,7 @@ describe("ouro A2A client commands (identity + sealed message)", () => {
       const agent = didKeyIdentityFromEd25519({ sodium, ed25519Pub: kp.publicKey, ed25519Priv: kp.privateKey })
       const card = { name: "slugger", url: "https://agent.example/a2a", preferredTransport: "JSONRPC", did: agent.did }
       const rpc = { jsonrpc: "2.0", id: "1", result: { id: "task-7", status: { state: "TASK_STATE_SUBMITTED" } } }
-      const fetchImpl: typeof fetch = async (_input, init) => new Response(JSON.stringify(init?.method === "POST" ? rpc : card), { status: 200, headers: { "content-type": "application/json" } })
+      const fetchImpl: typeof fetch = async (_input, init) => Response.json(init?.method === "POST" ? { ...rpc, id: JSON.parse(String(init.body)).id } : card)
       const identityFile = join(dir, "client.json")
       const setExitCode = vi.fn()
       const text = await runOuroCli(["a2a", "message", "--to", "https://agent.example/card", "--text", "page", "--context", "c-3", "--identity-file", identityFile], createMockDeps({ fetchImpl, setExitCode }))

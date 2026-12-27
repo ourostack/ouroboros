@@ -284,11 +284,7 @@ describe("A2A inbound outcomes", () => {
 
   it("records a pending direct message as failed even when its FAILED task cannot be written", async () => {
     const tmp = bundle("a2a-outcome-replay-store-error")
-    const crashed = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: () => new Promise(() => undefined) })
-    const abandoned = postRpc(crashed, "SendMessage", textMessage("hello")).catch((error: unknown) => error)
-    await vi.waitFor(() => expect(pendingIds(tmp.agentRoot)).toHaveLength(1))
-    crashed.server.closeAllConnections()
-    await abandoned
+    journalAccepted(tmp.agentRoot, "abandoned", { origin: "direct" })
 
     const put = vi.spyOn(FileA2ATaskStore.prototype, "put").mockImplementation(() => { throw new Error("disk full") })
     try {
@@ -473,13 +469,10 @@ describe("A2A inbound outcomes", () => {
 
   it("records a direct message whose process died mid-turn as failed at the next start", async () => {
     const tmp = bundle("a2a-outcome-crash-direct")
-    // The first process hangs in its turn and never answers.
-    const crashed = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: () => new Promise(() => undefined) })
-    const abandoned = postRpc(crashed, "SendMessage", textMessage("hello")).catch((error: unknown) => error)
-    await vi.waitFor(() => expect(pendingIds(tmp.agentRoot)).toHaveLength(1))
-    const [inboundId] = pendingIds(tmp.agentRoot)
-    crashed.server.closeAllConnections()
-    await abandoned
+    // A crash, unlike closing a socket, leaves no running server to observe the disconnect.
+    const inboundId = "interrupted"
+    journalAccepted(tmp.agentRoot, inboundId, { origin: "direct" })
+    openInboundJournal(tmp.agentRoot, "a2a").beginAttempt(inboundId)
 
     const turns: A2ATurnRunnerInput[] = []
     const next = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async (input) => { turns.push(input); return { response: "late" } } })

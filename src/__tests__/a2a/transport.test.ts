@@ -145,6 +145,15 @@ describe("A2ATransport (unreachable peers, real fetch)", () => {
     }
   })
 
+  it("does not authorize an outbox resend when a peer answers another request", async () => {
+    const peer = await serveJsonRpc(() => ({ jsonrpc: "2.0", id: "other", result: { id: "elsewhere" } }))
+    try {
+      expect((await unreachable(peer.url)).certainlyNotDelivered).toBe(false)
+    } finally {
+      await peer.close()
+    }
+  })
+
   it("says the message was not delivered when something other than the agent answers", async () => {
     const tunnel = await serve((_req, res) => { res.writeHead(404, { "content-type": "text/html" }); res.end("<html>tunnel offline</html>") })
     const parked = await serve((_req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end("<html>parked</html>") })

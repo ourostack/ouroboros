@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { parseDidKey, ready, verifyCardDidBinding, type DidKeyIdentity, type SeenLedgerLike, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { emitNervesEvent } from "../nerves/runtime"
 import { APPROVAL_REQUEST_ACCEPTED, sealApprovalRequest, type ApprovalRequestPayload } from "./approval-request-wire"
+import { A2A_REPLY_HEARTBEAT_MS, A2A_TURN_TIMEOUT_MS } from "./config"
 import { openChatMessage, sealChatMessage } from "./sealed-chat"
 import type { A2AAgentCard, A2AJsonRpcRequest, A2AJsonRpcResponse, A2AMessage, A2ATask } from "./types"
 
@@ -64,13 +65,13 @@ export class A2ARpcError extends Error {
 }
 
 /**
- * POST one JSON-RPC request. `strict` (the sealed delivery path) accepts a 2xx reply only when it is a JSON-RPC response
- * to this request (`jsonrpc: "2.0"`, the same id, a result or an error); anything else (`{}`, a parked-domain page,
- * another service on the same host) throws `A2AHttpStatusError`, because the peer was not reached.
+ * POST one JSON-RPC request. A strict send needs a response to this request, not a proxy page or another call's
+ * answer. In particular, only a matching method-not-found can justify sending with the other spelling.
  */
 export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, protocolVersion = "1.0", options: { strict?: boolean; signal?: AbortSignal } = {}): Promise<A2AJsonRpcResponse> {
   const response = await fetchImpl(endpointUrl, {
     method: "POST",
+    redirect: "error",
     headers: { "content-type": "application/json", "A2A-Version": protocolVersion },
     body: JSON.stringify(request),
     ...(options.signal ? { signal: options.signal } : {}),
@@ -78,19 +79,19 @@ export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcReques
   if (!response.ok) {
     // A JSON-RPC body on a non-2xx status is still the peer's answer (the server sends 400 and 413 that way).
     const answer = parseJsonRpcEnvelope(await response.text().catch(() => ""))
-    if (answer) return answer
-    throw new A2AHttpStatusError(response.status, response.statusText)
+    if (answer && (!options.strict || answer.id === request.id || (answer.id === null && "error" in answer && !methodNotFound(answer)))) return answer
+    throw new A2AHttpStatusError(response.status, response.statusText, !!answer)
   }
   if (!options.strict) return await response.json() as A2AJsonRpcResponse
   const answer = parseJsonRpcEnvelope(await response.text())
-  if (!answer || answer.id !== request.id) throw new A2AHttpStatusError(response.status, `${response.statusText}, not a JSON-RPC answer`)
+  if (!answer || answer.id !== request.id) throw new A2AHttpStatusError(response.status, `${response.statusText}, not a JSON-RPC answer`, !!answer)
   return answer
 }
 
-/** A non-2xx HTTP reply that is not a JSON-RPC answer: something other than the agent (a tunnel, a proxy) replied. */
+/** A response without a usable RPC answer. An answer with a different id does not prove non-delivery. */
 export class A2AHttpStatusError extends Error {
   readonly status: number
-  constructor(status: number, statusText: string) {
+  constructor(status: number, statusText: string, readonly unmatchedReply = false) {
     super(`A2A JSON-RPC request failed (${status} ${statusText})`)
     this.status = status
   }
@@ -99,7 +100,9 @@ export class A2AHttpStatusError extends Error {
 function parseJsonRpcEnvelope(text: string): A2AJsonRpcResponse | null {
   try {
     const parsed = JSON.parse(text) as Partial<A2AJsonRpcResponse> | null
-    return parsed && parsed.jsonrpc === "2.0" && ("error" in parsed || "result" in parsed) ? parsed as A2AJsonRpcResponse : null
+    if (!parsed || parsed.jsonrpc !== "2.0" || ("error" in parsed) === ("result" in parsed)) return null
+    if ("error" in parsed && (typeof parsed.error?.code !== "number" || typeof parsed.error.message !== "string")) return null
+    return parsed as A2AJsonRpcResponse
   } catch {
     return null
   }
@@ -107,6 +110,22 @@ function parseJsonRpcEnvelope(text: string): A2AJsonRpcResponse | null {
 
 function methodNotFound(response: A2AJsonRpcResponse): boolean {
   return "error" in response && response.error.code === -32601
+}
+
+/** A waiting send is one action. Losing its reply is not a reason to send it a second time. */
+async function postWaitingMessage(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, version: string, signal?: AbortSignal): Promise<A2AJsonRpcResponse> {
+  signal?.throwIfAborted()
+  // Queue + turn + one heartbeat for transit: Copilot 2026-12-27, bound a peer that keeps writing but never answers; derived.
+  const deadline = AbortSignal.timeout(2 * A2A_TURN_TIMEOUT_MS + A2A_REPLY_HEARTBEAT_MS)
+  try {
+    return await postJsonRpc(endpointUrl, request, fetchImpl, version, {
+      strict: true, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+    })
+  } catch (error) {
+    signal?.throwIfAborted()
+    const reason = deadline.aborted ? "timed out waiting for the reply" : error instanceof A2AHttpStatusError ? error.message : "lost the connection before receiving the reply"
+    throw new Error(`A2A: ${reason}. The action may already have run. Check with the peer before sending again.`, { cause: error })
+  }
 }
 
 function senderMetadata(input: {
@@ -131,6 +150,7 @@ export async function sendA2AMessage(input: {
   senderCardUrl?: string
   sessionKey?: string
   fetchImpl?: typeof fetch
+  signal?: AbortSignal
 }): Promise<A2ATask> {
   const fetchImpl = input.fetchImpl ?? fetch
   const messageId = randomUUID()
@@ -159,9 +179,9 @@ export async function sendA2AMessage(input: {
     meta: { endpointUrl: input.endpointUrl, messageId },
   })
 
-  let rpc = await postJsonRpc(input.endpointUrl, request, fetchImpl, "0.3")
+  let rpc = await postWaitingMessage(input.endpointUrl, request, fetchImpl, "0.3", input.signal)
   if (methodNotFound(rpc)) {
-    rpc = await postJsonRpc(input.endpointUrl, {
+    rpc = await postWaitingMessage(input.endpointUrl, {
       ...request,
       method: "SendMessage",
       params: {
@@ -171,13 +191,14 @@ export async function sendA2AMessage(input: {
           role: "ROLE_USER",
         },
       },
-    }, fetchImpl)
+    }, fetchImpl, "1.0", input.signal)
   }
   if ("error" in rpc) {
     throw new A2ARpcError(rpc.error)
   }
   const result = rpc.result as A2ATask | { task?: A2ATask }
-  const task = "task" in result && result.task ? result.task : result as A2ATask
+  const task = result && typeof result === "object" && "task" in result && result.task ? result.task : result as A2ATask
+  if (typeof task?.id !== "string" || !task.id) throw replyRefusedError("message", "no task id")
   emitNervesEvent({
     component: "channels",
     event: "channel.a2a_message_send_end",
@@ -340,6 +361,7 @@ export async function sendSealedA2AChat(input: {
   identity: DidKeyIdentity
   sodium?: Sodium
   fetchImpl?: typeof fetch
+  signal?: AbortSignal
   /** A durable seen ledger for replies (see `openChatMessage`). */
   seen?: SeenLedgerLike
 }): Promise<SealedA2AChatReply> {
@@ -347,20 +369,22 @@ export async function sendSealedA2AChat(input: {
   const sodium = input.sodium ?? await ready()
   const { card, peerDid, peerEd25519Pub, endpointUrl, conversationId, request } = await sealedChatRequest({ ...input, sodium, fetchImpl })
   emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_start", message: "sending sealed A2A chat message", meta: { endpointUrl, peerDid } })
-  const rpc = await postJsonRpc(endpointUrl, request, fetchImpl, "1.0")
+  const rpc = await postWaitingMessage(endpointUrl, request, fetchImpl, "1.0", input.signal)
   if ("error" in rpc) throw new A2ARpcError(rpc.error)
   const task = rpc.result as A2ATask
   const replyMessage = task?.status?.message as A2AMessage | undefined
   if (!replyMessage) {
     // A peer that takes the message and answers later (v2's sense-a2a: TASK_STATE_SUBMITTED) has it: delivered, not failed.
-    if (typeof task?.id === "string" && ACCEPTED_STATES.has(String(task.status?.state))) {
+    if (typeof task?.id === "string" && task.id && ACCEPTED_STATES.has(String(task.status?.state))) {
       emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_end", message: "the peer took the sealed A2A chat message; its reply comes later", meta: { endpointUrl, peerDid, taskId: task.id, state: task.status.state } })
       return { replyLater: true, conversationId, taskId: task.id, peerDid, peerName: card.name }
     }
-    throw new Error("A2A chat returned no reply message")
+    throw replyRefusedError("chat", "no reply message")
   }
+  if (typeof task.id !== "string" || !task.id) throw replyRefusedError("chat", "no task id")
   const opened = await openChatMessage({ sodium, self: input.identity, message: replyMessage, senderDid: peerDid, senderEd25519Pub: peerEd25519Pub, ...(input.seen ? { seen: input.seen } : {}) })
   if (!opened.ok) throw replyRefusedError("chat", opened.reason)
+  if (opened.conversationId !== conversationId) throw replyRefusedError("chat", "wrong conversation")
   emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_end", message: "received sealed A2A chat reply", meta: { endpointUrl, peerDid, taskId: task.id } })
   return { text: opened.text, conversationId, taskId: task.id, peerDid, peerName: card.name }
 }
