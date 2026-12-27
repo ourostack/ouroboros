@@ -85,6 +85,12 @@ GRACE_SECONDS = 3.0
 START_SECONDS = 30.0
 # How long each binary gets for its first start, before any scenario runs (see `warm_up`).
 FIRST_START_SECONDS = 120.0
+# How long one try at downloading Desk gets, and how many there are, before any scenario runs (see
+# `fetch_desk`). ouroboros-host-ouroboros-3847 chose both on 2026-12-27 (ouroboros#3944): a
+# download takes seconds, and a runner that couldn't reach GitHub got it back within about a
+# minute. A guess, from one run.
+DESK_FETCH_SECONDS = 60.0
+DESK_FETCH_TRIES = 3
 RESTART_WAIT_SECONDS = 3.0
 # How long a sense that just connected gets to reconcile before a held turn goes on.
 RECONCILE_SECONDS = 2.0
@@ -1506,6 +1512,8 @@ class Context:
     # When set, each scenario's world (bundle, logs, recorded traffic) is copied to
     # `<artifacts_dir>/<scenario>/` at teardown, for a CI job to upload.
     artifacts_dir: Optional[Path] = None
+    # The Desk every world starts with, as `ouro-v2` downloaded it (see `fetch_desk`).
+    desk: Optional[Path] = None
 
 
 def imessage_turn_key(guid: str) -> str:
@@ -1579,6 +1587,10 @@ def make_temp_root(label: str) -> Path:
             return root
         shutil.rmtree(root, ignore_errors=True)
     raise HarnessError("no temp directory is short enough for the sense socket path")
+
+
+# Where `ouro-v2` keeps the Desk releases it downloads, under its HOME.
+DESK_CACHE = ".cache/ouroboros/desk-v2"
 
 
 def isolated_env(home: Path) -> Dict[str, str]:
@@ -1766,6 +1778,8 @@ class World:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("#!/bin/sh\n")
             path.chmod(0o755)
+        if ctx.desk is not None:
+            shutil.copytree(ctx.desk, self.home / DESK_CACHE)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
 
     # -- lifecycle ---------------------------------------------------------------------------
@@ -3304,8 +3318,8 @@ def one_machine(run: Dict[str, Any]) -> bool:
 
 
 def red_lines(run: Dict[str, Any]) -> List[str]:
-    """The areas of a `doctor --json` run's red lines."""
-    return [str(line.get("area")) for line in dicts(run["data"].get("lines"))
+    """A `doctor --json` run's red lines: each one's area and what it says."""
+    return [f"{line.get('area')}: {line.get('says')}" for line in dicts(run["data"].get("lines"))
             if line.get("ok") is False]
 
 
@@ -5366,6 +5380,35 @@ def warm_up(ctx: Context) -> Dict[str, Any]:
     return seconds
 
 
+def fetch_desk(ctx: Context, into: Path) -> Optional[str]:
+    """Has `ouro-v2` download Desk once, and keeps it `into` a folder every world copies, so a
+    scenario can't fail because this machine lost GitHub for a minute (ouroboros#3944). Returns why
+    there is none. A daemon that won't start is left for the scenarios to report."""
+    for attempt in range(1, DESK_FETCH_TRIES + 1):
+        with World(f"desk-{attempt}", ctx) as w:
+            try:
+                w.start_daemon(FIRST_START_SECONDS)
+            except (HarnessError, OSError):
+                return None
+            releases = w.home / DESK_CACHE
+
+            def came() -> List[Path]:
+                # A release is moved here whole, with its stamp already in it.
+                return list(releases.glob("[!.]*/desk/.ouro-desk.json"))
+
+            if wait_until(came, DESK_FETCH_SECONDS):
+                release = came()[0].parent.parent
+                shutil.copytree(release, into / release.name)
+                ctx.desk = into
+                log(f"Desk downloaded on try {attempt}")
+                return None
+            why = w.log_tail("ouro-v2", 5)
+        log(f"Desk did not download on try {attempt} of {DESK_FETCH_TRIES}:\n{why}")
+    return (f"could not download Desk from GitHub in {DESK_FETCH_TRIES} tries of "
+            f"{DESK_FETCH_SECONDS:.0f}s, so no scenario ran. This says nothing about the change "
+            "being tested: check this machine's connection to GitHub, then run the gate again")
+
+
 def run_one(sid: str, ctx: Context) -> ScenarioResult:
     log(f"scenario {sid}: {TITLES[sid]}")
     started = time.monotonic()
@@ -5432,7 +5475,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
     ctx = Context(bin_dir, args.keep_artifacts, args.edit_stall_seconds, artifacts_dir)
     first_starts = warm_up(ctx)
-    results = run(ids, ctx)
+    with tempfile.TemporaryDirectory(prefix="ouro-lived-in-desk-") as kept:
+        no_desk = fetch_desk(ctx, Path(kept))
+        if no_desk:
+            log(f"error: {no_desk}")
+            if args.summary:
+                with open(args.summary, "a", encoding="utf-8") as handle:
+                    handle.write(f"### Lived-in release gate: did not run\n\nIt {no_desk}.\n")
+            return 2
+        results = run(ids, ctx)
     build = describe_build(bin_dir)
     build["first_start_seconds"] = first_starts
     card = build_scorecard(results, args.mode, build)
