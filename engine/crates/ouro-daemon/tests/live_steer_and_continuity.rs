@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 /// `WAIT`, add up to. It only ends a test that failed before letting its turn go. The daemon waits
 /// as long for a parked lookup, or a slow machine would see the chat go on without it.
 const PARKED: Duration = Duration::from_secs(900);
+mod held_messages;
+
 /// 2026-12-10T09:00:00Z.
 const NOW: u64 = 1_796_893_200_000;
 const SAM_PHONE: &str = "+15550100001";
@@ -168,6 +170,9 @@ impl ToolExecutor for TripTools {
             ToolDescriptor::new("book", "book an option", json!({"type": "object"}))
                 .with_effect(Effect::Consequential, false)
                 .in_chat(),
+            ToolDescriptor::new("pay", "pay for an option", json!({"type": "object"}))
+                .with_effect(Effect::Consequential, true)
+                .in_chat(),
         ]
     }
 
@@ -234,6 +239,7 @@ fn engine_saw(daemon: &Daemon, name: &str) -> bool {
 struct Outbox {
     sent: Mutex<Vec<(String, String)>>,
     params: Mutex<Vec<OutboundParams>>,
+    /// What the next message fails with.
     refusal: Mutex<Option<RpcError>>,
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     arrived: Condvar,

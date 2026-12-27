@@ -3679,6 +3679,7 @@ impl Daemon {
     }
 
     pub fn attach_sense_host(&self, host: Host) {
+        self.held_messages().started(self.clock().now_ms());
         *self
             .sense_host
             .lock()
@@ -4382,6 +4383,11 @@ impl Daemon {
         )
     }
 
+    /// The messages that came back unsent to turns running now.
+    pub(crate) fn held_messages(&self) -> &hands::held::HeldMessages {
+        &self.steering.held
+    }
+
     /// Makes a call another of the agent's machines left for this one. The policy there let it
     /// through.
     pub(crate) fn call_for_another(
@@ -4412,7 +4418,10 @@ impl Daemon {
             input: call.input.clone(),
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
+        let held = self.held_messages();
+        held.called_by(&call.id, &call.from, &call.key);
         let out = state.base_tools.execute(&made, &ctx);
+        held.call_over(&call.id);
         if out.is_error {
             Err(out.content)
         } else {
@@ -10807,12 +10816,65 @@ impl Daemon {
         child_model: Option<Arc<dyn ModelExecutor>>,
         mailbox: TurnMailbox,
     ) -> DaemonResumeOutcome {
-        ouro_core::panics::catch(|| self.resume_uncaught(req, answer, model, child_model, mailbox))
-            .unwrap_or_else(|said| DaemonResumeOutcome {
-                disposition: None,
-                checkpoint_retired: false,
-                result: Err(DaemonError::TurnPanicked(said)),
-            })
+        let returned = Mutex::new(None);
+        let outcome = ouro_core::panics::catch(|| {
+            self.resume_uncaught(req, answer, model, child_model, mailbox, &returned)
+        })
+        .unwrap_or_else(|said| DaemonResumeOutcome {
+            disposition: None,
+            checkpoint_retired: false,
+            result: Err(DaemonError::TurnPanicked(said)),
+        });
+        let returned = returned
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((task, session, run)) = returned {
+            self.end_returned(&task, &session, run, &outcome);
+        }
+        outcome
+    }
+
+    /// Settles the message that came back to a turn that waited for an approval, now that it went
+    /// on.
+    fn end_returned(&self, task: &str, session: &str, run: u64, outcome: &DaemonResumeOutcome) {
+        let (Ok(store), now) = (self.arc_store(), self.clock().now_ms()) else {
+            return;
+        };
+        let (ended, open) = match &outcome.result {
+            // It waits again.
+            Ok(report) if report.approval.is_some() => (None, None),
+            Ok(report) if report.status == "completed" => {
+                let why = report.rest.as_ref().map(|rest| rest.reason.clone());
+                (Some(why.unwrap_or_else(|| report.text.clone())), None)
+            }
+            Ok(report) => (None, Some(report.status.clone())),
+            // The approval still waits, so the turn can go on yet.
+            Err(_) if !outcome.checkpoint_retired => (None, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let held = self.held_messages();
+        let kept = held.end(&store, task, session, run, ended.as_deref(), now);
+        let mut failed = kept.err().map(|e| e.to_string());
+        if let Some(why) = open {
+            let why = self.redactor().redact(&why);
+            if let Err(e) =
+                crate::hands::held::report_open(self.bundle().root(), task, session, &why, now)
+            {
+                failed.get_or_insert(e);
+            }
+        }
+        if let Some(error) = failed {
+            self.telemetry_sink().emit(
+                TelemetryEvent::new(
+                    "sense_host",
+                    "returned_message_unsettled",
+                    Level::Error,
+                    now,
+                )
+                .attr("task_id", task)
+                .attr("error", error),
+            );
+        }
     }
 
     fn resume_uncaught(
@@ -10822,6 +10884,7 @@ impl Daemon {
         model: &dyn ModelExecutor,
         child_model: Option<Arc<dyn ModelExecutor>>,
         mailbox: TurnMailbox,
+        returned: &Mutex<Option<(String, String, u64)>>,
     ) -> DaemonResumeOutcome {
         let early_err = |err: DaemonError| DaemonResumeOutcome {
             disposition: None,
@@ -10972,6 +11035,17 @@ impl Daemon {
         } else {
             self.turn_evidence_at(req, evidence_ms, &mut Default::default())
         };
+        // A message that came back to this turn is its own to judge again.
+        if let Some(task) = original_key.as_deref().and_then(hands::held::task_of) {
+            let now = self.clock().now_ms();
+            match (self.held_messages()).begin(&shared.arc, task, &req.session, true, now) {
+                Ok(run) => {
+                    let mut returned = returned.lock().unwrap_or_else(PoisonError::into_inner);
+                    *returned = run.map(|run| (task.into(), req.session.clone(), run));
+                }
+                Err(e) => return early_err(e.into()),
+            }
+        }
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),

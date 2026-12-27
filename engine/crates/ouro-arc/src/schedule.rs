@@ -976,6 +976,16 @@ pub struct ScheduledTask {
     /// turn is shown what other copies sent from there.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_off_sessions: Vec<String>,
+    /// The session its turns run in, when that isn't `scheduled:<id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_in: Option<String>,
+}
+
+impl ScheduledTask {
+    /// The session its turns run in.
+    pub fn session(&self) -> String {
+        (self.run_in.clone()).unwrap_or_else(|| format!("scheduled:{}", self.id))
+    }
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
@@ -1139,6 +1149,7 @@ impl ArcStore {
             machine_id: self.machine(),
             peer_warnings: None,
             cut_off_sessions: Vec::new(),
+            run_in: None,
         }
     }
 
@@ -2351,6 +2362,7 @@ mod tests {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            run_in: None,
         };
         store.create_scheduled_task(&one_shot).unwrap();
 
@@ -2374,6 +2386,7 @@ mod tests {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            run_in: None,
         };
         store.create_scheduled_task(&recurring).unwrap();
 
@@ -2489,6 +2502,7 @@ mod tests {
             machine_id: None,
             peer_warnings: Default::default(),
             cut_off_sessions: Default::default(),
+            run_in: None,
         };
         store.create_scheduled_task(&task("rem-1", true)).unwrap();
 

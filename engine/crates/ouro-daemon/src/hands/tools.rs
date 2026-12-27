@@ -18,6 +18,7 @@ pub(crate) mod child_steps;
 #[path = "family_request.rs"]
 mod family_request;
 
+use super::held::{owner, tell_abroad};
 use crate::DaemonError;
 use crate::ENGINE_NAME;
 use crate::ENGINE_VERSION;
@@ -34,7 +35,7 @@ use crate::hands::outbound_record::{
     report_a2a_submission, say_unconfirmed, sent_text,
 };
 use crate::hands::self_facts::{self, LanesNow};
-use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, There, same_chat};
+use crate::heart::copies::{CHAT_READ_LIMIT, Copies, For, SessionMachine, There, at_home, same_chat};
 use crate::heart::hand_off::{sub_agent_heeds, sub_agent_heeds_again};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
@@ -86,7 +87,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord, to_
 use ouro_sense_host::host::{Host, PeerSender};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::outside;
-use ouro_sense_host::relay::{Handed, Relayed};
+use ouro_sense_host::relay::{HELD_TOLD, HELD_WRITER, Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
 use ouro_sense_sdk::protocol::HealthReport;
 use ouro_sense_sdk::{
@@ -815,30 +816,14 @@ impl DaemonTools {
             .steering
             .as_ref()
             .ok_or_else(|| harness_gap("this process can't reach other sessions"))?;
-        let now = self.clock.now_ms();
         // A call for another machine that a restart makes again leaves no second note.
         let from = &ctx.session_id;
         let nth = match ctx.action_key.as_deref() {
             Some(made) if made == call_id => made.to_string(),
             _ => random_hex(&OsRng, 8),
         };
-        let left = store
-            .get_side_effect(&format!("note:{from}:{nth}"))
-            .map_err(|e| e.to_string())?;
-        let (id, running, listed) = if let Some(left) = left {
-            (left.idempotency_key, false, Ok(()))
-        } else {
-            let (id, tap, record) = self.recorder().note(&session, from, &nth, guidance, now);
-            if let SessionRecord::Failed(error) = record {
-                return Err(harness_gap(format!("{error}; the note may still arrive")));
-            }
-            let listed = store.record_steer(&id, &session, guidance, now);
-            let running = record == SessionRecord::Deferred
-                && steering
-                    .steer(self.host().as_ref(), &session, &tap, Some(&id), urgent, now)
-                    .is_ok();
-            (id, running, listed)
-        };
+        let (id, running, listed) =
+            self.tap(store, steering, &session, (from, &nth), guidance, urgent)?;
         let mut out = json!({
             "steered": session,
             "id": id,
@@ -858,6 +843,99 @@ impl DaemonTools {
             out["same_name"] = json!(others);
         }
         Ok(out.to_string())
+    }
+
+    /// Leaves `guidance` for `session` from another, as its note `nth`. Returns the note's id,
+    /// whether a running turn has it, and whether `peek_session` lists it.
+    fn tap(
+        &self,
+        store: &ArcStore,
+        steering: &Steering,
+        session: &str,
+        (from, nth): (&str, &str),
+        guidance: &str,
+        urgent: bool,
+    ) -> Result<(String, bool, ouro_arc::Result<()>), String> {
+        let now = self.clock.now_ms();
+        let left = store
+            .get_side_effect(&format!("note:{from}:{nth}"))
+            .map_err(|e| e.to_string())?;
+        if let Some(left) = left {
+            return Ok((left.idempotency_key, false, Ok(())));
+        }
+        let (id, tap, record) = self.recorder().note(session, from, nth, guidance, now);
+        if let SessionRecord::Failed(error) = record {
+            return Err(harness_gap(format!("{error}; the note may still arrive")));
+        }
+        let listed = store.record_steer(&id, session, guidance, now);
+        let running = record == SessionRecord::Deferred
+            && steering
+                .steer(self.host().as_ref(), session, &tap, Some(&id), urgent, now)
+                .is_ok();
+        Ok((id, running, listed))
+    }
+
+    /// `drop_message`: ends a message the turn was given to say here, and tells its writer.
+    fn drop_message(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
+        let (id, why) = (required_str(input, "id")?, required_str(input, "why")?);
+        let host = self.host().ok_or("no message is waiting here")?;
+        ctx.needs_friend("drop_message")?;
+        let params = host.drop_handed(&ctx.session_id, id, why)?;
+        let Some(handed) = Handed::of(&params) else {
+            return Err(harness_gap("the message can't be read"));
+        };
+        let mut guidance = format!(
+            "Your message for `{}` won't go out: the turn there dropped it.\n\n> {}",
+            ctx.session_id,
+            handed.text.trim().replace('\n', "\n> ")
+        );
+        // The reason can tell what is said in that chat, which only Family reads elsewhere.
+        if ctx.trust == Trust::Family {
+            guidance.push_str(&format!("\n\nIts reason: {why}"));
+        }
+        let told = self.tell_writer(&handed, &guidance, ctx, cancel);
+        // Without this, the host puts it on record once the turn is over.
+        if told.is_ok() {
+            let (id, now) = (handed.id(), self.clock.now_ms());
+            let _ = (host.store()).record_held(&id, HELD_TOLD, &json!(handed.from), now);
+        }
+        Ok(json!({
+            "dropped": id,
+            "writer": handed.from,
+            "told": match told {
+                Ok(()) => "it reads why when it next runs, or before its next step".into(),
+                Err(e) => format!("not confirmed: {}", e.trim_end_matches('.')),
+            },
+        })
+        .to_string())
+    }
+
+    /// Leaves `guidance` in the session that wrote `handed`, on whichever machine that is. The
+    /// words are the harness's own, so they need no more trust than the message had.
+    fn tell_writer(
+        &self,
+        handed: &Handed<'_>,
+        guidance: &str,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        let (Some(store), Some(steering)) = (&self.store, &self.steering) else {
+            return Err("this process can't reach other sessions".into());
+        };
+        let Some(session) = at_home(handed.from) else {
+            let nth = format!("drop-{}", handed.id());
+            let session = owner(handed.from);
+            let from = (&ctx.session_id[..], &nth[..]);
+            return (self.tap(store, steering, session, from, guidance, false)).map(|_| ());
+        };
+        let copies = self.copies.get().map(AsRef::as_ref);
+        let (id, from) = (handed.id(), &ctx.session_id);
+        tell_abroad(store, copies, &id, from, session, guidance, cancel)
     }
 
     /// The person `friend_id` names, or else the one this 1:1 chat is with, and whether that is
@@ -1706,13 +1784,26 @@ impl DaemonTools {
                 .prepare_attachments(&files)
                 .map_err(|e| e.to_string())?
         };
+        let held = self.steering.as_ref().map(|steering| &steering.held);
+        let action = action_id(ctx, call_id);
+        let caller = held.and_then(|h| h.caller(call_id));
+        // Another machine's turn may have one back too.
+        let back = match &caller {
+            Some((_, back)) => back.then(|| super::held::returned(action)),
+            None => held.and_then(|h| h.call(&ctx.session_id, sense, conversation_id, action)),
+        };
         let idempotency_key = self.send_message_key(
             &ctx.session_id,
-            action_id(ctx, call_id),
+            back.as_deref().unwrap_or(action),
             &to,
             text,
             &attachments,
         );
+        // Until this returns, for a message that came back to this turn unsent.
+        let _sending = match (held, &self.store) {
+            (Some(held), Some(store)) => held.sending(store, &ctx.session_id, &idempotency_key)?,
+            _ => None,
+        };
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
         // Another copy must know of a send to somebody outside the chat this turn answers before
@@ -1963,6 +2054,13 @@ impl DaemonTools {
                 in_reply_to: to.in_reply_to,
                 key: &idempotency_key,
             };
+            // So its writer can be told there, should the turn here drop it.
+            if let Some((machine, _)) = &caller {
+                let (id, writer) = (handed.id(), json!({"machine": machine}));
+                (host.store())
+                    .record_held(&id, HELD_WRITER, &writer, self.clock.now_ms())
+                    .map_err(|e| e.to_string())?;
+            }
             let relayed = host.relay(sense, conversation_id, &handed, ctx.trust);
             if let Some(copies) = copies {
                 match &relayed {
@@ -1974,9 +2072,11 @@ impl DaemonTools {
             }
             let note = match relayed? {
                 Relayed::NoRunningTurn => None,
-                Relayed::Handed => Some(
-                    "the turn there says it, or it goes out as written; if left out, it comes back to you. Don't resend it",
-                ),
+                Relayed::Handed => Some(if back.is_some() {
+                    "the turn there says it, or it goes out as written, whoever writes meanwhile. Don't resend it"
+                } else {
+                    "the turn there says it, or it goes out as written. If it's left out, or someone writes there first, it comes back to you. Don't resend it"
+                }),
                 Relayed::AlreadyHanded => Some(ALREADY_HANDED),
             };
             if let Some(note) = note {
@@ -3366,7 +3466,7 @@ impl ToolExecutor for DaemonTools {
             .in_chat(),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense of any of your machines. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage.",
+                "Send a message through a sense of any of your machines. A message held for a busy chat may come back unsent if someone writes first. Check an unconfirmed one by its chat in `peek_session` before resending; never resend an iMessage.",
                 json!({
                     "type": "object",
                     "required": [AS_SAID, "sense", "conversation_id"],
@@ -3409,6 +3509,20 @@ impl ToolExecutor for DaemonTools {
                 }),
             )
             .with_effect(Effect::Read, false),
+            ToolDescriptor::new(
+                "drop_message",
+                "End a message another of your sessions gave you to say in this chat, when it's wrong or pointless now. It never goes out, and that session is told.",
+                json!({
+                    "type": "object",
+                    "required": ["id", "why"],
+                    "properties": {
+                        "id": {"type": "string", "description": "Its id, from the line above it."},
+                        "why": {"type": "string", "description": "What makes it wrong or pointless."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false)
+            .in_chat(),
             ToolDescriptor::new(
                 "voice_call",
                 "Phone someone in your voice, from your own number. They hear `opening` after their hello. If your voice holds the call, `outcome` is `asks` (a `question`: answer at once with `call_id` and `answer`), `over` (all both sides said) or `on` (a message came for you; `call_id` alone returns to the call). Otherwise it says if they picked up (voicemail counts); the call is its own session. Another of your machines may phone (`via`). Somebody with a chat is rung from it; from elsewhere your reason goes there (`handed`). In a chat, ring only its person; `hand_off` the rest. Family, or a call put here.",
@@ -3594,6 +3708,7 @@ impl ToolExecutor for DaemonTools {
                     .map(|status| status.to_string())
                     .map_err(|e| e.to_string())
             }),
+            "drop_message" => self.drop_message(&call.input, ctx, cancel),
             "voice_call" => self.voice_call(&call.input, &call.id, ctx, cancel),
             "family_request" => self.family_request(&call.input, ctx),
             "steer_session" => self.steer_session(&call.input, &call.id, ctx, cancel),
@@ -4078,18 +4193,23 @@ pub(crate) fn sent_receipt(
         }
         return Ok(record.receipt.map(delivered));
     }
-    let Some(key) = sent_key(session_id, call_id, input) else {
-        return Ok(None);
-    };
-    let row = store.get_side_effect(&key)?;
-    Ok(row.and_then(|row| {
-        let receipt = row.receipt?;
-        // Another copy's says whether it delivered the message or handed it to a turn.
-        Some(match row.action == ouro_arc::SENT_ELSEWHERE {
-            true => replayed_elsewhere(receipt),
-            false => delivered(receipt),
-        })
-    }))
+    let back = super::held::call_of(turn, call_id);
+    for call_id in back.as_deref().into_iter().chain([call_id]) {
+        let Some(key) = sent_key(session_id, call_id, input) else {
+            return Ok(None);
+        };
+        let Some(row) = store.get_side_effect(&key)? else {
+            continue;
+        };
+        if let Some(receipt) = row.receipt {
+            // Another copy's says whether it delivered the message or handed it to a turn.
+            return Ok(Some(match row.action == ouro_arc::SENT_ELSEWHERE {
+                true => replayed_elsewhere(receipt),
+                false => delivered(receipt),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The receipt another copy gave, as said when it is found again.

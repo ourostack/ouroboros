@@ -469,6 +469,9 @@ pub type UnplacedSender = (String, Option<String>, Option<String>);
 
 /// What a second look at the message with this key reads.
 pub type Look = fn(&str) -> Option<String>;
+/// A handed message that went back to its writer unsent, the writer's trust, and what the writer
+/// is shown of what was written since.
+pub type MovedOn = (String, Trust, Vec<(String, String)>);
 
 pub struct FnRunner {
     pub run: Box<RunFn>,
@@ -484,6 +487,9 @@ pub struct FnRunner {
     pub arrived: Mutex<Vec<(String, Said)>>,
     /// What the host said each of those had read.
     pub arrived_read: Mutex<Vec<Option<Vec<String>>>>,
+    pub moved_on: Mutex<Vec<MovedOn>>,
+    /// Whether the agent can't be woken now.
+    pub cant_wake: std::sync::atomic::AtomicBool,
     /// Whether its turns wrote to the chat with `send_message`.
     pub wrote: std::sync::atomic::AtomicBool,
     /// The one turn that did, when it matters which.
@@ -515,6 +521,8 @@ impl FnRunner {
             unplaced: Mutex::default(),
             arrived: Mutex::default(),
             arrived_read: Mutex::default(),
+            moved_on: Mutex::default(),
+            cant_wake: false.into(),
             wrote: false.into(),
             wrote_as: Mutex::default(),
             words: Mutex::new(Wrote {
@@ -611,8 +619,28 @@ impl TurnRunner for FnRunner {
         self.unplaced.lock().unwrap().push(who);
         Ok(())
     }
-    fn report_friction(&self, note: &FrictionNote) {
+    fn moved_on(
+        &self,
+        _: &str,
+        _: &str,
+        handed: &ouro_sense_host::relay::Handed<'_>,
+        trust: Trust,
+        since: &[ouro_sense_host::runner::Wrote],
+    ) -> Result<(), String> {
+        if self.cant_wake.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("not now".into());
+        }
+        let since = since.iter().map(|w| (w.who.clone(), w.text.clone()));
+        let back = (handed.text.to_string(), trust, since.collect());
+        self.moved_on.lock().unwrap().push(back);
+        Ok(())
+    }
+    fn report_friction(&self, note: &FrictionNote) -> bool {
+        if self.cant_wake.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
         self.friction.lock().unwrap().push(note.clone());
+        true
     }
 }
 

@@ -32,6 +32,11 @@ pub const BRIEF: &str = "[You are answering beside yourself.";
 /// Starts the journal key of a message a side turn took, followed by the message's own.
 const BACK: &str = "back:";
 
+/// Whether `key` is a message's second journal row, from when a side turn handed it back.
+pub(super) fn is_back(key: &str) -> bool {
+    key.starts_with(BACK)
+}
+
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
