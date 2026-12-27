@@ -319,7 +319,10 @@ const COMMANDS: &[Command] = &[
         read_only: false,
         protocol: false,
         args: &[],
-        flags: &[BUNDLE, AGENT],
+        flags: &[BUNDLE, AGENT, Flag::str_opt(
+            "confirm-gone",
+            "After verifying a silent remote copy is gone, record the observation ID from doctor. Stops nothing here or there",
+        )],
         refusals: &["bundle_unreadable", "control_api_error", "stop_failed", "inventory_error"],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
@@ -2414,19 +2417,24 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     if let Some((desc, client)) = running {
-        if let Err(e) = copy_inventory::Start::observed(&daemon, &desc, &client, test_copy) {
-            return refused(Box::new(failure(
+        let warning = match copy_inventory::Start::observed(&daemon, &desc, &client, test_copy) {
+            Ok(warning) => warning,
+            Err(e) => return refused(Box::new(failure(
                 "up",
                 "inventory_error",
                 format!("could not confirm the running copy: {e}"),
                 "check `ouro-v2 status` and `~/.ouro-cli/copies`; use a separate fresh clone for tests".into(),
-            )));
-        }
-        let minder = minded();
+            ))),
+        };
+        let notice = warning
+            .as_ref()
+            .map(|w| format!(" {w}."))
+            .unwrap_or_default();
+        let notice = format!("{notice}{}", minded());
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
-                "{kind} for `{agent}` is already running at http://{}.{minder}",
+                "{kind} for `{agent}` is already running at http://{}.{notice}",
                 desc.addr
             ),
         );
@@ -2447,6 +2455,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             "url": desc.base_url(),
             "sense_socket": desc.sense_socket,
             "already_running": true,
+            "start_warning": warning,
             "test_copy": test_copy,
         }));
         out.next = vec![
@@ -2463,7 +2472,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             text: format!(
                 "{kind} {agent} already running at http://{}{}",
                 desc.addr,
-                after(minder.trim_end_matches('.'))
+                after(notice.trim_end_matches('.'))
             ),
             outcome: Box::new(out),
         };
@@ -2787,14 +2796,21 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, client)) = live_client_for(&root) {
-            if let Err(e) = copy_inventory::Start::observed(&daemon, &desc, &client, test_copy) {
-                return refused(Box::new(failure(
-                    "up",
-                    "inventory_error",
-                    format!("could not confirm the started copy: {e}"),
-                    "check `ouro-v2 status` and `~/.ouro-cli/copies`".into(),
-                )));
-            }
+            let warning = match copy_inventory::Start::observed(&daemon, &desc, &client, test_copy)
+            {
+                Ok(warning) => warning,
+                Err(e) => {
+                    return refused(Box::new(failure(
+                        "up",
+                        "inventory_error",
+                        format!("could not confirm the started copy: {e}"),
+                        "check `ouro-v2 status` and `~/.ouro-cli/copies`".into(),
+                    )));
+                }
+            };
+            let how = warning
+                .as_ref()
+                .map_or_else(|| how.clone(), |w| format!("{how} {w}."));
             let how = format!("{how}{}", minded());
             let mut out = OutcomeBuilder::done(
                 "up",
@@ -2817,6 +2833,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 "url": desc.base_url(),
                 "sense_socket": desc.sense_socket,
                 "already_running": false,
+                "start_warning": warning,
                 "test_copy": test_copy,
                 "launch_agent": launch_agent,
             }));
@@ -4720,7 +4737,11 @@ fn execute(
     if p.command == "mind" {
         return Ok(minder::command(&bundle_dir, flag(p, "wait")));
     }
-    if p.command == "down" && has(p, "bundle") && matches!(bundle_dir.try_exists(), Ok(false)) {
+    if p.command == "down"
+        && !has(p, "confirm-gone")
+        && has(p, "bundle")
+        && matches!(bundle_dir.try_exists(), Ok(false))
+    {
         match copy_inventory::stopped(
             &bundle_dir,
             None,
@@ -4787,6 +4808,35 @@ fn execute_for_bundle(
         }
     };
     let test_copy = marked || has(p, "test-copy");
+    if let Some(oid) = flag(p, "confirm-gone") {
+        if marked {
+            return Ok(refused(Box::new(failure(
+                "down",
+                "test_copy",
+                "test copies never write shared observations".into(),
+                "use `ouro-v2 doctor` on the observing copy".into(),
+            ))));
+        }
+        return Ok(
+            match copy_inventory::confirm_gone(daemon.bundle().root(), oid, daemon.clock().now_ms())
+            {
+                Ok(()) => {
+                    let text =
+                        format!("Recorded observation {oid} as gone. No daemon was stopped.");
+                    ExecResult::Outcome {
+                        outcome: Box::new(OutcomeBuilder::done("down", &text)),
+                        text,
+                    }
+                }
+                Err(why) => refused(Box::new(failure(
+                    "down",
+                    "inventory_error",
+                    format!("{why}; no daemon was stopped"),
+                    "check the current observation with `ouro-v2 doctor`".into(),
+                ))),
+            },
+        );
+    }
     if marked
         && !matches!(p.command.as_str(), "status" | "down" | "bundle inspect")
         && !(p.command == "up" && has(p, "test-copy"))
