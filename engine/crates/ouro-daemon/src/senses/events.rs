@@ -259,7 +259,7 @@ fn token(relay: &Relay) -> Result<String, String> {
 }
 
 /// Asks the relay for the events after `after`, holding up to `wait_seconds` for one.
-fn ask(relay: &Relay, after: u64, wait_seconds: u64, timeout: Duration) -> Result<Value, String> {
+fn ask(relay: &Relay, after: u64, wait_seconds: u64) -> Result<Value, String> {
     let token = token(relay)?;
     let url = format!(
         "{}/v1/events/{}?after={after}&wait={wait_seconds}",
@@ -267,7 +267,7 @@ fn ask(relay: &Relay, after: u64, wait_seconds: u64, timeout: Duration) -> Resul
     );
     ureq::get(&url)
         .set("Authorization", &format!("Bearer {token}"))
-        .timeout(timeout)
+        .timeout(Duration::from_secs(wait_seconds + 15))
         .call()
         .map_err(|e| format!("event relay: {e}"))?
         .into_string()
@@ -310,32 +310,31 @@ pub(crate) fn relay_source(pattern: &str) -> Option<&'static str> {
     leading_source(pattern)
 }
 
-pub(crate) fn configured(relay: &Relay, source: &str) -> Result<bool, &'static str> {
-    // The relay accepts up to Number.MAX_SAFE_INTEGER (worker.ts, 2026-12-27). Asking after
-    // that sequence with no wait avoids fetching payloads and never advances our real cursor.
-    const AFTER_ALL: u64 = 9_007_199_254_740_991;
+/// Whether the relay takes `source` webhooks for this agent. A pull doesn't say, but the webhook
+/// address does: a request with no signature is never stored, and gets 401 when the agent has a
+/// secret for that source and 404 when it has none (docs/event-relay.md in ouro-work-substrate).
+/// Any other answer settles nothing.
+pub(crate) fn takes(relay: &Relay, source: &str) -> Result<bool, &'static str> {
     // Watch setup, 2026-12-27: allow a round trip but don't stall a turn on a sick relay; estimate.
     const TIMEOUT: Duration = Duration::from_secs(2);
-    let reply = ask(relay, AFTER_ALL, 0, TIMEOUT).map_err(|_| "the relay check failed")?;
-    // `configured` is the registration's complete source list. Until the relay also returns
-    // it on pulls, events and cursor alone say nothing about which sources are wired.
-    let Some(list) = reply.get("configured") else {
-        return Err("the relay didn't report its configured sources");
+    token(relay).map_err(|_| "its events token can't be read")?;
+    let unsettled = "the relay check failed";
+    let url = format!("{}/v1/hooks/{}/{source}", relay.url, relay.agent);
+    let asked = ureq::post(&url).timeout(TIMEOUT).send_string("{}");
+    let Err(ureq::Error::Status(status, reply)) = asked else {
+        return Err(unsettled);
     };
-    let invalid = "the relay's source report was unreadable";
-    let names = list.as_array().ok_or(invalid)?;
-    if reply
-        .get("agent")
-        .is_some_and(|agent| agent != &relay.agent)
-        || reply["cursor"].as_u64() != Some(AFTER_ALL)
-        || !reply["events"].is_array()
-        || !names
-            .iter()
-            .all(|name| name.as_str().is_some_and(|s| RELAY_SOURCES.contains(&s)))
-    {
-        return Err(invalid);
+    let reply: Value = reply
+        .into_string()
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .ok_or(unsettled)?;
+    let why = reply["error"].as_str().unwrap_or_default();
+    match status {
+        401 if why.contains(&format!("{source} signature")) => Ok(true),
+        404 if why.contains(&format!("takes no {source} webhooks")) => Ok(false),
+        _ => Err(unsettled),
     }
-    Ok(names.iter().any(|name| name == source))
 }
 
 /// What this machine keeps about the relay: its cursor, and when it last heard it or failed to.
@@ -475,12 +474,7 @@ pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, 
         })
         .unwrap_or_default();
     let asked_ms = daemon.clock().now_ms();
-    let body = ask(
-        relay,
-        after,
-        wait_seconds,
-        Duration::from_secs(wait_seconds + 15),
-    )?;
+    let body = ask(relay, after, wait_seconds)?;
     let now_ms = daemon.clock().now_ms();
     let events = body["events"].as_array().cloned().unwrap_or_default();
     let fresh: Vec<&Value> = events

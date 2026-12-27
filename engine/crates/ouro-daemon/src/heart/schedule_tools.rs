@@ -252,11 +252,7 @@ impl ScheduleTools {
         let Some(source) = events::relay_source(pattern) else {
             return;
         };
-        let reason = match self
-            .event_relay
-            .as_ref()
-            .map(|r| events::configured(r, source))
-        {
+        let reason = match self.event_relay.as_ref().map(|r| events::takes(r, source)) {
             Some(Ok(true)) => {
                 if source == "github"
                     && let Value::String(note) = &mut payload["note"]
