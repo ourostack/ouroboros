@@ -19,7 +19,7 @@ name: rust-v2-release
 
 on:
   push:
-    branches: [main]
+    branches: ['rehearse/**']
     paths:
       # What the binaries are built from: INPUTS in engine/crates/ouro-cli/src/build_source.rs.
       - "engine/Cargo.toml"
@@ -226,7 +226,7 @@ jobs:
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             PUBLISH=false
             echo "On main this would release $VERSION, after $PREVIOUS."
-            VERSION="v2-0.0.0-${GITHUB_SHA::7}"
+            VERSION="v2-2.0.0"
           elif git rev-parse --quiet --verify "refs/tags/$VERSION" >/dev/null; then
             echo "::error::$VERSION is already tagged on a commit this one doesn't contain, so releasing this one would take that change back off every Mac. If this is a re-run, start a new run on main instead. If someone tagged $VERSION by hand, delete that tag."
             exit 1
