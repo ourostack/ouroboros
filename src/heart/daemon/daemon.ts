@@ -3304,7 +3304,7 @@ export class OuroDaemon {
             }
             const { inputSchema } = mcpCallManager.entries.find((entry) => entry.server === command.server)!.tools.find((tool) => tool.name === command.tool)!
             const guarded = command.turn === undefined ? { args: parsedArgs }
-              : guardShellMcpCall({ turn: command.turn, server: command.server, tool: command.tool, surfacedName: binding.surfacedName, inputSchema, args: parsedArgs })
+              : await guardShellMcpCall({ turn: command.turn, server: command.server, tool: command.tool, surfacedName: binding.surfacedName, inputSchema, args: parsedArgs })
             if (guarded.rejected !== undefined) return { ok: false, error: guarded.rejected }
             const result = await mcpCallManager.manager.callTool(binding, guarded.args, owner)
             return { ok: true, data: result }
