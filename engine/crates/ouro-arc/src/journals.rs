@@ -271,9 +271,6 @@ pub struct PeerWait {
     pub machine: Option<String>,
     pub due_ms: u64,
     pub until_ms: u64,
-    /// Turn replies (including cards) already belong to the chat's own record.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub reply: bool,
     /// Origin of a tool send, for the private delivery record only. Never sent to the peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_session: Option<String>,
@@ -282,10 +279,9 @@ pub struct PeerWait {
 const PEER_WAITS: &str = "busy_peer_sends";
 
 impl PeerWait {
-    /// Existing schedulers give `refusal-` notices a clean context and only `rest`.
-    /// A quoted message must never give this wake a way to send itself.
+    /// Not a `refusal-` id: those wakes get only `rest`, and this one asks the agent to act.
     pub fn notice_id(digest: &str) -> String {
-        format!("refusal-peer-{digest}")
+        format!("peer-undelivered-{digest}")
     }
 }
 
@@ -503,23 +499,12 @@ fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
     })
 }
 
-// Older builds aged unknown sends to `cleared` without checking the peer. That state
-// alone cannot reopen an A2A key, including one missing its original transport.
+// A cleared effect normally permits another attempt. A target's terminal refusal does not, and
+// a direct peer send goes again only on the peer's own refusal ([`PeerWait`]).
 fn can_reopen(tx: &Tx<'_>, rec: &SideEffectRecord) -> Result<bool> {
-    let key = &rec.idempotency_key;
-    if rec.status != SideEffectStatus::Cleared || flag_in(tx, &format!("refused:{key}"))? {
-        return Ok(false);
-    }
-    if rec.action != "sense.outbound" {
-        return Ok(true);
-    }
-    let stored = load_side_effect_payload_with_approval(tx, key)?;
-    Ok(!rec.is_peer_send()
-        && stored.is_some_and(|s| {
-            s.payload["transport"]
-                .as_str()
-                .is_some_and(|t| !t.is_empty() && t != "a2a")
-        }))
+    Ok(rec.status == SideEffectStatus::Cleared
+        && !rec.is_peer_send()
+        && !flag_in(tx, &format!("refused:{}", rec.idempotency_key))?)
 }
 
 fn flag_in(tx: &Tx<'_>, name: &str) -> Result<bool> {
@@ -1421,7 +1406,7 @@ impl ArcStore {
                         Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
                             key: a.idempotency_key.into(),
                         }),
-                        Some(rec) if can_reopen(tx, &rec)? && payload["transport"] != "a2a" => {
+                        Some(rec) if can_reopen(tx, &rec)? => {
                             if stored.payload != *payload {
                                 return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
                                     stored,
@@ -1481,7 +1466,7 @@ impl ArcStore {
                     Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
                         key: a.idempotency_key.into(),
                     }),
-                    Some(rec) if can_reopen(tx, &rec)? && payload["transport"] != "a2a" => {
+                    Some(rec) if can_reopen(tx, &rec)? => {
                         let inserted = insert_side_effect_payload_with_approval(
                             tx,
                             a.idempotency_key,
@@ -2029,11 +2014,7 @@ impl ArcStore {
                 .prepare(
                     "SELECT idempotency_key FROM side_effect_journal \
                      WHERE status = 'unknown' AND resolved_at_ms < ?1 AND action <> 'voice_call' \
-                     AND NOT (action = 'sense.outbound' AND ( \
-                        (can_reconcile AND NOT supports_idempotency) OR EXISTS ( \
-                            SELECT 1 FROM side_effect_payloads p \
-                            WHERE p.idempotency_key = side_effect_journal.idempotency_key \
-                            AND json_extract(p.payload, '$.transport') = 'a2a')))",
+                     AND NOT (action = 'sense.outbound' AND can_reconcile AND NOT supports_idempotency)",
                 )?
                 .query_map(params![before], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;

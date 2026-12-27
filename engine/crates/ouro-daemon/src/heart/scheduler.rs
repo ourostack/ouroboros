@@ -1218,8 +1218,9 @@ impl BackgroundScheduler {
                 match arc.peer_submission(&key, Some(conv)) {
                     Ok(Some(ouro_arc::SideEffectStatus::Receipt)) => return ReminderVerdict::Delivered,
                     Ok(Some(ouro_arc::SideEffectStatus::Attempted)) => return ReminderVerdict::Queued,
-                    Ok(None) => {}
-                    Ok(Some(_)) | Err(_) => return ReminderVerdict::Undelivered {
+                    // Nothing went, or it failed: the reminder's own retries carry on.
+                    Ok(_) => {}
+                    Err(_) => return ReminderVerdict::Undelivered {
                         why: "the peer send has no confirmed receipt".into(),
                         diagnostic: "Check the peer delivery journal before sending again. The reminder won't start another send.".into(),
                     },
