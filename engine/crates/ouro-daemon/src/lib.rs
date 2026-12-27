@@ -53,7 +53,7 @@ use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt,
     FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
-    import_v1_arc, update_bundle_runtime_version,
+    import_v1_arc,
 };
 use ouro_core::hooks::Hooks;
 use ouro_core::message::{PendingTrim, media_note};
@@ -2726,11 +2726,7 @@ impl Daemon {
         }
         self.sink
             .attach(surface_usage::UsageLedger::new(Arc::clone(&arc)));
-        let root = self.bundle().root();
-        if let Err(error) = arc
-            .seed_runtime_version(root, ENGINE_VERSION)
-            .and_then(|()| update_bundle_runtime_version(root, ENGINE_VERSION))
-        {
+        if let Err(error) = arc.observe_runtime_version(self.bundle().root(), ENGINE_VERSION) {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",

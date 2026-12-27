@@ -29,13 +29,24 @@ const RUNTIME_VERSION: &str = "runtime_version_told";
 const OBSERVED_VERSION: &str = "runtime_version_observed";
 
 fn runtime_version(conn: &rusqlite::Connection, key: &str) -> Result<Option<String>> {
-    conn.query_row(
-        "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = ?1",
-        [key],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(Into::into)
+    Ok(conn
+        .query_row(
+            "SELECT json_extract(body, '$') FROM runtime_blobs WHERE key = ?1",
+            [key],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+fn record_version(conn: &rusqlite::Connection, key: &str, version: Option<&str>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2))
+         ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1
+         WHERE body != excluded.body",
+        params![key, version],
+    )?;
+    Ok(())
 }
 
 fn approval_disposition_key(checkpoint_id: &str) -> String {
@@ -728,8 +739,8 @@ impl ArcStore {
 
     /// An older daemon only refreshes bundle-meta.json. If its version differs from the last
     /// boot recorded here, use it as the baseline, without overwriting a pending notice.
-    pub fn seed_runtime_version(&self, bundle: &std::path::Path, current: &str) -> Result<()> {
-        self.transaction(|tx| {
+    pub fn observe_runtime_version(&self, bundle: &std::path::Path, current: &str) -> Result<()> {
+        let refresh = self.transaction(|tx| {
             let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle))?;
             let previous = meta
                 .get("runtimeVersion")
@@ -742,20 +753,23 @@ impl ArcStore {
                 });
             let told = runtime_version(tx.conn(), RUNTIME_VERSION)?;
             let observed = runtime_version(tx.conn(), OBSERVED_VERSION)?;
-            let record = |key: &str, version: &str| {
-                tx.conn().execute(
-                    "INSERT INTO runtime_blobs (key, body) VALUES (?1, json_quote(?2))
-                     ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1
-                     WHERE body != excluded.body",
-                    params![key, version],
-                )
-            };
             if told.is_none() || told == observed {
-                record(RUNTIME_VERSION, previous.or(told.as_deref()).unwrap_or(current))?;
+                let baseline = previous.or(told.as_deref()).unwrap_or(current);
+                record_version(tx.conn(), RUNTIME_VERSION, Some(baseline))?;
             }
-            record(OBSERVED_VERSION, current)?;
-            Ok(())
-        })
+            // Persist the baseline first. Until the file is refreshed, its stale version
+            // cannot be evidence of another boot, even if this process stops mid-write.
+            let synced = previous == Some(current);
+            record_version(tx.conn(), OBSERVED_VERSION, synced.then_some(current))?;
+            Ok(!synced)
+        })?;
+        if refresh {
+            self.transaction(|tx| {
+                crate::update_bundle_runtime_version(bundle, current)?;
+                record_version(tx.conn(), OBSERVED_VERSION, Some(current))
+            })?;
+        }
+        Ok(())
     }
 
     pub fn told_runtime_version(&self) -> Result<Option<String>> {
