@@ -1029,6 +1029,58 @@ fn resolve_habit_trust_defaults_to_family_takes_the_lower_level_and_refuses_unkn
 }
 
 #[test]
+fn mid_turn_clock_refreshes_the_owner_time_of_a_manually_started_habit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "habit-clock", json!({}));
+    write_file(
+        &root,
+        "habits/brief.md",
+        "---\ntitle: Brief\ncadence: daily\nstatus: active\n---\nCheck the train.\n",
+    );
+    write_file(
+        &root,
+        "friends/sam.json",
+        r#"{"id":"sam","name":"Sam","kind":"human","trustLevel":"family","externalIds":[{"provider":"local","externalId":"sam"}]}"#,
+    );
+    write_file(
+        &root,
+        "friends/_rhythms/sam.json",
+        r#"{"friendId":"sam","timeZone":"Asia/Tokyo","timeZoneBasis":"stated"}"#,
+    );
+    let clock = Arc::new(ManualClock::new(
+        parse_iso8601_utc_ms("2026-12-20T14:30:00Z").unwrap(),
+    ));
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_tools(Box::new(ouro_mind::testing::RecordingTools::new(&[
+            "train_time",
+        ])));
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        move |_, n| {
+            if n == 0 {
+                clock.advance(3_600_001);
+                return Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use("train", "train_time", json!({}))),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]);
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("OK".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        },
+    )));
+    run_habit_now_on_daemon(&daemon, model.clone(), "brief").unwrap();
+    let seen = model.requests();
+    assert_eq!(seen.len(), 2);
+    let opening = turn_context_of(seen[0].messages.last().unwrap()).unwrap();
+    let step = seen[1].messages.last().unwrap().text();
+    assert!(opening.contains("local_time: Sun 20 Dec 11:30pm, night (Asia/Tokyo, Sam's time)"));
+    assert!(step.contains("local_time: Mon 21 Dec 12:30am, night (Asia/Tokyo, Sam's time)"));
+}
+
+#[test]
 fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "habit-trust-agent", json!({}));

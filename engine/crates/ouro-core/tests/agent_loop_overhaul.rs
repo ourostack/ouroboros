@@ -881,12 +881,22 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
         step.clock = Some(TurnClock {
             shown_ms: 42,
             friend_id: None,
+            approval_id: None,
         });
         Ok(vec!["waiting on disk".into()])
     };
     let mut reject = |messages: &[Message], _: Option<&HistoryOwnershipFence>| {
         assert_eq!(messages[0].read_notes, ["note:helper:2", "note:helper:1"]);
-        assert_eq!(messages[0].turn_clock.as_ref().unwrap().shown_ms, 42);
+        assert_eq!(
+            messages
+                .last()
+                .unwrap()
+                .turn_clock
+                .as_ref()
+                .unwrap()
+                .shown_ms,
+            42
+        );
         assert!(
             !rig.cancel
                 .steer_note("waiting on disk", Some("note:helper:2"))
@@ -924,7 +934,7 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
     assert!(matches!(resumed.result, Ok(TurnOutcome::Completed { .. })));
     let requests = rig.model.requests();
     assert_eq!(requests.len(), 2);
-    assert!(requests[1].messages[0].turn_clock.is_none());
+    assert!(requests[1].messages.iter().all(|m| m.turn_clock.is_none()));
     let last = requests[1].messages.last().unwrap();
     assert_eq!(texts(last), ["receipt", "keep this", "waiting on disk"]);
     assert_eq!(last.content[2], picture);
@@ -934,6 +944,118 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
         ["note:helper:2", "note:helper:1"]
     );
     assert!(rig.cancel.take_guidance().is_empty());
+}
+
+#[test]
+fn mid_turn_clock_survives_two_approvals_and_a_rejected_final_save() {
+    check_clock_retry(false, 3_600_001);
+    check_clock_retry(false, 60_000);
+}
+
+#[test]
+fn mid_turn_clock_is_not_repeated_when_overflow_removed_the_approved_call() {
+    check_clock_retry(true, 3_600_001);
+}
+
+fn check_clock_retry(trim: bool, elapsed: u64) {
+    let mut replies = vec![
+        calls(&[
+            ("a", "send_money", json!({"amount": 5})),
+            ("b", "send_money", json!({"amount": 7})),
+        ]),
+        say("finished"),
+        say("finished"),
+    ];
+    if trim {
+        replies.insert(1, cut("checking "));
+    }
+    let rig = Rig::new(Scripted::new(replies));
+    let mut history = Vec::new();
+    let mut user = Message::user_text("go");
+    user.turn_clock = Some(TurnClock {
+        shown_ms: 1_000,
+        friend_id: Some("sam".into()),
+        approval_id: None,
+    });
+    let answer = |outcome| {
+        let TurnOutcome::AwaitingApproval(cp) = outcome else {
+            panic!("expected approval")
+        };
+        ApprovalAnswer {
+            checkpoint_id: cp.id,
+            digest: cp.digest,
+            approved: true,
+            actor_trust: Trust::Friend,
+        }
+    };
+    rig.clock.advance(elapsed);
+    let first = answer(run_turn(&rig.deps(), &cfg(), &mut history, user).unwrap());
+    let second = answer(resume_turn(&rig.deps(), &cfg(), &mut history, &first).unwrap());
+    let mut saved = Vec::new();
+    let mut commit = |messages: &[Message], _: Option<&HistoryOwnershipFence>| {
+        if messages.last().unwrap().role == Role::Assistant {
+            return Err(HistoryCommitError::Io("reject the reply".into()));
+        }
+        // The daemon can cut everything before the resumed result after an
+        // overflow. Its next successful save is the continuation request.
+        saved = messages[if trim && messages.len() > 3 { 2 } else { 0 }..].to_vec();
+        Ok(())
+    };
+    let mut news = |_: &[Message], step: &mut NewsStep| {
+        let clock = step.clock.as_mut().unwrap();
+        assert_eq!(clock.friend_id.as_deref(), Some("sam"));
+        let now = rig.clock.now_ms();
+        if step.tool_result && now.saturating_sub(clock.shown_ms) > 3_600_000 {
+            clock.shown_ms = now;
+            Ok(vec!["fresh clock".into()])
+        } else {
+            Ok(Vec::new())
+        }
+    };
+    let failed = resume_turn_durable(
+        &rig.deps(),
+        &cfg(),
+        &mut history,
+        &second,
+        TurnObserver {
+            news: Some(&mut news),
+            ..TurnObserver::default()
+        },
+        Some(&mut commit),
+    );
+    assert!(matches!(failed.result, Err(TurnError::HistoryPersist(_))));
+    if !trim {
+        rig.clock.advance(3_600_001);
+    }
+    let retried = resume_turn_observed(
+        &rig.deps(),
+        &cfg(),
+        &mut saved,
+        &second,
+        TurnObserver {
+            news: Some(&mut news),
+            ..TurnObserver::default()
+        },
+    )
+    .unwrap();
+    assert!(matches!(retried, TurnOutcome::Completed { .. }));
+    let requests = rig.model.requests();
+    assert_eq!(requests.len(), if trim { 4 } else { 3 });
+    for request in &requests[1..] {
+        let readings = request
+            .messages
+            .iter()
+            .flat_map(texts)
+            .filter(|t| t == "fresh clock")
+            .count();
+        assert_eq!(
+            readings,
+            usize::from(elapsed > 3_600_000),
+            "{:?}",
+            request.messages
+        );
+    }
+    assert_eq!(rig.tools.log(), ["start:a", "end:a", "start:b", "end:b"]);
 }
 
 #[test]

@@ -616,6 +616,9 @@ pub struct PendingTrim {
 pub struct TurnClock {
     pub shown_ms: u64,
     pub friend_id: Option<String>,
+    /// Identifies a resumed step even when trimming drops the call that opened it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -633,7 +636,7 @@ pub struct Message {
     /// Saved with a turn that failed, for the next one to tell. Never sent on provider wires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_trim: Option<PendingTrim>,
-    /// Checkpointed on the opening message, never sent to a provider.
+    /// Checkpointed with a clock reading, never sent to a provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_clock: Option<TurnClock>,
     /// How long the person this turn answers had waited as of this step, never sent to a provider.
