@@ -352,7 +352,9 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
     if let Some(e) = seen.error.clone() {
         return Err(e);
     }
-    let turn = host.store().turn_attempt(&format!("voice:voice_pstn:{KEY}"));
+    let turn = host
+        .store()
+        .turn_attempt(&format!("voice:voice_pstn:{KEY}"));
     let turn = (turn.map_err(|e| e.to_string())?).ok_or("the turn left no record")?;
     let line = *phone.line.lock().unwrap();
     let said = std::mem::take(&mut *phone.said.lock().unwrap());
