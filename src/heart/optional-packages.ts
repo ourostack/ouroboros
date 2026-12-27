@@ -1,11 +1,11 @@
 import { emitNervesEvent } from "../nerves/runtime"
 
 /**
- * Packages listed in package.json optionalDependencies: the product SDKs, the terminal chat UI
+ * Packages listed in package.json optionalDependencies: the product SDKs, Linux image codecs, the terminal chat UI
  * (ink and react; without them `ouro` chats line by line) and the bundled Bitwarden CLI (vault
  * reads and writes are native; bw is only for vaults the native client does not support, and is
  * then found on PATH or installed). npm installs them by default; a small host can leave them out
- * with `npm install --omit=optional` (about 46 MB instead of 221 MB), and only the feature that
+ * with `npm install --omit=optional`, and only the feature that
  * needs one stops working.
  */
 export const OPTIONAL_PACKAGES = [
@@ -19,8 +19,10 @@ export const OPTIONAL_PACKAGES = [
   "@microsoft/teams.dev",
   "@microsoft/teams.graph",
   "ink",
+  "libheif-js",
   "mailparser",
   "react",
+  "sharp",
   "smtp-server",
   "stripe",
 ] as const

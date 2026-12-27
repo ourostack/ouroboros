@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { storeDownloadedAttachment } from "../../../heart/attachments/downloaded-store"
 import { MAX_VLM_IMAGE_BYTES, normalizeImageForVision } from "../../../heart/attachments/image-normalize"
 import { attachmentTurnLines } from "../../../heart/attachments/understand"
+import * as optionalPackages from "../../../heart/optional-packages"
 import type { ProviderRuntime } from "../../../heart/core"
 
 const { streamTurn } = vi.hoisted(() => ({ streamTurn: vi.fn<ProviderRuntime["streamTurn"]>() }))
@@ -108,7 +109,35 @@ describe("Linux photo attachments", () => {
     try {
       const lines = await receive(fs.readFileSync(path.join(import.meta.dirname, "corners.heic")), "image/heic")
       expect(lines.at(-1)).toMatch(/could not load.*converter.*reinstall/i)
+      const jpeg = await sharp({ create: { width: 16, height: 16, channels: 3, background: "blue" } }).jpeg().toBuffer()
+      expect((await receive(jpeg, "image/jpeg")).at(-1)).toMatch(/could not load.*converter.*reinstall/i)
       expect(streamTurn).not.toHaveBeenCalled()
+    } finally {
+      vi.doUnmock("sharp")
+    }
+  })
+
+  it("keeps small JPEGs usable on lean installs but never relabels HEIC or sends a cut-off JPEG", async () => {
+    const jpeg = await sharp({ create: { width: 32, height: 16, channels: 3, background: "red" } }).jpeg().toBuffer()
+    vi.doMock("sharp", () => { throw new Error("Cannot find module 'sharp'") })
+    try {
+      // Vitest wraps the loader error, so simulate Node's missing-package classification.
+      vi.spyOn(optionalPackages, "missingOptionalPackage").mockReturnValue("sharp")
+      expect(await receive(jpeg, "image/jpeg")).toContain("[image description: four colors]")
+      expect((await receive(jpeg.subarray(0, -8), "image/jpeg")).at(-1)).toMatch(/damaged.*JPEG or PNG/)
+      // APP1 can contain another complete JPEG whose end marker is not the main picture's.
+      const app1 = Buffer.from([0xff, 0xe1, 0, 0, 0x45, 0x78, 0x69, 0x66, 0, 0])
+      app1.writeUInt16BE(jpeg.length + app1.length - 2, 2)
+      const withThumbnail = Buffer.concat([jpeg.subarray(0, 2), app1, jpeg, jpeg.subarray(2)])
+      expect((await receive(withThumbnail.subarray(0, -8), "image/jpeg")).at(-1)).toMatch(/damaged.*JPEG or PNG/)
+      expect((await receive(withThumbnail.subarray(0, 2 + app1.length + jpeg.length), "image/jpeg")).at(-1)).toMatch(/damaged.*JPEG or PNG/)
+      const padded = Buffer.concat([withThumbnail.subarray(0, 2), Buffer.from([0xff]), withThumbnail.subarray(2)])
+      expect(await receive(padded, "image/jpeg")).toContain("[image description: four colors]")
+      withThumbnail.writeUInt16BE(0, 4)
+      expect((await receive(withThumbnail, "image/jpeg")).at(-1)).toMatch(/damaged.*JPEG or PNG/)
+      const heic = fs.readFileSync(path.join(import.meta.dirname, "corners.heic"))
+      expect((await receive(heic, "image/jpeg")).at(-1)).toMatch(/reinstall.*optional/i)
+      expect(streamTurn).toHaveBeenCalledTimes(2)
     } finally {
       vi.doUnmock("sharp")
     }
