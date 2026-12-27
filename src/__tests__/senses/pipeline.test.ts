@@ -630,13 +630,14 @@ describe("handleInboundTurn", () => {
       expect(claim.release).toHaveBeenCalledWith({ failed: false })
     })
 
-    it("counts the try when the turn was stopped for a stray error of its own", async () => {
+    it("saves nothing and counts the try when the turn was stopped for a stray error of its own", async () => {
       const claim = claimOf()
       const signal = AbortSignal.abort(new JobCrashedError("stray"))
       const input = makeInput({ claimPending: vi.fn().mockReturnValue(claim), signal, runAgent: vi.fn().mockResolvedValue({ usage: usageData, outcome: "aborted" }) })
 
-      await handleInboundTurn(input)
+      await expect(handleInboundTurn(input)).rejects.toThrow("stray")
 
+      expect(input.postTurn).not.toHaveBeenCalled()
       expect(claim.release).toHaveBeenCalledWith({ failed: true })
     })
 
