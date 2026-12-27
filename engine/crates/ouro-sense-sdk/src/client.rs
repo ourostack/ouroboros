@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -93,8 +93,9 @@ pub enum ClientError {
     BadResponse(String),
 }
 
-/// The plugin's side of every host-to-plugin frame. Handlers run in order on the read thread
-/// (outbound streaming edits must not reorder), so they must not call `send_inbound`.
+/// The plugin's side of every host-to-plugin frame. Handlers run in order on one thread
+/// (outbound streaming edits must not reorder), so a slow one holds up those after it, and a
+/// reconnect. Reading goes on meanwhile, so answers and the connection's end still arrive.
 pub trait SenseHandler: Send + Sync + 'static {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError>;
 
@@ -564,7 +565,7 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
     let heartbeat = result.limits.heartbeat_interval_ms;
     let agent_id = result.agent_id.clone();
     let paused = result.paused;
-    let guard = Arc::new(Mutex::new(ReplayGuard::new(&result.session_nonce)));
+    let guard = Mutex::new(ReplayGuard::new(&result.session_nonce));
     {
         let mut st = lock(&shared.state);
         if shared.stop.load(Ordering::SeqCst) {
@@ -585,9 +586,6 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         Level::Info,
         &[("agent_id", Value::from(agent_id))],
     );
-    if paused {
-        shared.handler.pause(true);
-    }
 
     let beat_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let interval = shared
@@ -601,18 +599,35 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         std::thread::spawn(move || heartbeat_loop(&shared, &conn, &stop, interval))
     };
 
-    let gate = Arc::new(Mutex::new(ActionGate::default()));
-    read_loop(shared, &conn, &mut frames, &guard, &gate);
-
-    conn.end_pending();
+    let (hand_over, to_handle) = mpsc::channel();
     {
-        let (flag, cv) = &*beat_stop;
-        *lock(flag) = true;
-        cv.notify_all();
+        let shared = Arc::clone(shared);
+        let conn = Arc::clone(&conn);
+        let beat_stop = Arc::clone(&beat_stop);
+        // Never joined: a transport whose closer does nothing can leave it waiting in a read.
+        std::thread::spawn(move || {
+            read_loop(&shared, &conn, &mut frames, &hand_over);
+            connection_ended(&shared, &conn, &beat_stop);
+        });
     }
+    handle_loop(shared, &conn, &to_handle, &guard, paused);
+    connection_ended(shared, &conn, &beat_stop);
     let _ = beat.join();
+    ConnectionEnd::Established
+}
+
+/// Fails what waits on `conn`, marks the sense disconnected and stops the heartbeat. The thread
+/// that reads does this the moment the connection ends, even while a handler is busy.
+fn connection_ended(shared: &Shared, conn: &Arc<Conn>, beat_stop: &(Mutex<bool>, Condvar)) {
+    conn.end_pending();
+    let (flag, cv) = beat_stop;
+    *lock(flag) = true;
+    cv.notify_all();
     {
         let mut st = lock(&shared.state);
+        if !st.conn.as_ref().is_some_and(|now| Arc::ptr_eq(now, conn)) {
+            return;
+        }
         st.conn = None;
         if !shared.stop.load(Ordering::SeqCst) {
             st.health = HealthStatus::Error;
@@ -621,7 +636,6 @@ fn run_connection(shared: &Arc<Shared>, connection: Connection) -> ConnectionEnd
         shared.changed.notify_all();
     }
     shared.emit("disconnected", Level::Warn, &[]);
-    ConnectionEnd::Established
 }
 
 fn heartbeat_loop(shared: &Shared, conn: &Conn, stop: &(Mutex<bool>, Condvar), interval: Duration) {
@@ -673,13 +687,9 @@ fn parse<T: DeserializeOwned>(params: &Value) -> Result<T, RpcError> {
         .map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))
 }
 
-fn read_loop(
-    shared: &Arc<Shared>,
-    conn: &Arc<Conn>,
-    frames: &mut FrameReader,
-    guard: &Arc<Mutex<ReplayGuard>>,
-    gate: &Arc<Mutex<ActionGate>>,
-) {
+/// Reads until the connection ends. Answers go straight to whoever waits for them; what the host
+/// asks or tells the sense goes to [`handle_loop`].
+fn read_loop(shared: &Shared, conn: &Conn, frames: &mut FrameReader, hand_over: &Sender<Frame>) {
     while !shared.stop.load(Ordering::SeqCst) {
         let frame = match frames.next_frame() {
             Ok(Some(f)) => f,
@@ -697,10 +707,9 @@ fn read_loop(
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
+        let beat = matches!(&frame, Frame::Notification { method, .. } if method == method::HEALTH);
         {
             let mut heard = lock(&conn.heard);
-            let beat =
-                matches!(&frame, Frame::Notification { method, .. } if method == method::HEALTH);
             if beat || heard.is_some() {
                 *heard = Some(Instant::now());
             }
@@ -711,6 +720,45 @@ fn read_loop(
                     let _ = tx.send(outcome);
                 }
             }
+            // Hearing it was all it is for, and a busy handler would let them pile up.
+            _ if beat => {}
+            asked => {
+                if hand_over.send(asked).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Tells the sense's handler if it starts paused, then runs it for each frame, in the order the
+/// host sent them.
+fn handle_loop(
+    shared: &Arc<Shared>,
+    conn: &Arc<Conn>,
+    to_handle: &Receiver<Frame>,
+    guard: &Mutex<ReplayGuard>,
+    paused: bool,
+) {
+    /// Closes the connection when handling stops, even by a panic, so the host never keeps
+    /// sending to a sense that no longer listens.
+    struct CloseOnExit<'a>(&'a Conn);
+    impl Drop for CloseOnExit<'_> {
+        fn drop(&mut self) {
+            (self.0.closer)();
+        }
+    }
+    let _close = CloseOnExit(conn);
+    if paused {
+        shared.handler.pause(true);
+    }
+    let gate = Mutex::new(ActionGate::default());
+    for frame in to_handle {
+        if shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match frame {
+            Frame::Response { .. } => {}
             Frame::Request { id, method, params } => {
                 let outcome = guarded(shared, guard, &params)
                     .and_then(|()| handle_request(shared, &method, &params));
@@ -726,7 +774,7 @@ fn read_loop(
                 if guarded(shared, guard, &params).is_err() {
                     continue;
                 }
-                handle_notification(shared, conn, gate, &method, &params);
+                handle_notification(shared, conn, &gate, &method, &params);
             }
         }
     }
@@ -796,7 +844,7 @@ fn handle_request(shared: &Shared, name: &str, params: &Value) -> Result<Value, 
 fn handle_notification(
     shared: &Arc<Shared>,
     conn: &Arc<Conn>,
-    gate: &Arc<Mutex<ActionGate>>,
+    gate: &Mutex<ActionGate>,
     name: &str,
     params: &Value,
 ) {
