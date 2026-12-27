@@ -2079,7 +2079,7 @@ impl HabitRunner for LiveHabitRunner {
             }
         };
         let own_jobs = OwnJobs::of_turn(&self.store, &self.redactor, &session, self.clock.now_ms());
-        let mut news = |history: &[Message]| {
+        let mut news = |history: &[Message], _: &mut ouro_core::turn::NewsStep| {
             let news = view.news(self.clock.now_ms());
             let mut news = Vec::from_iter(news.map(|text| self.redactor.redact(&text)));
             news.extend(own_jobs.news(history));

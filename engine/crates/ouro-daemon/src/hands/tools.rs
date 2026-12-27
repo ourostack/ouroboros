@@ -3068,7 +3068,7 @@ fn run_child(
         &mut history,
         Message::user_text(spec.task.clone()),
         TurnObserver {
-            news: Some(&mut |history| Ok(own_jobs.news(history))),
+            news: Some(&mut |history, _| Ok(own_jobs.news(history))),
             ..TurnObserver::default()
         },
     );

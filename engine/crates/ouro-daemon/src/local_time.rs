@@ -9,6 +9,8 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use ouro_arc::ArcStore;
+use ouro_core::turn::NewsStep;
+use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -314,10 +316,53 @@ pub fn clock(at_ms: u64, rhythm: &Rhythm, machine_fallback: bool) -> Option<Pers
     })
 }
 
+impl crate::Daemon {
+    pub(crate) fn clock_lines(
+        &self,
+        friend_id: Option<&str>,
+        now_ms: u64,
+        opening: Option<&crate::TurnRequest>,
+    ) -> Vec<String> {
+        let mut lines = vec![format!("time_utc: {}", crate::format_utc_iso8601(now_ms))];
+        let sender = sender_lines(
+            opening.and_then(|_| self.state.get().map(|s| s.arc.as_ref())),
+            self.bundle().root(),
+            friend_id.map(str::trim).filter(|s| !s.is_empty()),
+            opening.and_then(|req| req.inbound_key.as_deref()),
+            now_ms,
+        );
+        lines.extend(
+            sender
+                .into_iter()
+                .map(|line| self.redactor.redact(&neutralize_turn_context_tags(&line))),
+        );
+        lines
+    }
+
+    /// A message and a long wait can land on the same step. Show one clock for both.
+    pub(crate) fn news_clock(&self, step: &mut NewsStep, from_peer: bool) -> Option<String> {
+        // 1 hour: arimendelow 2026-12-25, keep short turns quiet; documented in #3741.
+        const HOUR_MS: u64 = 60 * 60 * 1000;
+        let clock = step.clock.as_mut()?;
+        let now = self.clock.now_ms();
+        let overdue = step.tool_result && now.saturating_sub(clock.shown_ms) > HOUR_MS;
+        if !step.guided && !from_peer && !overdue {
+            return None;
+        }
+        clock.shown_ms = now;
+        let lines = self.clock_lines(clock.friend_id.as_deref(), now, None);
+        Some(format!(
+            "{}\n{}",
+            ouro_mind::now::NEWS_PREFIX,
+            lines.join("\n")
+        ))
+    }
+}
+
 /// The turn context's lines about the sender's time: their local time and part of day,
 /// and how long since they last wrote. A turn with no sender (a habit, the
 /// owner's terminal) is told the owner's time.
-pub(crate) fn sender_lines(
+fn sender_lines(
     arc: Option<&ArcStore>,
     bundle_root: &Path,
     friend_id: Option<&str>,
