@@ -1,0 +1,1 @@
+On macOS, `ouro-v2` shell calls now find Ouro's `timeout` before any installed copy. This keeps a command under `timeout` from holding the call open after the shell stops. To use another copy, name it by its full path.

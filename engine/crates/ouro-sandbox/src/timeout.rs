@@ -1,5 +1,4 @@
-//! The `timeout` command macOS lacks. Every child finds it on `PATH` after the host's own folders,
-//! so a real one wins. Linux ships one, and Windows' own `timeout` only waits.
+//! On macOS, prefer Ouro's `timeout` because the system command can outlive the shell call.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -30,11 +29,28 @@ pub fn dir() -> Option<PathBuf> {
     None
 }
 
-/// `path` with [`dir`] last.
-pub fn on_path(mut path: OsString) -> OsString {
-    if let Some(dir) = dir() {
-        path.push(":");
-        path.push(dir);
-    }
-    path
+/// Put [`dir`] first on macOS and leave other platforms' paths alone.
+pub fn on_path(path: OsString) -> OsString {
+    let Some(dir) = dir() else { return path };
+    let mut prefixed = dir.into_os_string();
+    prefixed.push(":");
+    prefixed.push(path);
+    prefixed
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn our_timeout_runs_host_commands_even_when_the_host_has_timeout() -> std::io::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let host = tempfile::tempdir()?;
+    symlink("/usr/bin/false", host.path().join("timeout"))?;
+    symlink("/usr/bin/true", host.path().join("fixture"))?;
+    let status = std::process::Command::new("/bin/sh")
+        .env_clear()
+        .env("PATH", on_path(host.path().into()))
+        .args(["-c", "timeout 1 fixture"])
+        .status()?;
+    assert!(status.success(), "{status}");
+    Ok(())
 }
