@@ -117,6 +117,12 @@ chat AS (
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
+         -- A definite refusal ends this send key, not the obligation to answer.
+         (i.transport = 'imessage' AND EXISTS (
+            SELECT 1 FROM side_effect_journal j
+            JOIN runtime_blobs b ON b.key = 'send-check:' || j.idempotency_key
+            WHERE j.idempotency_key > 'out:' || t.answerer || ':'
+            AND j.idempotency_key < 'out:' || t.answerer || ';' AND j.status = 'cleared')) AS refused,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
                  AND j.idempotency_key < 'out:' || t.answerer || ';'
@@ -146,7 +152,7 @@ chat AS (
 answered AS (
   SELECT tr, conv, max(seq) AS s FROM chat
   WHERE settled OR (NOT lost AND (replied
-     OR (status = 'completed' AND last_error IS NULL AND attempts > 0
+     OR (status = 'completed' AND last_error IS NULL AND NOT refused AND attempts > 0
          AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
          AND (words OR substr(k, 1, 5) = 'owed:'))))
   GROUP BY tr, conv
@@ -155,7 +161,7 @@ SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_
 FROM chat c
 LEFT JOIN answered a ON a.tr = c.tr AND a.conv IS c.conv
 WHERE substr(c.k, 1, 5) <> 'owed:' AND c.words AND c.conv IS NOT NULL
-  AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.last_error IS NOT NULL)))
+  AND (c.status = 'abandoned' OR (c.status = 'completed' AND (c.lost OR c.refused OR c.last_error IS NOT NULL)))
   AND NOT c.settled AND (c.lost OR NOT c.replied)
   AND c.seq > coalesce(a.s, 0)
 ORDER BY c.seq";

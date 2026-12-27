@@ -556,7 +556,7 @@ impl ArcStore {
 
     /// Link a saved tool call to its actual journal key before dispatch. A second writer
     /// cannot replace the association, even if the staged file at the same path changed.
-    pub fn bind_send(&self, turn: &str, call: &str, send: &str) -> Result<()> {
+    pub fn bind_send(&self, call: &str, send: &str) -> Result<()> {
         let key = format!("send_call:{call}");
         self.transaction(|tx| {
             let body = serde_json::to_string(send)?;
@@ -572,8 +572,14 @@ impl ArcStore {
             if saved != body {
                 return Err(ArcError::DigestMismatch { key });
             }
-            // A reused call ID may recover an earlier receipt. That does not make
-            // the new turn the one that sent it.
+            Ok(())
+        })
+    }
+
+    /// Remember the answering turn independently of the checkpointed tool step.
+    /// A reused call ID may retrieve an earlier receipt but cannot take ownership.
+    pub fn bind_imessage_turn(&self, turn: &str, send: &str) -> Result<()> {
+        self.transaction(|tx| {
             tx.conn().execute(
                 "INSERT INTO runtime_blobs(key, body)
                  SELECT 'send-turn:' || ?1, json_quote(?2)

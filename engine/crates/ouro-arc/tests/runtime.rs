@@ -18,11 +18,11 @@ fn inbound<'a>(key: &'a str, payload: &'a serde_json::Value) -> InboundEvent<'a>
 fn a_send_binding_survives_restart_without_rebinding_to_a_changed_file() {
     let b = bundle();
     let first = store_in(b.path());
-    first.bind_send("turn", "step-and-call", "file-a").unwrap();
+    first.bind_send("step-and-call", "file-a").unwrap();
     drop(first);
     let back = store_in(b.path());
-    back.bind_send("turn", "step-and-call", "file-a").unwrap();
-    assert!(back.bind_send("turn", "step-and-call", "file-b").is_err());
+    back.bind_send("step-and-call", "file-a").unwrap();
+    assert!(back.bind_send("step-and-call", "file-b").is_err());
     assert_eq!(
         back.bound_send("step-and-call").unwrap().as_deref(),
         Some("file-a")
@@ -402,6 +402,44 @@ fn a_message_is_owed_while_any_part_of_its_answer_is_unconfirmed() {
 
     s.record_receipt("out:a:1:2", &json!({}), 103).unwrap();
     assert!(s.owed_inbound(0).unwrap().is_empty());
+}
+
+#[test]
+fn a_definitively_refused_imessage_reply_is_still_owed_but_not_uncertain() {
+    for late in [false, true] {
+        let b = bundle();
+        let s = store_in(b.path());
+        let turn = "imessage:imessage:ask";
+        let key = "out:imessage:imessage:ask:1";
+        let payload = json!({"params":{"conversation_id":"room","content_blocks":[{"kind":"text","text":"When?"}]}});
+        s.record_inbound(
+            &InboundEvent {
+                transport: "imessage",
+                idempotency_key: turn,
+                payload: &payload,
+            },
+            1,
+        )
+        .unwrap();
+        s.begin_turn(turn, 3, 2).unwrap();
+        s.begin_side_effect(&attempt(key, true, false), 3).unwrap();
+        s.complete_turn(turn).unwrap();
+        if late {
+            s.unconfirmed_send(key, "no answer", false, 4).unwrap();
+            s.refuse_unconfirmed(key, 5).unwrap();
+        } else {
+            s.record_attempt_refusal(key, 1, 4).unwrap();
+        }
+        let owed = s.owed_inbound(0).unwrap();
+        assert_eq!(owed[0].messages[0].inbound_key, turn);
+        assert_ne!(
+            owed[0].messages[0].last_error.as_deref(),
+            Some(REPLY_UNCONFIRMED)
+        );
+        s.settle_owed(turn, 6).unwrap();
+        assert!(s.owed_inbound(0).unwrap().is_empty());
+        eprintln!("definitive refusal late={late}: one owed reply, none after settlement");
+    }
 }
 
 #[test]

@@ -77,7 +77,6 @@ fn checked_receipt(params: &OutboundParams, value: Value) -> Result<Value, LinkE
 struct PendingRequest {
     tx: Sender<Reply>,
     on_ok: Option<OnOkHook>,
-    checking_receipt: bool,
 }
 
 pub struct SenseLink {
@@ -191,7 +190,7 @@ impl SenseLink {
         params: &impl Serialize,
         timeout: Duration,
     ) -> Result<Value, LinkError> {
-        self.request_inner(method, params, timeout, None)
+        self.request_inner(method, params, timeout, None, None)
     }
 
     pub(crate) fn imessage_receipt(
@@ -210,7 +209,7 @@ impl SenseLink {
         params: &OutboundParams,
         timeout: Duration,
     ) -> Result<Value, LinkError> {
-        let (id, rx) = self.begin_request(method::OUTBOUND, params, None)?;
+        let (id, rx) = self.begin_request(method::OUTBOUND, params, None, None)?;
         let receipt = |reply: Reply| {
             reply
                 .map_err(LinkError::Rejected)
@@ -224,11 +223,18 @@ impl SenseLink {
         if original.is_ok() || original.as_ref().is_err_and(|e| e.imessage_refused()) {
             return original;
         }
-        let checked = self.imessage_receipt(params, timeout);
-        lock(&self.pending).remove(&id);
-        if let Ok(late) = rx.try_recv() {
+        let checking = Instant::now();
+        let checked = self
+            .request_inner(method::OUTBOUND_RECEIPT, params, timeout, None, Some(id))
+            .and_then(|v| checked_receipt(params, v));
+        // Even if another request prevented the lookup, give the original send
+        // the rest of that same wait to return its one-shot refusal.
+        if matches!(original, Err(LinkError::Timeout))
+            && let Ok(late) = rx.recv_timeout(timeout.saturating_sub(checking.elapsed()))
+        {
             original = receipt(late);
         }
+        lock(&self.pending).remove(&id);
         let conflict = match (&original, &checked) {
             (Ok(a), Ok(b)) => a != b,
             (Ok(_), Err(e)) | (Err(e), Ok(_)) => e.imessage_refused(),
@@ -260,7 +266,7 @@ impl SenseLink {
         timeout: Duration,
         on_ok: impl FnOnce(&Value) + Send + 'static,
     ) -> Result<Value, LinkError> {
-        self.request_inner(method, params, timeout, Some(Box::new(on_ok)))
+        self.request_inner(method, params, timeout, Some(Box::new(on_ok)), None)
     }
 
     fn request_inner(
@@ -269,8 +275,9 @@ impl SenseLink {
         params: &impl Serialize,
         timeout: Duration,
         on_ok: Option<OnOkHook>,
+        original: Option<u64>,
     ) -> Result<Value, LinkError> {
-        let (id, rx) = self.begin_request(method, params, on_ok)?;
+        let (id, rx) = self.begin_request(method, params, on_ok, original)?;
         match rx.recv_timeout(timeout) {
             Ok(reply) => reply.map_err(LinkError::Rejected),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -286,28 +293,22 @@ impl SenseLink {
         method: &str,
         params: &impl Serialize,
         on_ok: Option<OnOkHook>,
+        original: Option<u64>,
     ) -> Result<(u64, mpsc::Receiver<Reply>), LinkError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         {
             let mut pending = lock(&self.pending);
-            // The sense processes requests serially. A second lookup could spend
-            // its deadline in the queue and discard a refusal reported only once.
-            let checking_receipt = method == method::OUTBOUND_RECEIPT;
-            if checking_receipt && pending.values().any(|p| p.checking_receipt) {
+            // The SDK is serial. Never queue a check behind another send, recovery
+            // or lookup: its one-shot refusal could outlive the waiter.
+            if method == method::OUTBOUND_RECEIPT && pending.keys().any(|id| Some(*id) != original)
+            {
                 return Err(LinkError::Rejected(RpcError::new(
                     code::UNCONFIRMED,
-                    "another iMessage receipt check is in progress",
+                    "the iMessage sense is busy",
                 )));
             }
-            pending.insert(
-                id,
-                PendingRequest {
-                    tx,
-                    on_ok,
-                    checking_receipt,
-                },
-            );
+            pending.insert(id, PendingRequest { tx, on_ok });
         }
         let value = serde_json::to_value(params).unwrap_or(Value::Null);
         let method = method.to_string();
@@ -373,6 +374,46 @@ impl SenseLink {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_busy_imessage_connection_preserves_the_original_late_refusal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let link = SenseLink::new(
+            "imessage",
+            Capabilities::default(),
+            Limits::default(),
+            "test".into(),
+            FrameWriter::new(Box::new(std::io::sink())),
+            Arc::new(|| {}),
+        );
+        let send = serde_json::from_value(json!({
+            "nonce":"test","seq":1,"idempotency_key":"text","transport":"imessage",
+            "conversation_id":"test","kind":"message","text":"Where?"
+        }))?;
+        let (upload, _waiter) = link.begin_request(method::OUTBOUND, &send, None, None)?;
+        let wait = Duration::from_millis(500);
+        assert!(matches!(
+            link.imessage_receipt(&send, wait),
+            Err(LinkError::Rejected(_))
+        ));
+        let text = link.next_id.load(Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let sending = scope.spawn(|| link.send_imessage(&send, wait));
+            // Wait until the original wait elapsed and the fallback was admitted or deferred.
+            let end = Instant::now() + wait * 2;
+            while link.next_id.load(Ordering::SeqCst) < text + 2 && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(link.next_id.load(Ordering::SeqCst), text + 2);
+            let mut refused = RpcError::new(code::RETRYABLE, "nothing went");
+            refused.data = Some(json!({"nothing_sent": true}));
+            link.complete(text, Err(refused));
+            assert!(matches!(sending.join(), Ok(Err(e)) if e.imessage_refused()));
+        });
+        link.complete(upload, Ok(json!({})));
+        assert!(lock(&link.pending).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn an_imessage_caption_and_file_need_two_distinct_permanent_ids() -> serde_json::Result<()> {

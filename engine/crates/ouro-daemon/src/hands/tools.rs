@@ -1313,6 +1313,19 @@ impl DaemonTools {
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                // An approval continuation may not have saved this step yet. Its
+                // cancellation fence still shares the answering turn's mailbox.
+                if sense == IMESSAGE_SENSE
+                    && made_here
+                    && ctx.subagent_depth == 0
+                    && let Some(turn) = host.mailbox_turn(cancel)
+                {
+                    host.store()
+                        .bind_imessage_turn(&turn, &idempotency_key)
+                        .map_err(|e| {
+                            format!("could not save the iMessage turn before sending: {e}")
+                        })?;
+                }
                 let (message_id, replayed) = host.send_proactive_with_receipt(
                     sense,
                     conversation_id,
@@ -1980,7 +1993,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send through a sense here or on another machine. A remote send takes up to 4 minutes (7 with files); its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is flagged. Never resend a pending or unconfirmed iMessage; check `peek_session`. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
@@ -2402,7 +2415,7 @@ fn bind_imessage_call(
             detail: "two calls have the same ID in this step".into(),
         });
     }
-    store.bind_send(turn, &send_binding(session, turn, step, id, input), key)
+    store.bind_send(&send_binding(session, turn, step, id, input), key)
 }
 
 /// The result of a call that went out before the turn was cut off. A saved iMessage

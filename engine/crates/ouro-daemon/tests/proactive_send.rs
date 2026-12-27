@@ -1087,6 +1087,105 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
 }
 
 #[test]
+fn resuming_an_imessage_turn_does_not_borrow_an_intervening_successful_send() {
+    use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+    use ouro_mind::testing::ScriptedModel;
+
+    let world = World::new();
+    let mut req = TurnRequest::new("imessage:table", "What time?");
+    req.transport = Some("imessage".into());
+    req.inbound_key = Some("turn-a".into());
+    req.trust = Trust::Family;
+    let stop = ScriptedModel::new(Box::new(|_, step| {
+        if step != 0 {
+            return Err(ModelError::Unavailable("interrupted".into()));
+        }
+        Ok(vec![
+            ModelEvent::Block(Block::tool_use("look", "sense_status", json!({}))),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ])
+    }));
+    let run = |model: &dyn ModelExecutor| {
+        world
+            .daemon
+            .run_turn_unjournaled(&req, model, CancelToken::new())
+    };
+    assert!(run(&stop).is_err());
+    assert_eq!(
+        world.send_message("imessage:table", "table", "Yes.")["delivered"],
+        true
+    );
+    let report = run(&SyntheticModel).unwrap();
+    assert_eq!(report.status, "completed");
+    assert!(report.delivered.is_empty(), "{:?}", report.delivered);
+    eprintln!(
+        "resumed turn: {} intervening receipts",
+        report.delivered.len()
+    );
+}
+
+#[test]
+fn an_imessage_approval_continuation_does_not_echo_an_unconfirmed_tool_send() {
+    use ouro_core::{ContentBlock as Block, ModelEvent, StopReason};
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let daemon = Arc::new(
+        Daemon::open(&root)
+            .unwrap()
+            .with_extra_tools(Arc::new(Book)),
+    );
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        |_, step| {
+            let call = match step {
+                0 => Block::tool_use("book", "book", json!({})),
+                1 => Block::tool_use(
+                    "write",
+                    "send_message",
+                    json!({"sense":"imessage","conversation_id":"table","text":NO_ANSWER}),
+                ),
+                2 => {
+                    return Ok(vec![
+                        ModelEvent::TextDelta(NO_ANSWER.into()),
+                        ModelEvent::Stop(StopReason::EndTurn),
+                    ]);
+                }
+                _ => panic!("unexpected step {step}"),
+            };
+            Ok(vec![
+                ModelEvent::Block(call),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ])
+        },
+    )));
+    let host = build_sense_host(daemon.clone(), model, LaneName::Outward, vec![]).unwrap();
+    daemon.attach_sense_host(host.clone());
+    let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
+    let outbox = Arc::new(Outbox::default());
+    let client = connect(&host, "imessage", &token, outbox.clone());
+    for (id, text) in [("ask", "Book it."), ("decision", "1")] {
+        let message = json!({"idempotency_key":id,"transport":"imessage","conversation_id":"table",
+            "sender_external_id":FAMILY_PHONE,"sent_at":1000,
+            "content_blocks":[{"kind":"text","text":text}],"attachments":[]});
+        assert!(
+            client
+                .send_inbound(&serde_json::from_value(message).unwrap())
+                .unwrap()
+                .accepted
+        );
+        assert!(host.wait_idle(WAIT));
+    }
+    let posts = outbox
+        .sent()
+        .iter()
+        .filter(|(_, text)| text == NO_ANSWER)
+        .count();
+    assert_eq!(posts, 1);
+    eprintln!("approval continuation: {posts} copy");
+    client.shutdown();
+    host.shutdown();
+}
+
+#[test]
 fn a_turn_an_approval_resumes_still_has_one_voice() {
     let world = World::new();
     let ask = format!("{UPDATE} {BOOK} Get us a table Friday.");

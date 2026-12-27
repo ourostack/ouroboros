@@ -3033,11 +3033,19 @@ impl Host {
         let reply = if let TurnReply::Text(text) = &reply
             && ctx.job.sense_id == "imessage"
         {
-            match self.inner.store.echoes_imessage(
-                &ctx.job.key,
-                &ctx.job.params.conversation_id,
-                text,
-            ) {
+            // A decision continues the original turn but has its own mailbox.
+            let echoes = |key: &str| {
+                self.inner
+                    .store
+                    .echoes_imessage(key, &ctx.job.params.conversation_id, text)
+            };
+            match echoes(&ctx.job.key).and_then(|found| {
+                if found || ctx.origin.key == ctx.job.key {
+                    Ok(found)
+                } else {
+                    echoes(&ctx.origin.key)
+                }
+            }) {
                 Ok(true) => TurnReply::Silent,
                 Ok(false) => reply,
                 Err(error) => {
@@ -4994,6 +5002,19 @@ impl Host {
                 && error.imessage_refused()
                 && self.plain_answer(key)
             {
+                // Older adapters promote a refusal of slot zero (`not_sent`) to
+                // `nothing_sent` even if a later part had a GUID before the crash.
+                // Even text alone can have been split into several bubbles.
+                if matches!(&error, LinkError::Rejected(e) if e.data.as_ref().is_some_and(|data| data["not_sent"] == true))
+                    && (params.attachments.len() > 1 || !params.text.trim().is_empty())
+                {
+                    return self.park_imessage(
+                        key,
+                        attempt,
+                        "The first part was refused. Other parts may have arrived.",
+                        true,
+                    );
+                }
                 if let Err(error) =
                     self.inner
                         .store
@@ -6201,7 +6222,11 @@ impl Host {
         let now = self.now();
         let mut retries = Vec::new();
         let mut replays = Vec::new();
-        if let Ok(effects) = store.recover_side_effects(now) {
+        let effects = {
+            let live = lock(&self.inner.idle.0);
+            store.recover_side_effects_where(now, |key| !live.contains(key))
+        };
+        if let Ok(effects) = effects {
             // A phone call is never made again, and it may be ringing now.
             for eff in effects.into_iter().filter(|e| e.action != "voice_call") {
                 let (journal, stored) =

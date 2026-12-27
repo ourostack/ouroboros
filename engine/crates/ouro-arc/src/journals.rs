@@ -1760,6 +1760,16 @@ impl ArcStore {
     /// Crash recovery over every `attempted` record that lacks a receipt. Never retries by
     /// itself: it returns what is safe, and parks the rest as `unknown`.
     pub fn recover_side_effects(&self, now_ms: u64) -> Result<Vec<SideEffectRecovery>> {
+        self.recover_side_effects_where(now_ms, |_| true)
+    }
+
+    /// A reconnect must not take a send away from a live caller, even if the
+    /// sense cannot deduplicate it and recovery would immediately park it.
+    pub fn recover_side_effects_where(
+        &self,
+        now_ms: u64,
+        claim: impl Fn(&str) -> bool,
+    ) -> Result<Vec<SideEffectRecovery>> {
         self.transaction(|tx| {
             let keys: Vec<String> = {
                 let mut stmt = tx.conn().prepare(
@@ -1770,7 +1780,7 @@ impl ArcStore {
                     .collect::<std::result::Result<Vec<_>, _>>()?
             };
             let mut out = Vec::new();
-            for key in keys {
+            for key in keys.into_iter().filter(|key| claim(key)) {
                 let rec = require_side_effect(tx, &key)?;
                 let decision = if rec.supports_idempotency {
                     RecoveryDecision::RetrySameKey
