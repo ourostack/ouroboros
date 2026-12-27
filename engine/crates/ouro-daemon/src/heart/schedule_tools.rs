@@ -8,8 +8,8 @@ use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
 use crate::heart::scheduler::{resolve_habit_trust, will_run_as_guest};
 use ouro_arc::{
-    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
-    extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
+    ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, Record, ScheduleExpr, ScheduledTask,
+    WakeOn, extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
     sync_bundle_habits_dir,
 };
 use ouro_core::redact::SecretRedactor;
@@ -42,6 +42,11 @@ pub struct HabitRunOutcome {
 /// without creating a strong `Arc` reference cycle.
 pub trait HabitRunner: Send + Sync {
     fn run_habit_now(&self, habit_id: &str) -> std::result::Result<HabitRunOutcome, String>;
+
+    /// A store-backed runner uses the exact definition whose trust the tool checked.
+    fn run_checked(&self, habit: &Record) -> std::result::Result<HabitRunOutcome, String> {
+        self.run_habit_now(&habit.id)
+    }
 }
 
 /// Thread-safe, `Clone` + `Default` slot holding an optional [`HabitRunner`].
@@ -862,29 +867,36 @@ impl ScheduleTools {
                 ctx.session_id
             ));
         }
-        // A habit runs with the trust it declares (Family by default) and its summary comes back
-        // to this turn, so a turn may only trigger one that runs with no more trust than it has.
-        if let Some(rec) = self
+        // The same turn may just have written the habit or lowered its trust. Check and run
+        // the same revision: the summary comes back to this turn.
+        if let Some(root) = &self.bundle_root {
+            let synced = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
+            if synced.skipped.contains(&format!("{id}.md")) {
+                return Err(format!(
+                    "habits/{id}.md no longer defines a habit; check its frontmatter"
+                ));
+            }
+        }
+        let rec = self
             .store
             .get_record(KIND_HABITS, id)
             .map_err(|e| e.to_string())?
-        {
-            let habit_trust =
-                resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{id}`: {e}"))?;
-            if habit_trust > ctx.trust {
-                return Err(format!(
-                    "habit `{id}` runs with {} trust, more than this {}-trust turn has, so it can't \
-                     be triggered from here; it still runs on its own schedule",
-                    crate::format_trust(habit_trust),
-                    crate::format_trust(ctx.trust)
-                ));
-            }
+            .ok_or_else(|| format!("habit `{id}` not found in synced habits"))?;
+        let habit_trust =
+            resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{id}`: {e}"))?;
+        if habit_trust > ctx.trust {
+            return Err(format!(
+                "habit `{id}` runs with {} trust, more than this {}-trust turn has, so it can't \
+                 be triggered from here; it still runs on its own schedule",
+                crate::format_trust(habit_trust),
+                crate::format_trust(ctx.trust)
+            ));
         }
         let runner = self
             .runner
             .get()
             .ok_or_else(|| format!("no live model executor is attached to run habit `{id}`"))?;
-        let outcome = runner.run_habit_now(id)?;
+        let outcome = runner.run_checked(&rec)?;
         let payload = json!({
             "ran": true,
             "habit_id": outcome.habit_id,

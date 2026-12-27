@@ -549,6 +549,56 @@ impl ModelExecutor for Heard {
 }
 
 #[test]
+fn a_habit_written_after_approval_keeps_the_asker_not_the_approver() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(dir.path(), &agent(json!({})));
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root)
+        .unwrap()
+        .with_clock(clock.clone())
+        .with_extra_tools(Arc::new(Danger(Arc::new(AtomicUsize::new(0)))));
+    let mut ask = TurnRequest::new("fixture-chat", "/tool wire_money {}");
+    ask.trust = Trust::Family;
+    ask.friend_id = Some("fixture-asker".into());
+    let approval = daemon
+        .run_turn(&ask, &SyntheticModel)
+        .unwrap()
+        .approval
+        .unwrap();
+    let answer = ApprovalAnswer {
+        checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
+        digest: approval["digest"].as_str().unwrap().into(),
+        approved: false,
+        actor_trust: Trust::Family,
+    };
+    clock.advance(30_000);
+    let mut resumed = TurnRequest::new("fixture-chat", "");
+    resumed.trust = Trust::Family;
+    resumed.friend_id = Some("fixture-approver".into());
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(|_, step| {
+        if step == 0 {
+            let input =
+                json!({"path":"habits/report.md","content":"---\ncadence: 1h\n---\nReview."});
+            return Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use("create", "write_file", input)),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]);
+        }
+        Ok(vec![
+            ModelEvent::TextDelta("Ready.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    }));
+    daemon.resume(&resumed, &answer, &model).unwrap();
+    let file = std::fs::read_to_string(root.join("habits/report.md")).unwrap();
+    assert!(
+        file.contains("fixture-asker") && file.contains("1800000000000"),
+        "{file}"
+    );
+    assert!(!file.contains("fixture-approver"));
+}
+
+#[test]
 fn guidance_left_during_an_approval_reaches_the_turn_it_resumes_once() {
     check_approval_guidance(Trust::Friend);
     check_approval_guidance(Trust::Family);
