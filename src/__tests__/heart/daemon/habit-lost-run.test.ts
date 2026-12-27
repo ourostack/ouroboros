@@ -229,6 +229,11 @@ describe("a habit run cut off by a stop or a crash", () => {
     await expect(third.wake(at(9, 0, 13), "launchd")).resolves.toMatchObject({ message: "woke private runtime for slugger" })
   })
 
+  it("runs a daily habit on launchd's wake the day after launchd's two runs were cut off", async () => {
+    for (const minute of [0, 5]) await expect(daemon(cutOff).wake(at(9, minute), "launchd")).rejects.toThrow("disconnected")
+    await expect(daemon(endsWell).wake(at(9, 0, 10), "launchd")).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+  })
+
   it.each(["overdue", "launchd"] as const)("runs a new interval habit again an interval after its first runs were all cut off, on %s's wake", async (trigger) => {
     neverRun("1d", null, at(9, 0, 6))
     await expect(daemon(cutOff).wake(at(9, 0, 6), trigger)).rejects.toThrow("disconnected")
