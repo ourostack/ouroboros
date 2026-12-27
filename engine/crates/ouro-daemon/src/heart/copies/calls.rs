@@ -13,7 +13,7 @@
 //! holds up another call.
 
 use super::*;
-use crate::hands::tools::{phone_key, said_receipt, sent_key};
+use crate::hands::tools::{destination, phone_key, said_receipt, sent_key};
 use crate::heart::monitors::ANOTHER_MACHINE;
 use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
 use ouro_core::{CancelToken, OsRng, Trust, random_hex};
@@ -1189,15 +1189,19 @@ impl Copies {
         {
             return Some(unsure());
         }
-        let row = match self.store.get_side_effect(&call.key) {
-            Ok(row) => row.filter(|row| row.status != SideEffectStatus::Cleared)?,
+        let (row, sent) = match self.store.get_side_effect_and_payload(&call.key) {
+            Ok((row, sent)) => (
+                row.filter(|row| row.status != SideEffectStatus::Cleared)?,
+                sent,
+            ),
             Err(e) => return Some(Err(e.to_string())),
         };
         Some(row.receipt.map_or_else(unsure, |receipt| {
-            Ok(match call.tool {
-                For::SendMessage => said_receipt(&call.input, &receipt),
-                _ => receipt.to_string(),
-            })
+            match call.tool {
+                For::SendMessage => destination(&call.input)
+                    .map(|to| said_receipt(to, &receipt, sent.as_ref().map(|s| &s.payload))),
+                _ => Ok(receipt.to_string()),
+            }
         }))
     }
 

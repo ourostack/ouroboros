@@ -232,6 +232,7 @@ impl Host {
                     super::LANDED,
                     p["transport"].as_str().unwrap_or_default(),
                     p["conversation_id"].as_str().unwrap_or_default(),
+                    p["thread_id"].as_str(),
                     since,
                     super::RECENT_SENDS,
                 )

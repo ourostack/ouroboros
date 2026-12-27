@@ -501,9 +501,15 @@ impl Delivered {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let sense = field("sense")?;
+        let conversation_id = ouro_arc::with_thread(
+            &sense,
+            field("conversation_id")?,
+            receipt["thread_id"].as_str(),
+        );
         Some(Self {
-            sense: field("sense")?,
-            conversation_id: field("conversation_id")?,
+            sense,
+            conversation_id,
             message_id: receipt["message_id"].as_str().map(str::to_string),
         })
     }
@@ -5721,14 +5727,25 @@ impl Daemon {
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         cfg.waiting = waiting(req, self.asked_at(req));
         cfg.rest_enabled = true;
-        cfg.chat = req.reply_to.as_ref().map(|to| json!({
-            "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
-        })).or_else(|| {
-            let (sense, chat) = req.session.split_once(':')?;
-            let (id, thread) = chat.split_once('#').map_or((chat, None), |(id, t)| (id, Some(t)));
-            (req.transport.as_deref() == Some(sense) || matches!(sense, "imessage" | "telegram" | "teams"))
+        cfg.chat = req
+            .reply_to
+            .as_ref()
+            .map(|to| {
+                let (id, thread) = ouro_arc::split_thread(&to.sense, &to.conversation_id);
+                let mut chat =
+                    json!({"sense": to.sense, "conversation_id": id, "message_id": to.message_id});
+                if let Some(thread) = thread {
+                    chat["thread_id"] = json!(thread);
+                }
+                chat
+            })
+            .or_else(|| {
+                let (sense, chat) = req.session.split_once(':')?;
+                let (id, thread) = ouro_arc::split_thread(sense, chat);
+                (req.transport.as_deref() == Some(sense)
+                    || matches!(sense, "imessage" | "telegram" | "teams"))
                 .then(|| json!({"sense":sense,"conversation_id":id,"thread_id":thread}))
-        });
+            });
         let now = self.clock.now_ms();
         for (section, bytes) in self.prompt_sections(req.trust) {
             self.sink.emit(
