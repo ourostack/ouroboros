@@ -1990,6 +1990,12 @@ mod machine_loss {
         let repeat = declare(&b, "mini", Trust::Family).unwrap();
         assert_eq!(repeat["ended_watches"], json!({}));
         assert_eq!(repeat["work_before_ms"], at);
+        assert!(
+            repeat["contact_and_warnings"]
+                .to_string()
+                .contains("already declared lost"),
+            "{repeat}"
+        );
         a.copies.beat();
         assert_eq!(status(&a, "before"), "cancelled");
         assert_eq!(
@@ -2086,6 +2092,35 @@ mod machine_loss {
             assert!(copy.scheduler.tick().monitors_fired.is_empty());
             assert_eq!(copy.asked("report held"), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_note_corrects_a_backup_from_before_a_pause_and_a_finish() {
+        let w = World::new();
+        let a = w.start("mini");
+        for id in ["held", "finished", "going"] {
+            watch(&a, id, T0);
+        }
+        w.copy_database();
+        tool_on(&a, "tune_watch", json!({"id":"held", "status":"paused"})).unwrap();
+        a.store.cancel_scheduled_task("finished").unwrap();
+        w.clock.advance(5 * MINUTE);
+        a.copies.beat();
+        drop(a);
+        let b = w.start("studio");
+        w.clock.advance(4 * MINUTE);
+        b.copies.beat();
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        let ended = said["ended_watches"].as_object().unwrap();
+        assert_eq!(
+            ended.keys().collect::<Vec<_>>(),
+            ["going", "held"],
+            "{said}"
+        );
+        assert_eq!(ended["held"]["paused"], true, "{said}");
+        assert!(ended["going"]["paused"].is_null(), "{said}");
+        assert_eq!(status(&b, "finished"), "cancelled");
     }
 
     #[test]
