@@ -161,6 +161,295 @@ fn send_peer(rig: &Rig) -> Result<ouro_sense_host::host::PeerDelivery, String> {
     )
 }
 
+fn manual_peers(config: &mut ouro_sense_host::config::HostConfig) {
+    peers(config);
+    config.outage_replay.tick = None;
+    config.settle_ms = 0;
+}
+
+fn from_peer(key: &str, text: &str) -> InboundParams {
+    let mut p = inbound("a2a", "did:key:butler", "did:key:butler", key, text);
+    p.transport_meta = serde_json::json!({"peer":true});
+    p
+}
+
+#[test]
+fn boundary_progress_covers_what_was_read_then_not_a_later_saved_question() {
+    use ouro_core::ManualClock;
+    let clock = Arc::new(ManualClock::new(100_000));
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
+    let runner = FnRunner::new(move |req, _| {
+        if req.text == "begin" {
+            held.pass();
+            assert_eq!(req.cancel.take_steering(), ["before"]);
+            held.pass();
+            assert_eq!(req.cancel.take_steering(), ["after"]);
+            held.pass();
+            TurnReply::Sent
+        } else {
+            TurnReply::Text(req.text.clone())
+        }
+    });
+    let rig = rig_on(clock.clone(), runner, manual_peers);
+    let peer = Scripted::new(|_, _| Ok(()));
+    let client = connect_as(&rig, "a2a", peer.clone());
+    client.send_inbound(&from_peer("reader", "begin")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&from_peer("early", "before")).unwrap();
+    gate.release();
+    gate.wait_reached(2);
+    let reader = "a2a:a2a:reader";
+    rig.host.turn_saved(reader);
+    rig.host
+        .send_peer_message(
+            "did:key:butler",
+            None,
+            "progress",
+            "tool:send_message:progress",
+            Some(reader),
+        )
+        .unwrap();
+    rig.host.turn_wrote("a2a:did:key:butler");
+    client.send_inbound(&from_peer("late", "after")).unwrap();
+    gate.release();
+    gate.wait_reached(3);
+    rig.host.turn_saved(reader);
+    let cut = tempfile::tempdir().unwrap();
+    rig.store
+        .backup_to(&ouro_arc::bundle_db_path(cut.path()))
+        .unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    rig.host.shutdown();
+    let reopened = rig_in(cut, echo_runner(), manual_peers, friends(), clock);
+    let after = Scripted::new(|_, _| Ok(()));
+    let client = connect_as(&reopened, "a2a", after.clone());
+    assert!(reopened.host.wait_idle(T));
+    client.shutdown();
+    reopened.host.shutdown();
+    assert_eq!(
+        after.kinds(),
+        [(OutboundKind::Message, "echo: after".into())]
+    );
+    assert_eq!(
+        reopened
+            .store
+            .turn_attempt("a2a:a2a:early")
+            .unwrap()
+            .unwrap()
+            .attempts,
+        0
+    );
+    assert_eq!(
+        peer.kinds(),
+        [
+            (OutboundKind::Message, "progress".into()),
+            (OutboundKind::Message, "after".into())
+        ]
+    );
+}
+
+#[test]
+fn boundary_owed_recovery_tool_owns_its_queued_reply() {
+    use ouro_core::ManualClock;
+    let gate = Arc::new(Gate::default());
+    let held = gate.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rig = rig_on(
+        Arc::new(ManualClock::new(100_000)),
+        FnRunner::new(move |req, _| {
+            tx.send(req.inbound_key.clone().unwrap()).unwrap();
+            held.pass();
+            TurnReply::Text("second answer".into())
+        }),
+        manual_peers,
+    );
+    let key = "a2a:a2a:lost";
+    let payload = serde_json::json!({"key":key, "sense_id":"a2a","params":from_peer("lost","where?"),"bound_approval":null});
+    rig.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "a2a",
+                idempotency_key: key,
+                payload: &payload,
+            },
+            99_000,
+        )
+        .unwrap();
+    rig.store.begin_turn(key, 1, 99_000).unwrap();
+    rig.store.fail_turn(key, "synthetic outage", 1).unwrap();
+    let peer = Scripted::new(|_, n| if n == 1 { Err(peer_busy()) } else { Ok(()) });
+    let client = connect_as(&rig, "a2a", peer.clone());
+    let owed = rx.recv_timeout(T).unwrap();
+    assert!(owed.starts_with("owed:"));
+    gate.wait_reached(1);
+    rig.host
+        .send_peer_message(
+            "did:key:butler",
+            None,
+            "recovery",
+            "tool:send_message:owed",
+            Some(&owed),
+        )
+        .unwrap();
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    rig.host.shutdown();
+    assert_eq!(peer.kinds(), [(OutboundKind::Message, "recovery".into())]);
+}
+
+#[test]
+fn boundary_cleared_peer_keys_cannot_reopen_without_a_refusal_proof() {
+    let rig = rig_with(echo_runner(), manual_peers);
+    for paired in [true, false] {
+        let key = if paired {
+            "api:old"
+        } else {
+            "tool:send_message:old"
+        };
+        stuck_on(&rig, "a2a", key, 1);
+        rig.store.quarantine_side_effect(key, 2).unwrap();
+        rig.store.clear_side_effect(key, 3).unwrap();
+        let (rec, payload) = rig.store.get_side_effect_and_payload(key).unwrap();
+        let rec = rec.unwrap();
+        let attempt = SideEffectAttempt {
+            idempotency_key: key,
+            action: method::OUTBOUND,
+            digest: &rec.digest,
+            supports_idempotency: true,
+            can_reconcile: false,
+        };
+        if paired {
+            assert!(matches!(
+                rig.store
+                    .begin_side_effect_with_payload(&attempt, &payload.unwrap().payload, None, 4)
+                    .unwrap(),
+                ouro_arc::SideEffectWithPayloadOutcome::Existing { .. }
+            ));
+        } else {
+            assert!(matches!(
+                rig.store.begin_side_effect(&attempt, 4).unwrap(),
+                ouro_arc::AttemptOutcome::Existing(_)
+            ));
+        }
+        assert_eq!(rig.store.get_side_effect(key).unwrap().unwrap(), rec);
+    }
+}
+
+#[test]
+fn boundary_two_busy_turn_replies_are_paced_not_abandoned() {
+    let clock = Arc::new(ouro_core::ManualClock::new(100_000));
+    let rig = rig_on(clock.clone(), echo_runner(), manual_peers);
+    let keys = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let peer = Scripted::new(move |p, _| {
+        if keys.lock().unwrap().insert(p.idempotency_key.clone()) {
+            Err(peer_busy())
+        } else {
+            Ok(())
+        }
+    });
+    let client = connect_as(&rig, "a2a", peer.clone());
+    for key in ["first", "second"] {
+        client.send_inbound(&from_peer(key, key)).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    clock.advance(20);
+    rig.host.sweep_stuck_outbound();
+    assert_eq!(peer.kinds().len(), 3);
+    assert_eq!(attempted(&rig), 1);
+    assert!(
+        rig.store
+            .list_side_effects(Some(SideEffectStatus::Unknown))
+            .unwrap()
+            .is_empty()
+    );
+    clock.advance(A2A_WINDOW_MS / u64::from(A2A_REQUESTS));
+    rig.host.sweep_stuck_outbound();
+    assert_eq!(peer.kinds().len(), 4);
+    for key in ["first", "second"] {
+        let r = rig
+            .store
+            .get_side_effect(&format!("out:a2a:a2a:{key}:1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((r.status, r.attempts), (SideEffectStatus::Receipt, 2));
+    }
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn boundary_busy_approval_retries_only_its_bound_card_after_restart() {
+    use ouro_sense_host::runner::ApprovalPrompt;
+    let clock = Arc::new(ouro_core::ManualClock::new(100_000));
+    let runner = || {
+        let mut runner = FnRunner::new(|_, _| {
+            TurnReply::NeedsApproval(ApprovalPrompt {
+                checkpoint_id: "cp-busy".into(),
+                digest: "digest-busy".into(),
+                summary: "Approve synthetic step".into(),
+                min_trust: ouro_core::Trust::Friend,
+                expires_at_ms: 200_000,
+            })
+        });
+        Arc::get_mut(&mut runner).unwrap().resume = Box::new(|_| TurnReply::Text("resumed".into()));
+        runner
+    };
+    let rig = rig_on(clock.clone(), runner(), manual_peers);
+    let peer = Scripted::new(|_, n| if n == 1 { Err(peer_busy()) } else { Ok(()) });
+    let client = connect_as(&rig, "a2a", peer.clone());
+    client.send_inbound(&from_peer("ask", "prepare")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    rig.host.shutdown();
+    let Rig { dir, .. } = rig;
+    let rig = rig_in(dir, runner(), manual_peers, friends(), clock.clone());
+    let client = connect_as(&rig, "a2a", peer.clone());
+    assert!(rig.host.wait_idle(T));
+    client.send_inbound(&from_peer("early", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(
+        peer.kinds()
+            .last()
+            .unwrap()
+            .1
+            .contains("hasn't been delivered")
+    );
+    assert!(
+        rig.store
+            .side_effect_payload("decisions:delivered:cp-busy")
+            .unwrap()
+            .is_none()
+    );
+    clock.advance(20);
+    rig.host.sweep_stuck_outbound();
+    assert!(
+        rig.store
+            .side_effect_payload("decisions:delivered:cp-busy")
+            .unwrap()
+            .is_some()
+    );
+    client.send_inbound(&from_peer("fresh", "1")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    rig.host.shutdown();
+    let seen = peer.seen.lock().unwrap();
+    assert_eq!(seen[0].idempotency_key, seen[2].idempotency_key);
+    assert_eq!(seen[0].text, seen[2].text);
+    assert_eq!(seen[3].text, "resumed");
+    assert_eq!(
+        rig.store
+            .turn_attempt("a2a:a2a:ask")
+            .unwrap()
+            .unwrap()
+            .status,
+        TurnStatus::Completed
+    );
+}
+
 #[test]
 fn busy_review_interrupted_legacy_peer_send_is_not_a_refusal() {
     use ouro_core::ManualClock;

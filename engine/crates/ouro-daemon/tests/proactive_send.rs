@@ -220,6 +220,17 @@ impl ModelExecutor for SeeingModel {
                 .unwrap();
         }
         if let Some(reply_to) = update_call(request) {
+            if request
+                .messages
+                .last()
+                .is_some_and(|m| m.text().contains("[read joined]"))
+            {
+                let read = cancel.take_steering();
+                assert!(
+                    read.iter().any(|text| text.contains("also check Friday")),
+                    "{read:?}"
+                );
+            }
             let call = ouro_core::ContentBlock::tool_use(
                 "update-1",
                 "send_message",
@@ -1163,29 +1174,46 @@ fn busy_review_confirmed_tool_answer_covers_joined_rows_after_restart() {
     let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
     let peer = Arc::new(Outbox::default());
     let plugin = connect(&host, "a2a", &token, peer.clone());
+    // Interrupt settlement of a real, already read member, not one added after the send.
+    let member = "a2a:a2a:joined";
+    let db = rusqlite::Connection::open(host.store().path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_member BEFORE UPDATE OF status ON turn_attempts
+         WHEN NEW.inbound_key = 'a2a:a2a:joined' AND NEW.status = 'completed'
+           AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'synthetic:reopened')
+         BEGIN SELECT RAISE(ABORT, 'synthetic stop before member settlement'); END;",
+    )
+    .unwrap();
     plugin
-        .send_inbound(&peer_inbound("request", UPDATE))
+        .send_inbound(&peer_inbound(
+            "request",
+            &format!("{HOLD} {UPDATE} [read joined]"),
+        ))
         .unwrap();
+    world.model.wait_until_held();
+    plugin
+        .send_inbound(&peer_inbound("joined", "also check Friday"))
+        .unwrap();
+    world.model.release();
     assert!(host.wait_idle(WAIT));
     assert_eq!(peer.sent().len(), 1);
     assert!(peer.sent()[0].1.starts_with(UPDATE_TEXT));
     plugin.shutdown();
     host.shutdown();
-    // Durable cut after complete_turn(reader), before settle_absorbed(member).
-    let member = "a2a:a2a:joined";
-    let p = peer_inbound("joined", "also check Friday");
+    assert_eq!(
+        host.store().turn_attempt(member).unwrap().unwrap().status,
+        ouro_arc::TurnStatus::Pending
+    );
+    assert_eq!(
+        host.store().joined_turn(member).unwrap().as_deref(),
+        Some("a2a:a2a:request")
+    );
+    assert_eq!(
+        host.store().peer_submission(member, None).unwrap(),
+        Some(ouro_arc::SideEffectStatus::Receipt)
+    );
     host.store()
-        .record_inbound(
-            &ouro_arc::InboundEvent {
-                transport: "a2a",
-                idempotency_key: member,
-                payload: &json!({"key":member,"sense_id":"a2a","params":p,"bound_approval":null}),
-            },
-            1_000,
-        )
-        .unwrap();
-    host.store()
-        .join_turn("a2a:a2a:request", member, 1_000)
+        .set_flag("synthetic:reopened", true, 1_000)
         .unwrap();
     let restarted = build_sense_host(
         world.daemon.clone(),
