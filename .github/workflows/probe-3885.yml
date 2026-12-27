@@ -16,14 +16,14 @@ jobs:
           git config user.name probe; git config user.email probe@example.com
           case "${{ matrix.with }}" in
             # The new tests on main's code.
-            fault) git checkout origin/main -- crates/ouro-daemon/src crates/ouro-arc/src crates/ouro-mind/src crates/ouro-sense-host/src ;;
+            fault) git checkout origin/main -- crates/ouro-daemon/src crates/ouro-arc/src crates/ouro-mind/src crates/ouro-sense-host/src/host.rs ;;
             combined) git merge --no-edit origin/main; git merge --no-edit origin/arimendelow/handed-line-is-not-said-twice; git merge --no-edit origin/arimendelow/guests-see-no-other-chats-name ;;
           esac
           git status -s | head; git log --oneline -4
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache/restore@v4
         with: { path: "~/.cargo/registry\n~/.cargo/git\nengine/target", key: none, restore-keys: rust-v2-ubuntu-latest- }
-      - run: cargo test -p ouro-daemon --locked --test proactive_send --no-fail-fast
+      - run: cargo test -p ouro-daemon --locked --test main --no-fail-fast proactive_send::handed_sends
       - if: ${{ !cancelled() && matrix.with != 'fault' }}
         run: cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings
       - if: ${{ !cancelled() && matrix.with != 'fault' }}
