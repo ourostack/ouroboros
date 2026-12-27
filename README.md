@@ -28,6 +28,8 @@
 
 You need Node.js 22.12 or newer.
 
+On Linux and in WSL2 you also need an unlocked keyring, where the agent keeps its API key: `sudo apt install gnome-keyring libsecret-tools` on Ubuntu. A desktop unlocks it when you sign in. Without one, a new agent is made but [doesn't start](https://github.com/ourostack/ouroboros/issues/4150).
+
 1. Download the file for your machine from the [newest v2 release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) and unpack it.
 2. In the unpacked folder, put `ouro-v2` where `ouro` looks for it. This fetches the newest release and checks it:
 
