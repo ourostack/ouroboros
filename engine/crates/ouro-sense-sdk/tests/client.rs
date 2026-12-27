@@ -172,19 +172,39 @@ fn backpressure_fails_fast_when_credit_is_exhausted() {
         max_inflight: 1,
         ..Limits::default()
     };
-    let (_host, _c, _h, client, sink) = start("secret", limits, false);
+    let (host, _c, _h, client, sink) = start("secret", limits, false);
     assert!(client.wait_connected(T));
     let client = Arc::new(client);
     let first = {
         let client = Arc::clone(&client);
         std::thread::spawn(move || client.send_inbound(&inbound("k1")))
     };
-    std::thread::sleep(Duration::from_millis(100));
+    host.recv_method(method::INBOUND, T).unwrap();
     assert_eq!(
         client.send_inbound(&inbound("k2")),
         Err(ClientError::Backpressure)
     );
+    let heartbeat = || {
+        let Frame::Notification { params, .. } = host.recv_method(method::HEALTH, T).unwrap()
+        else {
+            panic!("expected a heartbeat");
+        };
+        params
+    };
+    let start = std::time::Instant::now();
+    loop {
+        let busy = heartbeat();
+        if busy["counters"]["inbound_refused"] == 1 {
+            assert!(busy["counters"]["inbound_busy_since_ms"].is_u64());
+            break;
+        }
+        assert!(start.elapsed() < T);
+    }
     assert_eq!(first.join().unwrap(), Err(ClientError::Timeout));
+    let start = std::time::Instant::now();
+    while heartbeat()["counters"]["inbound_refused"].is_number() {
+        assert!(start.elapsed() < T);
+    }
     assert!(sink.events().iter().any(|e| e.name == "backpressure"));
     assert_eq!(client.counters().get("backpressure"), Some(&1));
 }
