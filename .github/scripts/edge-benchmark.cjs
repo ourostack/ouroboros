@@ -564,7 +564,7 @@ async function measureIdleDaemon(root, parentDir, idleSeconds, index) {
 }
 
 /** Extra idle readings: one reading flipped the ratchet twice with no change to what the daemon loads (+11% RSS, +17% PSS on a lock-file-only PR and on a prompt-text PR). */
-const EXTRA_IDLE_TAKES = 2
+const EXTRA_IDLE_TAKES = 15
 
 async function idleReadings(count, take) {
   const idles = Array.from({ length: count }, () => [])
