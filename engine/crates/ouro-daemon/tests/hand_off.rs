@@ -400,6 +400,10 @@ fn a_job_stays_with_the_machine_it_was_handed_off_on() {
         is_error && text.contains("another of your machines"),
         "{text}"
     );
+    let list = json!({"id": id});
+    let (text, is_error) = w.tool(Trust::Family, "cancel_scheduled_task", &list);
+    assert!(is_error && text.contains("cancel it there"), "{text}");
+    assert_eq!(w.status(&id), TASK_WATCHING);
 }
 
 #[test]
@@ -470,6 +474,35 @@ fn a_job_that_cannot_take_in_what_it_is_told_says_so_and_does_not_start_over() {
     let lost = "it didn't get to \"Fares in kronor\"";
     let wakes = tasks.iter().filter(|t| t.prompt.contains(lost)).count();
     assert_eq!(wakes, 1, "{tasks:#?}");
+}
+
+#[test]
+fn words_it_could_not_take_in_are_reported_with_those_that_came_after() {
+    let w = world(model(|_, _| Ok(say("In euros."))));
+    let id = w.hand_off(&comparison()).remove(0);
+    w.settle();
+    let ran = || w.arc().list_habit_receipts(Some(&id)).unwrap().len();
+    let hooks = w.root.join("hooks.json");
+    let block =
+        r#"{"hooks":[{"event":"turnStart","action":{"decision":"block","reason":"paused"}}]}"#;
+    w.say(&id, "Fares in kronor");
+    std::fs::write(&hooks, block).unwrap();
+    for _ in 0..6 {
+        if ran() < 2 {
+            w.clock.advance(1_000);
+            w.scheduler.tick();
+        }
+    }
+    assert_eq!(ran(), 2);
+    std::fs::remove_file(&hooks).unwrap();
+    w.say(&id, "And tram C");
+    std::fs::write(&hooks, block).unwrap();
+    w.settle();
+    w.settle();
+    let tasks = w.arc().list_scheduled_tasks().unwrap();
+    let lost = ["Fares in kronor", "And tram C"].map(|s| format!("it didn't get to \"{s}\""));
+    let told = |t: &ouro_arc::ScheduledTask| lost.iter().all(|l| t.prompt.contains(l));
+    assert_eq!(tasks.iter().filter(|t| told(t)).count(), 1, "{tasks:#?}");
 }
 
 #[test]
