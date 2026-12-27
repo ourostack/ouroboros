@@ -361,12 +361,7 @@ impl ToolExecutor for ShellTools {
             }
         });
         let shell_description = format!(
-            "Run a shell command. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace (for guests, of the bundle only `skills` and files from their chat) and $TMPDIR, with no network{}; `sandbox` in the result says which. Returns exit code, stdout and stderr; output over {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it there and wakes you when it exits or prints a match: check, filter and route there, not in turns. Optional cwd and timeout_ms (at most 600000).",
-            if cfg!(target_os = "macos") {
-                " (for guests, only everyday system commands such as `ls`, `grep`, `sed`, `awk` and `jq`: no Python, Perl, Node or Git)"
-            } else {
-                ""
-            },
+            "Run a shell command. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that survives restarts. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
             size(self.spec.limits.max_capture_bytes)
         );
         vec![
