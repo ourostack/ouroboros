@@ -676,7 +676,8 @@ impl BundleVersion {
                 "a Twilio number, account SID and token, an OpenAI key and a public HTTPS address",
             ),
         ] {
-            let configured = agent.senses.get(name).is_some_and(|s| s.enabled);
+            let enabled = |id: &str| agent.senses.get(id).is_some_and(|s| s.enabled);
+            let configured = enabled(name) || (name == "imessage" && enabled("bluebubbles"));
             let setup = (!configured).then(|| {
                 format!(
                     "On a Mac, run `ouro connect {name} --agent {}`. You'll need {needs}.",

@@ -12,8 +12,11 @@ impl ToolExecutor for Catalog {
         [
             "mcp__west__reserve",
             "mcp__east__reserve",
+            "mcp__desk-work__task_update",
             "mcp__desk__task_update",
             "mcp__other__task_update",
+            "mcp__desk-work__task_focus",
+            "mcp__desk__task_focus",
         ]
         .into_iter()
         .map(|name| {
@@ -69,6 +72,32 @@ fn one_answer_for_a_tool_two_servers_have() {
     assert!(shown("mcp__other__task_update").defer_loading);
     assert!(shown("mcp__east__reserve").confirm);
     assert_eq!(shown("mcp__east__reserve").effect, Effect::Consequential);
+}
+
+#[test]
+fn an_unqualified_job_uses_the_primary_desk_even_when_its_tool_is_in_front() {
+    for name in ["task_focus", "task_update"] {
+        let primary = format!("mcp__desk__{name}");
+        let work = format!("mcp__desk-work__{name}");
+        let matches = |input| {
+            let result: Value = serde_json::from_str(&find(input).content).unwrap();
+            result["matches"].clone()
+        };
+        let generic = matches(json!({"need":name}));
+        assert_eq!(generic[0]["name"], primary);
+        assert!(
+            !generic
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == work)
+        );
+        assert_eq!(matches(json!({"names":[work]}))[0]["name"], work);
+        assert_eq!(
+            matches(json!({"need":format!("desk-work {name}")}))[0]["name"],
+            work
+        );
+    }
 }
 
 #[test]

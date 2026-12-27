@@ -73,10 +73,13 @@ impl Hidden {
         let mut tools = self.inner.descriptors();
         let mut seen = HashSet::new();
         tools.retain(|d| d.name != "find_tools" && seen.insert(d.name.clone()));
+        let spawn = self.front.contains("hand_off") && !seen.contains("hand_off");
         for d in &mut tools {
             let name = d.name.strip_prefix("mcp__desk__").unwrap_or(&d.name);
-            d.defer_loading =
-                d.name != "rest" && !self.front.contains(&d.name) && !self.front.contains(name);
+            d.defer_loading = !(d.name == "rest"
+                || (spawn && d.name == "subagent_spawn")
+                || self.front.contains(&d.name)
+                || self.front.contains(name));
         }
         tools
     }
@@ -116,6 +119,7 @@ impl Hidden {
                 servers.insert(server);
             }
             if !d.defer_loading
+                && mcp_name(d).is_none()
                 && !wanted.contains(&d.name.as_str())
                 && !d.name.eq_ignore_ascii_case(need)
             {
@@ -193,7 +197,12 @@ impl Hidden {
             }
         }
         hits.sort_by(|a, b| {
+            let primary = |tool: Option<&ToolDescriptor>| {
+                tool.and_then(mcp_name)
+                    .is_some_and(|(server, _)| server == "desk")
+            };
             b.0.cmp(&a.0)
+                .then_with(|| primary(b.2).cmp(&primary(a.2)))
                 .then_with(|| a.1["name"].as_str().cmp(&b.1["name"].as_str()))
         });
         let mut matches = Vec::new();

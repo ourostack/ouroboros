@@ -125,6 +125,24 @@ fn only_the_front_tools_are_sent_in_full() {
 }
 
 #[test]
+fn the_turn_that_can_delegate_shows_its_spawn_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"desk":false}));
+    let d = daemon(&root).0;
+    let model = Scripted::new(|_, _| reply("finished", Usage::default()));
+    assert_completed(
+        &d.run_turn_arc(&turn("a", "hello", "one"), model.clone())
+            .unwrap(),
+    );
+    assert!(
+        model.requests(Call::Loop)[0]
+            .tools
+            .iter()
+            .any(|t| t.name == "subagent_spawn" && !t.defer_loading)
+    );
+}
+
+#[test]
 fn the_names_of_the_rest_are_in_find_tools() {
     let (first, matched) = search(
         json!({"desk":false}),
@@ -155,6 +173,12 @@ fn a_connector_that_isnt_set_up_says_what_it_needs() {
     );
     assert_eq!(configured[0]["configured"], true);
     assert!(configured[0].get("setup").is_none());
+    let (_, legacy) = search(
+        json!({"desk":false,"senses":{"imessage":false,"bluebubbles":{"enabled":true}}}),
+        json!({"need":"imessage"}),
+    );
+    assert_eq!(legacy[0]["configured"], true);
+    assert!(legacy[0].get("setup").is_none());
 }
 
 #[test]
@@ -166,6 +190,82 @@ fn skill_and_how_to_matches_say_what_to_load() {
     assert_eq!(matched[0]["tool"], "load_skill");
     let (_, instructions) = search(json!({"desk":false}), json!({"need":"frost"}));
     assert_eq!(instructions[0]["section"], "Winter pruning");
+}
+
+#[test]
+fn a_parallel_call_cannot_have_used_its_siblings_search_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"desk":false}));
+    let d = daemon(&root)
+        .0
+        .with_extra_tools(Arc::new(Fictional::catalog()));
+    let model = Scripted::new(|n, _| match n {
+        0 => stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "f",
+                "find_tools",
+                json!({"names":["library_queue"]}),
+            ))),
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "q",
+                "library_queue",
+                json!({"record":"sample"}),
+            ))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ]),
+        _ => reply("finished", Usage::default()),
+    });
+    assert_completed(
+        &d.run_turn(&turn("a", "check progress", "one"), model.as_ref())
+            .unwrap(),
+    );
+    let store = d.arc_store().unwrap();
+    let report =
+        ouro_daemon::nerves::surface_usage::usage_report(&store, NEW_YEAR_MS, 1, &[]).unwrap();
+    let used = report.iter().find(|u| u.name == "library_queue").unwrap();
+    assert_eq!((used.calls, used.after_search), (1, 0));
+}
+
+#[test]
+fn an_approved_result_counts_even_when_another_daemon_resumes_it() {
+    use ouro_core::policy::ApprovalAnswer;
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"desk":false}));
+    let open = || {
+        let mut tools = Fictional::catalog();
+        let reserve = tools
+            .0
+            .iter_mut()
+            .find(|d| d.name == "flight_book")
+            .unwrap();
+        reserve.confirm = true;
+        reserve.effect = ouro_core::Effect::Consequential;
+        daemon(&root).0.with_extra_tools(Arc::new(tools))
+    };
+    let d = open();
+    let model = Scripted::new(|n, _| match n {
+        0 => ask("f", "find_tools", json!({"names":["flight_book"]})),
+        1 => ask("run", "flight_book", json!({"record":"sample"})),
+        _ => reply("finished", Usage::default()),
+    });
+    let request = turn("trip", "book", "one");
+    let paused = d.run_turn(&request, model.as_ref()).unwrap();
+    assert_eq!(paused.status, "awaiting_approval");
+    let store = d.arc_store().unwrap();
+    let cp = store.list_session_approvals("trip").unwrap().remove(0);
+    assert_eq!(cp.tool_call.name, "flight_book");
+    drop(d);
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id,
+        digest: cp.digest,
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    assert_completed(&open().resume(&request, &answer, model.as_ref()).unwrap());
+    let report =
+        ouro_daemon::nerves::surface_usage::usage_report(&store, NEW_YEAR_MS, 1, &[]).unwrap();
+    let used = report.iter().find(|u| u.name == "flight_book").unwrap();
+    assert_eq!((used.calls, used.after_search), (1, 1));
 }
 
 #[test]

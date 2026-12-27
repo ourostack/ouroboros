@@ -15,7 +15,7 @@ fn provider(t: &Arc<FakeTransport>) -> OpenAiResponsesProvider {
 #[test]
 fn a_tool_still_works_when_its_search_is_no_longer_in_the_chat() {
     let t = Arc::new(FakeTransport::new());
-    let sse = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"q\",\"name\":\"use_tool\",\"arguments\":\"{\\\"name\\\":\\\"queue\\\",\\\"input\\\":{}}\"}}\n\n\
+    let sse = "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"q\",\"name\":\"use_tool\",\"arguments\":\"{\\\"name\\\":\\\"queue\\\",\\\"input\\\":{\\\"fields\\\":[\\\"time\\\",\\\"state\\\"]}}\"}}\n\n\
         data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
     t.push(FakeResponse::sse(sse));
     let mut r = req("gpt-5");
@@ -27,10 +27,11 @@ fn a_tool_still_works_when_its_search_is_no_longer_in_the_chat() {
     assert!(decoded.contains(&ModelEvent::Block(ContentBlock::tool_use(
         "q",
         "queue",
-        json!({})
+        json!({"fields":["time","state"]})
     ))));
     let b = body(&t, 0);
     assert_eq!(b["tools"][1]["name"], "use_tool");
+    assert_eq!(b["tools"][1]["strict"], false);
     assert!(!b.to_string().contains("Progress"));
 }
 

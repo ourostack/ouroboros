@@ -256,12 +256,18 @@ pub(crate) fn build_body_with_limit(
             req.tools
                 .iter()
                 .map(|t| {
-                    json!({
+                    let mut definition = json!({
                         "type": "function",
                         "name": t.name,
                         "description": t.description,
                         "parameters": t.input_schema,
-                    })
+                    });
+                    // Responses otherwise makes nested objects strict and closes the
+                    // wrapper's input to every field of the actual tool.
+                    if t.name == "use_tool" {
+                        definition["strict"] = json!(false);
+                    }
+                    definition
                 })
                 .collect(),
         );

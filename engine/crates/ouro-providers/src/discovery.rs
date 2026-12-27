@@ -1,7 +1,7 @@
 //! Chat and Responses have no native tool references. `use_tool` exists only on
 //! these wires: the turn, hooks, approval checkpoint and history see the real call.
 
-use ouro_core::{ContentBlock, ModelEvent, ModelRequest, ModelStream, ToolDescriptor};
+use ouro_core::{ContentBlock, ModelError, ModelEvent, ModelRequest, ModelStream, ToolDescriptor};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -63,19 +63,21 @@ pub(crate) fn restore(req: &ModelRequest, stream: ModelStream) -> ModelStream {
     if !enabled(req) {
         return stream;
     }
-    let hidden: HashSet<_> = req
-        .tools
-        .iter()
-        .filter(|d| d.defer_loading)
-        .map(|d| d.name.clone())
-        .collect();
+    let available: HashSet<_> = req.tools.iter().map(|d| d.name.clone()).collect();
     Box::new(stream.map(move |mut event| {
         if let Ok(ModelEvent::Block(ContentBlock::ToolUse { name, input, .. })) = &mut event
             && name == "use_tool"
-            && let Some(target) = input["name"].as_str()
-            && hidden.contains(target)
-            && input["input"].is_object()
+            && !input.is_string()
         {
+            // A string is a cut-off call, which the turn reports and never executes.
+            let Some(target) = input["name"]
+                .as_str()
+                .filter(|t| available.contains(*t) && input["input"].is_object())
+            else {
+                return Err(ModelError::Invalid(
+                    "use_tool needs an exact name from find_tools and an input object".into(),
+                ));
+            };
             *name = target.to_owned();
             *input = input["input"].take();
         }

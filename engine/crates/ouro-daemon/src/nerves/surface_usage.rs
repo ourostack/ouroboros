@@ -14,7 +14,7 @@ use ouro_arc::{ArcStore, day_from_ms};
 use ouro_core::telemetry::{MemorySink, TelemetryEvent, TelemetrySink};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const PREFIX: &str = "use:";
@@ -37,8 +37,6 @@ pub struct UsageLedger {
     store: Arc<ArcStore>,
     /// (session, surface) -> when its open failure started.
     open_failures: Mutex<HashMap<(String, Surface), u64>>,
-    /// Deferred tools from the last search, consumed on first success in that turn.
-    found: Mutex<HashMap<String, HashSet<String>>>,
     pruned_through: Mutex<String>,
 }
 
@@ -47,41 +45,12 @@ impl UsageLedger {
         Self {
             store,
             open_failures: Mutex::new(HashMap::new()),
-            found: Mutex::new(HashMap::new()),
             pruned_through: Mutex::new(String::new()),
         }
     }
 
     pub fn record(&self, ts_ms: u64, surface: &Surface, session: &str, ok: bool) {
         self.record_sized(ts_ms, surface, session, ok, None);
-    }
-
-    fn discovery(&self, event: &TelemetryEvent) {
-        let Some(session) = event.attrs.get("session_id").and_then(Value::as_str) else {
-            return;
-        };
-        if matches!(event.name.as_str(), "turn_start" | "turn_end") {
-            if let Ok(mut found) = self.found.lock() {
-                found.remove(session);
-            }
-        } else if event.name == "tool_call"
-            && event.attrs.get("tool").and_then(Value::as_str) == Some("find_tools")
-            && let Ok(mut found) = self.found.lock()
-        {
-            found.remove(session);
-            if let Some(names) = event.attrs.get("found").and_then(Value::as_array)
-                && !names.is_empty()
-            {
-                found.insert(
-                    session.into(),
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect(),
-                );
-            }
-        }
     }
 
     /// [`record`](Self::record), adding `bytes` to the surface's size when the use has one
@@ -94,16 +63,20 @@ impl UsageLedger {
         ok: bool,
         bytes: Option<u64>,
     ) {
+        self.record_use(ts_ms, surface, session, ok, bytes, false);
+    }
+
+    fn record_use(
+        &self,
+        ts_ms: u64,
+        surface: &Surface,
+        session: &str,
+        ok: bool,
+        bytes: Option<u64>,
+        after_search: bool,
+    ) {
         let day = day_from_ms(ts_ms);
         self.prune_before(&day, ts_ms);
-        let after_search = ok
-            && surface.kind == "tool"
-            && surface.name != "find_tools"
-            && self.found.lock().is_ok_and(|mut found| {
-                found
-                    .get_mut(session)
-                    .is_some_and(|set| set.remove(&surface.name))
-            });
         let surface = Surface {
             kind: counter_word(&surface.kind),
             name: counter_word(&surface.name),
@@ -319,12 +292,14 @@ impl LedgerSink {
 
 impl TelemetrySink for LedgerSink {
     fn emit(&self, event: TelemetryEvent) {
-        if let Some(ledger) = self.ledger.get() {
-            ledger.discovery(&event);
-            if let Some((surface, session, ok)) = surface_use(&event) {
-                let bytes = event.attrs.get("bytes").and_then(Value::as_u64);
-                ledger.record_sized(event.ts_ms, &surface, &session, ok, bytes);
-            }
+        if let Some(ledger) = self.ledger.get()
+            && let Some((surface, session, ok)) = surface_use(&event)
+        {
+            let bytes = event.attrs.get("bytes").and_then(Value::as_u64);
+            let after_search = event.name == "tool_call"
+                && ok
+                && event.attrs.get("after_search").and_then(Value::as_bool) == Some(true);
+            ledger.record_use(event.ts_ms, &surface, &session, ok, bytes, after_search);
         }
         self.memory.emit(event);
     }

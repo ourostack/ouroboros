@@ -111,7 +111,7 @@ fn sink_records_tool_calls_and_surface_uses_and_passes_every_event_on() {
 }
 
 #[test]
-fn only_a_returned_tool_in_the_searching_session_counts_once() {
+fn only_a_successful_use_marked_by_the_turn_counts_after_search() {
     let (_dir, store) = store();
     let sink = LedgerSink::default();
     sink.attach(UsageLedger::new(Arc::clone(&store)));
@@ -121,13 +121,17 @@ fn only_a_returned_tool_in_the_searching_session_counts_once() {
             .attr("tool", tool)
             .attr("is_error", false)
     };
-    sink.emit(call("a", "find_tools").attr("found", serde_json::json!(["queue", "search"])));
+    sink.emit(call("a", "find_tools"));
     sink.emit(call("b", "queue"));
     sink.emit(call("a", "other"));
+    sink.emit(call("a", "queue").attr("after_search", true));
     sink.emit(call("a", "queue"));
-    sink.emit(call("a", "queue"));
-    sink.emit(call("a", "find_tools").attr("found", serde_json::json!(["repair"])));
-    sink.emit(call("a", "search"));
+    sink.emit(call("a", "find_tools"));
+    sink.emit(
+        call("a", "search")
+            .attr("after_search", true)
+            .attr("is_error", true),
+    );
     let report = usage_report(&store, T0, 1, &[]).unwrap();
     let counted = |name: &str| report.iter().find(|u| u.name == name).unwrap();
     assert_eq!(counted("find_tools").calls, 2);

@@ -168,6 +168,39 @@ fn only_the_front_tools_are_sent_in_full() {
 }
 
 #[test]
+fn use_tool_restores_front_targets_and_reports_bad_arguments_before_dispatch() {
+    let mut r = req("m");
+    r.tools = vec![
+        ToolDescriptor::new("find_tools", "Find", json!({})),
+        ToolDescriptor::new("read_file", "Read", json!({})),
+        ToolDescriptor::new("queue", "Progress", json!({})).deferred(),
+    ];
+    let sent = |args: serde_json::Value| {
+        let t = Arc::new(FakeTransport::new());
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[{"index":0, "id":"t", "function":{"name":"use_tool", "arguments":args.to_string()}}]}}]});
+        t.push(FakeResponse::sse(&format!("data: {chunk}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n")));
+        provider(&t)
+    };
+    let visible = sent(json!({"name":"read_file","input":{"path":"a"}}));
+    assert!(
+        events(&visible, &r).contains(&ModelEvent::Block(ContentBlock::tool_use(
+            "t",
+            "read_file",
+            json!({"path":"a"})
+        )))
+    );
+    for bad in [
+        json!({"name":"nonexistent","input":{}}),
+        json!({"name":"queue","input":42}),
+        json!({"input":{}}),
+    ] {
+        assert!(
+            matches!(fail(&sent(bad), &r),ModelError::Invalid(reason) if reason.contains("find_tools"))
+        );
+    }
+}
+
+#[test]
 fn request_body_streams_with_more_than_eight_tools() {
     let t = Arc::new(FakeTransport::new());
     t.push(FakeResponse::sse(STREAM));
