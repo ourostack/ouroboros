@@ -2226,6 +2226,10 @@ impl Host {
         let mut convs = lock(&self.inner.convs);
         let active = lock(&self.inner.active_keys);
         let mut strangers = lock(&self.inner.strangers);
+        if strangers.contains(&key) {
+            // Already taken in: the sender learns it is a duplicate, not to try again.
+            return Ok(None);
+        }
         let theirs = strangers.iter().filter(|k| active.contains(*k)).count();
         let full = convs.full(limit);
         if full {
