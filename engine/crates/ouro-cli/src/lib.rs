@@ -4309,6 +4309,7 @@ fn execute(
             repo: repo.to_string(),
             requested_version,
             check_only: has(p, "check"),
+            older: false,
             install_dir: flag(p, "install-dir").map(PathBuf::from),
             target,
         };

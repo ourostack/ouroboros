@@ -128,10 +128,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let (gh, notes) = (dir.path().join("gh"), dir.path().join("notes"));
-        let script = "#!/bin/sh\ncase \"$2\" in\n  view) cat \"$(dirname \"$0\")/notes\" ;;\n  edit) while [ \"$1\" != --notes-file ]; do shift; done; cp \"$2\" \"$(dirname \"$0\")/notes\" ;;\nesac\n";
+        let script = "#!/bin/sh\n[ \"$1\" = api ] && exec cat \"$(dirname \"$0\")/releases\"\ncase \"$2\" in\n  view) cat \"$(dirname \"$0\")/notes\" ;;\n  edit) while [ \"$1\" != --notes-file ]; do shift; done; cp \"$2\" \"$(dirname \"$0\")/notes\" ;;\nesac\n";
         std::fs::write(&gh, script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(&notes, "## What's Changed\n* A fix\n").unwrap();
+        let list = |six: &str| {
+            let one =
+                |tag: &str, body: &str| json!({"tag_name": tag, "draft": false, "body": body});
+            let all = json!([[one(TAG, ""), one("v2-2.0.6", six), one("v2-2.0.5", "")]]);
+            std::fs::write(dir.path().join("releases"), all.to_string()).unwrap();
+        };
         let path = std::env::var("PATH").unwrap();
         let mark = |args: &[&str]| {
             let tool = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/mark-release");
@@ -146,6 +152,11 @@ mod tests {
             (out.status.success(), read(TAG, &json!(kept)), kept)
         };
         let case = "a message sent\nduring a restart is lost";
+        // Machines would go to the one between, where nobody tried the case.
+        list("");
+        let (ok, bad, _) = mark(&["--works-on", "v2-2.0.5", "--case", case]);
+        assert!(!ok && bad == Ok(None));
+        list("> **Bad release.** Works on v2-2.0.5. Case: x");
         // Marking it again replaces the mark.
         for works_on in ["v2-2.0.5", "v2-2.0.6"] {
             let (ok, bad, kept) = mark(&["--works-on", works_on, "--case", case]);

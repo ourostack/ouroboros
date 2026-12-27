@@ -10,6 +10,7 @@ and engine/crates/ouro-cli/src/bad_release.rs reads it.
 """
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -34,6 +35,27 @@ def gh(*args):
     if done.returncode:
         sys.exit(f"nothing was changed: `gh release {args[0]} {args[1]}` failed: {done.stderr.strip()}")
     return done.stdout
+
+
+def unmarked_between(low, high, repo):
+    """The published releases between two tags that machines would go back to."""
+    done = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
+        capture_output=True,
+        text=True,
+    )
+    if done.returncode:
+        sys.exit(f"nothing was changed: `gh api` could not list the releases: {done.stderr.strip()}")
+    found = [
+        one["tag_name"]
+        for page in json.loads(done.stdout)
+        for one in page
+        if not one["draft"]
+        and re.fullmatch(r"v2-\d+\.\d+\.\d+", one["tag_name"])
+        and order(low) < order(one["tag_name"]) < order(high)
+        and not (one["body"] or "").lstrip().startswith(STARTS)
+    ]
+    return sorted(found, key=order)
 
 
 def notes(tag, repo):
@@ -69,6 +91,13 @@ def main():
         if order(args.works_on) >= order(args.tag):
             parser.error(f"--works-on must be earlier than {args.tag}, not {args.works_on}")
         gh("view", args.works_on, "--repo", args.repo, "--json", "tagName")
+        between = unmarked_between(args.works_on, args.tag, args.repo)
+        if between:
+            sys.exit(
+                f"nothing was changed: machines go back to the newest release without a mark, which is {between[-1]}, "
+                f"not {args.works_on}. If the case works on {between[-1]}, name that one; if it fails there, mark it "
+                f"first ({', '.join(between)} have no mark)"
+            )
         after = f"{STARTS} Works on {args.works_on}. Case: {case}\n\n{kept}"
         did = f"{args.tag} is marked bad: Macs that update by themselves skip it, or go back from it, at their next hourly check"
 

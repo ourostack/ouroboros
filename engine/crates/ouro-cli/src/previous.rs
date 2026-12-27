@@ -158,7 +158,7 @@ fn write_hold(install_dir: &Path, from: &str, to: &str, now_ms: u64) -> Result<H
     Ok(hold)
 }
 
-fn save(install_dir: &Path, hold: &Hold) -> Result<(), String> {
+pub(crate) fn save(install_dir: &Path, hold: &Hold) -> Result<(), String> {
     let path = folder(install_dir).join(HOLD_FILE);
     let text = serde_json::to_vec_pretty(hold).map_err(|e| e.to_string())?;
     std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
