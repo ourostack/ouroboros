@@ -328,14 +328,14 @@ describe("relationship-scoped canonical option boundaries", () => {
     expect(execTool).not.toHaveBeenCalled()
   })
 
-  it("returns the search and status in order when the shell call between them is refused", async () => {
+  it.each([0, 1, 2])("returns the search and status in order when shell is refused at index %i", async (index) => {
     const { resolveToolDefinition } = await import("../../repertoire/tools")
     const toolContext = context()
-    const calls = [
+    const calls: Array<{ name: string; args: Record<string, string> }> = [
       { name: "web_search", args: { query: "fictional show" } },
-      { name: "shell", args: { command: "synthetic-request" } },
       { name: "house_status", args: {} },
     ]
+    calls.splice(index, 0, { name: "shell", args: { command: "synthetic-request" } })
     toolContext.relationshipAuthorization.profileId = "sample-owner"
     toolContext.relationshipAuthorization.advertisedToolNames.push("shell", "web_search")
     const authorizeTool = vi.fn(async (name: string) => name === "shell"
@@ -347,23 +347,62 @@ describe("relationship-scoped canonical option boundaries", () => {
     })))]))
     mockCreate.mockReturnValueOnce(call("settle", { answer: "Here are the two results." }))
     const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Look up the show and check the house." }]
-    const callbacks = makeCallbacks({ onToolDispatch: vi.fn() })
+    const persisted: ChatCompletionMessageParam[][] = []
+    const callbacks = makeCallbacks({ onToolDispatch: vi.fn(), onToolResult: (current) => persisted.push(structuredClone(current)) })
     const { runAgent } = await import("../../heart/core")
     await runAgent(messages, callbacks, "telegram", undefined, {
       tools: calls.map(({ name }) => resolveToolDefinition(name)!.tool), execTool: custom,
       toolContext: { ...toolContext, relationshipAuthorization: { ...toolContext.relationshipAuthorization, authorizeTool } },
     })
-    const receipts = [
-      { role: "tool", tool_call_id: "call-web_search", content: "fixture result: web_search" },
-      { role: "tool", tool_call_id: "call-shell", content: expect.stringContaining("relationship revoked") },
-      { role: "tool", tool_call_id: "call-house_status", content: "fixture result: house_status" },
-    ]
+    const receipts = calls.map(({ name }) => ({
+      role: "tool", tool_call_id: `call-${name}`,
+      content: name === "shell" ? expect.stringContaining("relationship revoked") : `fixture result: ${name}`,
+    }))
     expect(mockCreate.mock.calls[1][0].messages.slice(-3)).toEqual(receipts)
+    expect(persisted.at(-1)?.slice(-3)).toEqual(receipts)
     expect(messages.filter((message) => message.role === "tool").slice(0, 3)).toEqual(receipts)
     expect(custom.mock.calls.map(([name]) => name)).toEqual(["web_search", "house_status"])
     expect(callbacks.onToolDispatch).not.toHaveBeenCalledWith("shell")
     expect(callbacks.onTextChunk).not.toHaveBeenCalledWith("unverified draft")
     expect(JSON.stringify(messages)).not.toContain("unverified draft")
+  })
+
+  it.each(["preflight", "dispatch"])("keeps a stale binding refused at %s, holds a change and still reads status", async (when) => {
+    const { makeMcpView, shutdownMcpFixtures } = await import("../repertoire/mcp-fixture")
+    const { McpCallRejectedError } = await import("../../repertoire/mcp-tools")
+    const { runAgent } = await import("../../heart/core")
+    const toolContext = context()
+    toolContext.relationshipAuthorization.profileId = "sample-owner"
+    toolContext.relationshipAuthorization.advertisedToolNames.push("fixture_lookup", "fixture_record")
+    const view = makeMcpView([{ server: "fixture", tools: [
+      { name: "lookup", description: "Synthetic lookup", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+      { name: "record", description: "Record the result", inputSchema: { type: "object", properties: {} } },
+    ] }], undefined, undefined, { agentName: toolContext.agentName, agentRoot: toolContext.agentRoot })
+    let lookups = 0
+    vi.mocked(view.manager.validateToolBinding).mockImplementation(async (binding) => {
+      if (binding.rawName !== "lookup") return
+      lookups++
+      if (when === "preflight" || lookups > 1) throw new McpCallRejectedError("fixture binding changed")
+    })
+    const execTool = vi.fn(async (name: string) => `fixture result: ${name}`)
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
+      { index: 0, id: "stale", function: { name: "fixture_lookup", arguments: "{}" } },
+      { index: 1, id: "change", function: { name: "fixture_record", arguments: "{}" } },
+      { index: 2, id: "status", function: { name: "house_status", arguments: "{}" } },
+    ])]))
+    mockCreate.mockReturnValueOnce(call("settle", { answer: "Only the status was available." }))
+    const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Record the lookup, and check the house." }]
+    try {
+      await runAgent(messages, makeCallbacks(), "telegram", undefined, { toolContext, execTool, mcpManager: view })
+      expect(lookups).toBe(when === "dispatch" ? 2 : 1)
+      expect(view.manager.callTool).not.toHaveBeenCalled()
+      expect(execTool.mock.calls.map(([name]) => name)).toEqual(["house_status"])
+      expectRefusalKept(messages, "stale", "fixture binding changed")
+      expectRefusalKept(messages, "change", "may depend on it")
+      expect(messages).toContainEqual({ role: "tool", tool_call_id: "status", content: "fixture result: house_status" })
+    } finally {
+      await shutdownMcpFixtures()
+    }
   })
 
   it.each([
@@ -2177,15 +2216,17 @@ describe("runAgent tool loop guard", () => {
     expect(callbacks.onToolDispatch).not.toHaveBeenCalled()
     expectRefusalKept(messages, "call_valid_probe", "may depend on it")
     expect(boundaryReceipts).toEqual([
-      expect.objectContaining({ name: "probe", reason: "invalid_arguments", invoked: false }),
       expect.objectContaining({ name: "probe", reason: "dependency_rejected", invoked: false }),
+      expect.objectContaining({ name: "probe", reason: "invalid_arguments", invoked: false }),
     ])
   })
 
   it("rejects duplicate provider tool-call ids before argument lookup or handlers", async () => {
+    const { resolveToolDefinition } = await import("../../repertoire/tools")
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
       { index: 0, id: "duplicate", function: { name: "probe", arguments: JSON.stringify({ value: "first" }) } },
       { index: 1, id: "duplicate", function: { name: "probe", arguments: JSON.stringify({ value: "second" }) } },
+      { index: 2, id: "unique", function: { name: "web_search", arguments: '{"query":"fiction"}' } },
     ])]))
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [{
       index: 0,
@@ -2204,13 +2245,14 @@ describe("runAgent tool loop guard", () => {
           description: "test probe",
           parameters: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
         },
-      }],
+      }, resolveToolDefinition("web_search")!.tool],
       execTool,
       toolContext: { signin: async () => undefined },
     })
 
     expect(execTool).not.toHaveBeenCalled()
     expectProviderOnlyRejection(messages, "duplicate", "duplicate tool call id")
+    expectProviderOnlyRejection(messages, "unique", "Retry with distinct ids")
     expect(messages.filter((message) => message.role === "assistant")).toHaveLength(1)
     expect(messages.filter((message) => message.role === "user")).toHaveLength(1)
   })
@@ -3352,6 +3394,115 @@ describe("runAgent tool loop guard", () => {
       expect(messages.findLast((message) => message.role === "tool")).toEqual({ role: "tool", tool_call_id: "accepted", content: "(silenced)" })
     })
 
+    it("keeps a dependent read blocked while an independent read satisfies its own requirement", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Look up a show and check its saved report." }]
+      const report = (id: string) => call("read_file", id, { path: "not-yet-created" })
+      const { runtime, views } = runtimeFor([
+        // A batch cannot use the sole-call retry allowance as evidence that the report exists.
+        response("", [report("first")]),
+        response("", [report("retry")]),
+        response("", [call("web_search", "lookup", { query: "fictional show" }), report("report")]),
+        response("The report isn't ready."),
+      ], messages)
+      const execTool = vi.fn(async () => "found the show")
+      const callbacks = makeCallbacks()
+      await runAgent(messages, callbacks, undefined, undefined, {
+        tools: ["read_file", "web_search"].map((name) => resolveToolDefinition(name)!.tool),
+        providerRuntimeOverride: runtime, execTool,
+        requiredToolCalls: {
+          names: ["web_search"], retryMessage: "Look up the show first.", requireSuccessfulResults: true,
+          validateToolCallBeforeDispatch: (name) => name === "read_file" ? "No report was created." : undefined,
+        },
+      })
+      expect(views).toHaveLength(4)
+      expect(views[3]?.slice(-2)).toEqual([
+        { role: "tool", tool_call_id: "lookup", content: "found the show" },
+        { role: "tool", tool_call_id: "report", content: "No report was created." },
+      ])
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("web_search", { query: "fictional show" }, undefined)
+      expect(vi.mocked(callbacks.onToolEnd).mock.calls.slice(-2).map(([name, , success]) => [name, success])).toEqual([
+        ["web_search", true], ["read_file", false],
+      ])
+    })
+
+    it("keeps a loop refusal local to the repeated query, even with the same tool name", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Check both shows." }]
+      const repeat = (id: string) => call("web_search", id, { query: "first" })
+      const { runtime, views } = runtimeFor([
+        ...["a", "b", "c", "d"].map((id) => response("", [repeat(id)])),
+        response("", [repeat("stuck"), call("web_search", "fresh", { query: "second" })]),
+        response("Both checked."),
+      ], messages)
+      const execTool = vi.fn(async (_name: string, args: Record<string, string>) => `found ${args.query}`)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        tools: [resolveToolDefinition("web_search")!.tool], providerRuntimeOverride: runtime, execTool,
+      })
+      expect(execTool.mock.calls.map(([, args]) => args.query)).toEqual(["first", "first", "first", "first", "second"])
+      expect(views[5]?.slice(-2)).toEqual([
+        { role: "tool", tool_call_id: "stuck", content: expect.stringContaining("loop guard:") },
+        { role: "tool", tool_call_id: "fresh", content: "found second" },
+      ])
+    })
+
+    it("keeps an excluded send off a no-send turn and retains the malformed call beside a safe result", async () => {
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Only inspect." }]
+      const { runtime, views } = runtimeFor([
+        response("unsent", [
+          call("send_file", "excluded", { path: "fixture" }),
+          { name: "web_search", id: "invalid", arguments: "{" },
+          call("web_search", "allowed", { query: "fiction" }),
+        ]),
+        response("Inspected."),
+      ], messages)
+      const execTool = vi.fn(async () => "synthetic result")
+      await runAgent(messages, makeCallbacks({ settleOutputMode: "final_only" }), "telegram", undefined, {
+        providerRuntimeOverride: runtime, execTool, toolContext: { signin: vi.fn(), noSend: true },
+      })
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("web_search", { query: "fiction" }, expect.objectContaining({ noSend: true }))
+      expect(views[1]?.slice(-3)).toEqual([
+        { role: "tool", tool_call_id: "excluded", content: expect.stringContaining("this tool was not advertised") },
+        { role: "tool", tool_call_id: "invalid", content: expect.stringContaining("malformed JSON") },
+        { role: "tool", tool_call_id: "allowed", content: "synthetic result" },
+      ])
+      expect(messages.find((message) => message.role === "assistant")).toMatchObject({ content: null, tool_calls: expect.arrayContaining([
+        expect.objectContaining({ id: "invalid", function: { name: "web_search", arguments: "{" } }),
+      ]) })
+      expect(views[1]?.find((message) => message.role === "assistant")).toMatchObject({ tool_calls: expect.arrayContaining([
+        expect.objectContaining({ id: "invalid", function: { name: "web_search", arguments: "{}" } }),
+      ]) })
+    })
+
+    it("does not split off a read from an approval batch even if the protected call lacks evidence", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Check and act." }]
+      const { runtime, views } = runtimeFor([
+        response("", [call("house_status", "status", {}), call("house_restart", "protected", {})]),
+        response("No action taken."),
+      ], messages)
+      const execTool = vi.fn()
+      const propose = vi.fn()
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        tools: ["house_status", "house_restart"].map((name) => resolveToolDefinition(name)!.tool),
+        providerRuntimeOverride: runtime, execTool, approvalCoordinator: { propose },
+        requiredToolCalls: {
+          names: [], retryMessage: "Read first.",
+          validateToolCallBeforeDispatch: (name) => name === "house_restart" ? "Missing evidence." : undefined,
+        },
+      })
+      expect(execTool).not.toHaveBeenCalled()
+      expect(propose).not.toHaveBeenCalled()
+      expect(views[1]?.slice(-2)).toEqual([
+        { role: "tool", tool_call_id: "status", content: expect.stringContaining("must be the sole call") },
+        { role: "tool", tool_call_id: "protected", content: "Missing evidence." },
+      ])
+    })
+
     it("still shows an agent its refused call several steps later", async () => {
       const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "make the card" }]
       const { runtime, views } = runtimeFor([
@@ -3441,9 +3592,14 @@ describe("runAgent tool loop guard", () => {
 
     it("gives a provider that keeps its own copy of the turn the refusal too, so no call is left unanswered", async () => {
       const { toResponsesInput } = await import("../../heart/streaming")
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
       const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "make the card" }]
       const { runtime } = runtimeFor([], messages)
-      const turns = [[{ name: "probe", id: "refused", arguments: "{" }], [call("probe", "later")], []]
+      const turns = [
+        [{ name: "probe", id: "refused", arguments: "{" }],
+        [call("web_search", "lookup", { query: "fiction" }), { name: "functions.probe", id: "unknown", arguments: "{" }],
+        [],
+      ]
       const sent: Array<Array<Record<string, unknown>>> = []
       let native: Array<Record<string, unknown>> = []
       // The same bookkeeping as azure.ts, openai-codex.ts and github-copilot.ts on the Responses API.
@@ -3456,13 +3612,17 @@ describe("runAgent tool loop guard", () => {
         return { content: toolCalls.length > 0 ? "" : "the card was refused", toolCalls, outputItems: [] }
       })
       const { runAgent } = await import("../../heart/core")
-      await runAgent(messages, makeCallbacks(), undefined, undefined, { tools: [probeTool], execTool: vi.fn(async () => "receipt"), providerRuntimeOverride: runtime })
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        tools: [probeTool, resolveToolDefinition("web_search")!.tool], execTool: vi.fn(async () => "receipt"), providerRuntimeOverride: runtime,
+      })
       expect(sent).toHaveLength(3)
       for (const request of sent) {
         const ids = (type: string) => request.filter((item) => item.type === type).map((item) => item.call_id)
         expect(ids("function_call_output")).toEqual(ids("function_call"))
       }
       expect(sent[2]!.find((item) => item.type === "function_call_output" && item.call_id === "refused")?.output).toContain("malformed JSON")
+      expect(sent[2]).toContainEqual(expect.objectContaining({ type: "function_call_output", call_id: "lookup", output: "receipt" }))
+      expect(sent[2]).toContainEqual(expect.objectContaining({ type: "function_call", call_id: "unknown", name: "functions_probe", arguments: "{}" }))
     })
 
     it("keeps a refused settle out of the history, since its draft reached nobody", async () => {
