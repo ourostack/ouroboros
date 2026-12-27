@@ -16,7 +16,11 @@ if (kit === "ouro") {
     const names = fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, "utf8")).components ?? [folder] : [folder]
     return names.map((name) => `${dir}/${folder}/${name}.tsx`)
   }).filter((entry) => fs.existsSync(path.join(root, entry)))
-  config = { root, alias: { "@/": "" }, entries, packageJson: path.join(root, "package.json"), out, report }
+  // The list of parts by job, in a release that has one: Ouro UI from v1.3.1408, and not at the pin. Its pages are
+  // written for an app the parts were added to, where `@/` is what registry/ouro holds here.
+  const index = `${dir}/README.md`
+  const guide = fs.existsSync(path.join(root, index)) ? { index, pageAlias: { "@/": "registry/ouro/" } } : {}
+  config = { root, alias: { "@/": "" }, entries, ...guide, packageJson: path.join(root, "package.json"), out, report }
 } else if (kit === "shadcn") {
   // apps/v4/registry/new-york-v4/ui/<name>.tsx, the registry's components; `@/` is apps/v4.
   const dir = "apps/v4/registry/new-york-v4/ui"

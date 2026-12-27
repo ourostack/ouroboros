@@ -1,14 +1,17 @@
 // Packages a source-distributed kit (one whose components an app copies in as source) as the npm package `@kit/ui`:
 // its components' own files, with the kit's path aliases made relative, a barrel index naming every export once, an
-// ES module build and type declarations.
+// ES module build and type declarations. A kit with an index of usage pages ships both: each page beside its source,
+// importing from `@kit/ui`, and the index as the package's README.md.
 //
 //   node source-kit.mjs <config.json>
-//   config: { root, alias: { "@/": "<dir under root>" }, entries: [<file under root>...], packageJson, out, report }
+//   config: { root, alias: { "@/": "<dir under root>" }, entries: [<file under root>...], index?: <file under root>,
+//             pageAlias?: { "@/": "<dir under root>" }, packageJson, out, report }
 //
 // Needs esbuild and typescript on NODE_PATH. Writes <out>/{package.json,src,dist} and a report of what it shipped.
 import fs from "node:fs"
 import path from "node:path"
 import { createRequire } from "node:module"
+import { readGuide, writeGuide } from "./usage-pages.mjs"
 
 const require = createRequire(path.join(process.env.NODE_PATH?.split(":")[0] ?? process.cwd(), "x.js"))
 const esbuild = require("esbuild")
@@ -19,8 +22,8 @@ const root = path.resolve(config.root)
 const out = path.resolve(config.out)
 const report = { entries: [], skippedEntries: [], duplicateExports: [], files: 0, dependencies: {}, declarationErrors: 0 }
 const isLocal = (spec) => spec.startsWith(".") || Object.keys(config.alias).some((a) => spec.startsWith(a)) || spec.startsWith("#")
-const resolveAlias = (spec) => {
-  for (const [prefix, target] of Object.entries(config.alias)) if (spec.startsWith(prefix)) return path.join(root, target, spec.slice(prefix.length))
+const resolveAlias = (spec, alias = config.alias) => {
+  for (const [prefix, target] of Object.entries(alias)) if (spec.startsWith(prefix)) return path.join(root, target, spec.slice(prefix.length))
   return null
 }
 const imports = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).imports ?? {}
@@ -53,10 +56,27 @@ async function inputsAndExports(entry) {
   return { inputs: Object.keys(result.metafile.inputs).map((f) => path.resolve(f)).filter((f) => f.startsWith(root)), exports: output.exports, external: Object.values(result.metafile.inputs).flatMap((i) => i.imports.filter((x) => x.external).map((x) => x.path)) }
 }
 
+// Where an import in the kit leads, or null for one that isn't the kit's own file.
+function resolveLocal(from, spec, alias = config.alias) {
+  let target = spec.startsWith(".") ? path.resolve(path.dirname(from), spec) : resolveAlias(spec, alias)
+  if (!target && spec.startsWith("#")) for (const [pattern, to] of Object.entries(imports)) { const prefix = pattern.replace("*", ""); if (spec.startsWith(prefix)) target = path.join(root, to.replace("*", spec.slice(prefix.length))) }
+  if (!target) return null
+  const bare = target.replace(/\.js$/, "")
+  for (const candidate of [target, `${bare}.tsx`, `${bare}.ts`, path.join(target, "index.tsx"), path.join(target, "index.ts")]) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate
+  }
+  return null
+}
+
+// The parts a usage page documents or imports are entries too, so whatever a page says to import, the package exports.
+const resolvePage = (from, spec) => resolveLocal(from, spec, config.pageAlias)
+const guide = config.index && readGuide(path.join(root, config.index), resolvePage)
+const entries = [...new Set([...config.entries, ...(guide?.parts ?? []).map((file) => path.relative(root, file))])]
+
 const files = new Set()
 const external = new Set()
 const exportsOf = new Map()
-for (const entry of config.entries) {
+for (const entry of entries) {
   try {
     const got = await inputsAndExports(entry)
     got.inputs.forEach((f) => files.add(f))
@@ -69,16 +89,6 @@ for (const entry of config.entries) {
 }
 
 // esbuild drops type-only imports, so the files they name are added by following every import TypeScript sees.
-function resolveLocal(from, spec) {
-  let target = spec.startsWith(".") ? path.resolve(path.dirname(from), spec) : resolveAlias(spec)
-  if (!target && spec.startsWith("#")) for (const [pattern, to] of Object.entries(imports)) { const prefix = pattern.replace("*", ""); if (spec.startsWith(prefix)) target = path.join(root, to.replace("*", spec.slice(prefix.length))) }
-  if (!target) return null
-  const bare = target.replace(/\.js$/, "")
-  for (const candidate of [target, `${bare}.tsx`, `${bare}.ts`, path.join(target, "index.tsx"), path.join(target, "index.ts")]) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate
-  }
-  return null
-}
 const pending = [...files]
 while (pending.length > 0) {
   const file = pending.pop()
@@ -120,18 +130,26 @@ const entryFiles = report.entries.map((entry) => shipped(path.join(root, entry))
 const typeProgram = ts.createProgram(entryFiles, { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, target: ts.ScriptTarget.ES2022, noEmit: true, skipLibCheck: true, allowJs: false })
 const checker = typeProgram.getTypeChecker()
 const named = new Map()
+const resolved = (symbol) => symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol
+// What the package gives under each name, and what each entry's own file does.
+const given = new Map()
+const exportedBy = new Map()
 const lines = []
 for (const [index, entry] of report.entries.entries()) {
   const source = typeProgram.getSourceFile(entryFiles[index])
   const moduleSymbol = source && checker.getSymbolAtLocation(source)
   const values = []
   const types = []
+  const own = new Map()
+  exportedBy.set(path.join(root, entry), own)
   for (const symbol of moduleSymbol ? checker.getExportsOfModule(moduleSymbol) : []) {
     const name = symbol.getName()
+    const target = resolved(symbol)
+    own.set(name, target)
     if (name === "default") continue
     if (named.has(name)) { report.duplicateExports.push({ name, kept: named.get(name), dropped: entry }); continue }
     named.set(name, entry)
-    const target = symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol
+    given.set(name, target)
     if (exportsOf.get(entry).includes(name) || target.flags & ts.SymbolFlags.Value) values.push(name)
     else types.push(name)
   }
@@ -141,6 +159,9 @@ for (const [index, entry] of report.entries.entries()) {
   if (types.length > 0) lines.push(`export type { ${types.join(", ")} } from "${relative}"`)
 }
 fs.writeFileSync(path.join(out, "src", "index.ts"), `${lines.join("\n")}\n`)
+
+// A part is given as a page has it when the package's export of that name is the one the page's import leads to.
+if (guide) report.pages = writeGuide(guide, { out, shipped, resolve: resolvePage, gives: (from, name) => given.has(name) && exportedBy.get(from)?.get(name) === given.get(name) })
 
 // Dependencies: the kit's own versions of every package its shipped files import.
 const kitPackage = JSON.parse(fs.readFileSync(config.packageJson, "utf8"))
@@ -190,4 +211,4 @@ fs.writeFileSync(path.join(out, "package.json"), `${JSON.stringify({
   dependencies: report.dependencies, peerDependencies: { react: ">=18", "react-dom": ">=18" },
 }, null, 2)}\n`)
 fs.writeFileSync(config.report, `${JSON.stringify(report, null, 2)}\n`)
-console.log(JSON.stringify({ entries: report.entries.length, skipped: report.skippedEntries.length, files: report.files, exports: named.size, duplicates: report.duplicateExports.length, declarationErrors: report.declarationErrors }))
+console.log(JSON.stringify({ entries: report.entries.length, skipped: report.skippedEntries.length, files: report.files, exports: named.size, duplicates: report.duplicateExports.length, declarationErrors: report.declarationErrors, ...(guide && { pages: report.pages }) }))
