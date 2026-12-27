@@ -23,7 +23,9 @@ use ouro_mind::testing::ScriptedModel;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::identity::BoundSender;
 use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
-use ouro_sense_host::runner::{Beside, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner};
+use ouro_sense_host::runner::{
+    Beside, Omission, OmissionBatcher, TurnReply, TurnRequest as SenseTurnRequest, TurnRunner,
+};
 use ouro_sense_host::steer::SteerError;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
@@ -353,12 +355,16 @@ impl SenseWorld {
     }
 
     fn sam_sends(&self, key: &str, text: &str, attachments: Vec<AttachmentRef>) {
+        self.send_to(SAM_CHAT, key, text, attachments);
+    }
+
+    fn send_to(&self, chat: &str, key: &str, text: &str, attachments: Vec<AttachmentRef>) {
         let ack = self
             .plugin()
             .send_inbound(&InboundParams {
                 idempotency_key: key.into(),
                 transport: "imessage".into(),
-                conversation_id: SAM_CHAT.into(),
+                conversation_id: chat.into(),
                 thread_id: None,
                 sender_external_id: SAM_PHONE.into(),
                 sent_at: 0,
@@ -1373,6 +1379,211 @@ fn a_handed_line_an_ordinary_reply_leaves_out_wakes_the_agent() {
     for part in [TRAIN, "There's a table at 8.", "`cli`", SAM_CHAT] {
         assert!(woken.prompt.contains(part), "{part}: {woken:?}");
     }
+}
+
+fn omitted_lines(chats: &[&str]) -> SenseWorld {
+    let busy = chats.len();
+    let model = ScriptedModel::new(Box::new(move |_, call| {
+        Ok(if call < busy {
+            vec![
+                ModelEvent::Block(ouro_core::ContentBlock::tool_use("t1", "lookup", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            says("There's a table at 8.")
+        })
+    }));
+    let w = SenseWorld::with(Arc::new(model), Arc::new(SystemClock));
+    for (i, chat) in chats.iter().enumerate() {
+        w.send_to(chat, chat, "find a table", Vec::new());
+        w.gate.wait_reached(i + 1);
+    }
+    for n in 1..=6 {
+        let thread = format!("thread-{n}");
+        for chat in chats {
+            let item = Handed {
+                from: &format!("writer-{n}"),
+                text: &format!("News for {chat}, item {n}."),
+                key: &format!("{chat}-{n}"),
+                in_reply_to: Some(&thread),
+            };
+            let result = w.host.relay("imessage", chat, &item, Trust::Family);
+            assert_eq!(result, Ok(Relayed::Handed));
+        }
+    }
+    for _ in chats {
+        w.gate.release();
+    }
+    assert!(w.host.wait_idle(WAIT));
+    let store = w.daemon.arc_store().unwrap();
+    let wakes = store.list_scheduled_tasks().unwrap();
+    assert_eq!(wakes.len(), busy, "{wakes:?}");
+    assert_eq!(w.outbox.sent().len(), busy);
+    for chat in chats {
+        let wake = wakes.iter().find(|t| t.title.contains(*chat)).unwrap();
+        assert_eq!(wake.prompt.matches("There's a table at 8.").count(), 1);
+        assert_eq!(wake.prompt.matches("News for ").count(), 6);
+        for n in 1..=6 {
+            let line = format!("News for {chat}, item {n}.");
+            assert_eq!(wake.prompt.matches(line.as_str()).count(), 1);
+            assert!(wake.prompt.contains(&format!("writer-{n}")));
+            assert!(wake.prompt.contains(&format!("thread-{n}")));
+            let key = format!("imessage:imessage:relay:{chat}-{n}");
+            let turn = store.turn_attempt(&key).unwrap().unwrap();
+            assert_eq!(turn.status, ouro_arc::TurnStatus::Completed);
+        }
+    }
+    w
+}
+
+#[test]
+fn six_omitted_lines_wake_once_even_after_restart() {
+    let mut w = omitted_lines(&[SAM_CHAT]);
+    w.plugin.take().unwrap().shutdown();
+    w.host.shutdown();
+    let root = w.dir.path().join("steady.ouro");
+    // Crash after saving the wake and settling the first three lines. Only the tail replays.
+    let pending = rusqlite::Connection::open(ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .execute(
+            "UPDATE turn_attempts SET status = 'running' \
+             WHERE inbound_key GLOB 'imessage:imessage:relay:chat-sam-[456]'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(pending, 3);
+    let daemon = Arc::new(Daemon::open(&root).unwrap());
+    let host =
+        build_sense_host(daemon.clone(), w.model.clone(), LaneName::Outward, vec![]).unwrap();
+    let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
+    let plugin = connect(&host, &token, w.outbox.clone());
+    assert!(host.wait_idle(WAIT));
+    let store = daemon.arc_store().unwrap();
+    for n in 1..=6 {
+        let key = format!("imessage:imessage:relay:chat-sam-{n}");
+        let turn = store.turn_attempt(&key).unwrap().unwrap();
+        assert_eq!(turn.status, ouro_arc::TurnStatus::Completed);
+        assert_eq!(turn.attempts, if n <= 3 { 1 } else { 2 });
+    }
+    assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
+    assert_eq!(w.outbox.sent().len(), 1);
+    assert_eq!(w.model.call_count(), 2);
+    plugin.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn six_omitted_lines_in_each_busy_chat_wake_once_per_chat() {
+    omitted_lines(&[SAM_CHAT, "chat-other"]);
+}
+
+#[test]
+fn a_replayed_line_does_not_hide_a_new_one_or_show_a_friend_the_chat() {
+    let chat = Conversation::new(&[]);
+    let item = |key, text| Handed {
+        from: "cli",
+        key,
+        text,
+        in_reply_to: None,
+    };
+    let got = ["Private: bring a coat. Pack your lunch.".to_string()];
+    let tell = |lines: &[Omission<'_>]| {
+        chat.runner
+            .left_out_together("imessage", SAM_CHAT, lines, Trust::Friend)
+            .unwrap();
+    };
+    let first = item("one", "The train is early.");
+    let second = item("two", "Bring a coat.");
+    let third = item("three", "Pack your lunch.");
+    tell(&[
+        Omission {
+            line: first,
+            got: &got,
+        },
+        Omission {
+            line: second,
+            got: &[],
+        },
+    ]);
+    tell(&[
+        Omission {
+            line: second,
+            got: &[],
+        },
+        Omission {
+            line: third,
+            got: &got,
+        },
+    ]);
+    let wakes = chat
+        .daemon
+        .arc_store()
+        .unwrap()
+        .list_scheduled_tasks()
+        .unwrap();
+    assert_eq!(wakes.len(), 2);
+    for wake in &wakes {
+        assert_eq!(wake.trust.as_deref(), Some("friend"));
+        assert!(!wake.prompt.contains("Private:"));
+        assert_eq!(
+            wake.prompt.contains("most likely"),
+            wake.prompt.contains(third.text),
+            "only the last line has matching words in a later reply: {wake:?}"
+        );
+    }
+    for line in [first, second, third] {
+        assert_eq!(
+            wakes
+                .iter()
+                .filter(|w| w.prompt.contains(line.text))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn a_shared_wake_distinguishes_replies_sent_before_a_later_line() {
+    let chat = Conversation::new(&[]);
+    let first = Handed {
+        from: "cli",
+        text: TRAIN,
+        key: "first",
+        in_reply_to: Some("m1"),
+    };
+    let later = Handed {
+        text: "Bring a coat.",
+        key: "later",
+        in_reply_to: Some("m2"),
+        ..first
+    };
+    let replies = [
+        "Did you bring a coat?".to_string(),
+        "Booked for 8.".to_string(),
+    ];
+    let lines = [
+        Omission {
+            line: first,
+            got: &replies,
+        },
+        Omission {
+            line: later,
+            got: &replies[1..],
+        },
+    ];
+    chat.runner
+        .left_out_together("imessage", SAM_CHAT, &lines, Trust::Family)
+        .unwrap();
+    let store = chat.daemon.arc_store().unwrap();
+    let wakes = store.list_scheduled_tasks().unwrap();
+    let [wake] = &wakes[..] else {
+        panic!("expected one wake")
+    };
+    for reply in &replies {
+        assert_eq!(wake.prompt.matches(reply.as_str()).count(), 1);
+    }
+    assert!(wake.prompt.contains("`m1`, replies 1, 2"));
+    assert!(wake.prompt.contains("`m2`, replies 2"));
 }
 
 /// The same, for a turn that writes with `send_message` and then rests.

@@ -8,8 +8,9 @@
 //! turn answers, which the turn never reads. When the turn read it and wrote something without
 //! it, or a message holding it may not have arrived, the agent is woken to judge
 //! ([`crate::runner::TurnRunner::left_out`]), once no send still being tried and no failed
-//! turn's next attempt can say it. A message that may not have arrived wakes it once: see
-//! [`IN_DOUBT`].
+//! turn's next attempt can say it. Ordinary omissions from one turn with the same writer trust
+//! share a wake, but keep their own journal entries. A message that may not have arrived wakes it
+//! once: see [`IN_DOUBT`].
 //!
 //! With no turn in the chat, relay declines with [`Relayed::NoRunningTurn`] and journals nothing,
 //! and the caller sends the message itself.
