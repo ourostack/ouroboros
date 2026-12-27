@@ -2126,25 +2126,25 @@ mod first_up {
             assert!(up.to_string().contains("not private"), "{up}");
             assert!(!m.changes().contains("push"));
         }
+    }
 
-        #[test]
-        fn a_private_repository_we_did_not_create_is_left_alone() {
-            let m = Machine::new();
-            let h = m.home.path();
-            std::fs::create_dir(h.join("copy.git")).unwrap();
-            write(
-                h,
-                "repo",
-                &json!({
-                    "id":77,"owner":{"id":42},"full_name":format!("alice/{NAME}"),
-                    "visibility":"private","private":true,"description":"not ours"
-                })
-                .to_string(),
-            );
-            let up = m.cli("up");
-            assert!(up.to_string().contains("different repository"), "{up}");
-            assert!(!m.changes().contains("push"));
-        }
+    #[test]
+    fn a_private_repository_we_did_not_create_is_left_alone() {
+        let m = Machine::new();
+        let h = m.home.path();
+        std::fs::create_dir(h.join("copy.git")).unwrap();
+        write(
+            h,
+            "repo",
+            &json!({
+                "id":77,"owner":{"id":42},"full_name":format!("alice/{NAME}"),
+                "visibility":"private","private":true,"description":"not ours"
+            })
+            .to_string(),
+        );
+        let up = m.cli("up");
+        assert!(up.to_string().contains("different repository"), "{up}");
+        assert!(!m.changes().contains("push"));
     }
 
     #[test]

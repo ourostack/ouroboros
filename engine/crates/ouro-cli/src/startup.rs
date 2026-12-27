@@ -114,11 +114,26 @@ fn definition(bundle: &Path, exe: &Path) -> Result<String, String> {
     ))
 }
 
-fn check_unit(run: Runner<'_>, name: &str, file: &Path) -> Result<(), String> {
-    let loaded = run(
+fn fragment(run: Runner<'_>, name: &str) -> Result<String, String> {
+    run(
         "systemctl",
         &["--user", "show", "--property=FragmentPath", "--value", name],
-    )?;
+    )
+}
+
+pub(crate) fn check_available(run: Runner<'_>, name: &str, file: &Path) -> Result<(), String> {
+    if fragment(run, name)
+        .is_ok_and(|path| !path.trim().is_empty() && Path::new(path.trim()) != file)
+    {
+        return Err(format!(
+            "another job uses {name}; check `systemctl --user cat {name}`"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_unit(run: Runner<'_>, name: &str, file: &Path) -> Result<(), String> {
+    let loaded = fragment(run, name)?;
     if Path::new(loaded.trim()) != file {
         return Err(format!(
             "systemd isn't using {}; check `systemctl --user cat {name}`",
@@ -167,22 +182,7 @@ fn linux_job(
             "systemctl",
             &["--user", "show", "--property=Version", "--value"],
         )?;
-        if run(
-            "systemctl",
-            &[
-                "--user",
-                "show",
-                "--property=FragmentPath",
-                "--value",
-                &name,
-            ],
-        )
-        .is_ok_and(|path| !path.trim().is_empty())
-        {
-            return Err(format!(
-                "another job uses {name}; check `systemctl --user cat {name}`"
-            ));
-        }
+        check_available(run, &name, &file)?;
         write_job(&file, &text, None, false)?;
     } else if fs::read_to_string(&file).map_err(|e| e.to_string())? != text {
         return Err(format!(
