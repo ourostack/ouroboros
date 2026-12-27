@@ -16,7 +16,7 @@ use std::time::Duration;
 
 mod sense;
 pub(crate) use sense::recover_silent;
-pub use sense::restart_sense;
+pub use sense::{SenseRestart, restart_sense};
 
 /// Tries at each launchd step: a `bootstrap` right after a `bootout` often fails once.
 pub const TRIES: u32 = 30;
@@ -42,6 +42,10 @@ pub fn restart_command(bundle: &Path) -> String {
 /// `ProgramArguments` from a plist converted to JSON (`plutil -convert json`).
 pub fn plist_arguments(json_text: &str) -> Option<Vec<String>> {
     let value: Value = serde_json::from_str(json_text).ok()?;
+    program_arguments(&value)
+}
+
+fn program_arguments(value: &Value) -> Option<Vec<String>> {
     value["ProgramArguments"]
         .as_array()?
         .iter()
@@ -159,11 +163,7 @@ impl Service {
 
     /// Whether launchd would load this job again once it is booted out.
     pub fn loadable(&self, run: Runner<'_>) -> Result<(), String> {
-        check_gui(run, &self.domain).map_err(|e| format!("can't load {}: {e}", self.label))?;
-        let disabled = run("launchctl", &["print-disabled", &self.domain])?;
-        let named = format!("\"{}\" => ", self.label);
-        let state = disabled.lines().find_map(|l| l.trim().strip_prefix(&named));
-        if matches!(state, Some("disabled" | "true")) {
+        if self.disabled(run)? {
             return Err(format!(
                 "{} is disabled, so launchd would not load it again; `launchctl enable {}` allows it",
                 self.label,
@@ -171,6 +171,14 @@ impl Service {
             ));
         }
         Ok(())
+    }
+
+    fn disabled(&self, run: Runner<'_>) -> Result<bool, String> {
+        check_gui(run, &self.domain).map_err(|e| format!("can't load {}: {e}", self.label))?;
+        let disabled = run("launchctl", &["print-disabled", &self.domain])?;
+        let named = format!("\"{}\" => ", self.label);
+        let state = disabled.lines().find_map(|l| l.trim().strip_prefix(&named));
+        Ok(matches!(state, Some("disabled" | "true")))
     }
 
     /// Boots the job out, waits until launchd has let it go, and loads its plist again. One that
@@ -226,17 +234,7 @@ pub fn senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String,
 
 /// [`senses`], loaded or not.
 pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<(String, Service)> {
-    let sense = |plist: PathBuf| {
-        let args = ["-convert", "json", "-o", "-", &plist.to_string_lossy()];
-        let text = run("plutil", &args).ok()?;
-        let args = plist_arguments(&text)?;
-        let id = sense_id(&args, bundle)?;
-        let label = serde_json::from_str::<Value>(&text).ok()?["Label"]
-            .as_str()?
-            .to_string();
-        let service = Service::new(run, &label, plist).ok()?;
-        Some((id.to_string(), service))
-    };
+    let socket = crate::default_sense_socket_path(bundle);
     let files = std::fs::read_dir(agents_dir)
         .into_iter()
         .flatten()
@@ -245,18 +243,53 @@ pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<
         .map(|file| file.path())
         // A `.plist.bak` beside the real one holds the same label.
         .filter(|path| path.extension().is_some_and(|e| e == "plist"))
-        .filter_map(sense)
+        .filter_map(|plist| sense_definition(run, plist, &socket).ok().flatten())
         .collect()
 }
 
-fn sense_id<'a>(args: &'a [String], bundle: &Path) -> Option<&'a str> {
-    let socket = bundle.join("state/sense.sock");
-    args.windows(2)
-        .find(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)?;
-    Path::new(args.first()?)
-        .file_name()?
-        .to_str()?
-        .strip_prefix("sense-")
+fn sense_definition(
+    run: Runner<'_>,
+    plist: PathBuf,
+    socket: &Path,
+) -> Result<Option<(String, Service)>, String> {
+    let text = run(
+        "plutil",
+        &["-convert", "json", "-o", "-", &plist.to_string_lossy()],
+    )?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let Some(args) = program_arguments(&value) else {
+        return Ok(None);
+    };
+    let Some(id) = sense_id(&args, socket)? else {
+        return Ok(None);
+    };
+    let label = value["Label"].as_str().ok_or("missing launchd job label")?;
+    Ok(Some((id.into(), Service::new(run, label, plist)?)))
+}
+
+fn sense_id<'a>(args: &'a [String], socket: &Path) -> Result<Option<&'a str>, String> {
+    let Some(id) = args
+        .first()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("sense-"))
+    else {
+        return Ok(None);
+    };
+    if !args
+        .windows(2)
+        .any(|w| w[0] == "--sense-socket" && Path::new(&w[1]) == socket)
+    {
+        return Ok(None);
+    }
+    // A later flag can override the first one. Neither order proves exclusive ownership.
+    let endpoints = args
+        .iter()
+        .filter(|a| *a == "--sense-socket" || *a == "--stdio" || a.starts_with("--sense-socket="));
+    if endpoints.count() != 1 {
+        return Err(format!("sense-{id} has conflicting connection arguments"));
+    }
+    Ok(Some(id))
 }
 
 /// The daemons running on `bundle`, whoever started them, by pid with their command lines: the

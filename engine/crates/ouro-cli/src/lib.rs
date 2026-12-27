@@ -1630,11 +1630,16 @@ fn parse(args: &[String]) -> std::result::Result<Parsed, Usage> {
             });
         };
         if spec.takes_value && value.as_deref().is_none_or(|v| v.is_empty()) {
+            let example = if command.name == "restart" && name == "sense" {
+                "ouro-v2 restart --sense <name>"
+            } else {
+                command.example
+            };
             return Err(Usage {
                 thing: format!("--{name}"),
                 problem: format!("--{name} requires a value"),
-                fix: format!("pass `--{name} <value>`, e.g. `{}`", command.example),
-                valid: vec![command.example.to_string()],
+                fix: format!("pass `--{name} <value>`, e.g. `{example}`"),
+                valid: vec![example.to_string()],
             });
         }
         if !spec.values.is_empty()

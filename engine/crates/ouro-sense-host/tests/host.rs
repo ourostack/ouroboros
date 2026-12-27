@@ -2439,6 +2439,28 @@ fn a_hung_chat_answers_again_without_an_operator() {
         fn recover_silent(&self, host: &Host, sense: &str, cancel: Receiver<()>) {
             assert_eq!(sense, "chat");
             assert!(!host.is_connected(sense));
+            // This replacement becomes addressable, but its handshake reply never arrives.
+            let (client, mut incoming) = duplex();
+            let (entered, writing) = channel();
+            let (release, wait) = channel();
+            incoming.writer = Box::new(GatedWriter {
+                inner: Box::new(FailingWriter),
+                reached: entered,
+                release: Some(wait),
+            });
+            let h = host.clone();
+            let serving = std::thread::spawn(move || h.serve_connection(incoming));
+            let mut out = FrameWriter::new(client.writer);
+            out.send(&hello("chat", "tok-chat")).unwrap();
+            writing.recv_timeout(T).unwrap();
+            assert!(host.is_connected(sense));
+            assert_eq!(
+                cancel.recv_timeout(Duration::ZERO),
+                Err(RecvTimeoutError::Timeout)
+            );
+            release.send(()).unwrap();
+            serving.join().unwrap();
+            assert!(!host.is_connected(sense));
             assert_eq!(
                 cancel.recv_timeout(Duration::ZERO),
                 Err(RecvTimeoutError::Timeout)
