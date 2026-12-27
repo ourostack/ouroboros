@@ -486,6 +486,10 @@ pub struct Delivered {
     pub sense: String,
     pub conversation_id: String,
     pub message_id: Option<String>,
+    /// The words that went, without its files.
+    pub text: String,
+    /// When its sense delivered it, if the receipt says.
+    pub at_ms: Option<u64>,
 }
 
 impl Delivered {
@@ -505,7 +509,21 @@ impl Delivered {
             sense: field("sense")?,
             conversation_id: field("conversation_id")?,
             message_id: receipt["message_id"].as_str().map(str::to_string),
+            text: input["text"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            at_ms: receipt["delivered_at"].as_u64(),
         })
+    }
+
+    fn said(&self) -> ouro_sense_host::host::Said {
+        ouro_sense_host::host::Said {
+            message_id: self.message_id.clone(),
+            text: self.text.clone(),
+            at_ms: self.at_ms,
+        }
     }
 
     /// Whether this delivery went to `sense`'s conversation `conversation_id`.
@@ -539,6 +557,15 @@ fn deliveries(turn: &[Message]) -> Vec<Delivered> {
             Delivered::from_receipt(input, &serde_json::from_str(content).ok()?)
         })
         .collect()
+}
+
+/// The deliveries of a turn that ended in `outcome`: one an approval stopped in the middle of a
+/// step has that step's finished sends only in its checkpoint.
+fn delivered_by(turn: &[Message], outcome: &TurnOutcome) -> Vec<Delivered> {
+    match outcome {
+        TurnOutcome::AwaitingApproval(cp) => deliveries(&resume::with_cut_step(turn, cp)),
+        _ => deliveries(turn),
+    }
 }
 
 /// What the `send_message` calls in `turn` said in `room`. A file is only mentioned: its name may
@@ -5580,17 +5607,29 @@ impl Daemon {
 
     /// Tells friends what the person said in a sense turn's room, one event for each message.
     pub fn observe_said(&self, req: &TurnRequest, said: &[ouro_sense_host::host::Said]) {
-        self.observe(friends_living::inbound_observation(req, said));
+        let now_ms = self.clock.now_ms();
+        self.observe(friends_living::inbound_observation(req, said, now_ms));
     }
 
     /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`.
     pub fn observe_wrote(
         &self,
         req: &TurnRequest,
-        message_id: Option<&str>,
+        said: &ouro_sense_host::host::Said,
         reply_to: Option<&str>,
     ) {
-        self.observe(friends_living::wrote_observation(req, message_id, reply_to));
+        self.observe(friends_living::wrote_observation(req, said, reply_to));
+    }
+
+    /// Tells friends what a sense turn that didn't finish had `delivered` in its room, less what
+    /// it was `told` while the turn ran.
+    pub fn observe_sent(
+        &self,
+        req: &TurnRequest,
+        delivered: &[Delivered],
+        told: &friends_living::ToldSoFar,
+    ) {
+        self.observe(friends_living::sent_observation(req, delivered, told));
     }
 
     /// Has the sense host's listener tell friends what the turn answering `key` wrote in its room,
@@ -5606,7 +5645,7 @@ impl Daemon {
         let host = self.sense_host()?;
         let delivered = deliveries(turn);
         let new = friends_living::to_room(req, &delivered).skip(wrote.get());
-        let new: Vec<Option<String>> = new.map(|d| d.message_id.clone()).collect();
+        let new: Vec<_> = new.map(Delivered::said).collect();
         if new.is_empty() {
             return None;
         }
@@ -6326,7 +6365,10 @@ impl Daemon {
                 return Ok(done);
             }
             Found::Approval(checkpoint) => {
-                return Ok(self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0));
+                let steps = resume::with_cut_step(&history, &checkpoint);
+                let mut waits = self.render(key, TurnOutcome::AwaitingApproval(checkpoint), 0);
+                waits.delivered = resume::delivered(&steps, key);
+                return Ok(waits);
             }
         };
         let private_notice = req.transport.as_deref() == Some("scheduler")
@@ -6646,11 +6688,12 @@ impl Daemon {
             self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         }
         self.drain_outbound_records(&req.session);
-        let mut report = self.render(key, outcome, trim.messages_dropped);
-        looped.annotate(&mut report);
         // The loop's own history keeps every message of the turn, trimmed or not.
         let own = own - trim.messages_dropped;
-        report.delivered = deliveries(history.get(own..).unwrap_or_default());
+        let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome);
+        let mut report = self.render(key, outcome, trim.messages_dropped);
+        looped.annotate(&mut report);
+        report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
         Ok(self.finish(&cfg, report))
@@ -7184,7 +7227,11 @@ impl Daemon {
             .and_then(|host| host.mailbox_turn(&cancel).map(|key| (host, key)));
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
-            self.tell_wrote(req, key, &history[opened..], &wrote, true);
+            let steps = match &checkpoint {
+                Some(cp) => resume::with_cut_step(&history[opened..], cp),
+                None => history[opened..].to_vec(),
+            };
+            self.tell_wrote(req, key, &steps, &wrote, true);
         }
         let mut saved_step = |history: &[Message]| {
             if let Some((host, key)) = &answering {
@@ -7278,9 +7325,10 @@ impl Daemon {
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
         self.after_turn();
+        let delivered = delivered_by(history.get(opened..).unwrap_or_default(), &outcome);
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
-        report.delivered = deliveries(history.get(opened..).unwrap_or_default());
+        report.delivered = delivered;
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
         DaemonResumeOutcome {
