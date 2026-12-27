@@ -68,12 +68,18 @@ fn git(dir: &Path, args: &[&str]) {
 /// remembers what each was asked.
 struct Model {
     machine: &'static str,
-    asked: Mutex<Vec<String>>,
+    asked: Mutex<Vec<ModelCall>>,
+    trace_turns: std::sync::OnceLock<ArcStore>,
     /// The next call on any copy hangs while this is set, and takes it.
     hang: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     tool: Arc<Mutex<Option<(&'static str, Value)>>>,
     /// Its provider refuses this copy's sign-in.
     refused: AtomicBool,
+}
+
+struct ModelCall {
+    last: Option<ouro_core::Message>,
+    turn: Option<(String, u32)>,
 }
 
 impl ModelExecutor for Model {
@@ -82,8 +88,21 @@ impl ModelExecutor for Model {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let asked = request.messages.last().map(|m| format!("{:?}", m.content));
-        self.asked.lock().unwrap().push(asked.unwrap_or_default());
+        // The daemon marks the opening message. Read its attempt now, not after a possible retry.
+        let turn = self.trace_turns.get().map(|store| {
+            let key = request
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| m.id.as_deref()?.strip_prefix("turn:"))
+                .unwrap();
+            let attempt = store.turn_attempt(key).unwrap().unwrap();
+            (attempt.inbound_key, attempt.attempts)
+        });
+        self.asked.lock().unwrap().push(ModelCall {
+            last: request.messages.last().cloned(),
+            turn,
+        });
         if self.refused.load(SeqCst) {
             let why = "HTTP 401".into();
             return Err(ModelError::SignInRefused {
@@ -295,6 +314,7 @@ impl World {
         let model = Arc::new(Model {
             machine,
             asked: Mutex::default(),
+            trace_turns: Default::default(),
             hang: Arc::clone(&self.hang),
             tool: Arc::clone(&self.tool),
             refused: AtomicBool::new(false),
@@ -486,12 +506,32 @@ impl World {
 }
 
 impl Copy {
+    fn shown_in_context(&self, what: &str) -> usize {
+        let calls = self.model.asked.lock().unwrap();
+        calls
+            .iter()
+            .filter_map(|call| call.last.as_ref())
+            .filter_map(ouro_mind::prompt::turn_context_of)
+            .filter(|context| context.contains(what))
+            .count()
+    }
+
     fn asked(&self, what: &str) -> usize {
         let asked = self.model.asked.lock().unwrap();
-        // A later prompt may quote the reply, which repeats the question.
+        // The harness's turn context can quote an earlier answer, including its reply header.
         let reply = format!("synthetic reply: {what}");
-        let asks = asked.iter().map(|a| a.replace(&reply, ""));
-        asks.filter(|a| a.contains(what)).count()
+        asked
+            .iter()
+            .filter_map(|call| call.last.as_ref())
+            .filter(|m| {
+                let skip = usize::from(ouro_mind::prompt::turn_context_of(m).is_some());
+                m.content.iter().skip(skip).any(|block| {
+                    matches!(block, ouro_core::ContentBlock::Text { text, .. }
+                        if !text.starts_with(ouro_mind::now::NEWS_PREFIX)
+                            && text.replace(&reply, "").contains(what))
+                })
+            })
+            .count()
     }
 
     /// A reminder made on this copy.
@@ -2434,7 +2474,7 @@ fn teams_emoji_are_native_only_on_the_wire() {
     let chat = reach.teams();
     assert_eq!(chat.len(), 1);
     assert!(chat[0].text.contains("alt=\"🙂\""), "{chat:?}");
-    assert_eq!(a.asked("@name"), 1);
+    assert_eq!(a.shown_in_context("@name"), 1);
 
     let session = "teams:a:1-chat-emoji";
     let history = a.daemon.read_conversation(session).unwrap();
@@ -2451,7 +2491,7 @@ fn teams_emoji_are_native_only_on_the_wire() {
         req.trust = ouro_core::Trust::Family;
         a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
         let seen = a.model.asked.lock().unwrap();
-        let result = seen.last().unwrap();
+        let result = format!("{:?}", seen.last().unwrap().last.as_ref().unwrap().content);
         assert!(
             result.contains(answer) && !result.contains("<img"),
             "{name}: {result}"
@@ -4643,7 +4683,8 @@ fn the_board_counts_a_watch_on_the_other_machine_and_names_one_that_names_no_car
         let model = Arc::clone(&second.model);
         second.daemon.run_turn_arc(&req, model).unwrap();
         // As `Debug` writes it.
-        let asked = second.model.asked.lock().unwrap().pop().unwrap();
+        let call = second.model.asked.lock().unwrap().pop().unwrap();
+        let asked = format!("{:?}", call.last.unwrap().content);
         asked.replace("\\\"", "\"")
     };
     let seen = board();
@@ -5265,6 +5306,14 @@ mod only_one_has {
     #[test]
     fn a_text_only_the_other_machine_has_is_answered_once_and_starts_nothing_when_it_comes() {
         let w = World::new();
+        // Make the hourly prompt quote the threaded answer on the copy that sent it.
+        for machine in ["mini", "studio"] {
+            std::fs::write(
+                w.root(machine).join("habits/pulse.md"),
+                "---\ntitle: Pulse\ninterval: 1h\nmachine: mini\nstatus: active\n---\nTake the pulse.\n",
+            )
+            .unwrap();
+        }
         let folder = w.home("studio").join(".ouro-cli/imsg");
         std::fs::create_dir_all(&folder).unwrap();
         let imsg = std::os::unix::net::UnixListener::bind(folder.join("imsg.sock")).unwrap();
@@ -5296,6 +5345,9 @@ mod only_one_has {
             }
         });
         let (mut home, other) = (w.start("mini"), w.start("studio"));
+        for copy in [&home, &other] {
+            copy.model.trace_turns.get_or_init(|| copy.store.clone());
+        }
         let sent = Arc::<Mutex<Vec<String>>>::default();
         reached_as(&w, &mut home, Arc::new(Answering(Arc::clone(&sent))));
         // What their Messages bring there by itself, in the person's own chat.
@@ -5349,7 +5401,8 @@ mod only_one_has {
             );
         }
         assert!(home.host.wait_idle(Duration::from_secs(30)));
-        assert!(turn_for(&home, "bb:msg:stuck").is_some());
+        let stuck_key = "imessage:imessage:bb:msg:stuck";
+        assert_eq!(turn_for(&home, "bb:msg:stuck").as_deref(), Some(stuck_key));
         // Nothing of it stays on the way.
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while !left_of_calls(&w).is_empty() {
@@ -5358,11 +5411,43 @@ mod only_one_has {
             std::thread::sleep(Duration::from_millis(100));
         }
 
+        let answered_once = |when: &str| {
+            let answers = sent.lock().unwrap().clone();
+            let stuck = answers
+                .iter()
+                .filter(|a| a.contains("question stuck"))
+                .count();
+            let mut requests = Vec::new();
+            for copy in up {
+                for call in copy.model.asked.lock().unwrap().iter() {
+                    let (key, attempt) = call.turn.as_ref().unwrap();
+                    if key == stuck_key {
+                        requests.push((copy.machine, *attempt, call.last.as_ref().unwrap().role));
+                    }
+                }
+            }
+            assert_eq!(
+                (answers.len(), stuck, other.sent()),
+                (2, 1, 0),
+                "{when}: {answers:?}; {stuck_key} requests: {requests:?}"
+            );
+            assert_eq!(
+                requests,
+                [("mini", 1, ouro_core::Role::User)],
+                "{when}: {stuck_key}; answers: {answers:?}"
+            );
+            let turn = home.store.turn_attempt(stuck_key).unwrap().unwrap();
+            assert_eq!(turn.attempts, 1, "{when}: {stuck_key}");
+            assert_eq!(home.asked("question stuck"), 1, "{when}");
+        };
+        answered_once("after handover");
+
         // An hour later it comes by itself.
         w.pass(60 * MINUTE, &up);
         assert!(comes("stuck").duplicate);
-        assert_eq!(home.asked("question stuck"), 1);
+        answered_once("after late arrival");
         assert_eq!(home.asked("question here"), 1);
+        assert!(home.shown_in_context("question stuck") > 0);
         // The photo waits for its own way: as its words alone, it would be lost.
         assert!(!comes("photo").duplicate);
         answered(3);
