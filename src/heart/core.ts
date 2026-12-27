@@ -1072,12 +1072,13 @@ function toolResultIndicatesFailure(content: string): boolean {
     || normalized.startsWith("commerce authority required:")
     || normalized.startsWith("blocked:")
     || normalized.startsWith("rejected:")
-    || normalized.startsWith("not run:")
 }
 
-/** A refusal saved in history has to read as one: any other wording would count as success and clear a failed change. */
-function savedRefusal(text: string): string {
-  return toolResultIndicatesFailure(text) ? text : `rejected: ${text}`
+const NEVER_RAN = "not run:"
+
+/** A held call's answer in history. Nothing was tried, so it neither settles an earlier failed change nor leaves a new one owed. */
+function neverRan(text: string): string {
+  return `${NEVER_RAN} ${text.replace(/^rejected: /, "")}`
 }
 
 function requiredToolResultSucceeded(name: string, content: string, args: Record<string, string>, validate?: (name: string, result: string, args: Record<string, string>) => boolean): boolean {
@@ -1092,7 +1093,7 @@ type ToolRefusal = {
 
 const UNPROVEN_DEPENDENCY: ToolRefusal = {
   reason: "dependency_rejected",
-  text: "rejected: another call was refused and this call may depend on it. Check the prerequisite before retrying this call separately.",
+  text: "another call was refused and this call may depend on it. Check the prerequisite before retrying this call separately.",
 }
 
 // A batch has no dependency graph. After the turn's explicit prerequisite checks, only
@@ -1149,7 +1150,7 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     if (message?.role !== "tool") continue
     const content = messageContentText(message.content)
     const effect = effectsByCallId.get(message.tool_call_id)
-    if (!effect) continue
+    if (!effect || content.startsWith(NEVER_RAN)) continue
     if (toolResultIndicatesFailure(content)) {
       if (index < current.index) failedEffects.set(effect.fingerprint, effect)
     } else {
@@ -2224,7 +2225,7 @@ async function runCountedTurn(
     if (settles || new Set(calls.map((call) => call.id)).size < calls.length) rejectToolBatch(assistant, reasons)
     // Text written beside the call was held back with it, so only the call is kept.
     else {
-      pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons.map(savedRefusal)))
+      pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons))
       // A provider that keeps its own copy of the turn has the call but not its answer, and would refuse the next request.
       providerRuntime.resetTurnState(messages)
     }
@@ -3002,9 +3003,9 @@ async function runCountedTurn(
               invoked: false, sideEffect: false,
             })
           }
-          return text
+          return reason === "dependency_rejected" || reason === "inadmissible" ? neverRan(text) : text
         }
-        const refusalTexts = (fallback: string) => result.toolCalls.map((call) => reportRefusal(call) ?? fallback)
+        const refusalTexts = (fallback: string) => result.toolCalls.map((call) => reportRefusal(call) ?? (refusals.size ? neverRan(fallback) : fallback))
         // Duplicate ids cannot be paired with results, even if a third call has a unique id.
         if (new Set(result.toolCalls.map((call) => call.id)).size < result.toolCalls.length) {
           streamCallbackBuffer?.discard()
@@ -3423,7 +3424,7 @@ async function runCountedTurn(
           const args = validatedCallArguments.get(entry.call)!
           const fingerprint = effectFingerprint(entry.call.name, entry.call.arguments, toolSelection)
           if (forcingHistoricalEffect && fingerprint && !unresolvedHistoricalEffects.some((effect) => effect.fingerprint === fingerprint)) {
-            refusals.set(entry.call, { reason: "inadmissible", text: "rejected: this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
+            refusals.set(entry.call, { reason: "inadmissible", text: "this turn is retrying an unresolved historical effect, and these mutation arguments do not match it. Read current state or retry the exact failed effect." })
           } else if (entry.call.name === "send_message" && args.friendId === "self" && !isPrivateRuntimeChannel && looksLikePrivateReturnRequest(latestUserMessageText(messages))) {
             refusals.set(entry.call, { reason: "inadmissible", text: "private-return requests must use ponder, not send_message(friendId=self). Create a typed ponder packet with the marker/source request preserved, then only acknowledge that the private pass is queued." })
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
@@ -3446,7 +3447,7 @@ async function runCountedTurn(
           const reason = keepInTouchHold.kind === "ack"
             ? FLOW_TOOL_REFUSALS.speakFirstAck(Math.round(keepInTouchHold.quietMs / 1000))
             : FLOW_TOOL_REFUSALS.speakFirstUpdate(Math.round(keepInTouchHold.quietMs / 60_000))
-          rejectRefused(msg, refusalTexts(reason))
+          rejectRefused(msg, refusalTexts(refusals.size ? reason.replace("make these calls again", "make the calls that weren't refused again") : reason))
           continue
         }
         const approvalCalls = await Promise.all(validCalls.map(async (entry) => {
@@ -3550,7 +3551,7 @@ async function runCountedTurn(
           if (refusedAtDispatch) holdUnlessIndependent(tc)
           const refusal = reportRefusal(tc)
           if (refusal !== undefined) {
-            const content = withBudgetNote(savedRefusal(refusal), isLastCall(tc), candidateToolNames)
+            const content = withBudgetNote(refusal, isLastCall(tc), candidateToolNames)
             pushGenerated({ role: "tool", tool_call_id: tc.id, content })
             providerRuntime.appendToolOutput(tc.id, content)
             callbacks.onToolResult?.(messages)

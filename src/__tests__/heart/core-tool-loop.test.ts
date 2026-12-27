@@ -3368,12 +3368,65 @@ describe("runAgent tool loop guard", () => {
         requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: (name) => name === "write_file" ? "No draft was approved." : undefined },
       })
       expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search"])
-      expectRefusalKept(messages, "refused", "rejected: No draft was approved.")
+      expectRefusalKept(messages, "refused", "not run: No draft was approved.")
 
       messages.push(request)
       const second = runtimeFor([response("All done."), response("", [call("write_file", "retry", args)]), response("Written.")], messages)
       await runAgent(messages, makeCallbacks(), undefined, undefined, { providerRuntimeOverride: second.runtime, execTool, tools })
       expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search", "write_file"])
+    })
+
+    it("doesn't force a change on a repeated request when its only attempt was held", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const request = { role: "user", content: "Write the note once the draft is approved." } as const
+      const messages: ChatCompletionMessageParam[] = [request]
+      const execTool = vi.fn(async () => "ok")
+      const options = {
+        execTool, tools: [writeTool, resolveToolDefinition("web_search")!.tool],
+        requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: (_name: string, args: Record<string, string>) => args.path === "note.txt" ? "No draft was approved." : undefined },
+      }
+      // One change waits for its draft, and one is held only because it stood beside that refusal.
+      const first = runtimeFor([
+        response("", [
+          call("web_search", "lookup", { query: "fictional draft" }),
+          call("write_file", "refused", { path: "note.txt", content: "draft" }),
+        ]),
+        response("", [
+          { name: "web_search", id: "malformed", arguments: "{" },
+          call("web_search", "again", { query: "another fictional draft" }),
+          call("write_file", "beside", { path: "other.txt", content: "draft" }),
+        ]),
+        response("The draft isn't approved yet."),
+      ], messages)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { ...options, providerRuntimeOverride: first.runtime })
+      expectRefusalKept(messages, "refused", "not run: No draft was approved.")
+      expectRefusalKept(messages, "beside", "not run: ")
+
+      messages.push(request)
+      const second = runtimeFor([response("Still waiting for the draft.")], messages)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { ...options, providerRuntimeOverride: second.runtime })
+      expect(second.views).toHaveLength(1)
+      expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search", "web_search"])
+    })
+
+    it("keeps a call that isn't on the menu in history when an approval stops the rest of its batch", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Check and act." }]
+      const { runtime } = runtimeFor([
+        response("", [call("not_advertised", "unknown", {}), call("house_restart", "protected", {})]),
+        response("No action taken."),
+      ], messages)
+      const execTool = vi.fn()
+      const propose = vi.fn()
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        tools: [resolveToolDefinition("house_restart")!.tool], providerRuntimeOverride: runtime, execTool, approvalCoordinator: { propose },
+      })
+      expect(execTool).not.toHaveBeenCalled()
+      expect(propose).not.toHaveBeenCalled()
+      expectRefusalKept(messages, "unknown", "was not advertised")
+      expectRefusalKept(messages, "protected", "not run: approval-eligible tool must be the sole call")
     })
 
     it("still owes a failed change whose retry was held for a newer message", async () => {
@@ -3484,7 +3537,7 @@ describe("runAgent tool loop guard", () => {
       expect(views).toHaveLength(4)
       expect(views[3]?.slice(-2)).toEqual([
         { role: "tool", tool_call_id: "lookup", content: "found the show" },
-        { role: "tool", tool_call_id: "report", content: "rejected: No report was created. Send this call on its own when you retry it." },
+        { role: "tool", tool_call_id: "report", content: "not run: No report was created. Send this call on its own when you retry it." },
       ])
       expect(execTool).toHaveBeenCalledExactlyOnceWith("web_search", { query: "fictional show" }, undefined)
       expect(vi.mocked(callbacks.onToolEnd).mock.calls.slice(-2).map(([name, , success]) => [name, success])).toEqual([
@@ -3564,7 +3617,7 @@ describe("runAgent tool loop guard", () => {
       expect(propose).not.toHaveBeenCalled()
       expect(views[1]?.slice(-2)).toEqual([
         { role: "tool", tool_call_id: "status", content: expect.stringContaining("must be the sole call") },
-        { role: "tool", tool_call_id: "protected", content: "Missing evidence. Send this call on its own when you retry it." },
+        { role: "tool", tool_call_id: "protected", content: "not run: Missing evidence. Send this call on its own when you retry it." },
       ])
     })
 

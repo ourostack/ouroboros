@@ -1200,18 +1200,17 @@ describe("ponder packets in runAgent", () => {
       },
     )
 
-    expect(execTool).not.toHaveBeenCalled()
+    // The read beside it runs; the refused send never does, and its answer stays with the call.
+    expect(execTool.mock.calls.map(([name]) => name)).toEqual(["read_file"])
     expect(callbacks.onToolEnd).toHaveBeenCalledWith("send_message", expect.any(String), false)
-    expect(callerViews[1].filter((message) => message.role !== "system")).toEqual([{ role: "user", content: request }])
+    expect(callerViews[1].filter((message) => message.role === "tool")).toEqual([
+      { role: "tool", tool_call_id: "companion_before_private_rejection", content: "queued" },
+      { role: "tool", tool_call_id: "private_self_rejected", content: expect.stringContaining("not run: private-return requests must use ponder") },
+    ])
     expect(messages.filter((message) => message.role === "user")).toEqual([{ role: "user", content: request }])
-    expect(JSON.stringify([messages, captured.mock.calls])).not.toMatch(/private_self_rejected|companion_before_private_rejection|private-return requests must use ponder/)
-    expect(persisted).not.toHaveBeenCalled()
-    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("private_self_rejected")
+    expect(JSON.stringify(captured.mock.calls)).toContain("private-return requests must use ponder")
+    expect(persisted).toHaveBeenCalledTimes(2)
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("private-return requests must use ponder")
-    mockCreate.mockReturnValueOnce(makeStream(settleChunks("next answer")))
-    messages.push({ role: "user", content: "next request" })
-    await runAgent(messages, makeCallbacks(), "mcp")
-    expect(JSON.stringify(mockCreate.mock.calls[2][0].messages)).not.toMatch(/private_self_rejected|companion_before_private_rejection|private-return requests must use ponder/)
   })
 
   it("normalizes legacy thought into a reflection packet without ending the turn", async () => {
