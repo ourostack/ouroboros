@@ -66,7 +66,11 @@ import type { LettersCommand, LettersWriter } from "../letters/writer"
 import { FrontendSessionService, lazyFrontendAuthority } from "../frontend-session-service"
 import { frontendSocketPathForDaemon, startFrontendSocketServer, type FrontendSocketServer } from "../frontend-socket"
 import { FrontendJournalStore } from "../frontend-journal"
-import { cadenceRetrySuffix, evaluateCadenceDue } from "./cadence"
+import { cadenceDueSinceMs, cadenceRetrySuffix, evaluateCadenceDue } from "./cadence"
+import { PrivateRuntimeDispatchTimeoutError } from "./process-manager"
+
+/** The habit wakes that come from a clock rather than from someone asking. */
+const TIMER_HABIT_SOURCES: readonly string[] = ["habit-overdue", "habit-cron", "habit-launchd"]
 
 const PIDFILE_PATH = path.join(os.homedir(), ".ouro-cli", "daemon.pids")
 
@@ -977,6 +981,8 @@ export class OuroDaemon {
   private readonly schedulerFireVerifier?: OuroDaemonOptions["schedulerFireVerifier"]
   private readonly schedulerFireConsumer?: OuroDaemonOptions["schedulerFireConsumer"]
   private readonly orphanStartupDrain: (socketPath: string) => Promise<void>
+  /** The habit runs this daemon started, by receipt. `slowWorker` is the start time of a worker that was slow to answer and may still be at it. */
+  private readonly habitRuns = new Map<string, { habit: string; startedMs: number; state: "going" | "ended"; slowWorker?: string }>()
   private readonly socketAnswering: (socketPath: string) => Promise<boolean>
   private readonly externalEventSourceReadiness: (agent: string, source: string) => Promise<void>
   private readonly hasLocalAgentBundle: (agent: string) => boolean
@@ -2036,6 +2042,71 @@ export class OuroDaemon {
     }
   }
 
+  /**
+   * A habit's wake. A timer's wake waits while a run of the habit is going, so one that ends well is not followed by
+   * another. A stop or a crash can cut a run off after its occurrence is spent and before it is recorded as done, so the
+   * next timer wake is refused as its duplicate. If that run is gone and no other was tried, it runs again once.
+   */
+  private async handleHabitWake(command: Extract<DaemonCommand, { kind: "private.wake" }>, habit: HabitFile): Promise<DaemonResponse> {
+    if (TIMER_HABIT_SOURCES.includes(String(command.triggerSource)) && this.habitIsRunning(command.agent, habit)) {
+      return this.skippedHabitDispatchResponse({ agent: command.agent, habitName: habit.name, skipReason: "an earlier run of it is still going" })
+    }
+    const response = await this.startHabitRun(command, habit)
+    const refused = (response.data as { decision?: PrivateTurnDecision } | undefined)?.decision
+    if (!refused?.duplicateOf || !this.onlyRunWasLost(command.agent, habit, refused.duplicateOf)) return response
+    emitNervesEvent({
+      level: "warn",
+      component: "daemon",
+      event: "daemon.habit_lost_run_again",
+      message: "a habit run was cut off before it finished; running it again once",
+      meta: { agent: command.agent, habitName: habit.name, lostReceiptId: refused.duplicateOf },
+    })
+    return this.startHabitRun({ ...command, idempotencyKey: `${refused.idempotencyKey}:again` }, habit)
+  }
+
+  private async startHabitRun(command: Extract<DaemonCommand, { kind: "private.wake" }>, habit: HabitFile): Promise<DaemonResponse> {
+    const run = { habit: `${command.agent}:${habit.name}`, startedMs: Date.now(), state: "going" as const }
+    let receiptId = ""
+    try {
+      const response = await this.handlePrivateRuntimeWake(command, (decision) => {
+        receiptId = decision.receiptId
+        this.habitRuns.set(receiptId, run)
+      })
+      if (receiptId) this.habitRuns.set(receiptId, { ...run, state: "ended" })
+      return response
+    } catch (error) {
+      if (error instanceof PrivateRuntimeDispatchTimeoutError) this.habitRuns.set(receiptId, { ...run, slowWorker: this.habitWorkerStart(command.agent) })
+      else this.habitRuns.delete(receiptId)
+      throw error
+    }
+  }
+
+  private habitWorkerStart(agent: string): string {
+    const worker = this.processManager.listAgentSnapshots().find((snapshot) => snapshot.name === agent && snapshot.channel === "private-runtime")
+    return worker?.status === "running" ? String(worker.startedAt) : "gone"
+  }
+
+  private habitIsRunning(agent: string, habit: HabitFile): boolean {
+    return [...this.habitRuns.values()].some((run) => run.habit === `${agent}:${habit.name}`
+      && run.state === "going"
+      && (run.slowWorker === undefined || run.slowWorker === this.habitWorkerStart(agent))
+      && !(habit.lastRun !== null && Date.parse(habit.lastRun) >= run.startedMs))
+  }
+
+  /** Whether the habit is still due, the run behind `receiptId` is gone (none is going), and no other timer run was tried since it fell due. */
+  private onlyRunWasLost(agent: string, habit: HabitFile, receiptId: string): boolean {
+    if (this.habitRuns.get(receiptId)?.state === "ended") return false
+    const nowMs = Date.now()
+    if (!evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs)?.due) return false
+    const sinceMs = cadenceDueSinceMs(habit.cadence, habit.lastRun, nowMs)
+    const ledgerPath = privateTurnLedgerPath(agent, { bundlesRoot: this.bundlesRoot, ...this.privateRuntimePolicyDeps })
+    const tried = readPrivateTurnLedger(ledgerPath).filter((row) => row.executable
+      && TIMER_HABIT_SOURCES.includes(row.triggerSource)
+      && row.originRefs.some((ref) => ref.kind === "habit" && ref.id === habit.name)
+      && Date.parse(row.decidedAt) >= sinceMs)
+    return tried.length === 1
+  }
+
   private async runNativeRsvpHabit(
     command: Pick<Extract<DaemonCommand, { kind: "habit.poke" | "habit.probe" }>, "agent" | "habitName">,
     trigger: HabitRunTrigger,
@@ -2919,7 +2990,7 @@ export class OuroDaemon {
           trigger: scheduledHabit.trigger,
           resolution,
         })
-        return this.handlePrivateRuntimeWake(command)
+        return this.handleHabitWake(command, resolution.habit)
       }
       case "chat.connect":
         await this.processManager.startAgent(command.agent)
@@ -3057,13 +3128,13 @@ export class OuroDaemon {
         if (isRsvpHabitName(command.habitName)) {
           return this.runNativeRsvpHabit(command, trigger, resolution.occurrenceId)
         }
-        return this.handlePrivateRuntimeWake(buildHabitPrivateWakeCommand({
+        return this.handleHabitWake(buildHabitPrivateWakeCommand({
           agent: command.agent,
           habitName: command.habitName,
           trigger,
           sourceRef: { kind: "daemon-command", id: "habit.poke" },
           occurrenceId: resolution.occurrenceId,
-        }))
+        }), resolution.habit)
       }
       case "habit.probe": {
         if (!isValidHabitProbeCommand(command)) {

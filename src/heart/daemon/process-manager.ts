@@ -190,6 +190,9 @@ export const RESPAWN_GUARD_WINDOW_MS = 10 * 60_000
 const MAX_PENDING_IPC_MESSAGES = 20
 export const PRIVATE_RUNTIME_DISPATCH_ACK_TIMEOUT_MS = 8 * 60_000
 
+/** The worker hasn't answered in time and may still be at work. Any other dispatch error means the turn is over. */
+export class PrivateRuntimeDispatchTimeoutError extends Error {}
+
 export class DaemonProcessManager {
   private readonly agents = new Map<string, AgentRuntimeState>()
   /** `stopAll()` is terminal for a manager instance. Once set, it fences
@@ -1042,7 +1045,7 @@ export class DaemonProcessManager {
         if (pending.child && state.process === pending.child) {
           try { pending.child.send?.({ type: "ouro.privateRuntimeDispatchCancel", dispatchId }) } catch { /* cancellation is best effort */ }
         }
-        reject(new Error(`Private-runtime dispatch timed out after ${timeoutMs}ms.`))
+        reject(new PrivateRuntimeDispatchTimeoutError(`Private-runtime dispatch timed out after ${timeoutMs}ms.`))
       }, timeoutMs)
       const child = state.process?.connected === false ? null : state.process
       state.pendingDispatches.set(dispatchId, { child, timer, resolve, reject })
