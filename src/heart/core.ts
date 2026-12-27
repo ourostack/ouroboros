@@ -1072,6 +1072,12 @@ function toolResultIndicatesFailure(content: string): boolean {
     || normalized.startsWith("commerce authority required:")
     || normalized.startsWith("blocked:")
     || normalized.startsWith("rejected:")
+    || normalized.startsWith("not run:")
+}
+
+/** A refusal saved in history has to read as one: any other wording would count as success and clear a failed change. */
+function savedRefusal(text: string): string {
+  return toolResultIndicatesFailure(text) ? text : `rejected: ${text}`
 }
 
 function requiredToolResultSucceeded(name: string, content: string, args: Record<string, string>, validate?: (name: string, result: string, args: Record<string, string>) => boolean): boolean {
@@ -2218,7 +2224,7 @@ async function runCountedTurn(
     if (settles || new Set(calls.map((call) => call.id)).size < calls.length) rejectToolBatch(assistant, reasons)
     // Text written beside the call was held back with it, so only the call is kept.
     else {
-      pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons))
+      pushGenerated({ ...assistant, content: null }, ...refusalResults(assistant, reasons.map(savedRefusal)))
       // A provider that keeps its own copy of the turn has the call but not its answer, and would refuse the next request.
       providerRuntime.resetTurnState(messages)
     }
@@ -3046,7 +3052,7 @@ async function runCountedTurn(
         if (soleViolation) {
           streamCallbackBuffer?.discard()
           const reason = SOLE_CALL_REJECTION[soleViolation.name] ?? `rejected: ${soleViolation.name} must be the only tool call.`
-          rejectToolBatch(msg, refusalTexts(reason))
+          rejectRefused(msg, refusalTexts(reason))
           continue
         }
         const soleTerminalCall = result.toolCalls.length === 1
@@ -3392,16 +3398,6 @@ async function runCountedTurn(
             startedAt: turnStartedAt,
           })
         }
-        const keepInTouchHold = keepInTouch?.hold(result.toolCalls.filter((call) => !refusals.has(call)).map((call) => call.name)) ?? null
-        if (keepInTouchHold) {
-          // The person has waited long enough: nothing runs until the agent tells them something in its own words.
-          streamCallbackBuffer?.discard()
-          const reason = keepInTouchHold.kind === "ack"
-            ? FLOW_TOOL_REFUSALS.speakFirstAck(Math.round(keepInTouchHold.quietMs / 1000))
-            : FLOW_TOOL_REFUSALS.speakFirstUpdate(Math.round(keepInTouchHold.quietMs / 60_000))
-          rejectToolBatch(msg, refusalTexts(reason))
-          continue
-        }
         for (const entry of validCalls) {
           if (refusals.has(entry.call)) continue
           const args = validatedCallArguments.get(entry.call)!
@@ -3418,7 +3414,9 @@ async function runCountedTurn(
             continue
           }
           if (result.toolCalls.length === 1) requiredDispatchRejectionCounts.set(rejectionKey, priorRejections + 1)
-          refusals.set(entry.call, { reason: "dependency_rejected", text: rejection })
+          // The allowance above counts only a call sent alone, so a refusal in a batch says how to get there.
+          const text = result.toolCalls.length === 1 ? rejection : `${rejection} Send this call on its own when you retry it.`
+          refusals.set(entry.call, { reason: "dependency_rejected", text })
         }
         for (const entry of validCalls) {
           if (refusals.has(entry.call)) continue
@@ -3437,6 +3435,20 @@ async function runCountedTurn(
           }
         }
         if (stopRefusedBatch()) continue
+        const runsBesideRefusal = (call: ToolCallBoundaryCall): boolean =>
+          !refusals.has(call) && independentRead(call.name, validatedCallArguments.get(call)!, toolSelection)
+        // Judge the calls that will run. Beside a refusal that is only the independent reads: a speak sent with them is held too.
+        const runnableCalls = refusals.size ? validCalls.map((entry) => entry.call).filter(runsBesideRefusal) : result.toolCalls
+        const keepInTouchHold = keepInTouch?.hold(runnableCalls.map((call) => call.name)) ?? null
+        if (keepInTouchHold) {
+          // The person has waited long enough: nothing runs until the agent tells them something in its own words.
+          streamCallbackBuffer?.discard()
+          const reason = keepInTouchHold.kind === "ack"
+            ? FLOW_TOOL_REFUSALS.speakFirstAck(Math.round(keepInTouchHold.quietMs / 1000))
+            : FLOW_TOOL_REFUSALS.speakFirstUpdate(Math.round(keepInTouchHold.quietMs / 60_000))
+          rejectRefused(msg, refusalTexts(reason))
+          continue
+        }
         const approvalCalls = await Promise.all(validCalls.map(async (entry) => {
           // A protected call still cannot share a step. Never look up a standing grant for a refused batch.
           const classification = refusals.size
@@ -3450,7 +3462,7 @@ async function runCountedTurn(
         const protectedCall = approvalCalls.find((entry) => entry.policy.kind === "required")
         if (protectedCall && result.toolCalls.length !== 1) {
           streamCallbackBuffer?.discard()
-          rejectToolBatch(msg, refusalTexts("rejected: approval-eligible tool must be the sole call; no call in this batch was executed."))
+          rejectRefused(msg, refusalTexts("rejected: approval-eligible tool must be the sole call; no call in this batch was executed."))
           emitNervesEvent({
             level: "warn",
             component: "engine",
@@ -3517,9 +3529,7 @@ async function runCountedTurn(
         }
 
         const holdUnlessIndependent = (call: ToolCallBoundaryCall) => {
-          if (!refusals.has(call) && !independentRead(call.name, validatedCallArguments.get(call)!, toolSelection)) {
-            refusals.set(call, UNPROVEN_DEPENDENCY)
-          }
+          if (!refusals.has(call) && !runsBesideRefusal(call)) refusals.set(call, UNPROVEN_DEPENDENCY)
         }
         if (refusals.size) {
           for (const { call } of validCalls) holdUnlessIndependent(call)
@@ -3540,7 +3550,7 @@ async function runCountedTurn(
           if (refusedAtDispatch) holdUnlessIndependent(tc)
           const refusal = reportRefusal(tc)
           if (refusal !== undefined) {
-            const content = withBudgetNote(refusal, isLastCall(tc), candidateToolNames)
+            const content = withBudgetNote(savedRefusal(refusal), isLastCall(tc), candidateToolNames)
             pushGenerated({ role: "tool", tool_call_id: tc.id, content })
             providerRuntime.appendToolOutput(tc.id, content)
             callbacks.onToolResult?.(messages)

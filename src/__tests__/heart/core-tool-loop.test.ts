@@ -3344,6 +3344,71 @@ describe("runAgent tool loop guard", () => {
       expect(messages.filter((message) => message.role === "user")).toEqual(before.filter((message) => message.role === "user"))
     })
 
+    const writeTool = { type: "function", function: { name: "write_file", description: "write", parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } } } as const
+
+    it("still owes a failed change after a later step refused it beside a search that ran", async () => {
+      const { resolveToolDefinition } = await import("../../repertoire/tools")
+      const { runAgent } = await import("../../heart/core")
+      const args = { path: "note.txt", content: "approved" }
+      const tools = [writeTool, resolveToolDefinition("web_search")!.tool]
+      const request = { role: "user", content: "Write the note." } as const
+      const messages: ChatCompletionMessageParam[] = [
+        request,
+        { role: "assistant", content: null, tool_calls: [{ type: "function", id: "failed", function: { name: "write_file", arguments: JSON.stringify(args) } }] },
+        { role: "tool", tool_call_id: "failed", content: "error: write failed" },
+        { role: "user", content: "Look up the title too." },
+      ]
+      const execTool = vi.fn(async () => "ok")
+      const first = runtimeFor([
+        response("", [call("web_search", "lookup", { query: "fictional title" }), call("write_file", "refused", args)]),
+        response("The note still isn't written."),
+      ], messages)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, {
+        providerRuntimeOverride: first.runtime, execTool, tools,
+        requiredToolCalls: { names: [], retryMessage: "unused", validateToolCallBeforeDispatch: (name) => name === "write_file" ? "No draft was approved." : undefined },
+      })
+      expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search"])
+      expectRefusalKept(messages, "refused", "rejected: No draft was approved.")
+
+      messages.push(request)
+      const second = runtimeFor([response("All done."), response("", [call("write_file", "retry", args)]), response("Written.")], messages)
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { providerRuntimeOverride: second.runtime, execTool, tools })
+      expect(execTool.mock.calls.map(([name]: unknown[]) => name)).toEqual(["web_search", "write_file"])
+    })
+
+    it("still owes a failed change whose retry was held for a newer message", async () => {
+      const { FLOW_TOOL_REFUSALS } = await import("../../repertoire/tools-flow")
+      const { runAgent } = await import("../../heart/core")
+      const args = { path: "note.txt", content: "approved" }
+      const attempt = (id: string, content: string): ChatCompletionMessageParam[] => [
+        { role: "assistant", content: null, tool_calls: [{ type: "function", id, function: { name: "write_file", arguments: JSON.stringify(args) } }] },
+        { role: "tool", tool_call_id: id, content },
+      ]
+      const request = { role: "user", content: "Write the note." } as const
+      const messages: ChatCompletionMessageParam[] = [
+        request, ...attempt("failed", "error: write failed"), ...attempt("held", FLOW_TOOL_REFUSALS.newerMessageFirst), request,
+      ]
+      const { runtime } = runtimeFor([response("All done."), response("", [call("write_file", "retry", args)]), response("Written.")], messages)
+      const execTool = vi.fn(async () => "written")
+      await runAgent(messages, makeCallbacks(), undefined, undefined, { providerRuntimeOverride: runtime, execTool, tools: [writeTool] })
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("write_file", args, undefined)
+    })
+
+    it("keeps a malformed call in history when the batch also breaks the only-call rule", async () => {
+      const { runAgent } = await import("../../heart/core")
+      const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "test batch" }]
+      const { runtime } = runtimeFor([
+        response("", [{ name: "probe", id: "malformed", arguments: "{" }, call("observe", "beside", {})]),
+        response("", [call("observe", "accepted", {})]),
+      ], messages)
+      const execTool = vi.fn(async () => "receipt")
+      const result = await runAgent(messages, makeCallbacks(), undefined, undefined, { tools: [probeTool], execTool, providerRuntimeOverride: runtime })
+      expect(result.outcome).toBe("observed")
+      expect(execTool).not.toHaveBeenCalled()
+      expectRefusalKept(messages, "malformed", "malformed JSON")
+      expectRefusalKept(messages, "beside", "observe must be the only tool call")
+    })
+
     it("uses source rather than the correction-text blacklist for the latest real human request", async () => {
       const realCorrectionText = "no tool was called this turn. you must end every turn by calling settle with your answer (or ponder/observe). emit the tool call now."
       const messages: ChatCompletionMessageParam[] = [
@@ -3419,7 +3484,7 @@ describe("runAgent tool loop guard", () => {
       expect(views).toHaveLength(4)
       expect(views[3]?.slice(-2)).toEqual([
         { role: "tool", tool_call_id: "lookup", content: "found the show" },
-        { role: "tool", tool_call_id: "report", content: "No report was created." },
+        { role: "tool", tool_call_id: "report", content: "rejected: No report was created. Send this call on its own when you retry it." },
       ])
       expect(execTool).toHaveBeenCalledExactlyOnceWith("web_search", { query: "fictional show" }, undefined)
       expect(vi.mocked(callbacks.onToolEnd).mock.calls.slice(-2).map(([name, , success]) => [name, success])).toEqual([
@@ -3499,7 +3564,7 @@ describe("runAgent tool loop guard", () => {
       expect(propose).not.toHaveBeenCalled()
       expect(views[1]?.slice(-2)).toEqual([
         { role: "tool", tool_call_id: "status", content: expect.stringContaining("must be the sole call") },
-        { role: "tool", tool_call_id: "protected", content: "Missing evidence." },
+        { role: "tool", tool_call_id: "protected", content: "Missing evidence. Send this call on its own when you retry it." },
       ])
     })
 
