@@ -13,9 +13,10 @@ use crate::heart::obligations::{
     ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title, unkept,
 };
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
-    Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
+    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_DIARY, KIND_FRIENDS, KIND_NOTES,
+    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit,
+    MemorySearchOptions, Moment, MomentKind, Record, Span, day_from_ms, format_iso8601_utc,
+    parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
@@ -217,9 +218,10 @@ impl MemoryTools {
         }
     }
 
+    /// `payload` about a promise, which can quote what another session said.
     fn redacted_json(&self, payload: &Value) -> String {
         let scrubbed = self.redactor.redact_value(payload);
-        self.redactor.redact(&scrubbed.to_string())
+        self.redactor.redact_elsewhere(&scrubbed.to_string())
     }
 
     /// Eight hex characters that keep ids written in the same millisecond apart.
@@ -244,9 +246,15 @@ impl MemoryTools {
         let mut obj = Map::new();
         obj.insert("cite".into(), json!(cite(hit)));
         obj.insert("kind".into(), json!(hit.kind));
+        // A record can quote what another session said; the agent wrote the rest to keep.
+        let own = [KIND_DIARY, KIND_NOTES, KIND_FRIENDS].contains(&hit.kind.as_str());
+        let shown = |text: &str| match own {
+            true => self.redactor.redact(text),
+            false => self.redactor.redact_elsewhere(text),
+        };
         obj.insert("id".into(), json!(self.redactor.redact(&hit.id)));
-        obj.insert("title".into(), json!(self.redactor.redact(&hit.title)));
-        obj.insert("snippet".into(), json!(self.redactor.redact(&hit.snippet)));
+        obj.insert("title".into(), json!(shown(&hit.title)));
+        obj.insert("snippet".into(), json!(shown(&hit.snippet)));
         if hit.updated_at_ms > 0 {
             obj.insert("when".into(), json!(day_from_ms(hit.updated_at_ms)));
         }
@@ -361,7 +369,12 @@ impl MemoryTools {
                 ),
             );
         }
-        Ok(self.redacted_json(&Value::Object(payload)))
+        Ok(self.redactor.redact(
+            &self
+                .redactor
+                .redact_value(&Value::Object(payload))
+                .to_string(),
+        ))
     }
 
     fn track_promise(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {

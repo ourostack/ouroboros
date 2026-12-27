@@ -10,7 +10,7 @@
 use crate::outbound_record::TakenSends;
 use crate::{Daemon, read_session_history, session_history_path};
 use ouro_arc::ArcStore;
-use ouro_core::redact::hide_link_keys;
+use ouro_core::redact::{LINK_KEY, hide_link_keys};
 use ouro_core::turn::{CONTINUE_PROMPT, CUT_CALL_PROMPT, GO_ON, THOUGHT_ONLY_PROMPT};
 use ouro_core::{ContentBlock, Message, Role, Trust};
 use ouro_mind::prompt::{neutralize_turn_context_tags, turn_context_of};
@@ -26,6 +26,10 @@ pub const RECENT_INBOUND: usize = 3;
 pub const RECENT_OUTBOUND: usize = 3;
 /// The most characters of one message that are shown; longer ones are cut and end in `…`.
 pub const RECENT_TEXT_CHARS: usize = 280;
+
+/// How the agent gets a link another session sees without its key.
+pub(crate) const WHOLE_LINK: &str = "Where a link reads [REDACTED:link-key], its key lets anyone \
+    in; `ouro-v2 sessions --message <id>` prints that message whole.";
 
 /// A one-to-one chat is a conversation when each side said at least this much within
 /// [`LIVE_WINDOW_MS`]; fewer is a question and its answer.
@@ -58,7 +62,11 @@ pub(crate) fn recent_exchange_elsewhere(
     viewer: Trust,
     now_ms: u64,
 ) -> String {
-    exchange(daemon, session, viewer, now_ms, hide_link_keys)
+    let mut text = exchange(daemon, session, viewer, now_ms, hide_link_keys);
+    if viewer >= Trust::Family && text.contains(LINK_KEY) {
+        text.push_str(&format!("\n{WHOLE_LINK} `peek_session` gives its id."));
+    }
+    text
 }
 
 /// `shown` is what the viewer reads of each message, before a long one is cut.

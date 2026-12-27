@@ -1698,6 +1698,43 @@ fn sessions_says_who_each_conversation_is_with() {
 /// Sam's long message arrives over A2A while its opening is quoted in the turn context, as a
 /// message in flight is on the now board.
 #[test]
+fn a_link_the_agent_sent_is_listed_without_its_key_and_read_whole_by_its_command() {
+    // Made up: it opens nothing.
+    let link = "Here: https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let b = root.to_str().unwrap();
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let attempt = ouro_arc::SideEffectAttempt {
+        idempotency_key: "send-1",
+        action: "sense.outbound",
+        digest: "d",
+        supports_idempotency: true,
+        can_reconcile: false,
+    };
+    let sent = json!({"transport": "a2a", "conversation_id": "sam-chat", "text": link,
+                      "kind": "message"});
+    let now = JAN_2026 * 1000;
+    (store.begin_side_effect_with_payload(&attempt, &sent, None, now)).unwrap();
+    let receipt = json!({"delivered_at": now, "external_message_id": "x1"});
+    store.record_receipt("send-1", &receipt, now).unwrap();
+    drop(store);
+    let turns = [Message::user_text("Where?"), Message::assistant_text(link)];
+    save_session(&root, "a2a:sam-chat", &turns, JAN_2026);
+
+    let (_, v) = call_json(&["sessions", "--show", "a2a:sam-chat", "--bundle", b]);
+    let said = &v["data"]["messages"][1];
+    assert_eq!(
+        said["text"],
+        "Here: https://plans.example/s/[REDACTED:link-key]"
+    );
+    let whole = said["whole"][0].as_str().unwrap();
+    assert!(whole.contains("sessions --message send-1"), "{whole}");
+    let out = call(&["sessions", "--message", "send-1", "--bundle", b]);
+    assert_eq!(out.stdout, link);
+}
+
+#[test]
 fn a_long_message_is_passed_on_exactly_as_it_was_sent() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());

@@ -708,7 +708,7 @@ pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> V
         cards.retain(|c| obligations::is_card(arc, root, c));
         Some(Watched {
             id: t.id.clone(),
-            what: ouro_mind::now::gist(&t.prompt),
+            what: ouro_mind::now::gist(&ouro_core::redact::hide_link_keys(&t.prompt)),
             cards,
             standing: monitor.max_wakes > 1,
         })

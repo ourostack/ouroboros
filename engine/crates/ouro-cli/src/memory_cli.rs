@@ -1131,20 +1131,25 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     let sent = store.and_then(|s| s.timeline(&span).ok());
     // The commands that print what a user turn holds: one turn can hold several messages, each on
     // lines of its own. Longest first, so a message that quotes a shorter one is not split.
-    let mut sent: Vec<(String, String)> = sent
+    let mut sent: Vec<(String, String, bool)> = sent
         .unwrap_or_default()
         .into_iter()
-        .filter(|m| matches!(m.kind, MomentKind::Received | MomentKind::Handed))
+        .filter(|m| {
+            matches!(
+                m.kind,
+                MomentKind::Received | MomentKind::Handed | MomentKind::Sent
+            )
+        })
         .map(|m| {
             let text = redactor.redact_elsewhere(&neutralize_turn_context_tags(&m.text));
-            (format!("\n{text}\n"), m.key)
+            (format!("\n{text}\n"), m.key, m.kind == MomentKind::Sent)
         })
         .collect();
-    sent.sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
-    let whole = |turn: &str| -> Vec<String> {
+    sent.sort_by_key(|(text, ..)| std::cmp::Reverse(text.len()));
+    let whole = |turn: &str, by_agent: bool| -> Vec<String> {
         let mut left = format!("\n{turn}\n");
         let mut found = Vec::new();
-        for (text, key) in &sent {
+        for (text, key, _) in sent.iter().filter(|(.., own)| *own == by_agent) {
             if let Some(at) = left.find(text) {
                 // Same length, so every place found still counts from the start of the turn.
                 left.replace_range(at + 1..at + text.len() - 1, &"\0".repeat(text.len() - 2));
@@ -1170,8 +1175,10 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
                 "clipped": clipped,
                 "blocks": m["blocks"],
             });
-            if (clipped || full != said) && m["role"] == "user" {
-                shown["whole"] = json!(whole(full));
+            if m["role"] == "user" && (clipped || full != said) {
+                shown["whole"] = json!(whole(full, false));
+            } else if full != said {
+                shown["whole"] = json!(whole(full, true));
             }
             shown
         })

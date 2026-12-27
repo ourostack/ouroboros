@@ -1099,6 +1099,15 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
     assert!(board(OWNER_CHAT, "friend-owner").contains("not told"));
     close(&id, json!("not needed"));
     assert!(!board(OWNER_CHAT, "friend-owner").contains("not told"));
+
+    // Made up: it opens nothing. Another chat may be reading, so the link's key is hidden.
+    let id = open();
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    send("plan", OWNER_CHAT, link);
+    assert_eq!(
+        close(&id, json!("plan"))["you_sent"],
+        "https://plans.example/s/[REDACTED:link-key]"
+    );
 }
 
 #[test]
