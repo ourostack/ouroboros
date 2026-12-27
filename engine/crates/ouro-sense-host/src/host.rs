@@ -382,6 +382,8 @@ struct Turn {
     /// Prefix it had read when it last said something on the way to its answer
     /// ([`Host::turn_spoke`]).
     spoken_through: usize,
+    /// The prefix a same-chat peer send took responsibility for, even if still queued.
+    peer_through: Option<usize>,
     notes: ouro_core::SteerNotes,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
@@ -448,6 +450,7 @@ impl Turn {
             absorbed: Vec::new(),
             written_through: 0,
             spoken_through: 0,
+            peer_through: None,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -3228,10 +3231,12 @@ impl Host {
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
         let sent = reply == TurnReply::Sent;
-        if matches!(
-            reply,
-            TurnReply::Text(_) | TurnReply::Silent | TurnReply::Failed { .. }
-        ) {
+        if ctx.job.sense_id == "a2a"
+            && matches!(
+                reply,
+                TurnReply::Text(_) | TurnReply::Silent | TurnReply::Failed { .. }
+            )
+        {
             match self.peer_owns_reply(&ctx.job.key) {
                 Ok(true) => return true,
                 Ok(false) => {}
@@ -3316,7 +3321,8 @@ impl Host {
                 ctx.refusal_settled = true;
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
-                    || self.peer_owns_reply(&ctx.job.key).unwrap_or(true)
+                    || (ctx.job.sense_id == "a2a"
+                        && self.peer_owns_reply(&ctx.job.key).unwrap_or(true))
                     || receipt
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
                 {
@@ -4634,6 +4640,7 @@ impl Host {
         let unconfirmed = matches!(reply, TurnReply::RefusalUnconfirmed | TurnReply::Deferred);
         let closed = lock(&self.inner.convs).running.get_mut(ck).map(|conv| {
             let written = conv.turn.written_through;
+            let peer_through = conv.turn.peer_through;
             let unseen = conv.close();
             let own = Some(conv.turn.key.clone());
             let read = conv.turn.absorbed.iter().filter(|job| job.burst != own);
@@ -4649,6 +4656,7 @@ impl Host {
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
                 _ if job.is_handed() => false,
+                _ if peer_through.is_some_and(|n| at >= n) => false,
                 // A replay can have gathered the winner's messages before this
                 // attempt saved any steps. Its original group still belongs to it.
                 true => {
@@ -5005,6 +5013,12 @@ impl Host {
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let supports = self.idempotent(link);
+        let peer = link.sense_id == "a2a"
+            && params.transport == "a2a"
+            && params.kind == OutboundKind::Message
+            && params.stream_id.is_none()
+            && params.attachments.is_empty()
+            && key.starts_with("out:");
         let store = &self.inner.store;
         // Atomically persist the write-once `side_effect_payloads` row AND begin its initial
         // `side_effect_journal` row in ONE SQLite `IMMEDIATE` transaction. Any payload
@@ -5015,8 +5029,8 @@ impl Host {
                 idempotency_key: key,
                 action: method::OUTBOUND,
                 digest: &digest,
-                supports_idempotency: supports,
-                can_reconcile: false,
+                supports_idempotency: supports && !peer,
+                can_reconcile: peer,
             },
             &payload,
             approval
@@ -5168,7 +5182,7 @@ impl Host {
     ) -> bool {
         let key = params.idempotency_key.as_str();
         // An approval card keeps recovery's own budget: the sweep and reconnects resend it.
-        let waits = if !self.idempotent(link) || approval.is_some() {
+        let waits = if !self.idempotent(link) || approval.is_some() || link.sense_id == "a2a" {
             &[]
         } else if link.sense_id == "voice" {
             CALL_RETRY_MS.as_slice()
@@ -5196,6 +5210,32 @@ impl Host {
                 LinkError::Rejected(e) => Some(e),
                 LinkError::Disconnected | LinkError::Timeout => None,
             };
+            if link.sense_id == "a2a"
+                && refused.is_some_and(RpcError::is_whole_peer_busy)
+                && let Ok(Some(rec)) = self.inner.store.get_side_effect(key)
+                && rec.is_peer_send()
+                && rec.status == SideEffectStatus::Attempted
+            {
+                let mut until = self
+                    .now()
+                    .saturating_add(self.inner.config.outbound_resend_window_ms);
+                if let Some(identity) = &approval {
+                    let Some(expires) = self.pending_peer_card(params, identity) else {
+                        self.alert(
+                            "peer_card_not_current",
+                            key,
+                            "approval changed before retry",
+                        );
+                        return false;
+                    };
+                    until = until.min(expires);
+                }
+                if let Err(why) = self.defer_peer(params, rec.digest, rec.attempts, until, true) {
+                    self.alert("peer_retry_failed", key, &why);
+                }
+                // A queued card is not delivered. Its receipt callback alone enables replies.
+                return false;
+            }
             let retryable = refused.is_some_and(|e| {
                 if link.sense_id == "a2a" {
                     e.is_whole_peer_busy()
@@ -5311,23 +5351,25 @@ impl Host {
             let _ = self.inner.store.mark_unsent(key, self.now());
             return Err(LinkError::Disconnected);
         }
-        if link.sense_id == "a2a" {
-            match self.peer_dispatch(retry.is_some()) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(LinkError::Rejected(RpcError::new(
-                        code::UNCONFIRMED,
-                        "peer retry held by the shared rate limit",
-                    )));
-                }
-                Err(e) => {
-                    return Err(LinkError::Rejected(RpcError::new(
-                        code::UNCONFIRMED,
-                        format!("could not reserve peer capacity: {e}"),
-                    )));
-                }
-            }
+        if link.sense_id == "a2a"
+            && let Err(e) = self.peer_dispatch(false)
+        {
+            return Err(LinkError::Rejected(RpcError::new(
+                code::UNCONFIRMED,
+                format!("could not record peer traffic: {e}"),
+            )));
         }
+        self.request_journaled(link, key, params, approval, retry)
+    }
+
+    fn request_journaled(
+        &self,
+        link: &SenseLink,
+        key: &str,
+        params: &OutboundParams,
+        approval: Option<ApprovalIdentity>,
+        retry: Option<u32>,
+    ) -> Result<(), LinkError> {
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
@@ -5338,7 +5380,7 @@ impl Host {
             method::OUTBOUND
         };
         link.request_with_on_ok(method, params, receipt_timeout(params.attachments.len()), move |v| {
-            if let Some(attempt) = recovery {
+            if let Some(attempt) = retry {
                 if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
                     host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
                     host.inner.replays.request_sweep();
@@ -5883,8 +5925,25 @@ impl Host {
             SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
         };
         if let Some(turn) = turn {
+            let covered = self
+                .on_turn(turn, |reader| {
+                    if reader.sense_id != "a2a" || reader.conversation_id != params.conversation_id
+                    {
+                        return Vec::new();
+                    }
+                    let mut count = 0;
+                    let covered = reader
+                        .read()
+                        .inspect(|_| count += 1)
+                        .filter(|job| !job.is_handed())
+                        .map(|job| job.key.clone())
+                        .collect();
+                    reader.peer_through = Some(count);
+                    covered
+                })
+                .unwrap_or_default();
             store
-                .bind_peer_send(turn, idempotency_key)
+                .bind_peer_send(turn, idempotency_key, &covered)
                 .map_err(|e| format!("could not bind peer send to its turn; not sent: {e}"))?;
         }
         self.emit(
@@ -5932,7 +5991,7 @@ impl Host {
                 let until = self
                     .now()
                     .saturating_add(self.inner.config.outbound_resend_window_ms);
-                self.defer_peer(params, digest, attempt, until)
+                self.defer_peer(params, digest, attempt, until, false)
             }
             Err(e) => {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
@@ -6541,11 +6600,22 @@ impl Host {
         };
         let joined = joined.filter(|_| !job.is_handed());
         let turn = joined.unwrap_or_else(|| job.key.clone());
-        let Ok(owned) = self.peer_owns_reply(&turn) else {
-            return false;
-        };
-        let mut answered = owned || self.answered(&job.key) || self.answered(&turn);
-        if !answered && turn != job.key {
+        let mut answered = self.answered(&job.key) || self.answered(&turn);
+        let mut legacy = turn != job.key;
+        if job.sense_id == "a2a" {
+            let Ok(owned) = self.peer_owns_reply(&job.key) else {
+                return false;
+            };
+            answered |= owned;
+            if legacy && !answered {
+                let Ok(reader_sent) = self.peer_owns_reply(&turn) else {
+                    return false;
+                };
+                // An earlier write by the reader does not cover later steering.
+                legacy = !reader_sent;
+            }
+        }
+        if !answered && legacy {
             // Older tool sends have no peer binding. Only a saved receipt from the
             // exact reader, session and destination can settle its joined message.
             let p = &job.params;
