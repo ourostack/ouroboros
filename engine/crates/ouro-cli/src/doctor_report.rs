@@ -44,15 +44,25 @@ pub(crate) fn report_in(home: Option<&Path>, daemon: &Daemon, agent: &str, probe
 fn add_updates(
     daemon: &Daemon,
     home: Option<&Path>,
+    status: Option<&Value>,
     launchctl: launchd::Runner<'_>,
     data: &mut Value,
 ) {
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
-        .and_then(|record| record.tag);
+    let auto_update = daemon.bundle().agent.auto_update;
+    // A different CLI can ask about this agent. Compare its actual launch file when running.
+    let installed = if !auto_update && let Some(status) = status {
+        status["installed_engine"]["version"]
+            .as_str()
+            .filter(|_| status["installed_build_unknown"] != true)
+            .map(str::to_owned)
+    } else {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
+            .and_then(|record| record.tag)
+    };
     let update = crate::auto_update::line(
-        daemon.bundle().agent.auto_update,
+        auto_update,
         installed.as_deref(),
         &crate::auto_update::read_state(home),
         crate::updater::default_install_dir()
@@ -112,7 +122,7 @@ pub(super) fn report_with(
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
-    add_updates(daemon, home, &launchd::system, &mut data);
+    add_updates(daemon, home, status.as_ref(), &launchd::system, &mut data);
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = offers(daemon)
@@ -2947,7 +2957,7 @@ mod tests {
         let read = |home: &Path| {
             let mut data = json!({"ok": true});
             let no_job = |_: &str, _: &[&str]| Err("no such job".to_string());
-            add_updates(&daemon, Some(home), &no_job, &mut data);
+            add_updates(&daemon, Some(home), None, &no_job, &mut data);
             (data["ok"].clone(), data["auto_update_ouro"]["ok"].clone())
         };
         assert_eq!(read(failed.path()), (json!(false), json!(false)));
