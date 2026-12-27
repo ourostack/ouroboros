@@ -12,6 +12,7 @@ use ouro_core::{
 };
 use ouro_daemon::hands::tools::SUBAGENT_ARC_KIND;
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_mind::LaneName;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
