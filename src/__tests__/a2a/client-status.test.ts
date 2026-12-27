@@ -20,6 +20,15 @@ describe("a message whose reply is uncertain", () => {
     }
   })
 
+  it.each([
+    [200, `  {"jsonrpc":"2.0","id":"1","resu`],
+    [200, `{"jsonrpc":"2.0","id":"1","resu`],
+    [503, `{"jsonrpc":"2.0","id":"1","resu`],
+    [500, "Internal Server Error"],
+  ])("does not call a message undelivered when the agent's answer is broken (HTTP %i, %s)", async (status, body) => {
+    await expect(sendA2AMessage({ ...send, fetchImpl: async () => new Response(body, { status }) })).rejects.toThrow(/may already have run/)
+  })
+
   it("bounds the body wait even if a peer sends whitespace forever", async () => {
     const deadline = new AbortController()
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal)

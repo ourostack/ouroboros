@@ -90,18 +90,24 @@ export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcReques
   })
   if (!response.ok) {
     // A JSON-RPC body on a non-2xx status is still the peer's answer (the server sends 400 and 413 that way).
-    const answer = parseJsonRpcEnvelope(await response.text().catch(() => ""))
+    const text = await response.text().catch(() => "")
+    const answer = parseJsonRpcEnvelope(text)
     if (answer && (!options.strict || answer.id === request.id || (answer.id === null && "error" in answer && !methodNotFound(answer)))) return answer
-    throw new A2AHttpStatusError(response.status, response.statusText, !!answer)
+    throw new A2AHttpStatusError(response.status, response.statusText, !!answer || agentBegan(text))
   }
   if (!options.strict) return await response.json() as A2AJsonRpcResponse
   const text = await response.text()
   const answer = parseJsonRpcEnvelope(text)
   if (!answer || answer.id !== request.id) {
     // A stream that ended after only the heartbeat is not evidence the agent was unreachable.
-    throw new A2AHttpStatusError(response.status, `${response.statusText}, not a JSON-RPC answer`, !!answer || !text.trim())
+    throw new A2AHttpStatusError(response.status, `${response.statusText}, not a JSON-RPC answer`, !!answer || !text.trim() || agentBegan(text))
   }
   return answer
+}
+
+/** A heartbeat or a broken JSON-RPC body came from an agent, not a proxy page: it has the message, whatever became of its answer. */
+function agentBegan(text: string): boolean {
+  return text.startsWith(" ") || text.includes('"jsonrpc"')
 }
 
 /** A response without a usable RPC answer. An answer with a different id does not prove non-delivery. */
@@ -137,9 +143,9 @@ function causeCodes(error: Error): string[] {
   return codes.filter((code): code is string => typeof code === "string")
 }
 
-/** Gateway answers that can come after the request reached the agent: a bad gateway after the agent failed mid-turn,
- * a gateway timeout, and Cloudflare's origin errors and timeouts. */
-const MAY_HAVE_ARRIVED_STATUSES = new Set([502, 504, 520, 521, 522, 523, 524])
+/** Answers that can come after the request reached the agent: an agent that failed mid-turn, a bad gateway after
+ * it did, a gateway timeout, and Cloudflare's origin errors and timeouts. */
+const MAY_HAVE_ARRIVED_STATUSES = new Set([500, 502, 504, 520, 521, 522, 523, 524])
 
 /** True when the direct attempt certainly did not reach the agent: a refused or unroutable connection, or a reply from
  * something other than the agent (a tunnel or proxy page, except a gateway answer that can follow a delivery). */
