@@ -1009,6 +1009,12 @@ impl DaemonTools {
                 .filter(|n| *n > 0)
                 .ok_or_else(|| format!("`limit` must be a whole number above 0, not {n}"))?,
         };
+        if let Some(session) = session.as_deref().filter(|s| s.starts_with("imessage:"))
+            && let Some(host) = self.host()
+        {
+            host.check_imessage_sends(session)
+                .map_err(|e| e.to_string())?;
+        }
         let mut moments = store
             .timeline(&Span {
                 session: session.as_deref(),
@@ -1030,6 +1036,7 @@ impl DaemonTools {
                 let sender = || labels.sender(&m.key, &m.session);
                 let (kind, by) = match m.kind {
                     MomentKind::Sent => ("sent", Some(sender().to_string())),
+                    MomentKind::Unconfirmed => ("unconfirmed", Some(sender().to_string())),
                     MomentKind::Steered => {
                         let from = sender();
                         let kind = match store
@@ -1965,7 +1972,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "send_message",
-                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out first; the same call again sends it. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
+                "Send a message through a sense connected on this machine or another of yours. Another one takes up to 4 minutes (7 with files), and its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out first; the same call again sends it. Never repeat an unconfirmed iMessage: check that chat with `peek_session`. From another session, text alone to a chat with a running turn goes out in or right after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
                     "required": ["sense", "conversation_id"],
@@ -2059,7 +2066,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, newest first, and whether a turn is running there now. One on another of your machines is read there (`on`); of several, the newest; `also_on` has the rest. `kind`: `sent` is yours, `by` the session of yours that sent it; `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is unread guidance, `steer_delivered` was read, `steer_undelivered` never will be. `since`, `until` and `limit` have no maximum; `older` is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read what happened in a session, newest first, and whether a turn is running there now. One on another of your machines is read there (`on`); of several, the newest; `also_on` has the rest. `kind`: `sent` is yours, `by` the session of yours that sent it; `unconfirmed` may already have arrived (name the iMessage chat to recheck without sending); `received` came in, `by` that person; `rested` is why you said nothing; `steer_pending` is unread guidance, `steer_delivered` was read, `steer_undelivered` never will be. `since`, `until` and `limit` have no maximum; `older` is the call for the next page. To pass one on word for word, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {
