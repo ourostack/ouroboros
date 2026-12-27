@@ -249,10 +249,13 @@ fn a_moved_agent_is_told_what_stayed_behind() {
     let here = notes(&said);
     assert_eq!(here["state"], "untried", "{said}");
     assert!(here["says"].as_str().unwrap().starts_with("running here"));
-    let mut stopped = first.daemon.take().unwrap();
-    let pid = stopped.id().to_string();
-    Command::new("kill").arg(pid).status().unwrap();
-    stopped.wait().unwrap();
+    let down = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["down", "--bundle"])
+        .arg(first.root())
+        .env("HOME", &first.home)
+        .status();
+    assert!(down.unwrap().success());
+    first.daemon.take().unwrap().wait().unwrap();
 
     second.start();
     let said = wait_for("the old one's note", Duration::from_secs(90), || {

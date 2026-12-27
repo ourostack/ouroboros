@@ -1211,6 +1211,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             let ask: Value = serde_json::from_slice(&req.body).unwrap_or_default();
             if ask["start"] == true {
                 servers.ensure_connected();
+                if let Some(copies) = state.daemon.copies() {
+                    copies.kick();
+                }
             }
             HttpResp::json(200, "OK", &servers.sign_ins())
         }
