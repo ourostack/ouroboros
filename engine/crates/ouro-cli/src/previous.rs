@@ -293,6 +293,8 @@ pub(crate) mod fixture {
         format!("{sha:0<40}")
     }
 
+    /// Only the minder's tests ask, and they need Unix.
+    #[cfg(unix)]
     pub(crate) fn tag(dir: &Path) -> String {
         Record::read(&dir.join(main_binary())).unwrap().tag.unwrap()
     }

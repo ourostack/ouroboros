@@ -1825,6 +1825,22 @@ fn down_unloads_the_agents_launchd_job_and_up_loads_it_again() {
     assert!(!home.join("loaded").exists() && !running());
 }
 
+/// It can't look there, so it must not say that all is well.
+#[cfg(not(unix))]
+#[test]
+fn mind_says_it_does_not_work_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["mind", "--bundle", root.to_str().unwrap(), "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(v["error"]["code"], "unsupported_target", "{v}");
+}
+
 /// The red to turn green in ourostack/ouroboros#3802: a throwaway daemon stopped with SIGSTOP
 /// stayed frozen for ever. Its minder now brings it back on the third look.
 #[cfg(unix)]
