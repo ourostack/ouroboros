@@ -72,6 +72,7 @@ import {
 import { resolveEffectiveProviderBinding, type EffectiveProviderCredentialStatus } from "../provider-binding-resolver"
 import {
   buildAgentProviderVisibility,
+  readinessLabel,
 } from "../provider-visibility"
 import { refreshContextLossSentinel, type ContextLossSentinelGitStatus } from "../context-loss-sentinel"
 import type { ProviderLane } from "../provider-lanes"
@@ -7219,7 +7220,7 @@ async function executeProviderStatus(
     /* v8 ignore stop */
     const binding = resolved.binding
     lines.push(`  ${lane}: ${binding.provider} / ${binding.model} (${binding.source})`)
-    lines.push(`    readiness: ${binding.readiness.status}`)
+    lines.push(`    readiness: ${readinessLabel(binding.readiness)}`)
     lines.push(`    ${renderProviderCredentialLine(command.agent, binding.credential)}`)
     for (const warning of binding.warnings) {
       lines.push(`    warning: ${warning.message}`)
