@@ -22,13 +22,13 @@ use std::time::Duration;
 /// its chat after writing it, and BlueBubbles lists it only then.
 const LOOK_BACK: u64 = 50;
 
-// BlueBubbles' 30 s posting window above. For rows outside it, allow another second for
-// Messages to finish linking parts. #3791, 2026-12-27: provisional, to leave room in the minute.
+// 30 s: tooling drain 2026-12-27, BlueBubbles' posting window above; derived.
 const POST_WINDOW_MS: u64 = 30_000;
+// 1 s: tooling drain 2026-12-27, let Messages finish linking parts before the second look; guess.
 const CONFIRM_AFTER: Duration = Duration::from_secs(1);
-// #3791, 2026-12-27: for just the first minute of observed retries, leave room
-// for a second sighting if the connection recovers at 54 s. Provisional.
+// 2 s: tooling drain 2026-12-27, leave room for a second sighting after a 54 s delay; guess.
 const RETRY_POLL: Duration = Duration::from_secs(2);
+// 60 s: tooling drain 2026-12-27, limit extra polling to #3791's delivery window; derived.
 const QUICK_POLL_MS: u64 = 60_000;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

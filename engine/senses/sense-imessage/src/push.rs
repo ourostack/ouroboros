@@ -10,9 +10,9 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-// #3791, 2026-12-27: sample at the normal catch-up cadence. Two separate increases
-// within a minute filter a single burst. Provisional until measured on a spare Mac.
+// 10 s: tooling drain 2026-12-27, match the usual catch-up cadence; derived.
 const PERIOD: Duration = Duration::from_secs(10);
+// 60 s: tooling drain 2026-12-27, require two increases within #3791's minute to filter a burst; guess.
 const RETRY_WINDOW_MS: u64 = 60_000;
 
 // Allow a missed sample, but don't reuse evidence across sleep or a stalled observer.
@@ -162,12 +162,12 @@ fn sample(shutdown: &ShutdownSignal) -> Option<String> {
         "-J",
         "state,bytes_in,re-tx",
     ]);
-    // #3791, 2026-12-27: one process's counters should take far less than
-    // 2 s and 64 KiB. Drop an oversized or slow sample instead of blocking.
+    // 2 s: tooling drain 2026-12-27, keep a slow sample well inside the polling period; guess.
     capture(&mut cmd, shutdown, Duration::from_secs(2))
 }
 
 fn capture(cmd: &mut Command, shutdown: &ShutdownSignal, budget: Duration) -> Option<String> {
+    // 64 KiB: tooling drain 2026-12-27, bound memory for a single process's counters; guess.
     const MAX_BYTES: usize = 64 * 1024;
     let deadline = Instant::now() + budget;
     // Keep both reading and waiting under the same deadline, even if the
