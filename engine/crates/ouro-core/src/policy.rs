@@ -517,6 +517,13 @@ impl ApprovalCheckpoint {
         self
     }
 
+    /// The tool servers this approval was asked under. `None` when it names none: no server's
+    /// tools were offered, or it was saved before approvals named them, so there is nothing to
+    /// compare.
+    pub fn bindings(&self) -> Option<&BTreeMap<String, String>> {
+        (!self.tool_bindings.is_empty()).then_some(&self.tool_bindings)
+    }
+
     pub fn recompute_digest(&self) -> String {
         bound_digest(
             &self.bundle_id,

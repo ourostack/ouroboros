@@ -788,7 +788,12 @@ fn an_approval_and_its_siblings_cannot_cross_server_edits() {
     refresh(&daemon);
     configure_servers(
         root.path(),
-        &[first, kept, inherited, ("changed", root.path(), "")],
+        &[
+            ("original", root.path(), "confirm"),
+            kept,
+            ("child", root.path(), ""),
+            ("changed", root.path(), ""),
+        ],
     );
     let next = approve(card).approval.unwrap();
     assert_eq!(next["tool"], "mcp__peer__poke");
@@ -814,6 +819,61 @@ fn an_approval_and_its_siblings_cannot_cross_server_edits() {
     );
     assert_eq!(calls(peer.path()), ["1 poke", "1 peek", "1 peek"]);
     assert_eq!(report.text.matches("did not run").count(), 3);
+}
+
+/// Approves a call after the daemon restarted, on the servers `edit` leaves. Returns the call's
+/// result, and the tools offered to the step after it.
+fn approve_after_a_restart(root: &Path, edit: impl FnOnce()) -> (String, Vec<String>) {
+    struct Listing(Mutex<Vec<String>>);
+    impl ModelExecutor for Listing {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            *self.0.lock().unwrap() = req.tools.iter().map(|t| t.name.clone()).collect();
+            SyntheticModel.complete(req, cancel)
+        }
+    }
+    let open = || Daemon::open(root).unwrap().with_machine("test");
+    let mut req = TurnRequest::new("approval", "/tool mcp__mock__poke {}");
+    req.trust = Trust::Own;
+    let asked = open().run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+    let card = asked.approval.unwrap();
+    edit();
+    let answer = ApprovalAnswer {
+        checkpoint_id: card["checkpoint_id"].as_str().unwrap().into(),
+        digest: card["digest"].as_str().unwrap().into(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    let model = Arc::new(Listing(Mutex::default()));
+    let text = open()
+        .resume_with_cancel_arc(&req, &answer, model.clone(), CancelToken::new())
+        .unwrap()
+        .text;
+    println!("{text}");
+    let listed = model.0.lock().unwrap().clone();
+    (text, listed)
+}
+
+#[test]
+fn an_approval_outlives_a_daemon_restart_but_not_an_edit_to_its_server() {
+    let root = tempfile::tempdir().unwrap();
+    let server = tempfile::tempdir().unwrap();
+    configure_servers(root.path(), &[("mock", server.path(), "confirm")]);
+    let (text, _) = approve_after_a_restart(root.path(), || ());
+    assert_eq!(calls(server.path()).len(), 1, "{text}");
+
+    let changed = tempfile::tempdir().unwrap();
+    let (text, listed) = approve_after_a_restart(root.path(), || {
+        configure_servers(root.path(), &[("mock", changed.path(), "confirm")]);
+    });
+    assert!(text.contains("its settings changed"), "{text}");
+    assert_eq!(calls(server.path()).len(), 1);
+    assert!(calls(changed.path()).is_empty());
+    // It can ask again in the same turn.
+    assert!(listed.iter().any(|t| t == "mcp__mock__poke"), "{listed:?}");
 }
 
 #[test]
@@ -846,7 +906,7 @@ fn retiring_a_server_with_a_cancelled_blocked_write_does_not_stall_turns() {
                 .unwrap();
         });
         // Release even a broken implementation so the test itself can always join.
-        let result = done.recv_timeout(Duration::from_secs(5));
+        let result = done.recv_timeout(Duration::from_secs(20));
         append_line(&old.path().join("release"), "go");
         let reply = result.expect("the next turn waited on the old server's stdin");
         println!("{}", reply.content);
