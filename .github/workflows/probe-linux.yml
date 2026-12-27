@@ -1,0 +1,13 @@
+name: probe-linux
+on:
+  push:
+    branches: ['probe/3856-worker-**']
+permissions:
+  contents: read
+jobs:
+  accept:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - run: docker run --rm --init --memory 1g --memory-swap 1g -v "$PWD/accept-3856.sh:/accept.sh:ro" node:24 bash /accept.sh
