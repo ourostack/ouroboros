@@ -182,19 +182,27 @@ impl ArcStore {
 
     /// Keeps where each line of `text` comes from. Called before the text is saved, so that no line
     /// is ever there with its source lost on the way. The same words from two places are from
-    /// neither for certain.
-    pub fn keep_line_sources(&self, text: &str, source: &Source) -> Result<()> {
+    /// neither for certain, nor are those already written with no place kept, which `written`
+    /// tells of.
+    pub fn keep_line_sources(
+        &self,
+        text: &str,
+        source: &Source,
+        written: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let unknown = serde_json::to_value(Source::default())?;
+        let source_value = serde_json::to_value(source)?;
         self.transaction(|tx| {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 let key = line_key(line);
                 match tx.get_record(SOURCES, &key)? {
-                    None => tx.put_record(SOURCES, &key, &serde_json::to_value(source)?)?,
+                    None if written(line) => tx.put_record(SOURCES, &key, &unknown)?,
+                    None => tx.put_record(SOURCES, &key, &source_value)?,
                     Some(kept) => {
                         let known = serde_json::from_value::<Source>(kept.body);
                         if known.is_ok_and(|known| known.agrees_with(source)) {
                             continue;
                         }
-                        let unknown = serde_json::to_value(Source::default())?;
                         tx.cas_update(SOURCES, &key, kept.generation, &unknown)?
                     }
                 };

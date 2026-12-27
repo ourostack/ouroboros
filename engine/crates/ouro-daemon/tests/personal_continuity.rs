@@ -245,7 +245,12 @@ fn a_note_made_in_a_chat_belongs_to_that_chat() {
     assert_eq!(from("One."), ouro_arc::Source::default());
     write("desk_record_write", "One.", "teams:room", 0);
     assert_eq!(from("One."), ouro_arc::Source::default());
-    assert_eq!(from("written before this"), ouro_arc::Source::default());
+    // Words already there from before places were kept aren't from the chat that repeats them.
+    let old = h.root.join("desk/_record/diary/2026-01-01.md");
+    std::fs::write(old, "From before.\n").unwrap();
+    assert_eq!(from("From before."), ouro_arc::Source::default());
+    write("desk_record_write", "From before.", "teams:room", 0);
+    assert_eq!(from("From before."), ouro_arc::Source::default());
     assert_eq!(tools.search("teams:room")["matches"], json!([]));
 }
 
