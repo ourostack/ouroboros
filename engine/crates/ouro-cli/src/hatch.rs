@@ -407,7 +407,10 @@ fn read(file: &str, again: &str, hands: &Hands) -> Result<Result<Answers, ExecRe
     let (Some(agent), Some(person), Some(help_with)) = (agent, person, help_with) else {
         return Err(bad(
             format!("the answers leave out {}", missing.join(", ")),
-            format!("ask the person, then {}", as_shown()),
+            format!(
+                "take each from what they told you in the chat, or ask them for it, then {}",
+                as_shown()
+            ),
         ));
     };
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-');
