@@ -153,6 +153,10 @@ impl ShellTools {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or("`command` (non-empty string) is required")?;
+        if let Some(why) = crate::vault_pipe::refusal(command, ctx.trust, self.place.bundle_path())
+        {
+            return Err(why);
+        }
         let named = a.get("cwd").and_then(Value::as_str);
         let cwd = match named.filter(|c| !c.trim().is_empty()) {
             Some(c) => ouro_sandbox::canonical(&reach(&self.place, c, ctx, Access::Read)?)

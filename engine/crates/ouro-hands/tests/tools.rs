@@ -210,6 +210,36 @@ fn shell_runs_in_the_sandbox_or_refuses_typed() {
 }
 
 #[test]
+fn the_shell_starts_nothing_that_would_show_a_vault_value() {
+    let state = tempfile::tempdir().unwrap();
+    let bundle = state.path().join("fixture.ouro");
+    std::fs::create_dir(&bundle).unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    let jobs = manager(state.path(), sandbox.clone());
+    let shell = ShellTools::new(bundle.as_path(), spec(), sandbox, jobs);
+    let get = "touch ran; ouro vault item get --agent fixture --item examples/sample";
+    for input in [
+        json!({"command": get}),
+        json!({"command": get, "background": true}),
+        json!({"command": get, "wake_on": "exit", "prompt": "look"}),
+    ] {
+        let ctx = ToolContext {
+            trust: Trust::Family,
+            ..ctx()
+        };
+        let call = ToolCall {
+            id: "c".into(),
+            name: "shell".into(),
+            input,
+        };
+        let out = shell.execute(&call, &ctx);
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("nothing ran"), "{}", out.content);
+    }
+    assert!(!bundle.join("ran").exists());
+}
+
+#[test]
 fn shell_session_id_identifies_the_caller_even_with_a_stale_parent() {
     const STALE: &str = "stale-parent-id";
     if std::env::var("OURO_SESSION_ID").as_deref() != Ok(STALE) {

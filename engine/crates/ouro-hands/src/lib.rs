@@ -18,6 +18,7 @@ pub mod shell;
 pub mod skills;
 mod text;
 pub mod toolset;
+mod vault_pipe;
 pub mod vision;
 pub mod web;
 

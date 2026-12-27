@@ -1403,22 +1403,37 @@ function shellCommandsContainMailCacheSync(
   return false
 }
 
+const VAULT_ITEM_GET = /\bvault\s+item\s+get\b/
+// Programs that only search for or record the words, programs that pass on what they read, and programs that run the
+// command after them. v2's shell keeps the same lists in engine/crates/ouro-hands/src/vault_pipe.rs.
+const ONLY_MENTION = new Set(["grep", "egrep", "rg", "git", "gh"])
+const DISPLAY = new Set(["awk", "base64", "cat", "cut", "grep", "head", "hexdump", "jq", "less", "more", "nl", "od", "rev", "sed", "sort", "strings", "tail", "tee", "tr", "xxd"])
+const RUNNERS = new Set(["command", "env", "exec", "nohup", "sudo", "time"])
+
+function readsVaultItem(executable: string): boolean {
+  return executable.replace(/['"\\]/g, "").split(/[;&|\n()`]/)
+    .some(part => VAULT_ITEM_GET.test(part) && !ONLY_MENTION.has(path.posix.basename(part.trim().split(/\s+/)[0]!)))
+}
+
 function privateCommandGuardrail(toolName: string, args: Record<string, string>, context: GuardContext): GuardResult {
   if (toolName !== "shell") return allow
   const command = args.command ?? ""
   const executable = executableShellView(command)
   // The shell captures stdout for the conversation. Its capture pipe is not a recipient for a vault value.
-  if (/\bvault\s+item\s+get\b/.test(executable.replace(/['"\\]/g, "")) || shellContainsAmbiguousAnsiCommand(executable, ["ouro", "vault", "item", "get"])) {
+  if (readsVaultItem(executable) || shellContainsAmbiguousAnsiCommand(executable, ["ouro", "vault", "item", "get"])) {
     const words = literalShellTokens(normalizeShellNewlines(command)) ?? []
     if (words[0] === "ouro" && words.every(word => typeof word === "string") && (words[1] === "help" || words.includes("--help") || words.includes("-h"))) return allow
     if (context.trustLevel !== "family" || !context.agentRoot) return deny("piping a vault item requires family trust in the owning agent's chat.")
     const pipe = words.findIndex(word => typeof word !== "string" && "op" in word && word.op === "|")
     const owner = words.indexOf("--agent")
+    const consumer = words.slice(pipe + 1).map(String)
+    const program = path.posix.basename(consumer.find(word => !word.includes("=") && !RUNNERS.has(path.posix.basename(word))) ?? "")
     const agent = path.basename(context.agentRoot, ".ouro")
     if (pipe < 0 || pipe === words.length - 1 || owner < 0 || owner >= pipe || words[owner + 1] !== agent
       || words.some((word, index) => index !== pipe && typeof word !== "string")
-      || words.slice(0, 4).join(" ") !== "ouro vault item get" || words.slice(pipe + 1).join(" ").includes("vault item get")) {
-      return deny("pipe only your own vault item directly to its consuming command: ouro vault item get --agent <your-name> --item <path> | your-command.")
+      || words.slice(0, 4).join(" ") !== "ouro vault item get" || words.lastIndexOf("--agent", pipe) !== owner
+      || !program || DISPLAY.has(program) || VAULT_ITEM_GET.test(consumer.join(" "))) {
+      return deny("pipe only your own vault item directly into the command that uses it, not one that shows it: ouro vault item get --agent <your-name> --item <path> | your-command.")
     }
   }
   if (!shellContainsAmbiguousAnsiCommand(executable, ["ouro", "mail", "sync-cache"]) && !shellCommandsContainMailCacheSync(executable)) return allow
