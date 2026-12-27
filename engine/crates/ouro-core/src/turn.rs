@@ -5827,14 +5827,7 @@ fn deliver_steering(
             Some(news) => news(history, &mut step).map_err(TurnError::HistoryPersist)?,
             None => Vec::new(),
         };
-        let approved_result = tool_result && dctx.predecessor_id.is_some() && step.clock.is_some();
         if count == 0 && news.is_empty() {
-            // Even a quiet result is not new if the reply fails to save and
-            // the approval is retried an hour later.
-            if approved_result && let Some(last) = history.last_mut() {
-                last.turn_clock = step.clock;
-                persist_step(history, dctx.commit_history, dctx.ownership_fence)?;
-            }
             return Ok(());
         }
         push_user_blocks(history, news.into_iter().map(ContentBlock::text).collect());
@@ -5846,7 +5839,7 @@ fn deliver_steering(
         }
         if let Some(last) = history.last_mut() {
             last.wait = waits;
-            if approved_result || step.clock != dctx.turn_clock {
+            if step.clock != dctx.turn_clock {
                 last.turn_clock = step.clock.clone();
             }
         }
@@ -5943,11 +5936,9 @@ fn drive(
         }
         breaker.begin_step();
         let steps_left = cfg.step_budget.is_none_or(|b| breaker.steps() < b);
-        // A blank reply or a recovered approval can resend a result already prepared.
-        let tool_result = history.len() > sent_len
-            && history
-                .last()
-                .is_some_and(|m| m.turn_clock.is_none() && is_tool_result_message(m));
+        // A blank reply can resend a result already prepared.
+        let tool_result =
+            history.len() > sent_len && history.last().is_some_and(is_tool_result_message);
         deliver_steering(deps, cfg, history, dctx, &mut wait, tool_result)?;
         sent_len = history.len();
         // The reply this step goes on with, when the output token limit cut it.

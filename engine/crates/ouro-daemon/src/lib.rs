@@ -4698,7 +4698,8 @@ impl Daemon {
         req.trust = trust;
         req.transport = Some("subagent".into());
         // A sub-agent works on its parent's task; the parent's turn carries the board.
-        let evidence = self.turn_evidence(&req);
+        let turn_clock = self.turn_clock(&req, self.clock.now_ms());
+        let evidence = self.turn_evidence_at(&req, turn_clock.shown_ms);
         let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
@@ -4726,6 +4727,7 @@ impl Daemon {
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg,
+            turn_clock,
             max_depth: 2,
         });
         let parent_ctx = ToolContext {
@@ -5567,10 +5569,6 @@ impl Daemon {
     /// its record id ([`build_friend_context`]). Nothing is added for a turn with no
     /// bound friend or when nothing is known about them. It rides on the turn's user message,
     /// never in `system`.
-    fn turn_evidence(&self, req: &TurnRequest) -> String {
-        self.turn_evidence_at(req, self.clock.now_ms())
-    }
-
     fn turn_evidence_at(&self, req: &TurnRequest, now_ms: u64) -> String {
         let mut evidence = self.volatile_context(req, now_ms);
         let opened_arc;
@@ -6507,6 +6505,7 @@ impl Daemon {
                             shared,
                             &hooks,
                             self.subagent_turn_config(req, model_name, &evidence),
+                            self.turn_clock(req, shown_ms),
                             child_model,
                         ),
                     )),
@@ -6587,11 +6586,7 @@ impl Daemon {
         // stays byte-identical and every earlier turn goes out again exactly as it was cached.
         self.append_caller_claims(req, &mut evidence);
         let mut user_message = attach_turn_context(&user_message, &evidence);
-        user_message.turn_clock = Some(ouro_core::TurnClock {
-            shown_ms,
-            friend_id: req.friend_id.clone(),
-            approval_id: None,
-        });
+        user_message.turn_clock = Some(self.turn_clock(req, shown_ms));
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
         // the estimate only when the session has no measure yet.
@@ -6723,7 +6718,8 @@ impl Daemon {
             news.extend(self.news(req, &shared.arc));
             // A blank reply can be retried with new guidance on the very same message.
             if !std::mem::take(&mut opening) {
-                news.extend(self.news_clock(step, !news.is_empty()));
+                let from_peer = !news.is_empty();
+                news.extend(self.news_clock(step, from_peer));
             }
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(related.into_iter().flatten());
@@ -6939,6 +6935,7 @@ impl Daemon {
         shared: &Arc<SharedState>,
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
+        turn_clock: ouro_core::TurnClock,
         child_model: Option<Arc<dyn ModelExecutor>>,
     ) -> Arc<dyn ToolExecutor> {
         if self.custom_tools.is_some() {
@@ -6962,6 +6959,7 @@ impl Daemon {
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg_preview,
+            turn_clock,
             max_depth: 2,
         }));
         with_subagents(base, spawner)
@@ -7153,7 +7151,8 @@ impl Daemon {
             ..req.clone()
         };
         // The turn goes on under the board it started with; what came since is its news.
-        let mut evidence = self.turn_evidence(req);
+        let evidence_ms = self.clock.now_ms();
+        let mut evidence = self.turn_evidence_at(req, evidence_ms);
         let origin = checkpoint
             .as_ref()
             .and_then(|cp| cp.assistant_message_id.as_deref())
@@ -7185,6 +7184,7 @@ impl Daemon {
                     shared,
                     &hooks,
                     self.subagent_turn_config(req, &model_name, &evidence),
+                    self.turn_clock(req, evidence_ms),
                     child_model,
                 )),
             ])),

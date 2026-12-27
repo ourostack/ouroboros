@@ -1041,7 +1041,7 @@ fn check_clock_retry(trim: bool, elapsed: u64) {
     assert!(matches!(retried, TurnOutcome::Completed { .. }));
     let requests = rig.model.requests();
     assert_eq!(requests.len(), if trim { 4 } else { 3 });
-    for request in &requests[1..] {
+    for (n, request) in requests.iter().enumerate().skip(1) {
         let readings = request
             .messages
             .iter()
@@ -1050,7 +1050,8 @@ fn check_clock_retry(trim: bool, elapsed: u64) {
             .count();
         assert_eq!(
             readings,
-            usize::from(elapsed > 3_600_000),
+            // A retry more than an hour after the last reading brings the time again.
+            usize::from(elapsed > 3_600_000) + usize::from(!trim && n + 1 == requests.len()),
             "{:?}",
             request.messages
         );
