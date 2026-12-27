@@ -57,9 +57,16 @@ const CLAIMED_SUFFIX = ".json.claimed"
 /** What drainPending renames a message to while it reads it; a crash can leave one behind. */
 const DRAIN_PROCESSING_SUFFIX = ".json.processing"
 
+/** A message as its file holds it. */
+type StoredMessage = PendingMessage & {
+  failedTries?: number
+  /** A turn began acting on it and hasn't ended well since. */
+  acted?: true
+}
+
 interface HeldClaim {
   unclaimedPath: string
-  message: PendingMessage
+  message: StoredMessage
   failedTries: number
 }
 
@@ -259,13 +266,19 @@ function queueSetAsideNote(pendingDir: string, file: string, message: PendingMes
   })
 }
 
+/** Put before a message an earlier turn began acting on. A turn that dies saves nothing, so the agent has no other trace of it. */
+const ACTED_WARNING = "[An earlier turn began acting on this and was cut off, so part of it may already be done. Find out what was done before you do any of it again.]"
+
 export interface PendingClaim {
   messages: PendingMessage[]
+  /** The turn is about to act on these messages: if it never ends, the next one that reads them is told so. */
+  acting(): void
   /** The turn handled these messages (all of them, or only the ones given): delete them. */
   settle(only?: PendingMessage[]): void
   /**
    * The turn did not handle the messages: put them back for the next turn. `failed` counts the try against them,
-   * for a turn that threw; a provider outage or a shutdown does not use them up.
+   * for a turn that threw; a provider outage or a shutdown does not use them up. One the turn acted on goes back only
+   * with `failed`: any other turn that ended was saved, so the agent's own history says what it did.
    */
   release(options?: { failed?: boolean }): void
 }
@@ -348,7 +361,7 @@ export function claimPending(pendingDir: string): PendingClaim {
           return false
         }
       }
-      let stored: PendingMessage & { failedTries?: number }
+      let stored: StoredMessage
       try {
         const parsed: unknown = JSON.parse(fs.readFileSync(claimedPath, "utf-8"))
         // Valid JSON that is not a message (null, a number, a list) is as unreadable as a torn file.
@@ -385,7 +398,8 @@ export function claimPending(pendingDir: string): PendingClaim {
         }
       }
       heldClaims.set(claimedPath, { unclaimedPath: path.join(pendingDir, `${stem}.json`), message, failedTries })
-      held.push({ claimedPath, stem, message, failedTries })
+      const { acted, ...plain } = message
+      held.push({ claimedPath, stem, message: acted ? { ...plain, content: `${ACTED_WARNING}\n\n${plain.content}` } : plain, failedTries })
     }
     const fresh = held.filter((entry) => entry.failedTries === 0)
     const retried = held.filter((entry) => entry.failedTries > 0).sort((a, b) => a.failedTries - b.failedTries)
@@ -396,18 +410,35 @@ export function claimPending(pendingDir: string): PendingClaim {
     throw error
   }
   const messages = held.map((entry) => entry.message)
+  let acted = false
+  const settle = (only?: PendingMessage[]): void => {
+    const done = only ? held.filter((entry) => only.includes(entry.message)) : held
+    held = held.filter((entry) => !done.includes(entry))
+    for (const entry of done) {
+      if (!heldClaims.delete(entry.claimedPath)) continue
+      deleteSettled(pendingDir, entry.claimedPath, entry.stem)
+    }
+  }
   return {
     messages,
-    settle(only) {
-      const done = only ? held.filter((entry) => only.includes(entry.message)) : held
-      held = held.filter((entry) => !done.includes(entry))
-      for (const entry of done) {
-        if (!heldClaims.delete(entry.claimedPath)) continue
-        deleteSettled(pendingDir, entry.claimedPath, entry.stem)
+    settle,
+    acting() {
+      acted = true
+      for (const entry of held) {
+        const claim = heldClaims.get(entry.claimedPath)
+        if (!claim) continue
+        claim.message = { ...claim.message, acted: true }
+        try {
+          writeJsonAtomicSync(entry.claimedPath, { ...claim.message, failedTries: claim.failedTries })
+        } catch {
+          // Without the mark a later turn could do it all again unwarned, so this message is not read again.
+          settle([entry.message])
+        }
       }
     },
     release(options) {
-      releaseHeld(options?.failed === true)
+      if (acted && options?.failed !== true) settle()
+      else releaseHeld(options?.failed === true)
     },
   }
 }

@@ -79,6 +79,49 @@ describe("claimPending", () => {
     expect(fs.readdirSync(dir)).toEqual([])
   })
 
+  it("warns the next turn when an earlier one died after it began acting on a message, but keeps the message's own words", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("restart the Mac", 1))
+    const first = claimPending(dir)
+    expect(first.messages).toEqual([message("restart the Mac", 1)])
+    first.acting()
+    // On disk before the tool runs, for a process that dies during it.
+    expect(readStored(dir)).toMatchObject({ content: "restart the Mac", acted: true })
+    first.release({ failed: true })
+
+    const second = claimPending(dir)
+    expect(second.messages).toEqual([{ ...message("", 1), content: expect.stringMatching(/^\[An earlier turn began acting on this and was cut off[^]*\]\n\nrestart the Mac$/) }])
+    expect(readStored(dir)).toMatchObject({ content: "restart the Mac", acted: true, failedTries: 1 })
+    // Dies before it does anything: what the first turn did is still unknown.
+    second.release({ failed: true })
+    const third = claimPending(dir)
+    expect(third.messages[0]!.content.match(/An earlier turn/g)).toHaveLength(1)
+    // Ends without finishing, but its session was saved, so the agent's history holds what it did.
+    third.acting()
+    third.release()
+    expect(fs.readdirSync(dir)).toEqual([])
+    third.acting()
+    expect(fs.readdirSync(dir)).toEqual([])
+  })
+
+  it("doesn't warn about a message whose failed turn never began acting", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("hello", 1))
+    claimPending(dir).release({ failed: true })
+    expect(claimPending(dir).messages).toEqual([message("hello", 1)])
+  })
+
+  it("gives a message up rather than let it be done twice unwarned, when the mark can't be written", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("send the mail", 1))
+    const claim = claimPending(dir)
+    fs.chmodSync(dir, 0o500)
+    claim.acting()
+    fs.chmodSync(dir, 0o700)
+    claim.release({ failed: true })
+    expect(claimPending(dir).messages).toEqual([])
+  })
+
   it("sets a message aside once turns that read it have thrown every try", () => {
     const dir = pendingDir()
     queuePendingMessage(dir, message("poison", 1))

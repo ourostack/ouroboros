@@ -1700,6 +1700,45 @@ describe("daemon command plane branches", () => {
     }
   })
 
+  it("wakes an agent whose messages were waiting when it started, once start-up has had two minutes", async () => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-waiting-messages-"))
+    const inbox = (agent: string) => path.join(bundlesRoot, `${agent}.ouro`, "state", "pending", "self", "inner", "dialog")
+    const { daemon, processManager } = make(path.join(bundlesRoot, "daemon.sock"), bundlesRoot, {
+      privateRuntimePolicyDeps: privateRuntimePolicyDeps(path.join(bundlesRoot, "ledger.jsonl"), "allow"),
+    })
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot(), { ...registeredSnapshot(), name: "idle" }])
+    const dispatchToAgent = vi.fn(async (agent: string) => { fs.rmSync(inbox(agent), { recursive: true }) })
+    ;(processManager as any).dispatchToAgent = dispatchToAgent
+    const queue = () => {
+      fs.mkdirSync(inbox("slugger"), { recursive: true })
+      fs.writeFileSync(path.join(inbox("slugger"), "1.json"), JSON.stringify({ from: "a", content: "never read yet", timestamp: 1 }))
+    }
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      queue()
+      ;(daemon as any).scheduleWaitingMessages()
+      vi.advanceTimersByTime(119_999)
+      expect(dispatchToAgent).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1)
+      vi.useRealTimers()
+      await vi.waitFor(() => expect(dispatchToAgent).toHaveBeenCalledOnce())
+      expect(dispatchToAgent.mock.calls[0]![0]).toBe("slugger")
+
+      // Its turn fails: the message stays, and the daemon goes on.
+      queue()
+      dispatchToAgent.mockRejectedValueOnce(new Error("died"))
+      const warned = vi.spyOn(daemon as any, "warnMessageRetry")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      ;(daemon as any).scheduleWaitingMessages()
+      vi.advanceTimersByTime(120_000)
+      vi.useRealTimers()
+      await vi.waitFor(() => expect(warned).toHaveBeenCalledOnce())
+    } finally {
+      vi.useRealTimers()
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
+  })
+
   it("starts senses without waiting for a startup external-event private turn that never finishes", async () => {
     const socketPath = tmpSocketPath("daemon-external-event-senses-first")
     const ledgerPath = path.join(os.tmpdir(), `external-event-senses-first-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)

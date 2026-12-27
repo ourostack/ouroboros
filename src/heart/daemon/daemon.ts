@@ -26,7 +26,7 @@ import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getPackageVersion } from "../../mind/bundle-manifest"
 import { CLI_UPDATE_DIST_TAG, fetchNpmDistTagsRegistryJson, startUpdateChecker, stopUpdateChecker } from "../versioning/update-checker"
 import { execSync } from "child_process"
-import { countRetriedMessages, drainPending, getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
+import { countRetriedMessages, drainPending, getPrivateRuntimePendingDir, hasPendingMessages, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
 import {
   handleAgentCatchup, handleAgentCheckGuidance,
   handleAgentCheckScope, handleAgentDelegate, handleAgentGetContext,
@@ -912,6 +912,8 @@ const STATE_RETENTION_FIRST_DELAY_MS = 10 * 60_000
 const LETTER_EXPIRY_TICK_MS = 60_000
 /** Matches EXPIRY_GRACE_MS in the letters writer, which daemon.ts doesn't load at start. */
 const LETTER_EXPIRY_GRACE_MS = 10 * 60_000
+/** How long after start the daemon looks for messages that were already waiting. */
+const WAITING_MESSAGES_DELAY_MS = 120_000
 const STATE_RETENTION_INTERVAL_MS = 24 * 60 * 60_000
 const UPDATER_AGENT_WATCH_FIRST_DELAY_MS = 5 * 60_000
 const UPDATER_AGENT_WATCH_INTERVAL_MS = 60 * 60_000
@@ -945,6 +947,7 @@ export class OuroDaemon {
   private server: net.Server | null = null
   private frontendSocketServer: FrontendSocketServer | null = null
   private socketIdentity: SocketIdentity | null = null
+  private waitingMessagesTimer: ReturnType<typeof setTimeout> | null = null
   private senseAutostartTimer: ReturnType<typeof setTimeout> | null = null
   private externalEventReconcileTimer: ReturnType<typeof setInterval> | null = null
   private letterExpiryTimer: ReturnType<typeof setInterval> | null = null
@@ -1219,6 +1222,7 @@ export class OuroDaemon {
     await this.scheduler.reconcile?.()
     await this.drainPendingBundleMessages()
     await this.drainPendingSenseMessages()
+    this.scheduleWaitingMessages()
     try {
       this.frontendSocketServer = await this.frontendSocketServerFactory({
         socketPath: this.frontendSocketPath,
@@ -1245,6 +1249,39 @@ export class OuroDaemon {
       })
     }, delayMs)
     this.updaterAgentWatchTimer.unref?.()
+  }
+
+  /**
+   * Messages that were waiting when the last daemon went would otherwise wait for the agent's next wake. The delay lets
+   * start-up finish first: after a crash a job runs in a second process, and a small machine may not hold both at once.
+   */
+  private scheduleWaitingMessages(): void {
+    this.waitingMessagesTimer = setTimeout(() => {
+      for (const { name } of this.processManager.listAgentSnapshots()) {
+        if (hasPendingMessages(this.privateRuntimePendingDir(name))) void this.wakeForWaitingMessage(name, "messages were waiting when Ouro started").catch((error) => this.warnMessageRetry(name, error))
+      }
+    }, WAITING_MESSAGES_DELAY_MS)
+    this.waitingMessagesTimer.unref?.()
+  }
+
+  private privateRuntimePendingDir(agent: string): string {
+    return getPrivateRuntimePendingDir(agent, path.join(this.bundlesRoot, `${agent}.ouro`))
+  }
+
+  private wakeForWaitingMessage(agent: string, reason: string): Promise<DaemonResponse> {
+    const id = randomUUID()
+    return this.handlePrivateRuntimeWake({
+      kind: "private.wake",
+      agent,
+      reason,
+      triggerSource: "message-retry",
+      idempotencyKey: `message-retry:${agent}:${id}`,
+      originRefs: [{ kind: "message-retry", id }],
+    })
+  }
+
+  private warnMessageRetry(agent: string, error: unknown): void {
+    emitNervesEvent({ level: "warn", component: "daemon", event: "daemon.message_retry_error", message: "a waiting message's turn failed again; the next wake goes on from there", meta: { agent, error: String(error) } })
   }
 
   // Waits after start so a restart isn't slowed by it; a failed pass is logged by retention and tried again tomorrow.
@@ -1600,6 +1637,8 @@ export class OuroDaemon {
     stopUpdateChecker()
     this.scheduler.stop?.()
     this.healthMonitor.stopPeriodicChecks?.()
+    if (this.waitingMessagesTimer) clearTimeout(this.waitingMessagesTimer)
+    this.waitingMessagesTimer = null
     if (this.senseAutostartTimer) {
       clearTimeout(this.senseAutostartTimer)
       this.senseAutostartTimer = null
@@ -2463,22 +2502,14 @@ export class OuroDaemon {
     if (this.retryingMessages.has(agent)) return
     this.retryingMessages.add(agent)
     try {
-      const dir = getPrivateRuntimePendingDir(agent, path.join(this.bundlesRoot, `${agent}.ouro`))
+      const dir = this.privateRuntimePendingDir(agent)
       for (let waiting = countRetriedMessages(dir), left; waiting > 0; waiting = left) {
-        const id = randomUUID()
-        await this.handlePrivateRuntimeWake({
-          kind: "private.wake",
-          agent,
-          reason: "a message is waiting that an earlier turn failed on",
-          triggerSource: "message-retry",
-          idempotencyKey: `message-retry:${agent}:${id}`,
-          originRefs: [{ kind: "message-retry", id }],
-        })
+        await this.wakeForWaitingMessage(agent, "a message is waiting that an earlier turn failed on")
         left = countRetriedMessages(dir)
         if (left >= waiting) return
       }
     } catch (error) {
-      emitNervesEvent({ level: "warn", component: "daemon", event: "daemon.message_retry_error", message: "a waiting message's turn failed again; the next wake goes on from there", meta: { agent, error: String(error) } })
+      this.warnMessageRetry(agent, error)
     } finally {
       this.retryingMessages.delete(agent)
     }
