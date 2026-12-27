@@ -411,7 +411,7 @@ fn a_handed_off_job_survives_a_restart() {
     let mut w = world(model(|_, _| Ok(say("Tram B, after all."))));
     let id = w.hand_off(&comparison()).remove(0);
     let now = w.clock.now_ms();
-    assert_eq!(scan(&w.daemon, now).fired, [id.clone()]);
+    assert_eq!(scan(&w.daemon, now).fired, std::slice::from_ref(&id));
     // The daemon goes down in the middle of the job's turn.
     let claimed = w
         .arc()
@@ -596,7 +596,7 @@ fn a_hand_off_it_cannot_carry_is_refused_with_why() {
         (
             Trust::Family,
             json!({"ask": "Which year?"}),
-            "from inside it",
+            "put the question in your reply",
         ),
         (Trust::Family, json!({}), "pass one of these"),
         (Trust::Family, without("words"), "`words` is required"),
