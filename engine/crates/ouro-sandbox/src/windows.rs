@@ -255,6 +255,17 @@ fn canary(root: &std::path::Path) -> Result<(), SandboxError> {
             None,
         )
     };
+    let here = run("cd")?;
+    if here.exit_code != Some(0)
+        || here.timed_out
+        || std::path::Path::new(here.stdout.trim()) != root
+    {
+        return Err(unavailable(&format!(
+            "cmd could not confirm the bundle working directory (exit {:?}): {}",
+            here.exit_code,
+            here.stderr.trim()
+        )));
+    }
     // `ver` never consumes stdin. Redirection must not be able to open even the known
     // existing bundle manifest, and no file contents are printed or copied.
     let read = run("ver <agent.json")?;
@@ -274,8 +285,9 @@ fn canary(root: &std::path::Path) -> Result<(), SandboxError> {
         || !matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     {
         return Err(unavailable(&format!(
-            "could not confirm network denial (curl exit {:?})",
-            result.exit_code
+            "could not confirm network denial (curl exit {:?}): {}",
+            result.exit_code,
+            result.stderr.trim()
         )));
     }
     Ok(())
