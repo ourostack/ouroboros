@@ -317,6 +317,7 @@ export class FrontendSessionService {
       return messageIds.length ? { unread: messageIds } : {}
     }
     try {
+      const cutOff = normalized.ephemeral ? [] : this.cutOffMessages(normalized)
       this.publish(normalized, "user_message", { text: normalized.message }, "user_message")
       this.publish(normalized, "turn_started", {}, "turn_started")
       const frontendEventSink = {
@@ -333,7 +334,9 @@ export class FrontendSessionService {
         friendId: normalized.friendId,
         channel: normalized.channel,
         sessionKey: normalized.sessionKey,
-        userMessage: normalized.message,
+        userMessage: cutOff.length
+          ? `[Ouro stopped while you were answering here, so you never finished answering this. You may already have done part of it: check before you do any of it again, and say what became of it.\n\n${cutOff.join("\n\n")}\n\nThe new message follows.]\n\n${normalized.message}`
+          : normalized.message,
         ...(normalized.shepherdSession ? { shepherdSession: normalized.shepherdSession } : {}),
         signal: controller.signal,
         latencyMode: "live",
@@ -386,6 +389,17 @@ export class FrontendSessionService {
       this.followUps.delete(turnId)
       this.activeSessions.delete(sessionIdentity)
     }
+  }
+
+  /** What the person said since the last turn that ended: the process died before it saved those words to the agent's session. */
+  private cutOffMessages(request: FrontendTurnRequest): string[] {
+    const ref = { agent: request.agent, friendId: request.friendId, sessionId: request.sessionKey }
+    let said: string[] = []
+    for (const event of this.journal?.replay(ref, { limit: Number.MAX_SAFE_INTEGER }).events ?? []) {
+      if (event.type === "user_message") said.push(String(event.data.text))
+      else if (event.type === "turn_completed" || event.type === "turn_failed" || event.type === "turn_cancelled") said = []
+    }
+    return said
   }
 
   private publishFrontendEvent(request: FrontendTurnRequest, event: FrontendTurnEvent): void {
