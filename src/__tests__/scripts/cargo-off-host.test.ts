@@ -206,15 +206,26 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "edited\n")
     fs.writeFileSync(path.join(repo, ".git/hooks/pre-push"), "#!/bin/bash\necho pushing >&2\n", { mode: 0o755 })
 
-    const run = cargo(["check"])
+    const run = cargo(["check", "-p", "a crate"])
     expect(run.status, run.stderr).toBe(0)
     const [notice, pushed] = run.stderr.split("pushing")
     expect(pushed).toBeDefined()
     expect(notice).toContain("uncommitted changes")
     expect(notice).toContain("public repository ourostack/ouroboros")
     expect(notice).toMatch(/anyone can still read the commit after/i)
-    expect(notice).toContain("cargo --private check")
+    expect(notice).toContain("cargo --private check -p a\\ crate")
     expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
+  })
+
+  it("names the GitHub repository Git resolves before trying the public push", () => {
+    const { repo, cargo, calls } = setUp()
+    git(repo, "remote", "set-url", "origin", "gh:ourostack/ouroboros.git")
+    git(repo, "config", "url.git@github.com:.insteadOf", "gh:")
+    // Only file transports are allowed, so the push cannot connect.
+    const run = cargo(["check"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain("public repository ourostack/ouroboros")
+    expect(calls()).toEqual([])
   })
 
   it("checks out the private worktree and reads the result without sending anything to origin", () => {
@@ -280,6 +291,8 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     const run = cargo(["--private", "check"])
     expect(run.status).toBe(1)
     expect(run.stderr).toContain(privateRepo)
+    expect(run.stderr).toContain("Nothing sent")
+    expect(run.stderr).not.toContain("git ls-remote")
     expect(calls()).toEqual([])
     expect(fs.existsSync(path.join(base, "transfers"))).toBe(false)
   })
