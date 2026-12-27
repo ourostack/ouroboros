@@ -82,6 +82,14 @@ struct ModelCall {
     turn: Option<(String, u32)>,
 }
 
+impl ModelCall {
+    fn is_owed_replay(&self) -> bool {
+        self.turn
+            .as_ref()
+            .is_some_and(|(key, _)| key.starts_with(ouro_arc::OWED_REPLAY_PREFIX))
+    }
+}
+
 impl ModelExecutor for Model {
     fn complete(
         &self,
@@ -521,6 +529,8 @@ impl Copy {
         // The harness's turn context can quote an earlier answer, including its reply header.
         asked
             .iter()
+            // An owed turn quotes the question. It has its own key and is checked separately.
+            .filter(|call| !call.is_owed_replay())
             .filter_map(|call| call.last.as_ref())
             .filter(|m| {
                 let skip = usize::from(ouro_mind::prompt::turn_context_of(m).is_some());
@@ -5284,11 +5294,14 @@ mod only_one_has {
     }
 
     /// The same account, which answers people too.
-    struct Answering(Arc<Mutex<Vec<String>>>);
+    #[derive(Default)]
+    struct Answering {
+        sent: Mutex<Vec<(String, String)>>,
+    }
 
     impl SenseHandler for Answering {
         fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-            self.0.lock().unwrap().push(p.text);
+            self.sent.lock().unwrap().push((p.idempotency_key, p.text));
             Ok(DeliveryReceipt {
                 external_message_id: "sent".into(),
                 delivered_at: 1,
@@ -5302,13 +5315,9 @@ mod only_one_has {
 
     /// Connects `account` to `home` in its phone's place, until its address is known there.
     fn reached_as(w: &World, home: &mut Copy, account: Arc<dyn SenseHandler>) {
-        let (_, token) = ensure_sense_token(&w.root(home.machine), "imessage").unwrap();
-        let mut config = ClientConfig::new("imessage", &token, Capabilities::default());
-        // The sense hangs up on a daemon quiet for four of these, which a busy runner can be.
-        // 1 s: Claude 12-25, the shortest that leaves it seconds; judgment, not measured.
-        config.heartbeat_override = Some(Duration::from_secs(1));
-        let wire = Arc::new(Wire(home.host.clone()));
-        let sense = SenseClient::start(config, wire, account, Arc::new(NullSink));
+        // Use the host's heartbeat. A faster first address report also makes a busy runner
+        // look disconnected mid-send, turning this handover into an unconfirmed-send replay.
+        let sense = w.connect_as("imessage", home, Capabilities::default(), account);
         std::mem::replace(&mut home.sense, sense).shutdown();
         let reached = || home.host.health("imessage").map(|h| h.addresses);
         while !home.host.is_connected("imessage") || reached().is_none_or(|at| at.is_empty()) {
@@ -5362,8 +5371,9 @@ mod only_one_has {
         for copy in [&home, &other] {
             copy.model.trace_turns.get_or_init(|| copy.store.clone());
         }
-        let sent = Arc::<Mutex<Vec<String>>>::default();
-        reached_as(&w, &mut home, Arc::new(Answering(Arc::clone(&sent))));
+        let phone = Arc::new(Answering::default());
+        reached_as(&w, &mut home, phone.clone());
+        let sent = &phone.sent;
         // What their Messages bring there by itself, in the person's own chat.
         let comes = |id: &str| {
             let mut text = w.message(id);
@@ -5415,8 +5425,6 @@ mod only_one_has {
             );
         }
         assert!(home.host.wait_idle(Duration::from_secs(30)));
-        let stuck_key = "imessage:imessage:bb:msg:stuck";
-        assert_eq!(turn_for(&home, "bb:msg:stuck").as_deref(), Some(stuck_key));
         // Nothing of it stays on the way.
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while !left_of_calls(&w).is_empty() {
@@ -5425,48 +5433,58 @@ mod only_one_has {
             std::thread::sleep(Duration::from_millis(100));
         }
 
-        let answered_once = |when: &str| {
+        let answered_once = |when: &str, ids: &[&str]| {
             let answers = sent.lock().unwrap().clone();
-            let stuck = answers
-                .iter()
-                .filter(|a| a.contains("question stuck"))
-                .count();
             let mut requests = Vec::new();
+            let mut owed = Vec::new();
             for copy in up {
                 for call in copy.model.asked.lock().unwrap().iter() {
                     let (key, attempt) = call.turn.as_ref().unwrap();
-                    if key == stuck_key {
-                        requests.push((copy.machine, *attempt, call.last.as_ref().unwrap().role));
+                    let request = (
+                        copy.machine,
+                        key.clone(),
+                        *attempt,
+                        call.last.as_ref().unwrap().role,
+                    );
+                    if call.is_owed_replay() {
+                        owed.push(request);
+                    } else if key.starts_with("imessage:") {
+                        requests.push(request);
                     }
                 }
             }
-            assert_eq!(
-                (answers.len(), stuck, other.sent()),
-                (2, 1, 0),
-                "{when}: {answers:?}; {stuck_key} requests: {requests:?}"
-            );
-            assert_eq!(
-                requests,
-                [("mini", 1, ouro_core::Role::User)],
-                "{when}: {stuck_key}; answers: {answers:?}"
-            );
-            let turn = home.store.turn_attempt(stuck_key).unwrap().unwrap();
-            assert_eq!(turn.attempts, 1, "{when}: {stuck_key}");
-            assert_eq!(home.asked("question stuck"), 1, "{when}");
+            let evidence = format!("{when}: {answers:?}; inbound: {requests:?}; owed: {owed:?}");
+            assert_eq!((answers.len(), other.sent()), (ids.len(), 0), "{evidence}");
+            assert_eq!(requests.len(), ids.len(), "{evidence}");
+            for (i, id) in ids.iter().enumerate() {
+                let key = format!("imessage:imessage:bb:msg:{id}");
+                let question = format!("question {id}");
+                assert_eq!(answers[i].0, format!("out:{key}:1"), "{evidence}");
+                assert!(answers[i].1.contains(&question), "{evidence}");
+                let turn = home.store.turn_attempt(&key).unwrap().unwrap();
+                assert_eq!(turn.attempts, 1, "{evidence}");
+                assert_eq!(
+                    requests[i],
+                    ("mini", key, 1, ouro_core::Role::User),
+                    "{evidence}"
+                );
+                assert_eq!(home.asked(&question), 1, "{evidence}");
+            }
+            assert!(owed.is_empty(), "{evidence}");
         };
-        answered_once("after handover");
+        answered_once("after handover", &["here", "stuck"]);
 
         // An hour later it comes by itself.
         w.pass(60 * MINUTE, &up);
         assert!(comes("stuck").duplicate);
-        answered_once("after late arrival");
-        assert_eq!(home.asked("question here"), 1);
+        answered_once("after late arrival", &["here", "stuck"]);
         assert!(home.shown_in_context("question stuck") > 0);
         // The photo waits for its own way: as its words alone, it would be lost.
         assert!(!comes("photo").duplicate);
         answered(3);
+        answered_once("after photo", &["here", "stuck", "photo"]);
         let answers = sent.lock().unwrap();
-        let to = |id: &str| answers.iter().filter(|a| a.contains(id)).count();
+        let to = |id: &str| answers.iter().filter(|(_, a)| a.contains(id)).count();
         let each = ["here", "stuck", "photo"].map(|id| to(&format!("question {id}")));
         assert_eq!(each, [1, 1, 1], "{answers:?}");
     }
