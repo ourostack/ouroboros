@@ -2959,6 +2959,7 @@ mod tests {
                 .unwrap()
                 .with_clock(Arc::clone(&clock) as Arc<dyn ouro_core::Clock>),
         );
+        daemon.capture_test_telemetry();
         daemon
             .arc_store()
             .unwrap()

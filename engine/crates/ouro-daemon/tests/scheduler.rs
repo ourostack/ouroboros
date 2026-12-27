@@ -993,6 +993,7 @@ fn habits_run_with_family_trust_by_default_and_honor_an_explicit_downgrade() {
     let t0830 = parse_iso8601_utc_ms("2026-12-10T08:30:00Z").unwrap();
     let clock = Arc::new(ManualClock::new(t0830));
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    daemon.capture_test_telemetry();
     let model = Arc::new(RecordingModel::new());
     let scheduler = BackgroundScheduler::new(
         Arc::clone(&daemon),

@@ -364,6 +364,24 @@ fn consequential_call_suspends_then_resumes_on_matching_digest() {
     };
     let err = resume_turn(&rig.deps(), &cfg(), &mut history, &bad).unwrap_err();
     assert_eq!(err, TurnError::Approval(ApprovalError::DigestMismatch));
+    let boundaries: Vec<_> = rig
+        .sink
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e.name.as_str(), "turn_start" | "turn_end"))
+        .collect();
+    assert_eq!(boundaries.len(), 4);
+    for pair in boundaries.as_chunks::<2>().0 {
+        assert_eq!(pair[0].name, "turn_start");
+        assert_eq!(pair[1].name, "turn_end");
+        assert_eq!(pair[0].attrs["turn_id"], pair[1].attrs["turn_id"]);
+    }
+    assert_ne!(
+        boundaries[0].attrs["turn_id"],
+        boundaries[2].attrs["turn_id"]
+    );
+    assert_eq!(boundaries[1].level, Level::Info);
+    assert_eq!(boundaries[3].level, Level::Warn);
 
     // A stranger cannot approve.
     let weak = ApprovalAnswer {
@@ -12456,6 +12474,11 @@ fn a_request_refused_again_after_repair_fails_the_turn() {
         TurnError::Model(ModelError::InvalidRequest(_))
     ));
     assert_eq!(rig.model.seen.lock().unwrap().len(), 2);
+    let events = rig.sink.events();
+    let end = events.last().unwrap();
+    assert_eq!(end.name, "turn_end");
+    assert_eq!(end.level, Level::Warn);
+    assert_eq!(end.attrs["turn_id"], events[0].attrs["turn_id"]);
 }
 
 #[test]

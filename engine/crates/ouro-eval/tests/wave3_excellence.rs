@@ -62,6 +62,7 @@ impl World {
             create_synthetic_bundle(dir.path(), "wave3", &FixtureOptions::default()).unwrap();
         let clock = Arc::new(ManualClock::new(NOW_MS));
         let mut daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+        daemon.capture_test_telemetry();
         if let Some(tools) = extra {
             daemon = daemon.with_extra_tools(tools);
         }

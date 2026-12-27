@@ -318,6 +318,7 @@ impl SenseWorld {
         let gate = Arc::new(Gate::default());
         let tools = TripTools::new(&gate);
         let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+        daemon.capture_test_telemetry();
         let daemon = Arc::new(daemon.with_extra_tools(tools.clone()));
         let host = build_sense_host(
             Arc::clone(&daemon),
@@ -661,6 +662,7 @@ fn a_control_api_turn_is_listed_in_status_and_steered_through_the_api() {
     let gate = Arc::new(Gate::default());
     let tools = TripTools::new(&gate);
     let daemon = Arc::new(Daemon::open(&root).unwrap().with_extra_tools(tools.clone()));
+    daemon.capture_test_telemetry();
     let model = trip_model();
     let mut server =
         ControlServer::start(Arc::clone(&daemon), model.clone(), None, control_config()).unwrap();
@@ -753,6 +755,7 @@ fn guidance_a_daemon_turn_never_saw_is_counted_in_its_report() {
         ])
     })));
     let daemon = Arc::new(Daemon::open(&root).unwrap());
+    daemon.capture_test_telemetry();
     let turn = {
         let daemon = Arc::clone(&daemon);
         let executor: Arc<dyn ModelExecutor> = model.clone();
