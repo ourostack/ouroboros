@@ -1966,7 +1966,11 @@ impl HabitRunner for LiveHabitRunner {
                 start: own,
                 evidence_first: true,
             },
-            (trust, None),
+            (
+                trust,
+                None,
+                crate::outbound_record::TakenSends::of(&history),
+            ),
         );
         let deps = TurnDeps {
             model: &model,
