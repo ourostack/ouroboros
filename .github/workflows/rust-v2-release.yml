@@ -329,7 +329,9 @@ jobs:
       # another team or identifier loses them on every Mac.
       # Apple only notarizes programs with the hardened runtime. Under it, macOS refuses the calendar,
       # contacts, photos, camera and microphone without asking, unless the program is signed with
-      # each one's entitlement. ouro-v2 runs the owner's commands and answers for them, so it gets them.
+      # each one's entitlement (seen on macOS 15 and 26, #4090). ouro-v2 runs the owner's commands and
+      # answers for them, so it gets them, and by Apple's documentation those for location and for
+      # controlling other apps, which weren't seen refused.
       - name: Sign with the Developer ID
         if: endsWith(matrix.target, '-apple-darwin')
         working-directory: engine/target/${{ matrix.target }}/release
@@ -363,8 +365,8 @@ jobs:
       # macOS checks a program it hasn't met before with Apple. A bare binary can't carry its
       # ticket, so each Mac looks it up online: when Apple is slower than the wait, the release goes
       # on and the ticket counts from the moment Apple grants it. A refusal stops the release, and so
-      # does an Apple that can't be reached or won't sign us in after three tries. A refusal after the
-      # wait shows at the next release, which sends the same programs.
+      # does an Apple that won't sign us in, can't be reached in three tries, or hangs on an upload.
+      # Nothing asks again about a release that went on; the next one's own answer should show it.
       - name: Notarize with Apple
         if: endsWith(matrix.target, '-apple-darwin')
         timeout-minutes: 15 # a guess, 2026-12-27, by the same agent as the wait below: 31 s was usual
@@ -377,10 +379,13 @@ jobs:
             xcrun notarytool "$@" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id 743GT2AJ24
           }
           ask() { # the field of Apple's answer, then the notarytool command
-            local field="$1" try answer; shift
-            for try in 1 2 3; do
-              if answer="$(notary "$@" --output-format json | jq -er "$field")"; then echo "$answer"; return; fi
-              sleep $((try * 10))
+            local field="$1" pause answer; shift
+            for pause in 10 20 0; do
+              if answer="$(notary "$@" --output-format json 2> "$RUNNER_TEMP/notary.err" | jq -er "$field")"; then echo "$answer"; return; fi
+              cat "$RUNNER_TEMP/notary.err" >&2
+              # Asking again with a sign-in Apple refused could lock the account.
+              if grep -qE '\b40[13]\b' "$RUNNER_TEMP/notary.err"; then return 1; fi
+              sleep "$pause"
             done
             return 1
           }
