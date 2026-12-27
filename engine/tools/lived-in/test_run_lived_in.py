@@ -111,6 +111,27 @@ class BlueBubblesMockTests(unittest.TestCase):
         self.assertFalse(bb.calls[0]["authorized"])
         self.assertNotIn("guess", json.dumps(bb.snapshot()))
 
+    def test_a_reply_target_lookup_only_finds_matching_messages_from_that_chat(self) -> None:
+        bb = self.start()
+        bb.add_inbound("plan", "The plan.")
+        bb.add_inbound("plan-b", "Another plan.")
+        bb.add_inbound("other", "Something else.")
+        url = f"{bb.url}/api/v1/message/query?password=pw-123"
+        query = {"chatGuid": li.CHAT_GUID, "limit": 10, "with": ["chat"],
+                 "where": [{"statement": "message.guid LIKE :prefix", "args": {"prefix": "PLAN%"}}]}
+        status, page = post_json(url, query)
+        self.assertEqual(status, 200)
+        self.assertEqual([row["guid"] for row in page["data"]], ["plan", "plan-b"])
+        self.assertEqual(page["metadata"], {"count": 2, "total": 2, "offset": 0, "limit": 10})
+        self.assertEqual(page["data"][0]["chats"], [{"guid": li.CHAT_GUID}])
+        self.assertEqual([row["originalROWID"] for row in page["data"]], [1, 2])
+        _, other = post_json(url, {**query, "chatGuid": "iMessage;-;+12025550199"})
+        self.assertEqual(other["data"], [])
+        _, short = post_json(url, {**query, "limit": 1})
+        self.assertEqual((len(short["data"]), short["metadata"]["total"]), (1, 2))
+        for invalid in ({"where": []}, {"limit": 0}, {"with": []}):
+            self.assertEqual(post_json(url, {**query, **invalid})[0], 400)
+
     def test_a_successful_edit_changes_what_the_recipient_sees(self) -> None:
         bb = self.start()
         guid = self.send(bb, "Here is the plan (")
@@ -338,6 +359,16 @@ class ModelMockTests(unittest.TestCase):
         self.assertEqual(events[1]["choices"][0]["finish_reason"], "tool_calls")
         self.assertTrue(done)
 
+    def test_the_model_streams_thinking_separately_from_its_answer(self) -> None:
+        model = self.start()
+        model.add_rule("route", li.when_user_says("Where?"),
+                       li.Reply(thinking="Read the map.", text="By the gate."))
+        events, done, _ = read_sse(f"{model.url}/chat/completions", self.ask("Where?"))
+        deltas = [e["choices"][0]["delta"] for e in events if e["choices"]]
+        self.assertTrue(done)
+        self.assertEqual(deltas[0].get("reasoning_content"), "Read the map.")
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "By the gate.")
+
     def test_a_held_reply_is_recorded_at_once_and_answered_on_release(self) -> None:
         model = self.start()
         held = threading.Event()
@@ -544,6 +575,49 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual((empty.final_role(), empty.final_text(), empty.prior_texts()), ("", "", []))
         self.assertEqual(li.message_text({"content": None}), "")
 
+    def test_a_limit_in_history_or_the_question_does_not_count_for_this_turn(self) -> None:
+        words = "Do not call on the train."
+        with_limit = {"role": "user", "content": f"{li.TURN_CONTEXT_OPEN}>\n{words}\n</turn_context>\nHi"}
+        question = {"role": "user", "content": f"{li.TURN_CONTEXT_OPEN}>\nother\n</turn_context>\n{words}"}
+        self.assertTrue(li.told_in_context([self.request([with_limit])], words))
+        for requests in ([], [self.request([with_limit, question])],
+                         [self.request([with_limit]), self.request([question])]):
+            self.assertFalse(li.told_in_context(requests, words))
+
+    def test_follow_ups_must_be_new_in_order_and_beside_the_tool_result(self) -> None:
+        read = {"role": "tool", "content": "Doors open at six"}
+        words = ["Friday instead", "after seven"]
+        both = {"role": "user", "content": "Friday instead\nafter seven"}
+
+        def heard(messages: List[Dict[str, Any]]) -> bool:
+            return li.heard_at_next_step(self.request(messages), "Doors open at six", words)
+
+        self.assertTrue(heard([read, both]))
+        for messages in ([both], [both, read], [read, {"role": "user", "content": words[0]}],
+                         [{"role": "user", "content": words[0]}, read, both],
+                         [read, {"role": "user", "content": f"{li.TURN_CONTEXT_OPEN}>\n{both['content']}"}],
+                         [read, {"role": "user", "content": "after seven\nFriday instead"}],
+                         [read, {"role": "user", "content": "Friday instead\nafter seven\nafter seven"}],
+                         [read, {"role": "tool", "content": both["content"]}]):
+            self.assertFalse(heard(messages))
+
+    def test_the_reply_address_and_original_must_both_reach_the_current_question(self) -> None:
+        address = {"conversation_id": li.CHAT_GUID, "sense": "imessage", "in_reply_to": "question"}
+        text = (f"{li.TURN_CONTEXT_OPEN}>\nreply_to: {json.dumps(address)}\nmessage_id: question\n"
+                '</turn_context>\n[message question, replying to me: "Tickets" (message news)]\nWhere?')
+
+        def shown(last: str) -> bool:
+            return li.has_reply_targets(self.request([{"role": "user", "content": text},
+                                                      {"role": "user", "content": last}]),
+                                        "news", "question")
+
+        self.assertTrue(shown(text))
+        for wrong in ("Where?", text.replace("message news", "message other"),
+                      text.replace("message_id: question", "message_id: other"),
+                      text.replace('"question"', '"news"'), text.replace(li.CHAT_GUID, "another"),
+                      text.replace(json.dumps(address), "{")):
+            self.assertFalse(shown(wrong))
+
     def test_a_rule_for_a_message_skips_an_inline_reply_that_quotes_it(self) -> None:
         first, reply = "Did the plumber confirm?", "Ask for a slot before ten."
         inline = self.request([{"role": "user", "content": first},
@@ -579,6 +653,25 @@ class ModelRequestTests(unittest.TestCase):
 
 
 class HelperTests(unittest.TestCase):
+    def test_local_time_can_cross_midnight_while_the_turn_starts(self) -> None:
+        zone = "Asia/Kathmandu"
+        line = f"Mon 28 Dec 12:00am, night ({zone}, Alex Synthetic's time)"
+        start = 1798395299  # 2026-12-27 18:14:59 UTC
+        self.assertTrue(li.shows_friend_time(line, zone, start, start + 1))
+        for wrong in (None, line.replace("12:00am", "6:15pm"), line.replace("Mon 28", "Sun 27"),
+                      line.replace(zone, "UTC"), line.replace("Alex Synthetic", "Jo")):
+            self.assertFalse(li.shows_friend_time(wrong, zone, start, start + 1))
+        self.assertFalse(li.shows_friend_time(line, zone, start, start))
+
+    def test_the_shared_pin_is_a_find_my_archive_with_synthetic_coordinates(self) -> None:
+        data = li.shared_pin("pin")
+        self.assertEqual(data["guid"], "pin")
+        archive = data["payloadData"]["$objects"]
+        url = archive[1]["URL"]["NS.relative"]
+        encoded = url.split("FindMyMessagePayloadZippedDataKey=")[1]
+        location = json.loads(zlib.decompress(base64.urlsafe_b64decode(encoded + "==="), -15))
+        self.assertEqual(location["initialLocation"], {"latitude": 12.3456, "longitude": -23.4567})
+
     def test_synthetic_png_is_a_valid_png(self) -> None:
         png = li.synthetic_png(4, 3)
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -692,6 +785,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(li.parse_scenarios(["r", "P"]), ["P", "R"])
         self.assertEqual(li.parse_scenarios(["u,s", "T"]), ["S", "T", "U"])
         self.assertEqual(li.parse_scenarios(["z,w", "X"]), ["W", "X", "Z"])
+        self.assertEqual(li.parse_scenarios(["ad,ab,aa,z,ac"]), ["Z", "AA", "AB", "AC", "AD"])
         with self.assertRaises(ValueError):
             li.parse_scenarios(["Q"])
 
@@ -738,10 +832,24 @@ class HelperTests(unittest.TestCase):
                  {"method": "POST", "path": "/api/v1/message/react"},
                  {"method": "POST", "path": "/api/v1/chat/c-1/typing"},
                  {"method": "DELETE", "path": "/api/v1/chat/c-1/typing"},
+                 {"method": "POST", "path": "/api/v1/message/query"},
                  {"method": "GET", "path": "/api/v1/attachment/a-1/download"}]
         self.assertEqual([c["path"] for c in li.reply_calls(calls)],
                          [c["path"] for c in calls[1:6]])
         self.assertEqual(li.reply_calls([]), [])
+
+    def test_chat_writes_distinguish_a_misrouted_answer_and_a_failed_reaction(self) -> None:
+        answer = {"method": "POST", "path": "/api/v1/message/text", "status": 200,
+                  "body": {"chatGuid": li.CHAT_GUID, "message": "Green."}}
+        group = {**answer, "body": {**answer["body"], "chatGuid": "iMessage;+;picnic"}}
+        heart = {"method": "POST", "path": "/api/v1/message/react", "status": 401,
+                 "body": {"chatGuid": li.CHAT_GUID, "reaction": "love", "selectedMessageGuid": "news"}}
+        typing = {"method": "POST", "path": "/api/v1/chat/c-1/typing"}
+        self.assertEqual(li.chat_writes([typing, answer, group, heart]), [
+            ("text", li.CHAT_GUID, None, "Green.", 200),
+            ("text", "iMessage;+;picnic", None, "Green.", 200),
+            ("react", li.CHAT_GUID, "news", "love", 401),
+        ])
 
     def test_read_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
