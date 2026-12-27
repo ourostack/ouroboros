@@ -91,6 +91,7 @@ import {
   fallsBackOn,
   firstReadyChainIndex,
   nextReadyChainIndex,
+  noteProviderChainFailed,
   noteProviderServed,
   providerFallbackChain,
   type ProviderChainEntry,
@@ -3870,6 +3871,8 @@ async function runCountedTurn(
     } catch {
       // The answer stands; attribution is best effort.
     }
+  } else if (terminalErrorClassification && fallbackChain.length > 0 && fallsBackOn(terminalErrorClassification)) {
+    noteProviderChainFailed({ agentName: owner?.agentName ?? getAgentName(), agentRoot: owner?.agentRoot ?? getAgentRoot(), chain: fallbackChain });
   }
   emitNervesEvent({
     event: "engine.turn_end",

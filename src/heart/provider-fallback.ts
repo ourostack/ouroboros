@@ -55,6 +55,7 @@ interface BackupEpisode {
 const cooldowns = new Map<string, Cooldown>()
 const episodes = new Map<string, BackupEpisode>()
 const lastNoticeAt = new Map<string, number>()
+const lastSilenceNoticeAt = new Map<string, number>()
 
 export type ProviderFallbackOwnerNotifier = (agentRoot: string, agentName: string, notice: { noticeId: string; text: string }) => void
 
@@ -70,6 +71,7 @@ export function resetProviderFallbackState(): void {
   cooldowns.clear()
   episodes.clear()
   lastNoticeAt.clear()
+  lastSilenceNoticeAt.clear()
 }
 
 function sameEntry(a: ProviderChainEntry, b: ProviderChainEntry): boolean {
@@ -178,10 +180,18 @@ function entryLabel(entry: ProviderChainEntry): string {
   return entry.model ? `${providerName(entry.provider)} (${entry.model})` : providerName(entry.provider)
 }
 
+/** What is known about the way back. Credit and keys may never come back, so nobody is told that they will. */
+const WAY_BACK: Partial<Record<ProviderErrorClassification, (name: string) => string>> = {
+  "usage-limit": (name) => `I can't see whether ${name} will get more credit. I try it again about once an hour and go back to it if it answers; until then I stay on the backup.`,
+  "auth-failure": (name) => `It stays that way until ${name} accepts the key again or gets a new one. I try it again about once an hour, and until then I stay on the backup.`,
+}
+
 function backupNoticeText(primary: ProviderChainEntry, backup: ProviderChainEntry, now: number): string {
+  const name = providerName(primary.provider)
   const cooldown = activeCooldown(primary, now)
   const reason = cooldown ? `is ${REASON_TEXT[cooldown.classification]}` : "hit a provider problem"
-  return `${providerName(primary.provider)} ${reason}, so I'm answering on ${entryLabel(backup)} as a backup. Nothing for you to do: I'll move back by myself once it recovers.`
+  const wayBack = (cooldown && WAY_BACK[cooldown.classification]?.(name)) ?? "Nothing for you to do: I'll move back by myself once it recovers."
+  return `${name} ${reason}, so I'm answering on ${entryLabel(backup)} as a backup. ${wayBack}`
 }
 
 function notifyOwner(agentRoot: string, agentName: string, notice: { noticeId: string; text: string }): void {
@@ -235,5 +245,33 @@ export function noteProviderServed(input: ProviderServedInput): void {
   notifyOwner(input.agentRoot, input.agentName, {
     noticeId: `provider-fallback:${input.agentName}:${now}`,
     text: backupNoticeText(primary, served, now),
+  })
+}
+
+/**
+ * Every entry in the chain failed, so a turn got no answer. When spent credit or a refused key is part of why, waiting won't
+ * fix it, so the owner is told, at most once a day. The notice needs no model.
+ */
+export function noteProviderChainFailed(input: Omit<ProviderServedInput, "index" | "lane">): void {
+  const now = input.now ?? Date.now()
+  const reasons = new Map<string, ProviderErrorClassification>()
+  for (const entry of input.chain) {
+    const cooldown = activeCooldown(entry, now)
+    if (cooldown && !reasons.has(providerName(entry.provider))) reasons.set(providerName(entry.provider), cooldown.classification)
+  }
+  const stuck = [...reasons.values()].some((reason) => WAY_BACK[reason] !== undefined)
+  emitNervesEvent({
+    level: "error",
+    component: "engine",
+    event: "engine.provider_chain_failed",
+    message: "no provider in the chain could answer the turn",
+    meta: { agentName: input.agentName, reasons: Object.fromEntries(reasons), ownerTold: stuck },
+  })
+  const last = lastSilenceNoticeAt.get(input.agentName)
+  if (!stuck || (last !== undefined && now - last < NOTICE_INTERVAL_MS)) return
+  lastSilenceNoticeAt.set(input.agentName, now)
+  notifyOwner(input.agentRoot, input.agentName, {
+    noticeId: `provider-chain-failed:${input.agentName}:${now}`,
+    text: `I can't answer anyone right now: ${[...reasons].map(([name, reason]) => `${name} is ${REASON_TEXT[reason]}`).join(", and ")}. I keep trying, and I answer again as soon as one of them does.`,
   })
 }
