@@ -1,0 +1,507 @@
+//! The day is read back once: what was missed in the moment is kept in the person's own words,
+//! checked against them, and shown only where its chat may be. Every person and message is made up.
+
+use ouro_arc::{ArcStore, InboundEvent, KIND_KEPT_WORDS, Record};
+use ouro_core::{
+    Clock, ManualClock, Message, ModelError, ModelEvent, ModelRequest, StopReason, Trust,
+};
+use ouro_daemon::heart::daily::{KIND_DAILY_READ, KIND_JOINED_CHATS, MARK};
+use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_mind::testing::ScriptedModel;
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
+
+const NOW: u64 = 1_796_860_800_000; // 2026-12-10T00:00:00Z
+const HOUR: u64 = 60 * 60 * 1000;
+const DAY: u64 = 24 * HOUR;
+const KIT: &str = "imessage:kit";
+const MEMO: &str = "Keep the orchard memo, Frank asked for it because the lease ends in May.";
+
+struct World {
+    _dir: tempfile::TempDir,
+    clock: Arc<ManualClock>,
+    daemon: Arc<Daemon>,
+}
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+/// An agent that knows Kit, Nora and Newsbot, and has had its first look at the clock.
+fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("daily.ouro");
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let agent = json!({
+        "name": "daily", "outward": lane, "inner": lane,
+        "senses": {"cli": {"enabled": true}, "imessage": {"enabled": true}},
+    });
+    write(&root, ".gitignore", "state/\n");
+    write(&root, "agent.json", &agent.to_string());
+    write(&root, "psyche/SOUL.md", "Keep promises.");
+    for (id, name, kind) in [
+        ("kit", "Kit", "human"),
+        ("nora", "Nora", "human"),
+        ("newsbot", "Newsbot", "agent"),
+    ] {
+        let friend = json!({
+            "id": id, "name": name, "kind": kind, "trustLevel": "friend",
+            "externalIds": [{"provider": "imessage-handle", "externalId": id}],
+        });
+        write(&root, &format!("friends/{id}.json"), &friend.to_string());
+    }
+    let clock = Arc::new(ManualClock::new(NOW));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let world = World {
+        _dir: dir,
+        clock,
+        daemon: Arc::new(daemon),
+    };
+    world.arc();
+    world.ticks(&Arc::new(answers(json!([]), json!([]), json!([]))), 1);
+    world
+}
+
+impl World {
+    fn arc(&self) -> ArcStore {
+        self.daemon.arc_store().unwrap()
+    }
+
+    /// `from` writes `text` in `chat`, an hour after the last thing that happened.
+    fn hears(&self, from: &str, chat: &str, text: &str) {
+        self.clock.advance(HOUR);
+        let now = self.clock.now_ms();
+        let payload = json!({"sense_id": "imessage", "params": {
+            "conversation_id": chat, "transport": "imessage", "sender_external_id": from,
+            "content_blocks": [{"kind": "text", "text": text}],
+            "transport_meta": {"message_id": format!("m{now}")},
+        }});
+        let key = format!("imessage:imessage:bb:msg:{now}");
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: &key,
+            payload: &payload,
+        };
+        self.arc().record_inbound(&event, now).unwrap();
+    }
+
+    fn ticks(&self, model: &Arc<ScriptedModel>, times: usize) {
+        let config = SchedulerConfig::default();
+        let scheduler = BackgroundScheduler::new(self.daemon.clone(), model.clone(), config);
+        for _ in 0..times {
+            scheduler.tick();
+        }
+    }
+
+    /// The day ends and `model` reads it back, with more ticks than there are steps.
+    fn reads_the_day(&self, model: ScriptedModel) -> Arc<ScriptedModel> {
+        let model = Arc::new(model);
+        self.clock.advance(DAY);
+        self.ticks(&model, 6);
+        model
+    }
+
+    fn lines(&self) -> Vec<Record> {
+        self.arc().list(KIND_KEPT_WORDS).unwrap()
+    }
+
+    fn recall(&self, session: &str, trust: Trust, input: Value) -> String {
+        let mut turn = TurnRequest::new(session, &format!("/tool recall_memory {input}"));
+        turn.trust = trust;
+        self.clock.advance(10);
+        self.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+        let saved = self.arc().session_history_blob(session).unwrap().unwrap();
+        let history: Vec<Value> = serde_json::from_str(&saved).unwrap();
+        let blocks = history.iter().rev().filter_map(|m| m["content"].as_array());
+        let result = blocks.flatten().find(|b| b["type"] == "tool_result");
+        result.unwrap()["content"].as_str().unwrap().into()
+    }
+}
+
+fn input(request: &ModelRequest) -> Value {
+    let Some(Message { content, .. }) = request.messages.first() else {
+        panic!("no message")
+    };
+    let text = serde_json::to_value(content).unwrap()[0]["text"].clone();
+    serde_json::from_str(text.as_str().unwrap()).unwrap_or(Value::Null)
+}
+
+/// Which of the three requests of a day this is, if it is one.
+fn step(request: &ModelRequest) -> &'static str {
+    let system = request.system.first().map_or("", |s| s.text.as_str());
+    if system.starts_with("You read one person's") {
+        "read"
+    } else if system.starts_with("You check notes") {
+        "check"
+    } else if system.starts_with("You look over") {
+        "join"
+    } else {
+        "turn"
+    }
+}
+
+fn say(answer: String) -> Result<Vec<ModelEvent>, ModelError> {
+    Ok(vec![
+        ModelEvent::TextDelta(answer),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ])
+}
+
+/// A model that finds `found` (`[text in the message, words, why]`) and answers the check and the
+/// joining with these.
+fn answers(found: Value, verdicts: Value, joined: Value) -> ScriptedModel {
+    ScriptedModel::new(Box::new(move |request, _| {
+        assert!(request.tools.is_empty() || step(request) == "turn");
+        say(match step(request) {
+            "read" => {
+                let chats = input(request)["chats"].as_array().unwrap().clone();
+                let messages = chats.iter().flat_map(|c| c["messages"].as_array().unwrap());
+                let mut lines = Vec::new();
+                for message in messages.filter(|m| m["n"].is_u64()) {
+                    for line in found.as_array().unwrap() {
+                        if message["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains(line[0].as_str().unwrap())
+                        {
+                            lines
+                                .push(json!({"n": message["n"], "words": line[1], "why": line[2]}));
+                        }
+                    }
+                }
+                json!({ "lines": lines }).to_string()
+            }
+            "check" => {
+                let count = input(request)["lines"].as_array().unwrap().len();
+                let ok = |n| json!({"line": n, "verdict": "ok"});
+                let said = verdicts.as_array().unwrap();
+                let all: Vec<_> = (1..=count)
+                    .map(|n| {
+                        said.iter()
+                            .find(|v| v["line"] == n)
+                            .cloned()
+                            .unwrap_or(ok(n))
+                    })
+                    .collect();
+                // In a fence, as some models answer.
+                format!("```json\n{}\n```", json!({ "lines": all }))
+            }
+            "join" => json!({ "joined": joined }).to_string(),
+            _ => "Fine.".into(),
+        })
+    }))
+}
+
+fn memo() -> ScriptedModel {
+    let line = json!([[
+        "orchard memo",
+        MEMO,
+        "Kit said Frank asked to keep the orchard memo."
+    ]]);
+    answers(line, json!([]), json!([]))
+}
+
+#[test]
+fn a_thing_missed_in_the_day_is_saved_with_its_words() {
+    let w = world();
+    w.hears("kit", "kit", "Morning!");
+    w.hears("kit", "kit", MEMO);
+    let said_at = w.clock.now_ms();
+    let model = w.reads_the_day(memo());
+
+    let lines = w.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0].body;
+    assert_eq!(line["who"], "Kit");
+    assert_eq!(line["words"], MEMO);
+    assert_eq!(line["session"], KIT);
+    assert_eq!(line["createdAt"], ouro_arc::format_iso8601_utc(said_at));
+    assert_eq!(
+        line["title"],
+        "Kit said Frank asked to keep the orchard memo."
+    );
+
+    // The second request is new, and holds the line and its message but not the rest of the day.
+    let requests = model.requests();
+    let check = requests.iter().find(|r| step(r) == "check").unwrap();
+    assert_eq!(check.messages.len(), 1);
+    assert_eq!(input(check)["lines"][0]["message"], MEMO);
+    assert!(input(check).get("chats").is_none());
+
+    // The chat itself has nothing left of it, so only the line can answer.
+    let own = w.recall("cli:main", Trust::Family, json!({"query": "orchard memo"}));
+    for part in [
+        "Kit",
+        "Frank asked for it because the lease ends in May",
+        "2026-12-10T02",
+    ] {
+        assert!(own.contains(part), "{part} in {own}");
+    }
+}
+
+#[test]
+fn a_line_that_says_more_than_the_person_did_is_fixed() {
+    let w = world();
+    w.hears("kit", "kit", "I might go to Lisbon in June, not sure yet.");
+    w.hears("kit", "kit", "Honestly the green one is fine.");
+    let found = json!([
+        [
+            "Lisbon",
+            "I might go to Lisbon in June",
+            "Kit is moving to Lisbon in June."
+        ],
+        ["green one", "Kit loves green", "Kit loves green."],
+    ]);
+    let checked = json!([
+        {"line": 1, "verdict": "fixed", "why": "Kit might go to Lisbon in June and isn't sure."},
+        {"line": 2, "verdict": "drop"},
+    ]);
+    let model = w.reads_the_day(answers(found, checked, json!([])));
+
+    let lines = w.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        lines[0].body["title"],
+        "Kit might go to Lisbon in June and isn't sure."
+    );
+    // Words the person never wrote are replaced by the message before anyone reads the line.
+    let requests = model.requests();
+    let check = requests.iter().find(|r| step(r) == "check").unwrap();
+    assert_eq!(
+        input(check)["lines"][1]["words"],
+        "Honestly the green one is fine."
+    );
+}
+
+#[test]
+fn a_day_already_read_saves_nothing_twice() {
+    let w = world();
+    w.hears("kit", "kit", MEMO);
+    w.hears("nora", "nora", "The spare key is with Frank.");
+    let model = Arc::new(answers(
+        json!([
+            ["orchard memo", MEMO, "Kit's memo."],
+            ["spare key", "with Frank", "Nora's key."]
+        ]),
+        json!([]),
+        json!([]),
+    ));
+    w.clock.advance(DAY);
+    // Each tick is a scheduler of its own, as after a restart.
+    for _ in 0..8 {
+        w.ticks(&model, 1);
+    }
+    assert_eq!(w.lines().len(), 2);
+    let asked = |what| model.requests().iter().filter(|r| step(r) == what).count();
+    assert_eq!((asked("read"), asked("check"), asked("join")), (2, 2, 1));
+}
+
+#[test]
+fn a_line_keeps_the_chat_it_came_from() {
+    let w = world();
+    w.hears("kit", "kit", MEMO);
+    w.hears("nora", "nora", "Frank's lease on the orchard ends in May.");
+    let found = json!([
+        [
+            "orchard memo",
+            MEMO,
+            "Kit said Frank asked to keep the orchard memo."
+        ],
+        [
+            "ends in May",
+            "Frank's lease on the orchard ends in May",
+            "Nora said when it ends."
+        ],
+    ]);
+    // The second group names one chat only, so it is none.
+    let joined = json!([
+        {"lines": [1, 2], "about": "the orchard lease"},
+        {"lines": [1], "about": "one memo"},
+    ]);
+    let model = w.reads_the_day(answers(found, json!([]), joined));
+
+    let mut chats: Vec<_> = w
+        .lines()
+        .iter()
+        .map(|l| l.body["session"].clone())
+        .collect();
+    chats.sort_by_key(Value::to_string);
+    assert_eq!(chats, [KIT, "imessage:nora"]);
+
+    // The agent is told once that the two chats are about one thing, with each line's chat.
+    assert_eq!(w.arc().list(KIND_JOINED_CHATS).unwrap().len(), 1);
+    let turns: Vec<_> = model
+        .requests()
+        .into_iter()
+        .filter(|r| step(r) == "turn")
+        .collect();
+    let told = turns
+        .iter()
+        .map(|r| serde_json::to_string(&r.messages).unwrap());
+    assert_eq!(told.filter(|t| t.contains("the orchard lease")).count(), 1);
+
+    // Kit's own chat gets Kit's words back, and never Nora's or the agent's note on them.
+    for trust in [Trust::Friend, Trust::Acquaintance] {
+        let kits = w.recall(KIT, trust, json!({"query": "orchard"}));
+        assert!(kits.contains("lease ends in May"), "{kits}");
+        assert!(
+            !kits.contains("Nora") && !kits.contains("ends in May\""),
+            "{kits}"
+        );
+        assert!(!kits.contains("asked to keep"), "{kits}");
+        let elsewhere = w.recall("imessage:frank", trust, json!({"query": "orchard"}));
+        assert!(!elsewhere.contains("lease"), "{elsewhere}");
+        for input in [json!({"kinds": ["diary"]}), json!({"friend": "nora"})] {
+            let refused = w.recall(KIT, trust, input);
+            assert!(refused.contains("a guest's turn can't use it"), "{refused}");
+        }
+    }
+}
+
+#[test]
+fn a_day_with_nothing_in_it_saves_nothing_and_asks_nothing() {
+    let w = world();
+    // Agents and people the agent doesn't know aren't read.
+    w.hears("newsbot", "newsbot", MEMO);
+    w.hears("+15550100", "+15550100", MEMO);
+    // Another session's words, handed to Kit's chat in Kit's name, aren't Kit's.
+    let handed = ouro_sense_host::relay::Handed {
+        from: "cli:main",
+        text: MEMO,
+        in_reply_to: None,
+        key: "k",
+    }
+    .framed();
+    w.hears("kit", "kit", &handed);
+    // Neither is what a program sends over the terminal known to be the owner's.
+    let mut turn = TurnRequest::new("release-watch", MEMO);
+    turn.trust = Trust::Own;
+    w.daemon.run_turn(&turn, &SyntheticModel).unwrap();
+    let model = w.reads_the_day(memo());
+    assert!(w.lines().is_empty());
+    assert!(model.requests().iter().all(|r| step(r) == "turn"));
+
+    w.hears("kit", "kit", "Morning!");
+    w.reads_the_day(memo());
+    assert!(w.lines().is_empty());
+}
+
+#[test]
+fn a_reading_that_fails_is_tried_again_and_holds_up_nobody_else() {
+    let w = world();
+    w.hears("kit", "kit", MEMO);
+    w.hears("nora", "nora", "The spare key is with Frank.");
+    let good = answers(
+        json!([
+            ["orchard memo", MEMO, "Kit's memo."],
+            ["spare key", "with Frank", "Nora's key."]
+        ]),
+        json!([]),
+        json!([]),
+    );
+    let handler = move |request: &ModelRequest, call: usize| {
+        if call == 0 {
+            return say("I couldn't find anything of note.".into());
+        }
+        let mut events = Vec::new();
+        for event in ouro_core::ModelExecutor::complete(&good, request, &Default::default())? {
+            events.push(event?);
+        }
+        Ok(events)
+    };
+    let model = Arc::new(ScriptedModel::new(Box::new(handler)));
+    let config = SchedulerConfig::default();
+    let scheduler = BackgroundScheduler::new(w.daemon.clone(), model.clone(), config);
+    w.clock.advance(DAY);
+    for _ in 0..5 {
+        scheduler.tick();
+    }
+    let kept: Vec<_> = w.lines().iter().map(|l| l.body["who"].clone()).collect();
+    assert_eq!(kept, ["Nora"]);
+    w.clock.advance(HOUR);
+    for _ in 0..3 {
+        scheduler.tick();
+    }
+    assert_eq!(w.lines().len(), 2);
+    let mark = w.arc().get_record(KIND_DAILY_READ, MARK).unwrap().unwrap();
+    assert_eq!(mark.body["throughMs"], NOW + DAY);
+}
+
+#[test]
+fn an_outage_loses_no_day_and_a_useless_answer_holds_up_none() {
+    let w = world();
+    let day = |w: &World, answer: fn() -> Result<Vec<ModelEvent>, ModelError>| {
+        let model = Arc::new(ScriptedModel::new(Box::new(move |_, _| answer())));
+        for _ in 0..30 {
+            w.clock.advance(HOUR);
+            w.ticks(&model, 1);
+        }
+    };
+    let through = |w: &World| {
+        let mark = w.arc().get_record(KIND_DAILY_READ, MARK).unwrap().unwrap();
+        mark.body["throughMs"].as_u64().unwrap()
+    };
+    w.hears("kit", "kit", MEMO);
+    w.clock.advance(DAY);
+    day(&w, || Err(ModelError::Unavailable("down".into())));
+    assert_eq!(through(&w), NOW);
+    w.ticks(&Arc::new(memo()), 2);
+    assert_eq!((through(&w), w.lines().len()), (NOW + DAY, 1));
+
+    w.hears("kit", "kit", MEMO);
+    day(&w, || say("Nothing of note.".into()));
+    assert!(through(&w) > NOW + DAY);
+    assert_eq!(w.lines().len(), 1);
+}
+
+#[test]
+fn chats_on_different_days_are_joined() {
+    let w = world();
+    let both = || {
+        answers(
+            json!([
+                ["orchard memo", MEMO, "Kit said why the memo is kept."],
+                [
+                    "ends in May",
+                    "Frank's lease on the orchard ends in May",
+                    "Nora said when it ends."
+                ],
+            ]),
+            json!([]),
+            json!([{"lines": [1, 2], "about": "the orchard lease"}]),
+        )
+    };
+    w.hears("kit", "kit", MEMO);
+    w.reads_the_day(both());
+    assert!(w.arc().list(KIND_JOINED_CHATS).unwrap().is_empty());
+    w.hears("nora", "nora", "Frank's lease on the orchard ends in May.");
+    w.reads_the_day(both());
+    assert_eq!(w.arc().list(KIND_JOINED_CHATS).unwrap().len(), 1);
+}
+
+#[test]
+fn a_day_too_long_for_the_model_is_read_in_parts() {
+    let w = world();
+    for n in 0..5 {
+        w.hears("kit", "kit", &format!("Message {n}. {MEMO}"));
+    }
+    let good = memo();
+    let handler = move |request: &ModelRequest, _: usize| {
+        let messages = input(request)["chats"][0]["messages"]
+            .as_array()
+            .map(Vec::len);
+        if step(request) == "read" && messages > Some(2) {
+            return Err(ModelError::ContextOverflow("too long".into()));
+        }
+        let mut events = Vec::new();
+        for event in ouro_core::ModelExecutor::complete(&good, request, &Default::default())? {
+            events.push(event?);
+        }
+        Ok(events)
+    };
+    w.reads_the_day(ScriptedModel::new(Box::new(handler)));
+    assert_eq!(w.lines().len(), 5);
+}

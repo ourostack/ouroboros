@@ -6,6 +6,7 @@ mod child_registry;
 mod control_api;
 mod copies;
 mod daemon_cache_and_context;
+mod daily_read;
 mod events;
 mod experiments;
 mod family_shell;

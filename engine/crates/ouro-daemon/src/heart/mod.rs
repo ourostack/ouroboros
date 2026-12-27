@@ -1,8 +1,10 @@
 //! Heart: the beat, and only the beat. The scheduler that fires habits and reminders on time,
-//! the tools the agent uses to set its own rhythm, the promise sweep, and the upkeep that keeps
+//! the tools the agent uses to set its own rhythm, the promise sweep, the
+//! daily look back, and the upkeep that keeps
 //! `state/` bounded.
 
 pub mod copies;
+pub mod daily;
 pub mod git;
 pub mod launchd;
 pub mod monitors;

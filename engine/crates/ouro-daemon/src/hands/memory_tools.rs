@@ -13,15 +13,16 @@ use crate::heart::obligations::{
     ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title, unkept,
 };
 use ouro_arc::{
-    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER,
-    MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions, Moment, MomentKind,
-    Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
+    ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_KEPT_WORDS, KIND_OBLIGATIONS,
+    KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions,
+    Moment, MomentKind, Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -270,10 +271,32 @@ impl MemoryTools {
         Value::Object(obj)
     }
 
+    /// The lines kept from what people said ([`crate::heart::daily`]), by id: in every chat, or
+    /// in `session` alone.
+    fn kept_words(&self, session: Option<&str>) -> Result<HashMap<String, Value>, String> {
+        let lines = self.store.list(KIND_KEPT_WORDS);
+        Ok(lines
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|line| session.is_none_or(|s| line.body["session"] == s))
+            .map(|line| (line.id, line.body))
+            .collect())
+    }
+
     fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
-        let kinds = parse_kinds(input)?;
+        let mut kinds = parse_kinds(input)?;
+        // A guest's turn may read what was said in its own chat, and nothing else.
+        let guest = ctx.trust.is_guest();
+        if guest {
+            if kinds.iter().any(|kind| kind != KIND_KEPT_WORDS)
+                || optional_str(input, "friend")?.is_some()
+            {
+                ctx.needs_own("recall_memory")?;
+            }
+            kinds = vec![KIND_KEPT_WORDS.into()];
+        }
+        let kept = self.kept_words(guest.then_some(ctx.session_id.as_str()))?;
         let limit = parse_limit(input)?;
         let status_raw = optional_str(input, "status")?;
         let status = status_raw.map(StatusFilter::parse);
@@ -300,7 +323,8 @@ impl MemoryTools {
             .sync_memory_index(Some(&self.bundle_root), now_ms)
             .map_err(|e| e.to_string())?;
         let keep = |hit: &MemoryHit| {
-            status.as_ref().is_none_or(|s| s.accepts(hit))
+            (hit.kind != KIND_KEPT_WORDS || kept.contains_key(&hit.id))
+                && status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
@@ -335,6 +359,29 @@ impl MemoryTools {
             filters.insert("until".into(), json!(raw));
         }
 
+        let show = |hit: &MemoryHit| {
+            let mut shown = self.hit_json(hit);
+            if hit.kind != KIND_KEPT_WORDS {
+                return shown;
+            }
+            let line = &kept[&hit.id];
+            for (name, field) in [
+                ("who", "who"),
+                ("words", "words"),
+                ("said_at", "createdAt"),
+                ("chat", "chat"),
+                ("session", "session"),
+                ("message_id", "messageId"),
+            ] {
+                shown[name] = line[field].clone();
+            }
+            if guest && let Some(shown) = shown.as_object_mut() {
+                // Why it was kept is the agent's own note. A guest gets what the chat already saw.
+                shown.remove("title");
+                shown.remove("snippet");
+            }
+            shown
+        };
         let mut payload = Map::new();
         if let Some(query) = query {
             payload.insert("query".into(), json!(query));
@@ -349,16 +396,15 @@ impl MemoryTools {
         };
         payload.insert("order".into(), json!(order));
         payload.insert("hit_count".into(), json!(hits.len()));
-        payload.insert(
-            "hits".into(),
-            Value::Array(hits.iter().map(|h| self.hit_json(h)).collect()),
-        );
+        payload.insert("hits".into(), Value::Array(hits.iter().map(show).collect()));
         if hits.is_empty() {
             payload.insert(
                 "hint".into(),
-                json!(
+                json!(if guest {
+                    "Nothing kept from this chat matched. A guest's turn searches only what was said in its own chat."
+                } else {
                     "Nothing matched; drop a filter or use fewer query words to widen the search."
-                ),
+                }),
             );
         }
         Ok(self.redacted_json(&Value::Object(payload)))
@@ -873,7 +919,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes and friend profiles. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only, redacts secrets, and needs Friend or Family trust.",
+                "Search what I remember: continuity records, diary, friend notes, friend profiles, and `kept_words`, what people said that I'd otherwise have missed: who, their exact words, when and in which chat, kept when each day is read back. What was said in one chat stays there. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only and redacts secrets. A guest's turn finds only the `kept_words` of its own chat.",
                 json!({
                     "type": "object",
                     "properties": {

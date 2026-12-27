@@ -15,9 +15,9 @@
 //! `[care:<id> status=active]`, and a closed record never appears as open.
 
 use ouro_arc::{
-    ArcStore, KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_NOTES,
-    KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MAX_MEMORY_LIMIT, MemoryHit,
-    MemorySearchOptions, day_from_ms,
+    ArcStore, KIND_CARES, KIND_DIARY, KIND_EPISODES, KIND_FRIENDS, KIND_HABITS, KIND_KEPT_WORDS,
+    KIND_NOTES, KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MAX_MEMORY_LIMIT,
+    MemoryHit, MemorySearchOptions, day_from_ms,
 };
 use ouro_sense_host::friends::ExternalId;
 use serde_json::Value;
@@ -86,6 +86,7 @@ pub(crate) fn kind_label(kind: &str) -> &str {
         KIND_HABITS => "habit",
         KIND_DIARY => "diary",
         KIND_NOTES => "note",
+        KIND_KEPT_WORDS => "kept-words",
         KIND_FRIENDS => "friend",
         other => other,
     }
