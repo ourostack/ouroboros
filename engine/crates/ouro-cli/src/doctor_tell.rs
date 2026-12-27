@@ -66,8 +66,9 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
             return false;
         };
         let reported = m.agent == INFRA || lines.iter().any(|l| l.area == "lanes");
-        // Only an explicit retained result clears either generation of login alert.
-        if line == OLD_LOGIN || line.strip_prefix("custody: ") == Some(LOGIN_AT_BOOT) {
+        // Only an explicit retained result clears either generation of login alert. A later
+        // replacement has a key of its own and doesn't clear the earlier one.
+        if line == OLD_LOGIN || line.strip_prefix("custody: ").is_some_and(at_login) {
             return !reported
                 || !lines
                     .iter()
@@ -79,6 +80,11 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                 _ => line.starts_with(&format!("{}:", l.area)),
             })
     })
+}
+
+/// Whether a line's `problem` is a login keychain replaced at a past restart.
+fn at_login(problem: &str) -> bool {
+    problem.starts_with(LOGIN_AT_BOOT)
 }
 
 fn actionable(line: &Line) -> bool {
@@ -136,7 +142,7 @@ fn to_say<'a>(
         // Checking the affected sign-ins can't change what happened at boot.
         at.get(k).is_none_or(|&at| {
             l.area != HABITS
-                && l.problem.as_deref() != Some(LOGIN_AT_BOOT)
+                && !l.problem.as_deref().is_some_and(at_login)
                 && actionable(l)
                 && peers::say_again(at, now)
         })
@@ -835,7 +841,7 @@ mod tests {
     #[test]
     fn login_replacement_is_news_once_not_a_recurring_repair() {
         let mut replacement = line("custody", false, "replaced at this boot");
-        replacement.problem = Some(LOGIN_AT_BOOT.into());
+        replacement.problem = Some(format!("{LOGIN_AT_BOOT} 1"));
         let red = vec![(member("one"), vec![replacement])];
         let first = to_say(&red, &BTreeMap::new(), 0);
         assert_eq!(first.len(), 1);
