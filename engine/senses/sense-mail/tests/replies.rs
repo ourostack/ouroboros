@@ -294,9 +294,13 @@ impl Rig {
             request_id: id.into(),
             action,
             args,
-            deadline: now_ms() + 3_000,
+            deadline: now_ms() + 60_000,
         };
-        assert!(self.host.push(method::ACTION_REQUEST, &request, None));
+        self.send(&request)
+    }
+
+    fn send(&self, request: &ActionRequest) -> ActionResult {
+        assert!(self.host.push(method::ACTION_REQUEST, request, None));
         loop {
             match self.host.recv(Duration::from_secs(3)) {
                 Some(
@@ -484,7 +488,7 @@ fn waiting_mail_starts_a_turn_once_its_sender_is_let_in_and_not_after_they_are_t
     let mail_decides = ActionName::MailDecideSender;
     let done = rig.act("a1", mail_decides, args("allow", "Ari asked"));
     assert_eq!(done.status, ActionStatus::Ok);
-    assert_eq!(done.result.unwrap(), json!({"changed": true, "started": 1}));
+    assert_eq!(done.result.unwrap(), brought(true, 1, false));
     let turn = rig.inbound();
     assert_eq!(turn["conversation_id"], "new@example.org");
     assert_eq!(turn["thread_id"], "<n1@example.org>");
@@ -500,7 +504,7 @@ fn waiting_mail_starts_a_turn_once_its_sender_is_let_in_and_not_after_they_are_t
     rig.mail.deliver(from_new("n2"));
     assert_eq!(rig.sense.poll_now().unwrap(), 0);
     let back = rig.act("a3", mail_decides, args("allow", "Ari asked"));
-    assert_eq!(back.result.unwrap(), json!({"changed": true, "started": 2}));
+    assert_eq!(back.result.unwrap(), brought(true, 2, false));
     assert_eq!(rig.sense.poll_now().unwrap(), 0);
     assert_eq!(rig.inbound()["thread_id"], "<n2@example.org>");
     assert_eq!(rig.inbound()["thread_id"], "<n3@example.org>");
@@ -526,6 +530,10 @@ fn write(rig: &Rig, sender: &str, count: u64, age: u64) {
     }
 }
 
+fn brought(changed: bool, started: u64, more: bool) -> Value {
+    json!({"changed": changed, "started": started, "could_not_start": 0, "more": more})
+}
+
 fn let_in(rig: &Rig, id: &str) -> ActionResult {
     let args = json!({"sender": "bo@example.org", "action": "allow", "reason": "Ari asked"});
     rig.act(id, ActionName::MailDecideSender, args)
@@ -539,7 +547,7 @@ fn mail_older_than_the_newest_25_starts_a_turn_when_its_sender_is_let_in() {
     assert_eq!(rig.sense.poll_now().unwrap(), 25);
 
     let done = let_in(&rig, "a1").result.unwrap();
-    assert_eq!(done, json!({"changed": true, "started": 1}));
+    assert_eq!(done, brought(true, 1, false));
     let turns = rig.turns.lock().unwrap().split_off(0);
     let theirs: Vec<_> = (turns.iter())
         .filter(|t| t["conversation_id"] == "bo@example.org")
@@ -551,11 +559,48 @@ fn mail_older_than_the_newest_25_starts_a_turn_when_its_sender_is_let_in() {
     );
 
     // Again, and again once the sense has forgotten: nothing starts twice.
-    let nothing = json!({"changed": false, "started": 0});
+    let nothing = brought(false, 0, false);
     assert_eq!(let_in(&rig, "a2").result.unwrap(), nothing);
     assert!(rig.turns.lock().unwrap().is_empty());
     let rig = rig.restart();
     assert_eq!(let_in(&rig, "a3").result.unwrap(), nothing);
+    rig.sense.stop();
+}
+
+#[test]
+fn a_long_backlog_comes_25_at_a_time_and_says_what_could_not_start() {
+    let rig = Rig::start(config(None));
+    write(&rig, "bo@example.org", 28, 900);
+    let mut forged = mail(
+        "forged",
+        "bo@example.org",
+        envelope(None, None, None, "Hello"),
+    );
+    forged.authentication.as_mut().unwrap().dmarc = MailAuthenticationState::Fail;
+    rig.mail.deliver(forged);
+    let mut done = brought(true, 25, true);
+    done["could_not_start"] = json!(1);
+    assert_eq!(let_in(&rig, "a1").result.unwrap(), done);
+    assert_eq!(let_in(&rig, "a2").result.unwrap(), brought(false, 3, false));
+    rig.sense.stop();
+}
+
+#[test]
+fn a_decision_that_waited_too_long_is_not_saved() {
+    let rig = Rig::start(config(None));
+    let request = ActionRequest {
+        meta: rig.host.meta(),
+        request_id: "late".into(),
+        action: ActionName::MailDecideSender,
+        args: json!({"sender": "bo@example.org", "action": "allow", "reason": "Ari asked"}),
+        deadline: now_ms() + 10_000,
+    };
+    let error = rig.send(&request).error.unwrap();
+    assert!(error.message.contains("nothing was decided"), "{error:?}");
+    assert_eq!(
+        rig.mail.policies.lock().unwrap()[0].matcher.value,
+        "friend@example.com"
+    );
     rig.sense.stop();
 }
 
@@ -571,7 +616,7 @@ fn a_sender_let_in_while_the_mail_service_fails_gets_the_rest_on_a_repeat() {
     }
     *rig.mail.parts_left.lock().unwrap() = usize::MAX;
     let done = let_in(&rig, "a2").result.unwrap();
-    assert_eq!(done, json!({"changed": false, "started": 3}));
+    assert_eq!(done, brought(false, 3, false));
     rig.sense.stop();
 }
 

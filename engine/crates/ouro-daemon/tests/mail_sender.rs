@@ -34,6 +34,9 @@ impl SenseHandler for Mail {
             match req.args["sender"].as_str().unwrap() {
                 "old@example.com" => json!({"changed": true}),
                 "again@example.com" => json!({"changed": false, "started": 0}),
+                "much@example.com" => {
+                    json!({"changed": true, "started": 25, "could_not_start": 1, "more": true})
+                }
                 _ => json!({"changed": true, "started": 2}),
             },
         )
@@ -146,11 +149,9 @@ fn family_lets_a_sender_in_or_turns_them_away_with_one_call() {
             json!(2),
             "The 2 messages they had waiting",
         ),
-        (
-            "again@example.com",
-            json!(0),
-            "No message of theirs was left",
-        ),
+        ("again@example.com", json!(0), "No waiting message"),
+        ("much@example.com", json!(25), "1 could not"),
+        ("much@example.com", json!(25), "repeat this"),
         ("old@example.com", Value::Null, "older version"),
     ] {
         let (error, text) = w.call(Trust::Family, sender, "let_in");

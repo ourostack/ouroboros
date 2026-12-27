@@ -132,9 +132,9 @@ const LOCATE_WAIT: Duration = Duration::from_secs(80);
 /// The sense that reads and sends the agent's mail.
 const MAIL_SENSE: &str = "mail";
 /// How long `mail_sender` waits: the mail service gets up to 15 seconds each for a mailbox read
-/// already under way, the decision, and each part of the sender's waiting mail. The host drops an
-/// action after 60 seconds, so waiting longer brings nothing. Chosen by the agent fixing #4079 on
-/// 2026-12-27; each answer normally takes about a second.
+/// already under way, the decision, and each part of the sender's waiting mail, and the sense
+/// stops 15 seconds before the action's 60-second deadline to answer. Chosen by the agent fixing
+/// #4079 on 2026-12-27.
 const DECIDE_WAIT: Duration = Duration::from_secs(60);
 /// The sense that places phone calls.
 const VOICE_SENSE: &str = "voice";
@@ -871,7 +871,7 @@ impl DaemonTools {
         let result = host
             .wait_action_result(&request, DECIDE_WAIT)
             .ok_or_else(|| {
-                harness_gap("the mail sense didn't answer in time; it's safe to repeat")
+                harness_gap("the mail sense didn't answer in time. The decision may be saved, and turns on their waiting mail may have started; it's safe to repeat")
             })?;
         match (result.status, result.result) {
             (ActionStatus::Ok, Some(done)) => {
@@ -885,11 +885,22 @@ impl DaemonTools {
                         "Their mail is kept unread and starts nothing from now on.".to_string(),
                     (_, Some(started)) => {
                         answer["waiting_messages_started"] = json!(started);
-                        let now = match started {
-                            0 => "No message of theirs was left waiting.".to_string(),
+                        let mut now = match started {
+                            0 => "No waiting message of theirs starts a turn now.".to_string(),
                             1 => "The 1 message they had waiting starts a turn now.".to_string(),
                             n => format!("The {n} messages they had waiting start turns now."),
                         };
+                        if let Some(lost @ 1..) = done["could_not_start"].as_u64() {
+                            answer["waiting_messages_not_started"] = json!(lost);
+                            now += &format!(
+                                " {lost} could not: unreadable, or not proven to be theirs, or \
+                                 you don't take messages from them."
+                            );
+                        }
+                        if done["more"] == true {
+                            now += " There may be more: once you've answered these, repeat this \
+                                     to bring the rest.";
+                        }
                         format!("{now} Their mail starts a turn from now on.")
                     }
                     // A mail sense from before it said how many.

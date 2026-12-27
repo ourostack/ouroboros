@@ -26,8 +26,8 @@ use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
     ActionName, ActionRequest, ActionResult, Capabilities, ClientConfig, ContentBlock,
-    DeliveryReceipt, InboundParams, OutboundKind, OutboundParams, RpcError, SenseClient,
-    SenseHandler, code, now_ms,
+    DeliveryReceipt, InboundAck, InboundParams, OutboundKind, OutboundParams, RpcError,
+    SenseClient, SenseHandler, code, now_ms,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -158,21 +158,35 @@ impl MailHandler {
     }
 
     /// Saves a decision on a sender. Letting one in also starts turns on what they wrote while
-    /// they waited, and says on how many messages.
-    fn decide(&self, d: &Decision) -> Result<Value, RpcError> {
-        if d.action != MailSenderPolicyAction::Allow {
-            let changed = self.adapter.decide_sender(&d.sender, d.action, &d.reason)?;
-            return Ok(json!({"changed": changed}));
-        }
+    /// they waited, and says on how many messages. Decisions are saved one at a time, and one that
+    /// waited too long isn't, so it can't replace a newer one.
+    fn decide(&self, d: &Decision, deadline: u64) -> Result<Value, RpcError> {
+        let nothing_done = |why: &str| {
+            RpcError::new(
+                code::RETRYABLE,
+                format!("{why}, so nothing was decided; it's safe to repeat"),
+            )
+        };
         let started = self.intake.get().and_then(|(c, i)| Some((c.upgrade()?, i)));
         let Some((client, intake)) = started else {
-            return Err(RpcError::new(
-                code::RETRYABLE,
-                "the mail sense is still starting, so nothing was decided; it's safe to repeat",
-            ));
+            return Err(nothing_done("the mail sense is still starting"));
         };
-        let (changed, started) = intake.let_in(&client, &d.sender, &d.reason)?;
-        Ok(json!({"changed": changed, "started": started}))
+        let stop_at = deadline.saturating_sub(ANSWER_MARGIN_MS);
+        let _reading = lock(&intake.reading);
+        if now_ms() >= stop_at {
+            return Err(nothing_done("reading the mailbox took too long"));
+        }
+        let changed = self.adapter.decide_sender(&d.sender, d.action, &d.reason)?;
+        if d.action != MailSenderPolicyAction::Allow {
+            return Ok(json!({"changed": changed}));
+        }
+        let brought = intake.bring_waiting(&client, d, stop_at)?;
+        Ok(json!({
+            "changed": changed,
+            "started": brought.started,
+            "could_not_start": brought.could_not_start,
+            "more": brought.more,
+        }))
     }
 }
 
@@ -293,7 +307,7 @@ impl SenseHandler for MailHandler {
         let decided = if request.action == ActionName::MailDecideSender {
             serde_json::from_value::<Decision>(request.args.clone())
                 .map_err(|e| RpcError::new(code::TERMINAL, e.to_string()))
-                .and_then(|d| self.decide(&d))
+                .and_then(|d| self.decide(&d, request.deadline))
         } else {
             Err(RpcError::new(
                 code::UNSUPPORTED,
@@ -416,6 +430,7 @@ impl MailSense {
             seen: Mutex::new(SeenRing::new(8192)),
             threads,
             health: Arc::clone(&health),
+            shutdown: Arc::clone(&shutdown),
             reading: Mutex::new(()),
         });
         let _ = (handler.intake).set((Arc::downgrade(&client), Arc::clone(&intake)));
@@ -485,21 +500,35 @@ impl MailSense {
 }
 
 enum ItemDisposition {
-    /// The host has it: `fresh` when it got it just now and a turn answers it.
-    Delivered {
-        fresh: bool,
-    },
+    /// The host has it, and said whether it had it before and whether a turn answers it.
+    Delivered(InboundAck),
     SettledWithoutDelivery,
     RetryLater,
 }
 
 fn hand_to_host(client: &SenseClient, params: &InboundParams) -> ItemDisposition {
     match client.send_inbound(params) {
-        Ok(ack) => ItemDisposition::Delivered {
-            fresh: ack.accepted && !ack.duplicate,
-        },
+        Ok(ack) => ItemDisposition::Delivered(ack),
         Err(_) => ItemDisposition::RetryLater,
     }
+}
+
+/// How many waiting messages one decision starts turns on, at most. The daemon queues 64 for all
+/// senses together, and turns away everyone's messages beyond that. Chosen by the agent fixing
+/// #4079 on 2026-12-27: as many as one read of the mailbox could always hand over.
+const MAX_STARTED: usize = 25;
+/// How long before an action's deadline to stop, so its answer still gets there: one request to
+/// the mail service may take 15 seconds. Same author and date.
+const ANSWER_MARGIN_MS: u64 = 15_000;
+
+/// What letting someone in did with the mail they had waiting.
+#[derive(Default)]
+struct Brought {
+    started: usize,
+    /// Those that can't be opened, failed the sender check, or are from someone the host refuses.
+    could_not_start: usize,
+    /// Whether some may be left for a repeat.
+    more: bool,
 }
 
 /// Mail on its way from the mailbox to the host.
@@ -510,7 +539,9 @@ struct Intake {
     seen: Mutex<SeenRing>,
     threads: Arc<ThreadBook>,
     health: Arc<MailHealth>,
-    /// Held while mail is read and handed over, so letting someone in counts all it starts.
+    shutdown: Arc<ShutdownSignal>,
+    /// Held while mail is read and handed over, or a sender is decided on, so letting someone in
+    /// counts all it starts.
     reading: Mutex<()>,
 }
 
@@ -540,7 +571,7 @@ impl Intake {
         messages.sort_by_key(|m| m.received_at_ms);
         let mut delivered = 0;
         for item in &messages {
-            if let Some(ItemDisposition::Delivered { .. }) =
+            if let Some(ItemDisposition::Delivered(_)) =
                 self.take_in(client, item, &sender_policies)
             {
                 delivered += 1;
@@ -549,18 +580,15 @@ impl Intake {
         Ok(delivered)
     }
 
-    /// Lets `sender` in and hands the host what they wrote while they waited, however old. Says
-    /// whether the decision changed anything, and how many messages start a turn: none that did
-    /// before, since the host knows each message it has had, even after a restart.
-    fn let_in(
+    /// Hands the host what the sender just let in by `d` wrote while they waited, however old,
+    /// until `stop_at`. None starts a turn twice: the host knows each message it has had, even
+    /// after a restart. The caller holds `reading`.
+    fn bring_waiting(
         &self,
         client: &SenseClient,
-        sender: &str,
-        reason: &str,
-    ) -> Result<(bool, usize), RpcError> {
-        let _reading = lock(&self.reading);
-        let allow = MailSenderPolicyAction::Allow;
-        let changed = self.adapter.decide_sender(sender, allow, reason)?;
+        d: &Decision,
+        stop_at: u64,
+    ) -> Result<Brought, RpcError> {
         let decided = [MailSenderPolicyRecord {
             schema_version: 1,
             policy_id: "just-let-in".into(),
@@ -568,41 +596,59 @@ impl Intake {
             scope: "native".into(),
             matcher: MailSenderPolicyMatch {
                 kind: SenderPolicyMatchKind::Email,
-                value: sender.into(),
+                value: d.sender.clone(),
             },
-            action: allow,
-            reason: reason.into(),
+            action: d.action,
+            reason: d.reason.clone(),
             created_at: String::new(),
         }];
-        let unfinished = |started: usize, why: &str| {
+        let unfinished = |started: usize, code: i64, why: &str| {
+            let next = match code {
+                code::RETRYABLE => " Repeat this to bring the rest; nothing starts twice.",
+                _ => "",
+            };
             RpcError::new(
-                code::RETRYABLE,
+                code,
                 format!(
                     "They are let in, and {started} of their waiting messages started turns, but \
-                     not all of them could be brought: {why}. Repeat this to bring the rest; \
-                     nothing starts twice."
+                     not all of them could be brought: {why}.{next}"
                 ),
             )
         };
-        let mut started = 0;
+        let mut brought = Brought::default();
         let mut after = None;
         loop {
-            let page = (self.adapter.waiting_from(sender, after.as_deref()))
-                .map_err(|e| unfinished(started, &e.message))?;
+            let page = (self.adapter.waiting_from(&d.sender, after.as_deref()))
+                .map_err(|e| unfinished(brought.started, e.code, &e.message))?;
             for item in &page.messages {
+                if brought.started == MAX_STARTED || self.out_of_time(stop_at) {
+                    brought.more = true;
+                    return Ok(brought);
+                }
                 match self.take_in(client, item, &decided) {
-                    Some(ItemDisposition::Delivered { fresh: true }) => started += 1,
+                    None => {}
+                    Some(ItemDisposition::Delivered(ack)) if ack.duplicate => {}
+                    Some(ItemDisposition::Delivered(ack)) if ack.accepted => brought.started += 1,
                     Some(ItemDisposition::RetryLater) => {
-                        return Err(unfinished(started, "the daemon didn't take one"));
+                        let why = "the daemon is busy or away";
+                        return Err(unfinished(brought.started, code::RETRYABLE, why));
                     }
-                    _ => {}
+                    Some(_) => brought.could_not_start += 1,
                 }
             }
-            match page.next {
-                Some(next) => after = Some(next),
-                None => return Ok((changed, started)),
+            let Some(next) = page.next else {
+                return Ok(brought);
+            };
+            if self.out_of_time(stop_at) {
+                brought.more = true;
+                return Ok(brought);
             }
+            after = Some(next);
         }
+    }
+
+    fn out_of_time(&self, stop_at: u64) -> bool {
+        now_ms() >= stop_at || self.shutdown.wait(Duration::ZERO)
     }
 
     /// Hands one message to the host, once for each place it lands, so mail that waited starts its
@@ -633,7 +679,7 @@ impl Intake {
             self.telemetry.as_ref(),
             &self.threads,
         );
-        if let ItemDisposition::Delivered { .. } = done {
+        if let ItemDisposition::Delivered(_) = done {
             self.health.record_inbound(now_ms());
         }
         if !matches!(done, ItemDisposition::RetryLater) {
