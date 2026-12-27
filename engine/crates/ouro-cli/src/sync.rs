@@ -190,6 +190,18 @@ impl Repo<'_> {
         format!("refs/remotes/{}/{}", self.to.remote, self.to.branch)
     }
 
+    fn state_files(&self, revision: &str) -> Result<Vec<String>, String> {
+        self.list(&[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            revision,
+            "--",
+            "state",
+        ])
+    }
+
     /// Apple Git 2.50.1 can report no commits for this filter without an explicit diff.
     /// Ask for names, including on merged branches, but allow a deletion from the remote.
     fn check_outgoing_state(
@@ -273,9 +285,14 @@ impl Repo<'_> {
                     &head,
                     &tracked,
                 )?;
+                if !base.is_empty() && !self.state_files(&base)?.is_empty() {
+                    return Err(format!(
+                        "git tracks {tracked:?} and state/ files are already on the remote. Save any staged edits, then run `git rm -rf --cached -- state` in the bundle. Sync will commit the removal. The files stay on disk and in earlier remote history"
+                    ));
+                }
             }
             return Err(format!(
-                "git tracks {tracked:?}. Save any staged edits you need, then run `git rm -rf --cached -- state` in the bundle. This keeps the files on disk. Sync will commit any removal; earlier remote history stays intact"
+                "git tracks {tracked:?}. These files are only staged. Save any edits that exist only in the index, then run `git rm -rf --cached -- state` in the bundle. This keeps the files on disk"
             ));
         }
         Ok(())
@@ -765,8 +782,11 @@ impl Repo<'_> {
         again: &mut u8,
         left_out: &mut Vec<String>,
     ) -> Result<(), String> {
-        if !self.git(&["ls-tree", theirs, "--", "state"])?.is_empty() {
-            return Err("the remote has files under state/, which would replace this machine's own. Remove them there first".into());
+        let state = self.state_files(theirs)?;
+        if !state.is_empty() {
+            return Err(format!(
+                "the remote has {state:?}, which would replace this machine's own files. In a checkout that already tracks them, save any staged edits, run `git rm -rf --cached -- state`, commit the removal and push. This keeps the files on disk"
+            ));
         }
         self.ready()?;
         let to = if self.count(&format!("{theirs}..{ours}"))? == 0 {
@@ -2675,7 +2695,12 @@ exec git "$@"
             "cd twin.ouro && {id} && echo old > state/x && git add -f state && git commit -qm old && git push -q origin main"
         ));
         assert!(!w.sync());
-        assert!(w.line().1.contains("state/x") && !w.line().1.contains("reset"));
+        let said = w.line().1;
+        assert!(
+            said.contains("state/x") && said.contains("already on the remote"),
+            "{said}"
+        );
+        assert!(!said.contains("git reset"), "{said}");
         follow_state_advice(&w);
         assert_eq!(w.sh("cat twin.ouro/state/x"), "old");
         assert_eq!(w.sh("git --git-dir=remote.git ls-tree main -- state"), "");
@@ -2686,6 +2711,15 @@ exec git "$@"
               cd other && mkdir state && echo old > state/ouro.db && git add -f state && git commit -qm state && git push -q");
         assert!(!w.sync());
         assert_eq!(w.sh("cat twin.ouro/state/ouro.db"), "live");
+        let said = w.line().1;
+        assert!(said.contains("state/ouro.db"), "{said}");
+        let repair = said.split('`').find(|s| s.starts_with("git rm ")).unwrap();
+        w.sh(&format!(
+            "cd other && {repair} && git commit -qm cleanup && git push -q"
+        ));
+        assert!(w.sync() && w.line().0, "{:?}", w.line());
+        assert_eq!(w.sh("cat twin.ouro/state/ouro.db"), "live");
+        assert_eq!(w.sh("cat other/state/ouro.db"), "old");
     }
 
     fn follow_state_advice(w: &World) {
@@ -2715,6 +2749,8 @@ exec git "$@"
             assert_eq!(said.contains("git reset --soft"), committed, "{said}");
             if committed {
                 assert!(said.contains("state/two"), "{said}");
+            } else {
+                assert!(said.contains("only staged"), "{said}");
             }
             follow_state_advice(&w);
             assert_eq!(w.sh("cat 'twin.ouro/state/one note'"), "edited");
