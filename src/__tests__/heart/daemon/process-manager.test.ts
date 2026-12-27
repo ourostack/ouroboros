@@ -209,9 +209,9 @@ describe("daemon process manager", () => {
     await manager.startAgent("slugger")
     child.emit("message", { type: "ouro.exitReason" })
     child.emit("exit", 1, null)
-    child.emit("message", { type: "ouro.exitReason", reason: "no owner on record" })
+    child.emit("message", { type: "ouro.exitReason", reason: "no owner on record, token 12345678:abcdefghijklmnopqrstuvwxyz0123456789" })
     expect(emit.mock.calls.map(([event]) => event).filter((event) => event.event === "daemon.agent_exit_reason")).toEqual([expect.objectContaining({
-      level: "error", message: "slugger stopped because of an error: no owner on record", meta: { error: "no owner on record", agent: "slugger", pid: 4321 },
+      level: "error", message: "slugger stopped because of an error: no owner on record, token [REDACTED:telegram_bot_token]", meta: { error: "no owner on record, token [REDACTED:telegram_bot_token]", agent: "slugger", pid: 4321 },
     })])
     emit.mockRestore()
   })

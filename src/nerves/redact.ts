@@ -25,6 +25,7 @@ export const SENSITIVE_KEYS = new Set([
 export const SENSITIVE_PATTERNS: Array<{ name: string; pattern: RegExp }> = [
   { name: "anthropic_key", pattern: /sk-ant-[A-Za-z0-9_-]+/g },
   { name: "openai_key", pattern: /sk-proj-[A-Za-z0-9_-]+/g },
+  { name: "telegram_bot_token", pattern: /\b[0-9]{5,}:[A-Za-z0-9_-]{30,}/g },
   { name: "bearer_token", pattern: /Bearer [A-Za-z0-9\-_.]+/g },
   { name: "api_key_assignment", pattern: /api[_-]?key[=:]\s*["']?[A-Za-z0-9\-_.]+/g },
   { name: "url_token", pattern: /[?&](?:token|key|api_key|access_token)=[A-Za-z0-9\-_.%]+/g },

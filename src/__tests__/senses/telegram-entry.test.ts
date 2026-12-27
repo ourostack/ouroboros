@@ -89,3 +89,15 @@ it("tells the daemon why it failed, and exits only once that is sent", async () 
     Object.assign(process, { send, connected })
   }
 })
+
+it("says why when an error ends it after it started", async () => {
+  boot.start.mockResolvedValue({ run: vi.fn(async () => undefined), stop: vi.fn(async () => undefined) })
+  const listeners = new Map<string, (error?: unknown) => void>()
+  vi.spyOn(process, "once").mockImplementation(((event: string, listener: () => void) => { listeners.set(event, listener); return process }) as typeof process.once)
+  const said = vi.spyOn(console, "error").mockImplementation(() => undefined)
+  const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
+  await import("../../senses/telegram-entry")
+  listeners.get("uncaughtException")!(new Error("broke later"))
+  await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1))
+  expect(said).toHaveBeenCalledWith("broke later")
+})
