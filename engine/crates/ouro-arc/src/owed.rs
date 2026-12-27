@@ -106,7 +106,7 @@ impl OwedChat {
 
 /// Both owed messages and copies' notes need the delivery of the turn the message joined.
 pub(crate) const TURNS_WITH_ANSWERER: &str = "\
-WITH turns AS (
+WITH turns AS NOT MATERIALIZED (
   -- The flag is sought by its name (see `joined_flag`): a join would walk every one for each turn.
   SELECT t.*, CASE WHEN t.attempts = 0 THEN coalesce(
       (SELECT substr(f.name, length('joined:' || t.inbound_key) + 2) FROM control_flags f
