@@ -449,6 +449,7 @@ export function usage(): string {
     "  ouro models [--agent <name>] [--use <model> | --test [--second]] [--lane outward|inner|both] [--provider <provider>] [--json]",
     "  ouro senses [--agent <name>] [--pause | --resume] [--json]",
     "  ouro run-turn --message <text> [--from <name>] [--why <reason>] [--session <id>] [--inbound-key <key>] [--lane outward|inner] [--trust stranger|acquaintance|friend|family] [--local] [--agent <name>] [--json]",
+    "  ouro time-turns [--count <n>] [--json]",
     "  ouro friction add --component <what> --severity <level> [--evidence <text>] [--suggested-fix <text>] [--fingerprint <id>] [--agent <name>] <what got in the way>",
     "  ouro db compact [--agent <name>] [--retain-days <n>] [--max-rows <n>] [--json]",
     "  ouro migrate-arc [--agent <name>] [--export [--prune-stale]] [--json]",
@@ -3163,6 +3164,7 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     return parseV2Read("approvals", args)
   }
   if (head === "run-turn") return parseV2Command("run-turn", args)
+  if (head === "time-turns") return { kind: "v2.run", name: "time-turns", args }
   if (head === "migrate-arc") return parseV2Command("migrate-arc", args)
   if (head === "friction") {
     if (second === "add") return parseV2Command("friction add", args)

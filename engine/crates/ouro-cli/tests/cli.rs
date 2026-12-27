@@ -77,6 +77,7 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
         "mcp-serve",
         "acp-serve",
         "run-turn",
+        "time-turns",
         "help",
     ] {
         assert!(names.contains(&expected), "{expected}");

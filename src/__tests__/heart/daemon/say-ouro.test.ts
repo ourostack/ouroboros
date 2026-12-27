@@ -26,6 +26,8 @@ describe("saying ouro-v2's commands as ouro ones", () => {
     ["ouro-v2 update", "ouro update"],
     ["ouro-v2 update --check", "ouro update --check"],
     ["ouro-v2 connect-messages", "ouro connect-messages"],
+    ["ouro-v2 time-turns", "ouro time-turns"],
+    ["ouro-v2 time-turns --count 100", "ouro time-turns --count 100"],
     ["ouro-v2 auth --bundle /b/ada.ouro --provider minimax --credential-stdin", "ouro auth --agent ada --provider minimax --api-key-file /dev/stdin"],
     ["ouro-v2 auth --provider github-copilot", "ouro auth --agent ada --provider github-copilot"],
   ])("%s becomes %s, which ouro takes", (v2, instead) => {

@@ -21,4 +21,5 @@ mod relative_bundle;
 mod run_turn_waits;
 mod slow_daemon;
 mod stop_ends_commands;
+mod time_turns;
 mod two_machines;

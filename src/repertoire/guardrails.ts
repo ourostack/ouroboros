@@ -515,6 +515,7 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   approvals: "friend",
   "approvals decide": "family",
   "run-turn": "friend",
+  "time-turns": "friend",
   "friction add": "friend",
   "db compact": "friend",
   "migrate-arc": "friend",

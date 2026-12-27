@@ -143,6 +143,7 @@ fn help_json_conforms_to_ouro_ax_catalog_schema() {
         "mcp-serve",
         "acp-serve",
         "run-turn",
+        "time-turns",
         "chat",
         "update",
         "rollback",
