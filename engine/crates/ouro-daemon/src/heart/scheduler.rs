@@ -41,7 +41,9 @@ use ouro_core::hooks::Hooks;
 use ouro_core::policy::PolicyEngine;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
+use ouro_core::turn::{
+    TurnConfig, TurnDeps, TurnError, TurnObserver, TurnOutcome, run_turn_observed,
+};
 use ouro_core::{
     CancelToken, Clock, Message, ModelExecutor, OsRng, SystemBlock, ToolExecutor, Trust, random_hex,
 };
@@ -59,12 +61,24 @@ use std::time::Duration;
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
 const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When this process's scheduler thread last went round, by the daemon's clock; 0 before it runs.
+static TICKED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How long ago the scheduler last went round, for `/v1/health`; `None` when none runs here.
+pub fn ticked_ms_ago(now_ms: u64) -> Option<u64> {
+    let at = TICKED_MS.load(Ordering::Relaxed);
+    (at > 0).then(|| now_ms.saturating_sub(at))
+}
 const DEFAULT_MAX_RUNS_PER_TICK: usize = 8;
 const MAX_SUMMARY_CHARS: usize = 1_000;
 /// Runs a reminder with a delivery target gets before it is reported as undelivered.
 pub const MAX_REMINDER_ATTEMPTS: u32 = 3;
 /// How long an undelivered reminder waits before its second and third runs.
 const REMINDER_RETRY_BACKOFF_MS: [u64; 2] = [60_000, 300_000];
+
+/// How a run ended when no model on its lane could answer ([`ouro_core::ModelError::fails_over`]).
+const NO_MODEL: &str = "no_model";
 
 /// Configuration for [`BackgroundScheduler`].
 #[derive(Debug, Clone)]
@@ -474,6 +488,15 @@ fn task_target_session(task: &ScheduledTask) -> Option<String> {
     }
 }
 
+/// How long a task that runs once waits when nothing on its lane could answer. An outage lasts as
+/// long as it lasts, so these runs aren't counted as tries: the first waits as long as any failed
+/// run, and the rest as long as the last one.
+fn wait_for_a_model(arc: &ArcStore, task_id: &str) -> u64 {
+    let runs = arc.list_habit_receipts(Some(task_id)).unwrap_or_default();
+    let again = runs.iter().any(|r| r.outcome == NO_MODEL);
+    REMINDER_RETRY_BACKOFF_MS[usize::from(again)]
+}
+
 /// Which run of a reminder this is: one more than the runs its receipts record. A store that
 /// can't be read counts as the last attempt, so retries stay bounded.
 fn reminder_attempt(
@@ -486,6 +509,7 @@ fn reminder_attempt(
         .map_err(|e| e.to_string())?
         .iter()
         .filter(|r| r.kind == "scheduled_task" && r.ran_at_ms >= since_ms)
+        .filter(|r| r.outcome != NO_MODEL)
         .count();
     Ok(u32::try_from(earlier).unwrap_or(u32::MAX).saturating_add(1))
 }
@@ -1123,6 +1147,7 @@ impl BackgroundScheduler {
         let key = occurrence_key(arc, &run_session, occurrence_ms);
         req.inbound_key = Some(key.clone());
 
+        let mut no_model = false;
         let (mut outcome_str, steps, mut summary, paid_turn, delivered, waiting_on) = match self
             .daemon
             .try_run_scheduled_turn_arc(&req, self.lanes.executor(req.lane))
@@ -1151,6 +1176,10 @@ impl BackgroundScheduler {
             Err(e) => {
                 let err_msg = self.daemon.redactor().redact(&e.to_string());
                 report.errors.push(err_msg.clone());
+                no_model = matches!(
+                    &e, DaemonError::Turn(TurnError::Model(why)) if why.fails_over()
+                ) && target.is_none()
+                    && claimed.task.one_shot;
                 // A turn that failed keeps the steps it finished, a delivery among them.
                 let delivered = if target.is_some() {
                     self.daemon.saved_turn_deliveries(&run_session, &key)
@@ -1270,6 +1299,10 @@ impl BackgroundScheduler {
             summary = truncate_summary(&format!("Not sent: {}", why.unwrap_or("no reason given")));
         }
 
+        let out_wait_ms = no_model.then(|| wait_for_a_model(arc, &claimed.task.id));
+        if no_model {
+            outcome_str = NO_MODEL.into();
+        }
         let receipt = HabitReceipt::new(
             format!(
                 "rcpt-{}-{finished_ms}-{}",
@@ -1354,11 +1387,15 @@ impl BackgroundScheduler {
                 diagnostic = Some(text.clone());
             }
             None | Some(ReminderVerdict::Delivered | ReminderVerdict::Rested(_)) => {
-                // A task that runs once and tells no one gets the retries a reminder gets.
+                // A task that runs once and tells no one gets the retries a reminder gets, and
+                // waits out a model that can't answer: its line reaches no one else.
                 let again = (task_outcome == "failed" && claimed.task.one_shot)
                     .then(|| REMINDER_RETRY_BACKOFF_MS.get(attempt as usize - 1))
                     .flatten()
-                    .map(|wait_ms| finished_ms.saturating_add(*wait_ms));
+                    .copied();
+                let again = out_wait_ms
+                    .or(again)
+                    .map(|wait_ms| finished_ms.saturating_add(wait_ms));
                 let (id, claim) = (&claimed.task.id, &claimed.claim_token);
                 let settled = match again {
                     Some(at_ms) => arc.retry_scheduled_task(id, claim, at_ms).map(|_| ()),
@@ -1704,8 +1741,12 @@ impl BackgroundScheduler {
                             })
                             .map(|_| ())
                     };
+                    let ticked =
+                        || TICKED_MS.store(this.daemon.clock().now_ms(), Ordering::Relaxed);
+                    ticked();
                     while wait(interval, &kicked) {
                         this.tick_tasks(Some(&start));
+                        ticked();
                     }
                 });
             })
@@ -1966,7 +2007,11 @@ impl HabitRunner for LiveHabitRunner {
                 start: own,
                 evidence_first: true,
             },
-            (trust, None),
+            (
+                trust,
+                None,
+                crate::outbound_record::TakenSends::of(&history),
+            ),
         );
         let deps = TurnDeps {
             model: &model,

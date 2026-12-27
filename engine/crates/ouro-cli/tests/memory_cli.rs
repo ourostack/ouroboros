@@ -1943,7 +1943,7 @@ fn friction_add_writes_report_friction_records_counts_repeats_and_reopens_closed
     assert_eq!(first["state"], "done", "{first}");
     assert_eq!(
         first["summary"],
-        "recorded new friction `desk-disk-floor-stale-lock` (high, seen 1 time)"
+        "recorded new friction `desk-disk-floor-stale-lock` (high, seen 1 time). Recorded locally. Nobody has accepted it yet. No trusted board is available here."
     );
     assert_eq!(first["target"]["kind"], "friction");
     assert_eq!(first["postcondition"]["holds"], true, "{first}");
@@ -1958,7 +1958,7 @@ fn friction_add_writes_report_friction_records_counts_repeats_and_reopens_closed
     let again = add("low", "lock held 5 h");
     assert_eq!(
         again["summary"],
-        "counted again: friction `desk-disk-floor-stale-lock` (high, seen 2 times)"
+        "counted again: friction `desk-disk-floor-stale-lock` (high, seen 2 times). Recorded locally. Nobody has accepted it yet. No trusted board is available here."
     );
 
     let mut closed = on_disk.clone();
@@ -1997,6 +1997,10 @@ fn friction_add_writes_report_friction_records_counts_repeats_and_reopens_closed
         "{text:?}"
     );
     assert_eq!(text.stdout.trim_end().lines().count(), 1, "{text:?}");
+    assert!(
+        text.stdout.contains("Nobody has accepted it yet."),
+        "{text:?}"
+    );
 }
 
 #[test]

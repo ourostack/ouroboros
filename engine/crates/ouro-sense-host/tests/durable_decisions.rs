@@ -1166,6 +1166,77 @@ fn the_process() {
 
 // ---- what a restart reads ------------------------------------------------------------------
 
+/// A guest asked, and Family approved. The turn that finishes after the provider went down, or in
+/// the next daemon after one died, is still the guest's.
+#[test]
+fn a_guests_turn_that_carries_on_after_family_approved_it_stays_the_guests() {
+    let origin = json!({"key": turn_key("a1"), "friend_id": null, "trust": "friend"});
+    for died in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let keep = |fact: &str, value: Value| store.save_side_effect_payload(fact, &value).unwrap();
+        if died {
+            // What a daemon leaves that used the approval and died before the reply.
+            let key = turn_key("a2");
+            let payload = json!({"sense_id": "chat", "key": key, "params": dm("a2", "1"), "bound_approval": null});
+            let event = InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &key,
+                payload: &payload,
+            };
+            store.record_inbound(&event, START_MS).unwrap();
+            store.begin_turn(&key, 3, START_MS).unwrap();
+            keep(
+                &format!("decisions:turn:{key}"),
+                json!({"kind": "approval", "origin": origin, "session_id": "chat-dm:c1",
+                    "checkpoint_id": "cp1", "digest": "dig1", "approved": true,
+                    "actor_trust": "family", "summary": "Run `deploy`"}),
+            );
+            keep(
+                &format!("decisions:resumed:{key}"),
+                json!({"disposition": "executed"}),
+            );
+        } else {
+            store.incr_counter("decisions:opened", 1).unwrap();
+            let mut card = seeded_approval("chat-dm:c1", "cp1", START_MS + 60_000);
+            card["origin"] = origin.clone();
+            seed_card(&store, 1, card);
+            keep(
+                "decisions:delivered:cp1",
+                json!({"delivered": true, "checkpoint_id": "cp1", "digest": "dig1"}),
+            );
+        }
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ran);
+        let mut runner = FnRunner::new(move |req, _| {
+            seen.lock().unwrap().push(req.sender.effective);
+            TurnReply::Text("done".into())
+        });
+        Arc::get_mut(&mut runner).unwrap().resume = Box::new(|_| TurnReply::Failed {
+            retryable: true,
+            outage: true,
+            detail: "provider unreachable".into(),
+        });
+        let rig = host_on(dir.path(), &clock, runner);
+        let (client, rec) = connected(&rig);
+        if !died {
+            // Alice is Family.
+            client.send_inbound(&dm("a2", "1")).unwrap();
+            assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+            clock.advance(15_000);
+            assert_eq!(rig.host.poll_outage_replays(), 1);
+        }
+        wait_for("the guest's reply", || {
+            turn(&rig, "a2").0 == TurnStatus::Completed
+        });
+        assert!(rig.host.wait_idle(T), "{}", idle_report(&rig));
+        assert_eq!(rec.texts().last().unwrap(), "done", "died: {died}");
+        assert_eq!(*ran.lock().unwrap(), [Trust::Friend], "died: {died}");
+        stop(rig, client);
+    }
+}
+
 /// Writes card `id` as an earlier host would have kept it.
 fn seed_card(store: &ArcStore, id: u64, card: Value) {
     store

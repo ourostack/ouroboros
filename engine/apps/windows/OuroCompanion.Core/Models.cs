@@ -407,7 +407,6 @@ public sealed record OuroTurnResult(
     public string? Notice => Status switch
     {
         "completed" or "" => null,
-        "completed_truncated" => "Ouro's reply was cut short at its length limit.",
         "awaiting_approval" => "Ouro is waiting for your approval before it continues.",
         "loop_broken" => string.IsNullOrWhiteSpace(Text)
             ? "Ouro stopped this turn because it was repeating itself."

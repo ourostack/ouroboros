@@ -166,7 +166,7 @@ function credentialLabel(credential: ProviderVisibilityCredential): string {
   return "missing"
 }
 
-function readinessLabel(readiness: ProviderVisibilityReadiness): string {
+export function readinessLabel(readiness: ProviderVisibilityReadiness): string {
   if (readiness.status === "failed") {
     const failed = readiness.error ? `failed: ${readiness.error}` : "failed"
     return readiness.backup ? `${failed}; answering on the backup ${readiness.backup.provider} / ${readiness.backup.model}` : failed

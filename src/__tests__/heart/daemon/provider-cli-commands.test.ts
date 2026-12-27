@@ -148,7 +148,7 @@ import {
 } from "../../helpers/agent-provider-selection"
 import * as runtimeCredentials from "../../../heart/runtime-credentials"
 import { resetRuntimeCredentialConfigCache } from "../../../heart/runtime-credentials"
-import { clearProviderReadinessCache, readProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
+import { clearProviderReadinessCache, readProviderLaneReadiness, recordProviderLaneReadiness } from "../../../heart/provider-readiness-cache"
 import type { MailroomRegistry } from "../../../mailroom/core"
 
 const NOW = "2026-04-12T20:10:00.000Z"
@@ -10136,6 +10136,29 @@ describe("provider CLI command execution", () => {
     expect(result).toContain("outward: anthropic / claude-opus-4-6 (agent.json)")
     expect(result).toContain("inner: anthropic / claude-opus-4-6 (agent.json)")
     expect(result).toContain("readiness: unknown")
+  })
+
+  it("ouro status --agent says why a main provider failed and which backup answers", async () => {
+    emitTestEvent("provider cli status backup")
+    const bundlesRoot = makeTempDir("provider-cli-status-backup-bundles")
+    const homeDir = makeTempDir("provider-cli-status-backup-home")
+    writeAgentConfig(bundlesRoot, "Slugger")
+    writeProviderCredentialPool(homeDir, credentialPool())
+    recordProviderLaneReadiness({
+      agentName: "Slugger",
+      lane: "outward",
+      provider: "anthropic",
+      model: "claude-opus-4-6",
+      credentialRevision: "cred_anthropic_1",
+      status: "failed",
+      checkedAt: NOW,
+      error: "400 Your credit balance is too low",
+      backup: { provider: "minimax", model: "MiniMax-M3" },
+    })
+
+    const result = await runOuroCli(["status", "--agent", "Slugger"], makeCliDeps(homeDir, bundlesRoot))
+
+    expect(result).toContain("readiness: failed: 400 Your credit balance is too low; answering on the backup minimax / MiniMax-M3")
   })
 
   it("ouro status --agent renders credential warnings without exposing secret values", async () => {

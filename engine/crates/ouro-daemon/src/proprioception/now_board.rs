@@ -15,6 +15,7 @@ use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, title, unkept};
 use crate::local_time;
+use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
 use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
@@ -24,7 +25,7 @@ use ouro_arc::{
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Rested, Sent, Since, Work, Working,
+    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -153,6 +154,7 @@ impl View<'_> {
             ..said
         };
         if self.whole {
+            board.problems = self.problems();
             let cards;
             let open = match desk {
                 Some(desk) => &desk.open,
@@ -173,6 +175,48 @@ impl View<'_> {
             }
         }
         board
+    }
+
+    fn problems(&self) -> Problems {
+        let mut backlog = Backlog::scan(self.bundle_root);
+        let mut problems = Problems {
+            partial: backlog.partial,
+            ..Problems::default()
+        };
+        let machine = self.arc.machine();
+        // Keep the backlog's oldest-first order within a severity.
+        backlog
+            .open
+            .sort_by_key(|e| std::cmp::Reverse(e["severity"].as_str().and_then(severity_rank)));
+        for entry in backlog.open {
+            let Some(id) = offer_id(&entry) else {
+                problems.local_only += 1;
+                continue;
+            };
+            if machine.is_none() || entry["offer"]["machine"].as_str() != machine.as_deref() {
+                problems.elsewhere += 1;
+                continue;
+            }
+            let list = match accepted_by(&entry) {
+                Some(owner) if owner == self.session => &mut problems.mine,
+                Some(_) => continue,
+                None => &mut problems.unclaimed,
+            };
+            let title = entry["offer"]["title"]
+                .as_str()
+                .unwrap_or("Reported problem");
+            let severity = entry["severity"]
+                .as_str()
+                .filter(|s| severity_rank(s).is_some());
+            list.push(Named {
+                id: id.into(),
+                name: Some(format!(
+                    "{title} ({})",
+                    severity.unwrap_or("unknown severity")
+                )),
+            });
+        }
+        problems
     }
 
     /// The notes waiting in people's chats, where only Family reads. An agent's chat has none here:
@@ -1081,7 +1125,153 @@ impl<'a> Labels<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hands::tools::DaemonTools;
+    use ouro_core::{ManualClock, ToolCall, ToolContext, ToolExecutor, Trust};
     use serde_json::json;
+    use std::sync::Arc;
+
+    #[test]
+    fn reporting_a_problem_says_who_accepted_and_the_board_agrees() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("agent.json"), "{}").unwrap();
+        let arc = Arc::new(ArcStore::open_bundle(root.path()).unwrap());
+        arc.set_machine("here").unwrap();
+        let steering = Arc::new(Steering::new(Default::default(), Default::default()));
+        let clock = Arc::new(ManualClock::new(1_000));
+        let tools = DaemonTools::new(root.path().into(), clock.clone())
+            .with_store(arc.clone())
+            .with_steering(Some(steering.clone()));
+        let board = |session: &str, whole| {
+            View {
+                arc: &arc,
+                bundle_root: root.path(),
+                steering: &steering,
+                session,
+                friend_id: None,
+                whole,
+                copies: None,
+                hours: 3,
+            }
+            .board(1_000, None)
+            .render()
+            .unwrap_or_default()
+        };
+        let execute = |session: &str, trust, subagent_depth, input| {
+            let outcome = tools.execute(
+                &ToolCall {
+                    id: "test".into(),
+                    name: "report_friction".into(),
+                    input,
+                },
+                &ToolContext {
+                    bundle_id: "test".into(),
+                    session_id: session.into(),
+                    trust,
+                    approved: false,
+                    subagent_depth,
+                    action_key: None,
+                },
+            );
+            if outcome.is_error {
+                json!({"error": outcome.content})
+            } else {
+                serde_json::from_str(&outcome.content).unwrap()
+            }
+        };
+        let call = |session, trust, input| execute(session, trust, 0, input);
+        let report = json!({"component":"tool:review", "severity":"high",
+            "board_title":"Stalled reviews", "symptom":"Review queue stopped", "evidence":"private attachment",
+            "suggested_fix":"private suggestion", "owner":"made up"});
+        board("cli:reporter", true);
+        let first = call("cli:reporter", Trust::Family, report.clone());
+        let pending = board("cli:worker", true);
+        println!("Reporter: {first}\nWorker board: {pending}");
+        assert_eq!(first["recorded"], true);
+        assert_eq!(first["ownership"], "unclaimed");
+        assert!(first["receipt"].as_str().unwrap().contains("Nobody"));
+        let offer = first["offer"].as_str().unwrap();
+        assert!(pending.contains(offer) && pending.contains("Nobody"));
+        assert!(pending.contains("Stalled reviews (high)"));
+        assert!(!pending.contains("private") && !pending.contains("Review queue"));
+        assert!(board("cli:mixed", false).is_empty());
+        let take = json!({"accept":offer});
+        let denied = call("cli:mixed", Trust::Family, take.clone());
+        println!("Mixed audience: {denied}");
+        assert!(denied["error"].is_string());
+        assert!(execute("cli:worker", Trust::Family, 1, take.clone())["error"].is_string());
+        assert!(call("cli:worker", Trust::Friend, take.clone())["error"].is_string());
+        assert!(call("cli:mixed", Trust::Family, json!({"check":offer}))["error"].is_string());
+        assert!(
+            call(
+                "cli:worker",
+                Trust::Family,
+                json!({"accept":offer, "owner":"fake"})
+            )["error"]
+                .is_string()
+        );
+        let inspected = call("cli:worker", Trust::Family, json!({"check":offer}));
+        println!("Check: {inspected}");
+        assert_eq!(inspected["path"], first["path"]);
+        assert_eq!(
+            inspected["read_file"]["path"],
+            json!(root.path().join(first["path"].as_str().unwrap()))
+        );
+        let file =
+            std::fs::read_to_string(inspected["read_file"]["path"].as_str().unwrap()).unwrap();
+        assert!(file.contains("Review queue stopped") && file.contains("private attachment"));
+        assert_eq!(inspected["ownership"], "unclaimed");
+        let accepted = call("cli:worker", Trust::Family, inspected["to_accept"].clone());
+        let current = call("cli:reporter", Trust::Family, json!({"check":offer}));
+        assert_eq!(current["owner"], "cli:worker");
+        assert!(current["to_accept"].is_null());
+        assert_eq!(current["occurrences"], 1);
+        let again = call("cli:reporter", Trust::Family, report.clone());
+        println!("Worker: {accepted}\nRepeat: {again}");
+        assert_eq!(accepted["owner"], "cli:worker");
+        assert_eq!(again["owner"], "cli:worker");
+        assert!(again["receipt"].as_str().unwrap().contains("cli:worker"));
+        assert_eq!(again["ownership"], "accepted");
+        assert_eq!(again["offer"], offer);
+        assert_eq!(again["occurrences"], 2);
+        assert_eq!(again["deduplicated"], true);
+        assert!(!board("cli:reporter", true).contains(offer));
+        let other = call("cli:reporter", Trust::Family, take.clone());
+        assert_eq!(other["owner"], "cli:worker");
+        assert_eq!(other["occurrences"], 2);
+        let restricted = call("cli:mixed", Trust::Family, report);
+        assert_eq!(restricted["ownership"], "accepted");
+        assert!(!restricted.to_string().contains("cli:worker"));
+        assert!(restricted["offer"].is_null());
+        let printer = json!({"component":"env:printer", "severity":"low",
+            "symptom":"Printer feeds blank pages", "fingerprint":"printer-9"});
+        let local = call("cli:mixed", Trust::Friend, printer.clone());
+        println!("Without a route: {local}");
+        assert_eq!(local["recorded"], true);
+        assert_eq!(local["ownership"], "unclaimed");
+        assert!(local["offer"].is_null());
+        assert!(local["receipt"].as_str().unwrap().contains("locally"));
+        assert!(board("cli:worker", true).contains("without a worker offer: 1"));
+        let second = call("cli:reporter", Trust::Family, printer);
+        let text = board("cli:worker", true);
+        println!("Unrelated report: {second}\nWorker board: {text}");
+        assert!(text.contains(second["offer"].as_str().unwrap()));
+        assert!(!text.contains("printer-9") && !text.contains("Printer"));
+        assert!(text.contains("Accepted by this board's session, still open: Stalled reviews"));
+        arc.set_machine("there").unwrap();
+        let other_board = board("cli:reader", true);
+        assert!(other_board.contains("another machine") && !other_board.contains(offer));
+        let refused = call(
+            "cli:reader",
+            Trust::Family,
+            json!({"accept":second["offer"]}),
+        );
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("another machine")
+        );
+    }
 
     #[test]
     fn a_large_board_reuses_the_turns_card_read_and_skips_unrelated_history() {

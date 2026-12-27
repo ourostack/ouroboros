@@ -832,8 +832,6 @@ public struct OuroTurnResult: Equatable, Sendable {
         switch status {
         case "completed", "":
             return nil
-        case "completed_truncated":
-            return "Ouro's reply was cut short at its length limit."
         case "awaiting_approval":
             return "Ouro is waiting for your approval before it continues."
         case "loop_broken":

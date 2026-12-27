@@ -1,0 +1,1 @@
+If Ouro dies while an agent is answering an app chat, the agent's next turn there starts with the words it never answered, so it knows they were asked and can check what it had already done. Nothing is run again by itself.

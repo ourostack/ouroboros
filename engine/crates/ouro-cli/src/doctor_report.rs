@@ -2324,7 +2324,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 actor: update["actor"].as_str().map(str::to_string),
                 problem: update["problem"].as_str().map(str::to_string),
                 unread: update["unread"] == true,
-                owner: None,
+                ..Line::default()
             });
         }
     }

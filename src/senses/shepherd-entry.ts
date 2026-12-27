@@ -13,6 +13,7 @@ if (!agentName) {
 
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
+import { exitSense } from "./entry-failure"
 
 configureDaemonRuntimeLogger("shepherd")
 emitNervesEvent({
@@ -56,15 +57,4 @@ import("../heart/runtime-credentials")
       },
     })
   })
-  .catch((error) => {
-    emitNervesEvent({
-      level: "error",
-      component: "senses",
-      event: "senses.entry_error",
-      message: "Shepherd entrypoint failed",
-      meta: { entry: "shepherd", agentName, error: error instanceof Error ? error.message : String(error) },
-    })
-    // eslint-disable-next-line no-console -- fatal startup guard for sense process
-    console.error(error instanceof Error ? error.message : String(error))
-    process.exit(1)
-  })
+  .catch((error) => { exitSense("shepherd", "Shepherd", agentName, error) })
