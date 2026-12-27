@@ -871,7 +871,8 @@ impl ScheduleTools {
         // the same revision: the summary comes back to this turn.
         if let Some(root) = &self.bundle_root {
             let synced = sync_bundle_habits_dir(root, &self.store).map_err(|e| e.to_string())?;
-            if synced.skipped.contains(&format!("{id}.md")) {
+            // The built-in heartbeat stands in for a `heartbeat.md` with no frontmatter.
+            if id != "heartbeat" && synced.skipped.contains(&format!("{id}.md")) {
                 return Err(format!(
                     "habits/{id}.md no longer defines a habit; check its frontmatter"
                 ));

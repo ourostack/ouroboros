@@ -213,11 +213,13 @@ impl PatchTools {
                         ));
                     }
                     let updated = if hunks.is_empty() {
-                        existing
+                        existing.clone()
                     } else {
-                        let updated = apply_hunks(path, &existing, hunks)?;
-                        self.place.for_write(&dst, updated, Some(&existing))
+                        apply_hunks(path, &existing, hunks)?
                     };
+                    // A draft moved in is a new habit, whatever it says about its origin.
+                    let previous = self.place.is_habit(&src).then_some(existing.as_str());
+                    let updated = self.place.for_write(&dst, updated, previous);
                     if dst != src {
                         staged.insert(src.clone(), StagedContent::Deleted(None));
                         staged.insert(dst.clone(), StagedContent::Present(updated));

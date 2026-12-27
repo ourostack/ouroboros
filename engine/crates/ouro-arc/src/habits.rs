@@ -191,6 +191,15 @@ pub fn with_habit_origin<'a>(
     }
 }
 
+/// Whether `text` would replace a habit with the start of one whose header isn't closed yet. The
+/// part that closes it couldn't tell whose habit it had been.
+pub fn cuts_habit_header(previous: &str, text: &str) -> bool {
+    let first = text.lines().next().unwrap_or_default();
+    frontmatter(previous).is_some()
+        && first.trim_start_matches('\u{feff}').trim_end() == "---"
+        && frontmatter(text).is_none()
+}
+
 fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {
     let (_, head, tail) = frontmatter(text)?;
     let mut fm = BTreeMap::new();

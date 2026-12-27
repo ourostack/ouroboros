@@ -550,6 +550,15 @@ impl ModelExecutor for Heard {
 
 #[test]
 fn a_habit_written_after_approval_keeps_the_asker_not_the_approver() {
+    check_habit_after_approval(false, "\"fixture-asker\"");
+}
+
+#[test]
+fn a_habit_written_after_approval_in_a_chat_names_the_asker() {
+    check_habit_after_approval(true, "\"Robin (friend_id: fixture-asker)\"");
+}
+
+fn check_habit_after_approval(chat: bool, by: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(dir.path(), &agent(json!({})));
     let clock = Arc::new(ManualClock::new(1_800_000_000_000));
@@ -560,11 +569,28 @@ fn a_habit_written_after_approval_keeps_the_asker_not_the_approver() {
     let mut ask = TurnRequest::new("fixture-chat", "/tool wire_money {}");
     ask.trust = Trust::Family;
     ask.friend_id = Some("fixture-asker".into());
-    let approval = daemon
-        .run_turn(&ask, &SyntheticModel)
-        .unwrap()
-        .approval
+    let asked = if chat {
+        // A sense's journal row has the sender's address, not their name.
+        std::fs::create_dir_all(root.join("friends")).unwrap();
+        std::fs::write(
+            root.join("friends/fixture-asker.json"),
+            r#"{"id":"fixture-asker","name":"Robin","trustLevel":"family","externalIds":[{"provider":"imessage","externalId":"robin@example.com"}]}"#,
+        )
         .unwrap();
+        let event = ouro_arc::InboundEvent {
+            transport: "imessage",
+            idempotency_key: "imessage:ask",
+            payload: &json!({"params":{"transport":"imessage","conversation_id":"fixture-room","sender_external_id":"robin@example.com"}}),
+        };
+        let arc = daemon.arc_store().unwrap();
+        arc.record_inbound(&event, 1_800_000_000_000).unwrap();
+        ask.transport = Some("imessage".into());
+        ask.inbound_key = Some("imessage:ask".into());
+        daemon.run_turn_unjournaled(&ask, &SyntheticModel, CancelToken::new())
+    } else {
+        daemon.run_turn(&ask, &SyntheticModel)
+    };
+    let approval = asked.unwrap().approval.unwrap();
     let answer = ApprovalAnswer {
         checkpoint_id: approval["checkpoint_id"].as_str().unwrap().into(),
         digest: approval["digest"].as_str().unwrap().into(),
@@ -592,7 +618,7 @@ fn a_habit_written_after_approval_keeps_the_asker_not_the_approver() {
     daemon.resume(&resumed, &answer, &model).unwrap();
     let file = std::fs::read_to_string(root.join("habits/report.md")).unwrap();
     assert!(
-        file.contains("fixture-asker") && file.contains("1800000000000"),
+        file.contains(by) && file.contains("1800000000000"),
         "{file}"
     );
     assert!(!file.contains("fixture-approver"));
