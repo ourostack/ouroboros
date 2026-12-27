@@ -423,6 +423,13 @@ fn watch(w: &World, pattern: &str) -> Value {
     reply
 }
 
+/// Leaves the record of a pull that found nothing.
+fn pulled(w: &World) {
+    let arc = w.daemon.arc_store().unwrap();
+    arc.put_record("event_relay", "cursor", &json!({"cursor": 0, "at_ms": 1}))
+        .unwrap();
+}
+
 /// What the relay answers an unsigned webhook when it has a secret for `source`, and when not
 /// (apps/event-relay/src/event-log.ts, `accept`, in ouro-work-substrate).
 fn wired(source: &str) -> (u16, Value) {
@@ -453,6 +460,7 @@ fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
     ));
+    pulled(&w);
     let reply = watch(&w, "^github example/project#42 pull_request closed");
     assert!(reply.get("warning").is_none(), "{reply}");
     assert!(
@@ -465,14 +473,9 @@ fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
     let id = reply["watch_id"].as_str().unwrap();
     assert_eq!(w.status(id), TASK_WATCHING);
     assert!(!events_log_path(&w.root).exists());
-    assert!(
-        w.daemon
-            .arc_store()
-            .unwrap()
-            .get_record("event_relay", "cursor")
-            .unwrap()
-            .is_none()
-    );
+    let arc = w.daemon.arc_store().unwrap();
+    let kept = arc.get_record("event_relay", "cursor").unwrap().unwrap();
+    assert_eq!(kept.body, json!({"cursor": 0, "at_ms": 1}));
     assert!(scan(&w.daemon, w.daemon.clock().now_ms()).fired.is_empty());
 
     w.clock.advance(1_000);
@@ -518,6 +521,7 @@ fn an_unverified_watch_still_hears_an_edit_to_an_existing_comment() {
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
     ));
+    pulled(&w);
     let reply = watch(&w, "^github example/project#7 issue_comment");
     let warning = reply["warning"].as_str().unwrap();
     assert!(
@@ -550,6 +554,9 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
     ));
+    let warning = watch(&w, "^github ping")["warning"].to_string();
+    assert!(warning.contains("hasn't pulled"), "{warning}");
+    pulled(&w);
     for pattern in [
         "^a2a ",
         "^tailscale host online",
@@ -570,12 +577,12 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
     }
     assert_eq!(w.status(reply["watch_id"].as_str().unwrap()), TASK_WATCHING);
     assert!(
-        watch(&w, r"^desk\s+news")["warning"]
+        watch(&w, r"(?i)^desk\s+news")["warning"]
             .as_str()
             .unwrap()
             .contains("won't fire")
     );
-    for pattern in ["^github ping", "appstore Example", "^desk news"] {
+    for pattern in ["^github ping", "(?i)^AppStore Example", "^desk news"] {
         let reply = watch(&w, pattern);
         let warning = reply["warning"].as_str().unwrap();
         assert!(
@@ -725,11 +732,10 @@ fn a_late_event_wakes_only_monitors_set_before_the_relay_got_it() {
         event["received_at_ms"] = json!(start + minutes * 60_000);
         event
     };
-    let (url, _) = relay_server(vec![
-        wired("github"),
-        wired("github"),
-        (200, json!({"events": [at(1, 10), at(2, 119)], "cursor": 2})),
-    ]);
+    let (url, _) = relay_server(vec![(
+        200,
+        json!({"events": [at(1, 10), at(2, 119)], "cursor": 2}),
+    )]);
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
     ));

@@ -281,7 +281,8 @@ const RELAY_SOURCES: [&str; 3] = ["github", "appstore", "desk"];
 /// `desk` can also be a machine or a word in a subject, so it counts only at the line's start.
 pub(crate) fn relay_source(pattern: &str) -> Option<&'static str> {
     use regex_syntax::hir::{Look, literal::Extractor};
-    let hir = regex_syntax::parse(pattern).ok()?;
+    // Names are compared without case below. Spelled out, `(?i)` is too many literals to read.
+    let hir = regex_syntax::parse(pattern.trim_start_matches("(?i)")).ok()?;
     let anchored = hir.properties().look_set_prefix().contains(Look::Start);
     let starts = Extractor::new().extract(&hir);
     let mut sources = starts.literals()?.iter().map(|start| {
@@ -302,10 +303,15 @@ pub(crate) fn takes(relay: &Relay, arc: &ArcStore, source: &str) -> Result<bool,
     // `ureq` doesn't count the name lookup.
     const TIMEOUT: Duration = Duration::from_secs(2);
     token(relay).map_err(|_| "its events token can't be read")?;
-    // A pull that works clears this. The relay taking a source is no use to a machine it refuses.
-    let kept = arc.get_record(KIND_EVENT_RELAY, "cursor").ok().flatten();
-    if kept.is_some_and(|r| r.body["failing"].is_object()) {
-        return Err("this machine's last pull from the relay failed (`ouro-v2 doctor` says more)");
+    // The relay taking a source is no use to a machine that isn't getting its events.
+    match arc.get_record(KIND_EVENT_RELAY, "cursor").ok().flatten() {
+        None => {
+            return Err("this machine hasn't pulled from the relay yet");
+        }
+        Some(kept) if kept.body["failing"].is_object() => {
+            return Err("this machine's last pull from the relay failed");
+        }
+        Some(_) => {}
     }
     let unsettled = "the relay check failed";
     let url = format!("{}/v1/hooks/{}/{source}", relay.url, relay.agent);
