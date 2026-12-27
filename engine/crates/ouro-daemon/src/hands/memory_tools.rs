@@ -56,7 +56,14 @@ fn only_matching(lines: &mut HashMap<String, Value>, query: &str) {
         words.map(str::to_lowercase).collect()
     };
     let wanted = words(query);
-    let said = |line: &Value| words(&format!("{} {}", line["who"], line["words"]));
+    let said = |line: &Value| {
+        let parts = [&line["who"], &line["words"]];
+        words(
+            &parts
+                .map(|part| part.as_str().unwrap_or_default())
+                .join(" "),
+        )
+    };
     let holds = |said: &[String], word: &String| said.iter().any(|w| w.starts_with(word));
     let holds_all = |line: &Value| {
         let said = said(line);

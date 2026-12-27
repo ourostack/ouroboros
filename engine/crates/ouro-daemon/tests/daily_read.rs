@@ -567,6 +567,62 @@ fn chats_on_different_days_are_joined() {
 }
 
 #[test]
+fn every_record_of_a_thing_keeps_up_with_it() {
+    let w = world();
+    let frank = json!({
+        "id": "frank", "name": "Frank", "kind": "human", "trustLevel": "friend",
+        "externalIds": [{"provider": "imessage-handle", "externalId": "frank"}],
+    });
+    let root = w.daemon.bundle().root();
+    write(root, "friends/frank.json", &frank.to_string());
+    let day = |from: &str, text: &str, lines: Value| {
+        w.hears(from, from, text);
+        let found = json!([["orchard", text, "It is about the orchard lease."]]);
+        let joined = json!([{"lines": lines, "about": "the orchard lease"}]);
+        w.reads_the_day(answers(found, json!([]), joined));
+    };
+    let told = || w.arc().list(KIND_JOINED_CHATS).unwrap();
+    day("kit", "Kit's first line on the orchard.", json!([1]));
+    day("nora", "Nora's line on the orchard.", json!([1, 2]));
+    day("frank", "Frank's line on the orchard.", json!([1, 2, 3]));
+    assert_eq!(told().len(), 2);
+
+    // Both records are about chats Kit and Nora write in, so both get Kit's new line.
+    w.hears("kit", "kit", "Two things.\nPlan the orchard.");
+    let model = ScriptedModel::new(Box::new(|request, _| {
+        let shown = input(request);
+        say(match step(request) {
+            "read" => {
+                let n = &shown["chats"][0]["messages"][0]["n"];
+                json!({"lines": [{"n": n, "words": "", "why": "Kit went on about it."}]})
+            }
+            "check" => json!({"lines": [{"line": 1, "verdict": "ok"}]}),
+            _ => {
+                let all = shown["lines"].as_array().unwrap().iter();
+                let two = all.filter(|l| l["person"] != "Frank");
+                let two: Vec<_> = two.map(|l| l["line"].clone()).collect();
+                json!({"joined": [{"lines": two, "about": "the orchard lease"}]})
+            }
+        }
+        .to_string())
+    }));
+    w.reads_the_day(model);
+    let lines = w.lines();
+    let new = lines
+        .iter()
+        .find(|l| l.body["title"] == "Kit went on about it.");
+    let new = json!(new.unwrap().id);
+    assert_eq!(told().len(), 2);
+    for record in told() {
+        assert!(record.body["lines"].as_array().unwrap().contains(&new));
+    }
+
+    // The first word after a line break is found like any other.
+    let found = w.recall(KIT, Trust::Friend, json!({"query": "plan"}));
+    assert!(found.contains("Plan the orchard"), "{found}");
+}
+
+#[test]
 fn an_answer_cut_off_still_knows_what_is_saved() {
     let w = world();
     for n in 0..4 {

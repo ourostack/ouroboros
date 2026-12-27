@@ -672,21 +672,23 @@ impl Daemon {
             // One more line about a thing it knows these chats share is no news. The line is noted,
             // so the thing stays known when the lines it was told have left the week.
             let here = chats(&joined);
-            let known = arc.list(KIND_JOINED_CHATS)?.into_iter().find(|told| {
+            let mut known = arc.list(KIND_JOINED_CHATS)?;
+            known.retain(|told| {
                 let told = ids_in(&told.body);
                 let before: Vec<_> = kept.iter().filter(|l| told.contains(&l.id)).collect();
                 ids.iter().any(|id| told.contains(*id)) && here.is_subset(&chats(&before))
             });
-            if let Some(Record {
-                id,
-                generation,
-                mut body,
-            }) = known
-            {
-                let mut all = ids_in(&body);
-                all.extend(ids.iter().map(|id| (*id).to_string()));
-                body["lines"] = json!(all);
-                arc.cas_update(KIND_JOINED_CHATS, &id, generation, &body)?;
+            if !known.is_empty() {
+                arc.transaction(|tx| {
+                    for told in &mut known {
+                        let mut all = ids_in(&told.body);
+                        all.extend(ids.iter().map(|id| (*id).to_string()));
+                        told.body["lines"] = json!(all);
+                        tx.cas_update(KIND_JOINED_CHATS, &told.id, told.generation, &told.body)?;
+                    }
+                    Ok(())
+                })?;
+                self.mark_snapshots_dirty();
                 continue;
             }
             let quote = |line: &&Record| {
