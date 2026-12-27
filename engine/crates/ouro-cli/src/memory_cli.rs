@@ -1134,9 +1134,9 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
     let mut sent: Vec<(String, String)> = sent
         .unwrap_or_default()
         .into_iter()
-        .filter(|m| m.kind == MomentKind::Received)
+        .filter(|m| matches!(m.kind, MomentKind::Received | MomentKind::Handed))
         .map(|m| {
-            let text = redactor.redact(&neutralize_turn_context_tags(&m.text));
+            let text = redactor.redact_elsewhere(&neutralize_turn_context_tags(&m.text));
             (format!("\n{text}\n"), m.key)
         })
         .collect();
@@ -1160,7 +1160,8 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
         .enumerate()
         .skip(first)
         .map(|(index, m)| {
-            let full = m["text"].as_str().unwrap_or_default();
+            let said = m["text"].as_str().unwrap_or_default();
+            let full = &redactor.redact_elsewhere(said);
             let (text, clipped) = cut(full, MESSAGE_CHARS);
             let mut shown = json!({
                 "index": index,
@@ -1169,7 +1170,7 @@ fn show_session(p: &Parsed, daemon: &Daemon, requested: &str) -> ExecResult {
                 "clipped": clipped,
                 "blocks": m["blocks"],
             });
-            if clipped && m["role"] == "user" {
+            if (clipped || full != said) && m["role"] == "user" {
                 shown["whole"] = json!(whole(full));
             }
             shown
