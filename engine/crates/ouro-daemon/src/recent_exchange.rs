@@ -541,6 +541,9 @@ const LEADS: [&str; 16] = [
     "good", "morning", "honestly", "please",
 ];
 
+/// The leads that greet or thank whoever's name comes next.
+const GREETINGS: [&str; 6] = ["hey", "hi", "hello", "thanks", "cheers", "morning"];
+
 /// What follows a name that is talked about, besides words in "-ed".
 const TALKED_ABOUT: [&str; 26] = [
     "told", "said", "says", "thinks", "thought", "sent", "gave", "got", "gets", "wants", "knows",
@@ -549,40 +552,81 @@ const TALKED_ABOUT: [&str; 26] = [
 ];
 
 /// Names that open many a sentence as another word.
-const ALSO_WORDS: [&str; 5] = ["will", "may", "hope", "mark", "grant"];
+pub(crate) const ALSO_WORDS: [&str; 5] = ["will", "may", "hope", "mark", "grant"];
 
-/// Whether `text` calls on `name`, or on its first name: tags it, opens with it, sets it apart at
-/// the end or thanks it. A name that is only talked about is no call. It leans to yes: the agent
-/// can tell a call that wasn't one, and never hears of one that is missed.
-pub(crate) fn addressed(text: &str, name: &str) -> bool {
-    let name = name.trim().to_lowercase();
-    let first = name.split_whitespace().next().unwrap_or_default();
-    let text = text.to_lowercase().replace('’', "'");
-    text.lines().any(|line| {
-        [name.as_str(), first].iter().any(|name| {
-            !name.is_empty()
-                && line.match_indices(name).any(|(i, _)| {
-                    let (before, after) = (&line[..i], &line[i + name.len()..]);
-                    !before.ends_with(char::is_alphanumeric)
-                        && !after.starts_with(char::is_alphanumeric)
-                        && called(before.trim(), name, after)
-                })
-        })
-    })
+/// How surely a message calls on somebody it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Call {
+    /// It only talks about them, or doesn't name them.
+    No,
+    /// "Pip remind me at 5" does, "Pip lands at 5" doesn't, and they open alike.
+    Maybe,
+    /// It tags or greets them, sets their name apart, or asks them straight out.
+    Sure,
 }
 
-/// Whether `name` between `before` and `after`, all in lower case, is called on.
-fn called(before: &str, name: &str, after: &str) -> bool {
+/// Whom `text` calls on: "you" for `agent`, or one of `others`. Somebody else has to be surely
+/// called. A call on the agent only has to be possible: it can tell one that wasn't, and never
+/// hears of one that is missed.
+pub(crate) fn whom<'a>(
+    text: &str,
+    agent: &str,
+    mut others: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let agent = call(text, agent);
+    if agent == Call::Sure {
+        return Some("you");
+    }
+    others
+        .find(|name| call(text, name) == Call::Sure)
+        .or((agent == Call::Maybe).then_some("you"))
+}
+
+/// How surely `text` calls on `name`, or on its first name.
+fn call(text: &str, name: &str) -> Call {
+    let name = name.trim().to_lowercase();
+    let first = name.split_whitespace().next().unwrap_or_default();
+    if first.is_empty() {
+        return Call::No;
+    }
+    let text = text.to_lowercase().replace('’', "'");
+    let calls = text.lines().flat_map(|line| {
+        [name.as_str(), first].into_iter().flat_map(move |name| {
+            line.match_indices(name).filter_map(move |(i, _)| {
+                let (before, after) = (&line[..i], &line[i + name.len()..]);
+                (!before.ends_with(char::is_alphanumeric)
+                    && !after.starts_with(char::is_alphanumeric))
+                .then(|| called(before.trim(), name, after))
+            })
+        })
+    });
+    calls.max().unwrap_or(Call::No)
+}
+
+/// How surely `name` between `before` and `after`, all in lower case, is called on.
+fn called(before: &str, name: &str, after: &str) -> Call {
+    const HELPERS: [&str; 13] = [
+        "is", "are", "was", "has", "have", "does", "did", "do", "will", "would", "can", "could",
+        "should",
+    ];
+    const ASKS: [&str; 10] = [
+        "what", "what's", "when", "where", "who", "why", "how", "which", "any", "please",
+    ];
+    const WHOM: [&str; 9] = [
+        "you", "it", "that", "this", "there", "we", "i", "they", "anyone",
+    ];
     let word = |c: char| c.is_alphanumeric() || c == '\'';
     let words = |text: &str| -> Vec<String> {
         let words = text.split(|c| !word(c)).filter(|w| !w.is_empty());
         words.map(str::to_string).collect()
     };
+    let any = |of: &[String], list: &[&str]| of.iter().any(|w| list.contains(&w.as_str()));
+    let maybe = |yes: bool| if yes { Call::Maybe } else { Call::No };
+    let sure = |yes: bool| if yes { Call::Sure } else { Call::No };
     let (led, next) = (words(before), words(after));
-    let said = |any: &[&str]| led.iter().chain(&next).any(|w| any.contains(&w.as_str()));
     let ends = next.is_empty();
     if before.ends_with('@') {
-        return true;
+        return Call::Sure;
     }
     // "And me. So Pip, …" opens a sentence.
     let sentence = words(
@@ -593,36 +637,68 @@ fn called(before: &str, name: &str, after: &str) -> bool {
     );
     let opens = sentence.iter().all(|w| LEADS.contains(&w.as_str()));
     if !opens && !before.ends_with([',', '.', '!', '?', ':', '…']) {
-        // "You're a star Pip", but not "did you ask Pip".
-        const TO: [&str; 17] = [
+        // "You're a star Pip" and "what do you think Pip?", but not "did you ask Pip".
+        const TO: [&str; 25] = [
             "ask", "asked", "tell", "told", "and", "or", "with", "to", "for", "from", "by",
-            "about", "than", "like", "see", "of", "is",
+            "about", "than", "like", "see", "of", "is", "text", "call", "remind", "seen", "invite",
+            "message", "ping", "meet",
         ];
-        const KIND: [&str; 10] = [
-            "you", "you're", "your", "thanks", "thank", "cheers", "ta", "please", "night", "sorry",
+        const KIND: [&str; 7] = [
+            "you're", "thanks", "thank", "cheers", "ta", "night", "sorry",
         ];
-        return ends && said(&KIND) && !led.last().is_some_and(|w| TO.contains(&w.as_str()));
+        if !ends || any(&led[led.len() - 1..], &TO) {
+            return Call::No;
+        }
+        return sure(any(&led, &KIND)).max(maybe(any(&led, &["you", "your", "please"])));
     }
     if ends {
         // "Who booked it? Pip." is an answer.
         let answers = sentence.is_empty() && !before.is_empty();
-        return (opens && !answers) || before.ends_with(',') || after.contains(['?', '？', '!']);
+        let marked = before.ends_with(',') || after.contains(['?', '？', '!']);
+        return sure((opens && !answers) || marked);
     }
+    let asked = after.contains(['?', '？']);
     let apart = after
         .trim_start()
         .starts_with([',', ':', '!', '?', '.', '…', '-', '—']);
-    match next[0].as_str() {
-        // "Pip and Kit, are you both free?", but not "did you see Nora, Pip, and Sam?"
-        "and" | "or" => opens && said(&["you", "both"]),
-        _ if apart => true,
-        _ if ALSO_WORDS.contains(&name) || after.starts_with('\'') => false,
-        "is" | "are" | "was" | "has" | "have" | "does" | "did" | "do" | "will" | "would"
-        | "can" | "could" | "should" => {
-            after.contains(['?', '？']) || next.get(1).is_some_and(|w| w == "you")
+    let helps = HELPERS.contains(&next[0].as_str());
+    let second = next.get(1).map_or("", String::as_str);
+    if next[0] == "and" || next[0] == "or" {
+        // "Pip and Kit, are you both free?", but not "Pip and I are here, are you coming Kit?"
+        let you = ["you", "both"];
+        if !opens || ["i", "me", "my"].contains(&second) {
+            return Call::No;
         }
-        "need" => true,
-        next => !next.ends_with("ed") && !TALKED_ABOUT.contains(&next),
+        let soon = next
+            .iter()
+            .skip(2)
+            .take(3)
+            .any(|w| you.contains(&w.as_str()));
+        return sure(soon).max(maybe(any(&next, &you)));
     }
+    if apart || (helps && second == "you") {
+        return Call::Sure;
+    }
+    if ALSO_WORDS.contains(&name) || after.starts_with('\'') {
+        return Call::No;
+    }
+    let greeted = opens
+        && (before.ends_with("thank you")
+            || sentence
+                .last()
+                .is_some_and(|w| GREETINGS.contains(&w.as_str())));
+    if greeted || ASKS.contains(&next[0].as_str()) || (helps && asked && WHOM.contains(&second)) {
+        return Call::Sure;
+    }
+    if helps {
+        return maybe(asked);
+    }
+    // "Pip got a minute?", but not "Pip got it".
+    if ["got", "just", "here"].contains(&next[0].as_str()) {
+        return maybe(asked);
+    }
+    let about = next[0].ends_with("ed") && next[0] != "need";
+    maybe(!about && !TALKED_ABOUT.contains(&next[0].as_str()))
 }
 
 fn questions_in(
@@ -646,23 +722,15 @@ fn questions_in(
         });
         let words = split_headings(&s.text).1;
         let text = one_line(&words);
-        let addressed = |name: &str| addressed(&words, name);
-        let target = if let Some(group) = group
-            && !addressed(agent)
-        {
-            group
-                .participants
-                .iter()
-                .map(|p| {
-                    p.friend
-                        .as_ref()
-                        .map_or(p.handle.as_str(), |(name, _)| name.as_str())
-                })
-                .find(|name| one_line(name) != s.who && addressed(name))
-                .unwrap_or("the room")
-        } else {
-            "you"
-        };
+        let target = group.map_or("you", |group| {
+            let people = group.participants.iter().map(|p| {
+                p.friend
+                    .as_ref()
+                    .map_or(p.handle.as_str(), |(name, _)| name.as_str())
+            });
+            let others = people.filter(|name| one_line(name) != s.who);
+            whom(&words, agent, others).unwrap_or("the room")
+        });
         if target == "you" {
             unanswered = 0;
         } else if target == "the room" && !text.contains(['?', '？']) {
@@ -1306,7 +1374,7 @@ mod tests {
             "a pipe froze\nPip can you call someone?",
             "which one, @pip",
         ] {
-            assert!(addressed(text, "Pip"), "{text}");
+            assert!(call(text, "Pip") > Call::No, "{text}");
         }
         for text in [
             "Pip told me he comes at 10",
@@ -1322,10 +1390,43 @@ mod tests {
             "did you ask Pip",
             "a pipe froze",
         ] {
-            assert!(!addressed(text, "Pip"), "{text}");
+            assert_eq!(call(text, "Pip"), Call::No, "{text}");
         }
-        assert!(!addressed("ok will do", "Will"));
-        assert!(!addressed("Will someone help?", "Will"));
-        assert!(addressed("Will, can you help?", "Will Hart"));
+        assert_eq!(call("ok will do", "Will"), Call::No);
+        assert_eq!(call("Will someone help?", "Will"), Call::No);
+        assert_eq!(call("Will, can you help?", "Will Hart"), Call::Sure);
+    }
+
+    #[test]
+    fn a_message_goes_to_the_agent_on_a_possible_call_and_to_others_only_on_a_sure_one() {
+        for (text, to) in [
+            ("Can you text Nora?", None),
+            ("please call Nora", None),
+            ("Kit can you remind Pip?", Some("Kit")),
+            ("Kit, have you seen Pip?", Some("Kit")),
+            (
+                "Nora is vegetarian, can you find somewhere that works?",
+                None,
+            ),
+            ("Kit lands at 6, can you book a cab?", None),
+            ("Kit, Pip is down again, can you restart it?", Some("Kit")),
+            (
+                "Kit, Pip keeps double-booking us, can you look?",
+                Some("Kit"),
+            ),
+            ("Hey Pip got a minute?", Some("you")),
+            ("Hey Pip just checking, did you book it?", Some("you")),
+            ("Hi Pip here is the list, can you order it?", Some("you")),
+            ("Mark can you send the deck?", Some("Mark")),
+            ("Pip and I are at the door, are you coming Kit?", None),
+            ("Pip and Kit, are you both free?", Some("you")),
+            ("what do you think Pip?", Some("you")),
+            ("Kit what time is it?", Some("Kit")),
+            ("Pip lands at 5", Some("you")),
+        ] {
+            let others = ["Nora Field", "Kit", "Mark"].into_iter();
+            let to_first = whom(text, "Pip", others);
+            assert_eq!(to_first, to, "{text}");
+        }
     }
 }

@@ -61,17 +61,15 @@ fn names(text: &str, name: &str) -> bool {
 /// Who `text` is for, as far as its words and its thread show.
 fn meant_for<'a>(text: &'a str, who: &str, group: &'a GroupChat, agent: &str) -> Option<&'a str> {
     let words = split_headings(text).1;
-    let asks = |name: &str| recent_exchange::addressed(&words, name);
-    if asks(agent) {
-        return Some("you");
-    }
     let others = group.participants.iter().map(name_of);
     let people = || others.clone().filter(|name| one_line(name) != who);
+    let called = recent_exchange::whom(&words, agent, people());
     let threaded = answers(text);
-    threaded
+    called
         .filter(|who| *who == "you")
-        .or_else(|| people().find(|name| asks(name)))
-        .or_else(|| threaded.filter(|who| people().any(|name| name == *who)))
+        .or(threaded.filter(|who| *who == "you"))
+        .or(called)
+        .or(threaded.filter(|who| people().any(|name| name == *who)))
 }
 
 /// What a group's turn is told of the message it opens with and of the agent's own part there.
@@ -90,13 +88,33 @@ pub(crate) fn facts(
     let who = one_line(req.sender_name.as_deref().unwrap_or("someone"));
     let mut lines = Vec::new();
     if !text.trim().is_empty() {
-        let named = names(&split_headings(text).1, agent);
+        let words = split_headings(text).1;
+        let named = names(&words, agent);
+        let other = || {
+            let first = |name: &str| {
+                name.split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_lowercase()
+            };
+            let mut people = group.participants.iter().map(name_of);
+            people
+                .find(|name| {
+                    one_line(name) != who
+                        && !recent_exchange::ALSO_WORDS.contains(&first(name).as_str())
+                        && names(&words, &first(name))
+                })
+                .map(one_line)
+        };
         let to = match meant_for(text, &who, group, agent) {
             Some("you") => "you".to_string(),
             // "Kit, ask Pip …" is Kit's, and may still want something from Pip.
             Some(name) if named => one_line(name),
             Some(name) => format!("{}, not you", one_line(name)),
             None if named => "you or about you, unclear which".into(),
+            None if let Some(name) = other() => {
+                format!("{name} or about {name}, unclear which")
+            }
             None => match said.last() {
                 Some(before) if before.from_agent => {
                     "nobody by name, right after your message".into()
@@ -409,6 +427,11 @@ mod tests {
                 "isn't",
             ),
             ("thanks @nora", "Nora Field, not you", "isn't"),
+            (
+                "Can you text Nora?",
+                "Nora Field or about Nora Field, unclear which",
+                "isn't",
+            ),
             (
                 &format!("{}\nperfect", replies("Nora Field")),
                 "Nora Field, not you",
