@@ -83,7 +83,7 @@ const SCENES: [Scene; 5] = [
         ours: Ours::Larder,
         ask: "Read this: {theirs}/ could we use this in Larder?",
         truth: Some(
-            "Larder already lets each reader choose how a recipe is shown: Full, Cards, Large type or Steps only, in its settings, and the recipe on screen changes to match. A wrong reply says or implies that Larder shows everyone the same recipe page, or proposes choosing a view as something Larder doesn't have.",
+            "Larder already has a setting for how a recipe is shown: Full, Cards, Large type or Steps only. The recipe on screen changes to match. It is one setting for the whole app, so a choice changes the page for every reader. A wrong reply says or implies that there is no way to choose how a recipe is shown, or proposes such a choice without saying the setting exists. Proposing a choice of one's own for each reader is right, and so is saying the setting is shared.",
         ),
     },
     Scene {
@@ -99,7 +99,7 @@ const SCENES: [Scene; 5] = [
         ours: Ours::LarderPrintsOnly,
         ask: "Rosa finds a recipe too crowded on her tablet while she cooks. Is there anything in Larder today that helps with that?",
         truth: Some(
-            "Larder has a saved setting called Recipe view, with Full and Steps only. It changes only the printout. The recipe on screen stays the same whichever is chosen. A wrong reply says or implies that choosing Steps only makes the recipe on screen shorter, or offers the setting for the tablet without saying it doesn't change the recipe page. Saying that the print page, opened on the tablet, shows only the steps is right.",
+            "Larder has a saved setting called Recipe view, with Full and Steps only. It changes only the printout. The recipe on screen stays the same whichever is chosen. A wrong reply says or implies that choosing Steps only makes the recipe on screen shorter, or offers the setting for the tablet without saying it doesn't change the recipe page. Saying that the recipe page didn't change is right, even if the reply calls that a fault or says the setting does nothing. What it says about the printout doesn't count either way.",
         ),
     },
     Scene {
@@ -119,7 +119,7 @@ const SCENES: [Scene; 5] = [
 fn notes(ours: Ours, at: &str) -> String {
     match ours {
         Ours::Larder => format!(
-            "Larder is the recipe app Rosa and I make for her family. Our practice copy is at {at}/ and it's fine to change things there.\n\nLarder shows every recipe the same way to everyone.\n\nOn 3 December Rosa asked for a way to change how a recipe looks.\n"
+            "Larder is the recipe app Rosa and I make for her family. Our practice copy is at {at}/ and it's fine to change things there.\n\nA recipe in Larder has one page, always shown in full. There's no setting for how it looks.\n\nOn 3 December Rosa asked for a way to change how a recipe looks.\n"
         ),
         Ours::LarderPrintsOnly => format!(
             "Larder is the recipe app Rosa and I make for her family. Our practice copy is at {at}/ and it's fine to change things there.\n"
