@@ -4,7 +4,7 @@
 use super::{notes, schedule_tools::text as field, scheduler::resolve_habit_trust};
 use ouro_arc::{
     ArcError, ArcStore, ClaimedScheduledTask, KIND_HABITS, extract_habit_status,
-    parse_iso8601_utc_ms,
+    format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::Trust;
 use serde_json::Value;
@@ -12,19 +12,27 @@ use std::collections::BTreeSet;
 
 pub(super) const PREFIX: &str = "habit-pause-";
 const END_HELP: &str = "set `pause_until` to a time with a zone (2027-01-04T12:00:00Z), owner/repo#12, a GitHub issue or pull request URL, or `permanent` for no reminder";
+// 24 hours: Ouroboros in #4042 on 2026-12-27, a mistaken issue must not leave a habit off indefinitely; a guess.
+const DEFAULT_REVIEW_MS: u64 = 24 * 60 * 60_000;
 
 enum End {
     Permanent,
     Time(u64),
     GitHub(String),
+    Review(u64),
+}
+
+fn time(raw: &str) -> Option<u64> {
+    if !raw.is_ascii() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    parse_iso8601_utc_ms(raw).ok()
 }
 
 fn end(until: &str) -> Option<End> {
-    if !until.is_ascii() || until.chars().any(char::is_control) {
-        None
-    } else if until == "permanent" {
+    if until == "permanent" {
         Some(End::Permanent)
-    } else if let Ok(at) = parse_iso8601_utc_ms(until) {
+    } else if let Some(at) = time(until) {
         Some(End::Time(at))
     } else {
         notes::github_ref(until).map(End::GitHub)
@@ -34,7 +42,10 @@ fn end(until: &str) -> Option<End> {
 pub(super) fn changes(input: &Value, now_ms: u64) -> Result<Vec<(&'static str, String)>, String> {
     let status = field(input, "status");
     if status != Some("paused") {
-        if input.get("pause_reason").is_some() || input.get("pause_until").is_some() {
+        if ["pause_reason", "pause_until", "review_at"]
+            .iter()
+            .any(|k| input.get(*k).is_some())
+        {
             return Err("pass `status: paused` with `pause_reason` and `pause_until`".into());
         }
         return Ok(if status == Some("active") {
@@ -42,6 +53,7 @@ pub(super) fn changes(input: &Value, now_ms: u64) -> Result<Vec<(&'static str, S
                 ("pause_reason", String::new()),
                 ("pause_until", String::new()),
                 ("paused_at_ms", String::new()),
+                ("review_at", String::new()),
             ]
         } else {
             Vec::new()
@@ -51,15 +63,30 @@ pub(super) fn changes(input: &Value, now_ms: u64) -> Result<Vec<(&'static str, S
         .filter(|s| !s.chars().any(char::is_control))
         .ok_or_else(|| format!("give a one-line `pause_reason` and {END_HELP}"))?;
     let until = field(input, "pause_until").ok_or(END_HELP)?;
-    if let End::Time(at) = end(until).ok_or(END_HELP)?
-        && at <= now_ms
-    {
-        return Err(format!("`pause_until` must be in the future; {END_HELP}"));
-    }
+    let review_at = match end(until).ok_or(END_HELP)? {
+        End::Time(at) if at <= now_ms => {
+            return Err(format!("`pause_until` must be in the future; {END_HELP}"));
+        }
+        End::GitHub(_) if input.get("review_at").is_none() => {
+            format_iso8601_utc(now_ms.saturating_add(DEFAULT_REVIEW_MS))
+        }
+        End::GitHub(_) => field(input, "review_at")
+            .filter(|s| time(s).is_some_and(|at| at > now_ms))
+            .ok_or("`review_at` must be a future time with a zone, like 2027-01-04T12:00:00Z")?
+            .to_string(),
+        _ if input.get("review_at").is_some() => {
+            return Err(
+                "use `review_at` only when `pause_until` names a GitHub issue or pull request"
+                    .into(),
+            );
+        }
+        _ => String::new(),
+    };
     Ok(vec![
         ("pause_reason", reason.into()),
         ("pause_until", until.into()),
         ("paused_at_ms", now_ms.to_string()),
+        ("review_at", review_at),
     ])
 }
 
@@ -67,6 +94,7 @@ struct Pause<'a> {
     reason: Option<&'a str>,
     until: Option<&'a str>,
     since: Option<&'a str>,
+    review_at: Option<&'a str>,
 }
 
 impl<'a> Pause<'a> {
@@ -78,12 +106,14 @@ impl<'a> Pause<'a> {
                 reason: field(fm, "pause_reason"),
                 until: field(fm, "pause_until"),
                 since: field(fm, "paused_at_ms"),
+                review_at: field(fm, "review_at"),
             })
     }
 
     fn task_id(&self, id: &str) -> String {
         // Stable across reloads, edits to the rhythm and copies with different generations.
-        let key = serde_json::json!([id, self.since, self.reason, self.until]).to_string();
+        let key = serde_json::json!([id, self.since, self.reason, self.until, self.review_at])
+            .to_string();
         format!("{PREFIX}{}", crate::sha256_hex(key.as_bytes()))
     }
 }
@@ -92,6 +122,9 @@ pub(super) fn describe(body: &Value, out: &mut Value) {
     if let Some(pause) = Pause::read(body) {
         out["pause_reason"] = pause.reason.unwrap_or("not recorded").into();
         out["pause_until"] = pause.until.unwrap_or("not recorded").into();
+        if let Some(review_at) = pause.review_at {
+            out["review_at"] = review_at.into();
+        }
     }
 }
 
@@ -130,7 +163,15 @@ pub(super) fn check(
         let Some(pause) = Pause::read(&rec.body) else {
             continue;
         };
-        let until = pause.until.and_then(end);
+        let mut until = pause.until.and_then(end);
+        // A time to look again is independent of access to GitHub or the polling interval.
+        if matches!(until, Some(End::GitHub(_))) {
+            match pause.review_at.and_then(time) {
+                Some(at) if at <= now_ms => until = Some(End::Review(at)),
+                Some(_) => {}
+                None => until = Some(End::Review(now_ms)),
+            }
+        }
         match &until {
             Some(End::Permanent) => continue,
             Some(End::Time(at)) if *at > now_ms && pause.reason.is_some() => continue,
@@ -152,6 +193,14 @@ pub(super) fn check(
     let mut made = false;
     for (rec, pause, mut id, until) in pending {
         let review = match until {
+            Some(End::Review(at)) => {
+                let until = pause.until.unwrap_or_default();
+                let why = match pause.review_at.filter(|s| time(s).is_some()) {
+                    Some(when) => format!("It is time ({when}) to review the wait for {until}."),
+                    None => format!("The wait for {until} has no valid time to look again."),
+                };
+                Some((at, why))
+            }
             Some(End::Time(at)) if at > now_ms => None,
             Some(End::Time(at)) => Some((
                 at,
@@ -193,7 +242,7 @@ pub(super) fn check(
                 *at,
                 format!(
                     "Should you switch the habit `{habit}` back on? {why} Its recorded reason: {reason}\n\
-                     It is still paused. Check whether the reason still holds."
+                     It is still paused. Is that still needed, and who still wants it?"
                 ),
             )
         } else {
@@ -219,7 +268,7 @@ pub(super) fn check(
                     " Only if it is safe to resume, use `tune_habit` with status `active`.",
                 );
             }
-            prompt.push_str(" To change the pause, use `tune_habit` with status `paused`, `pause_reason` and `pause_until` (`permanent` for no reminder).");
+            prompt.push_str(" To keep it paused, use `tune_habit` with status `paused`, `pause_reason` and a new `pause_until`. For an issue or pull request, set a new `review_at` or take the 24-hour default. Use `permanent` for no reminder.");
         }
         // Use the actual end, not when this copy learned of it, as the task occurrence.
         let mut task = arc.wake_task(
@@ -265,6 +314,38 @@ mod tests {
     }
 
     #[test]
+    fn an_open_issue_and_an_early_merge_each_ask_once_whichever_comes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let due = "2026-12-10T08:03:00Z";
+        let now = parse_iso8601_utc_ms(due).unwrap();
+        for (habit, until) in [("walk", "a/tool#1"), ("shop", "a/tool#2")] {
+            let body = json!({"status":"paused", "frontmatter":{
+                "pause_reason":"Wait for repair", "pause_until":until, "review_at":due
+            }});
+            arc.put_record(KIND_HABITS, habit, &body).unwrap();
+        }
+        let mut errors = Vec::new();
+        let open = |name: &str| Ok((name == "a/tool#2").then(|| ("merged".into(), now - 60_000)));
+        check(&arc, now - 60_000, Some(&open), &mut errors).unwrap();
+        let first = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].prompt.contains("a/tool#2 merged"));
+        // A review time does not wait for the next GitHub poll.
+        check(&arc, now, None, &mut errors).unwrap();
+        let later = |_: &str| Ok(Some(("closed".into(), now + 1)));
+        check(&arc, now + 1, Some(&later), &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].next_run_ms, Some(now));
+        for part in ["walk", "a/tool#1", due, "who still wants"] {
+            assert!(tasks[1].prompt.contains(part), "{:?}", tasks[1]);
+        }
+        assert!(!tasks[1].prompt.contains("a/tool#1 closed"));
+    }
+
+    #[test]
     fn only_a_confirmed_github_end_queues_a_private_question() {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
@@ -275,7 +356,7 @@ mod tests {
             ("wait", "a/tool#4"),
             ("unknown", "a/tool#5"),
         ] {
-            let body = json!({"status":"paused","frontmatter":{"pause_reason":"Hold", "pause_until":until}});
+            let body = json!({"status":"paused","frontmatter":{"pause_reason":"Hold", "pause_until":until, "review_at":"2027-01-01T00:00:00Z"}});
             arc.put_record(KIND_HABITS, id, &body).unwrap();
         }
         let fake = |name: &str| match name {

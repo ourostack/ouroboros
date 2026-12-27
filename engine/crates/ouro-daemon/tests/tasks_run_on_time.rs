@@ -328,11 +328,32 @@ fn a_habit_pause_needs_a_reason_and_a_specific_end_before_it_edits_the_file() {
     assert!(tune(json!({"id":"ax-review","status":"paused","pause_reason":"waiting"})).is_err());
     assert!(tune(json!({"id":"ax-review","pause_until":"permanent"})).is_err());
     assert!(!root.join("habits/ax-review.md").exists());
-    for until in ["a/tool#12", "https://github.com/a/tool/pull/15"] {
-        let input = json!({"id":"ax-review","status":"paused","pause_reason":"waiting","pause_until":until});
-        let raw = tune(input).unwrap();
-        assert!(raw.contains(until), "{raw}");
+    let mut input = json!({"id":"ax-review","status":"paused","pause_reason":"waiting","pause_until":"a/tool#12"});
+    let reply: Value = serde_json::from_str(&tune(input.clone()).unwrap()).unwrap();
+    assert_eq!(reply["review_at"], "2026-12-11T08:00:00Z");
+    input["pause_until"] = json!("https://github.com/a/tool/pull/15");
+    input["review_at"] = json!("2026-12-10T07:00:00Z");
+    assert!(tune(input.clone()).unwrap_err().contains("review_at"));
+    input["review_at"] = json!("2026-12-10T08:03:00Z");
+    let out: Value = serde_json::from_str(&tune(input.clone()).unwrap()).unwrap();
+    assert_eq!(out["review_at"], input["review_at"]);
+    let file = std::fs::read_to_string(root.join("habits/ax-review.md")).unwrap();
+    assert!(file.contains("review_at: 2026-12-10T08:03:00Z"), "{file}");
+    for query in [json!({}), json!({"id":"ax-review"})] {
+        let raw = call_tool(&daemon, &root, &clock, "list_scheduled_tasks", &query).unwrap();
+        let list: Value = serde_json::from_str(&raw).unwrap();
+        let h = list["habits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == "ax-review")
+            .unwrap();
+        assert_eq!(h["pause_until"], input["pause_until"]);
+        assert_eq!(h["review_at"], input["review_at"]);
     }
+    tune(json!({"id":"ax-review","status":"paused","pause_reason":"Replaced","pause_until":"permanent"})).unwrap();
+    let file = std::fs::read_to_string(root.join("habits/ax-review.md")).unwrap();
+    assert!(!file.contains("review_at:"), "{file}");
 }
 
 #[test]

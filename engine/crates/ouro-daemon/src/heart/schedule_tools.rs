@@ -841,6 +841,12 @@ impl ScheduleTools {
         let next = match (extract_habit_status(&rec.body), due.next_ms) {
             ("paused", _) => match rec.body["frontmatter"]["pause_until"].as_str() {
                 Some("permanent") => "paused for good: no reminder".into(),
+                Some(until) if rec.body["frontmatter"]["review_at"].is_string() => format!(
+                    "paused: I'll ask once when {until} closes or at {}, whichever comes first. Only `status: active` resumes it.",
+                    rec.body["frontmatter"]["review_at"]
+                        .as_str()
+                        .unwrap_or_default()
+                ),
                 Some(until) => format!(
                     "paused: I'll ask once at the end ({until}). Only `status: active` resumes it."
                 ),
@@ -854,7 +860,7 @@ impl ScheduleTools {
         };
         let mut result = json!({
             "id": id,
-            "changed": changes.iter().filter(|(k, _)| *k != "paused_at_ms").map(|(k, v)| json!({*k: v})).collect::<Vec<_>>(),
+            "changed": changes.iter().filter(|(k, _)| input.get(*k).is_some()).map(|(k, v)| json!({*k: v})).collect::<Vec<_>>(),
             "rhythm": due.rhythm(),
             "status": extract_habit_status(&rec.body),
             "next_run": next,
@@ -961,7 +967,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change a habit's rhythm (`cadence`, `after_activity`), pause or resume it (`status`), or set its `machine` in `habits/<id>.md`. To pause, give `pause_reason` and `pause_until`. You'll be asked once when the pause ends. It stays paused until you resume it. Pass \"\" to drop a rhythm. Returns the rhythm and next run. To run one now, use `run_habit_now`.",
+                "Change a habit's rhythm (`cadence`, `after_activity`), pause or resume it (`status`), or set its `machine` in `habits/<id>.md`. To pause, give `pause_reason` and `pause_until`. You'll be asked once at the time or GitHub closure, whichever comes first. It stays paused until you resume it. Pass \"\" to drop a rhythm. Returns the rhythm and next run. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -972,6 +978,7 @@ impl ToolExecutor for ScheduleTools {
                         "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops the habit or changes its pause. `active` resumes it and clears the pause."},
                         "pause_reason": {"type": "string", "description": "Required with `paused`: why you stopped it, in one line."},
                         "pause_until": {"type": "string", "description": "Required with `paused`: a future time with a zone (2027-01-04T12:00:00Z), a GitHub issue or pull request (owner/repo#12 or URL, checked for closure or merge), or `permanent` for no reminder."},
+                        "review_at": {"type": "string", "description": "Only for a GitHub wait: when to ask even if it is still open. A future time with a zone, default 24 hours from now. Pausing again sets a new time."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. \"\" lets any copy run it."}
                     }
                 }),
