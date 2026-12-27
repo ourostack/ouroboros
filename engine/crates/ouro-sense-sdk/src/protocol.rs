@@ -10,6 +10,10 @@ use sha2::{Digest, Sha256};
 
 pub const PROTOCOL_VERSION: &str = "1.0";
 
+/// The A2A HTTP receiver's default per-source budget, shared with the host's retry pacer.
+pub const A2A_REQUESTS: u32 = 60;
+pub const A2A_WINDOW_MS: u64 = 60_000;
+
 pub mod method {
     pub const HANDSHAKE: &str = "sense.handshake";
     pub const HEALTH: &str = "sense.health";
