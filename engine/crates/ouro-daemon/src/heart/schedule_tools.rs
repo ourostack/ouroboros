@@ -17,16 +17,13 @@ use ouro_core::{
     CancelToken, Clock, Effect, OsRng, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
     ToolOutcome, Trust, random_hex,
 };
+use ouro_hands::alarms;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const MAX_MINUTES_SCHEDULE: u64 = 525_600 * 10; // 10 years
 const MS_PER_MINUTE: u64 = 60_000;
-/// How much of a prompt, command or title a list of tasks shows. Slugger chose about 120 on
-/// 2026-12-24 (ourostack/ouroboros#3509): enough to tell two tasks with similar titles apart, a
-/// guess to be changed if it isn't. `id` shows the whole.
-const BRIEF_CHARS: usize = 120;
 
 /// Outcome returned by [`HabitRunner::run_habit_now`] and surfaced by the `run_habit_now` tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -158,15 +155,8 @@ impl ScheduleTools {
         self.redactor.redact(&scrubbed.to_string())
     }
 
-    /// The start of `text` on one line, ending in `…` when cut. Secrets are hidden first, since
-    /// half of one isn't recognized.
     fn brief(&self, text: &str) -> String {
-        let clean = self.redactor.redact(text);
-        let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-        match line.char_indices().nth(BRIEF_CHARS) {
-            Some((cut, _)) => format!("{}…", &line[..cut]),
-            None => line,
-        }
+        alarms::brief(&self.redactor, text)
     }
 
     /// `task` as a list shows it: what it is, when it runs next and how it last went.
@@ -221,7 +211,13 @@ impl ScheduleTools {
             .as_deref()
             .and_then(|root| std::fs::metadata(ouro_arc::events_log_path(root)).ok())
             .map_or(0, |m| m.len());
-        let payload = watch.register_event(&self.store, ctx, self.clock.now_ms(), offset)?;
+        let payload = watch.register_event(
+            &self.store,
+            ctx,
+            &self.redactor,
+            self.clock.now_ms(),
+            offset,
+        )?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -230,8 +226,8 @@ impl ScheduleTools {
 
     /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled.
     fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
-        !ctx.trust.is_guest()
-            || task.created_by_session == Some(ouro_hands::chat_of(Some(&self.store), ctx))
+        alarms::visible_chat(&self.store, ctx)
+            .is_none_or(|chat| task.created_by_session.as_ref() == Some(&chat))
     }
 
     /// The machines the agent runs on, by id and name.
@@ -384,6 +380,15 @@ impl ScheduleTools {
             payload["next_run_local"] =
                 json!(crate::local_time::local_label(tz, next_run_ms, whose));
         }
+        alarms::add_related(
+            &self.store,
+            ctx,
+            &self.redactor,
+            now_ms,
+            &task,
+            None,
+            &mut payload,
+        );
         Ok(self.scrub(&payload))
     }
 

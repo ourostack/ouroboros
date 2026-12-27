@@ -170,7 +170,15 @@ impl ShellTools {
                 .map_err(|e| e.to_string())?;
             let cwd = cwd.to_string_lossy();
             let now_ms = self.clock.now_ms();
-            return match monitor.register(self.jobs.store(), ctx, now_ms, &id, command, &cwd) {
+            return match monitor.register(
+                self.jobs.store(),
+                ctx,
+                &self.redactor,
+                now_ms,
+                &id,
+                command,
+                &cwd,
+            ) {
                 Ok(mut body) => {
                     body["sandbox"] = json!(self.sandbox_of(&id)?);
                     Ok(ToolOutcome::ok(body.to_string()))

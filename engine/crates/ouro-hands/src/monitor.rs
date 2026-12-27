@@ -13,7 +13,7 @@ use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, ScheduledTask, TASK_WATCHING,
     WakeOn, format_iso8601_utc,
 };
-use ouro_core::{OsRng, ToolContext, random_hex};
+use ouro_core::{OsRng, ToolContext, random_hex, redact::SecretRedactor};
 use serde_json::{Value, json};
 
 const DEFAULT_EXPIRES_MINUTES: u64 = 24 * 60;
@@ -126,16 +126,18 @@ impl Request {
 
     /// Keeps the wake for job `job_id` (running `command` in `cwd`) as a watching scheduled task
     /// and its monitor, together or not at all, and returns what the agent is told.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register(
         self,
         store: &ArcStore,
         ctx: &ToolContext,
+        redactor: &SecretRedactor,
         now_ms: u64,
         job_id: &str,
         command: &str,
         cwd: &str,
     ) -> Result<Value, String> {
-        self.keep(store, ctx, now_ms, job_id, command, cwd, 0)
+        self.keep(store, ctx, redactor, now_ms, job_id, command, cwd, 0)
     }
 
     /// Keeps an event monitor that reads the events log on from `offset`, its end now.
@@ -143,10 +145,11 @@ impl Request {
         self,
         store: &ArcStore,
         ctx: &ToolContext,
+        redactor: &SecretRedactor,
         now_ms: u64,
         offset: u64,
     ) -> Result<Value, String> {
-        self.keep(store, ctx, now_ms, "", "", "", offset)
+        self.keep(store, ctx, redactor, now_ms, "", "", "", offset)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -154,6 +157,7 @@ impl Request {
         self,
         store: &ArcStore,
         ctx: &ToolContext,
+        redactor: &SecretRedactor,
         now_ms: u64,
         job_id: &str,
         command: &str,
@@ -226,24 +230,35 @@ impl Request {
             (n, _) => format!("up to {n} times"),
         };
         let expires = format_iso8601_utc(expires_at_ms);
-        if event {
-            return Ok(json!({
+        let mut reply = if event {
+            json!({
                 "watch_id": id,
                 "note": format!(
                     "watching events with no model turn; wakes you when {until} ({times}), \
                      until {expires}. list_scheduled_tasks shows it; cancel_scheduled_task \
                      `{id}` stops it."
                 ),
-            }));
-        }
-        Ok(json!({
-            "job_id": job_id,
-            "watch_id": id,
-            "note": format!(
-                "running in the background with no model turn; wakes you when {until} ({times}), \
-                 or at {expires} when it expires. list_scheduled_tasks shows it; \
-                 cancel_scheduled_task `{id}` stops it and the job."
-            ),
-        }))
+            })
+        } else {
+            json!({
+                "job_id": job_id,
+                "watch_id": id,
+                "note": format!(
+                    "running in the background with no model turn; wakes you when {until} ({times}), \
+                     or at {expires} when it expires. list_scheduled_tasks shows it; \
+                     cancel_scheduled_task `{id}` stops it and the job."
+                ),
+            })
+        };
+        crate::alarms::add_related(
+            store,
+            ctx,
+            redactor,
+            now_ms,
+            &task,
+            Some(&monitor),
+            &mut reply,
+        );
+        Ok(reply)
     }
 }
