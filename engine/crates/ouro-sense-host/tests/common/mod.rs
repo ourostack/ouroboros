@@ -242,9 +242,14 @@ pub fn rig_on(
 
 /// A new host on `rig`'s bundle, as after a restart: the store is opened again from disk.
 pub fn reopen(rig: Rig, runner: Arc<dyn TurnRunner>) -> Rig {
+    reopen_on(Arc::new(SystemClock), rig, runner)
+}
+
+/// [`reopen`], on the test's own `clock`.
+pub fn reopen_on(clock: Arc<dyn Clock>, rig: Rig, runner: Arc<dyn TurnRunner>) -> Rig {
     let Rig { dir, host, .. } = rig;
     drop(host);
-    rig_in(dir, runner, |_| {}, friends(), Arc::new(SystemClock))
+    rig_in(dir, runner, |_| {}, friends(), clock)
 }
 
 fn rig_in(
