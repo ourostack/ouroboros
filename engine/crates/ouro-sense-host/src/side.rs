@@ -16,6 +16,10 @@
 //! that turn wrote and did: it may have failed, or only promised. The running turn reads it, or it
 //! starts one, and that turn does what is left. It is journaled before the side turn starts, so a
 //! restart brings it in too.
+//!
+//! The busy turn may stay stuck, so whoever a side turn answered hears how it stands again until
+//! that turn is over ([`Followed`]), first after [`NEWS_AFTER_MS`], then after twice as long each
+//! time.
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
@@ -32,6 +36,11 @@ const ONE_THOUGHT_MS: u64 = 120_000;
 /// How much longer a turn gets that is writing its answer, or has only now got going.
 // 10 s: Slugger 12-26, ouroboros#3756, about what a last sentence takes; guess, not measured
 const A_MOMENT_MS: u64 = 10_000;
+
+/// How long nothing may reach the chat after a side turn that said how a message stands, or chose
+/// not to, before another does. It doubles each time, so a turn stuck for a day brings seven.
+// 10 min: this lane 12-27, ouroboros#3826, about when "I'll do that next" starts to sound forgotten; guess, not measured
+const NEWS_AFTER_MS: u64 = 600_000;
 
 /// How often a running turn's chat is looked at.
 // 1 s: this lane 12-26, small beside the 30 s it times, and nothing is read until someone waits; guess, not measured
@@ -79,11 +88,30 @@ fn back_note(wrote: &str, did: &str) -> String {
     )
 }
 
+/// A message a side turn was on, which the chat's turn has. Its sender hears how it stands until
+/// that turn is over.
+struct Followed {
+    job: Job,
+    /// When something last reached the chat, or a side turn last ended.
+    since_ms: u64,
+    /// How long after that a side turn says how it stands. It doubles each time one tried, so one
+    /// that keeps failing tries ever less often.
+    wait_ms: u64,
+}
+
+impl Followed {
+    fn due(&self) -> u64 {
+        self.since_ms + self.wait_ms
+    }
+}
+
 /// What a chat's turn owes a word.
 #[derive(Default)]
 pub(super) struct Unheard {
     /// The messages nothing has reached the chat since, with when each came, oldest first.
-    pub(super) waiting: Vec<(u64, Job)>,
+    waiting: Vec<(u64, Job)>,
+    /// The messages a side turn was on.
+    followed: Vec<Followed>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -91,21 +119,64 @@ pub(super) struct Unheard {
 }
 
 impl Unheard {
+    /// `job` came at `now`, and its sender is owed a word.
+    pub(super) fn owe(&mut self, job: Job, now: u64) {
+        if job.key.starts_with(BACK) {
+            self.follow(job, now);
+        } else {
+            self.waiting.push((now, job));
+        }
+    }
+
+    fn follow(&mut self, job: Job, since_ms: u64) {
+        self.followed.push(Followed {
+            job,
+            since_ms,
+            wait_ms: ANSWER_AFTER_MS,
+        });
+    }
+
+    /// Keeps the messages that are `still` waiting for a turn.
+    pub(super) fn retain(&mut self, still: impl Fn(&Job) -> bool) {
+        self.waiting.retain(|(_, job)| still(job));
+        self.followed.retain(|followed| still(&followed.job));
+    }
+
     /// Something reached the chat at `at`.
     fn heard(&mut self, at: u64) {
         self.waiting.retain(|(came, _)| *came > at);
+        // What they heard may not have been about it, so its sender still hears how it stands.
+        for followed in &mut self.followed {
+            followed.since_ms = followed.since_ms.max(at + 1);
+        }
     }
 
     fn due(&self) -> Option<u64> {
-        let ((first, _), (last, _)) = (self.waiting.first()?, self.waiting.last()?);
-        let said_all = (last + ANSWER_AFTER_MS).min(first + ONE_THOUGHT_MS);
+        let said_all = self.waiting.first().zip(self.waiting.last());
+        let said_all = said_all
+            .map(|((first, _), (last, _))| (last + ANSWER_AFTER_MS).min(first + ONE_THOUGHT_MS));
+        let news = self.followed.iter().map(Followed::due).min();
         let more = if self.writing { A_MOMENT_MS } else { 0 };
-        Some((said_all + more).max(self.held_ms + A_MOMENT_MS))
+        // Whoever wrote just now comes first, once they have said it all.
+        let due = said_all.or(news)? + more;
+        Some(due.max(self.held_ms + A_MOMENT_MS))
+    }
+
+    /// The message a side turn would answer first, and since when nothing has reached the chat.
+    fn first(&self) -> Option<(u64, &Job)> {
+        let waiting = self.waiting.first().map(|(came, job)| (*came, job));
+        waiting.or_else(|| {
+            let next = self.followed.iter().min_by_key(|followed| followed.due())?;
+            Some((next.since_ms, &next.job))
+        })
     }
 }
 
 /// What a side turn is started with.
 struct Errand {
+    key: String,
+    /// Whether a side turn was on them before, so it only says how they stand.
+    again: bool,
     /// The messages it answers, all from one person.
     jobs: Vec<Job>,
     /// When the first came.
@@ -125,11 +196,6 @@ impl Errand {
     /// Whether the busy turn has read none of them, so what they ask is the side turn's to do.
     fn takes(&self) -> bool {
         self.taken == self.jobs.len()
-    }
-
-    /// The key of the side turn, and of the message it sends.
-    fn key(&self) -> String {
-        format!("side:{}", self.jobs[0].key)
     }
 }
 
@@ -171,24 +237,43 @@ impl Conv {
 
     /// The errand the oldest unanswered message starts, with every other its sender left.
     fn errand(&mut self, ck: &str, now_ms: u64) -> Option<Errand> {
-        let (since_ms, first) = self.unheard.waiting.first()?.clone();
+        let (since_ms, first) = self.unheard.first()?;
+        let (first, again) = (first.clone(), self.unheard.waiting.is_empty());
         let theirs = session_of(ck, &first.params);
+        let same = |job: &Job| {
+            job.sense_id == first.sense_id
+                && job.params.sender_external_id == first.params.sender_external_id
+                && session_of(ck, &job.params) == theirs
+        };
         let (jobs, others) = std::mem::take(&mut self.unheard.waiting)
             .into_iter()
-            .partition::<Vec<_>, _>(|(_, job)| {
-                job.sense_id == first.sense_id
-                    && job.params.sender_external_id == first.params.sender_external_id
-                    && session_of(ck, &job.params) == theirs
-            });
+            .partition::<Vec<_>, _>(|(_, job)| same(job));
         self.unheard.waiting = others;
-        let jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
+        let mut jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
         let taken = jobs.iter().take_while(|job| self.take(&job.key)).count();
+        // What it takes is followed once it comes back.
+        for job in &jobs[taken..] {
+            self.unheard.follow(job.clone(), now_ms);
+        }
+        let mut key = format!("side:{}", first.key);
+        if again {
+            // One word covers all of theirs, and each such word is a message of its own.
+            for followed in &mut self.unheard.followed {
+                if same(&followed.job) {
+                    followed.wait_ms *= 2;
+                    jobs.push(followed.job.clone());
+                }
+            }
+            key += &format!("@{now_ms}");
+        }
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
         let asked = (jobs.iter().all(|job| job.key != opening.key))
             .then(|| opening.said())
             .flatten();
         Some(Errand {
+            key,
+            again,
             jobs,
             since_ms,
             taken,
@@ -240,8 +325,6 @@ impl Host {
         typed
             && (job.said().is_some() || !job.files.is_empty())
             && !(answers_card || job.is_handed() || owed::is_owed_replay(&job.key))
-            // A side turn has had it: the turn that has it now sees it through.
-            && !job.key.starts_with(BACK)
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
             && self.reply_to(job, &session_of(ck, p)).is_some()
             && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
@@ -321,8 +404,8 @@ impl Host {
                 conv.unheard.held_ms = now;
             }
             conv.unheard.due().filter(|due| *due <= now)?;
-            let (came, job) = conv.unheard.waiting.first()?;
-            Some((*came, job.params.clone()))
+            let (came, job) = conv.unheard.first()?;
+            Some((came, job.params.clone()))
         });
         let Some((came, params)) = due.flatten() else {
             return;
@@ -375,7 +458,7 @@ impl Host {
             group: self.group_of(first),
             reply_to: to.clone(),
             clean_context: true,
-            inbound_key: Some(errand.key()),
+            inbound_key: Some(errand.key.clone()),
         };
         let beside = Beside {
             chat: errand.chat.clone(),
@@ -395,13 +478,13 @@ impl Host {
             from: side,
             text: &text,
             in_reply_to: to.as_ref().and_then(|to| to.in_reply_to.as_deref()),
-            key: &errand.key(),
+            key: &errand.key,
         };
         let runner = &self.inner.runner;
         match runner.send_handed(self, &first.sense_id, &p.conversation_id, &handed) {
             Ok(()) => "said",
             // It arrived, and only its record failed.
-            Err(_) if self.side_words(&errand.key()).is_some_and(|(at, _)| at) => "said",
+            Err(_) if self.side_words(&errand.key).is_some_and(|(at, _)| at) => "said",
             Err(_) => "not delivered",
         }
     }
@@ -416,7 +499,7 @@ impl Host {
                 "key": key,
                 "params": job.params,
                 "bound_approval": Option::<InboundApprovalBinding>::None,
-                "side_turn": errand.key(),
+                "side_turn": errand.key,
             });
             let event = InboundEvent {
                 transport: &job.params.transport,
@@ -495,19 +578,32 @@ impl Host {
     /// while it ran: its words answered none of that.
     fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
         let (now, p) = (self.now(), &errand.jobs[0].params);
+        let side = &errand.key;
+        for job in &errand.jobs[..errand.taken] {
+            self.give_again(job, side);
+        }
+        let wait_ms = match ended {
+            "said" | "said nothing" | "overtaken" => NEWS_AFTER_MS,
+            _ => 0,
+        };
+        let had: Vec<_> = (errand.jobs.iter())
+            .flat_map(|job| [job.key.clone(), back_key(&job.key)])
+            .collect();
         self.on_conv(ck, |conv| {
             for (came, _) in &mut conv.unheard.waiting {
                 *came = (*came).max(now + 1);
             }
+            for followed in &mut conv.unheard.followed {
+                followed.since_ms = now + 1;
+                if had.contains(&followed.job.key) {
+                    followed.wait_ms = followed.wait_ms.max(wait_ms);
+                }
+            }
         });
-        let side = errand.key();
-        for job in &errand.jobs[..errand.taken] {
-            self.give_again(job, &side);
-        }
         // It was the busy turn's all along, which may be about to say the same.
         if errand.taken == 0
             && ended == "not delivered"
-            && let Some(wrote) = self.side_wrote(&side)
+            && let Some(wrote) = self.side_wrote(side)
         {
             let note = format!("[Your side turn tried to tell them how it stands. {wrote}]");
             // With no turn there, nobody is about to.
@@ -534,7 +630,12 @@ impl Host {
             1 => "a minute".to_string(),
             n => format!("{n} minutes"),
         };
-        let may = if errand.takes() {
+        let may = if errand.again {
+            "A side turn wrote to them about these messages before, or tried to. That turn has \
+             them and may be doing what they ask, so start nothing: look something up if it helps, \
+             and tell them how it stands, above all if something they were told comes next hasn't \
+             happened. If they have since heard all there is to tell, say nothing."
+        } else if errand.takes() {
             "Answer what you know or can look up, and do something small if they ask for it. Leave \
              anything long, and anything that spends, books, needs approval or writes to someone \
              else, to that turn, and tell them it comes next."
@@ -544,11 +645,15 @@ impl Host {
         };
         let mut brief = format!(
             "{BRIEF} Your turn in this chat has been busy for {}, and \
-             last moved {} ago, so they have heard nothing since they wrote. Write one short \
+             last moved {} ago{}. Write one short \
              message that is true now. Your final text goes straight to them, and that turn is \
              told what you said. {may} If nothing true would help them, reply {SILENT_REPLY}.]\n",
             minutes(errand.ran_ms),
             minutes(errand.still_ms),
+            match errand.again {
+                true => "",
+                false => ", so they have heard nothing since they wrote",
+            },
         );
         if let Some(asked) = &errand.asked {
             brief += &format!(
@@ -561,7 +666,8 @@ impl Host {
             let unread = job.files.iter().any(|file| file.get().is_none());
             let lines = [
                 self.heading(&job.params, true),
-                job.waited.clone(),
+                // On one that came back, this says to do what is left.
+                job.waited.clone().filter(|_| !errand.again),
                 job.said().map(|said| said.text),
                 unread.then(|| "[a file came with it, not opened yet]".into()),
             ];

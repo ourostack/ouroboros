@@ -2258,14 +2258,16 @@ impl Host {
         self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
-        let owed = self.owes_a_word(&job, &ck).then(|| (now, job.clone()));
+        let owed = self.owes_a_word(&job, &ck).then(|| job.clone());
         let (start, joined) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
                 Entry::Occupied(conv) => (conv.into_mut(), false),
                 Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
             };
-            conv.unheard.waiting.extend(owed);
+            if let Some(owed) = owed {
+                conv.unheard.owe(owed, now);
+            }
             match first {
                 true => (Some(job), 0),
                 false => (None, conv.admit(job, &ck)),
@@ -2461,7 +2463,7 @@ impl Host {
                     .chain(&conv.queue)
                     .any(|q| q.key == job.key)
             };
-            conv.unheard.waiting.retain(|(_, job)| still(job));
+            conv.unheard.retain(still);
             match &following {
                 Some(job) => conv.turn = Turn::new(job, ck, now),
                 None => {

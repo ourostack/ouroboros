@@ -851,6 +851,174 @@ fn a_restart_answers_what_a_side_turn_had_taken_once() {
     client.shutdown();
 }
 
+/// She is told "I'll book that next" and the busy turn never gets to it. She hears how it stands
+/// after ten minutes, then twenty more, and so on, without writing again.
+#[test]
+fn a_promise_the_busy_turn_never_gets_to_is_followed_up() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    chat.pass(1);
+    chat.nora("k2", "book a table for two");
+    chat.pass(30);
+    chat.side(1);
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    for (nth, wait) in [(2, 600), (3, 1_200), (4, 2_400)] {
+        chat.pass(wait - 1);
+        assert_eq!(chat.asked().len(), nth - 1);
+        chat.pass(2);
+        let asked = chat.side(nth);
+        assert!(asked.contains("book a table for two"), "{asked}");
+        assert!(asked.contains("start nothing"), "{asked}");
+        // What came back tells the busy turn to do it. That isn't for a side turn.
+        assert!(!asked.contains("is yours now"), "{asked}");
+        wait_for("the side turn's end", || ended(&chat.rig).len() == nth);
+    }
+    let all = ["On it.", "side: 1", "side: 2", "side: 3", "side: 4"];
+    assert_eq!(chat.rec.texts(), all);
+    chat.end(&gate);
+}
+
+/// The busy turn had read hers, so nothing comes back. She hears how it stands all the same.
+#[test]
+fn a_message_the_busy_turn_read_is_followed_up_too() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(30);
+    chat.side(1);
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    // Something else reaches the chat, which starts the ten minutes again.
+    chat.pass(300);
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", "The post came.", "w1")
+        .unwrap();
+    chat.pass(599);
+    assert_eq!(chat.asked().len(), 1);
+    chat.pass(2);
+    assert!(chat.side(2).contains("make the album"));
+    chat.end(&gate);
+}
+
+/// A turn that is over leaves nothing to follow up.
+#[test]
+fn a_promise_is_not_followed_up_once_its_turn_is_over() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(30);
+    chat.side(1);
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    chat.send("bob-ext", "k2", "is the van here?", Value::Null);
+    gate.release();
+    gate.wait_reached(2);
+    chat.pass(30);
+    assert!(chat.side(2).contains("is the van here?"));
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 2);
+    chat.pass(601);
+    let asked = chat.side(3);
+    assert!(!wrote(&asked).contains("the album"), "{asked}");
+    chat.end(&gate);
+}
+
+/// Side turns that keep failing try less and less often, one at a time, however long the busy
+/// turn stays stuck, and she hears as soon as one works.
+#[test]
+fn side_turns_that_keep_failing_grow_rare() {
+    let (gate, works) = (Arc::new(Gate::default()), Arc::new(Mutex::new(false)));
+    let (busy, answers) = (gate.clone(), works.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == SIDE {
+            assert!(*answers.lock().unwrap(), "it breaks");
+            return TurnReply::Text("Still on the album.".into());
+        }
+        busy.pass();
+        TurnReply::Silent
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let said = inbound("chat-dm", "c1", "alice-ext", "k1", "make the album");
+    client.send_inbound(&said).unwrap();
+    gate.wait_reached(1);
+    let mut waited = Vec::new();
+    for nth in 1..=7 {
+        let mut secs = 0;
+        // Nothing is due before `30 * 2^(nth - 2)` seconds, so one look there is enough.
+        let wait = if nth < 3 { 30 } else { 30 << (nth - 2) };
+        clock.advance((wait - 1) * SEC);
+        secs += wait - 1;
+        std::thread::sleep(Duration::from_millis(1_200));
+        assert_eq!(ended(&rig).len(), nth - 1, "too soon after {secs} s");
+        if nth == 7 {
+            *works.lock().unwrap() = true;
+        }
+        clock.advance(2 * SEC);
+        wait_for("a side turn", || ended(&rig).len() == nth);
+        waited.push(secs + 2);
+    }
+    assert!(waited.iter().sum::<u64>() > 1_900, "{waited:?}");
+    assert_eq!(rec.texts(), ["Still on the album."]);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
+/// The daemon stops while a side turn is running. The next start gives her message one turn, which
+/// is told that what the side turn did can't be known.
+#[test]
+fn a_daemon_that_stops_during_a_side_turn_answers_her_once() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    let host = chat.rig.host.clone();
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    chat.pass(1);
+    chat.nora("k2", "book a table for two");
+    chat.pass(30);
+    chat.side(1);
+    chat.client.shutdown();
+    host.shutdown();
+
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    let runner = FnRunner::new(move |req, _| {
+        heard.lock().unwrap().push(req.text.clone());
+        TurnReply::Text("Booked.".into())
+    });
+    let Chat {
+        rig, clock, beside, ..
+    } = chat;
+    let rig = reopen_on(clock, rig, runner);
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    wait_for("an answer", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    let asked = asked.lock().unwrap();
+    let hers: Vec<_> = (asked.iter())
+        .filter(|asked| asked.contains("book a table for two"))
+        .collect();
+    assert_eq!(hers.len(), 1, "{asked:?}");
+    assert!(hers[0].contains("What it did can't be known"), "{hers:?}");
+    client.shutdown();
+    // The old daemon's threads end with the test.
+    beside.release();
+    gate.release();
+}
+
 /// How each side turn that is over ended.
 fn ended(rig: &Rig) -> Vec<String> {
     let events = rig.sink.events().into_iter();
