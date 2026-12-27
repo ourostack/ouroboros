@@ -67,6 +67,13 @@ describe("a guest's turn", () => {
     }
   })
 
+  it("holds when the turn doesn't say which agent folder it is in", async () => {
+    fileAwait("ours", "sam")
+    const reply = await execTool("cancel_await", { name: "ours" }, ctx(person("friend"), { agentRoot: undefined }))
+    expect(reply).toBe(await execTool("cancel_await", { name: "ours" }, ctx(person("friend"))))
+    expect(fs.existsSync(path.join(root, "awaiting", "ours.md"))).toBe(true)
+  })
+
   it("knows whose await it is, open or closed, and keeps one filed from a guest's tick in the guest's chat", () => {
     fileAwait("theirs", "maya"); fileAwait(".done/closed", "maya"); fileAwait("ours", "sam"); fileAwait("mine", "self"); fileAwait("unknown", "gone")
     expect(awaitGuest(root, "theirs")).toMatchObject({ id: "maya", trustLevel: "friend" })
