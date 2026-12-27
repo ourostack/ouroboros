@@ -217,14 +217,14 @@ pub fn run(
 }
 
 fn write_overflow(dir: &Path, out: &str, err: &str) -> Option<PathBuf> {
-    std::fs::create_dir_all(dir).ok()?;
+    ouro_core::private_files::create_dir(dir).ok()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let path = dir.join(format!("run-{stamp}-{}.log", std::process::id()));
     let body = format!("--- stdout ---\n{out}\n--- stderr ---\n{err}\n");
-    std::fs::write(&path, body).ok()?;
+    ouro_core::private_files::write(&path, body).ok()?;
     Some(path)
 }
 

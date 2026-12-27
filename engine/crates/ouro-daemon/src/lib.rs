@@ -68,7 +68,7 @@ use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock, ToolContext,
     ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
-    estimate_tokens, random_hex, sort_tool_descriptors,
+    estimate_tokens, private_files, random_hex, sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
@@ -1188,14 +1188,14 @@ pub(crate) fn write_session_history_raw(
     text: &str,
 ) -> std::result::Result<(), String> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        private_files::create_dir(dir).map_err(|e| e.to_string())?;
     }
     #[cfg(test)]
     if take_test_fail_next_history_write() {
         return Err("simulated session history write failure".to_string());
     }
     let tmp = unique_temp_path(path);
-    if let Err(e) = std::fs::write(&tmp, text) {
+    if let Err(e) = private_files::write(&tmp, text) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
@@ -1345,10 +1345,10 @@ fn store_session_media(
     let path = session_media_path(bundle_root, &digest);
     if !path.is_file() {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot store: {e}"))?;
+            private_files::create_dir(dir).map_err(|e| format!("cannot store: {e}"))?;
         }
         let tmp = path.with_extension(format!("tmp-{}", random_hex(&OsRng, 4)));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("cannot store: {e}"))?;
+        private_files::write(&tmp, &bytes).map_err(|e| format!("cannot store: {e}"))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("cannot store: {e}"))?;
     }
     Ok((format!("{SESSION_MEDIA_SCHEME}{digest}"), mime.to_string()))

@@ -10,6 +10,8 @@ use crate::fs::{Access, Place, ask_if_every_agent, reach, same_name_hint};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fs::Permissions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +119,15 @@ impl PatchTools {
         }
     }
 
+    /// Writes `path`, with `mode` when the file had one before.
+    fn write(&self, path: &Path, bytes: &[u8], mode: Option<&Permissions>) -> std::io::Result<()> {
+        let mut file = self.place.open_to_write(path, false)?;
+        if let Some(mode) = mode {
+            let _ = file.set_permissions(mode.clone());
+        }
+        file.write_all(bytes)
+    }
+
     /// Parses, validates, and atomically applies a multi-file patch to the workspace.
     /// If a path is out of `ctx`'s reach or any hunk fails to match, zero files are modified.
     pub fn apply(&self, patch_text: &str, ctx: &ToolContext) -> Result<PatchSummary, String> {
@@ -130,6 +141,7 @@ impl PatchTools {
         // Phase 1: Validate every path, read existing files, and compute final file states in
         // memory without touching disk.
         let mut staged: BTreeMap<PathBuf, StagedContent> = BTreeMap::new();
+        let mut moved_modes: BTreeMap<PathBuf, Permissions> = BTreeMap::new();
         let mut summary_files: Vec<TouchedFile> = Vec::new();
         let mut total_hunks: usize = 0;
 
@@ -212,6 +224,11 @@ impl PatchTools {
                         apply_hunks(path, &existing, hunks)?
                     };
                     if dst != src {
+                        // A moved file keeps its mode, so a private one stays private.
+                        let mode = std::fs::metadata(&src).ok().map(|m| m.permissions());
+                        if let Some(mode) = moved_modes.remove(&src).or(mode) {
+                            moved_modes.insert(dst.clone(), mode);
+                        }
                         staged.insert(src.clone(), StagedContent::Deleted);
                         staged.insert(dst.clone(), StagedContent::Present(updated));
                         let applied = hunks.len().max(1);
@@ -237,7 +254,8 @@ impl PatchTools {
         }
 
         // Phase 2: Commit staged writes and deletes with rollback on I/O failure.
-        let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(staged.len());
+        let mut backups: Vec<(PathBuf, Option<Vec<u8>>, Option<Permissions>)> =
+            Vec::with_capacity(staged.len());
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         for path in staged.keys() {
             let prev = match std::fs::read(path) {
@@ -250,7 +268,8 @@ impl PatchTools {
                     ));
                 }
             };
-            backups.push((path.clone(), prev));
+            let mode = std::fs::metadata(path).ok().map(|m| m.permissions());
+            backups.push((path.clone(), prev, mode));
         }
 
         let mut committed: usize = 0;
@@ -260,14 +279,9 @@ impl PatchTools {
                     StagedContent::Present(content) => {
                         if let Some(parent) = path.parent() {
                             record_missing_dirs(&canonical_root, parent, &mut created_dirs);
-                            if let Err(e) = std::fs::create_dir_all(parent) {
-                                return Some(format!(
-                                    "cannot create parent directory for `{}`: {e}",
-                                    rel_path(&canonical_root, path)
-                                ));
-                            }
                         }
-                        if let Err(e) = std::fs::write(path, content.as_bytes()) {
+                        if let Err(e) = self.write(path, content.as_bytes(), moved_modes.get(path))
+                        {
                             return Some(format!(
                                 "cannot write `{}`: {e}",
                                 rel_path(&canonical_root, path)
@@ -291,13 +305,10 @@ impl PatchTools {
         })();
 
         if let Some(err) = commit_err {
-            for (path, prev) in backups.into_iter().take(committed).rev() {
+            for (path, prev, mode) in backups.into_iter().take(committed).rev() {
                 match prev {
                     Some(bytes) => {
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(&path, bytes);
+                        let _ = self.write(&path, &bytes, mode.as_ref());
                     }
                     None => {
                         let _ = std::fs::remove_file(&path);

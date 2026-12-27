@@ -10,6 +10,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -138,6 +139,52 @@ impl Place {
         self.top(path).is_some_and(|t| t != SHARED)
     }
 
+    /// Whether a new file at `path` gets a checkout's usual modes, as one a shell command makes
+    /// does (#3610). The agent's own files keep the daemon's umask, but for a checkout among them.
+    fn is_shareable(&self, path: &Path) -> bool {
+        let bundle = self.bundle();
+        // The file isn't there yet, and nor may its folder be.
+        let there = path.ancestors().skip(1).find(|dir| dir.is_dir());
+        let Some(there) = there.and_then(|dir| dir.canonicalize().ok()) else {
+            return false;
+        };
+        // `state/` may be a link to another disk.
+        let state = bundle.join("state");
+        if there.starts_with(state.canonicalize().unwrap_or(state)) {
+            return false;
+        }
+        let mut inside = there.ancestors().take_while(|dir| *dir != bundle);
+        !there.starts_with(&bundle) || inside.any(|dir| dir.join(".git").exists())
+    }
+
+    /// Opens `path` to be written, creating it and its folders if missing. Something already
+    /// there keeps its mode. `append` keeps what the file holds, and can read it.
+    pub(crate) fn open_to_write(&self, path: &Path, append: bool) -> std::io::Result<File> {
+        let shareable = cfg!(unix) && self.is_shareable(path);
+        if let Some(parent) = path.parent() {
+            let missing = parent.ancestors().take_while(|dir| !dir.exists());
+            for dir in missing.collect::<Vec<_>>().into_iter().rev() {
+                // Only a folder made here: one another program made meanwhile keeps its mode.
+                if std::fs::create_dir(dir).is_ok() && shareable {
+                    let _ = File::open(dir).map(|made| share(&made, 0o755));
+                }
+            }
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut options = File::options();
+        options.write(true).read(append).append(append);
+        match options.clone().create_new(true).open(path) {
+            Ok(file) => {
+                if shareable {
+                    share(&file, 0o644);
+                }
+                Ok(file)
+            }
+            // There already, or a link: whatever it is, open it as it is.
+            Err(_) => options.create(true).truncate(!append).open(path),
+        }
+    }
+
     fn chat(&self, ctx: &ToolContext) -> String {
         chat_of(self.store.as_deref(), ctx)
     }
@@ -209,6 +256,20 @@ impl Place {
         found
     }
 }
+
+/// Adds `bits` to the mode of a new file or folder, which keeps a shared group's own. Best effort:
+/// a disk that keeps no modes still keeps the file.
+#[cfg(unix)]
+fn share(made: &File, bits: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = made.metadata() {
+        let mode = meta.permissions().mode() | bits;
+        let _ = made.set_permissions(std::fs::Permissions::from_mode(mode));
+    }
+}
+
+#[cfg(not(unix))]
+fn share(_: &File, _: u32) {}
 
 /// The chat `ctx`'s turn is in: the one that started it, or that scheduled its task.
 pub fn chat_of(store: Option<&ArcStore>, ctx: &ToolContext) -> String {
@@ -708,14 +769,10 @@ impl FsTools {
     fn write_file(&self, a: &Value, ctx: &ToolContext, append: bool) -> Result<String, String> {
         let path = reach(&self.place, str_arg(a, "path")?, ctx, Access::Write)?;
         let content = str_arg(a, "content")?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
         let (bytes, shown) = (content.len(), rel(&self.place.root(ctx.trust)?, &path));
         let said = if append {
-            let mut file = std::fs::OpenOptions::new();
-            let file = file.create(true).read(true).append(true).open(&path);
+            let file = self.place.open_to_write(&path, true);
             let mut last = *b"\n";
             file.and_then(|mut f| {
                 if had > 0 {
@@ -732,7 +789,9 @@ impl FsTools {
                 "added {bytes} bytes on a new line at the end of {shown}, after the {had} it had"
             )
         } else {
-            std::fs::write(&path, content).map_err(|e| e.to_string())?;
+            (self.place.open_to_write(&path, false))
+                .and_then(|mut file| file.write_all(content.as_bytes()))
+                .map_err(|e| e.to_string())?;
             match had {
                 0 => format!("wrote {bytes} bytes to {shown}"),
                 had => format!(

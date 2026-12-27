@@ -23,6 +23,7 @@
 
 use crate::Daemon;
 use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms};
+use ouro_core::private_files;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -62,12 +63,12 @@ const LATE: &str = " (late, from ";
 pub fn append(bundle_root: &Path, lines: &[String]) -> std::io::Result<()> {
     let path = ouro_arc::events_log_path(bundle_root);
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        private_files::create_dir(dir)?;
     }
     if std::fs::metadata(&path).is_ok_and(|m| m.len() >= ROTATE_BYTES) {
         std::fs::rename(&path, path.with_extension("log.1"))?;
     }
-    let mut file = std::fs::OpenOptions::new()
+    let mut file = private_files::options()
         .create(true)
         .append(true)
         .open(&path)?;

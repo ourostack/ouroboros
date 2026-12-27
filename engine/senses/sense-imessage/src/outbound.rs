@@ -1431,6 +1431,21 @@ mod tests {
         assert_eq!(lock(&sent).len(), 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_delivery_book_is_private_even_if_an_older_one_was_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let db = staging.join("deliveries.db");
+        let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+        drop(Book::open(Some(&staging)).unwrap());
+        assert_eq!((mode(&staging), mode(&db)), (0o700, 0o600));
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        drop(Book::open(Some(&staging)).unwrap());
+        assert_eq!(mode(&db), 0o600);
+    }
+
     #[test]
     fn an_unreadable_or_busy_delivery_book_never_allows_a_post() {
         let (url, sent) = bluebubbles();

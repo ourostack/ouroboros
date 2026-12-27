@@ -3,6 +3,7 @@
 
 use crate::api::{BlueBubblesApi, ReplyTarget};
 use crate::format::Bubble;
+use ouro_core::private_files;
 use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -200,18 +201,20 @@ struct SavedReceipt {
 impl Book {
     pub fn open(dir: Option<&Path>) -> Result<Self, RpcError> {
         let (db, owner) = if let Some(dir) = dir {
-            std::fs::create_dir_all(dir).map_err(storage)?;
-            let owner = File::options()
+            private_files::create_dir(dir).map_err(storage)?;
+            let owner = private_files::options()
                 .write(true)
                 .create(true)
                 .truncate(false)
                 .open(dir.join("deliveries.lock"))
                 .map_err(storage)?;
             owner.try_lock().map_err(storage)?;
-            (
-                Connection::open(dir.join("deliveries.db")).map_err(storage)?,
-                Some(owner),
-            )
+            let db = dir.join("deliveries.db");
+            private_files::create_file(&db).map_err(storage)?;
+            // One an older version made may be open to other accounts.
+            #[cfg(unix)]
+            let _ = private_files::close_to_others(&db);
+            (Connection::open(db).map_err(storage)?, Some(owner))
         } else {
             (Connection::open_in_memory().map_err(storage)?, None)
         };

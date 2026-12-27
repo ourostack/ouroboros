@@ -20,6 +20,7 @@ path = "src/main.rs"
 base64.workspace = true
 jiff.workspace = true
 miniz_oxide = "0.8"
+ouro-core.workspace = true
 ouro-sense-sdk.workspace = true
 ouro-chat-sense.workspace = true
 rusqlite.workspace = true

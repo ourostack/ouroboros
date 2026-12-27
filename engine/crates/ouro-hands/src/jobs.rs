@@ -4,7 +4,7 @@
 //! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
 
 use ouro_arc::{ArcStore, JobRecord, JobStatus, NewJob};
-use ouro_core::{OsRng, random_hex};
+use ouro_core::{OsRng, private_files, random_hex};
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec, booted_at,
     inspect_process, kill_tree, open_plain,
@@ -181,10 +181,12 @@ impl JobManager {
         let log = job_dir.join("out.log");
         let exit = exit_file(&self.dir, &id);
         let mut cmd = self.shell_command(session, command, cwd, Some(&exit))?;
-        std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
+        (private_files::create_dir(&self.dir))
+            .and_then(|()| private_files::create_dir(&job_dir))
+            .map_err(|e| JobError::Io(e.to_string()))?;
         let mut spec = spec.clone();
         for (file, writes) in [(&exit, true), (&log, cfg!(target_os = "linux"))] {
-            std::fs::File::create(file).map_err(|e| JobError::Io(e.to_string()))?;
+            private_files::create_file(file).map_err(|e| JobError::Io(e.to_string()))?;
             if writes {
                 spec = spec.writes(file);
             }
