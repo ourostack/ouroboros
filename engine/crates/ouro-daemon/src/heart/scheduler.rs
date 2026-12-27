@@ -460,7 +460,7 @@ impl Daemon {
         req: &TurnRequest,
         at_ms: Option<u64>,
     ) -> Option<HabitOrigin> {
-        if req.transport.as_deref() == Some("habit") {
+        if matches!(req.transport.as_deref(), Some("habit" | "scheduler")) {
             return Some(HabitOrigin::SelfMade);
         }
         let known = |s: &Option<String>| {
@@ -513,13 +513,16 @@ impl Daemon {
         let mut req = TurnRequest::new(&session, "");
         req.transport = Some(sense.into());
         req.inbound_key = Some(key.into());
-        req.friend_id = match row["sender"].as_str() {
+        (req.friend_id, req.sender_name) = match row["sender"].as_str() {
             Some(sender) => BundleFriends::new(self.bundle().root())
                 .lookup_past(sense, sender, row["tenant"].as_str())
-                .map(|f| f.id),
-            None => row["friend"].as_str().map(str::to_owned),
+                .map(|f| (f.id, f.name))
+                .unzip(),
+            None => (
+                row["friend"].as_str().map(str::to_owned),
+                row["name"].as_str().map(str::to_owned),
+            ),
         };
-        req.sender_name = row["name"].as_str().map(str::to_owned);
         Ok(self.new_habit_origin(&req, None))
     }
 }
@@ -532,7 +535,10 @@ impl TurnRequest {
             return None;
         }
         Some(match self.habit_origin.as_ref()? {
-            HabitOrigin::SelfMade => "You created this habit for yourself.".into(),
+            HabitOrigin::SelfMade => {
+                "You set this habit up yourself, in a run of your own with nobody writing to you."
+                    .into()
+            }
             HabitOrigin::Requested { by, chat, at_ms } => {
                 let quoted = |text: &str| {
                     redactor.redact_json(&json!(ouro_mind::prompt::neutralize_turn_context_tags(

@@ -3,7 +3,10 @@
 //! that resolves (through `..` or a symlink) outside the root is refused before anything is touched.
 
 use crate::{diagnose, grep, text};
-use ouro_arc::{ArcStore, HabitOrigin, is_operational_habit_file, not_live_db, with_habit_origin};
+use ouro_arc::{
+    ArcStore, HabitOrigin, cuts_habit_header, is_operational_habit_file, not_live_db,
+    with_habit_origin,
+};
 use ouro_core::waiting::BESIDE;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
@@ -110,6 +113,8 @@ impl Place {
         self
     }
 
+    /// Whether `path` is a habit's file, however its folder is spelled: most Macs ignore case, and
+    /// an editor's session gives the bundle's path as the person typed it.
     pub(crate) fn is_habit(&self, path: &Path) -> bool {
         if self.store.is_none() && self.habit_origin.is_none() {
             return false;
@@ -117,11 +122,21 @@ impl Place {
         let Some(file) = path.file_name().and_then(|f| f.to_str()) else {
             return false;
         };
-        if is_operational_habit_file(file) || !file.ends_with(".md") {
+        if is_operational_habit_file(file) || path.is_symlink() {
             return false;
         }
         let habits = self.bundle().join("habits");
-        path.parent() == Some(&habits) && !habits.is_symlink() && !path.is_symlink()
+        let Some(dir) = path.parent().filter(|_| !habits.is_symlink()) else {
+            return false;
+        };
+        match (dir.canonicalize(), habits.canonicalize()) {
+            (Ok(dir), Ok(habits)) => dir == habits,
+            // The first habit's folder isn't there yet.
+            _ => {
+                let above = dir.parent().and_then(|p| p.canonicalize().ok());
+                dir.ends_with("habits") && above == Some(self.bundle())
+            }
+        }
     }
 
     pub(crate) fn for_write(&self, path: &Path, text: String, previous: Option<&str>) -> String {
@@ -744,8 +759,9 @@ impl FsTools {
         }
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
         let content = if self.place.is_habit(&path) && (!append || content.contains("---")) {
-            let previous = match std::fs::read_to_string(&path) {
-                Ok(text) => Some(text),
+            // Lossy, so a file that isn't UTF-8 can still be replaced with one that is.
+            let previous = match std::fs::read(&path) {
+                Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(format!("cannot read the original habit: {e}")),
             };
@@ -767,6 +783,11 @@ impl FsTools {
                             .to_string(),
                     ),
                 }
+            } else if previous
+                .as_deref()
+                .is_some_and(|p| cuts_habit_header(p, content))
+            {
+                return Err("this would replace a habit with an unfinished header; send everything up to the closing `---` in this first part".into());
             } else {
                 with_habit_origin(content, previous.as_deref(), origin)
             }

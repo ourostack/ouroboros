@@ -2306,6 +2306,57 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
 }
 
 #[test]
+fn a_habit_made_by_a_scheduled_run_says_the_agent_made_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "self-made", json!({}));
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let call = json!({"path":"habits/tide.md","content":"---\ncadence: 1h\n---\nCheck tide."});
+    let mut ask = TurnRequest::new(
+        "chat",
+        &format!(
+            "/tool schedule_task {}",
+            json!({"title":"Later","prompt":"Set it up.","in_minutes":5})
+        ),
+    );
+    ask.trust = Trust::Family;
+    daemon.run_turn(&ask, &SyntheticModel).unwrap();
+    clock.advance(6 * 60_000);
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+        Ok(if step == 0 {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use("new", "write_file", call.clone())),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            vec![
+                ModelEvent::TextDelta("Ready.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        })
+    }));
+    BackgroundScheduler::new(daemon, Arc::new(model), SchedulerConfig::default()).tick();
+    let made = std::fs::read_to_string(root.join("habits/tide.md")).unwrap();
+    assert!(made.contains(r#"habit_origin: {"kind":"self"}"#), "{made}");
+}
+
+#[test]
+fn a_heartbeat_file_without_frontmatter_still_runs_the_built_in_one_on_demand() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "plain", json!({}));
+    write_file(&root, "habits/heartbeat.md", "Just a note.\n");
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+    let model = Arc::new(RecordingModel::new());
+    let lanes = ouro_daemon::LaneExecutorRegistry::new(model.clone());
+    daemon.set_lane_executors(lanes.with_inner(model.clone()));
+    let mut run = TurnRequest::new("chat", r#"/tool run_habit_now {"id":"heartbeat"}"#);
+    run.trust = Trust::Family;
+    daemon.run_turn(&run, &SyntheticModel).unwrap();
+    assert_eq!(model.evidence.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn a_habit_made_by_an_autonomous_run_is_not_an_unattributed_legacy_habit() {
     let dir = tempfile::tempdir().unwrap();
     let root = make_bundle(dir.path(), "self-made", json!({}));
@@ -2336,8 +2387,8 @@ fn a_habit_made_by_an_autonomous_run_is_not_an_unattributed_legacy_habit() {
         run_habit_now_on_daemon(&daemon, model.clone(), id).unwrap();
     }
     let evidence = model.evidence.lock().unwrap();
-    assert!(evidence[0].contains("You created this habit for yourself."));
-    assert!(!evidence[1].contains("for yourself") && !evidence[1].contains("Habit set up"));
+    assert!(evidence[0].contains("You set this habit up yourself"));
+    assert!(!evidence[1].contains("up yourself") && !evidence[1].contains("Habit set up"));
 }
 
 #[test]

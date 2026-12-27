@@ -683,6 +683,47 @@ fn habit_file_tools_keep_the_first_request_and_leave_other_markdown_alone() {
     let patch = "*** Begin Patch\n*** Delete File: habits/renamed.md\n*** Add File: habits/renamed.md\n+---\n+title: New wording\n+---\n+Look again.\n*** End Patch";
     ok(&patch_tools, "apply_patch", json!({"patch":patch}));
     assert!(read("habits/renamed.md").contains("fixture-first"));
+
+    // Replacing it in parts can't lose whose it was, and a file that isn't UTF-8 can be repaired.
+    let kept = read("habits/renamed.md");
+    let refused = call(
+        &fs,
+        "write_file",
+        json!({"path":"habits/renamed.md","content":"---\ntitle: Part one\n"}),
+    );
+    assert!(refused.is_error && refused.content.contains("closing `---`"));
+    assert_eq!(read("habits/renamed.md"), kept);
+    std::fs::write(
+        root.join("habits/bad.md"),
+        b"---\ntitle: \xff\n---\nLook.\n",
+    )
+    .unwrap();
+    let whole = "---\ntitle: Good\n---\nLook.\n";
+    ok(
+        &fs,
+        "write_file",
+        json!({"path":"habits/bad.md","content":whole}),
+    );
+    assert_eq!(read("habits/bad.md"), whole);
+
+    // A draft moved in is a new habit: this turn's, not whoever its text names.
+    let draft = kept.replace("title: New wording", "title: Draft");
+    std::fs::create_dir(root.join("drafts")).unwrap();
+    std::fs::write(root.join("drafts/new.md"), draft).unwrap();
+    let patch = "*** Begin Patch\n*** Update File: drafts/new.md\n*** Move to: habits/new.md\n@@\n-title: Draft\n+title: Moved\n*** End Patch";
+    ok(&patch_tools, "apply_patch", json!({"patch":patch}));
+    let moved = read("habits/new.md");
+    assert!(moved.contains(r#"{"kind":"self"}"#) && !moved.contains("fixture-first"));
+
+    // Another spelling of the folder, where the disk takes it for the same one.
+    if root.join("Habits").exists() {
+        ok(
+            &fs,
+            "write_file",
+            json!({"path":"Habits/renamed.md","content":whole}),
+        );
+        assert!(read("habits/renamed.md").contains("fixture-first"));
+    }
 }
 
 #[test]
