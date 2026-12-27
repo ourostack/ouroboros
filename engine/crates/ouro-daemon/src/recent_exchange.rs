@@ -54,14 +54,15 @@ pub fn recent_exchange(daemon: &Daemon, session: &str, viewer: Trust, now_ms: u6
     let text = match history {
         Ok(messages) => {
             let room = room_in(session);
-            let heard = heard_by(
+            // Identify handed sends by their original digest before omitting the session.
+            let heard = shared_history(
                 viewer,
                 room.as_ref(),
                 &messages,
                 messages.len(),
                 &TakenSends::of(&messages),
             );
-            render_recent_exchange(session, &heard, now_ms)
+            render_for(session, &heard, now_ms, viewer)
         }
         Err(error) => format!("Recent exchange in this chat ({session}): unreadable ({error})."),
     };
@@ -143,7 +144,11 @@ fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec
 /// `messages`, oldest first, each `- <when>, <who>: <text>`. Times come from each user turn's
 /// `time_utc:` evidence; the agent's reply carries the time of the turn it answered.
 pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) -> String {
-    let said = plain_messages(messages, None);
+    render_for(session, messages, now_ms, Trust::Own)
+}
+
+fn render_for(session: &str, messages: &[Message], now_ms: u64, viewer: Trust) -> String {
+    let said = plain_messages(messages, None, viewer);
     let keep = |from_agent: bool, n: usize| -> Vec<usize> {
         let mut idx: Vec<usize> = (0..said.len())
             .filter(|&i| said[i].from_agent == from_agent)
@@ -180,11 +185,19 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
 }
 
 /// Every plain-text message in `messages`, in order, with who said it and when.
-fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
+fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>, viewer: Trust) -> Vec<Said> {
     let mut out = Vec::new();
     let mut turn_at: Option<u64> = None;
     let mut mid_reply = false;
     let sends = TakenSends::of(messages);
+    // Omit the sender after verifying the original line, before combining or cutting text.
+    let send_text = |text: String| {
+        if viewer.is_guest() {
+            crate::outbound_record::guest_send(&text).unwrap_or(text)
+        } else {
+            text
+        }
+    };
     for (index, m) in messages.iter().enumerate() {
         if m.removed.is_some() {
             continue;
@@ -207,7 +220,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
                 at_ms: None,
                 message_id: None,
                 inbound_key: None,
-                text: text.into(),
+                text: send_text(text.clone()),
             });
         let skip = usize::from(context.is_some());
         if let Some(room) = reply
@@ -256,6 +269,9 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
             })
             .collect();
         let mut words = text.join(" ");
+        if m.proactive_outbound {
+            words = send_text(words);
+        }
         if let Some(steer) = words.strip_prefix(ouro_core::waiting::NOT_SENT) {
             // The text before it reached no one.
             out.pop();
@@ -340,6 +356,20 @@ pub(crate) const NOT_FOR_GUESTS: &str = "from a turn of higher trust";
 /// record counts as above it. From `start` on, the messages are the running turn's. Each message
 /// keeps its place; one with nothing left is marked removed, in this copy only.
 pub(crate) fn heard_by<'h>(
+    viewer: Trust,
+    room: Option<&ReplyTo>,
+    history: &'h [Message],
+    start: usize,
+    sends: &TakenSends,
+) -> Cow<'h, [Message]> {
+    let mut heard = shared_history(viewer, room, history, start, sends);
+    if viewer.is_guest() {
+        sends.omit_senders(&mut heard, 0);
+    }
+    heard
+}
+
+fn shared_history<'h>(
     viewer: Trust,
     room: Option<&ReplyTo>,
     history: &'h [Message],
@@ -483,7 +513,7 @@ pub(crate) fn turn_taking(
     agent: &str,
     now: u64,
 ) -> (String, Vec<crate::rest::Owed>) {
-    let mut said = plain_messages(history, req.reply_to.as_ref());
+    let mut said = plain_messages(history, req.reply_to.as_ref(), req.trust);
     let current = spoken(&req.message);
     if !req.clean_context && !current.trim().is_empty() {
         said.push(Said {
@@ -506,7 +536,7 @@ pub(crate) fn at_opening(
     agent: &str,
     now: u64,
 ) -> Vec<crate::rest::Owed> {
-    let said = plain_messages(history, req.reply_to.as_ref());
+    let said = plain_messages(history, req.reply_to.as_ref(), req.trust);
     // An approval carries a reply address but no roster. The saved opening still tells us
     // whether this was a group, where only questions addressed to the agent are its own.
     let without_roster = GroupChat::default();
@@ -862,6 +892,47 @@ mod tests {
             text.ends_with(&format!("Guest: You wrote: {words}")),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_guest_gets_the_verified_send_without_rewriting_their_own_words() {
+        let when = "2025-12-10T08:59:00Z";
+        let line =
+            format!("[you sent this to this chat via send_message from a2a:other at {when}]");
+        let quoted = format!("{line} Not booked.");
+        let sent = format!("{line} [sent attachment: map.png]\nFrom A to B at noon.");
+        let mut opening = inbound("Guest", t0(), &quoted);
+        opening.read_notes.push(send_id("real", &sent));
+        opening
+            .read_notes
+            .push("note:imessage:+15550100666:1".into());
+        opening.content.push(ContentBlock::text(format!(
+            "[from your own session imessage:+15550100666 at {when}] Look at the map."
+        )));
+        opening.content.push(ContentBlock::text(&sent));
+        let api = format!(
+            "[you sent this to this chat via the Control API at {when}] A note from A at noon."
+        );
+        let history = [
+            opening,
+            Message::assistant_text(&api).with_proactive_outbound(),
+        ];
+        let (guest, _) = heard(Trust::Friend, &history);
+        assert_eq!(guest[0].role, Role::User);
+        assert!(guest[0].text().contains(&quoted));
+        assert!(
+            !serde_json::to_string(&guest)
+                .unwrap()
+                .contains("15550100666")
+        );
+        assert!(
+            guest[0]
+                .text()
+                .ends_with(&sent.replace(" from a2a:other", ""))
+        );
+        assert_eq!(guest[1].text(), api);
+        assert_eq!(heard(Trust::Own, &history).0, history);
+        assert!(!render_for("chat:orchard", &history, t0(), Trust::Friend).contains("Not booked."));
     }
 
     #[test]

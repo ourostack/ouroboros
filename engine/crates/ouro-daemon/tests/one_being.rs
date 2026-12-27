@@ -1540,11 +1540,33 @@ fn the_owner_holds_a_groups_reply_from_their_own_chat() {
     assert!(results.contains("steered"), "{results}");
     let next_step = serde_json::to_string(&drafting.seen.lock().unwrap()[1].messages).unwrap();
     assert!(
-        next_step.contains(&format!(
-            "[from your own session imessage:{OWNER_CHAT} at 2026-12-20T14:30:00Z] hold your reply, the owner wants to add something"
-        )),
+        next_step.contains(
+            "[from your own session at 2026-12-20T14:30:00Z] hold your reply, the owner wants to add something"
+        ),
         "{next_step}"
     );
+    assert!(!next_step.contains(OWNER_CHAT));
+
+    for viewer in [Trust::Friend, Trust::Family] {
+        let model = Recording(Mutex::new(Vec::new()));
+        let mut req = TurnRequest::new(&group, "Anything else?");
+        req.trust = viewer;
+        req.inbound_key = Some(format!("follow-up-{}", viewer.as_str()));
+        assert_eq!(d.run_turn(&req, &model).unwrap().status, "completed");
+        let sent = serde_json::to_string(&model.0.lock().unwrap()[0]).unwrap();
+        assert_eq!(
+            sent.matches("at 2026-12-20T14:30:00Z] hold your reply")
+                .count(),
+            1
+        );
+        assert_eq!(
+            sent.contains(&format!("session imessage:{OWNER_CHAT} at")),
+            !viewer.is_guest()
+        );
+        if viewer.is_guest() {
+            assert!(!sent.contains(OWNER_CHAT));
+        }
+    }
 }
 
 #[test]
@@ -2501,25 +2523,40 @@ fn a_refused_turn_retires_only_its_unread_steer() {
 fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
-    let d = Daemon::open(&root).unwrap();
+    let clock = Arc::new(ManualClock::new(T1430));
+    let d = Daemon::open(&root).unwrap().with_clock(clock.clone());
     d.run_turn(&TurnRequest::new("a2a:peer", "hello"), &SyntheticModel)
         .unwrap();
     let out = call(
         &d,
-        "imessage:chat-owner",
+        "imessage:+15550100444",
         "steer_session",
         json!({"session": "a2a:peer", "guidance": "I already sent the joint text"}),
     );
     assert_eq!(out["steered"], "a2a:peer", "{out}");
     let seen = out["seen"].as_str().unwrap();
     assert!(seen.starts_with("when it next runs"), "{out}");
-    for _ in 0..2 {
+    for viewer in Trust::ALL {
+        clock.advance(MIN);
         let model = Recording(Mutex::new(Vec::new()));
-        d.run_turn(&TurnRequest::new("a2a:peer", "so?"), &model)
-            .unwrap();
-        let sent = serde_json::to_string(&model.0.lock().unwrap()[0].messages).unwrap();
+        let mut req = TurnRequest::new("a2a:peer", "so?");
+        req.trust = viewer;
+        d.run_turn(&req, &model).unwrap();
+        let sent = serde_json::to_string(&model.0.lock().unwrap()[0]).unwrap();
         assert_eq!(sent.matches("I already sent the joint text").count(), 1);
-        assert!(sent.contains("[from your own session imessage:chat-owner at "));
+        let from = if viewer.is_guest() {
+            ""
+        } else {
+            " imessage:+15550100444"
+        };
+        assert!(sent.contains(&format!(
+            "[from your own session{from} at 2026-12-20T14:30:00Z] I already sent the joint text"
+        )));
+        assert_eq!(
+            sent.contains("15550100444"),
+            !viewer.is_guest(),
+            "{viewer:?}"
+        );
     }
 }
 

@@ -879,12 +879,41 @@ fn sent_by(session: &str, text: &str) -> String {
     )
 }
 
+fn sent_for_guest(text: &str) -> String {
+    format!("[you sent this to this chat via send_message at 2023-11-14T22:13:20Z] {text}")
+}
+
+fn assert_bridge_exchange(world: &World, from: &str, line: &str) {
+    for viewer in Trust::ALL {
+        let exchange = ouro_daemon::recent_exchange::recent_exchange(
+            &world.daemon,
+            "imessage:bridge",
+            viewer,
+            1_700_000_060_000,
+        );
+        let expected = if viewer.is_guest() {
+            sent_for_guest(line)
+        } else {
+            sent_by(from, line)
+        };
+        assert_eq!(
+            exchange.matches(&expected).count(),
+            1,
+            "{viewer:?}: {exchange}"
+        );
+        assert_eq!(exchange.contains(from), !viewer.is_guest(), "{exchange}");
+    }
+}
+
 #[test]
 fn a_fresh_turn_sees_who_sent_the_second_line_and_when() {
-    let mut seen = Vec::new();
+    let from = "imessage:+15550100333";
     let line = "The bridge is open.";
     let question = "Did the second line go out?";
-    for _ in 0..3 {
+    for (sender, expected) in [
+        (GUEST_PHONE, sent_for_guest(line)),
+        (FAMILY_PHONE, sent_by(from, line)),
+    ] {
         let (world, clock) = World::at_send_time();
         world.inbound(
             "bridge",
@@ -892,16 +921,16 @@ fn a_fresh_turn_sees_who_sent_the_second_line_and_when() {
         );
         let host = world.daemon.sense_host().unwrap();
         assert!(host.wait_idle(WAIT));
-        let receipt = world.send_message("cli:dispatch", "bridge", line);
+        let receipt = world.send_message(from, "bridge", line);
         assert_eq!(receipt["delivered"], true, "{receipt}");
         clock.advance(60_000);
-        world.inbound("bridge", question);
+        assert!(world.deliver_from(sender, "bridge", question));
         assert!(host.wait_idle(WAIT));
 
         let sent = world.outbox.sent();
         assert_eq!(sent.len(), 3, "{sent:?}");
         assert_eq!(sent[1], ("bridge".into(), line.into()));
-        assert!(sent.iter().all(|(_, text)| !text.contains("cli:dispatch")));
+        assert!(sent.iter().all(|(_, text)| !text.contains(from)));
         let requests = world.model.requests.lock().unwrap();
         let next = requests.last().unwrap();
         assert!(next.messages.last().unwrap().text().contains(question));
@@ -909,24 +938,35 @@ fn a_fresh_turn_sees_who_sent_the_second_line_and_when() {
         let records: Vec<_> = messages.iter().filter(|m| m.proactive_outbound).collect();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].role, Role::Assistant);
-        seen.push(records[0].text());
+        assert_eq!(records[0].text(), expected);
+        if sender == GUEST_PHONE {
+            assert!(!serde_json::to_string(next).unwrap().contains("15550100333"));
+        }
+        assert_eq!(world.records("imessage:bridge"), [sent_by(from, line)]);
+        assert_bridge_exchange(&world, from, line);
     }
-    assert_eq!(seen, vec![sent_by("cli:dispatch", line); 3]);
 }
 
 #[test]
 fn a_live_send_taken_by_the_turn_stays_in_its_history_once() {
+    for sender in [GUEST_PHONE, FAMILY_PHONE] {
+        check_live_send(sender);
+    }
+}
+
+fn check_live_send(sender: &str) {
     let (world, clock) = World::at_send_time();
     let host = world.daemon.sense_host().unwrap();
     let ask = format!(r#"/tool sense_status {{"note":"{HOLD}"}}"#);
-    world.deliver_from(FAMILY_PHONE, "bridge", &ask);
+    world.deliver_from(sender, "bridge", &ask);
     world.model.wait_until_held();
 
     let recorder = world.daemon.outbound_recorder("send_message");
+    let from = "a2a:did:key:synthetic-bridge";
     let line = "The bridge is open.";
     let send = || {
         recorder
-            .send(&host, "imessage", "bridge", line, "bridge-1", Some("cli:w"))
+            .send(&host, "imessage", "bridge", line, "bridge-1", Some(from))
             .unwrap()
     };
     assert!(send().steered);
@@ -934,28 +974,37 @@ fn a_live_send_taken_by_the_turn_stays_in_its_history_once() {
     assert!(send().replayed);
     world.model.release();
     assert!(host.wait_idle(WAIT));
-    let words = sent_by("cli:w", line);
-    let shown = |request: &ModelRequest| {
-        request
+    let shown = |guest: bool| {
+        let requests = world.model.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        let words = if guest {
+            sent_for_guest(line)
+        } else {
+            sent_by(from, line)
+        };
+        let count = request
             .messages
             .iter()
             .flat_map(|m| &m.content)
             .filter(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text == &words))
-            .count()
+            .count();
+        assert_eq!(count, 1, "{words}");
+        if guest {
+            assert!(
+                !serde_json::to_string(request)
+                    .unwrap()
+                    .contains("synthetic-bridge")
+            );
+        }
     };
-    assert_eq!(
-        shown(world.model.requests.lock().unwrap().last().unwrap()),
-        1
-    );
+    shown(sender == GUEST_PHONE);
     assert!(world.records("imessage:bridge").is_empty());
     world.inbound("bridge", "Did it go out?");
-    assert_eq!(
-        shown(world.model.requests.lock().unwrap().last().unwrap()),
-        1
-    );
+    shown(true);
+    assert_bridge_exchange(&world, from, line);
     let sent = world.outbox.sent();
     assert_eq!(sent.iter().filter(|(_, text)| text == line).count(), 1);
-    assert!(sent.iter().all(|(_, text)| !text.contains("cli:w")));
+    assert!(sent.iter().all(|(_, text)| !text.contains(from)));
 }
 
 #[test]
@@ -969,15 +1018,17 @@ fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_messa
     assert!(receipt.get("session_record").is_none(), "{receipt}");
     assert_eq!(world.outbox.sent(), vec![("chat-1".into(), text.into())]);
 
-    let record = sent_by("cli:owner", text);
     let reply = world.inbound("chat-1", "Thanks! Which desk?");
     assert!(reply.contains("Which desk?"), "{reply}");
     assert_seen_before(
         &world.model.shown_with("Thanks! Which desk?"),
-        &record,
+        &sent_for_guest(text),
         "Thanks! Which desk?",
     );
-    assert_eq!(world.records("imessage:chat-1"), vec![record]);
+    assert_eq!(
+        world.records("imessage:chat-1"),
+        [sent_by("cli:owner", text)]
+    );
     assert!(world.records("cli:owner").is_empty());
 }
 
@@ -1101,14 +1152,17 @@ fn a_send_that_waited_behind_a_held_conversation_lands_before_the_next_turn_ther
     clock.advance(60_000);
     drop(busy);
 
-    let record = sent_by("cli:owner", "The plumber comes at noon.");
+    let record = sent_for_guest("The plumber comes at noon.");
     world.inbound("chat-4", "Noon works.");
     assert_seen_before(
         &world.model.shown_with("Noon works."),
         &record,
         "Noon works.",
     );
-    assert_eq!(world.records("imessage:chat-4"), vec![record]);
+    assert_eq!(
+        world.records("imessage:chat-4"),
+        [sent_by("cli:owner", "The plumber comes at noon.")]
+    );
 }
 
 #[test]

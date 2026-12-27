@@ -2047,11 +2047,14 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
         let (trust, room, sends) = &self.viewer;
-        let heard =
-            match recent_exchange::heard_by(*trust, *room, &guarded, self.guard.start, sends) {
-                Cow::Owned(heard) => Some(heard),
-                Cow::Borrowed(_) => None,
-            };
+        let mut heard = recent_exchange::heard_by(*trust, *room, &guarded, self.guard.start, sends);
+        if trust.is_guest() {
+            outbound_record::TakenSends::live(cancel).omit_senders(&mut heard, self.guard.start);
+        }
+        let heard = match heard {
+            Cow::Owned(heard) => Some(heard),
+            Cow::Borrowed(_) => None,
+        };
         state.partial = heard.is_some();
         let differs = heard.is_some() || matches!(guarded, Cow::Owned(_));
         // A refused item is looked up in the stored history, which holds it whole.

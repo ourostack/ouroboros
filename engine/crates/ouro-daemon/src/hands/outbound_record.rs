@@ -7,7 +7,8 @@
 //! appended to the `{transport}:{conversation_id}` session, the one the sense host runs that
 //! conversation's inbound turns in, as the agent's message
 //! `[you sent this to this chat via <how> from <session> at <time>] <text>`. The sender is left
-//! out when there is no sending session. A send with files names each one first,
+//! out when there is no sending session. A guest's copy of a send or note also leaves it out:
+//! a session name can be someone else's phone number. A send with files names each one first,
 //! `[sent attachment: <name>]`; the record never holds a file's bytes.
 //!
 //! Each record is first written to `state/outbound-records/<session>/`, then appended by
@@ -43,6 +44,7 @@ use ouro_sense_host::media::OutboundMedia;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, TryLockError};
@@ -196,6 +198,29 @@ fn live_guidance(via: &str, from: Option<&str>, sent_at_ms: u64, text: &str) -> 
     let at = crate::format_utc_iso8601(sent_at_ms);
     let guidance = format!("{SENT_PREFIX}{via}{from} at {at}] {text}");
     neutralize_turn_context_tags(&guidance).into_owned()
+}
+
+/// Only for a verified send. Keep the recorded time and the payload, not the sending session.
+pub(crate) fn guest_send(text: &str) -> Option<String> {
+    let (via, rest) = text.strip_prefix(SENT_PREFIX)?.split_once(" from ")?;
+    if via.contains(']') {
+        // No sending session: " from " belongs to the message itself.
+        return None;
+    }
+    // A name can contain spaces, brackets and even a look-alike timestamp. If ambiguous,
+    // omit through the last recorded-time delimiter rather than expose part of the name.
+    let suffix = rest.rmatch_indices(" at ").find_map(|(i, sep)| {
+        let tail = &rest[i + sep.len()..];
+        let (stamp, after) = tail.split_at_checked("YYYY-MM-DDTHH:MM:SSZ".len())?;
+        (after.starts_with("] ")
+            && stamp.ends_with('Z')
+            && ouro_arc::parse_iso8601_utc_ms(stamp).is_ok())
+        .then_some(tail)
+    });
+    Some(match suffix {
+        Some(tail) => format!("{SENT_PREFIX}{via} at {tail}"),
+        None => format!("{SENT_PREFIX}{via}]"),
+    })
 }
 
 /// What a send said, files named ahead of the text: `[sent attachment: <name>]`, one line each.
@@ -468,25 +493,91 @@ pub(crate) fn send_id(key: &str, line: &str) -> String {
     format!("{SEND_MARK}{}:{}", digest(key), digest(line))
 }
 
-/// The lines about sends to a chat that its running turns were handed, by digest.
+/// The sends and notes a chat's turns were handed. The words alone aren't proof.
 #[derive(Debug, Default)]
-pub(crate) struct TakenSends(HashSet<String>);
+pub(crate) struct TakenSends {
+    lines: HashSet<String>,
+    note_senders: HashSet<String>,
+}
 
 impl TakenSends {
     /// Read from a chat's stored `history`. A model's request no longer holds the ids.
     pub(crate) fn of(history: &[Message]) -> Self {
-        Self(
-            history
-                .iter()
-                .flat_map(|m| &m.read_notes)
-                .filter_map(|id| id.strip_prefix(SEND_MARK)?.split_once(':'))
-                .map(|(_, line)| line.to_string())
-                .collect(),
-        )
+        Self::from_ids(history.iter().flat_map(|m| {
+            let note = m.id.iter().filter(|id| id.starts_with("note:"));
+            m.read_notes.iter().chain(note)
+        }))
+    }
+
+    fn from_ids<'a>(ids: impl IntoIterator<Item = &'a String>) -> Self {
+        let mut taken = Self::default();
+        for id in ids {
+            if let Some((_, line)) = id.strip_prefix(SEND_MARK).and_then(|s| s.split_once(':')) {
+                taken.lines.insert(line.into());
+            } else if let Some((from, _)) =
+                id.strip_prefix("note:").and_then(|s| s.rsplit_once(':'))
+            {
+                taken
+                    .note_senders
+                    .insert(neutralize_turn_context_tags(from).into_owned());
+            }
+        }
+        taken
+    }
+
+    /// A request no longer holds read_notes. The mailbox knows what arrived this turn, but
+    /// its ids must never authenticate a line in an earlier turn.
+    pub(crate) fn live(cancel: &CancelToken) -> Self {
+        Self::from_ids(&cancel.steer_notes().read)
     }
 
     pub(crate) fn holds(&self, text: &str) -> bool {
-        !self.0.is_empty() && text.starts_with(SENT_PREFIX) && self.0.contains(&digest(text))
+        !self.lines.is_empty()
+            && text.starts_with(SENT_PREFIX)
+            && self.lines.contains(&digest(text))
+    }
+
+    fn guest_text(&self, message: &Message, text: &str) -> Option<String> {
+        if message.proactive_outbound || (message.role == Role::User && self.holds(text)) {
+            return guest_send(text);
+        }
+        if message.role != Role::User {
+            return None;
+        }
+        let note = text.strip_prefix(NOTE_PREFIX)?;
+        let rest = self
+            .note_senders
+            .iter()
+            .filter_map(|from| note.strip_prefix(from)?.strip_prefix(" at "))
+            .min_by_key(|rest| rest.len())?;
+        Some(format!("{NOTE_PREFIX}at {rest}"))
+    }
+
+    /// Only the guest's copy changes. A later turn needs the original words to verify a send.
+    pub(crate) fn omit_senders(&self, heard: &mut Cow<'_, [Message]>, start: usize) {
+        for i in start..heard.len() {
+            // An idle note's id and a running turn's read_notes both name the sender.
+            if heard[i]
+                .id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("note:"))
+            {
+                heard.to_mut()[i].id = None;
+            }
+            if heard[i].read_notes.iter().any(|id| id.starts_with("note:")) {
+                heard.to_mut()[i]
+                    .read_notes
+                    .retain(|id| !id.starts_with("note:"));
+            }
+            for j in 0..heard[i].content.len() {
+                if let ContentBlock::Text { text, .. } = &heard[i].content[j]
+                    && let Some(words) = self.guest_text(&heard[i], text)
+                    && let ContentBlock::Text { text, .. } = &mut heard.to_mut()[i].content[j]
+                {
+                    *text = words;
+                }
+            }
+        }
     }
 }
 
@@ -802,6 +893,21 @@ mod tests {
     use ouro_core::policy::{ApprovalCheckpoint, ApprovalDisposition, ApprovalStage};
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_session_name_cannot_end_a_guests_send_header() {
+        let from = "imessage:contact at 2025-12-10T08:59:00Z] +15550100555";
+        let body = "Arrive at noon. Bring the note from Jo.";
+        let sent = live_guidance("send_message", Some(from), 1_000, body);
+        assert_eq!(
+            guest_send(&sent),
+            Some(live_guidance("send_message", None, 1_000, body))
+        );
+        assert_eq!(
+            guest_send("[you sent this to this chat via send_message from imessage:+15550100555]"),
+            Some("[you sent this to this chat via send_message]".into())
+        );
+    }
 
     fn record(session: &str, id: &str, text: &str, sent_at_ms: u64) -> PendingRecord {
         PendingRecord {

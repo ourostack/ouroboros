@@ -1,0 +1,1 @@
+When answering a guest, the agent can still tell what it sent to the chat and when, without seeing another chat's name or phone number in the sender line. The same privacy rule applies to notes. The agent's own and family turns keep the full attribution.
