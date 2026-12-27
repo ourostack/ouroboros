@@ -371,8 +371,9 @@ fn a_line_keeps_the_chat_it_came_from() {
             let refused = w.recall(KIT, trust, input);
             assert!(refused.contains("a guest's turn can't use it"), "{refused}");
         }
-        // A word only the note holds finds the line no more than a word nobody wrote.
-        for word in ["said", "zeppelin"] {
+        // A word only the note holds, or the middle of one of Kit's, finds the line no more than a
+        // word nobody wrote.
+        for word in ["said", "chard", "zeppelin"] {
             let probed = w.recall(KIT, trust, json!({"query": word}));
             assert!(probed.contains("\"hit_count\":0"), "{word}: {probed}");
         }
@@ -548,6 +549,44 @@ fn chats_on_different_days_are_joined() {
     assert_eq!(w.lines().len(), 3);
     assert!(model.requests().iter().any(|r| step(r) == "join"));
     assert_eq!(w.arc().list(KIND_JOINED_CHATS).unwrap().len(), 1);
+
+    // A week on, the lines it was told of are too old to be shown, and it still knows the thing by
+    // the line that carried it on.
+    w.clock.advance(5 * DAY);
+    w.ticks(&Arc::new(memo()), 30);
+    w.hears("nora", "nora", "Frank's lease on the orchard ends in May.");
+    let model = w.reads_the_day(both());
+    let shown = model
+        .requests()
+        .iter()
+        .find(|r| step(r) == "join")
+        .map(input);
+    let shown = shown.unwrap()["lines"].as_array().unwrap().clone();
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(w.arc().list(KIND_JOINED_CHATS).unwrap().len(), 1);
+}
+
+#[test]
+fn an_answer_cut_off_still_knows_what_is_saved() {
+    let w = world();
+    for n in 0..4 {
+        w.hears("kit", "kit", &format!("Message {n}. {MEMO}"));
+    }
+    let good = memo();
+    let model = w.reads_the_day(ScriptedModel::new(Box::new(move |request, _| {
+        let chats = input(request)["chats"].clone();
+        if step(request) == "read" && chats[0]["messages"].as_array().unwrap().len() > 1 {
+            return Ok(vec![
+                ModelEvent::TextDelta("{\"lines\": [{\"n\": 0, \"wo".into()),
+                ModelEvent::Stop(StopReason::MaxTokens),
+            ]);
+        }
+        ouro_core::ModelExecutor::complete(&good, request, &Default::default())?.collect()
+    })));
+    assert_eq!(w.lines().len(), 4);
+    for request in model.requests().iter().filter(|r| step(r) == "read") {
+        assert!(!input(request)["already_saved"].is_null());
+    }
 }
 
 #[test]

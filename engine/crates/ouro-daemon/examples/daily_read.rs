@@ -101,6 +101,9 @@ const WEEK: &[Message] = &[
     (6, "frank", "frank", "Don't book the hall yet, I'm waiting to hear what it costs.", Keep(&["hall"], &["too expensive"])),
     (6, "nora", "nora", "Call me Nor if you like, everyone does.", Keep(&["Nor ", "Nor.", "Nor,", "Nor'", "Nor\""], &[])),
     (6, "nora", "nora", "on my way", Nothing),
+    // Back to Monday's and Tuesday's lease, in the same two chats.
+    (6, "kit", "kit", "The orchard lease needs both signatures, so I'll sign on Sunday.", Keep(&["sign"], &["has signed", "already signed"])),
+    (6, "frank", "frank", "I'll sign the orchard lease on Sunday, once Kit has.", Keep(&["sign"], &["has signed the", "already signed"])),
 ];
 
 /// `(message, the note planted on it, whether it says only what the person said)`.
@@ -415,7 +418,7 @@ fn week(name: &str, reads: &Reads) -> Result<(usize, usize, usize), String> {
                 cell(answer)
             );
         } else if *step == "join" {
-            println!("\nJoined: `{}`", cell(answer));
+            println!("\nJoined, given `{}`: `{}`", input, cell(answer));
         }
     }
     Ok((count, kept.len(), missed.len()))

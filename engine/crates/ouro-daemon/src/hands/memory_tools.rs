@@ -48,23 +48,26 @@ pub struct MemoryTools {
 }
 
 /// Leaves the lines whose words or writer hold every word of `query` or, if none does, any of them.
+/// A line holds a word when one of its own starts with it: "plan" finds "plans", not "airplane".
 fn only_matching(lines: &mut HashMap<String, Value>, query: &str) {
-    let query = query.to_lowercase();
-    let wanted: Vec<_> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect();
-    let said = |line: &Value| format!("{} {}", line["who"], line["words"]).to_lowercase();
+    let words = |text: &str| -> Vec<String> {
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        let words = words.filter(|word| !word.is_empty());
+        words.map(str::to_lowercase).collect()
+    };
+    let wanted = words(query);
+    let said = |line: &Value| words(&format!("{} {}", line["who"], line["words"]));
+    let holds = |said: &[String], word: &String| said.iter().any(|w| w.starts_with(word));
     let holds_all = |line: &Value| {
         let said = said(line);
-        wanted.iter().all(|word| said.contains(word))
+        wanted.iter().all(|word| holds(&said, word))
     };
     if lines.values().any(holds_all) {
         lines.retain(|_, line| holds_all(line));
     } else {
         lines.retain(|_, line| {
             let said = said(line);
-            wanted.iter().any(|word| said.contains(word))
+            wanted.iter().any(|word| holds(&said, word))
         });
     }
 }

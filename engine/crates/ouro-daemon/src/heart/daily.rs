@@ -82,8 +82,10 @@ impl Waiting {
 }
 
 enum Failed {
-    /// The request was longer than the model reads at once, or its answer than it writes.
+    /// The request was longer than the model reads at once.
     TooLong,
+    /// The answer was longer than the model writes at once.
+    CutOff,
     /// The model's answer to this request was no use.
     Answer(String),
     /// Nothing to do with what was asked: the provider is down, or the disk is.
@@ -106,6 +108,7 @@ impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooLong => f.write_str("too long for the model even in parts"),
+            Self::CutOff => f.write_str("the model's answer was cut off even in parts"),
             Self::Answer(why) | Self::Outside(why) => f.write_str(why),
         }
     }
@@ -227,7 +230,7 @@ impl Reader {
             .and_then(ouro_core::collect_response)?;
         // An answer cut off at the output limit had more to say than one answer holds.
         if said.stop == StopReason::MaxTokens {
-            return Err(Failed::TooLong);
+            return Err(Failed::CutOff);
         }
         let said = said.text();
         // Some models put the JSON in a code fence or a sentence.
@@ -237,8 +240,8 @@ impl Reader {
             .ok_or_else(|| Failed::Answer("the model's answer wasn't the JSON asked for".into()))
     }
 
-    /// What `talk[part]` holds that `saved` doesn't. If that is too long, it is read
-    /// without `saved`, and then in halves.
+    /// What `talk[part]` holds that `saved` doesn't. If that is too long to ask, it is read
+    /// without `saved`, and then in halves. If the answer is, it is read in halves with `saved`.
     fn read(
         &self,
         person: &str,
@@ -277,7 +280,7 @@ impl Reader {
             Err(Failed::TooLong) if saved.is_some() => {
                 return self.read(person, talk, part, None);
             }
-            Err(Failed::TooLong) if part.len() > 1 => {
+            Err(Failed::TooLong | Failed::CutOff) if part.len() > 1 => {
                 let middle = part.start + part.len() / 2;
                 let mut lines = self.read(person, talk, part.start..middle, saved)?;
                 lines.extend(self.read(person, talk, middle..part.end, saved)?);
@@ -318,7 +321,7 @@ impl Reader {
         };
         let shown: Vec<_> = lines.iter().enumerate().map(show).collect();
         let answer = match self.ask(CHECK, &json!({"lines": shown})) {
-            Err(Failed::TooLong) if lines.len() > 1 => {
+            Err(Failed::TooLong | Failed::CutOff) if lines.len() > 1 => {
                 let rest = lines.split_off(lines.len() / 2);
                 let mut passed = self.check(person, talk, lines)?;
                 passed.extend(self.check(person, talk, rest)?);
@@ -649,11 +652,6 @@ impl Daemon {
             }
             answer => answer?,
         };
-        let mut told: Vec<BTreeSet<String>> = arc
-            .list(KIND_JOINED_CHATS)?
-            .iter()
-            .map(|told| ids_in(&told.body))
-            .collect();
         for group in listed(&answer, "joined")? {
             let numbers = group["lines"].as_array().into_iter().flatten();
             let named: BTreeSet<_> = numbers
@@ -671,13 +669,24 @@ impl Daemon {
             let about = self.redactor().redact(&about);
             let ids: Vec<_> = joined.iter().map(|line| line.id.as_str()).collect();
             let id = short_id(&ids);
-            // One more line about a thing it knows these chats share is no news.
+            // One more line about a thing it knows these chats share is no news. The line is noted,
+            // so the thing stays known when the lines it was told have left the week.
             let here = chats(&joined);
-            let known = told.iter().any(|told| {
+            let known = arc.list(KIND_JOINED_CHATS)?.into_iter().find(|told| {
+                let told = ids_in(&told.body);
                 let before: Vec<_> = kept.iter().filter(|l| told.contains(&l.id)).collect();
                 ids.iter().any(|id| told.contains(*id)) && here.is_subset(&chats(&before))
             });
-            if known {
+            if let Some(Record {
+                id,
+                generation,
+                mut body,
+            }) = known
+            {
+                let mut all = ids_in(&body);
+                all.extend(ids.iter().map(|id| (*id).to_string()));
+                body["lines"] = json!(all);
+                arc.cas_update(KIND_JOINED_CHATS, &id, generation, &body)?;
                 continue;
             }
             let quote = |line: &&Record| {
@@ -709,7 +718,6 @@ impl Daemon {
                 }
                 tx.put_record(KIND_JOINED_CHATS, &id, &body)
             })?;
-            told.push(ids_in(&body));
             self.mark_snapshots_dirty();
         }
         Ok(())
