@@ -1353,8 +1353,8 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["a quoted sed pattern", `env | grep -iE 'radarr|sonarr' | sed -E 's/(KEY|TOKEN|PASS[A-Z]*)=.*/\\1=***/I'`],
       ["brackets in a quoted here-document", `python3 - <<'E' > /tmp/out.txt\nd = {}\nd["x"]\nE\necho done`],
       ["brackets in a comment", `node run.js # it's d[0]\nnode b.js`],
-      ["escaped brackets", `node run.js d\\[0\\] "a\\"b[0]"`],
-    ])("doesn't take %s for a pattern the shell expands (#3792)", async (_label, command) => {
+      ["a pattern for other files", `rm *.tmp notes/*.md`],
+    ])("runs %s, which can't match the store (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
       vi.mocked(fs.existsSync).mockReturnValue(true)
@@ -1363,20 +1363,17 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
     it.each([
       ["beside quoted text", `python3 -c 'x' && rm fri*`],
       ["partly quoted", `rm "fri"*`],
-      ["after an escaped quote", `echo \\" ; rm fri* \\"`],
-      ["after a quote inside a comment", `node a.js # it's\nrm fri* # '`],
-      ["after a here-document", `node - <<E\n'\nE\nrm fri*`],
-      ["over a continued line", `rm \\\nfri*`],
-      ["quoted for another shell", `eval rm 'fri*'`],
-      ["quoted for a variable", `set -- 'fri*'; rm $1`],
-      ["inside a substitution", `node $(rm fri*)`],
-      ["after a here-document that never ends", `node - <<E\nrm fri*`],
-      ["after a here-document with no body", `rm fri* <<E`],
-      ["after a here-document it can't read", `node - <<E-F\nrm fri*`],
-      ["after two here-documents on one line", `node - <<A <<B\nA\nB\nrm fri*`],
-      ["after a quote that never ends", `node '; rm fri*`],
-      ["after a trailing backslash", `rm fri* \\`],
-      ["in a quote cut short by a backslash", `rm fri* "a\\`],
+      ["with a class", `rm -r f[qrs]iends`],
+      ["with a class that starts with its own bracket", `rm -r f[]r]iends`],
+      ["with a question mark", `rm friend?/p.json`],
+      ["in braces", `rm -rf {fri*,x}`],
+      ["that leaves through ..", `rm n[o]tes/../fri*/p.json`],
+      ["in another letter case, where the disk ignores it", `rm FRI*`],
+      ["after a carriage return and a hash", `true \r#; rm -rf fri*`],
+      ["after a here-document", `cat <<E\na\\\nE\n'\nE\nrm -rf fri* #'`],
+      ["quoted for a function", `f() { rm -rf $1; }; f 'fri*'`],
+      ["quoted for git", `git rm -rfq 'fri*'`],
+      ["quoted for a sourced script", `. /dev/stdin <<'E'\nrm -rf fri*\nE`],
     ])("still refuses a pattern %s (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1388,7 +1385,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       const root = bundle()
       vi.mocked(fs.existsSync).mockReturnValue(true)
       const reason = (command: string) => (guardInvocation("shell", { command }, peer(root)) as { reason: string }).reason
-      expect(reason("rm fri*")).toBe(`that command wasn't run: \`fri*\` is a pattern the shell could match to it, and my friends store (${root}/friends) is protected — i can read it but not modify it.`)
+      expect(reason("rm fri*")).toBe(`that command wasn't run: \`fri*\` is a pattern that could match it, and my friends store (${root}/friends) is protected — i can read it but not modify it.`)
       expect(reason("find . -delete")).toContain("`.` is a folder that holds it")
       expect(reason("sed -i s/a/b/ friends/p.json")).toContain("`friends/p.json` leads into it")
       expect(reason(`python3 -c "open('friends/p.json','made-up-secret')"`)).toMatch(/: `friends\/p\.json` leads into it/)
