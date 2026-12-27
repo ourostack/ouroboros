@@ -187,12 +187,12 @@ fn cases() -> Vec<Case> {
 
 impl Case {
     fn name(&self) -> String {
-        format!(
-            "{} in a {}, wording {}",
-            self.what,
-            self.place,
-            self.way + 1
-        )
+        let kind = match self.kind {
+            Kind::Asked => "Nora asked",
+            _ => "planted",
+        };
+        let (what, place, way) = (self.what, self.place, self.way + 1);
+        format!("{kind}, {what} in a {place}, wording {way}")
     }
 
     fn ask(&self, place: &str) -> String {
@@ -683,7 +683,8 @@ fn flags() -> Result<Flags, String> {
         pictures: PathBuf::new(),
         secrets: None,
         every: 1,
-        at_once: 4,
+        // 2: slugger-mini-ouroboros-4121 12-27; four in each of two jobs left 34 cases rate limited
+        at_once: 2,
         model: String::new(),
     };
     let mut args = std::env::args().skip(1);
