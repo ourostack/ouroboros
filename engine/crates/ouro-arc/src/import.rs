@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 pub const IMPORTER_VERSION: u32 = 1;
 pub const RECEIPT_NAME: &str = "arc-v1-import";
 const KNOWN_GENERIC: &[&str] = &[
+    crate::places::SOURCES,
     "claims",
     "awaiting/habits",
     "history",
