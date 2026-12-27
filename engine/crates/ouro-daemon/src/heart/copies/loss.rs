@@ -3,7 +3,7 @@
 
 use super::{Copies, Note, Place, SILENT, is_home, lock, monitors, read_notes};
 use crate::Daemon;
-use ouro_arc::{ArcStore, MachineWork, UNKNOWN_MACHINE};
+use ouro_arc::{ArcStore, MachineWork, TASK_PAUSED, UNKNOWN_MACHINE};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde::Serialize;
@@ -29,6 +29,9 @@ struct Group {
 #[derive(Serialize)]
 struct Orphan {
     what: String,
+    /// It was held on purpose, so think before starting it again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    paused: bool,
     turns: BTreeSet<String>,
     restart: Value,
     #[serde(skip)]
@@ -42,6 +45,7 @@ impl Group {
                 watch.task.id.clone(),
                 Orphan {
                     what: watch.task.prompt.clone(),
+                    paused: watch.task.status == TASK_PAUSED,
                     turns: watch.turns.iter().cloned().collect(),
                     restart: monitors::restart(&watch.task, &watch.monitor),
                     remote_only: false,
@@ -108,6 +112,7 @@ fn groups(
             let session = format!("scheduled:{id}");
             let orphan = group.watches.entry(id.clone()).or_insert_with(|| Orphan {
                 what: watch.map_or(id, |w| &w.what).clone(),
+                paused: watch.is_some_and(|w| w.paused),
                 turns: BTreeSet::new(),
                 restart: watch.map(|w| &w.restart).filter(|v| !v.is_null()).cloned()
                     .unwrap_or_else(|| json!("Older copy: check the original condition, then use shell with wake_on or schedule_task with on_event.")),
@@ -241,7 +246,7 @@ pub(crate) fn declare(
     Ok(json!({
         "contact_and_warnings": warnings, "machine":label(&id), "work_before_ms":before,
         "ended_watches":result.watches, "ended_turns":result.turns,
-        "next":"Nothing was restarted. Check the condition and directory before using each restart input on this machine.",
+        "next":"Nothing was restarted. Check the condition and directory before using each restart input on this machine. One marked `paused` had been stopped on purpose.",
     }))
 }
 

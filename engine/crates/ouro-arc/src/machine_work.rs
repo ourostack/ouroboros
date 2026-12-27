@@ -57,7 +57,7 @@ fn work(
          LEFT JOIN jobs j ON j.job_id = json_extract(m.body, '$.job_id') \
          WHERE json_extract(t.body, '$.status') <> 'cancelled' AND \
          (NOT coalesce(json_extract(m.body, '$.done'), 0) OR \
-          json_extract(t.body, '$.status') IN ('watching', 'running', 'active', 'interrupted'))",
+          json_extract(t.body, '$.status') IN ('watching', 'paused', 'running', 'active', 'interrupted'))",
     )?;
     let mut rows = watches.query([KIND_JOB_MONITORS])?;
     while let Some(row) = rows.next()? {

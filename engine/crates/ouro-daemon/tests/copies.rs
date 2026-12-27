@@ -2149,6 +2149,39 @@ mod machine_loss {
         assert_eq!(back.asked("report gone"), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_paused_watch_ended_by_a_declaration_never_resumes_on_either_copy() {
+        let w = World::new();
+        let a = w.start("mini");
+        watch(&a, "held", T0);
+        tool_on(&a, "tune_watch", json!({"id":"held", "status":"paused"})).unwrap();
+        a.copies.beat();
+        w.copy_database();
+        drop(a);
+        let b = w.start("studio");
+        w.clock.advance(4 * MINUTE);
+        b.copies.beat();
+        assert_eq!(status(&b, "held"), "paused");
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        let held = &said["ended_watches"]["held"];
+        assert_eq!(
+            (&held["paused"], &held["what"]),
+            (&json!(true), &json!("report held")),
+            "{said}"
+        );
+        let back = w.start("mini");
+        back.copies.beat();
+        for copy in [&b, &back] {
+            assert_eq!(status(copy, "held"), "cancelled", "{}", copy.machine);
+            let resume = json!({"id":"held", "status":"watching"});
+            assert!(tool_on(copy, "tune_watch", resume).is_err());
+            assert_eq!(status(copy, "held"), "cancelled", "{}", copy.machine);
+            assert!(copy.scheduler.tick().monitors_fired.is_empty());
+            assert_eq!(copy.asked("report held"), 0);
+        }
+    }
+
     #[test]
     fn a_declaration_does_not_consume_a_message_or_repeat_a_possible_answer() {
         for sent in [false, true] {
