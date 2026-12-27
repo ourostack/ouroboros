@@ -12,32 +12,39 @@ use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
 
+/// `vault item get`, with or without a flag such as `--why` between the words.
 #[allow(clippy::expect_used)]
-static GET: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\bvault\s+item\s+get\b").expect("a valid pattern"));
+static GET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bvault\s+(?:-.*\s)?item\s+(?:-.*\s)?get\b").expect("a valid pattern")
+});
+
+/// Where one command ends and another begins, once quotes are gone.
+#[allow(clippy::expect_used)]
+static NEXT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[;&|\n`]|[$<>]\(").expect("a valid pattern"));
 
 /// Programs that only search for or record the words.
 const ONLY_MENTION: [&str; 5] = ["grep", "egrep", "rg", "git", "gh"];
 
-/// Programs that pass on what they read, so the value would be this call's output.
-const DISPLAY: [&str; 20] = [
-    "awk", "base64", "cat", "cut", "grep", "head", "hexdump", "jq", "less", "more", "nl", "od",
-    "rev", "sed", "sort", "strings", "tail", "tee", "tr", "xxd",
-];
+/// Programs that pass on what they read, so the value would be this call's output, and ones that run another program,
+/// which could be one of those.
+const SHOWS: &str = "awk base64 cat column cut dd echo egrep expand fmt fold grep head hexdump iconv jq less more nl od openssl paste pr printf rev rg sed sort strings tac tail tee tr uniq xxd \
+    builtin caffeinate command doas env eval exec nice nohup script setsid stdbuf sudo time timeout xargs";
 
-/// Programs that run the command after them.
-const RUNNERS: [&str; 6] = ["command", "env", "exec", "nohup", "sudo", "time"];
+/// Programs that take a script's path, and without one run or show whatever they are given.
+const TAKES_SCRIPT: &str =
+    "bash bun dash deno fish ksh node osascript perl php python python3 ruby sh zsh";
 
 /// Why the shell won't run `command` for the agent whose bundle this is, if it reads a vault item other than straight into
 /// another command.
 pub(crate) fn refusal(command: &str, trust: Trust, bundle: &Path) -> Option<String> {
+    // A shell joins these lines before it reads a word.
+    let command = &command.replace("\\\r\n", "").replace("\\\n", "");
     let bare = command.replace(['\'', '"', '\\'], "");
-    let reads = bare
-        .split([';', '&', '|', '\n', '(', ')', '`'])
-        .any(|part| {
-            let program = part.split_whitespace().next().map_or("", name);
-            GET.is_match(part) && !ONLY_MENTION.contains(&program)
-        });
+    let reads = NEXT.split(&bare).any(|part| {
+        let program = part.split_whitespace().next().map_or("", name);
+        GET.is_match(part) && !ONLY_MENTION.contains(&program)
+    });
     if !reads {
         return None;
     }
@@ -63,15 +70,14 @@ pub(crate) fn refusal(command: &str, trust: Trust, bundle: &Path) -> Option<Stri
                 .filter(|w| w[0] == "--agent")
                 .map(|w| &w[1])
                 .collect();
-            let program = to
-                .iter()
-                .find(|word| !word.contains('=') && !RUNNERS.contains(&name(word)))
-                .map_or("", |word| name(word));
+            let program = name(&to[0]);
+            let listed = |list: &str| list.split_whitespace().any(|p| p == program);
+            let script = to.get(1).is_some_and(|word| !word.starts_with('-'));
             if owners != [agent] {
                 "an agent reads only its own vault"
-            } else if DISPLAY.contains(&program) {
-                "that command would show the value in this chat"
-            } else if program.is_empty() || GET.is_match(&to.join(" ")) {
+            } else if listed(SHOWS) || (listed(TAKES_SCRIPT) && !script) {
+                "that command would show the value in this chat, or could"
+            } else if program.contains('=') || GET.is_match(&to.join(" ")) {
                 "the value has to go to a command that uses it"
             } else {
                 return None;

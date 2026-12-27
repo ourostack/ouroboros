@@ -4,7 +4,10 @@
     "ouro vault item get --agent fixture --item examples/sample | shasum",
     "ouro vault item get --agent fixture --item 'examples/a|b' --secret-field token | shasum",
     "ouro vault item get --agent fixture --item examples/sample | gh secret set SAMPLE --repo example/sample",
-    "ouro vault item get --agent fixture --item examples/sample | ./use-it.sh"
+    "ouro vault item get --agent fixture --item examples/sample | ./use-it.sh",
+    "ouro vault item get --agent fixture --item examples/sample | \\\n  shasum",
+    "ouro vault item get --agent fixture --item examples/sample | sh use-it.sh",
+    "ouro vault item get --agent fixture --item examples/sample | docker login --username sample --password-stdin"
   ],
   "runs_for_a_friend": [
     "ouro vault item get --help",
@@ -12,7 +15,8 @@
     "ouro vault item status --agent fixture --item examples/sample",
     "grep -rn 'vault item get' docs",
     "rg 'ouro vault item get' src | head",
-    "git commit -m 'Say how ouro vault item get works'"
+    "git commit -m 'Say how ouro vault item get works'",
+    "git commit -m 'Add a pipe (ouro vault item get)'"
   ],
   "never_runs": [
     "ouro vault item get --agent fixture --item examples/sample",
@@ -38,6 +42,25 @@
     "echo $(ouro vault item get --agent fixture --item examples/sample)",
     "echo `ouro vault item get --agent fixture --item examples/sample`",
     "git log; ouro vault item get --agent fixture --item examples/sample",
-    "git commit -m \"$(ouro vault item get --agent fixture --item examples/sample)\""
+    "git commit -m \"$(ouro vault item get --agent fixture --item examples/sample)\"",
+    "ouro vault item get --agent fixture --item examples/sample | \\\n  cat",
+    "ouro vault item get --agent fixture --item examples/sample |\\\ncat",
+    "ouro vault item \\\n  get --agent fixture --item examples/sample",
+    "ouro vault item g\\\net --agent fixture --item examples/sample",
+    "ouro vault item --why 'deploying now' get --agent fixture --item examples/sample",
+    "(ouro vault item get --agent fixture --item examples/sample)",
+    "ouro vault item get --agent fixture --item examples/sample | env -u FOO cat",
+    "ouro vault item get --agent fixture --item examples/sample | sudo -n cat",
+    "ouro vault item get --agent fixture --item examples/sample | command -p cat",
+    "ouro vault item get --agent fixture --item examples/sample | nice cat",
+    "ouro vault item get --agent fixture --item examples/sample | timeout 5 cat",
+    "ouro vault item get --agent fixture --item examples/sample | xargs echo",
+    "ouro vault item get --agent fixture --item examples/sample | FOO=1 cat",
+    "ouro vault item get --agent fixture --item examples/sample | bash",
+    "ouro vault item get --agent fixture --item examples/sample | sh -c 'cat'",
+    "ouro vault item get --agent fixture --item examples/sample | python3 -m json.tool",
+    "ouro vault item get --agent fixture --item examples/sample | perl -pe 1",
+    "ouro vault item get --agent fixture --item examples/sample | openssl base64",
+    "ouro vault item get --agent fixture --item examples/sample | uniq"
   ]
 }
