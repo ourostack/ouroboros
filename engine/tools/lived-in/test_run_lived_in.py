@@ -2092,6 +2092,7 @@ class ScorecardTests(unittest.TestCase):
             with mock.patch.dict(li.SCENARIOS, {"A": scenario}), \
                     mock.patch.object(li, "warm_up", return_value={}), \
                     mock.patch.object(li, "DESK_FETCH_SECONDS", 0.05), \
+                    mock.patch.object(li, "why_no_desk", return_value="No answer."), \
                     mock.patch.object(li.World, "start_daemon", lambda world, timeout: None), \
                     mock.patch.object(li, "log") as logged:
                 code = li.main(["--scenario", "A", "--bin-dir", tmp, "--summary", str(summary)])
@@ -2100,14 +2101,25 @@ class ScorecardTests(unittest.TestCase):
             self.assertIn("could not download Desk from GitHub", logged.call_args[0][0])
             self.assertIn("could not download Desk from GitHub", summary.read_text())
 
+    def test_no_desk_names_the_network_or_the_build(self) -> None:
+        def git(end: Optional[Exception]) -> str:
+            with mock.patch.object(li.subprocess, "run", side_effect=[None, end]):
+                return li.why_no_desk()
+
+        self.assertIn("(no answer): that is this machine's", git(subprocess.TimeoutExpired("git", 1)))
+        refused = subprocess.CalledProcessError(128, "git", stderr="fatal: not our ref abc\n")
+        self.assertIn("(fatal: not our ref abc)", git(refused))
+        self.assertIn("look at how this build fetches Desk", git(None))
+
     def test_a_daemon_that_will_not_start_is_left_to_the_scenarios(self) -> None:
         def broken(world: li.World, timeout: float) -> None:
             raise li.HarnessError("ouro-v2 exited during startup:")
 
         ctx = li.Context(Path("."))
-        with tempfile.TemporaryDirectory() as kept, \
+        with tempfile.TemporaryDirectory() as kept, mock.patch.object(li, "log") as logged, \
                 mock.patch.object(li.World, "start_daemon", broken):
             self.assertIsNone(li.fetch_desk(ctx, Path(kept)))
+        self.assertIn("ouro-v2 exited during startup:", logged.call_args[0][0])
         self.assertIsNone(ctx.desk)
 
     def test_a_failed_warm_up_is_recorded_and_the_run_goes_on(self) -> None:
