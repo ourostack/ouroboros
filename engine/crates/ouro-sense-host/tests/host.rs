@@ -2378,6 +2378,163 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
     client.shutdown();
 }
 
+// The sense reads frames in order. Wait for a round trip before checking for *no* typing.
+fn typing_seen(rig: &Rig, rec: &Recorder) -> Vec<TypingState> {
+    *rec.probe.lock().unwrap() = Some(Ok("here".into()));
+    assert_eq!(rig.host.ask("chat", method::PROBE), Ok(Some("here".into())));
+    rec.typing.lock().unwrap().clone()
+}
+
+#[test]
+fn group_rest_sends_no_typing_even_across_renewals() {
+    let rig = rig_with(
+        FnRunner::new(|_, on_delta| {
+            on_delta(" \n");
+            on_delta("NO");
+            on_delta("_REPLY");
+            on_delta(ouro_core::turn::STEP_END);
+            // Give the renewal thread several chances to leak a Start.
+            std::thread::sleep(Duration::from_millis(100));
+            TurnReply::Silent
+        }),
+        |c| {
+            c.settle_ms = 0;
+            c.typing_renew_ms = 10;
+        },
+    );
+    let caps = Capabilities {
+        typing: true,
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    let mut group = dm("quiet", "thanks");
+    group.transport_meta = json!({"is_group": true});
+    client.send_inbound(&group).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        turn_status(&rig, "chat:chat-dm:quiet"),
+        Some(TurnStatus::Completed)
+    );
+    assert!(typing_seen(&rig, &rec).is_empty());
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn private_progress_before_rest_does_not_show_typing_in_a_final_only_group() {
+    let rig = rig_with(
+        FnRunner::new(|_, on_delta| {
+            on_delta("Checking.");
+            on_delta(ouro_core::turn::STEP_END);
+            TurnReply::Silent
+        }),
+        |c| c.settle_ms = 0,
+    );
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    let mut group = dm("check", "Can you check?");
+    group.transport_meta = json!({"is_group": true});
+    client.send_inbound(&group).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(typing_seen(&rig, &rec).is_empty());
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn typing_starts_at_the_first_clear_reply_in_a_group_and_immediately_in_a_dm() {
+    for (group, streaming_edits) in [(true, false), (true, true), (false, false)] {
+        let gate = Arc::new(Gate::default());
+        let step = gate.clone();
+        let rig = rig_with(
+            FnRunner::new(move |_, on_delta| {
+                step.pass();
+                on_delta("  ");
+                on_delta("No");
+                step.pass();
+                on_delta("pe");
+                step.pass();
+                on_delta("!");
+                TurnReply::Text("Nope!".into())
+            }),
+            |c| c.settle_ms = 0,
+        );
+        let caps = Capabilities {
+            typing: true,
+            streaming_edits,
+            ..text_caps()
+        };
+        let (client, rec) = connected(&rig, caps);
+        if group && !streaming_edits {
+            let at_send = gate.clone();
+            *rec.during.lock().unwrap() = Some(Box::new(move || at_send.pass()));
+        }
+        let mut msg = dm("ask", "Are we late?");
+        msg.transport_meta = json!({"is_group": group});
+        client.send_inbound(&msg).unwrap();
+        for n in 1..=3 {
+            gate.wait_reached(n);
+            let seen = typing_seen(&rig, &rec);
+            gate.release();
+            if group && (!streaming_edits || n < 3) {
+                assert!(seen.is_empty(), "before a definite reply: {seen:?}");
+            } else {
+                assert_eq!(seen, [TypingState::Start]);
+            }
+        }
+        if group && !streaming_edits {
+            gate.wait_reached(4);
+            let at_send = rec.typing.lock().unwrap().clone();
+            gate.release();
+            assert_eq!(at_send, [TypingState::Start]);
+        }
+        assert!(rig.host.wait_idle(T));
+        assert_eq!(
+            typing_seen(&rig, &rec),
+            [TypingState::Start, TypingState::Stop]
+        );
+        assert_eq!(rec.texts().last().unwrap(), "Nope!");
+        client.shutdown();
+    }
+}
+
+#[test]
+fn group_typing_does_not_restart_after_a_progress_message_unless_more_words_follow() {
+    let gate = Arc::new(Gate::default());
+    let step = gate.clone();
+    let rig = rig_with(
+        FnRunner::new(move |_, on_delta| {
+            on_delta("I'll check.");
+            on_delta(ouro_core::turn::STEP_END);
+            step.pass();
+            on_delta("All clear.");
+            TurnReply::Text("All clear.".into())
+        }),
+        |c| c.settle_ms = 0,
+    );
+    let caps = Capabilities {
+        typing: true,
+        streaming_edits: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    let mut group = dm("check", "Is the room free?");
+    group.transport_meta = json!({"is_group": true});
+    client.send_inbound(&group).unwrap();
+    gate.wait_reached(1);
+    let between = typing_seen(&rig, &rec);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let pair = [TypingState::Start, TypingState::Stop];
+    assert_eq!(between, pair);
+    assert_eq!(typing_seen(&rig, &rec), pair.repeat(2));
+    client.shutdown();
+}
+
 #[test]
 fn typing_is_renewed_for_as_long_as_a_turn_runs() {
     // A sense drops its typing indicator a while after the last Start, in case the host dies
