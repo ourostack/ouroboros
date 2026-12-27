@@ -15,6 +15,7 @@ pub mod ax;
 mod backup_cli;
 mod cancel_cli;
 pub mod chat;
+mod copy_inventory;
 mod doctor_build;
 mod doctor_custody;
 mod doctor_fix;
@@ -289,6 +290,10 @@ const COMMANDS: &[Command] = &[
                 "check",
                 "Check whether the daemon can start without starting it; use doctor to check stored credentials",
             ),
+            Flag::bool_opt(
+                "test-copy",
+                "Mark a fresh --bundle as a test copy. Only status, doctor and down: no senses, turns, scheduled work or sync. The mark survives restarts",
+            ),
             LANE,
             SYNTHETIC,
             CRED_FILE,
@@ -301,6 +306,8 @@ const COMMANDS: &[Command] = &[
             "credential_required",
             "provider_unsupported",
             "control_api_error",
+            "inventory_error",
+            "test_copy",
         ],
         example: "ouro-v2 up --bundle ~/AgentBundles/me.ouro --synthetic --json",
     },
@@ -313,7 +320,7 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[BUNDLE, AGENT],
-        refusals: &["bundle_unreadable", "control_api_error", "stop_failed"],
+        refusals: &["bundle_unreadable", "control_api_error", "stop_failed", "inventory_error"],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
     Command {
@@ -2350,6 +2357,43 @@ fn starting_status(agent: String) -> ExecResult {
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
+    let test_copy = has(p, "test-copy");
+    let foreground = if test_copy {
+        "up --foreground --test-copy"
+    } else {
+        "up --foreground"
+    };
+    let kind = if test_copy {
+        "test copy (no delivery)"
+    } else {
+        "daemon"
+    };
+    if test_copy
+        && (!has(p, "bundle")
+            || [
+                "credential-file",
+                "credential-stdin",
+                "allow-env",
+                "sense-socket",
+            ]
+            .iter()
+            .any(|f| has(p, f)))
+    {
+        return refused(Box::new(failure(
+            "up",
+            "test_copy",
+            "a test copy needs its own bundle and accepts no credentials or sense socket".into(),
+            "use `ouro-v2 up --test-copy --bundle <fresh-clone>`".into(),
+        )));
+    }
+    if test_copy && let Err(e) = copy_inventory::check_test_start(&root) {
+        return refused(Box::new(failure(
+            "up",
+            "test_copy",
+            e.to_string(),
+            "use `ouro-v2 up --test-copy --bundle <fresh-clone>`".into(),
+        )));
+    }
     let explicit_model =
         has(p, "synthetic") || has(p, "credential-stdin") || has(p, "credential-file");
     if has(p, "check") {
@@ -2363,7 +2407,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             outcome: Box::new(out),
         };
     }
-    let uses_synthetic = has(p, "synthetic")
+    let uses_synthetic = test_copy
+        || has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
     let minded = || {
@@ -2397,12 +2442,20 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             Err(silent) => return *silent,
         }
     };
-    if let Some((desc, _)) = running {
+    if let Some((desc, client)) = running {
+        if let Err(e) = copy_inventory::Start::observed(&daemon, &desc, &client, test_copy) {
+            return refused(Box::new(failure(
+                "up",
+                "inventory_error",
+                format!("could not confirm the running copy: {e}"),
+                "check `ouro-v2 status` and `~/.ouro-cli/copies`; use a separate fresh clone for tests".into(),
+            )));
+        }
         let minder = minded();
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
-                "Daemon for `{agent}` is already running at http://{}.{minder}",
+                "{kind} for `{agent}` is already running at http://{}.{minder}",
                 desc.addr
             ),
         );
@@ -2423,6 +2476,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             "url": desc.base_url(),
             "sense_socket": desc.sense_socket,
             "already_running": true,
+            "test_copy": test_copy,
         }));
         out.next = vec![
             next_step(
@@ -2436,7 +2490,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         ];
         return ExecResult::Outcome {
             text: format!(
-                "daemon {agent} already running at http://{}{}",
+                "{kind} {agent} already running at http://{}{}",
                 desc.addr,
                 after(minder.trim_end_matches('.'))
             ),
@@ -2456,6 +2510,33 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 )));
             }
         };
+        let mut inventory = match copy_inventory::Start::register(&daemon, test_copy) {
+            Ok(record) => record,
+            Err(e) => return refused(Box::new(failure("up", "inventory_error",
+                format!("could not register this copy: {e}"),
+                "check `~/.ouro-cli/copies` and the bundle's state folder; use a fresh clone for `--test-copy`".into()))),
+        };
+        let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
+        if test_copy {
+            let daemon = Arc::new(daemon);
+            let server = match ControlServer::start_test_copy(Arc::clone(&daemon), bind_addr) {
+                Ok(server) => server,
+                Err(e) => {
+                    return refused(Box::new(daemon_error_outcome(
+                        "up",
+                        &e,
+                        "agent-runnable",
+                        "check the test bundle's state folder and use a loopback `--addr`",
+                    )));
+                }
+            };
+            drop(starting);
+            while !server.is_stopped() {
+                std::thread::sleep(Duration::from_millis(50));
+                inventory.pulse(&daemon);
+            }
+            return stopped_up(&daemon, true);
+        }
         let daemon = if uses_synthetic {
             daemon
         } else {
@@ -2551,7 +2632,6 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
         // Before any turn runs, so a stop leaves none of their commands behind.
         ouro_daemon::watch_for_stop();
-        let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
         let server = match ControlServer::start(
             Arc::clone(&daemon),
             model,
@@ -2594,6 +2674,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
             ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
+            inventory.pulse(&daemon);
             let _ = daemon.flush_snapshots_if_due();
         }
         if let Some(mut srv) = sense_socket_server {
@@ -2606,12 +2687,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
-        let mut out = OutcomeBuilder::done("up", format!("Daemon for `{agent}` stopped cleanly."));
-        out.data = Some(json!({"agent": agent, "stopped": true}));
-        return ExecResult::Outcome {
-            text: format!("daemon {agent} stopped"),
-            outcome: Box::new(out),
-        };
+        return stopped_up(&daemon, false);
     }
 
     // Background mode: read optional stdin credential once (bounded + zeroized), validate
@@ -2661,7 +2737,10 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                     exit: EXIT_ERROR,
                     thing: "up".into(),
                     problem: format!("cannot locate ouro-v2 executable: {e}"),
-                    fix: Some(format!("run `{TOOL_NAME} up --foreground` directly")),
+                    fix: Some(format!(
+                        "run `{TOOL_NAME} {foreground} --bundle {}` directly",
+                        root.display()
+                    )),
                     actor: Some("agent-runnable".into()),
                     valid: None,
                     detail: None,
@@ -2716,7 +2795,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 thing: "up".into(),
                 problem: format!("failed to launch background daemon: {e}"),
                 fix: Some(format!(
-                    "run `{TOOL_NAME} up --foreground --bundle {}`",
+                    "run `{TOOL_NAME} {foreground} --bundle {}`",
                     root.display()
                 )),
                 actor: Some("agent-runnable".into()),
@@ -2736,11 +2815,19 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     }
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
-        if let Some((desc, _)) = live_client_for(&root) {
+        if let Some((desc, client)) = live_client_for(&root) {
+            if let Err(e) = copy_inventory::Start::observed(&daemon, &desc, &client, test_copy) {
+                return refused(Box::new(failure(
+                    "up",
+                    "inventory_error",
+                    format!("could not confirm the started copy: {e}"),
+                    "check `ouro-v2 status` and `~/.ouro-cli/copies`".into(),
+                )));
+            }
             let how = format!("{how}{}", minded());
             let mut out = OutcomeBuilder::done(
                 "up",
-                format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
+                format!("Started {kind} for `{agent}` at http://{}.{how}", desc.addr),
             );
             out.target = Some(AxRef {
                 kind: "daemon".into(),
@@ -2759,6 +2846,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 "url": desc.base_url(),
                 "sense_socket": desc.sense_socket,
                 "already_running": false,
+                "test_copy": test_copy,
                 "launch_agent": launch_agent,
             }));
             out.next = vec![
@@ -2773,7 +2861,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             ];
             return ExecResult::Outcome {
                 text: format!(
-                    "daemon {agent} up at http://{} (pid {}){}",
+                    "{kind} {agent} up at http://{} (pid {}){}",
                     desc.addr,
                     desc.pid,
                     after(&how)
@@ -2794,8 +2882,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 UP_ANSWERS.as_secs()
             ),
             fix: Some(format!(
-                "run `{TOOL_NAME} doctor --bundle {} --json` or `{TOOL_NAME} up --foreground` to inspect startup",
-                root.display()
+                "run `{TOOL_NAME} doctor --bundle {0} --json` or `{TOOL_NAME} {foreground} --bundle {0}` to inspect startup",
+                ouro_core::ouro_cli::shell_word(&root.to_string_lossy())
             )),
             actor: Some("agent-runnable".into()),
             valid: None,
@@ -2814,7 +2902,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
 }
 
 /// `up`'s flags that ask for a daemon other than the one a LaunchAgent runs.
-const UP_SETUP: [&str; 7] = [
+const UP_SETUP: [&str; 8] = [
+    "test-copy",
     "addr",
     "sense-socket",
     "lane",
@@ -2848,6 +2937,9 @@ fn build_background_up_args(
     }
     if has(p, "synthetic") {
         bg_args.push("--synthetic".into());
+    }
+    if has(p, "test-copy") {
+        bg_args.push("--test-copy".into());
     }
     if has(p, "allow-env") {
         bg_args.push("--allow-env".into());
@@ -3046,18 +3138,81 @@ fn after(sentence: &str) -> String {
     format!("{stop}{sentence}")
 }
 
-fn run_down(daemon: &Daemon) -> ExecResult {
+fn stop_error(command: &str, e: std::io::Error) -> ExecResult {
+    refused(Box::new(failure(command, "inventory_error",
+        format!("could not confirm the stop in the local copy inventory: {e}"),
+        "check `ouro-v2 status --bundle <path>` and `~/.ouro-cli/copies`, then retry `ouro-v2 down --bundle <path>`".into())))
+}
+
+fn stopped_up(daemon: &Daemon, test_copy: bool) -> ExecResult {
+    let agent = &daemon.bundle().agent.name;
+    let kind = if test_copy { "test copy" } else { "daemon" };
+    if let Err(e) = daemon.bundle().root().canonicalize().and_then(|root| {
+        copy_inventory::stopped(&root, Some(std::process::id()), daemon.clock().now_ms())
+    }) {
+        return stop_error("up", e);
+    }
+    let mut out = OutcomeBuilder::done("up", format!("{kind} for `{agent}` stopped cleanly."));
+    out.data = Some(json!({"agent": agent, "stopped": true, "test_copy": test_copy}));
+    ExecResult::Outcome {
+        text: format!("{kind} {agent} stopped"),
+        outcome: Box::new(out),
+    }
+}
+
+fn run_down(daemon: &Daemon, test_copy: bool) -> ExecResult {
     let root = daemon.bundle().root();
     let agent = &daemon.bundle().agent.name;
-    let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
+    let prior = read_descriptor(root);
+    let started = prior.as_ref().map(|d| d.pid);
+    let up = if test_copy { "up --test-copy" } else { "up" };
+    let confirm = |pid| {
+        root.canonicalize()
+            .and_then(|root| copy_inventory::stopped(&root, pid, daemon.clock().now_ms()))
+    };
+    let changed = || {
+        refused(Box::new(failure(
+            "down",
+            "stop_failed",
+            "can't confirm this daemon belongs to the intended bundle; it was not stopped".into(),
+            "run `ouro-v2 doctor` and check the path of the intended copy".into(),
+        )))
+    };
+    let answered = if let Some(desc) = prior.as_ref() {
+        match ControlClient::from_descriptor(desc)
+            .with_read_timeout(SOON)
+            .health()
+        {
+            Ok(health) if copy_inventory::belongs_to(root, desc, &health) => true,
+            Ok(_) => return changed(),
+            Err(_) if still_runs(desc) => {
+                return refused(Box::new(failure(
+                    "down",
+                    "still_running",
+                    format!(
+                        "the daemon for `{agent}` is still running (pid {}), but didn't confirm its bundle",
+                        desc.pid
+                    ),
+                    "check `ouro-v2 status` and retry `ouro-v2 down` when it answers".into(),
+                )));
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     // First, because launchd starts a daemon that only stops again within seconds.
-    let unloaded = launchd::stop(
-        &launchd::system,
-        &launchd::agents_dir(),
-        agent,
-        root,
-        Duration::from_secs(1),
-    );
+    let unloaded = if test_copy {
+        Ok(None)
+    } else {
+        launchd::stop(
+            &launchd::system,
+            &launchd::agents_dir(),
+            agent,
+            root,
+            Duration::from_secs(1),
+        )
+    };
     let launch_agent = match unloaded {
         Ok(label) => label,
         Err(problem) => {
@@ -3077,6 +3232,9 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         )
     });
     let Some(desc) = read_descriptor(root) else {
+        if let Err(e) = confirm(started) {
+            return stop_error("down", e);
+        }
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
@@ -3084,7 +3242,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         out.data =
             Some(json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent}));
         out.next = vec![next_step(
-            format!("{TOOL_NAME} up --bundle {} --json", root.display()),
+            format!(
+                "{TOOL_NAME} {up} --bundle {} --json",
+                ouro_core::ouro_cli::shell_word(&root.to_string_lossy())
+            ),
             "start the daemon",
         )];
         return ExecResult::Outcome {
@@ -3092,10 +3253,21 @@ fn run_down(daemon: &Daemon) -> ExecResult {
             outcome: Box::new(out),
         };
     };
-    let client = ControlClient::from_descriptor(&desc);
-    let shut_ok = client.shutdown().is_ok();
+    if !prior.as_ref().is_some_and(|d| {
+        d.pid == desc.pid
+            && d.started_at_ms == desc.started_at_ms
+            && d.addr == desc.addr
+            && d.token == desc.token
+    }) {
+        return changed();
+    }
+    let shut_ok = answered && ControlClient::from_descriptor(&desc).shutdown().is_ok();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while (shut_ok || !by_launchd) && Instant::now() < deadline && read_descriptor(root).is_some() {
+    while answered
+        && (shut_ok || !by_launchd)
+        && Instant::now() < deadline
+        && read_descriptor(root).is_some()
+    {
         std::thread::sleep(Duration::from_millis(25));
     }
     // Without its record, nothing could find a daemon that still runs.
@@ -3109,9 +3281,14 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         return refused(Box::new(failure("down", "still_running", problem, fix)));
     }
     remove_descriptor(root, desc.pid);
+    if let Err(e) = confirm(Some(desc.pid)) {
+        return stop_error("down", e);
+    }
     let mut out = OutcomeBuilder::done(
         "down",
-        if shut_ok || by_launchd {
+        if test_copy && shut_ok {
+            format!("Stopped test copy for `{agent}` (pid {}).", desc.pid)
+        } else if shut_ok || by_launchd {
             format!(
                 "Stopped daemon for `{agent}` (pid {}) and flushed snapshots.{stays}",
                 desc.pid
@@ -3140,7 +3317,10 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         "launch_agent": launch_agent,
     }));
     out.next = vec![next_step(
-        format!("{TOOL_NAME} up --bundle {} --json", root.display()),
+        format!(
+            "{TOOL_NAME} {up} --bundle {} --json",
+            ouro_core::ouro_cli::shell_word(&root.to_string_lossy())
+        ),
         "start the daemon again",
     )];
     ExecResult::Outcome {
@@ -4569,6 +4749,26 @@ fn execute(
     if p.command == "mind" {
         return Ok(minder::command(&bundle_dir, flag(p, "wait")));
     }
+    if p.command == "down" && has(p, "bundle") && matches!(bundle_dir.try_exists(), Ok(false)) {
+        match copy_inventory::stopped(
+            &bundle_dir,
+            None,
+            ouro_core::Clock::now_ms(&ouro_core::SystemClock),
+        ) {
+            Ok(true) => {
+                let text = format!(
+                    "Confirmed the removed copy at {} is stopped.",
+                    bundle_dir.display()
+                );
+                return Ok(ExecResult::Outcome {
+                    outcome: Box::new(OutcomeBuilder::done("down", &text)),
+                    text,
+                });
+            }
+            Err(e) => return Ok(stop_error("down", e)),
+            Ok(false) => {}
+        }
+    }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {
@@ -4604,10 +4804,46 @@ fn execute_for_bundle(
     let lane = parse_lane(p);
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
+    let marked = match copy_inventory::is_test(daemon.bundle().root()) {
+        Ok(marked) => marked,
+        Err(e) => {
+            return Ok(refused(Box::new(failure(
+                &p.command,
+                "inventory_error",
+                format!("cannot check whether this is a test copy: {e}"),
+                "check access to the bundle's state folder".into(),
+            ))));
+        }
+    };
+    let test_copy = marked || has(p, "test-copy");
+    if marked
+        && !matches!(p.command.as_str(), "status" | "down" | "bundle inspect")
+        && !(p.command == "up" && has(p, "test-copy"))
+        && !(p.command == "doctor" && !has(p, "probe") && !has(p, "sense") && !has(p, "fix"))
+    {
+        return Ok(refused(Box::new(failure(&p.command, "test_copy",
+            "this is a test copy; no work or delivery is allowed".into(),
+            "use `ouro-v2 doctor --bundle <path>`, `ouro-v2 down --bundle <path>` or restart with `ouro-v2 up --test-copy --bundle <path>`".into()))));
+    }
+    if test_copy && p.command == "up" && !marked {
+        let root = daemon.bundle().root();
+        if !matches!(
+            launchd::runs_daemon(&launchd::system, &launchd::agents_dir(), &agent, root),
+            Ok(false)
+        ) {
+            return Ok(refused(Box::new(failure(
+                "up",
+                "test_copy",
+                "can't confirm that launchd leaves this bundle alone".into(),
+                "use `ouro-v2 up --test-copy --bundle <fresh-clone>`".into(),
+            ))));
+        }
+    }
     if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
         return Ok(starting_status(agent));
     }
-    let offline = has(p, "synthetic")
+    let offline = test_copy
+        || has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     let daemon = if offline || (p.command == "up" && has(p, "foreground") && !has(p, "check")) {
         daemon
@@ -4680,11 +4916,31 @@ fn execute_for_bundle(
                             }
                         }
                     }
+                    if test_copy
+                        && (silent.is_some()
+                            || (live.is_some() && (!daemon_running || data["test_copy"] != true)))
+                    {
+                        return Ok(refused(Box::new(failure(
+                            "status", "test_copy_unconfirmed",
+                            "marked test, but the daemon hasn't confirmed isolation. It may deliver messages".into(),
+                            "check `ouro-v2 doctor` and stop the intended copy with `ouro-v2 down`".into(),
+                        ))));
+                    }
+                    if test_copy {
+                        data["test_copy"] = json!(true);
+                        data["ready"] = json!(false);
+                    }
                     let ready = data["ready"] == json!(true);
                     let headline = format!(
                         "agent {}: {}{}",
                         data["agent"].as_str().unwrap_or(&agent),
-                        if ready { "ready" } else { "not ready" },
+                        if test_copy {
+                            "test copy, no delivery"
+                        } else if ready {
+                            "ready"
+                        } else {
+                            "not ready"
+                        },
                         match (&live, &silent) {
                             (Some((desc, _)), _) => format!(" (daemon up at {})", desc.addr),
                             (None, Some((pid, _))) =>
@@ -4793,7 +5049,7 @@ fn execute_for_bundle(
             }
         }
         "up" => run_up(p, daemon, lane, stdin),
-        "down" => run_down(&daemon),
+        "down" => run_down(&daemon, test_copy),
         "restart" => restart_cli::run(p, &daemon),
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
@@ -4806,7 +5062,11 @@ fn execute_for_bundle(
             if let Some(sense) = flag(p, "sense").filter(|_| !has(p, "probe")) {
                 doctor_report::probe_sense(&mut data, daemon.bundle().root(), sense);
             }
-            let repairs = doctor_fix::extend_doctor(&daemon, &mut data);
+            let repairs = if test_copy {
+                0
+            } else {
+                doctor_fix::extend_doctor(&daemon, &mut data)
+            };
             let lines = doctor_report::lines(&data);
             let red = lines.iter().filter(|l| !l.ok).count();
             data["ok"] = json!(red == 0);
@@ -6955,6 +7215,14 @@ mod tests {
         let bg_no_fwd =
             build_background_up_args(&parsed, Path::new("/tmp/a.ouro"), LaneName::Inner, false);
         assert!(!bg_no_fwd.contains(&"--credential-stdin".to_string()));
+
+        let test = ["up", "--bundle", "/tmp/a.ouro", "--test-copy"].map(String::from);
+        let Ok(test) = parse(&test) else {
+            panic!("expected valid test copy args");
+        };
+        let bg =
+            build_background_up_args(&test, Path::new("/tmp/a.ouro"), LaneName::Outward, false);
+        assert!(bg.contains(&"--test-copy".to_string()));
     }
 
     #[test]

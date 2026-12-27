@@ -1,0 +1,1 @@
+`ouro-v2 doctor` now shows copies started on this machine even before their first shared note, distinguishes silence from a confirmed stop, and names the bundle to stop. It shows how long sync has failed without stopping real replies. `ouro-v2 up --test-copy --bundle <fresh-clone>` starts an isolated copy that cannot deliver messages.

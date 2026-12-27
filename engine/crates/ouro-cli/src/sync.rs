@@ -887,6 +887,14 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
+fn safe_problem(why: &str) -> String {
+    // Git can echo the full remote URL, including user information, in its error.
+    if why.contains("://") && why.contains('@') {
+        return "git could not sync the bundle; check the remote address and sign-in".into();
+    }
+    ouro_core::redact::SecretRedactor::new().redact(why)
+}
+
 /// Runs one try and records it. Returns whether it worked.
 fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
     let before = last(root);
@@ -895,20 +903,29 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
     }
+    record(root, before, done, SystemClock.now_ms())
+}
+
+fn record(root: &Path, before: Value, done: Result<Value, String>, at_ms: u64) -> bool {
     let ok = done.is_ok();
     let mut now = match done {
         Ok(now) => now,
         Err(why) => {
+            let why = safe_problem(&why);
             if before["problem"] != json!(why) {
                 eprintln!("bundle sync: {why}");
             }
-            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why})
+            let since = before["failed_since_ms"]
+                .as_u64()
+                .or_else(|| before["problem"].as_str().and(before["at_ms"].as_u64()))
+                .unwrap_or(at_ms);
+            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "failed_since_ms": since})
         }
     };
     if now["pushed"].is_null() {
         now["pushed"] = before["pushed"].clone();
     }
-    now["at_ms"] = json!(SystemClock.now_ms());
+    now["at_ms"] = json!(at_ms);
     let pending = record_path(root).with_extension("json.new");
     if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
         .and_then(|()| fs::rename(&pending, record_path(root)))
@@ -938,10 +955,12 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     let mut last = last(root);
     let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
     if age.is_none_or(|age| age > STALE_MS) {
-        last = json!({"pushed": last["pushed"], "problem": match age {
+        last = json!({"pushed": last["pushed"], "failed_since_ms": last["failed_since_ms"], "problem": match age {
             None => "it has not run yet: the daemon syncs when it starts and every 15 minutes".to_string(),
             Some(age) => format!("it last ran {} h ago", age / 3_600_000),
         }, "stopped": true});
+    } else if let Some(why) = last["problem"].as_str() {
+        last["problem"] = json!(safe_problem(why));
     }
     last["kept"] = json!(fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some()));
     Some(last)
@@ -960,6 +979,15 @@ fn size(bytes: &Value) -> String {
 /// left out is said, with a fix, but is not a failure.
 pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     if let Some(why) = report["problem"].as_str() {
+        let since = report["failed_since_ms"]
+            .as_u64()
+            .map(|at| {
+                format!(
+                    " since {}; changes on other machines may be missing",
+                    ouro_arc::format_iso8601_utc(at)
+                )
+            })
+            .unwrap_or_default();
         let fix = if report["stopped"] == json!(true) {
             "check the daemon is up and on this build (`ouro-v2 status`)"
         } else {
@@ -967,7 +995,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         };
         return (
             false,
-            format!("the bundle is not reaching its git remote: {why}"),
+            format!("the bundle is not reaching its git remote{since}: {why}"),
             Some(fix.into()),
         );
     }
@@ -1090,6 +1118,60 @@ mod tests {
             assert_eq!(self.sh("git -C remote.git show main:b.md"), "remote");
             assert_eq!(self.sh("git -C twin.ouro status --porcelain"), "");
         }
+    }
+
+    #[test]
+    fn an_unfinished_merge_keeps_its_first_failure_until_sync_succeeds() {
+        let w = World {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let root = w.bundle();
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::write(root.join("agent.json"), r#"{"sync":{"enabled":true}}"#).unwrap();
+        w.sh("git init -q -b main twin.ouro && cd twin.ouro && touch .git/MERGE_HEAD");
+        assert!(!w.sync());
+        let first = last(&root);
+        let at = first["at_ms"].as_u64().unwrap();
+        let days_later = at + 5 * 86_400_000;
+        let again = cycle(&root, &settings(&root).unwrap(), &AtomicBool::new(false), 0);
+        assert!(!record(&root, first, again, days_later));
+        for now in [days_later, days_later + STALE_MS + 1] {
+            let report = report(&root, now).unwrap();
+            assert_eq!(report["failed_since_ms"], at);
+            let (_, said, _) = says(&report);
+            assert!(said.contains(&ouro_arc::format_iso8601_utc(at)), "{said}");
+            if now == days_later {
+                assert!(said.contains("MERGE_HEAD"), "{said}");
+            }
+        }
+        assert!(record(
+            &root,
+            last(&root),
+            Ok(json!({"pushed": null})),
+            days_later + 1
+        ));
+        assert!(last(&root).get("failed_since_ms").is_none());
+    }
+
+    #[test]
+    fn doctor_does_not_repeat_a_remote_login_from_a_sync_failure() {
+        let w = World {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let root = w.bundle();
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::write(root.join("agent.json"), r#"{"sync":{"enabled":true}}"#).unwrap();
+        let why = "git: could not reach https://fixture-user@example.invalid/";
+        let old = json!({"problem": why, "at_ms": 1});
+        fs::write(record_path(&root), old.to_string()).unwrap();
+        assert!(
+            !report(&root, 2)
+                .unwrap()
+                .to_string()
+                .contains("fixture-user")
+        );
+        assert!(!record(&root, old, Err(why.into()), 3));
+        assert!(!last(&root).to_string().contains("fixture-user"));
     }
 
     // Another writer can commit even while checkout holds the bundle's index.
