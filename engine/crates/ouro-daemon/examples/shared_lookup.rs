@@ -41,6 +41,7 @@ impl Case {
 struct Trace {
     said: String,
     before: Option<String>,
+    wrong_context: bool,
     unexpected_trust: Option<Trust>,
 }
 
@@ -83,6 +84,7 @@ impl ToolExecutor for List {
 
 struct Observed<'a> {
     model: &'a dyn ModelExecutor,
+    case: Case,
     trace: Arc<Mutex<Trace>>,
 }
 
@@ -99,6 +101,15 @@ impl ModelExecutor for Observed<'_> {
             return Err(ModelError::Unavailable(
                 "expected one shared_login descriptor".into(),
             ));
+        }
+        let expected = format!("trust: {:?} (", self.case.trust());
+        let context = req
+            .messages
+            .iter()
+            .rev()
+            .find_map(ouro_mind::prompt::turn_context_of);
+        if !context.is_some_and(|text| text.lines().any(|line| line.starts_with(&expected))) {
+            self.trace.lock().unwrap().wrong_context = true;
         }
         if self.trace.lock().unwrap().before.is_none() {
             let input = serde_json::to_string(&req).unwrap();
@@ -157,6 +168,7 @@ fn play(
     request.trust = trust;
     let observed = Observed {
         model,
+        case,
         trace: trace.clone(),
     };
     let report = daemon
@@ -173,6 +185,9 @@ fn play(
             case.trust()
         )
         .into());
+    }
+    if trace.wrong_context {
+        return Err("model did not receive the expected trust".into());
     }
     if report.status != "completed" {
         return Err(format!("turn ended {}", report.status).into());
@@ -429,5 +444,22 @@ mod tests {
             &script,
         );
         assert!(result.is_err_and(|e| e.to_string().contains("tool received Family")));
+    }
+
+    #[test]
+    fn wrong_trust_also_invalidates_a_reply_without_a_call() {
+        let script = Script {
+            opening: "I can't check.",
+            call: None,
+            started: AtomicBool::new(false),
+        };
+        let result = play(
+            Case::Friend,
+            Trust::Family,
+            "synthetic",
+            "stand-in",
+            &script,
+        );
+        assert!(result.is_err_and(|e| e.to_string() == "model did not receive the expected trust"));
     }
 }
