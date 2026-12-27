@@ -13,7 +13,23 @@ ouro=$bin/ouro-v2
 b=$HOME/AgentBundles/trial.ouro; mkdir -p "$b/psyche"
 echo '{"name":"trial","humanFacing":{"provider":"anthropic","model":"m1"},"agentFacing":{"provider":"anthropic","model":"m1"},"senses":{"cli":{"enabled":true}}}' > "$b/agent.json"
 echo "I keep promises." > "$b/psyche/SOUL.md"
-"$ouro" migrate-arc --bundle "$b"; say "up:"; "$ouro" up --bundle "$b"
+"$ouro" migrate-arc --bundle "$b"
+if [ "${2-plain}" = service ]; then
+  if [ "$(uname)" = Linux ]; then
+    mkdir -p ~/.config/systemd/user
+    printf '[Service]\nExecStart=%s up --foreground --bundle %s --lane outward\nRestart=always\n[Install]\nWantedBy=default.target\n' "$ouro" "$b" > ~/.config/systemd/user/trial-agent.service
+    systemctl --user daemon-reload; systemctl --user enable --now trial-agent.service
+  else
+    p=~/Library/LaunchAgents/bot.ouro.v2.trial.plist; mkdir -p ~/Library/LaunchAgents
+    cat > "$p" <<P
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>Label</key><string>bot.ouro.v2.trial</string><key>ProgramArguments</key><array><string>$ouro</string><string>up</string><string>--foreground</string><string>--bundle</string><string>$b</string></array><key>KeepAlive</key><true/><key>RunAtLoad</key><true/></dict></plist>
+P
+    launchctl bootstrap "gui/$(id -u)" "$p"
+  fi
+  sleep 20
+fi
+say "up:"; "$ouro" up --bundle "$b"
 d=$(find "$b" -name daemon.json | head -1); say "descriptor $d"
 field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$d" "$1" 2>/dev/null; }
 answers() { curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(field token)" "http://$(field addr)/v1/health"; }
@@ -37,6 +53,9 @@ for _ in $(seq 1 30); do
 done
 say "over the next 150 s: $up looks found daemon $back answering, $down did not"
 [ -n "$back" ] && [ $down = 0 ] && echo "VERDICT: brought back, and it stayed" || echo "VERDICT: NOT brought back for good"
+echo "--- who runs it now"; ps -o pid=,ppid=,command= -p "$back"
+[ "$(uname)" = Linux ] && cat "/proc/$back/cgroup"
+cat "$b/state/minder.json"; echo
 echo "--- the job's own words"
 cat "$b/state/minder.log" 2>/dev/null
 [ "$(uname)" = Linux ] && journalctl --user -u ouro-v2-minder-trial.service --no-pager | tail -40

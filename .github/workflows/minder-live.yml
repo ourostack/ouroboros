@@ -12,9 +12,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, which: before, ref: cc368cc712ba9b951e9735f6442d2b309bb770e8}
-          - {os: ubuntu-latest, which: after, ref: ""}
-          - {os: macos-latest, which: after, ref: ""}
+          - {os: ubuntu-latest, which: plain}
+          - {os: ubuntu-latest, which: service}
+          - {os: macos-latest, which: plain}
+          - {os: macos-latest, which: service}
     name: ${{ matrix.which }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     env:
@@ -23,14 +24,14 @@ jobs:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
         with:
-          ref: ${{ matrix.ref || github.sha }}
+          ref: ${{ github.sha }}
           path: src
       - run: rustup show active-toolchain || rustup toolchain install
         working-directory: src/engine
       - run: cargo build -p ouro-cli
         working-directory: src/engine
       - name: Trial
-        run: bash probe/trial.sh "$PWD/src/engine/target/debug" 2>&1 | tee trial.log
+        run: bash probe/trial.sh "$PWD/src/engine/target/debug" ${{ matrix.which }} 2>&1 | tee trial.log
       - if: always()
         run: |
           { echo "### ${{ matrix.which }} / ${{ matrix.os }}"; echo '```'; cat trial.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
