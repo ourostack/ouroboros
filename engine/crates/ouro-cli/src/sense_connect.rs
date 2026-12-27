@@ -1289,11 +1289,15 @@ impl Connect<'_> {
         )
     }
 
-    fn failed(&self, (problem, fix): Stop) -> ExecResult {
+    fn refusal(&self, (problem, fix): Stop) -> OutcomeBuilder {
         let mut out = failure("senses", "sense_connect_failed", problem, fix);
         out.postcondition.how =
             "asked launchd, the daemon and what the channel answers with".into();
-        reply(out, String::new())
+        out
+    }
+
+    fn failed(&self, stop: Stop) -> ExecResult {
+        reply(self.refusal(stop), String::new())
     }
 
     fn outcome(&self, state: OutcomeState, data: Value, text: String) -> ExecResult {

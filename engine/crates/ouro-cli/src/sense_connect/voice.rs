@@ -394,22 +394,28 @@ impl Connect<'_> {
         };
         note(&halfway, again.clone()).map_err(unchanged)?;
         for (item, value) in [(TWILIO_ACCOUNT, &token), (OPENAI_ACCOUNT, &key)] {
-            self.save(&service, item, value).map_err(|e| {
+            if let Err(e) = self.save(&service, item, value) {
                 let error = CredentialError::Backend {
                     backend: self.keychain.backend_name(),
                     detail: e.clone(),
                 };
                 if let Some((why, fix)) = error.macos_save_repair() {
-                    return (
+                    let mut out = self.refusal((
                         format!("couldn't confirm both the Twilio token and OpenAI key were saved: {why}"),
                         fix.into(),
-                    );
+                    ));
+                    if let Some(error) = out.error.as_mut() {
+                        error.actor = Some("human-required".into());
+                    }
+                    return Ok(reply(out, String::new()));
                 }
-                (
-                    format!("the login keychain can't be used, so the Twilio token and OpenAI key are not both saved: {e}"),
+                return Err((
+                    format!(
+                        "the login keychain can't be used, so the Twilio token and OpenAI key are not both saved: {e}"
+                    ),
                     format!("unlock the login keychain, then {}", self.give_again()),
-                )
-            })?;
+                ));
+            }
         }
         let half = |problem: String| {
             (
@@ -629,29 +635,37 @@ impl Connect<'_> {
             }
             .flags();
             let retry = format!("{}{flags}", self.command());
+            let keys = if anew {
+                " --api-key-file /dev/stdin"
+            } else {
+                ""
+            };
             // Never put a number that rings elsewhere into a command someone may paste.
-            if asked.is_some()
-                && let Some(free) = only(&|n| n.rings().is_none())
-            {
-                let number = shell_word(all[free].name());
-                let retry = format!("{retry} --number {number}");
-                let fix = if anew {
-                    format!(
-                        "to use the free number, pipe the Twilio auth token and OpenAI key, one per line, into `{retry} --api-key-file /dev/stdin`"
-                    )
-                } else {
-                    format!("to use the free number, run `{retry}`")
-                };
-                return Err((problem, fix));
-            }
-            let keys = if anew { " --api-key-file <path>" } else { "" };
-            return Err((
-                problem,
+            let choices: Vec<_> = all
+                .iter()
+                .filter(|n| n.rings().is_none())
+                .map(|n| format!("`{retry} --number {}{keys}`", shell_word(n.name())))
+                .collect();
+            let fix = if choices.is_empty() {
                 format!(
-                    "run `{retry}{keys} --number <one of them>`; a number that rings somewhere else then rings `{}` instead",
+                    "no number is free. To move one to `{}`, run your command again with just that number after --number. It will stop ringing its current destination",
                     self.agent
-                ),
-            ));
+                )
+            } else {
+                let how = if anew {
+                    "pipe the Twilio auth token and OpenAI key, one per line, into"
+                } else {
+                    "run"
+                };
+                match choices.as_slice() {
+                    [one] => format!("to use the free number, {how} {one}"),
+                    _ => format!(
+                        "choose a free number and {how} just one command: {}",
+                        choices.join(" or ")
+                    ),
+                }
+            };
+            return Err((problem, fix));
         };
         let mut numbers = vec![all.swap_remove(pick)];
         // Naming one leaves alone those a run that stopped halfway had only picked.
