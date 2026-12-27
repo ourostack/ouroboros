@@ -43,14 +43,20 @@ pub(super) fn probe(data: &mut Value) {
 }
 
 fn setting_absent(code: Option<i32>, stderr: &[u8]) -> bool {
-    code == Some(1) && stderr.trim_ascii().ends_with(
-        b"The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUser) does not exist",
-    )
+    // macOS 27 changed the words. Any other failure leaves the setting unread.
+    let said = String::from_utf8_lossy(stderr);
+    code == Some(1)
+        && [
+            "The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUser) does not exist",
+            "Could not find key 'autoLoginUser' in domain 'com.apple.loginwindow'.",
+        ]
+        .iter()
+        .any(|absent| said.trim().ends_with(absent))
 }
 
 enum Outcome {
     Retained,
-    Replaced,
+    Replaced { at: Timestamp },
 }
 
 fn check(
@@ -113,8 +119,10 @@ fn check(
     match evidence() {
         Some(Outcome::Retained) => data["login_keychain"] = json!("retained"),
         None => data["login_keychain"] = json!("unknown"),
-        Some(Outcome::Replaced) => {
+        Some(Outcome::Replaced { at }) => {
             data["ok"] = json!(false);
+            // Which restart it was, so another replacement is news of its own.
+            data["login_keychain_replaced_at"] = json!(at.as_second());
             crate::doctor_fix::add_findings(
                 data,
                 &[Diagnostic::new(
@@ -153,7 +161,7 @@ impl LoginEvent {
         let opened = flag(message, "returnUnlockSuccess")?;
         let reset = flag(message, "_keychainPasswordReset")?;
         if flag(message, "_keychainMovedAside")? {
-            return Some(Outcome::Replaced);
+            return Some(Outcome::Replaced { at });
         }
         (opened && !reset).then_some(Outcome::Retained)
     }
@@ -249,7 +257,7 @@ mod tests {
             (
                 json!([record(OPENED)]),
                 "all green",
-                "  custody  green  macOS auto-login opened and kept the original login keychain at the last restart",
+                "  custody  green  the login at the last restart opened and kept the original login keychain",
             ),
             (
                 json!([record(REPLACED)]),
@@ -320,6 +328,10 @@ mod tests {
     #[test]
     fn login_skips_unconfigured_accounts_and_never_reads_an_unbounded_window() {
         assert!(setting_absent(Some(1), b"defaults[100:2] The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUser) does not exist\n"));
+        assert!(setting_absent(
+            Some(1),
+            b"Error: Could not find key 'autoLoginUser' in domain 'com.apple.loginwindow'.\n"
+        ));
         assert!(!setting_absent(Some(1), b"read refused"));
         for (auto, user, boot, uuid) in [
             (None, None, None, None),
@@ -412,6 +424,12 @@ mod tests {
             ),
         ]);
         assert_eq!(news(&replaced, &told).1, ["one custody: another finding"]);
+        let mut again = record(REPLACED);
+        again["timestamp"] = json!("2024-12-31 16:00:43.000000-0800");
+        let next = result(Some(json!([again])));
+        let (fresh, cleared) = news(&next, &told);
+        assert_eq!(fresh.len(), 1, "another restart's replacement is news");
+        assert_eq!(cleared, ["one custody: another finding"]);
         let unknown = result(None);
         assert!(
             unknown[0]
