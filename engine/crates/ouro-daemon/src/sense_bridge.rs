@@ -359,6 +359,18 @@ impl TurnRunner for DaemonTurnRunner {
             .any(|d| d.is_to(&to.sense, &to.conversation_id)))
     }
 
+    fn refusal_settled(&self, session: &str) {
+        let session = self.daemon.canonical_session(session);
+        let lock = self.daemon.session_lock(&session);
+        let _guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            // Another turn already owns the next drain.
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        self.daemon.drain_outbound_records(&session);
+    }
+
     fn run(&self, req: &SenseTurnRequest, on_delta: &mut dyn FnMut(&str)) -> TurnReply {
         self.run_inbound(req, &format!("sense:{}", random_hex(&OsRng, 12)), on_delta)
     }
