@@ -1,4 +1,5 @@
-//! `ouro-v2 mcp`: the agent's MCP servers, Desk's among them, from a shell.
+//! `ouro-v2 mcp list`, `mcp call` and `mcp updates`: the agent's MCP servers, Desk's among
+//! them, from a shell.
 //!
 //! List and call start servers of their own and stop them before they end. A running daemon keeps
 //! the ones its turns use, which may hold state in the middle of a turn, and the notes it leaves

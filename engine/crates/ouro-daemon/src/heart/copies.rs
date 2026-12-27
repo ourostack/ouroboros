@@ -1312,6 +1312,16 @@ impl Copies {
         !state.unsure(now) && now.saturating_sub(state.read_ms) < SILENT
     }
 
+    /// Whether no live copy stands before this one in the order for `what`, as far as it knows.
+    /// The one before may be unable to do it, so a caller waits for it once and not for ever.
+    pub fn is_first(&self, what: &str) -> bool {
+        let now = self.clock.now_ms();
+        let own = place_in_line(&self.place.machine, what);
+        let state = lock(&self.state);
+        let mut up = state.peers.values().filter(|p| p.alive(now));
+        !state.unsure(now) && up.all(|p| own < place_in_line(&p.note.machine, what))
+    }
+
     /// Has the note go out now.
     fn kick(&self) {
         *lock(&self.kicked.0) = true;

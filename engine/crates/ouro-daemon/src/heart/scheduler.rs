@@ -692,9 +692,12 @@ impl BackgroundScheduler {
         {
             let daemon = Arc::clone(&self.daemon);
             std::thread::spawn(move || {
+                let first = daemon
+                    .copies()
+                    .is_none_or(|copies| copies.is_first("mcp-updates"));
                 daemon
                     .mcp_tools()
-                    .check_updates(hourly, || daemon.active_turns(None).is_empty());
+                    .check_updates(hourly, first, || daemon.active_turns(None).is_empty());
             });
         }
         if !hourly {

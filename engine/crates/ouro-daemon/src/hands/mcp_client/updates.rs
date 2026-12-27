@@ -58,7 +58,7 @@ fn needs_newer_ouro(next: &Version, needs: Option<&str>, ouro: &str) -> Option<S
         .ok()
         .zip(here)
         .is_some_and(|(needs, here)| needs.matches(&here));
-    (!met).then(|| format!("{next} needs ouro-v2 {needs} and this is {ouro}; updates held"))
+    (!met).then(|| format!("{next} needs ouro-v2 {needs} and this is {ouro}, so update Ouro first"))
 }
 
 /// Records the owner's choice for just this entry. Neither the server nor npm runs here.
@@ -93,6 +93,11 @@ pub(super) struct Package {
     launch: Version,
     pending: bool,
     published: Option<Version>,
+    /// The Ouro that release asks for, if it names one.
+    needs: Option<String>,
+    /// The check before the last one already found this release, so another machine that was to
+    /// take it first has had its hour.
+    overdue: bool,
     check_error: Option<String>,
     rollback: Option<(Version, String)>,
 }
@@ -110,8 +115,13 @@ impl Package {
             }
             _ => None,
         };
-        let behind = running
-            .as_ref()
+        // A server that isn't up is as far behind as what it would launch.
+        let now = if status == Status::Connected {
+            running.as_ref()
+        } else {
+            Some(&self.launch)
+        };
+        let behind = now
             .zip(self.published.as_ref())
             .map(|(now, new)| new.cmp_precedence(now).is_gt());
         let choice = config.map(|root| mode(root, &slot.entry.name));
@@ -157,6 +167,8 @@ pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
                 launch,
                 pending: false,
                 published: None,
+                needs: None,
+                overdue: false,
                 check_error: None,
                 rollback: None,
             });
@@ -194,7 +206,8 @@ fn published(registry: &str) -> Result<Release, String> {
 
 struct Candidate {
     entry: McpServerEntry,
-    previous: Weak<Client>,
+    /// The connection this replaces; none for a server that is down.
+    previous: Option<Weak<Client>>,
     version: Version,
     spec: String,
     config: String,
@@ -205,11 +218,16 @@ impl ServerSlot {
         &mut self,
         latest: Option<&Result<Release, String>>,
         config: Result<(String, Value), String>,
+        first: bool,
     ) -> Option<Candidate> {
         let package = self.package.as_mut()?;
         package.pending = false;
         if let Some(result) = latest {
-            package.published = result.as_ref().ok().map(|r| r.version.clone());
+            let release = result.as_ref().ok();
+            let version = release.map(|r| r.version.clone());
+            package.overdue = version.is_some() && version == package.published;
+            package.published = version;
+            package.needs = release.and_then(|r| r.needs.clone());
             package.check_error = result.as_ref().err().cloned();
         }
         let Ok((text, config)) = config else {
@@ -220,45 +238,65 @@ impl ServerSlot {
             package.rollback = None;
             return None;
         }
-        let next = package.published.as_ref()?;
+        let newest = package.published.as_ref()?;
         if package
             .rollback
             .as_ref()
-            .is_some_and(|(bad, _)| bad != next)
+            .is_some_and(|(bad, _)| bad != newest)
         {
             package.rollback = None;
         }
-        if !next.cmp_precedence(&package.launch).is_gt() {
-            return None;
-        }
-        if let Some(Ok(release)) = latest
+        let ahead = newest.cmp_precedence(&package.launch);
+        // Also said of a release that already runs: another machine's newer Ouro may have saved it.
+        if ahead.is_ge()
             && let Some(why) =
-                needs_newer_ouro(next, release.needs.as_deref(), ouro_core::build::VERSION)
+                needs_newer_ouro(newest, package.needs.as_deref(), ouro_core::build::VERSION)
         {
             package.check_error = Some(why);
             return None;
         }
-        // Another machine that shares this bundle may have saved a version first. Follow it here
-        // too, unless the file names a newer one than the registry does.
-        if !parse_entries(&config).0.iter().any(|theirs| {
-            same_launch(&self.entry, theirs)
-                && version(theirs).is_some_and(|v| v.cmp_precedence(next).is_le())
-        }) {
+        if !ahead.is_gt() {
+            return None;
+        }
+        // Another machine that shares this bundle may have saved a version first, but never one
+        // that the registry doesn't have.
+        let entries = parse_entries(&config).0;
+        let ours = entries.iter().find(|e| same_launch(&self.entry, e));
+        let Some(saved) = ours
+            .and_then(version)
+            .filter(|v| v.cmp_precedence(newest).is_le())
+        else {
             package.check_error = Some("server settings changed; run `ouro-v2 restart`".into());
             return None;
-        }
+        };
         package.pending = true;
-        let ServerState::Connected { client, .. } = &self.state else {
+        // Two machines that each save their own choice leave the bundle's sync a conflict, so
+        // one takes a new release and the others follow the file, or take it an hour later.
+        let next = if first || package.overdue {
+            newest.clone()
+        } else if saved.cmp_precedence(&package.launch).is_gt() {
+            saved
+        } else {
+            package.check_error = Some(format!(
+                "another of the agent's machines takes {newest} first; this one follows within about an hour"
+            ));
             return None;
         };
-        if client.gone().is_some() {
-            return None;
-        }
-        if running(client, &package.launch).as_ref() != Some(&package.launch) {
-            package.pending = false;
-            package.check_error = Some("cannot verify the launch version; updates held".into());
-            return None;
-        }
+        package.check_error = None;
+        let previous = match &self.state {
+            ServerState::Connected { client, .. } if client.gone().is_none() => {
+                if running(client, &package.launch).as_ref() != Some(&package.launch) {
+                    package.pending = false;
+                    package.check_error =
+                        Some("cannot verify the launch version; updates held".into());
+                    return None;
+                }
+                Some(Arc::downgrade(client))
+            }
+            // The new release may be the one that starts.
+            ServerState::Down if self.previous_start.strong_count() == 0 => None,
+            _ => return None,
+        };
         let mut entry = self.entry.clone();
         let McpEntryTransport::Stdio { args, .. } = &mut entry.transport else {
             return None;
@@ -267,8 +305,8 @@ impl ServerSlot {
         args[1].clone_from(&spec);
         Some(Candidate {
             entry,
-            previous: Arc::downgrade(client),
-            version: next.clone(),
+            previous,
+            version: next,
             spec,
             config: text,
         })
@@ -285,21 +323,32 @@ impl McpClientTools {
         !inner.closed
             && inner.slots.iter().any(|slot| {
                 slot.package.as_ref().is_some_and(|p| {
-                    hourly || (p.pending && matches!(slot.state, ServerState::Connected { .. }))
+                    hourly
+                        || (p.pending
+                            && matches!(
+                                slot.state,
+                                ServerState::Connected { .. } | ServerState::Down
+                            ))
                 })
             })
     }
 
-    pub(crate) fn check_updates(&self, hourly: bool, idle: impl Fn() -> bool) {
-        self.check_registry(hourly.then_some(REGISTRY), idle);
+    /// `first` is whether this machine is the one to take a new release before the agent's others.
+    pub(crate) fn check_updates(&self, hourly: bool, first: bool, idle: impl Fn() -> bool) {
+        self.check_registry(hourly.then_some(REGISTRY), first, idle);
     }
 
     /// Exercise the production check against a synthetic registry in CLI tests.
     #[cfg(feature = "stand-in")]
-    pub fn check_updates_on_loopback(&self, port: Option<u16>, idle: impl Fn() -> bool) {
+    pub fn check_updates_on_loopback(
+        &self,
+        port: Option<u16>,
+        first: bool,
+        idle: impl Fn() -> bool,
+    ) {
         if self.update_due(port.is_some()) {
             let url = port.map(|port| format!("http://127.0.0.1:{port}"));
-            self.check_registry(url.as_deref(), idle);
+            self.check_registry(url.as_deref(), first, idle);
         }
     }
 
@@ -321,7 +370,7 @@ impl McpClientTools {
         Ok(conn)
     }
 
-    fn check_registry(&self, url: Option<&str>, idle: impl Fn() -> bool) {
+    fn check_registry(&self, url: Option<&str>, first: bool, idle: impl Fn() -> bool) {
         let Ok(_checking) = self.update_lock.try_lock() else {
             return;
         };
@@ -339,13 +388,17 @@ impl McpClientTools {
             })
             .collect();
         for idx in indices {
+            // A call that restarts a server that is down waits for the new release's answer.
+            let Ok(_restarting) = self.restart_locks[idx].try_lock() else {
+                continue;
+            };
             let config = read_config(&self.bundle_root);
             let candidate = {
                 let mut inner = self.lock_inner();
                 if inner.closed {
                     return;
                 }
-                inner.slots[idx].candidate(latest.as_ref(), config)
+                inner.slots[idx].candidate(latest.as_ref(), config, first)
             };
             let Some(candidate) = candidate else { continue };
             if !idle() {
@@ -359,14 +412,17 @@ impl McpClientTools {
                 return;
             }
             let slot = &mut inner.slots[idx];
-            let ServerState::Connected { client, .. } = &slot.state else {
-                continue;
-            };
             // A restart or a call may have won the race during discovery. Never take a
             // live call's connection away or replace a different generation.
-            if !candidate.previous.ptr_eq(&Arc::downgrade(client)) || client.gone().is_some() {
-                continue;
-            }
+            let in_use = match (&slot.state, &candidate.previous) {
+                (ServerState::Connected { client, .. }, Some(previous))
+                    if previous.ptr_eq(&Arc::downgrade(client)) && client.gone().is_none() =>
+                {
+                    Arc::strong_count(client) != 1
+                }
+                (ServerState::Down, None) => false,
+                _ => continue,
+            };
             let Some(package) = &mut slot.package else {
                 continue;
             };
@@ -395,7 +451,7 @@ impl McpClientTools {
                 drop(inner);
                 continue;
             }
-            if !still_idle || Arc::strong_count(client) != 1 {
+            if !still_idle || in_use {
                 package.pending = true;
                 drop(inner);
                 continue;
@@ -415,6 +471,9 @@ impl McpClientTools {
             package.launch = next;
             slot.entry = candidate.entry;
             slot.tools = conn.tools;
+            slot.boot_failures = 0;
+            slot.boot_retry_at = None;
+            slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
             let retired = std::mem::replace(
                 &mut slot.state,
                 ServerState::Connected {
@@ -441,7 +500,7 @@ mod tests {
         assert_eq!(why(Some(">=2.0.0"), "v2-2.0.1"), None);
         assert_eq!(
             why(Some(">=2.1.0"), "v2-2.0.1").unwrap(),
-            "0.1.0-alpha.61 needs ouro-v2 >=2.1.0 and this is v2-2.0.1; updates held"
+            "0.1.0-alpha.61 needs ouro-v2 >=2.1.0 and this is v2-2.0.1, so update Ouro first"
         );
         // Neither a build whose number can't be compared nor a rule we can't read counts as met.
         assert!(why(Some(">=2.0.0"), "v2-alpha.110").is_some());

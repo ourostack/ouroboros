@@ -2703,13 +2703,14 @@ for line in sys.stdin:
         fs::write(&file, config.to_string()).unwrap();
         let daemon = Daemon::open(&root).unwrap();
         let tools = daemon.mcp_tools();
-        let report = || {
+        let report_of = |daemon: &Daemon| {
             let mcp = daemon.status().unwrap()["mcp_servers"].clone();
             let printed = render("ada", &mcp_lines(&mcp)).join("\n");
             println!("{printed}");
             printed
         };
-        let check = |version: &str, idle: &dyn Fn() -> bool| {
+        let report = || report_of(&daemon);
+        let check_on = |daemon: &Daemon, version: &str, first: bool, idle: &dyn Fn() -> bool| {
             let registry = tiny_http::Server::http("127.0.0.1:0").unwrap();
             let port = registry.server_addr().to_ip().unwrap().port();
             std::thread::scope(|scope| {
@@ -2725,9 +2726,12 @@ for line in sys.stdin:
                         .respond(tiny_http::Response::from_string(release.to_string()))
                         .unwrap();
                 });
-                tools.check_updates_on_loopback(Some(port), idle);
+                daemon
+                    .mcp_tools()
+                    .check_updates_on_loopback(Some(port), first, idle);
             });
         };
+        let check = |version: &str, idle: &dyn Fn() -> bool| check_on(&daemon, version, true, idle);
         let release = |name| tools.call(name, "release", json!({})).unwrap().unwrap();
         let current = || tools.status_snapshot()["servers"][1].clone();
         let old = "0.1.0-alpha.57";
@@ -2752,7 +2756,7 @@ for line in sys.stdin:
         assert_eq!(release("friends"), old);
         assert!(report().contains("automatic update pending"));
         let first = current()["pid"].clone();
-        tools.check_updates_on_loopback(None, || true);
+        tools.check_updates_on_loopback(None, true, || true);
         assert_eq!(release("friends"), new);
         assert_eq!(release("desk-fixed"), old);
         let good = current()["pid"].clone();
@@ -2835,6 +2839,42 @@ for line in sys.stdin:
             serde_json::from_str::<Value>(&fs::read_to_string(&file).unwrap()).unwrap(),
             expected
         );
+
+        // While another machine is to take a release first, this one changes nothing. It follows
+        // on an idle tick once sync brings the file, and by itself if that never comes.
+        let saved = || fs::read_to_string(&file).unwrap();
+        let before = saved();
+        check_on(&daemon, "0.1.0-alpha.61", false, &|| true);
+        assert!(report().contains("another of the agent's machines takes 0.1.0-alpha.61 first"));
+        assert_eq!(release("friends"), "0.1.0-alpha.60");
+        assert_eq!(saved(), before);
+        fs::write(&file, before.replace("alpha.60", "alpha.61")).unwrap();
+        tools.check_updates_on_loopback(None, false, || true);
+        assert_eq!(release("friends"), "0.1.0-alpha.61");
+        assert!(!report().contains("another of the agent's machines"));
+        check_on(&daemon, "0.1.0-alpha.63", false, &|| true);
+        assert_eq!(release("friends"), "0.1.0-alpha.61");
+        check_on(&daemon, "0.1.0-alpha.63", false, &|| true);
+        assert_eq!(release("friends"), "0.1.0-alpha.63");
+
+        // A machine whose file already names a release that needs a newer Ouro says so.
+        let good = saved();
+        fs::write(&file, good.replace("alpha.63", "alpha.62")).unwrap();
+        let behind = Daemon::open(&root).unwrap();
+        behind.mcp_tools().ensure_connected();
+        check_on(&behind, "0.1.0-alpha.62", true, &|| true);
+        assert!(report_of(&behind).contains("0.1.0-alpha.62 needs ouro-v2 >=99.0.0"));
+
+        // A server whose release can't start gets the next one, which is what fixes it.
+        fs::write(&file, good.replace("alpha.63", "alpha.59")).unwrap();
+        let broken = Daemon::open(&root).unwrap();
+        broken.mcp_tools().ensure_connected();
+        assert!(report_of(&broken).contains("`friends` isn't running"));
+        check_on(&broken, "0.1.0-alpha.63", true, &|| true);
+        assert!(!report_of(&broken).contains("isn't running"));
+        let answer = broken.mcp_tools().call("friends", "release", json!({}));
+        assert_eq!(answer.unwrap().unwrap(), "0.1.0-alpha.63");
+        assert_eq!(saved(), good);
     }
 
     #[test]
