@@ -179,11 +179,6 @@ export function countRetriedMessages(pendingDir: string): number {
   return waitingMessages(pendingDir).filter((message) => message.retried).length
 }
 
-/** Whether a message waits that no turn has failed on. One that a turn failed on was put back, so it is no reason to cut a turn short. */
-export function hasNewMessages(pendingDir: string): boolean {
-  return waitingMessages(pendingDir).some((message) => !message.retried)
-}
-
 function writeQueueFile(queueDir: string, message: PendingMessage): string {
   fs.mkdirSync(queueDir, { recursive: true })
   const fileName = `${message.timestamp}-${Math.random().toString(36).slice(2, 10)}.json`

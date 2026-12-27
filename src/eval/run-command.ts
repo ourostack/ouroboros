@@ -5,8 +5,8 @@
  * cap and prices, any target billed by the token: MiniMax, and a Copilot account that is token-billed or not known not
  * to be.
  *
- * Every run first reserves its worst case on the ledger: the turn's call ceiling (`MAX_PROVIDER_ITERATIONS_CEILING`
- * plus the step-budget report call) times the per-call premium multiplier and the per-call credit estimate, raised to
+ * Every run first reserves its worst case on the ledger: the most calls a run may make (`CALLS_PER_RUN`)
+ * times the per-call premium multiplier and the per-call credit estimate, raised to
  * the most one call has cost so far. When a reservation would pass a cap, the command stops there. A run whose
  * calls outgrow its own credit reservation is cut short and not scored (it counts as not run), and the next run
  * reserves more. The first 402 or 429 also stops the command. Either way the report keeps every finished run, and the
@@ -16,7 +16,7 @@
  * call), the billing guard (an account with a login must read at least 20% of its quota left) and the month ledger
  * (the run's worst case must fit this month's cap, and its spend is added once it ends).
  */
-import { MAX_PROVIDER_ITERATIONS_CEILING, type ProviderRuntime } from "../heart/core"
+import type { ProviderRuntime } from "../heart/core"
 import { emitNervesEvent } from "../nerves/runtime"
 import { evaluate } from "./assertions"
 import { createBudgetLedger, meteredRuntime, type Cost, type Pricing } from "./budget"
@@ -29,8 +29,12 @@ import type { QuotaSnapshot, ResolvedTarget, TargetCredentials } from "./targets
 import { stopRequested } from "./kill-switch"
 import type { MonthLedger } from "./month-ledger"
 
-/** The most model calls one turn can make: the step-budget ceiling, plus the report call it asks for when used up. */
-export const CALLS_PER_RUN = MAX_PROVIDER_ITERATIONS_CEILING + 1
+/**
+ * The most model calls one run may make, so its worst case can be reserved. A turn itself has no such number. A run that
+ * uses them all fails with that as its reason, so a model that goes round in circles is not left out of its own score.
+ * 60: lane butler-sanctuary 2026-12-27, room for a 40-step job and its retries; guess, not measured.
+ */
+export const CALLS_PER_RUN = 60
 
 export type EvalArgs = {
   cases: string
@@ -188,7 +192,8 @@ export async function runEvalCommand(args: EvalArgs, deps: EvalDeps): Promise<{ 
       const monthError = await deps.monthLedger?.add(spent).then(() => undefined, (error: unknown) => `the month ledger failed to add ${label}'s spend: ${(error as Error).message}`)
       const budgetCut = hold.cutShort()
       const graded = evaluate(c, obs)
-      const verdict = budgetCut ? { passed: false, reason: "cut short by its credit reservation" } : gradeRun(obs, graded)
+      const verdict = budgetCut ? { passed: false, reason: "cut short by its credit reservation" }
+        : hold.outOfCalls() ? { passed: false, reason: `used all ${CALLS_PER_RUN} calls without finishing` } : gradeRun(obs, graded)
       const { gaps, ...observation } = obs
       runs.push({
         caseId: c.id, run, ...verdict, outcome: obs.outcome, steps: obs.steps, spent, reserved, budgetCut, checks: graded.checks, gaps,
