@@ -33,12 +33,17 @@ import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvai
 const DAEMON_UP_TIMEOUT_MS = 10 * 60_000
 const DAEMON_HEALTH_WAIT_MS = 90_000
 
+class CommandTimeout extends Error {}
+
 function execFileText(command: string, args: string[], options: { timeoutMs: number; env?: Record<string, string> }): Promise<string> {
   return new Promise((resolve, reject) => {
     execFileCb(command, args, { timeout: options.timeoutMs, maxBuffer: 16 * 1024 * 1024, env: { ...process.env, ...options.env } }, (error, stdout, stderr) => {
       if (error) {
+        // execFile reports a deadline kill without an exit code. A completed command or a buffer error has a code.
+        const timedOut = error.killed === true && error.code == null
         // All of stderr: the caller picks the lines that matter (npm names the failing file near the top).
-        reject(new Error(commandFailure(command, args, error, String(stderr || ""), options.timeoutMs)))
+        const reason = commandFailure(command, args, { killed: timedOut, message: error.message }, String(stderr || ""), options.timeoutMs)
+        reject(timedOut ? new CommandTimeout(reason) : new Error(reason))
         return
       }
       resolve(String(stdout))
@@ -192,10 +197,13 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
     install: (version, lookup, beforeNpm) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, beforeNpm }),
     validate: (version) => validateInstalledVersionForActivation(version, { homeDir }),
     smokeTest: async (version) => {
+      // 60 s: this session for #3986 12-27, keep the existing bound on a hung --version; derived from the original execFile timeout.
+      const timeoutMs = 60_000
       try {
-        const output = (await execFileText(process.execPath, [...childArgs, versionEntry(cliHome, version), "--version"], { timeoutMs: 60_000 })).trim()
+        const output = (await execFileText(process.execPath, [...childArgs, versionEntry(cliHome, version), "--version"], { timeoutMs })).trim()
         return output === version ? { ok: true } : { ok: false, detail: `--version printed "${output.slice(0, 120)}"` }
       } catch (error) {
+        if (error instanceof CommandTimeout) return { ok: false, timedOutAfterMs: timeoutMs }
         return { ok: false, detail: failureTail(error instanceof Error ? error.message : String(error)) }
       }
     },
