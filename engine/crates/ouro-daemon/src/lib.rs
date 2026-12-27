@@ -3239,7 +3239,12 @@ impl Daemon {
 
     /// Checks the agent's Copilot sign-ins ([`providers::check_sign_ins`]).
     pub fn check_sign_ins(&self) -> providers::CheckedSignIns {
-        let ctx = ouro_providers::BuildContext {
+        providers::check_sign_ins(&self.credentials, &self.sign_in_context())
+    }
+
+    /// The same short timeouts for doctor's active and backup sign-ins.
+    pub fn sign_in_context(&self) -> ouro_providers::BuildContext {
+        ouro_providers::BuildContext {
             transport: Arc::new(UreqTransport::new(&TransportConfig {
                 connect_timeout_ms: 5_000,
                 read_timeout_ms: 10_000,
@@ -3247,8 +3252,7 @@ impl Daemon {
             })),
             clock: self.clock(),
             sink: Arc::new(ouro_core::telemetry::NullSink),
-        };
-        providers::check_sign_ins(&self.credentials, &ctx)
+        }
     }
 
     /// Asks the agent's Copilot models with its second sign-in ([`providers::test_second_sign_in`]).
