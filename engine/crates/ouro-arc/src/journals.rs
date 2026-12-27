@@ -1491,16 +1491,16 @@ impl ArcStore {
             {
                 return Ok(false);
             }
+            if let Some(detail) = detail {
+                tx.conn().execute(
+                    "INSERT INTO runtime_blobs(key,body) VALUES ('send-check:' || ?1,json_quote(?2)) \
+                     ON CONFLICT(key) DO UPDATE SET body=excluded.body WHERE body<>excluded.body",
+                    params![key, detail],
+                )?;
+            }
             match rec.status {
                 SideEffectStatus::Unknown => Ok(true),
                 SideEffectStatus::Attempted => {
-                    if let Some(detail) = detail {
-                        tx.conn().execute(
-                            "INSERT INTO runtime_blobs(key,body) VALUES ('send-check:' || ?1,json_quote(?2)) \
-                             ON CONFLICT(key) DO UPDATE SET body=excluded.body",
-                            params![key, detail],
-                        )?;
-                    }
                     set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
                         tx,

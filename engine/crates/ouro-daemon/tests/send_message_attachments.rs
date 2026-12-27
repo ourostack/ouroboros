@@ -38,6 +38,7 @@ struct Phone {
 impl SenseHandler for Phone {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let mut sent = self.sent.lock().unwrap();
+        let parts = params.attachments.len() + usize::from(!params.text.trim().is_empty());
         sent.push(params);
         if self.lose_receipt.load(Ordering::SeqCst) {
             return Err(RpcError::new(
@@ -48,7 +49,9 @@ impl SenseHandler for Phone {
         Ok(DeliveryReceipt {
             external_message_id: format!("imsg-{}", sent.len()),
             delivered_at: 1_000,
-            other_message_ids: vec![],
+            other_message_ids: (1..parts)
+                .map(|part| format!("imsg-{}-{part}", sent.len()))
+                .collect(),
         })
     }
 }

@@ -21,7 +21,7 @@ use crate::config::HostConfig;
 use crate::control::{self, CONTROL_MIN_TRUST, ControlIntent};
 use crate::friends::{FriendDirectory, FriendRecord};
 use crate::identity::{self, BoundSender};
-use crate::link::{LinkError, SenseLink, checked_receipt, lock};
+use crate::link::{LinkError, SenseLink, lock};
 use crate::media::{self, AttachmentError, OutboundFile, OutboundMedia, StagedMedia};
 use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
@@ -5544,7 +5544,8 @@ impl Host {
                 .map_err(|e| e.to_string())?
             {
                 if previous.key == idempotency_key
-                    || self.now().saturating_sub(previous.at_ms) > REPEAT_WINDOW_MS
+                    || previous.kind == MomentKind::Sent
+                        && self.now().saturating_sub(previous.at_ms) > REPEAT_WINDOW_MS
                 {
                     continue;
                 }
@@ -5595,9 +5596,7 @@ impl Host {
                     }
                     if record.status == SideEffectStatus::Unknown
                         && record.digest == digest
-                        && let Ok(v) = link
-                            .request(method::OUTBOUND_RECEIPT, params, SEND_TIMEOUT)
-                            .and_then(|v| checked_receipt(params, v))
+                        && let Ok(v) = link.imessage_receipt(params, SEND_TIMEOUT)
                     {
                         store
                             .record_receipt(idempotency_key, &v, self.now())
@@ -5733,9 +5732,7 @@ impl Host {
         let deadline = Instant::now() + SEND_TIMEOUT;
         let mut changed = false;
         for send in &sends {
-            if send.kind != MomentKind::Unconfirmed
-                || self.now().saturating_sub(send.at_ms) > REPEAT_WINDOW_MS
-            {
+            if send.kind != MomentKind::Unconfirmed {
                 continue;
             }
             let key = &send.key;
@@ -5775,12 +5772,20 @@ impl Host {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            if let Ok(receipt) = link
-                .request(method::OUTBOUND_RECEIPT, &params, left)
-                .and_then(|v| checked_receipt(&params, v))
-            {
-                store.record_receipt(key, &receipt, self.now())?;
-                changed = true;
+            match link.imessage_receipt(&params, left) {
+                Ok(receipt) => {
+                    store.record_receipt(key, &receipt, self.now())?;
+                    changed = true;
+                }
+                Err(error) => {
+                    if let Some(partial) = error.partial() {
+                        let detail = failure_detail(&self.inner.config.redactor, partial);
+                        if !send.text.starts_with(&detail) {
+                            store.unconfirmed_send(key, &detail, self.now())?;
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
         if changed {
