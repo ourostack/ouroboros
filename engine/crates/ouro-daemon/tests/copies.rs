@@ -610,6 +610,7 @@ fn a_job_handed_off_keeps_its_place() {
     b.store
         .delete_record("record_sources", &gone[0].id, gone[0].generation)
         .unwrap();
+    w.bundle("laptop");
     let c = w.start("laptop");
     w.pass(2 * MINUTE, &[&b, &c]);
     assert!(c.store.get_scheduled_task("atlas").unwrap().is_some());
