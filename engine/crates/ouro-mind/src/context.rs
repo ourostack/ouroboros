@@ -93,6 +93,8 @@ pub fn trim_messages(
 ///
 /// If even that isn't enough, output the current turn got before `own_before` goes: a turn that
 /// goes on after a restart or an approval may have filled the window itself. Its messages stay.
+/// Here what is left is estimated by its size: equal shares would credit a run of short messages
+/// with room that a huge output still fills.
 pub fn trim_report(
     messages: &[Message],
     sent: &[Message],
@@ -116,24 +118,28 @@ pub fn trim_report(
 
     let estimated = estimate_tokens(sent) + session_media_estimate_gap(sent);
     let share = remaining / estimated.max(1) as f64;
-    let mut take_outputs = |range: std::ops::Range<usize>, remaining: &mut f64| {
-        for at in range {
-            if *remaining <= target as f64 {
-                return;
+    let take_outputs =
+        |range: std::ops::Range<usize>, remaining: &mut f64, report: &mut TrimReport| {
+            for at in range {
+                if *remaining <= target as f64 {
+                    return;
+                }
+                if sent[at].removed.is_some() {
+                    continue;
+                }
+                let outputs = old_outputs(sent, at);
+                if !outputs.is_empty() {
+                    let freed: usize = outputs.iter().map(|(_, tokens)| tokens).sum();
+                    *remaining -= share * freed as f64;
+                    report.outputs_dropped += outputs.len();
+                    report.outputs_before = at + 1;
+                }
             }
-            if sent[at].removed.is_some() {
-                continue;
-            }
-            let outputs = old_outputs(sent, at);
-            if !outputs.is_empty() {
-                let freed: usize = outputs.iter().map(|(_, tokens)| tokens).sum();
-                *remaining -= share * freed as f64;
-                report.outputs_dropped += outputs.len();
-                report.outputs_before = at + 1;
-            }
-        }
-    };
-    take_outputs(0..keep_from, &mut remaining);
+        };
+    take_outputs(0..keep_from, &mut remaining, &mut report);
+    if remaining <= target as f64 {
+        return report;
+    }
 
     let per_message = remaining / messages.len() as f64;
     let mut cut = 0;
@@ -142,8 +148,19 @@ pub fn trim_report(
         remaining -= per_message * (end - cut) as f64;
         cut = end;
     }
-    take_outputs(keep_from..own_before.min(sent.len()), &mut remaining);
     report.messages_dropped = cut;
+
+    let own_before = own_before.min(sent.len());
+    if keep_from < own_before {
+        let mut left = sent[cut..].to_vec();
+        drop_tool_outputs(
+            &mut left,
+            report.outputs_before.saturating_sub(cut),
+            Path::new(""),
+        );
+        remaining = share * (estimate_tokens(&left) + session_media_estimate_gap(&left)) as f64;
+        take_outputs(keep_from..own_before, &mut remaining, &mut report);
+    }
     report
 }
 

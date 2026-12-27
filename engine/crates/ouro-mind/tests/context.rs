@@ -192,8 +192,16 @@ fn a_resumed_turn_gives_up_only_its_earlier_output_and_only_last() {
     assert_eq!(report.outputs_before, 4, "the approved call's result stays");
 
     // When what is older is enough, the turn keeps all of its own.
-    let report = trim_report(&messages, &messages, &budget, 17_000, 1, resumed);
+    let mut long = messages.clone();
+    long[0] = Message::user_text("Good morning. ".repeat(3_000));
+    let report = trim_report(&long, &long, &budget, 20_000, 1, resumed);
     assert_eq!((report.messages_dropped, report.outputs_dropped), (1, 0));
+
+    // Many short messages make little room, however many go.
+    let short = (0..30).map(|n| Message::user_text(format!("Egg count {n}.")));
+    messages.splice(0..1, short);
+    let report = trim_report(&messages, &messages, &budget, 41_000, 30, resumed + 29);
+    assert_eq!((report.messages_dropped, report.outputs_dropped), (22, 1));
 }
 
 /// Starting a job again to see its id would run it twice.
