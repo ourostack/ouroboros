@@ -6050,6 +6050,7 @@ impl Host {
     /// settled or resent.
     pub fn sweep_stuck_outbound(&self) -> usize {
         let requests = self.inner.replays.sweep_requests();
+        self.retire_interrupted_peer_waits();
         let store = &self.inner.store;
         let now = self.now();
         let longest_wait = self.inner.config.outbound_retry_ms.iter().max().copied();
