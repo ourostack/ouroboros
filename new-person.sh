@@ -34,7 +34,7 @@ rm ~/answers.json
 step "Where the key is"
 ouro-v2 auth --provider anthropic --check --json --bundle ~/AgentBundles/Ada.ouro
 ls -la ~/.ouro-cli/vault-unlock-sealed 2>&1
-found=$(grep -rlF "$key" "$HOME" 2>/dev/null)
+found=$(grep -rlF --exclude=new-person.sh "$key" "$HOME" 2>/dev/null)
 if [ -z "$found" ]; then echo "OK   the key is in no file as plain text"; else echo "FAIL the key is in plain text: $found"; failed=1; fi
 
 step "Does it run and answer?"
@@ -44,7 +44,7 @@ echo "-- a real turn: Anthropic should refuse the made-up key, which shows it wa
 ouro-v2 run-turn --bundle ~/AgentBundles/Ada.ouro --message hello
 
 step "After a restart, in a fresh process"
-ouro-v2 stop --bundle ~/AgentBundles/Ada.ouro
+ouro-v2 down --bundle ~/AgentBundles/Ada.ouro
 check "up again" ouro-v2 up --bundle ~/AgentBundles/Ada.ouro
 check "running again" ouro-v2 status --bundle ~/AgentBundles/Ada.ouro
 ouro-v2 auth --provider anthropic --check --bundle ~/AgentBundles/Ada.ouro
@@ -52,5 +52,5 @@ ouro-v2 auth --provider anthropic --check --bundle ~/AgentBundles/Ada.ouro
 step "Delete the key"
 ouro-v2 auth --provider anthropic --delete --bundle ~/AgentBundles/Ada.ouro
 ls -la ~/.ouro-cli/vault-unlock-sealed 2>&1
-ouro-v2 stop --bundle ~/AgentBundles/Ada.ouro
+ouro-v2 down --bundle ~/AgentBundles/Ada.ouro
 exit $failed

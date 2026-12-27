@@ -29,7 +29,6 @@ jobs:
           wsl --version
           wsl --set-default-version 2
           wsl --install -d Ubuntu-24.04 --no-launch --web-download
-          ubuntu2404.exe install --root
           wsl -l -v
       - name: Add a person and Node.js
         run: |
