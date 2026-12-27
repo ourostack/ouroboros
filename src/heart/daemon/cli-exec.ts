@@ -6,6 +6,7 @@
  */
 
 import { finalHandoffBlockers, HANDOFF_HEALTH_REFUSED_EXIT_CODE } from "./handoff-blockers"
+import { isUtf8 } from "buffer"
 import { execFileSync, execSync, spawn } from "child_process"
 import { checkBlueBubblesHostTarget, currentOsAccount } from "../bluebubbles-host-account"
 import { randomBytes, randomUUID } from "crypto"
@@ -943,8 +944,10 @@ async function resolveCommandAgent(
   }
 
   const resolvedAgent = await resolveMissingAgentName(
-    // Standard input carries the protocol for these two, so a question would eat the host's first message.
-    command.kind === "mcp-serve" || command.kind === "acp-serve" ? { ...deps, promptInput: undefined } : deps,
+    // Standard input carries the protocol for the two servers and the secret for --secret-stdin, so a question would eat it.
+    command.kind === "mcp-serve" || command.kind === "acp-serve" || (command.kind === "vault.item.set" && command.secretStdin)
+      ? { ...deps, promptInput: undefined }
+      : deps,
     failureMode,
     command.kind === "daemon.logs.prune"
       ? listPrunableAgentBundles({ bundlesRoot: deps.bundlesRoot ?? getAgentBundlesRoot() })
@@ -4340,6 +4343,32 @@ async function saveVaultProviderCredential(agent: string, file: string, deps: Ou
   return message
 }
 
+// 64 KiB: Copilot 2026-12-22, bound memory on a runaway pipe while allowing multiline keys; conservative guess.
+const MAX_VAULT_ITEM_STDIN_BYTES = 64 * 1024
+
+async function readVaultItemStdin(): Promise<string> {
+  const input = process.stdin
+  if (input.isTTY) throw new Error("--secret-stdin cannot read from a terminal. Pipe the secret or omit the flag for a hidden prompt.")
+  const chunks: Buffer[] = []
+  let size = 0
+  try {
+    for await (const chunk of input) {
+      const bytes = Buffer.from(chunk)
+      size += bytes.length
+      if (size > MAX_VAULT_ITEM_STDIN_BYTES) break
+      chunks.push(bytes)
+    }
+  } catch {
+    throw new Error("Could not read --secret-stdin. Check the pipe and retry.")
+  }
+  if (size > MAX_VAULT_ITEM_STDIN_BYTES) throw new Error("--secret-stdin exceeds 64 KiB. Pipe only the secret.")
+  const bytes = Buffer.concat(chunks)
+  if (!isUtf8(bytes) || bytes.includes(0)) throw new Error("--secret-stdin requires UTF-8 text without NUL bytes.")
+  const value = bytes.toString("utf8").replace(/\r?\n$/, "")
+  if (!value.trim()) throw new Error("--secret-stdin cannot be blank. Pipe a non-empty secret.")
+  return value
+}
+
 async function executeVaultItemSet(
   command: Extract<ResolvedOuroCliCommand, { kind: "vault.item.set" }>,
   deps: OuroCliDeps,
@@ -4349,15 +4378,19 @@ async function executeVaultItemSet(
   }
   if (!command.compatibilityAlias) assertFreeformVaultItemWritable(command.item)
   const account = porkbunAccountForCompatibility(command)
-  const promptSecret = requirePromptSecret(deps, command.compatibilityAlias === PORKBUN_OPS_COMPATIBILITY_ALIAS ? "Porkbun ops credential entry" : "Vault item secret entry")
   const secretFieldNames = uniqueVaultItemSecretFields(command)
   const publicFields = parseVaultItemPublicFields(command.publicFields)
   if (account && !publicFields.account) publicFields.account = account
-  const secretFields: Record<string, string> = {}
-  for (const field of secretFieldNames) {
-    const normalized = normalizeVaultItemFieldName(field)
-    const value = await promptSecret(vaultItemTemplatePromptLabel(command, normalized, account))
-    secretFields[normalized] = requireVaultItemSecret(value, vaultItemSecretValidationLabel(command, normalized))
+  const secretFields: Record<string, string> = Object.create(null)
+  if (command.secretStdin) {
+    secretFields[secretFieldNames[0]] = await readVaultItemStdin()
+  } else {
+    const promptSecret = requirePromptSecret(deps, command.compatibilityAlias === PORKBUN_OPS_COMPATIBILITY_ALIAS ? "Porkbun ops credential entry" : "Vault item secret entry")
+    for (const field of secretFieldNames) {
+      const normalized = normalizeVaultItemFieldName(field)
+      const value = await promptSecret(vaultItemTemplatePromptLabel(command, normalized, account))
+      secretFields[normalized] = requireVaultItemSecret(value, vaultItemSecretValidationLabel(command, normalized))
+    }
   }
   const payload: VaultItemSecretPayload = {
     schemaVersion: 1,
@@ -4372,7 +4405,7 @@ async function executeVaultItemSet(
       command.compatibilityAlias === PORKBUN_OPS_COMPATIBILITY_ALIAS ? "storing ordinary vault item" : "storing vault item",
       async () => {
         const store = getCredentialStore(command.agent)
-        await store.store(command.item, {
+        const data = {
           ...(account ? { username: account } : {}),
           password: JSON.stringify(payload),
           ...(command.note !== undefined
@@ -4380,7 +4413,14 @@ async function executeVaultItemSet(
             : command.compatibilityAlias === PORKBUN_OPS_COMPATIBILITY_ALIAS
               ? { notes: "Ordinary vault item written by a deprecated Porkbun compatibility alias. Notes are for human/agent orientation only; workflow bindings live outside this item." }
               : {}),
-        })
+        }
+        try {
+          await store.store(command.item, data)
+        } catch (error) {
+          if (!command.secretStdin) throw error
+          // Backend diagnostics can include the submitted payload.
+          throw new Error(`Could not confirm the vault write. Run ouro vault status --agent ${command.agent} before retrying.`)
+        }
         return command.item
       },
       () => "secret stored",

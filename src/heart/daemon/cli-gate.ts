@@ -30,7 +30,7 @@ export const PARSER_FLAGS: readonly string[] = [
   "--payload", "--persist", "--port", "--pr", "--prefix", "--print", "--priority", "--process", "--profile", "--provider",
   "--public-field", "--public-url", "--question", "--reason", "--replay-output", "--repo-path", "--report",
   "--report-title", "--request-id", "--require-sense", "--reserve-mb", "--role", "--root", "--rotate-missing-mail-keys",
-  "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--server", "--server-url", "--session", "--setup-token",
+  "--run-id", "--save-from", "--scope", "--secret-field", "--secret-file", "--secret-stdin", "--server", "--server-url", "--session", "--setup-token",
   "--silent-consent", "--since", "--socket", "--source", "--state", "--status", "--store", "--strict", "--summary",
   "--surface", "--switch", "--task", "--template", "--tenant", "--test", "--text", "--title", "--to", "--tool", "--topic", "--track", "--trigger",
   "--trust", "--trust-gateway", "--ttl-minutes", "--type", "--uid", "--unattended", "--upstream", "--use", "--username",
@@ -198,6 +198,9 @@ export function gateCommandArgs(args: string[]): GateResult {
 
   for (const token of declaration.v2 ? [] : rest) {
     if (!token.startsWith("--")) continue;
+    if (token.startsWith("--secret-stdin=") || (token === "--secret-stdin" && name !== "vault item set")) {
+      return refuse(name, "unknown-flag", "Use --secret-stdin only with ouro vault item set. Pipe the value instead of passing it as an argument.");
+    }
     if (known.includes(token) || (others && whyFlag(token))) continue;
     return refuseFlag(name, token, known);
   }
