@@ -104,6 +104,21 @@ describe("claimPending", () => {
     expect(fs.readdirSync(dir)).toEqual([])
   })
 
+  it("counts a try when a planned stop cuts off a turn that had begun acting, so its message can't come back for ever", () => {
+    const dir = pendingDir()
+    queuePendingMessage(dir, message("restart the service", 1))
+    for (let failedTries = 1; failedTries <= MAX_PENDING_FAILED_TRIES; failedTries += 1) {
+      claimPending(dir).acting()
+      releaseHeldPendingClaimsOnExit(0)
+      expect(readStored(dir)).toMatchObject({ failedTries })
+      // A stop before the turn does anything still counts none.
+      if (failedTries < MAX_PENDING_FAILED_TRIES) claimPending(dir)
+      releaseHeldPendingClaimsOnExit(0)
+      expect(readStored(dir)).toMatchObject({ failedTries })
+    }
+    expect(claimPending(dir).messages).toEqual([expect.objectContaining({ from: "ouro", content: expect.stringContaining("restart the service") })])
+  })
+
   it("doesn't warn about a message whose failed turn never began acting", () => {
     const dir = pendingDir()
     queuePendingMessage(dir, message("hello", 1))

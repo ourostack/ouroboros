@@ -68,6 +68,8 @@ interface HeldClaim {
   unclaimedPath: string
   message: StoredMessage
   failedTries: number
+  /** The turn holding it has begun acting on it. */
+  acting?: true
 }
 
 /** Messages a turn in this process has claimed and not yet settled or released, by claimed path. */
@@ -88,13 +90,14 @@ function putBack(claimedPath: string, held: HeldClaim, counted: boolean): void {
 
 /**
  * Puts back every claim this process still holds at exit. A clean exit (a shutdown, process.exit(0)) is not the
- * messages' fault, so it counts no try; a failing exit (an uncaught exception exits 1) may be, so it counts one.
+ * messages' fault, so it counts no try; a failing exit (an uncaught exception exits 1) may be, so it counts one. So may
+ * a clean one during a turn that had begun acting: a message whose work restarts the service would come back for ever.
  * A crash that skips exit handlers leaves its claims behind, and the next claim counts them.
  */
 export function releaseHeldPendingClaimsOnExit(code: number = 0): void {
   for (const [claimedPath, held] of heldClaims) {
     heldClaims.delete(claimedPath)
-    try { putBack(claimedPath, held, code !== 0) } catch { /* the next claim reads it as left by a crash */ }
+    try { putBack(claimedPath, held, code !== 0 || held.acting === true) } catch { /* the next claim reads it as left by a crash */ }
   }
 }
 
@@ -428,6 +431,7 @@ export function claimPending(pendingDir: string): PendingClaim {
         const claim = heldClaims.get(entry.claimedPath)
         if (!claim) continue
         claim.message = { ...claim.message, acted: true }
+        claim.acting = true
         try {
           writeJsonAtomicSync(entry.claimedPath, { ...claim.message, failedTries: claim.failedTries })
         } catch {
