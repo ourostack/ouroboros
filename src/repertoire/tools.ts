@@ -13,7 +13,7 @@ import type { ChannelCapabilities, ResolvedContext } from "@ouro.bot/friends"
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
-import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuestTurn } from "./guest-tools";
+import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest } from "./guest-tools";
 import { getAgentRoot } from "../heart/identity";
 import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
@@ -202,8 +202,7 @@ export function selectToolsForChannel(
     && (!definition.requiredCapability || providerCapabilities?.has(definition.requiredCapability) === true))
   // settle can leave a check-back only where the turn may file await_condition itself.
   const offersCheckBack = ordinary.some((definition) => definition.tool.function.name === "await_condition")
-  const guest = isGuestTurn({ friend: _context?.friend ?? context?.context?.friend, autonomousAwaitName: context?.autonomousAwaitName, agentRoot: context?.agentRoot ?? safeGetAgentRoot() })
-    || isGuestTurn({ friend: context?.context?.friend })
+  const guest = isGuest(_context?.friend) || isGuest(context?.context?.friend)
   if (guest) ordinary = ordinary.filter((definition) => guestToolAllowed(definition, relationship))
   const engine = [
     ...(context?.noSend || guest ? [] : [ponderTool]),
@@ -254,7 +253,6 @@ export function registeredToolDefinitions(): ToolDefinition[] {
   return [...baseToolDefinitions, ...additionalDefinitions, ...productToolDefinitions(), voiceLocalAudioToolDefinition]
 }
 
-/** What an unknown tool answers: the real tools its name could mean, else where the real ones are. */
 /** A guest gets core's guest tools, and of a product's or an MCP server's tools only those the product's profile for them lists. */
 function guestToolAllowed(definition: ToolDefinition, relationship: SelectionContext["relationshipAuthorization"]): boolean {
   const name = definition.tool.function.name
@@ -263,6 +261,7 @@ function guestToolAllowed(definition: ToolDefinition, relationship: SelectionCon
     !core && isRelationshipProfile(relationship?.profileId) && relationship!.advertisedToolNames!.includes(name))
 }
 
+/** What an unknown tool answers: the real tools its name could mean, else where the real ones are. */
 function unknownToolText(name: string, selection?: ToolSelection): string {
   const names = (selection ? toolSelectionSchemas(selection) : registeredToolDefinitions().map((d) => d.tool)).map((tool) => tool.function.name)
   const candidates = toolCandidates(name, names)
@@ -510,9 +509,13 @@ export async function preflightToolCall(name: string, args: Record<string, strin
     }
     if (!def) return { kind: "ready" }
 
-    const turn = { friend: ctx?.context?.friend, autonomousAwaitName: ctx?.autonomousAwaitName, agentRoot: ctx?.agentRoot ?? safeGetAgentRoot(), attachmentIds: ctx?.attachmentIds }
-    const guestRefusal = !isGuestTurn(turn) ? null
-      : guestToolAllowed(def, ctx?.relationshipAuthorization) ? guestCallRefusal(name, args, turn) : guestToolRefusal(name)
+    const guest = ctx?.context?.friend
+    const guestRefusal = !guest || !isGuest(guest) ? null
+      : !guestToolAllowed(def, ctx?.relationshipAuthorization) ? guestToolRefusal(name)
+        : guestCallRefusal(name, args, {
+          friend: guest, agentRoot: ctx?.agentRoot ?? safeGetAgentRoot(), channel: ctx?.currentSession?.channel,
+          autonomousAwaitName: ctx?.autonomousAwaitName, attachmentIds: ctx?.attachmentIds,
+        })
     if (guestRefusal) {
       emitNervesEvent({ level: "warn", event: "tool.guest_block", component: "tools", message: "a guest's turn asked for a tool that is only for family", meta: { name } })
       return { kind: "rejected_before_handler", text: withCode(guestRefusal, "guardrail-blocked") }

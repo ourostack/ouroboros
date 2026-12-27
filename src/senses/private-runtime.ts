@@ -13,6 +13,7 @@ import { cancelStaleAwait, failBrokenAwait, readOwnerAskForAwait, hasActiveExter
 import { delegableTools, delegatedCommandWasNoticed } from "../a2a/delegated-command"
 import { checkDelegatedCommandGrant } from "../a2a/delegated-command-grants"
 import { friendDid } from "../a2a/resolution-proof"
+import { awaitGuest } from "../repertoire/guest-tools"
 import { renderRelationshipPreferences } from "../repertoire/relationship-authorization"
 import { appendRunLedgerRecordNonFatal, createRunLedgerRecord, usageMetadataFromUsageData } from "../heart/run-ledger"
 import { findNonCanonicalBundlePaths } from "../mind/bundle-manifest"
@@ -1153,7 +1154,12 @@ export async function privateTurnProductContext(agentName: string, externalEvent
 export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptions): Promise<PrivateRuntimeTurnResult> {
   const now = options?.now ?? (() => new Date())
   const reason = options?.reason ?? "instinct"
-  const sessionFilePath = options?.habitSession?.sessionPath ?? privateRuntimeSessionPath()
+  // An await a guest asked for wakes as that guest, in a small chat of its own: my private chat, what waits in it and my
+  // prompt are never in front of a turn whose words someone below family can choose.
+  const guest = reason === "await" ? awaitGuest(getAgentRoot(), options?.awaitName) : null
+  const guestAwait = guest ? path.join(getAgentRoot(), "state", "guest-awaits", path.basename(guest.id).slice(0, 100), path.basename(options!.awaitName!)) : null
+  const stateSessionPath = options?.habitSession?.sessionPath ?? privateRuntimeSessionPath()
+  const sessionFilePath = guestAwait ? `${guestAwait}.json` : stateSessionPath
   const agentName = getAgentName()
   const privateTurnDecision = assertPrivateTurnDecisionAllowed({
     decision: options?.privateTurnDecision,
@@ -1170,7 +1176,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       restStatus: DUPLICATE_PRIVATE_TURN_STATUS,
     }
   }
-  writePrivateRuntimeState(sessionFilePath, {
+  writePrivateRuntimeState(stateSessionPath, {
     status: "running",
     reason,
     startedAt: now().toISOString(),
@@ -1187,7 +1193,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
     resting: false,
     lastHeartbeatAt: now().toISOString(),
   }
-  const pendingDir = options?.habitSession?.pendingDir ?? getPrivateRuntimePendingDir(agentName)
+  const pendingDir = guestAwait ? `${guestAwait}.pending` : options?.habitSession?.pendingDir ?? getPrivateRuntimePendingDir(agentName)
   const shouldUseHeldReturnWake =
     !options?.taskId && reason !== "habit" && reason !== "await"
       ? listActiveReturnObligations(agentName).length > 0
@@ -1372,6 +1378,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
   const innerCapabilities = getChannelCapabilities("inner")
   const selfFriend = createSelfFriend(agentName)
   const selfContext: ResolvedContext = { friend: selfFriend, channel: innerCapabilities }
+  const turnContext: ResolvedContext = guest ? { friend: guest, channel: innerCapabilities } : selfContext
 
   const mcpOwner = { agentName, agentRoot: getAgentRoot(agentName) }
   const mcpManager = await getSharedMcpManager(mcpOwner) ?? undefined
@@ -1533,7 +1540,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
     : undefined
   // The await tick is relationship-scoped but still needs the MCP tools its profile allows (media_queue for a download await).
   const relationshipAwaitToolsResolved = relationshipAwait
-    ? getToolsForChannel(innerCapabilities, undefined, undefined, undefined, mcpManager, undefined, {
+    ? getToolsForChannel(innerCapabilities, undefined, turnContext, undefined, mcpManager, undefined, {
       agentName, relationshipAuthorization: relationshipAwait.relationshipAuthorization,
     })
     : undefined
@@ -1555,7 +1562,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       const systemPrompt = await buildSystem("inner", {
         toolChoiceRequired: true,
         flightRecorderResume: readFlightRecorderResume(getAgentRoot()),
-      })
+      }, turnContext)
       return {
         messages: [{ role: "system" as const, content: flattenSystemPrompt(systemPrompt) }],
         sessionPath: sessionFilePath,
@@ -1592,7 +1599,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
     continuityIngressTexts: [],
     callbacks,
     sessionTurnLease,
-    friendResolver: { resolve: () => Promise.resolve(selfContext) },
+    friendResolver: { resolve: () => Promise.resolve(turnContext) },
     sessionLoader,
     pendingDir,
     friendStore: createNoOpFriendStore(),
@@ -1609,6 +1616,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
     accumulateFriendTokens,
     signal: options?.signal,
     onPendingDrained: (drained) => {
+      if (guest) return []
       const outstandingObligations = listActiveReturnObligations(agentName)
       const builtAttentionQueue = buildAttentionQueue({
         drainedPending: drained,
@@ -1742,7 +1750,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
     restStatus: latestRestStatus(resultMessages),
   }
   } finally {
-    writePrivateRuntimeState(sessionFilePath, {
+    writePrivateRuntimeState(stateSessionPath, {
       status: "idle",
       lastCompletedAt: now().toISOString(),
     })

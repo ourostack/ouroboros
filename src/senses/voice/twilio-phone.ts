@@ -2042,13 +2042,13 @@ function capVoiceText(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars).trim()}\n[truncated for low-latency voice]`
 }
 
-/** The psyche excerpts the live voice prompt carries, read through the shared psyche loader and capped for latency. */
-export function voicePsycheExcerpts(agentRoot: string): { soul: string; identity: string; tacit: string } {
+/** The psyche excerpts the live voice prompt carries, read through the shared psyche loader and capped for latency. Only family's calls carry TACIT. */
+export function voicePsycheExcerpts(agentRoot: string, friend: Pick<FriendRecord, "trustLevel"> | undefined): { soul: string; identity: string; tacit: string } {
   const psyche = loadPsycheAt(agentRoot)
   return {
     soul: capVoiceText(psyche.soul, 1_600),
     identity: capVoiceText(psyche.identity, 3_200),
-    tacit: capVoiceText(psyche.tacitKnowledge, 1_400),
+    tacit: friend?.trustLevel === "family" ? capVoiceText(psyche.tacitKnowledge, 1_400) : "",
   }
 }
 
@@ -2063,7 +2063,7 @@ async function buildRealtimeVoiceInstructions(options: {
   realtimeModel?: string
   audioToolMode?: "media-stream" | "realtime-cue" | "none"
 }): Promise<string> {
-  const { soul, identity, tacit } = voicePsycheExcerpts(options.agentRoot)
+  const { soul, identity, tacit } = voicePsycheExcerpts(options.agentRoot, options.friend)
   return [
     `You are ${options.agentName} in the live Voice sense.`,
     "This is the same agent identity as every other Ouro surface. Voice is not a reduced or alternate self.",

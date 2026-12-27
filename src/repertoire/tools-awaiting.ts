@@ -27,7 +27,7 @@ import { parseCadenceToMs } from "../heart/daemon/cadence"
 import { hasRelationshipRole } from "../heart/product/active"
 import { isReplayIdentity } from "../a2a/replay-harness"
 import { awaitDoneFilePath, awaitFilePath, awaitFiler, readAwaitDefinition, readAwaitDoneDefinition } from "../heart/awaiting/await-files"
-import { tickedGuest } from "./guest-tools"
+import { awaitGuest, guestById } from "./guest-tools"
 
 /**
  * Bundle-root-relative locations.
@@ -82,6 +82,11 @@ function defaultDeliveryDeps(agentName: string): CrossChatDeliveryDeps {
   return {
     agentName,
     queuePending: (message: PendingMessage) => {
+      // A guest's alert goes to the guest. Left in my private folder, their words would open a turn of my own as mine.
+      if (guestById(getAgentRoot(), message.friendId)) {
+        void import("./tools-surface").then(({ routeSurfaceToFriend }) => routeSurfaceToFriend(agentName, message.friendId!, message.content))
+        return
+      }
       // Mirror the write-as-pending convention from tools-session.
       fs.mkdirSync(pendingDir, { recursive: true })
       const filename = `${message.timestamp}-${Math.random().toString(36).slice(2, 10)}.json`
@@ -793,6 +798,9 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
       const event = ctx?.currentExternalEvent
       const eventFriendId = event ? ctx?.context?.friend.id ?? null : null
       if (event && !eventFriendId) return JSON.stringify({ error: "external event await authority has no exact owner relationship", code: "no-event-owner" })
+      // An await filed while ticking a guest's is the guest's too, answered in the same chat, or the second one would run as my own.
+      const guest = event ? null : awaitGuest(agentRoot, ctx?.autonomousAwaitName)
+      const ticked = guest ? readAwaitDefinition(agentRoot, ctx!.autonomousAwaitName!) ?? readAwaitDoneDefinition(agentRoot, ctx!.autonomousAwaitName!) : null
       return fileAwait(
         {
           name: a.name,
@@ -807,10 +815,9 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
         agentRoot,
         agentName,
         // An await filed while ticking a rehearsal's await is the rehearsal's too, or the second one would act for real.
-        // A guest's stays the guest's the same way, or the second one would run as my own.
-        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? tickedGuest(agentRoot, ctx?.autonomousAwaitName) ?? ctx?.currentSession?.friendId ?? null,
-        event ? "external-event" : ctx?.currentSession?.channel ?? null,
-        event ? event.recordPath : ctx?.currentSession?.key ?? null,
+        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? guest?.id ?? ctx?.currentSession?.friendId ?? null,
+        event ? "external-event" : ticked ? ticked.filed_from : ctx?.currentSession?.channel ?? null,
+        event ? event.recordPath : ticked ? ticked.filed_from_key : ctx?.currentSession?.key ?? null,
         event ? null : ctx?.relationshipAuthorization?.requestId ?? null,
       )
     },

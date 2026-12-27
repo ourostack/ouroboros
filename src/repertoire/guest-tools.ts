@@ -25,33 +25,29 @@ const GUEST_TOOLS: ReadonlySet<string> = new Set([
 /** Tools that sign in as the person who is asking, so they show that person only what is already theirs. */
 const OWN_SIGN_IN: ReadonlySet<string> = new Set(["ado", "graph"])
 
-export interface GuestTurn {
-  friend?: Pick<FriendRecord, "id" | "trustLevel">
-  /** The await this private turn ticks, when it ticks one. */
-  autonomousAwaitName?: string
-  agentRoot?: string
-}
+type Person = Pick<FriendRecord, "id" | "trustLevel">
 
-function isGuest(friend: GuestTurn["friend"]): boolean {
+/** Whether a turn acts for someone below family. A turn that wakes for an await a guest asked for runs as that guest. */
+export function isGuest(friend: Person | undefined): boolean {
   return friend !== undefined && friend.id !== SELF_FRIEND_ID && friend.trustLevel !== "family"
 }
 
-/** The guest whose await this private turn ticks, or null when the await is family's or my own. */
-export function tickedGuest(agentRoot: string | undefined, awaitName: string | undefined): string | null {
-  const filer = agentRoot && awaitName ? awaitFiler(agentRoot, awaitName) : null
-  if (!filer || filer === SELF_FRIEND_ID) return null
+/** The guest with this id, or null when the id is family's or my own. One whose record can't be read comes back as a stranger. */
+export function guestById(agentRoot: string, friendId: string | null | undefined): FriendRecord | null {
+  if (!friendId || friendId === SELF_FRIEND_ID) return null
   try {
-    const record = JSON.parse(fs.readFileSync(path.join(agentRoot!, "friends", `${path.basename(filer)}.json`), "utf8")) as FriendRecord
-    return isGuest({ id: filer, trustLevel: record.trustLevel }) ? filer : null
+    const record = JSON.parse(fs.readFileSync(path.join(agentRoot, "friends", `${path.basename(friendId)}.json`), "utf8")) as FriendRecord
+    return isGuest({ id: friendId, trustLevel: record.trustLevel }) ? { ...record, id: friendId } : null
   } catch (error) {
-    emitNervesEvent({ level: "warn", component: "repertoire", event: "repertoire.await_filer_unreadable", message: "could not read who asked for an await, so its turn is a guest's", meta: { error: String(error) } })
-    return filer
+    emitNervesEvent({ level: "warn", component: "repertoire", event: "repertoire.guest_record_unreadable", message: "could not read a friend's record, so they count as a stranger", meta: { error: String(error) } })
+    const now = new Date().toISOString()
+    return { id: friendId, name: "someone", trustLevel: "stranger", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1 }
   }
 }
 
-/** Whether this turn acts for someone below family: they are speaking, or it ticks an await they asked for. */
-export function isGuestTurn(turn: GuestTurn): boolean {
-  return isGuest(turn.friend) || tickedGuest(turn.agentRoot, turn.autonomousAwaitName) !== null
+/** The guest an await was filed for, or null when it is family's or my own. */
+export function awaitGuest(agentRoot: string, awaitName: string | undefined): FriendRecord | null {
+  return awaitName ? guestById(agentRoot, awaitFiler(agentRoot, awaitName)) : null
 }
 
 /** Whether a guest's turn may use this tool. `granted` says the product's own profile for this person lists a tool that isn't core's. */
@@ -59,19 +55,66 @@ export function guestMayUse(tool: { name: string; integration?: string }, grante
   return granted || GUEST_TOOLS.has(tool.name) || (tool.integration !== undefined && OWN_SIGN_IN.has(tool.integration))
 }
 
+/** The chats a guest's message can be passed on in. My own private turns aren't one. */
+const PASS_ON_CHANNELS: ReadonlySet<string> = new Set(["cli", "teams", "bluebubbles", "telegram", "voice", "a2a", "mcp"])
+
+const NOT_A_NAME = /[/\\]|\.\./u
+
+const LOCAL_AUDIO = "only my family can have me play a file or a link on a call. a tone is fine."
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value.trim() : ""
+}
+
+export interface GuestCall {
+  friend: Person
+  agentRoot?: string
+  /** The await this turn woke for, when it woke for one. */
+  autonomousAwaitName?: string
+  attachmentIds?: readonly string[]
+  /** The chat this turn answers in. */
+  channel?: string
+}
+
 /** Why a guest's call to a tool they may use is refused, or null. */
-export function guestCallRefusal(name: string, args: Record<string, unknown>, turn: GuestTurn & { attachmentIds?: readonly string[] }): string | null {
-  if ((name === "resolve_await" || name === "cancel_await") && args.name !== turn.autonomousAwaitName) {
-    const own = name === "cancel_await" && turn.agentRoot && typeof args.name === "string" && turn.friend && awaitFiler(turn.agentRoot, path.basename(args.name)) === turn.friend.id
-    if (!own) return `${String(args.name)} isn't an await this person asked for, so i leave it alone here.`
+export function guestCallRefusal(name: string, args: Record<string, unknown>, turn: GuestCall): string | null {
+  switch (name) {
+    case "resolve_await":
+    case "cancel_await": {
+      if (text(args.name) === turn.autonomousAwaitName) return null
+      const own = name === "cancel_await" && turn.agentRoot && awaitFiler(turn.agentRoot, path.basename(text(args.name))) === turn.friend.id
+      return own ? null : `${String(args.name)} isn't an await this person asked for, so i leave it alone here.`
+    }
+    case "await_condition":
+      return text(args.alert) && text(args.alert) !== turn.channel ? "i can only come back to this person in the chat they asked in. leave alert out." : null
+    case "list_recent_attachments":
+      return turn.attachmentIds ? null : "i can't list attachments here, because the list covers every chat. use the attachment id shown with the message."
+    case "materialize_attachment":
+    case "describe_image": {
+      const id = text(args.attachment_id) || text(args.attachment_guid)
+      return id.startsWith("attachment:cli-local-file:") && !turn.attachmentIds?.includes(id) ? "that file is on my own machine, so only my family can open it." : null
+    }
+    case "voice_play_audio":
+      return args.source === "file" || args.source === "url" ? LOCAL_AUDIO : null
+    case "surface":
+      if (text(args.friendId) && text(args.friendId) !== turn.friend.id) return "here i can only reach the person this turn is for. leave friendId out or use their own."
+      if (text(args.delegationId) || text(args.imagePath) || text(args.phoneNumber)) return "here i can only send this person my words, in a chat of theirs. leave out delegationId, imagePath and phoneNumber."
+      return args.voiceAudioSource === "file" || args.voiceAudioSource === "url" || text(args.voiceAudioPath) || text(args.voiceAudioUrl) ? LOCAL_AUDIO : null
+    case "send_message": {
+      const to = [args.friendId, args.channel, args.key].map(text)
+      if (to.some((part) => NOT_A_NAME.test(part)) || to[0]!.toLowerCase() === SELF_FRIEND_ID || !PASS_ON_CHANNELS.has(to[1]!)) {
+        return "i can pass a message on to someone in one of their own chats. my own private turns are for my family; do it in this turn, or say what i can't do here."
+      }
+      return args.voiceAudioSource === "file" || args.voiceAudioSource === "url" || text(args.voiceAudioPath) || text(args.voiceAudioUrl) ? LOCAL_AUDIO : null
+    }
+    default:
+      return null
   }
-  if (name === "list_recent_attachments" && !turn.attachmentIds) return "i can't list attachments here, because the list covers every chat. use the attachment id shown with the message."
-  if (name === "voice_play_audio" && (args.source === "file" || args.source === "url")) return "only my family can have me play a file or a link on a call. a tone is fine."
-  if (name === "send_message") {
-    if (args.friendId === SELF_FRIEND_ID || args.channel === "inner") return "only my family can hand work to my own private turns. do it in this turn, or say what i can't do here."
-    if (args.voiceAudioSource === "file" || args.voiceAudioSource === "url") return "only my family can have me play a file or a link on a call."
-  }
-  return null
+}
+
+/** What someone gets when a guest has me pass a message on: whose words these are comes first, so a later turn never takes them for mine. */
+export function passedOnFrom(friend: Pick<FriendRecord, "id" | "name">, content: string): string {
+  return `${(friend.name || friend.id).replace(/\s+/gu, " ").trim().slice(0, 80)} asked me to pass this on: ${content}`
 }
 
 export function guestToolRefusal(name: string): string {

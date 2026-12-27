@@ -141,18 +141,19 @@ describe("psyche conflict markers", () => {
     write("s".repeat(5000))
     fs.writeFileSync(path.join(root, "psyche", "IDENTITY.md"), "i".repeat(5000))
     fs.writeFileSync(path.join(root, "psyche", "TACIT.md"), "short")
-    const { soul, identity, tacit } = voicePsycheExcerpts(root)
+    const { soul, identity, tacit } = voicePsycheExcerpts(root, { trustLevel: "family" })
     expect(soul).toBe(`${"s".repeat(1600)}\n[truncated for low-latency voice]`)
     expect(identity.startsWith("i".repeat(3200))).toBe(true)
     expect(identity.length).toBe(3200 + "\n[truncated for low-latency voice]".length)
     expect(tacit).toBe("short")
+    expect(voicePsycheExcerpts(root, { trustLevel: "friend" })).toMatchObject({ soul, tacit: "" })
   })
 
   it("twilio gets the last good text when the file has markers", () => {
     write("good soul")
-    voicePsycheExcerpts(root)
+    voicePsycheExcerpts(root, undefined)
     write(CONFLICTED)
-    expect(voicePsycheExcerpts(root).soul).toBe("good soul")
+    expect(voicePsycheExcerpts(root, undefined).soul).toBe("good soul")
   })
 })
 
