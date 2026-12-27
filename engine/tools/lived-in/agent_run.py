@@ -304,6 +304,7 @@ def _stop_adopted() -> None:
         except ChildProcessError:
             return
         time.sleep(0.01)
+    raise TimeoutError("some are still running")
 
 
 def _command(pipe: Connection, caller: int, command: List[str], env: Dict[str, str],
@@ -411,7 +412,10 @@ def _serve(pipe: Connection, caller: int) -> None:
             pass
         processes.close()
         if sys.platform == "linux":
-            _stop_adopted()
+            try:
+                _stop_adopted()
+            except OSError as err:  # Still remove the files.
+                print(f"[lived-in] could not stop every process of {root}: {err}", file=sys.stderr)
         if not keep:
             files.remove()
 

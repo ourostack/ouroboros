@@ -1902,7 +1902,10 @@ class World:
     def shut_down(self) -> None:
         """Stops the daemon the way a person does, and expects it to end cleanly."""
         code, _, said = self.run_cli("down")
-        ended = self.daemon.wait(timeout=10) if code == 0 else None
+        try:
+            ended = self.daemon.wait(timeout=10) if code == 0 else None
+        except subprocess.TimeoutExpired:
+            ended = "still running after 10s"
         if ended != 0:
             raise HarnessError(f"`ouro-v2 down` exited {code}, the daemon {ended}: {said}")
         self.stop_daemon()
