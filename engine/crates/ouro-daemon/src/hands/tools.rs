@@ -1449,13 +1449,11 @@ impl DaemonTools {
                 {
                     return previous;
                 }
-                // With no local receipt, forwarding a taken-over turn could toggle the
-                // original tapback on a third machine that has never seen this call.
-                if turn
-                    .as_deref()
-                    .is_some_and(|turn| copies.started_elsewhere(turn))
+                if let Some(turn) = turn.as_deref()
+                    && let Some(previous) =
+                        copies.tapback_on_takeover(turn, ctx, &idempotency_key, &input, cancel)
                 {
-                    return Err(TAPBACK_UNCONFIRMED.into());
+                    return previous;
                 }
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {

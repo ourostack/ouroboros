@@ -84,6 +84,8 @@ pub enum For {
     Whereabouts,
     ReadChat,
     ListScheduledTasks,
+    /// Looks up a previous tapback on its executor. Never a request to send.
+    TapbackReceipt,
     /// No tool: [`texts`] answers it.
     TakeText,
 }
@@ -99,6 +101,7 @@ impl For {
             Self::Whereabouts => "whereabouts",
             Self::ReadChat => "read_chat",
             Self::ListScheduledTasks => "list_scheduled_tasks",
+            Self::TapbackReceipt => "tapback_receipt",
             Self::TakeText => "take_text",
         }
     }
@@ -964,10 +967,47 @@ impl Copies {
         id[..16].iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// Another copy can have started this turn before the sense moved here. Its note
-    /// proves it had the turn, not which tapbacks it made.
-    pub(crate) fn started_elsewhere(&self, turn: &str) -> bool {
-        lock(&self.state).any_says(turn, |t| t.started_ms.is_some())
+    /// Only ask a prior executor for a receipt. Never forward a send to the machine
+    /// that happens to have the sense now: it could toggle the original reaction off.
+    pub(crate) fn tapback_on_takeover(
+        &self,
+        turn: &str,
+        ctx: &ouro_core::ToolContext,
+        key: &str,
+        input: &Value,
+        cancel: &CancelToken,
+    ) -> Option<Result<String, String>> {
+        let state = lock(&self.state);
+        let started = |t: &RecentTurn| answers(&t.key) == answers(turn) && t.started_ms.is_some();
+        let mut previous = state
+            .peers
+            .values()
+            .filter(|p| p.note.turns.iter().any(started));
+        let peer = previous.next()?;
+        let sense = input["sense"].as_str()?.trim();
+        if previous.next().is_some()
+            || !peer.alive(self.clock.now_ms())
+            || !peer.note.senses.iter().any(|s| s == sense)
+        {
+            return Some(Err(TAPBACK_UNCONFIRMED.into()));
+        }
+        let to = (peer.note.machine.clone(), peer.note.name.clone());
+        drop(state);
+        let query = json!({"key":key, "request":input});
+        Some(
+            match self.ask_once(
+                For::TapbackReceipt,
+                (&to.0, &to.1),
+                &ctx.session_id,
+                ctx.trust,
+                &query,
+                cancel,
+            ) {
+                End::Said(Ok(receipt)) => Ok(receipt),
+                End::Said(Err(e)) => Err(e.why),
+                _ => Err(TAPBACK_UNCONFIRMED.into()),
+            },
+        )
     }
 
     /// The call to leave, and whether another machine had left it before.
@@ -1153,6 +1193,11 @@ impl Copies {
             Err(format!("{} didn't get to this in time", self.place.name))
         } else if let Some(said) = made_before.clone() {
             said
+        } else if call.tool == For::TapbackReceipt {
+            let session = call.session.strip_suffix(" on another machine")?;
+            let key = call.input["key"].as_str()?;
+            self.previous_tapback(session, key, &call.input["request"])
+                .unwrap_or_else(|| Err(TAPBACK_UNCONFIRMED.into()))
         } else if call.tool == For::TakeText && (connected || call.input["words"].is_null()) {
             self.take_text(host.as_ref(), &call.from, &call.input)
         } else if call.tool != For::TakeText && (again || connected) {
@@ -1262,9 +1307,18 @@ impl Copies {
                     && row.action == ouro_sense_sdk::method::OUTBOUND
                     && let Some(sent) = row.receipt
                 {
+                    let address = (to.sense == "a2a")
+                        .then(|| {
+                            ouro_sense_sdk::current_did(
+                                &self.place.bundle.join("friends"),
+                                to.conversation_id,
+                            )
+                        })
+                        .flatten();
                     if !payload.is_some_and(|p| {
                         p.payload["idempotency_key"] == candidate
-                            && p.payload["conversation_id"] == to.conversation_id
+                            && (p.payload["conversation_id"] == to.conversation_id
+                                || address.is_some_and(|id| p.payload["conversation_id"] == id))
                             && p.payload["in_reply_to"] == json!(to.in_reply_to)
                     }) {
                         return Some(Err("The saved message does not match this chat and reply. Check the original request.".into()));

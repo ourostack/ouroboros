@@ -3851,6 +3851,78 @@ fn a_tapback_is_not_repeated_when_the_sense_moves_before_takeover() {
 }
 
 #[test]
+fn a_known_takeover_reads_a_handed_tapback_without_asking_for_a_new_send() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = json!({"sense":"teams","conversation_id":"a:chat","react":"heart","react_to":"photo","text":"At seven."});
+    let mut req = TurnRequest::new("desk", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("known-handoff".into());
+    let local = first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    assert!(local.text.contains("\"handed\":true"), "{}", local.text);
+    w.pass(MINUTE, &up);
+    let runner = second.daemon.clone();
+    let retry = until_sent(
+        &w,
+        &up,
+        std::thread::spawn(move || runner.run_turn(&req, &SyntheticModel).unwrap()),
+    );
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    println!("Known takeover: {}", retry.text);
+    assert!(retry.delivered.is_empty());
+    assert!(
+        retry.text.contains("\"handed\":true") && retry.text.contains("\"reacted\":true"),
+        "{}",
+        retry.text
+    );
+    assert_eq!(
+        teams
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == "heart on photo")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_tapback_retry_accepts_the_same_peer_after_an_address_change() {
+    let w = World::new();
+    let first = w.start("mini");
+    let record = json!({"id":"peer","name":"Peer","trustLevel":"family",
+        "externalIds":[{"provider":"a2a-agent","externalId":"did:key:current"}],
+        "retiredDids":{"did:key:retired":"did:key:current"}});
+    std::fs::write(w.root("mini").join("friends/peer.json"), record.to_string()).unwrap();
+    let sent = Arc::default();
+    let peer = Phone {
+        sent: Arc::clone(&sent),
+        chat: Arc::default(),
+        clock: w.clock.clone(),
+        unconfirmed: false,
+    };
+    let _client = w.connect_as("a2a", &first, Capabilities::default(), Arc::new(peer));
+    let input = json!({"sense":"a2a","conversation_id":"did:key:retired","text":"At seven.","react":"heart","react_to":"photo"});
+    for _ in 0..2 {
+        let out = tapback_from(&first, &input).join().unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let receipt: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(receipt["delivered"], true);
+        assert_eq!(receipt["reacted"], false);
+    }
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn a_resumed_tapback_with_text_credits_the_bare_chat_id() {
     use ouro_core::{ContentBlock as Block, Message};
     let (_world, first, _second, teams) = teams_on_the_first();
