@@ -1243,6 +1243,18 @@ mod tests {
             assert!(why.contains(unit), "{why}");
             assert!(!home.join(".config/systemd/user").exists());
         }
+        let offline = |_: &str, _: &[&str]| Err("no user manager".to_string());
+        let why = keep(
+            &offline,
+            home,
+            "me",
+            &bundle,
+            Path::new("/opt/ouro-v2"),
+            false,
+        )
+        .unwrap_err();
+        assert!(why.contains("no user manager"), "{why}");
+        assert!(!home.join(".config/systemd/user").exists());
     }
 
     #[test]

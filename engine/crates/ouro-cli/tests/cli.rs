@@ -1854,7 +1854,7 @@ mod first_up {
               daemon-reload) echo reload >> "$HOME/changes";;
               is-enabled) test -f "$HOME/$3.enabled";;
               is-active) test ! -f "$HOME/no-manager"; test -f "$HOME/$3.active";;
-              show) if [ "$3" = --property=Version ]; then echo 255; exit; fi
+              show) if [ "$3" = --property=LoadState ]; then echo not-found; exit; fi
                 unit="$HOME/.config/systemd/user/$5"; test -f "$unit"; echo "$unit";;
               enable) name=${4:-$3}; echo "$name" >> "$HOME/changes"; : > "$HOME/$name.enabled"
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
