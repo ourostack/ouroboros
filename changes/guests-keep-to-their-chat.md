@@ -1,0 +1,1 @@
+A turn begun by someone below family now gets a smaller set of the agent's tools: replying, their own attachments and preferences, reminders, passing a message on, looking things up on the web, and whatever a product gives that person. The rest is family's, and a refusal says so. A reminder a guest asked for runs with the guest's set when it fires.
