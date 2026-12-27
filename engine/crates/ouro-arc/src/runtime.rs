@@ -28,6 +28,7 @@ const SESSION_HISTORY_BLOB_PREFIX: &str = "session_history:";
 
 const RUNTIME_VERSION: &str = "runtime_version_told";
 const OBSERVED_VERSION: &str = "runtime_version_observed";
+const METADATA_VERSION: &str = "runtime_version_metadata";
 
 fn runtime_version(conn: &rusqlite::Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
@@ -738,8 +739,8 @@ impl ArcStore {
         })
     }
 
-    /// An older daemon only refreshes bundle-meta.json. If its version differs from the last
-    /// boot recorded here, use it as the baseline, without overwriting a pending notice.
+    /// A pre-notice daemon only refreshes bundle-meta.json. A change since we last saw the
+    /// file is evidence of that run, but must not replace a still-pending notice.
     pub fn observe_runtime_version(&self, bundle: &std::path::Path, current: &str) -> Result<()> {
         let refresh = self.transaction(|tx| {
             let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle))?;
@@ -754,20 +755,21 @@ impl ArcStore {
                 });
             let told = runtime_version(tx.conn(), RUNTIME_VERSION)?;
             let observed = runtime_version(tx.conn(), OBSERVED_VERSION)?;
-            if told.is_none() || told == observed {
+            let marker = runtime_version(tx.conn(), METADATA_VERSION)?;
+            if told.is_none() || (told == observed && previous != marker.as_deref()) {
                 let baseline = previous.or(told.as_deref()).unwrap_or(current);
                 record_version(tx.conn(), RUNTIME_VERSION, Some(baseline))?;
             }
-            // Persist the baseline first. Until the file is refreshed, its stale version
-            // cannot be evidence of another boot, even if this process stops mid-write.
-            let synced = previous == Some(current);
-            record_version(tx.conn(), OBSERVED_VERSION, synced.then_some(current))?;
-            Ok(!synced)
+            // Keep what we actually read until the write succeeds. The same stale marker
+            // after a failed write is not a rollback, but a different one still counts.
+            record_version(tx.conn(), OBSERVED_VERSION, Some(current))?;
+            record_version(tx.conn(), METADATA_VERSION, previous)?;
+            Ok(previous != Some(current))
         })?;
         if refresh {
             self.transaction(|tx| {
                 crate::update_bundle_runtime_version(bundle, current)?;
-                record_version(tx.conn(), OBSERVED_VERSION, Some(current))
+                record_version(tx.conn(), METADATA_VERSION, Some(current))
             })?;
         }
         Ok(())
