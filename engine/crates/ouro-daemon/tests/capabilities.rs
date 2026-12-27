@@ -694,7 +694,8 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     d.run_turn(&ask, &SyntheticModel).unwrap();
     let (habits_raw, habits_err) = last_tool_result_from_sessions(&root);
     assert!(!habits_err, "{habits_raw}");
-    let habits_json: Value = serde_json::from_str(&habits_raw).unwrap();
+    let habits_json: Value =
+        serde_json::from_str(ouro_core::outside::unmarked(&habits_raw)).unwrap();
     // The bundle's habit beside the built-in heartbeat and AX review every agent has.
     assert_eq!(habits_json["row_count"], 3, "{habits_json}");
     let ids: Vec<&str> = habits_json["rows"]
