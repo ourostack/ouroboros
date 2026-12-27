@@ -89,6 +89,7 @@ export function classifyAttachmentKind(mimeType?: string, displayName?: string):
   const extension = path.extname(displayName ?? "").toLowerCase()
 
   if (normalizedMime.startsWith("image/")) return "image"
+  if ((!normalizedMime || normalizedMime === "application/octet-stream") && /^\.(hei[cf]|jpe?g)$/.test(extension)) return "image"
   if (normalizedMime.startsWith("audio/")) return "audio"
   if (
     normalizedMime.startsWith("text/")

@@ -1,5 +1,5 @@
 import * as fs from "node:fs"
-import * as os from "node:os"
+import os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
@@ -55,6 +55,7 @@ describe("normalizeImageForVision", () => {
   })
 
   it("uses the built-in sips helpers when no overrides are supplied", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("darwin")
     vi.resetModules()
     const execFile = vi.fn((_: string, args: string[], callback: (error: Error | null, stdout?: string, stderr?: string) => void) => {
       if (args[0] === "-g") {
@@ -99,6 +100,7 @@ describe("normalizeImageForVision", () => {
   })
 
   it("uses the built-in Quick Look fallback and can emit a png result", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("darwin")
     vi.resetModules()
     const execFile = vi.fn((file: string, args: string[], callback: (error: Error | null, stdout?: string, stderr?: string) => void) => {
       if (file === "/usr/bin/sips" && args[0] === "-g" && args[2] === "/tmp/capture.bmp") {
@@ -150,6 +152,7 @@ describe("normalizeImageForVision", () => {
   })
 
   it("surfaces a narrow Quick Look error when no rasterized candidate is produced", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("darwin")
     vi.resetModules()
     const execFile = vi.fn((file: string, args: string[], callback: (error: Error | null, stdout?: string, stderr?: string) => void) => {
       if (file === "/usr/bin/sips" && args[0] === "-g") {
@@ -188,6 +191,7 @@ describe("normalizeImageForVision", () => {
   })
 
   it("falls back to the child-process error message when sips or Quick Look provide no stderr or stdout", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("darwin")
     vi.resetModules()
     const execFile = vi.fn((file: string, args: string[], callback: (error: Error | null, stdout?: string, stderr?: string) => void) => {
       if (file === "/usr/bin/sips" && args[0] === "-g") {

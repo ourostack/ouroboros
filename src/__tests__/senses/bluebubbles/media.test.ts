@@ -1,6 +1,7 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
+import sharp from "sharp"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const testState = vi.hoisted(() => ({
@@ -62,6 +63,7 @@ afterEach(() => {
 
 describe("BlueBubbles media hydration", () => {
   it("hydrates image attachments into image input parts", async () => {
+    const jpeg = await sharp({ create: { width: 8, height: 8, channels: 3, background: "blue" } }).jpeg().toBuffer()
     const { hydrateBlueBubblesAttachments } = await import("../../../senses/bluebubbles/media")
     const result = await hydrateBlueBubblesAttachments(
       [
@@ -83,7 +85,7 @@ describe("BlueBubbles media hydration", () => {
       },
       {
         fetchImpl: vi.fn().mockResolvedValue(
-          new Response(Buffer.from("image-bytes"), {
+          new Response(jpeg, {
             status: 200,
             headers: { "content-type": "image/jpeg" },
           }),
@@ -97,7 +99,7 @@ describe("BlueBubbles media hydration", () => {
         {
           type: "image_url",
           image_url: {
-            url: `data:image/jpeg;base64,${Buffer.from("image-bytes").toString("base64")}`,
+            url: `data:image/jpeg;base64,${jpeg.toString("base64")}`,
             detail: "auto",
           },
         },
@@ -1601,6 +1603,67 @@ describe("BlueBubbles media hydration — capability-aware image routing", () =>
     ])
   })
 
+  it("normalizes a Linux iPhone photo even for native vision, and reports a broken oversized JPEG", async () => {
+    const { default: nodeOs } = await import("node:os")
+    vi.spyOn(nodeOs, "platform").mockReturnValue("linux")
+    const { hydrateBlueBubblesAttachments } = await import("../../../senses/bluebubbles/media")
+    const result = await hydrateBlueBubblesAttachments(
+      [{ guid: "g1", transferName: "phone.HEIC" }, { guid: "g2", transferName: "broken.jpg", mimeType: "image/jpeg" }],
+      baseConfig(), baseChannel(), {
+        chatModel: "claude-opus-5-5",
+        fetchImpl: vi.fn()
+          .mockResolvedValueOnce(new Response(fs.readFileSync(path.resolve(import.meta.dirname, "../../heart/attachments/corners.heic"))))
+          .mockResolvedValueOnce(new Response(Buffer.alloc(5 * 1024 * 1024 + 1))),
+      },
+    )
+    expect(result.inputParts).toHaveLength(1)
+    const part = result.inputParts[0]
+    expect(part.type === "image_url" && part.image_url.url.startsWith("data:image/jpeg;base64,")).toBe(true)
+    expect(result.notices[0]).toMatch(/broken\.jpg.*damaged.*JPEG or PNG/)
+  })
+
+  it.each(["image/jpeg", "application/octet-stream"])("uses the downloaded HEIC bytes despite a %s response header", async (contentType) => {
+    const { default: nodeOs } = await import("node:os")
+    vi.spyOn(nodeOs, "platform").mockReturnValue("linux")
+    const { hydrateBlueBubblesAttachments } = await import("../../../senses/bluebubbles/media")
+    const buffer = fs.readFileSync(path.resolve(import.meta.dirname, "../../heart/attachments/corners.heic"))
+    const result = await hydrateBlueBubblesAttachments(
+      [{ guid: "g1", transferName: "phone", mimeType: "image/heic" }],
+      baseConfig(), baseChannel(), {
+        chatModel: "claude-opus-5-5",
+        fetchImpl: vi.fn().mockResolvedValue(new Response(buffer, { headers: { "content-type": contentType } })),
+      },
+    )
+    const part = result.inputParts[0]
+    expect(part.type === "image_url" && part.image_url.url.startsWith("data:image/jpeg;base64,/9j/")).toBe(true)
+  })
+
+  it.each([
+    ["image/heic", "image/jpeg"],
+    ["image/heic", "application/octet-stream"],
+    ["image/jpeg", "application/octet-stream"],
+    ["image/jpeg", "image/png"],
+  ])("rejects a truncated %s photo even when the download says %s", async (mimeType, contentType) => {
+    const { default: nodeOs } = await import("node:os")
+    vi.spyOn(nodeOs, "platform").mockReturnValue("linux")
+    const { hydrateBlueBubblesAttachments } = await import("../../../senses/bluebubbles/media")
+    const buffer = mimeType === "image/jpeg" ? Buffer.from([255, 216, 255, 224, 0, 16, 74])
+      : fs.readFileSync(path.resolve(import.meta.dirname, "../../heart/attachments/corners.heic")).subarray(0, 7)
+    const result = await hydrateBlueBubblesAttachments(
+      [{ guid: "g1", transferName: "phone", mimeType, totalBytes: 5 * 1024 * 1024 + 1 }],
+      baseConfig(), baseChannel(), {
+        chatModel: "claude-opus-5-5",
+        fetchImpl: vi.fn().mockResolvedValue(new Response(buffer, { headers: { "content-type": contentType } })),
+      },
+    )
+    expect(result.inputParts).toEqual([])
+    expect(result.notices[0]).toMatch(/phone.*damaged.*JPEG or PNG/)
+    const { materializeAttachment } = await import("../../../heart/attachments/materialize")
+    await expect(materializeAttachment("testagent", "attachment:bluebubbles:g1", {
+      agentRoot: testState.agentRoot, variant: "vision_safe",
+    })).rejects.toThrow(/damaged.*JPEG or PNG/)
+  })
+
   it("non-vision chat model: fires VLM and replaces image_url with a text part", async () => {
     const { hydrateBlueBubblesAttachments } = await import("../../../senses/bluebubbles/media")
     const vlmDescribe = vi.fn(async () => "a tabby cat sitting on a keyboard")
@@ -2018,6 +2081,7 @@ describe("BlueBubbles media hydration — capability-aware image routing", () =>
   })
 
   it("jpeg image with non-vision chat model: supported VLM format", async () => {
+    const jpeg = await sharp({ create: { width: 8, height: 8, channels: 3, background: "blue" } }).jpeg().toBuffer()
     const { hydrateBlueBubblesAttachments } = await import("../../../senses/bluebubbles/media")
     const vlmDescribe = vi.fn(async () => "jpeg desc")
     const result = await hydrateBlueBubblesAttachments(
@@ -2026,7 +2090,7 @@ describe("BlueBubbles media hydration — capability-aware image routing", () =>
       baseChannel(),
       {
         fetchImpl: vi.fn().mockResolvedValue(
-          new Response(Buffer.from("jpeg-bytes"), {
+          new Response(jpeg, {
             status: 200,
             headers: { "content-type": "image/jpeg" },
           }),

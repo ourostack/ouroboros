@@ -103,6 +103,8 @@ ouro use --agent <agent> --lane inner --provider <provider> --model <model>
 
 Inbound attachment descriptions (including Teams screenshots) and `describe_image` use the owning agent's configured `outward` provider and model. Vision-capable models receive normalized image bytes through the existing provider adapter: Copilot handles its vision header and Responses conversion, and Anthropic handles native image blocks. No additional provider's key is required. Description requests have no tools and do not receive the conversation history.
 
+On Linux, v1 uses the image libraries installed with the harness to assemble and rotate HEIC photos and fit large pictures within the 5 MiB limit. It keeps the original. If conversion fails, the agent gets the reason in the turn instead of an unreadable picture.
+
 When the selected provider is MiniMax and its chat model lacks native vision, its existing VLM endpoint uses that same agent's MiniMax credential. Other non-vision models return an explicit unsupported-model error with **human-choice** guidance to select a vision-capable outward model. Authentication, provider and incomplete-response failures remain visible; image understanding never silently switches providers.
 
 `ouro use` changes the provider/model choice in `agent.json`. It does not create or update credentials. For an agent on ouro-v2 it runs `ouro-v2 models --use`, which always tests the model first, so `--force` works only for agents on v1. ouro-v2 syncs its own agents' bundles, so `ouro use` runs no bundle sync for them.

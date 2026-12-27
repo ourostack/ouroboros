@@ -296,8 +296,10 @@
     "ajv": "^8.20.0",
     "better-sqlite3": "13.0.2",
     "fast-glob": "^3.3.3",
+    "libheif-js": "1.23.7",
     "openai": "^6.27.0",
     "semver": "^7.8.6",
+    "sharp": "^0.35.6",
     "shell-quote": "^1.8.4",
     "ws": "^8.20.0"
   },

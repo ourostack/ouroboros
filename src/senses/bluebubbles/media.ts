@@ -1,5 +1,5 @@
 import * as fs from "node:fs/promises"
-import * as os from "node:os"
+import os, { tmpdir } from "node:os"
 import * as path from "node:path"
 import OpenAI from "openai"
 import { emitNervesEvent } from "../../nerves/runtime"
@@ -7,7 +7,7 @@ import { getAgentName, getAgentRoot } from "../../heart/identity"
 import { transcribeAudioFile, voiceNoteWords } from "../../heart/attachments/transcribe-audio"
 import { IMAGE_DESCRIPTION_TEXT, imageDescriptionPrompt } from "../../heart/attachments/understand"
 import { getModelCapabilities } from "../../heart/model-capabilities"
-import { normalizeImageForVision } from "../../heart/attachments/image-normalize"
+import { needsPhotoCheck, normalizeImageForVision } from "../../heart/attachments/image-normalize"
 import { cacheRecentAttachment } from "../../heart/attachments/store"
 import {
   buildBlueBubblesAttachmentRecord,
@@ -134,7 +134,7 @@ async function transcribeAudioWithWhisperCpp(
   params: BlueBubblesAudioTranscriptionParams,
   modelFetchImpl: typeof fetch = fetch,
 ): Promise<string> {
-  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-bb-audio-"))
+  const workDir = await fs.mkdtemp(path.join(tmpdir(), "ouro-bb-audio-"))
   const filename = sanitizeFilename(describeAttachment(params.attachment))
   const audioPath = path.join(workDir, `${path.parse(filename).name}${fileExtensionForAudio(params.attachment, params.contentType)}`)
   try {
@@ -173,7 +173,6 @@ export async function hydrateBlueBubblesAttachments(
       : null
     try {
       const downloaded = await downloadBlueBubblesAttachment(attachment, config, channelConfig, fetchImpl)
-      const base64 = downloaded.buffer.toString("base64")
       const byteCount = downloaded.buffer.length
       const persistedRecord = initialRecord && initialRecord.source === "bluebubbles"
         ? await persistBlueBubblesAttachmentSource(
@@ -190,11 +189,28 @@ export async function hydrateBlueBubblesAttachments(
 
       if (isBlueBubblesImageAttachment(attachment, downloaded.contentType)) {
         const mimeType = downloaded.contentType ?? "application/octet-stream"
+        const normalizedImage = async () => {
+          if (!persistedRecord?.sourceData.localPath) {
+            throw new Error("image attachment could not be persisted for normalization")
+          }
+          const normalized = await normalizeImageForVision({
+            attachment: persistedRecord,
+            sourcePath: persistedRecord.sourceData.localPath,
+            agentName,
+            agentRoot,
+          })
+          return {
+            buffer: normalized.path === persistedRecord.sourceData.localPath ? downloaded.buffer : await fs.readFile(normalized.path),
+            mimeType: normalized.mimeType ?? persistedRecord.mimeType ?? "image/jpeg",
+          }
+        }
         if (visionCapable) {
+          const checkPhoto = os.platform() === "linux" && needsPhotoCheck(mimeType, name, downloaded.buffer)
+          const image = checkPhoto ? await normalizedImage() : { buffer: downloaded.buffer, mimeType }
           inputParts.push({
             type: "image_url",
             image_url: {
-              url: `data:${mimeType};base64,${base64}`,
+              url: `data:${image.mimeType};base64,${image.buffer.toString("base64")}`,
               detail: "auto",
             },
           })
@@ -205,9 +221,9 @@ export async function hydrateBlueBubblesAttachments(
             message: "bluebubbles media hydrate",
             meta: {
               attachmentGuid: attachment.guid,
-              mimeType,
-              byteCount,
-              hydrationPath: "native-passthrough",
+              mimeType: image.mimeType,
+              byteCount: image.buffer.length,
+              hydrationPath: image.buffer === downloaded.buffer ? "native-passthrough" : "native-normalized",
             },
           })
           continue
@@ -219,23 +235,12 @@ export async function hydrateBlueBubblesAttachments(
               "no VLM describer configured — wire a vlmDescribe dep or configure a vision-capable chat model",
             )
           }
-          if (!persistedRecord?.sourceData.localPath) {
-            throw new Error("image attachment could not be persisted for normalization")
-          }
-          const normalized = await normalizeImageForVision({
-            attachment: persistedRecord,
-            sourcePath: persistedRecord.sourceData.localPath,
-            agentName,
-            agentRoot,
-          })
-          const normalizedBuffer = await fs.readFile(normalized.path)
-          const normalizedMime = normalized.mimeType ?? persistedRecord.mimeType ?? "image/jpeg"
-          const dataUrl = `data:${normalizedMime};base64,${normalizedBuffer.toString("base64")}`
+          const image = await normalizedImage()
           const description = await deps.vlmDescribe({
             prompt: imageDescriptionPrompt(deps.userText),
-            imageDataUrl: dataUrl,
+            imageDataUrl: `data:${image.mimeType};base64,${image.buffer.toString("base64")}`,
             attachmentGuid: attachment.guid,
-            mimeType: normalizedMime,
+            mimeType: image.mimeType,
             chatModel,
           })
           inputParts.push({
@@ -264,6 +269,7 @@ export async function hydrateBlueBubblesAttachments(
         continue
       }
 
+      const base64 = downloaded.buffer.toString("base64")
       if (isAudioAttachment(attachment, downloaded.contentType)) {
         const audioFormat = audioFormatForInput(downloaded.contentType, attachment)
         if (preferAudioInput && audioFormat) {
