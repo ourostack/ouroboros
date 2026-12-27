@@ -20,8 +20,7 @@ describe("a message whose reply is uncertain", () => {
     }
   })
 
-  it("bounds the body wait even if a peer sends whitespace forever and honors earlier caller cancellation", async () => {
-    const caller = new AbortController()
+  it("bounds the body wait even if a peer sends whitespace forever", async () => {
     const deadline = new AbortController()
     const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal)
     const fetchImpl = vi.fn(async (_url, init) => new Response(new ReadableStream({
@@ -31,18 +30,28 @@ describe("a message whose reply is uncertain", () => {
       },
     })))
     try {
-      const canceled = sendA2AMessage({ ...send, fetchImpl, signal: caller.signal })
-      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1))
-      caller.abort(new Error("stop now"))
-      await expect(canceled).rejects.toThrow("stop now")
       const timedOut = sendA2AMessage({ ...send, fetchImpl })
-      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
+      await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1))
+      // An agent's own send holds up its other turns, so it waits no longer than it always has.
+      expect(timeout).toHaveBeenCalledWith(5 * 60_000)
       deadline.abort()
       await expect(timedOut).rejects.toThrow(/timed out.*may already have run/i)
-      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
     } finally {
       timeout.mockRestore()
     }
+  })
+})
+
+describe("a message that never reached the peer", () => {
+  it("says so when the connection is refused or a proxy page answers, instead of warning that it may have run", async () => {
+    const send = { endpointUrl: "https://peer/a2a", message: "act once" }
+    const refused = async () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("connect"), { code: "ECONNREFUSED" }) }) }
+    await expect(sendA2AMessage({ ...send, fetchImpl: refused }))
+      .rejects.toThrow("Could not connect to the A2A peer (ECONNREFUSED). The message was not delivered.")
+    const offline = async () => new Response("<html>tunnel offline</html>", { status: 404, statusText: "Not Found" })
+    await expect(sendA2AMessage({ ...send, fetchImpl: offline }))
+      .rejects.toThrow("A2A JSON-RPC request failed (404 Not Found). The message was not delivered.")
   })
 })
 

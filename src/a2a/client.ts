@@ -8,6 +8,9 @@ import type { A2AAgentCard, A2AJsonRpcRequest, A2AJsonRpcResponse, A2AMessage, A
 
 // Queue + turn + one heartbeat for transit: Copilot 2026-12-27, bound a peer that keeps writing but never answers; derived.
 const REPLY_TIMEOUT_MS = 2 * A2A_TURN_TIMEOUT_MS + A2A_REPLY_HEARTBEAT_MS
+// 5 min: Claude 2026-12-27, what Node's fetch already allowed these sends. An agent's own send holds up its other
+// turns, and a peer's heartbeats would now keep it waiting for the whole of the peer's turn (#3953); keeps today's.
+const AGENT_SEND_TIMEOUT_MS = 5 * 60_000
 
 /** The trimmed `did:key` a card serves, or undefined when the card is did-less. */
 export function cardDid(card: A2AAgentCard): string | undefined {
@@ -125,16 +128,40 @@ function methodNotFound(response: A2AJsonRpcResponse): boolean {
   return "error" in response && response.error.code === -32601
 }
 
+/** Failures that prove the request never reached the peer's agent. */
+const NOT_SENT_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"])
+
+function causeCodes(error: Error): string[] {
+  const cause = error.cause as { code?: unknown; errors?: Array<{ code?: unknown }> } | undefined
+  const codes = [cause?.code, ...(cause?.errors ?? []).map((inner) => inner.code)]
+  return codes.filter((code): code is string => typeof code === "string")
+}
+
+/** Gateway answers that can come after the request reached the agent: a bad gateway after the agent failed mid-turn,
+ * a gateway timeout, and Cloudflare's origin errors and timeouts. */
+const MAY_HAVE_ARRIVED_STATUSES = new Set([502, 504, 520, 521, 522, 523, 524])
+
+/** True when the direct attempt certainly did not reach the agent: a refused or unroutable connection, or a reply from
+ * something other than the agent (a tunnel or proxy page, except a gateway answer that can follow a delivery). */
+export function certainlyNotArrived(error: unknown): boolean {
+  if (error instanceof A2AHttpStatusError) return !error.deliveryUncertain && !MAY_HAVE_ARRIVED_STATUSES.has(error.status)
+  /* v8 ignore next -- fetch only throws Error instances @preserve */
+  if (!(error instanceof Error)) return false
+  const codes = causeCodes(error)
+  return codes.length > 0 && codes.every((code) => NOT_SENT_CODES.has(code))
+}
+
 /** A waiting send is one action. Losing its reply is not a reason to send it a second time. */
-async function postWaitingMessage(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, version: string, signal?: AbortSignal): Promise<A2AJsonRpcResponse> {
-  signal?.throwIfAborted()
-  const deadline = AbortSignal.timeout(REPLY_TIMEOUT_MS)
+async function postWaitingMessage(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, version: string, deadline: AbortSignal): Promise<A2AJsonRpcResponse> {
   try {
     return await postJsonRpc(endpointUrl, request, fetchImpl, version, {
-      strict: true, waitForTurn: true, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      strict: true, waitForTurn: true, signal: deadline,
     })
   } catch (error) {
-    signal?.throwIfAborted()
+    if (certainlyNotArrived(error)) {
+      const why = error instanceof A2AHttpStatusError ? error.message : `Could not connect to the A2A peer (${causeCodes(error as Error)[0]})`
+      throw new Error(`${why}. The message was not delivered.`, { cause: error })
+    }
     const reason = deadline.aborted ? "Timed out waiting for the A2A reply" : error instanceof A2AHttpStatusError ? error.message : "Lost the connection before receiving the A2A reply"
     throw new Error(`${reason}. The action may already have run. Check with the peer before sending again.`, { cause: error })
   }
@@ -162,7 +189,6 @@ export async function sendA2AMessage(input: {
   senderCardUrl?: string
   sessionKey?: string
   fetchImpl?: typeof fetch
-  signal?: AbortSignal
 }): Promise<A2ATask> {
   const fetchImpl = input.fetchImpl ?? fetch
   const messageId = randomUUID()
@@ -191,7 +217,8 @@ export async function sendA2AMessage(input: {
     meta: { endpointUrl: input.endpointUrl, messageId },
   })
 
-  let rpc = await postWaitingMessage(input.endpointUrl, request, fetchImpl, "0.3", input.signal)
+  const deadline = AbortSignal.timeout(AGENT_SEND_TIMEOUT_MS)
+  let rpc = await postWaitingMessage(input.endpointUrl, request, fetchImpl, "0.3", deadline)
   if (methodNotFound(rpc)) {
     rpc = await postWaitingMessage(input.endpointUrl, {
       ...request,
@@ -203,7 +230,7 @@ export async function sendA2AMessage(input: {
           role: "ROLE_USER",
         },
       },
-    }, fetchImpl, "1.0", input.signal)
+    }, fetchImpl, "1.0", deadline)
   }
   if ("error" in rpc) {
     throw new A2ARpcError(rpc.error)
@@ -246,7 +273,7 @@ export async function postA2AMessageEnvelope(input: {
     message: "posting sealed A2A message envelope (direct rung)",
     meta: { endpointUrl: input.endpointUrl },
   })
-  const options = { strict: true, waitForTurn: true, signal: AbortSignal.timeout(REPLY_TIMEOUT_MS) }
+  const options = { strict: true, signal: AbortSignal.timeout(AGENT_SEND_TIMEOUT_MS) }
   let rpc = await postJsonRpc(input.endpointUrl, request, fetchImpl, "0.3", options)
   if (methodNotFound(rpc)) {
     rpc = await postJsonRpc(input.endpointUrl, { ...request, method: "SendMessage" }, fetchImpl, "1.0", options)
@@ -374,7 +401,6 @@ export async function sendSealedA2AChat(input: {
   identity: DidKeyIdentity
   sodium?: Sodium
   fetchImpl?: typeof fetch
-  signal?: AbortSignal
   /** A durable seen ledger for replies (see `openChatMessage`). */
   seen?: SeenLedgerLike
 }): Promise<SealedA2AChatReply> {
@@ -382,7 +408,7 @@ export async function sendSealedA2AChat(input: {
   const sodium = input.sodium ?? await ready()
   const { card, peerDid, peerEd25519Pub, endpointUrl, conversationId, request } = await sealedChatRequest({ ...input, sodium, fetchImpl })
   emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_start", message: "sending sealed A2A chat message", meta: { endpointUrl, peerDid } })
-  const rpc = await postWaitingMessage(endpointUrl, request, fetchImpl, "1.0", input.signal)
+  const rpc = await postWaitingMessage(endpointUrl, request, fetchImpl, "1.0", AbortSignal.timeout(REPLY_TIMEOUT_MS))
   if ("error" in rpc) throw new A2ARpcError(rpc.error)
   const task = rpc.result as A2ATask
   const replyMessage = task?.status?.message as A2AMessage | undefined

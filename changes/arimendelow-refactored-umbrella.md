@@ -1,1 +1,0 @@
-`ouro a2a message` and `a2a_send_message` can wait past five minutes for a v1 peer's answer or its timeout. If the connection drops, the sender is warned to check before sending again, and the peer no longer records a lost reply as delivered.
