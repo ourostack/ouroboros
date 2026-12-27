@@ -96,12 +96,18 @@ fn a_send_between_approval_retirement_and_host_settlement_cannot_erase_another()
     check_refused_approval(Refusal::HostWindow);
 }
 
+#[test]
+fn a_later_live_push_does_not_overtake_an_earlier_provisional_send() {
+    check_refused_approval(Refusal::LiveWindow);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Refusal {
     Direct,
     Overflow,
     Retry,
     HostWindow,
+    LiveWindow,
 }
 
 fn check_refused_approval(case: Refusal) {
@@ -187,7 +193,7 @@ fn check_refused_approval(case: Refusal) {
         Err(ModelError::Refused("safety".into()))
     }));
     let store = world.daemon.arc_store().unwrap();
-    let report = if case == Refusal::HostWindow {
+    let report = if matches!(case, Refusal::HostWindow | Refusal::LiveWindow) {
         let cancel = CancelToken::new();
         let report = world
             .daemon
@@ -202,7 +208,13 @@ fn check_refused_approval(case: Refusal) {
             Some("safety")
         );
         let host = world.daemon.sense_host().unwrap();
-        world
+        if case == Refusal::LiveWindow {
+            // A second turn acquires the lock before the first owner journals refusal.
+            let ask = format!(r#"/tool sense_status {{"note":"{HOLD}"}}"#);
+            assert!(world.deliver_from(FAMILY_PHONE, "bridge", &ask));
+            world.model.wait_until_held();
+        }
+        let later = world
             .daemon
             .outbound_recorder("send_message")
             .send(
@@ -214,6 +226,17 @@ fn check_refused_approval(case: Refusal) {
                 Some("cli:w"),
             )
             .unwrap();
+        if case == Refusal::LiveWindow {
+            assert!(later.steered);
+            *world.model.after_hold.lock().unwrap() = Some(ScriptedModel::new(Box::new(|_, _| {
+                Ok(vec![
+                    ModelEvent::TextDelta(ouro_core::SILENT_REPLY.into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ])
+            })));
+            world.model.release();
+            assert!(host.wait_idle(WAIT));
+        }
         store
             .refuse_turn(
                 &original.inbound_key,
@@ -227,6 +250,36 @@ fn check_refused_approval(case: Refusal) {
         DaemonTurnRunner::new(world.daemon.clone(), world.model.clone(), LaneName::Outward)
             .refusal_settled(CHAT);
         assert_eq!(world.outbox.sent().len(), 2);
+        if case == Refusal::LiveWindow {
+            let physical: Vec<_> = world
+                .outbox
+                .sent()
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect();
+            assert_eq!(physical, [LINE, "Follow-up."]);
+            let next = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
+            turn(&world, "Which came first?", Trust::Friend, &next);
+            let now = world.daemon.clock().now_ms();
+            let guest = recent_exchange(&world.daemon, CHAT, Trust::Friend, now);
+            let family = recent_exchange(&world.daemon, CHAT, Trust::Family, now);
+            let prompt = sendable_messages(&next.requests()[0].messages)
+                .iter()
+                .map(|m| m.text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let order = [&prompt, &guest, &family].map(|surface| {
+                assert_eq!(surface.matches(LINE).count(), 1);
+                assert_eq!(surface.matches("Follow-up.").count(), 1);
+                assert!(!surface.contains("PRIVATE"));
+                surface.find(LINE).unwrap() < surface.find("Follow-up.").unwrap()
+            });
+            println!(
+                "physical order={physical:?}; first precedes follow-up [guest request, guest exchange, family exchange]={order:?}"
+            );
+            assert_eq!(order, [true; 3]);
+            return;
+        }
         report
     } else {
         world
@@ -393,6 +446,126 @@ fn check_refused_send(world: &World) {
     let next = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
     turn(world, "Did you send it?", Trust::Friend, &next);
     check_send(world, &next.requests()[0]);
+}
+
+#[test]
+fn interrupted_approval_recovery_keeps_the_delivered_send() {
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    let script = ScriptedModel::new(Box::new(|request, step| {
+        if step == 0 {
+            return Ok(vec![
+                ModelEvent::Block(ContentBlock::tool_use("reserve", "book", json!({}))),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]);
+        }
+        if request.messages.len() == 1 {
+            return Err(ModelError::Refused("safety".into()));
+        }
+        Ok(vec![
+            ModelEvent::TextDelta("PRIVATE repeating".into()),
+            ModelEvent::Stop(StopReason::MaxTokens),
+        ])
+    }));
+    *world.model.after_hold.lock().unwrap() = Some(script);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "PRIVATE reserve a seat"));
+    assert!(host.wait_idle(WAIT));
+    let store = world.daemon.arc_store().unwrap();
+    assert_eq!(store.list_session_approvals(CHAT).unwrap().len(), 1);
+    assert!(!send(&world.daemon));
+    clock.advance(60_000);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", "1"));
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(
+        world.outbox.sent().last().unwrap().1,
+        ouro_sense_host::runner::REFUSAL_REPLY
+    );
+    let calls = world.model.requests.lock().unwrap().clone();
+    assert!(
+        calls[1]
+            .messages
+            .last()
+            .unwrap()
+            .text()
+            .contains(&sent_by("cli:w", LINE))
+    );
+    assert_eq!(calls.last().unwrap().messages.len(), 1);
+    assert!(store.list_session_approvals(CHAT).unwrap().is_empty());
+    check_refused_send(&world);
+}
+
+#[test]
+fn a_delayed_live_push_cannot_duplicate_a_checkpoint_in_clean_recovery() {
+    let (world, _) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    let ask = format!(r#"/tool sense_status {{"note":"{HOLD}"}}"#);
+    assert!(world.deliver_from(FAMILY_PHONE, "bridge", &ask));
+    world.model.wait_until_held();
+    assert!(send(&world.daemon));
+    let store = world.daemon.arc_store().unwrap();
+    let producer = host.clone();
+    *world.model.after_hold.lock().unwrap() =
+        Some(ScriptedModel::new(Box::new(move |request, step| {
+            match step {
+                0 => Err(ModelError::Invalid("interrupted".into())),
+                1 => {
+                    assert_eq!(request.messages.len(), 1);
+                    // Replay only the enqueue, using the original checkpoint ID.
+                    let stored: Vec<ouro_core::Message> =
+                        serde_json::from_str(&store.session_history_blob(CHAT).unwrap().unwrap())
+                            .unwrap();
+                    let id = stored
+                        .iter()
+                        .flat_map(|m| &m.read_notes)
+                        .find(|id| id.starts_with("send:"))
+                        .unwrap();
+                    producer
+                        .steer_active_note("imessage", "bridge", &sent_by("cli:w", LINE), Some(id))
+                        .unwrap();
+                    Ok(vec![
+                        ModelEvent::Block(ContentBlock::tool_use(
+                            "look",
+                            "sense_status",
+                            json!({}),
+                        )),
+                        ModelEvent::Stop(StopReason::ToolUse),
+                    ])
+                }
+                _ => Ok(reply(0)),
+            }
+        })));
+    world.model.release();
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(
+        world
+            .outbox
+            .sent()
+            .iter()
+            .filter(|(_, line)| line == LINE)
+            .count(),
+        1
+    );
+    assert_eq!(world.outbox.sent().last().unwrap().1, "Noted.");
+    let copies = world
+        .history(CHAT)
+        .iter()
+        .filter(|(_, text)| text.contains(&sent_by("cli:w", LINE)))
+        .count();
+    let now = world.daemon.clock().now_ms();
+    let guest = recent_exchange(&world.daemon, CHAT, Trust::Friend, now);
+    let family = recent_exchange(&world.daemon, CHAT, Trust::Family, now);
+    let next = ScriptedModel::new(Box::new(|_, _| Ok(reply(0))));
+    turn(&world, "Did it go?", Trust::Friend, &next);
+    let prompt = sendable_messages(&next.requests()[0].messages)
+        .iter()
+        .map(|m| m.text())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let counts = [&guest, &family, &prompt].map(|surface| surface.matches(LINE).count());
+    println!(
+        "Duplicate enqueue only: one delivery; {copies} stored copies; [guest exchange, family exchange, guest request]={counts:?}"
+    );
+    assert_eq!((copies, counts), (1, [1; 3]));
 }
 
 #[test]
