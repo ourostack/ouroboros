@@ -46,7 +46,7 @@ async function shellTurn(ctx: never): Promise<string> {
 }
 
 async function call(given: string | undefined, tool: string, args: object = {}, server = "media") {
-  const daemon = new OuroDaemon({ socketPath: path.join(root, "d.sock") } as never)
+  const daemon = new OuroDaemon({ socketPath: path.join(root, "d.sock"), bundlesRoot: root } as never)
   return await daemon.handleCommand({ kind: "mcp.call", agent: "ada", server, tool, args: JSON.stringify(args), ...(given === undefined ? {} : { turn: given }) })
 }
 
