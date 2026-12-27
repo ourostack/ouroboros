@@ -94,6 +94,9 @@ pub struct HostConfig {
     /// two minutes) in case the host dies, so this stays under that or a long turn looks like
     /// the agent stopped answering.
     pub typing_renew_ms: u64,
+    /// How long a turn may stand still with nothing alive in it before it goes on from its last
+    /// saved step in a new attempt.
+    pub stall_ms: u64,
     /// How long someone typing must have been quiet before their message starts a turn, so a
     /// quick burst runs as one. Mid-turn messages don't wait.
     pub settle_ms: u64,
@@ -120,6 +123,9 @@ impl HostConfig {
             turn_replay_window_ms: 1_800_000,
             redactor: Arc::new(SecretRedactor::new()),
             typing_renew_ms: 60_000,
+            // 3 min: Slugger 12-26, ouroboros#3801, longer than any wait in a turn that isn't
+            // named; a starting guess, to be measured from `turn_stalled`.
+            stall_ms: 180_000,
             // 3 s: this lane 12-22, Ari's "**4" fix came 2.6 s after its typo; one sample measured,
             // the margin a guess.
             settle_ms: 3_000,

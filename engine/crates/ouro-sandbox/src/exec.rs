@@ -5,7 +5,7 @@ use crate::procinfo;
 use crate::spec::{BackendKind, CommandSpec, ContainerRuntime, Limits, SYSTEM_PATH, SandboxError};
 use crate::stop::Foreground;
 use crate::timeout;
-use ouro_core::CancelToken;
+use ouro_core::{Alive, CancelToken};
 use serde::Serialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -165,7 +165,7 @@ pub fn run(
         .stderr
         .take()
         .map(|s| capture(s, limits.max_capture_bytes, cancel.clone()));
-    let _within = cancel.within(limit);
+    let _within = cancel.within(limit, Alive::Command);
     #[cfg(not(windows))]
     let deadline = Instant::now() + limit;
     let (mut timed_out, mut cancelled) = (false, false);
