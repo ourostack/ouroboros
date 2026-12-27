@@ -122,7 +122,11 @@ pub(crate) fn still_scheduled(arc: &ArcStore, key: &str) -> ouro_arc::Result<Opt
     let id = |kind: &str| Some(key.strip_prefix(kind)?.rsplit_once(':')?.0);
     if let Some(id) = id("scheduled:") {
         let task = arc.get_scheduled_task(id)?;
-        return Ok(Some(task.is_some_and(|t| t.body.enabled)));
+        // A paused watch still owns the interrupted occurrence. Leave it for resume rather
+        // than replaying its partly finished turn independently of the scheduler.
+        return Ok(Some(task.is_some_and(|t| {
+            t.body.enabled || t.body.status == ouro_arc::TASK_PAUSED
+        })));
     }
     let Some(id) = id("habit:") else {
         return Ok(None);

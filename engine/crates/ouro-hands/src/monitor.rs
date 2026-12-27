@@ -209,6 +209,8 @@ impl Request {
             ended: None,
             relaunches: 0,
             wake: None,
+            paused_from: None,
+            resume_job: false,
             done: false,
         };
         let task_body = serde_json::to_value(&task).map_err(|e| e.to_string())?;
@@ -231,7 +233,7 @@ impl Request {
                 "watch_id": id,
                 "note": format!(
                     "watching events with no model turn; wakes you when {until} ({times}), \
-                     until {expires}. list_scheduled_tasks shows it; cancel_scheduled_task \
+                     until {expires}. list_scheduled_tasks shows it; tune_watch pauses or resumes it; cancel_scheduled_task \
                      `{id}` stops it."
                 ),
             }));
@@ -241,7 +243,7 @@ impl Request {
             "watch_id": id,
             "note": format!(
                 "running in the background with no model turn; wakes you when {until} ({times}), \
-                 or at {expires} when it expires. list_scheduled_tasks shows it; \
+                 or at {expires} when it expires. list_scheduled_tasks shows it; tune_watch pauses or resumes it; \
                  cancel_scheduled_task `{id}` stops it and the job."
             ),
         }))
