@@ -73,8 +73,8 @@ pub use journals::{
 };
 pub use now::{Answer, Mark, Moment, MomentKind, RunningInbound, Span, UNIFIED_THREAD_TRANSPORTS};
 pub use owed::{
-    HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
-    answered_sql, answers,
+    ANSWERED_WHERE_IT_LANDS, HEARD_BY_EVERY_COPY, OWED_REPLAY_PREFIX, OwedChat, OwedMessage,
+    REPLY_UNCONFIRMED, answered_sql, answers,
 };
 pub use places::{Place, Source};
 pub use query::{

@@ -202,6 +202,9 @@ SELECT i.idempotency_key,
          -- A stranger here may be known to another copy.
          WHEN EXISTS (SELECT 1 FROM side_effect_journal WHERE idempotency_key = 'stranger:' || t.inbound_key)
            THEN 0
+         -- A side turn took it, and it is still to be answered under that key.
+         WHEN EXISTS (SELECT 1 FROM turn_attempts WHERE inbound_key = 'back:' || t.inbound_key AND status <> 'completed')
+           THEN 0
          -- sense-a2a had no address for its sender, and sent nothing.
          ELSE (SELECT NOT {LOST} AND max(j.receipt IS NOT NULL
                  AND coalesce(json_extract(j.receipt, '$.external_message_id'), '') NOT LIKE 'a2a-no-reply:%')
