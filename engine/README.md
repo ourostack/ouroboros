@@ -37,7 +37,7 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | 1 | `ouro-providers` | Provider-native streaming adapters (Anthropic, GitHub Copilot, OpenAI/Codex, Azure, MiniMax, generic OpenAI-compatible), dynamic `/models` discovery, adaptive thinking replay, `defer_loading`, opt-in `providerFallback` |
 | 1 | `ouro-vault` | v2's own client for an agent's Bitwarden-compatible vault: this machine's saved unlock (keychain, DPAPI, Secret Service, sealed or plain file, shared with `ouro`), login, sync, and the items v2 keeps there: the Copilot credential, the copies' key, the A2A key and logins people share |
 | 2 | `ouro-mcp` | MCP `2025-11-25` client & server (`stdio`, Streamable HTTP + SSE, `ui://` MCP App Views, OAuth 2.1 PKCE, vault secret injection), ACP server (`acp-serve`) |
-| 2 | `ouro-hands` | The hands: the shell & restart-surviving background jobs, filesystem tools (both reach the whole machine at Family trust and stay in the workspace below it), sub-agent tool front-ends, Agent Plugins 1.0 loader with mandatory 40-char commit SHA + `ouro-plugin-tree/1` SHA-256 tree pinning, embedded `skill-management` skill |
+| 2 | `ouro-hands` | The hands: the shell & restart-surviving background jobs, filesystem tools (both reach the whole machine at Family trust and stay in the workspace below it), sub-agent tool front-ends, Agent Plugins 1.0 loader with mandatory 40-char commit SHA + `ouro-plugin-tree/1` SHA-256 tree pinning, embedded skills for managing skills and for [setting an agent up for somebody](#set-up-an-agent-for-somebody) |
 | 3 | `ouro-sense-sdk` | Sense Protocol v1 client transport (Unix socket, also AF_UNIX on Windows; Windows named pipe; stdio), authenticated handshake, replay protection, heartbeats, backpressure, authorize-before-execute gate |
 | 3 | `ouro-chat-sense` | Shared DRY chat adapter primitives (threading, typing keepalives, Markdown-safe chunking, reactions, throttled streaming edits with guaranteed finalization) |
 | 3 | `ouro-voice-sense` | Shared DRY realtime voice primitives (`response.cancel` barge-in when the voice model hears the caller talk, socket-drop reconnect + audio buffering, host-owned PSTN caller-ID trust ceiling, path-confined authenticated media serving, call control) |
@@ -80,6 +80,22 @@ cargo build --release --locked --bin ouro-v2
 ./target/release/ouro-v2 help --json
 ```
 
+### Install a release
+
+On a computer without Rust, unpack a release into `~/.local/bin`. This gets the newest one for a Mac with Apple silicon. On another computer, set `TARGET` to `x86_64-apple-darwin`, `aarch64-unknown-linux-gnu` or `x86_64-unknown-linux-gnu`.
+
+```bash
+TARGET=aarch64-apple-darwin
+URL=$(curl -fsSL "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=100" |
+  grep -o "https://[^\"]*/ouro-v2-v2-[^\"]*-$TARGET.tar.gz" | head -n 1)
+mkdir -p "$HOME/.local/bin"
+curl -fsSL "${URL:?GitHub did not list the releases. Try again in an hour}" |
+  tar -xz --strip-components=1 -C "$HOME/.local/bin"
+"$HOME/.local/bin/ouro-v2" --version
+```
+
+If your shell doesn't find `ouro-v2` after that, use `~/.local/bin/ouro-v2`.
+
 ### Install a shared binary
 
 Test a branch in `target/`. To install from source, run this in `engine/` from a clean checkout of a commit on `origin/main`. Choose the directory where your daemon starts `ouro-v2`:
@@ -96,6 +112,12 @@ The installer verifies `github.com/ourostack/ouroboros` as the source. It builds
 For `ourostack/ouroboros` release lookups, `update` uses `GITHUB_TOKEN` first, then `GH_TOKEN`. If neither is set, it asks `gh` to use your existing github.com sign-in. If `gh` is unavailable or signed out, `update` still checks public releases anonymously.
 
 On macOS, grant the few permissions the engine needs once, up front: [macOS permissions](../docs/macos-permissions.md) lists each one, which program asks and what stops working without it.
+
+### Set up an agent for somebody
+
+`ouro-v2 hatch --answers <file>` makes a person their own agent on this computer and starts it. An agent on ouro-v2 can ask them the questions in a chat and, with somebody it trusts as family, run this for them, using its built-in [`set-up-an-agent`](crates/ouro-hands/skills/set-up-an-agent/SKILL.md) skill. The skill shows the answers file and says which accounts work.
+
+The answers name the computer the person chose, and `hatch` installs nothing on any other. It makes nothing until the model account has answered a test. If something stops it after that, run the same command again and it carries on from there. On a Mac it can connect Telegram, so the person never needs a terminal. On Linux they talk to it with `ouro-v2 chat`. On Windows `ouro-v2` can't keep a model credential yet, so `hatch` refuses before it makes anything.
 
 ### Check what is running
 

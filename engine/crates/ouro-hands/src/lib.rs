@@ -1,6 +1,6 @@
 //! `ouro-hands`: everything the agent does to the world. Built-in tools (shell with
 //! restart-surviving background jobs, filesystem, web, search, vision, sub-agent tools) and the
-//! Agent Plugins 1.0 loader with its embedded `skill-management` skill.
+//! Agent Plugins 1.0 loader with its embedded skills.
 
 mod amazon;
 mod diagnose;

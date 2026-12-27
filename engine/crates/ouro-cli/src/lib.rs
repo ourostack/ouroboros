@@ -25,6 +25,7 @@ mod doctor_tell;
 mod doctor_tools;
 mod first_backup;
 mod flight_cli;
+mod hatch;
 mod launchd_check;
 mod mcp_cli;
 mod memory;
@@ -357,6 +358,31 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "restart_failed", "unsupported_target"],
         example: "ouro-v2 mind --agent me --json",
+    },
+    Command {
+        name: "hatch",
+        aliases: &[],
+        summary: "Make somebody their own agent on this computer from a file of answers, test its model account, start it and connect their Telegram; run again after a stop, it carries on from there. The file is JSON with agentName, humanName, helpWith, computer, provider and credentials, and can have manner, model and talk",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[Flag::str_req(
+            "answers",
+            "The answers file; the `set-up-an-agent` skill shows one, and so does the error for a file that isn't there",
+        )],
+        refusals: &[
+            "no_home",
+            "answers_wrong",
+            "other_computer",
+            "computer_cant",
+            "model_not_ready",
+            "bundle_exists",
+            "bundle_not_made",
+            "bundle_unreadable",
+            "hatch_unfinished",
+        ],
+        example: "ouro-v2 hatch --answers ./answers.json --json",
     },
     Command {
         name: "connect-messages",
@@ -4651,6 +4677,11 @@ fn execute(
     // The reader serves every agent on the Mac: no bundle needed.
     if p.command == "connect-messages" {
         return Ok(connect_messages());
+    }
+
+    // The agent isn't there yet: the answers say which one to make.
+    if p.command == "hatch" {
+        return Ok(hatch::run(p));
     }
 
     let bundle_dir = match resolve_bundle_dir(p) {

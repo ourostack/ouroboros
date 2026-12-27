@@ -76,6 +76,7 @@ fn help_json_describes_every_command_with_flags_effects_and_refusals() {
         "approvals",
         "mcp-serve",
         "acp-serve",
+        "hatch",
         "run-turn",
         "help",
     ] {
