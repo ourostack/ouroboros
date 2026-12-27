@@ -101,6 +101,7 @@ pub(crate) struct Desk {
 #[derive(Default)]
 pub(super) struct OpenCards {
     pub updated: BTreeMap<String, Option<u64>>,
+    pub paused: HashSet<String>,
     pub partial: bool,
 }
 
@@ -279,7 +280,9 @@ impl OpenCards {
             let id = entry.key();
             match page.field("status").as_deref() {
                 Some(status) if closed(status) => return,
-                Some("paused") => {}
+                Some("paused") => {
+                    open.paused.insert(id.clone());
+                }
                 None | Some("") => open.partial = true,
                 Some(_) => {
                     let updated = page
