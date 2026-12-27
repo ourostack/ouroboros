@@ -1759,21 +1759,15 @@ impl Host {
         Some(transcribe::transcript_line(what, &heard))
     }
 
-    /// Gets what opening voice notes and videos needs before the first one comes.
+    /// Warm up video previews, but leave speech downloads for the first file with sound.
     pub fn get_ready_for_files(&self) {
-        // A video takes all of it: something to hear with and something to see with.
-        const ALL: &str = "video/quicktime";
-        let all = StagedMedia::of_type(ALL);
-        if self.inner.config.senses.is_empty()
-            || !(self.no_ffmpeg_yet(&all) || self.no_ear_yet(&all))
-        {
+        let video = StagedMedia::of_type("video/quicktime");
+        if self.inner.config.senses.is_empty() || !self.no_ffmpeg_yet(&video) {
             return;
         }
         let host = self.clone();
         std::thread::spawn(move || {
-            if host.wait_to_open(ALL) {
-                host.emit("files_ready", Level::Info, &[]);
-            }
+            host.wait_for_tools(video, false);
         });
     }
 
@@ -1781,13 +1775,20 @@ impl Host {
     /// when it can't (a Mac that just started may have no network yet). False when the host closed
     /// first.
     pub(super) fn wait_to_open(&self, mime: &str) -> bool {
+        self.wait_for_tools(StagedMedia::of_type(mime), true)
+    }
+
+    fn wait_for_tools(&self, m: StagedMedia, with_sound: bool) -> bool {
         let media = &self.inner.config.media;
         let closed = || self.inner.closed.load(Ordering::SeqCst);
-        let m = StagedMedia::of_type(mime);
         loop {
-            let (see, hear) = (self.no_ffmpeg_yet(&m), self.no_ear_yet(&m));
-            if !(see || hear) || closed() {
-                break;
+            if closed() {
+                return false;
+            }
+            let (see, hear) = (self.no_ffmpeg_yet(&m), with_sound && self.no_ear_yet(&m));
+            if !(see || hear) {
+                self.emit("files_ready", Level::Info, &[]);
+                return true;
             }
             // ffmpeg first: it comes in seconds, the model that hears in minutes.
             let sees = media.get_ffmpeg.filter(|_| see).map_or(Ok(()), |get| get());
@@ -1803,7 +1804,6 @@ impl Host {
             }
             std::thread::sleep(media.set_up_retry);
         }
-        !closed()
     }
 
     /// The picture the model sees for an attachment: an image as it is when a vision model takes

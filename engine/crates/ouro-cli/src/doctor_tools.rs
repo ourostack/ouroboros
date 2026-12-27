@@ -43,12 +43,14 @@ pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
     if agent.senses.values().any(|sense| sense.enabled) {
         add("ffmpeg", "seeing videos", downloads("ffmpeg"));
         add("ffprobe", "seeing videos", downloads("ffprobe"));
-        add(
-            "whisper-cli",
-            "hearing voice notes",
-            downloads("whisper-cli"),
-        );
-        let model = ear.waiting_for_model().map(State::Downloads);
+        // Until a note arrives there is nothing to repair, and a restart won't fetch speech files.
+        let speech = |waiting| match waiting {
+            Waiting::NotStarted => None,
+            other => Some(State::Downloads(other)),
+        };
+        let cli = ear.tools.waiting("whisper-cli").and_then(speech);
+        add("whisper-cli", "hearing voice notes", cli);
+        let model = ear.waiting_for_model().and_then(speech);
         add("the whisper model", "hearing voice notes", model);
     }
     let how = "install Apple's command line tools with `xcode-select --install`, which asks on the Mac's screen";

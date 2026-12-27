@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 /// Where downloads go: outside every bundle, for all the agents on this computer.
-pub(crate) fn folder() -> Option<PathBuf> {
+pub fn folder() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".ouro-cli/tools"))
 }
 
@@ -146,6 +146,41 @@ impl Download {
         Self::note(to, self.download(to))
     }
 
+    /// A shared data file, not a program. Each writer checks its own bytes before publication:
+    /// an open descriptor to a common `.part` could keep writing even after another daemon's rename.
+    pub fn fetch_shared(&self, to: &Path) -> Result<(), String> {
+        if to.is_file() {
+            return Ok(());
+        }
+        let got = self.download_shared(to);
+        // A concurrent download can have succeeded even if ours failed.
+        Self::note(to, got.or_else(|why| self.is(to).then_some(()).ok_or(why)))
+    }
+
+    fn writer_prefix(&self) -> String {
+        format!("{}.part-", self.sha256)
+    }
+
+    fn download_shared(&self, to: &Path) -> Result<(), String> {
+        let dir = to.parent().unwrap_or(to);
+        let name = to.file_name().unwrap_or_default().to_string_lossy();
+        let io = |e: std::io::Error| format!("could not download {name}: {e}");
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let pending = tempfile::Builder::new()
+            .prefix(&self.writer_prefix())
+            .tempfile_in(dir)
+            .map_err(io)?
+            .into_temp_path();
+        // Only a stopped download has the resumable name. One writer can take it.
+        let paused = self.part(to);
+        if let Err(e) = std::fs::rename(&paused, &pending)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(io(e));
+        }
+        self.download_to(to, Some(pending))
+    }
+
     /// Keeps why the last try for `to` failed beside it, for doctor, which is another process.
     fn note(to: &Path, got: Result<(), String>) -> Result<(), String> {
         let _ = match &got {
@@ -157,19 +192,38 @@ impl Download {
 
     /// How getting the missing file at `to` is going.
     pub fn waiting(&self, to: &Path) -> Waiting {
+        // An archive has its own name while it is unpacked.
+        Self::progress(to, [self.part(to), archive(to)])
+    }
+
+    /// Follow the furthest writer, not the sum of concurrent copies of the same bytes.
+    pub fn waiting_shared(&self, to: &Path) -> Waiting {
+        let prefix = self.writer_prefix();
+        let writers = to
+            .parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|entry| entry.path());
+        Self::progress(to, writers)
+    }
+
+    fn progress(to: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Waiting {
         /// Several tries' worth, so a slow or flaky connection that gets on isn't called stuck.
         /// Claude 2026-12-23; guess, not measured.
         const LATELY: Duration = Duration::from_secs(300);
         let why = (std::fs::read_to_string(why_file(to)).ok()).filter(|why| !why.is_empty());
-        // An archive has its own name while it is unpacked.
-        let here = [self.part(to), archive(to)]
-            .iter()
-            .find_map(|file| std::fs::metadata(file).ok())
+        let here = paths
+            .into_iter()
+            .filter_map(|file| std::fs::metadata(file).ok())
             .filter(|file| file.len() > 0 || why.is_none())
             .filter(|file| {
                 file.modified()
                     .is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < LATELY))
-            });
+            })
+            .max_by_key(std::fs::Metadata::len);
         match here {
             Some(file) => Waiting::Coming(file.len()),
             None => why.map_or(Waiting::NotStarted, Waiting::Failed),
@@ -187,13 +241,18 @@ impl Download {
         if to.is_file() {
             return Ok(());
         }
+        self.download_to(to, None)
+    }
+
+    fn download_to(&self, to: &Path, pending: Option<tempfile::TempPath>) -> Result<(), String> {
         let name = to.file_name().unwrap_or_default().to_string_lossy();
         let fail = |why: String| format!("could not download {name}: {why}");
-        let part = self.part(to);
+        let part = pending
+            .as_deref()
+            .map_or_else(|| self.part(to), Path::to_path_buf);
         if !self.is(&part) {
             let io = |e: std::io::Error| fail(e.to_string());
             std::fs::create_dir_all(to.parent().unwrap_or(to)).map_err(io)?;
-            // Not appending: another agent's daemon may be writing these same bytes, at these places.
             let mut file = std::fs::File::options()
                 .create(true)
                 .truncate(false)
@@ -218,16 +277,28 @@ impl Download {
             .and_then(|_| file.sync_all());
             let out = curl.wait_with_output().map_err(io)?;
             copied.map_err(io)?;
+            drop(file);
             if !out.status.success() {
+                if let Some(pending) = pending
+                    && !to.is_file()
+                    && part.metadata().is_ok_and(|m| m.len() > 0)
+                {
+                    let _ = pending.persist_noclobber(self.part(to));
+                }
                 return Err(fail(String::from_utf8_lossy(&out.stderr).trim().into()));
             }
             if !self.is(&part) {
-                if to.is_file() {
+                if pending.is_none() && to.is_file() {
                     return Ok(());
                 }
                 let _ = std::fs::remove_file(&part);
                 return Err(fail("what came is not the file it should be".into()));
             }
+        }
+        if let Some(pending) = pending {
+            return pending
+                .persist_noclobber(to)
+                .map_err(|e| fail(e.error.to_string()));
         }
         #[cfg(unix)]
         {

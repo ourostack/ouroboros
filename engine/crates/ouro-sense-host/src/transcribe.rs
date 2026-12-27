@@ -64,7 +64,7 @@ fn find_model(dirs: &[PathBuf]) -> Option<PathBuf> {
 /// Hears with whisper.cpp from wherever its pieces are; [`Transcriber::set_up`] gets missing ones.
 #[derive(Debug)]
 pub struct Whisper {
-    /// Looked in for a model, in order; a download goes in the first.
+    /// Looked in for a model, in order; only the last takes new downloads.
     pub model_dirs: Vec<PathBuf>,
     pub model: Download,
     pub tools: Tools,
@@ -86,19 +86,37 @@ impl Whisper {
 
     /// How the download of the model is going, if there is none here.
     pub fn waiting_for_model(&self) -> Option<Waiting> {
-        let none = find_model(&self.model_dirs).is_none();
-        none.then(|| self.model.waiting(&self.model_dirs[0].join(BEST_MODEL)))
+        if find_model(&self.model_dirs).is_some() {
+            return None;
+        }
+        Some(self.model.waiting_shared(&self.download_path()?))
+    }
+
+    fn download_path(&self) -> Option<PathBuf> {
+        Some(self.model_dirs.last()?.join(BEST_MODEL))
     }
 
     fn find(&self) -> Result<WhisperCpp, Missing> {
         WhisperCpp::discover_in(&self.model_dirs, &self.tools.dirs)
     }
+
+    // A saved voice note can be read directly, without the inbound host's setup step.
+    fn get(&self) -> Result<WhisperCpp, String> {
+        self.tools.get("whisper-cli")?;
+        let found = self.find();
+        if let Err(Missing::Model(_)) = found
+            && let Some(path) = self.download_path()
+        {
+            self.model.fetch_shared(&path)?;
+            return self.find().map_err(|missing| missing.to_string());
+        }
+        found.map_err(|missing| missing.to_string())
+    }
 }
 
 impl Transcriber for Whisper {
     fn transcribe(&self, audio: &Path) -> Result<String, String> {
-        let whisper = self.find().map_err(|missing| missing.to_string())?;
-        whisper.transcribe(audio)
+        self.get()?.transcribe(audio)
     }
 
     fn ready(&self) -> bool {
@@ -110,11 +128,7 @@ impl Transcriber for Whisper {
     }
 
     fn set_up(&self) -> Result<(), String> {
-        self.tools.get("whisper-cli")?;
-        if let Err(Missing::Model(_)) = self.find() {
-            self.model.fetch(&self.model_dirs[0].join(BEST_MODEL))?;
-        }
-        self.find().map(drop).map_err(|missing| missing.to_string())
+        self.get().map(drop)
     }
 }
 
