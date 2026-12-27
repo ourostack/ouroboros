@@ -37,8 +37,8 @@ const HEAD: &str = "[from your session ";
 pub const IN_DOUBT: &str = "in-doubt-";
 
 /// What a turn tried again reads when its saved steps hold a handed message ([`holds_handed`])
-/// that it wrote nothing after: the host didn't leave that one with it, so saying it too would
-/// tell the person twice. One it did write after waits for it.
+/// that the host didn't leave with it, since the turn wrote nothing after reading it: saying it too
+/// would tell the person twice. One it did write after waits for it.
 pub const SEEN_TO: &str = "What another of your sessions gave you to say here, above, since you \
      last wrote to them is seen to apart from this turn now. Leave it out.";
 
