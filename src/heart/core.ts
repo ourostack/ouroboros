@@ -9,7 +9,7 @@ import { briefStyleRequested, briefStyleViolation, savedCommunicationPreference 
 import { FIND_TOOLS_NAME, buildToolCatalog, formatFindToolsReply, formatLoadedDoors, namesLoadedInHistory, partitionCatalog, recordFindTools, searchCatalog } from "../repertoire/tool-catalog";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
-import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition } from "../repertoire/tools";
+import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, shellRiskProfile } from "../repertoire/tools";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
@@ -74,7 +74,7 @@ import type { InnerJob } from "./daemon/thoughts";
 import { getAgentName, getAgentRoot } from "./identity";
 import { requestPrivateWake } from "./daemon/socket-client";
 import { createObligation, createReturnObligation, generateObligationId, readReturnObligation } from "../arc/obligations";
-import { createToolLoopState, detectToolLoop, madeProgress, recordToolOutcome } from "./tool-loop";
+import { createToolLoopState, detectToolLoop, recordToolOutcome } from "./tool-loop";
 import { advancePonderPacket, createPonderPacket, findHarnessFrictionPacket, revisePonderPacket, type PonderPacket, type PonderPacketKind } from "../arc/packets";
 import { createToolFrictionLedger, rewriteToolResultForModel } from "./tool-friction";
 import { fitToolOutputForModel } from "./tool-output-budget";
@@ -559,8 +559,12 @@ export interface RunAgentOptions {
 export const MAX_PROVIDER_ITERATIONS = 8
 /** How many provider calls each progress-earned extension adds. */
 export const STEP_BUDGET_EXTENSION = 4
-/** Tools that tell someone something. A turn whose budget is used up still gets one of these through, so nobody is told a report went that did not. */
-const DELIVERY_TOOLS = new Set(["report_failure", "speak", "surface", "send_message"])
+/**
+ * Tools that tell someone something. A turn whose step budget is used up may still use these for a few steps, so it never
+ * says that a report or a message went when it did not.
+ */
+const DELIVERY_TOOLS = new Set(["report_failure", "speak", "surface", "send_message", "send_file", "mail_send", "teams_send_message"])
+const DELIVERIES_ONLY = "not executed: the step budget for this turn is used up, so only a report or a message still goes through. send that alone, without other calls beside it, or finish the turn."
 
 const STEP_BUDGET_REPORT_INSTRUCTION = "the step budget for this turn is used up: the last few steps brought nothing new. do not call any more work tools; none of the tool calls in your last message were executed. call settle now with a short progress report: what is done (with evidence from tool results above), what is still in flight, and what you will do next. say you can continue where you left off when the conversation resumes."
 /** How few tool-running steps a turn has left before the model is told, so it finishes the asked-for change before the stop. */
@@ -2058,8 +2062,8 @@ async function runCountedTurn(
   let lastProgressIteration = 0;
   const progressedRecently = (): boolean => lastProgressIteration > 0 && lastProgressIteration >= providerIterations - STEP_BUDGET_EXTENSION
   let stepReportIteration: number | null = null;
-  // Whether a report or message already went through past the budget since it last grew.
-  let deliveredPastBudget = false;
+  // Steps taken past the budget to send a report or a message, since the budget last grew. At most STEP_BUDGET_EXTENSION.
+  let deliverySteps = 0;
   // The one tool a turn may call after its step budget is used up: settle for conversations, rest for private turns.
   let stepReportTool: "settle" | "rest" = "settle";
   // A pre-dispatch contract check may reject the same call twice in a turn; after that it is advisory, so a check no call can satisfy never traps the turn.
@@ -2068,7 +2072,7 @@ async function runCountedTurn(
     if (providerIterations < stepBudget) return false
     if (progressedRecently()) {
       stepBudget += STEP_BUDGET_EXTENSION
-      deliveredPastBudget = false
+      deliverySteps = 0
       emitNervesEvent({ component: "engine", event: "engine.step_budget_extended", message: "tool progress extended the per-turn step budget", meta: { stepBudget } })
       return providerIterations >= stepBudget
     }
@@ -2664,8 +2668,14 @@ async function runCountedTurn(
       }
       const settlingNow = result.toolCalls.length === 1 && (result.toolCalls[0].name === "settle" || result.toolCalls[0].name === "rest")
       const usedUp = stepReportIteration === null && result.toolCalls.length > 0 && !settlingNow && budgetExhausted()
-      const deliversPastBudget = usedUp && !deliveredPastBudget && result.toolCalls.every((call) => DELIVERY_TOOLS.has(call.name))
-      if (deliversPastBudget) deliveredPastBudget = true
+      const deliversPastBudget = usedUp && deliverySteps < STEP_BUDGET_EXTENSION && result.toolCalls.some((call) => DELIVERY_TOOLS.has(call.name))
+      if (deliversPastBudget) deliverySteps += 1
+      if (deliversPastBudget && !result.toolCalls.every((call) => DELIVERY_TOOLS.has(call.name))) {
+        streamCallbackBuffer?.discard()
+        rejectToolBatch(msg, result.toolCalls.map(() => DELIVERIES_ONLY))
+        callbacks.onClearText?.()
+        continue
+      }
       if (usedUp && !deliversPastBudget) {
         const wrapUpTool = candidateToolNames.has("settle") ? "settle" : candidateToolNames.has("rest") ? "rest" : null
         if (!wrapUpTool) {
@@ -3504,13 +3514,17 @@ async function runCountedTurn(
             const matchedNames = searchCatalog(toolCatalog, deferralPool, query)
             const matched = deferralPool.filter((tool) => matchedNames.includes(tool.function.name))
               .sort((a, b) => matchedNames.indexOf(a.function.name) - matchedNames.indexOf(b.function.name))
+            const newDoors = matchedNames.some((name) => !loadedDeferredTools.includes(name))
             for (const name of matchedNames) if (!loadedDeferredTools.includes(name)) loadedDeferredTools.push(name)
             turnTally.findTools(matched.map((tool) => tool.function.name))
             // A job a bundle does with a command its skill documents has no door to find; the skill's section answers.
             const skills = findToolsSkillNote(query, activeToolNames)
             searchLeftUnused = skills.hits === 0
-            if (matched.length > 0 || skills.hits > 0) lastProgressIteration = providerIterations
-            const found = withBudgetNote(formatFindToolsReply(matched, skills.note), isLastCall(tc), candidateToolNames)
+            const reply = formatFindToolsReply(matched, skills.note)
+            // A search that finds the same doors again got nowhere.
+            const newAnswer = recordToolOutcome(toolLoopState, FIND_TOOLS_NAME, args, reply, matched.length > 0 || skills.hits > 0, false)
+            if (newDoors || (matched.length === 0 && newAnswer)) lastProgressIteration = providerIterations
+            const found = withBudgetNote(reply, isLastCall(tc), candidateToolNames)
             pushGenerated({ role: "tool", tool_call_id: tc.id, content: found })
             providerRuntime.appendToolOutput(tc.id, found)
             // onToolEnd's success means a door was loaded; a skill-only reply loaded none, but is still progress.
@@ -3798,8 +3812,10 @@ async function runCountedTurn(
           const toolRiskProfile = typeof resolvedRiskProfile === "function" ? resolvedRiskProfile(args) : resolvedRiskProfile
           // A low-risk profile can still change state; the card's effect says whether it does.
           const changesState = toolRiskProfile?.mutates !== "none" || (dispatchedDefinition?.ax !== undefined && dispatchedDefinition.ax.effect !== "read")
-          if (success && madeProgress(toolLoopState, tc.name, args, changesState)) lastProgressIteration = providerIterations;
           const fittedResult = shieldDelegatedBanner(fitToolOutputForModel(tc.name, rewriteToolResultForModel(tc.name, toolResult, toolFrictionLedger)));
+          // The card calls every shell command a change; its risk profile knows a command that only reads.
+          const bringsChange = tc.name === "shell" ? shellRiskProfile(args).mutates !== "none" : changesState
+          if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange)) lastProgressIteration = providerIterations
           const modelResult = withBudgetNote(fittedResult, isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });
           providerRuntime.appendToolOutput(tc.id, modelResult);
@@ -3829,7 +3845,6 @@ async function runCountedTurn(
             invoked,
             sideEffect: success && changesState,
           })
-          recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, changesState);
           callbacks.onToolEnd(tc.name, buildToolResultSummary(tc.name, args, modelResult, success, toolSelection), success);
           callbacks.onToolResult?.(messages);
         }

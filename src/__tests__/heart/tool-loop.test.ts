@@ -154,36 +154,43 @@ describe("tool loop guard", () => {
   })
 
   it("knows a repeat of a call from long ago, so going round in a wide circle is not progress", async () => {
-    const { TOOL_LOOP_HISTORY_LIMIT, createToolLoopState, madeProgress, recordToolOutcome } = await import("../../heart/tool-loop")
+    const { TOOL_LOOP_HISTORY_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < TOOL_LOOP_HISTORY_LIMIT + 5; count++) recordToolOutcome(state, "look_up", { step: String(count) }, `result ${count}`, true)
-    expect(madeProgress(state, "look_up", { step: "0" }, false)).toBe(false)
-    expect(madeProgress(state, "look_up", { step: "new" }, false)).toBe(true)
+    for (let count = 0; count < TOOL_LOOP_HISTORY_LIMIT + 5; count++) expect(recordToolOutcome(state, "look_up", { step: String(count) }, `result ${count}`, true)).toBe(true)
+    expect(recordToolOutcome(state, "look_up", { step: "0" }, "result 0", true)).toBe(false)
+    expect(recordToolOutcome(state, "look_up", { step: "new" }, "new", false)).toBe(false)
   })
 
-  it("stops counting new lookups as progress once a long run of them has only given results the turn already had", async () => {
-    const { NOTHING_NEW_LIMIT, createToolLoopState, madeProgress, recordToolOutcome } = await import("../../heart/tool-loop")
+  it.each([
+    ["new lookups that find the same thing", (n: number) => [{ step: String(n) }, "nothing found"] as const],
+    ["one call that answers something new each time", (n: number) => [{ step: "next page" }, `page ${n}`] as const],
+  ])("counts %s as progress, until a long run of them", async (_name, call) => {
+    const { HALF_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    const lookUp = (step: number, result: string) => recordToolOutcome(state, "look_up", { step: String(step) }, result, true, false)
-    lookUp(0, "nothing found")
-    for (let step = 1; step < NOTHING_NEW_LIMIT; step++) lookUp(step, "nothing found")
-    expect(madeProgress(state, "look_up", { step: "next" }, false)).toBe(true)
-    lookUp(NOTHING_NEW_LIMIT, "nothing found")
-    expect(madeProgress(state, "look_up", { step: "next" }, false)).toBe(false)
-    // Changing something is always progress, and any new result starts the count again.
-    expect(madeProgress(state, "mark_done", { step: "next" }, true)).toBe(true)
-    lookUp(NOTHING_NEW_LIMIT + 1, "found it")
-    expect(madeProgress(state, "look_up", { step: "next" }, false)).toBe(true)
+    const lookUp = (n: number) => recordToolOutcome(state, "look_up", call(n)[0], call(n)[1], true, false)
+    for (let n = 0; n <= HALF_NEW_LIMIT; n++) expect(lookUp(n)).toBe(true)
+    expect(lookUp(HALF_NEW_LIMIT + 1)).toBe(false)
+    // Anything wholly new starts the count again.
+    expect(recordToolOutcome(state, "look_up", { step: "other" }, "found it", true, false)).toBe(true)
+    expect(lookUp(HALF_NEW_LIMIT + 2)).toBe(true)
   })
 
   it("counts a change that answers the same each time as progress, however many there are", async () => {
-    const { createToolLoopState, madeProgress, recordToolOutcome } = await import("../../heart/tool-loop")
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < 200; count++) recordToolOutcome(state, "mark_done", { item: String(count) }, "ok", true, true)
-    expect(madeProgress(state, "mark_done", { item: "next" }, true)).toBe(true)
+    for (let count = 0; count < 200; count++) expect(recordToolOutcome(state, "mark_done", { item: String(count) }, "ok", true, true)).toBe(true)
+  })
+
+  it("counts a message as progress once for each person it goes to, whatever it says", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+
+    const state = createToolLoopState()
+    const send = (friendId: string, content: string) => recordToolOutcome(state, "send_message", { friendId, channel: "teams", content }, `sent ${content}`, true)
+    expect([send("sam", "hi"), send("alex", "hi"), send("sam", "still waiting"), send("alex", "still waiting 2")]).toEqual([true, true, false, false])
+    expect([recordToolOutcome(state, "surface", { content: "a" }, "ok", true), recordToolOutcome(state, "surface", { content: "b" }, "ok 2", true)]).toEqual([true, false])
   })
 
   it("does not flag known polls when the observed result changes", async () => {

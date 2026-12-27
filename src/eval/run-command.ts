@@ -8,7 +8,7 @@
  * Every run first reserves its worst case on the ledger: the most calls a run may make (`CALLS_PER_RUN`)
  * times the per-call premium multiplier and the per-call credit estimate, raised to
  * the most one call has cost so far. When a reservation would pass a cap, the command stops there. A run whose
- * calls outgrow its own reservation is cut short and not scored (it counts as not run), and the next run
+ * calls outgrow its own credit reservation is cut short and not scored (it counts as not run), and the next run
  * reserves more. The first 402 or 429 also stops the command. Either way the report keeps every finished run, and the
  * run the provider cut short counts as failed. The command exits 2 when it stopped early.
  *
@@ -30,8 +30,8 @@ import { stopRequested } from "./kill-switch"
 import type { MonthLedger } from "./month-ledger"
 
 /**
- * The most model calls one run may make, so its worst case can be reserved. A turn itself has no such number: a run that
- * needs more is cut short and not scored, because that says nothing about the model.
+ * The most model calls one run may make, so its worst case can be reserved. A turn itself has no such number. A run that
+ * uses them all fails with that as its reason, so a model that goes round in circles is not left out of its own score.
  * 60: lane butler-sanctuary 2026-12-27, room for a 40-step job and its retries; guess, not measured.
  */
 export const CALLS_PER_RUN = 60
@@ -190,9 +190,10 @@ export async function runEvalCommand(args: EvalArgs, deps: EvalDeps): Promise<{ 
       }
       const spent = hold.release()
       const monthError = await deps.monthLedger?.add(spent).then(() => undefined, (error: unknown) => `the month ledger failed to add ${label}'s spend: ${(error as Error).message}`)
-      const budgetCut = hold.cutShort() || hold.outOfCalls()
+      const budgetCut = hold.cutShort()
       const graded = evaluate(c, obs)
-      const verdict = budgetCut ? { passed: false, reason: "cut short by its reservation" } : gradeRun(obs, graded)
+      const verdict = budgetCut ? { passed: false, reason: "cut short by its credit reservation" }
+        : hold.outOfCalls() ? { passed: false, reason: `used all ${CALLS_PER_RUN} calls without finishing` } : gradeRun(obs, graded)
       const { gaps, ...observation } = obs
       runs.push({
         caseId: c.id, run, ...verdict, outcome: obs.outcome, steps: obs.steps, spent, reserved, budgetCut, checks: graded.checks, gaps,

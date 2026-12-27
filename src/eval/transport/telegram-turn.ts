@@ -82,7 +82,7 @@ export type TelegramTurnResult = Pick<Observation, "timeline" | "finalReply" | "
 async function writeOwner(agentRoot: string, capabilityProfileId: string): Promise<void> {
   const now = new Date().toISOString()
   await new FileFriendStore(path.join(agentRoot, "friends")).put(OWNER_FRIEND_ID, {
-    id: OWNER_FRIEND_ID, name: "Ari", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive",
+    id: OWNER_FRIEND_ID, name: "Ari", kind: "human", trustLevel: "family", admissionState: "active", initiativePolicy: "proactive",
     capabilityProfileId,
     externalIds: [{ provider: "telegram-user", externalId: OWNER_USER, tenantId: BOT_ID, linkedAt: now }],
     tenantMemberships: [], toolPreferences: {}, notes: {}, totalTokens: 0, createdAt: now, updatedAt: now, schemaVersion: 1,

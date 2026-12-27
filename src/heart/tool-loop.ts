@@ -26,12 +26,12 @@ interface ToolLoopRecord {
 
 export interface ToolLoopState {
   history: ToolLoopRecord[]
-  /** Every call made this turn, so one that repeats a call from long ago is still known as a repeat. */
-  callHashes: Set<string>
+  /** Every call made this turn, so one that repeats a call from long ago is still known as a repeat. A message counts by who gets it. */
+  askedHashes: Set<string>
   /** Every result each tool gave this turn. */
   outcomeHashes: Set<string>
-  /** Lookups in a row that gave a result the same tool had already given this turn. */
-  nothingNew: number
+  /** Calls in a row where only the question or only the answer was new. */
+  halfNew: number
 }
 
 export const TOOL_LOOP_HISTORY_LIMIT = 30
@@ -39,7 +39,7 @@ export const POLL_NO_PROGRESS_LIMIT = 3
 export const GENERIC_REPEAT_LIMIT = 4
 export const PING_PONG_WINDOW = 6
 /** 50: lane butler-sanctuary 2026-12-27, the Rust engine's own number for calls in a row that bring nothing new; guess, not measured. */
-export const NOTHING_NEW_LIMIT = 50
+export const HALF_NEW_LIMIT = 50
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -197,9 +197,27 @@ function detectPingPong(history: ToolLoopRecord[], toolName: string, callHash: s
 }
 
 export function createToolLoopState(): ToolLoopState {
-  return { history: [], callHashes: new Set(), outcomeHashes: new Set(), nothingNew: 0 }
+  return { history: [], askedHashes: new Set(), outcomeHashes: new Set(), halfNew: 0 }
 }
 
+/** What makes a message a new one: who gets it. Another wording for the same person is not. */
+const ADDRESSED_BY: Record<string, readonly string[]> = {
+  send_message: ["friendId", "channel", "key"],
+  surface: ["delegationId"],
+}
+
+function askedFor(toolName: string, args: Record<string, string>): Record<string, unknown> {
+  const addressed = ADDRESSED_BY[toolName]
+  return addressed ? { toolName, to: addressed.map((name) => args[name] ?? "") } : normalizeArgs(toolName, args)
+}
+
+/**
+ * Records a finished call. Returns whether it got the turn somewhere, which is what lets a turn go on:
+ * - a new call that changes something, or gives a result its tool had not given this turn, does;
+ * - a lookup where only the call or only the result is new (a search that finds nothing again, the next page from the same
+ *   call) does too, until HALF_NEW_LIMIT of them come in a row;
+ * - a failed call, and one that repeats both an earlier call and an earlier result, does not.
+ */
 export function recordToolOutcome(
   state: ToolLoopState,
   toolName: string,
@@ -207,12 +225,16 @@ export function recordToolOutcome(
   result: string,
   success: boolean,
   changesState = true,
-): void {
+): boolean {
   const callHash = digest(normalizeArgs(toolName, args))
   const outcomeHash = digest(normalizeOutcome(result, success))
   const outcomeKey = `${toolName}:${outcomeHash}`
-  state.nothingNew = !changesState && state.outcomeHashes.has(outcomeKey) ? state.nothingNew + 1 : 0
-  state.callHashes.add(callHash)
+  const askedHash = digest(askedFor(toolName, args))
+  const newCall = !state.askedHashes.has(askedHash)
+  const newOutcome = !state.outcomeHashes.has(outcomeKey)
+  const whollyNew = newCall && (changesState || newOutcome)
+  if (success) state.halfNew = whollyNew ? 0 : state.halfNew + 1
+  state.askedHashes.add(askedHash)
   state.outcomeHashes.add(outcomeKey)
   state.history.push({
     toolName,
@@ -224,23 +246,9 @@ export function recordToolOutcome(
   if (state.history.length > TOOL_LOOP_HISTORY_LIMIT) {
     state.history.splice(0, state.history.length - TOOL_LOOP_HISTORY_LIMIT)
   }
-}
-
-/** True when this exact call (tool name + canonicalized arguments) was already recorded this turn. */
-export function hasRecordedToolCall(
-  state: ToolLoopState,
-  toolName: string,
-  args: Record<string, string>,
-): boolean {
-  return state.callHashes.has(digest(normalizeArgs(toolName, args)))
-}
-
-/**
- * True when a call that just succeeded got the turn somewhere. Ask before recording it. A new call does, however many came
- * before it, until a long run of lookups has only given results the turn already had. A call that changes something always does.
- */
-export function madeProgress(state: ToolLoopState, toolName: string, args: Record<string, string>, changesState: boolean): boolean {
-  return !hasRecordedToolCall(state, toolName, args) && (changesState || state.nothingNew < NOTHING_NEW_LIMIT)
+  // The wording of a receipt says nothing, so a message to someone already written to is never progress.
+  if (!success || toolName in ADDRESSED_BY && !newCall) return false
+  return whollyNew || ((newCall || newOutcome) && state.halfNew <= HALF_NEW_LIMIT)
 }
 
 export function detectToolLoop(

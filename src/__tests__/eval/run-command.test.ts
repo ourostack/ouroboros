@@ -173,14 +173,14 @@ describe("runEvalCommand", () => {
     const plan = scripted(() => ({ calls: 2, obs: "pass" }))
     const { exitCode, result, runs } = await runEvalCommand({ ...base, runs: 2, caseIds: ["remove-bad-copy"], reserveCreditsPerCall: 0.005 }, deps(plan))
     expect(exitCode).toBe(0)
-    expect(runs.map((run) => [run.passed, run.budgetCut, run.reason])).toEqual([[false, true, "cut short by its reservation"], [true, false, null]])
+    expect(runs.map((run) => [run.passed, run.budgetCut, run.reason])).toEqual([[false, true, "cut short by its credit reservation"], [true, false, null]])
     expect(runs[1]!.reserved.credits).toBe(0.36)
     expect(result.cells[0]).toMatchObject({ completed: 1, notRun: 1, passes: 1, passAt1: 1 })
   })
 
-  it("does not score a run that needed more calls than it reserved", async () => {
+  it("fails a run that used every call it reserved, and counts it", async () => {
     const { runs } = await runEvalCommand({ ...base, runs: 1, caseIds: ["remove-bad-copy"], budgetPremium: 200 }, deps(scripted(() => ({ calls: CALLS_PER_RUN + 1, obs: "pass" }))))
-    expect(runs.map((run) => [run.passed, run.budgetCut, run.reason])).toEqual([[false, true, "cut short by its reservation"]])
+    expect(runs.map((run) => [run.passed, run.budgetCut, run.reason])).toEqual([[false, false, `used all ${CALLS_PER_RUN} calls without finishing`]])
   })
 
   it("counts credits from usage, reserves each run's worst case, and stops when the next run could pass a cap", async () => {

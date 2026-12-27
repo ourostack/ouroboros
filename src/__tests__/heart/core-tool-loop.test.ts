@@ -2323,27 +2323,51 @@ describe("runAgent tool loop guard", () => {
       expect(step).toBeLessThan(50)
     })
 
-    it("lets one report or message through after the budget is used up, and not a second", async () => {
-      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+    const stuckThen = async (steps: any[], execTool: any) => {
+      const { runAgent, MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       const reportTool = { type: "function", function: { name: "report_failure", description: "report", parameters: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"], additionalProperties: false } } }
-      const reportCall = (id: string, summary: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "report_failure", arguments: JSON.stringify({ summary }) } }])])
-      const go = (execTool: any) => runWithReport(execTool)
-      const { runAgent } = await import("../../heart/core")
-      const runWithReport = (execTool: any) => runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "cli", undefined, { tools: [probeTool, reportTool] as any, execTool, toolContext: { signin: async () => undefined } })
       for (let i = 1; i < MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
-      mockCreate.mockReturnValueOnce(reportCall("report_1", "the probe is stuck"))
-      mockCreate.mockReturnValueOnce(settleCall("reported it"))
-      const filed = vi.fn(async (_name: string) => "ok")
-      expect((await go(filed)).completion?.answer).toBe("reported it")
-      expect(filed.mock.calls.filter(([name]) => name === "report_failure")).toHaveLength(1)
+      for (const step of steps) mockCreate.mockReturnValueOnce(step)
+      return runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "cli", undefined, { tools: [probeTool, reportTool] as any, execTool, toolContext: { signin: async () => undefined } })
+    }
+    const reportCall = (id: string, args: Record<string, string>, beside: any[] = []) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "report_failure", arguments: JSON.stringify(args) } }, ...beside])])
+    const reportsIn = (execTool: any) => execTool.mock.calls.filter(([name]: [string]) => name === "report_failure")
+
+    it("still sends a report once the budget is used up, after a word to the person and a first try that failed", async () => {
+      const speak = makeStream([makeChunk(undefined, [{ index: 0, id: "speak_1", function: { name: "speak", arguments: JSON.stringify({ message: "stuck, filing a report" }) } }])])
+      let tries = 0
+      const execTool = vi.fn(async (name: string) => { if (name === "report_failure" && ++tries === 1) throw new Error("offline"); return "ok" })
+      const result = await stuckThen([speak, reportCall("r1", {}), reportCall("r2", { summary: "first" }), reportCall("r3", { summary: "again" }), settleCall("reported it")], execTool)
+      expect(result.completion?.answer).toBe("reported it")
+      expect(reportsIn(execTool)).toHaveLength(2)
+    })
+
+    it("asks for the report alone when it comes with other work, and stops after a few messages", async () => {
+      const execTool = vi.fn(async () => "ok")
+      const result = await stuckThen([
+        reportCall("r1", { summary: "stuck" }, [{ index: 1, id: "p1", function: { name: "probe", arguments: JSON.stringify({ value: "more" }) } }]),
+        reportCall("r2", { summary: "stuck" }), settleCall("reported it"),
+      ], execTool)
+      expect(result.completion?.answer).toBe("reported it")
+      expect(JSON.stringify(mockCreate.mock.calls.at(-2)![0].messages)).toContain("only a report or a message still goes through")
+      expect(reportsIn(execTool)).toHaveLength(1)
       mockCreate.mockReset()
-      for (let i = 1; i < MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
-      mockCreate.mockReturnValueOnce(reportCall("report_1", "first try"))
-      mockCreate.mockReturnValueOnce(reportCall("report_2", "second try"))
-      mockCreate.mockReturnValueOnce(settleCall("the report did not go"))
-      const failing = vi.fn(async (name: string) => { if (name === "report_failure") throw new Error("offline"); return "ok" })
-      expect((await go(failing)).completion?.answer).toBe("the report did not go")
-      expect(failing.mock.calls.filter(([name]) => name === "report_failure")).toHaveLength(1)
+      const speaks = Array.from({ length: 6 }, (_, i) => makeStream([makeChunk(undefined, [{ index: 0, id: `s${i}`, function: { name: "speak", arguments: JSON.stringify({ message: `still stuck ${i}` }) } }])]))
+      await stuckThen([...speaks.slice(0, 5), settleCall("stopping")], execTool)
+      expect((mockCreate.mock.calls.at(-1)![0].tools ?? []).map((tool: any) => tool.function?.name ?? tool.name)).toEqual(["settle"])
+    })
+
+    it("stops a turn that keeps making the same tool search, or keeps looking at the same shell answer", async () => {
+      const { runAgent } = await import("../../heart/core")
+      for (const [name, args] of [["find_tools", () => ({ query: "calendar" })], ["shell", (n: number) => ({ command: `sleep ${n}; git status --short` })]] as const) {
+        mockCreate.mockReset()
+        let step = 0
+        mockCreate.mockImplementation((request: any) => (request.tools ?? []).length === 1 ? settleCall("stuck") : makeStream([makeChunk(undefined, [{ index: 0, id: `c${++step}`, function: { name, arguments: JSON.stringify(args(step)) } }])]))
+        const shell = { type: "function", function: { name: "shell", description: "shell", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } }
+        const calendar = { type: "function", function: { name: "calendar_read", description: "calendar", parameters: { type: "object", properties: {} } } }
+        await runAgent([{ role: "user", content: "go" }], makeCallbacks(), "cli", undefined, { tools: [probeTool, shell, calendar] as any, execTool: vi.fn(async () => "clean"), toolContext: { signin: async () => undefined } })
+        expect(step).toBeLessThan(60)
+      }
     })
 
     it("delivers a sole settle at the budget boundary instead of treating it as exhausted", async () => {
