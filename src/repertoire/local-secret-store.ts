@@ -72,6 +72,14 @@ export function secretToolAvailable(deps: LocalSecretDeps): boolean {
   return (result.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT"
 }
 
+/** What `secret-tool` says where nothing answers as the Secret Service. A locked keyring answers, so it isn't here. */
+const NO_SECRET_SERVICE = /autolaunch D-Bus|message bus|org\.freedesktop\.secrets was not provided|could not connect/i
+
+/** Whether `secret-tool` is here and a Secret Service answers it, asked by looking `slot` up. */
+export function secretServiceAnswers(slot: LocalSecretSlot, deps: LocalSecretDeps): boolean {
+  return secretToolAvailable(deps) && !NO_SECRET_SERVICE.test(run(deps, "secret-tool", ["lookup", "service", slot.service, "account", slot.account]).detail)
+}
+
 /** The file a file-backed store keeps this slot in. */
 export function localSecretFile(kind: keyof typeof FILE_STORES, slot: LocalSecretSlot, deps: LocalSecretDeps): string {
   const { dir, extension } = FILE_STORES[kind]
@@ -269,9 +277,22 @@ function unseal(slot: LocalSecretSlot, file: string, contents: string, deps: Loc
   }
 }
 
+function identitySources(deps: LocalSecretDeps): MachineIdentitySource[] {
+  return localSecretPlatform(deps) === "darwin" ? ["io-platform-uuid"] : Object.keys(MACHINE_IDENTITY_FILES) as MachineIdentitySource[]
+}
+
+function readableIdentity(deps: LocalSecretDeps): MachineIdentitySource | undefined {
+  return identitySources(deps).find((candidate) => machineIdentity(candidate, deps) !== null)
+}
+
+/** Whether this machine has an identity the sealed-file store can seal to. */
+export function canSealHere(deps: LocalSecretDeps): boolean {
+  return readableIdentity(deps) !== undefined
+}
+
 function seal(slot: LocalSecretSlot, secret: string, deps: LocalSecretDeps): string {
-  const sources: MachineIdentitySource[] = localSecretPlatform(deps) === "darwin" ? ["io-platform-uuid"] : Object.keys(MACHINE_IDENTITY_FILES) as MachineIdentitySource[]
-  const source = sources.find((candidate) => machineIdentity(candidate, deps) !== null)
+  const sources = identitySources(deps)
+  const source = readableIdentity(deps)
   if (!source) throw new Error(`the sealed-file store needs a machine identity (${sources.join(", ")}) and none is readable here; ${slot.noIdentityFix}`)
   const iv = crypto.randomBytes(12)
   const cipher = crypto.createCipheriv("aes-256-gcm", sealedKey(slot, machineIdentity(source, deps)!), iv)

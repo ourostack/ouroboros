@@ -57,7 +57,7 @@ impl Address {
     fn slot(&self, server: &str) -> Slot {
         let account = format!("{server}:{}", self.email);
         Slot {
-            service: "ouro.vault",
+            service: "ouro.vault".into(),
             id: account.clone(),
             account,
             noun: "vault unlock secret",
@@ -71,7 +71,7 @@ impl Address {
 pub fn login_slot(server: &str, email: &str, how: &str) -> Slot {
     let account = format!("{server}:{email}:{how}");
     Slot {
-        service: "ouro.vault.login",
+        service: "ouro.vault.login".into(),
         id: format!("ouro.vault.login:{account}"),
         account,
         noun: "vault login",

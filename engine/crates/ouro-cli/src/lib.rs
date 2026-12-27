@@ -499,6 +499,10 @@ const COMMANDS: &[Command] = &[
                 "check",
                 "Check whether a credential is configured without exposing it",
             ),
+            Flag::bool_opt(
+                "can-keep",
+                "Check that this machine can keep a credential, by storing and removing a made-up one. Needs no agent",
+            ),
             Flag::bool_opt("delete", "Remove the stored credential for this provider"),
             Flag::bool_opt(
                 "second",
@@ -3327,6 +3331,38 @@ fn named(provider: &str) -> &str {
     }
 }
 
+fn auth_can_keep(keychain: &dyn ouro_daemon::KeychainBackend) -> ExecResult {
+    match ouro_daemon::credentials::can_keep(keychain) {
+        Ok(place) => {
+            let said = format!(
+                "This machine can keep a credential ({}).",
+                place_in_words(place)
+            );
+            let mut out = OutcomeBuilder::done("auth", said.clone());
+            out.data = Some(json!({"can_keep": true, "source": place.as_str()}));
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text: said,
+            }
+        }
+        Err(why) => auth_refused(
+            format!("this machine can't keep a credential: {why}"),
+            "fix what that says, then run this again".into(),
+            "human-required",
+        ),
+    }
+}
+
+/// A place a credential was stored, as a person reads it.
+fn place_in_words(place: CredentialSource) -> &'static str {
+    match place {
+        CredentialSource::SealedFile => {
+            "a file sealed to this machine and user, because no keyring took it"
+        }
+        place => place.as_str(),
+    }
+}
+
 fn run_auth(
     p: &Parsed,
     creds: &CredentialManager,
@@ -3364,6 +3400,15 @@ fn run_auth(
 
     if has(p, "delete") {
         let deleted = creds.delete(provider);
+        if let Err(e) = &deleted
+            && provider != SECOND_COPILOT
+        {
+            return auth_refused(
+                format!("the credential for `{provider}` may still be on this machine: {e}"),
+                "fix what that says, then run this again".into(),
+                "agent-runnable",
+            );
+        }
         // The keychain's own refusal isn't in that answer.
         let kept = || creds.status(provider, false).configured;
         let why = deleted.map_or_else(
@@ -3469,7 +3514,7 @@ fn run_auth(
                     "auth",
                     format!(
                         "Stored credential for `{provider}` in {}{said}.{}",
-                        source.as_str(),
+                        place_in_words(source),
                         told.said
                     ),
                 );
@@ -3498,7 +3543,7 @@ fn run_auth(
                 ExecResult::Outcome {
                     text: format!(
                         "auth {provider}: stored in {}{said}{}",
-                        source.as_str(),
+                        place_in_words(source),
                         after(&told.said)
                     ),
                     outcome: Box::new(out),
@@ -4522,6 +4567,11 @@ fn execute(
     // The reader serves every agent on the Mac: no bundle needed.
     if p.command == "connect-messages" {
         return Ok(connect_messages());
+    }
+
+    // Asked before an agent is made, so there is no bundle yet.
+    if p.command == "auth" && has(p, "can-keep") {
+        return Ok(auth_can_keep(&ouro_daemon::OsKeychain));
     }
 
     let bundle_dir = match resolve_bundle_dir(p) {

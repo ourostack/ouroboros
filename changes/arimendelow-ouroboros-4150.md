@@ -1,0 +1,4 @@
+- A new `ouro-v2` agent on Linux with no keyring, such as on a server or in WSL2, now keeps its API key and starts, with nothing extra to install. The key goes in a file encrypted to that machine and user. A copy of the file can't be opened elsewhere, but any program running as you on that machine can open it. A keyring that works is still used first.
+- `ouro hatch` on Linux checks that the machine can keep an `ouro-v2` agent's key before it makes the agent. If it can't, it says what to install and changes nothing.
+- On Linux without a keyring, `ouro` seals a vault's saved unlock secret the same way instead of stopping.
+- `ouro-v2 auth --delete` now says so when a sealed key couldn't be removed.

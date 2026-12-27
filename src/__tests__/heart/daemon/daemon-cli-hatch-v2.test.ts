@@ -41,6 +41,7 @@ function run(args: string[], over: Partial<OuroCliDeps> = {}) {
   const deps = {
     socketPath: path.join(home, "none.sock"),
     homeDir: home,
+    platform: "darwin",
     bundlesRoot,
     writeStdout: (text: string) => { out.push(text) },
     setExitCode,
@@ -181,6 +182,34 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(deps.captureV2Command).not.toHaveBeenCalled()
   })
 
+  const REFUSED = { exitCode: 4, stdout: "", stderr: JSON.stringify({ error: { code: "credential_error", problem: "this machine can't keep a credential: no keyring" } }) }
+
+  it("makes no agent on Linux when ouro-v2 can't keep its key, and says why", async () => {
+    const { done, deps } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"], { platform: "linux", captureV2Command: vi.fn(async () => REFUSED) })
+    await expect(done).rejects.toMatchObject({ code: "key-not-kept", message: expect.stringMatching(/no keyring\. Nothing was changed\..*ouro hatch/) })
+    expect(deps.captureV2Command).toHaveBeenCalledWith(["auth", "--provider", "anthropic", "--can-keep", "--json"])
+    expect(fs.readdirSync(bundlesRoot)).toEqual([])
+    expect(deps.runV2Command).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["it can", { exitCode: 0, stdout: "{}", stderr: "" }],
+    ["it is too old to say", { exitCode: 2, stdout: "", stderr: "auth does not accept --can-keep" }],
+    ["it says nothing", { exitCode: 0, stdout: "", stderr: "" }],
+  ])("hatches on Linux when ouro-v2 is asked and %s", async (_what, answer) => {
+    const { done, root } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"], { platform: "linux", captureV2Command: async () => answer })
+    await done
+    expect(fs.existsSync(root)).toBe(true)
+  })
+
+  it("doesn't ask for a Copilot key that its new vault can give", async () => {
+    const secret = path.join(home, "secret")
+    fs.writeFileSync(secret, "Correct-horse-9\n")
+    const { done, deps } = run(["hatch", "--answers", answersFile({ ...ANSWERS, provider: "github-copilot", credentials: { githubToken: "gho_1", baseUrl: "b" } }), "--secret-file", secret, "--no-chat"], { platform: "linux", storeAuthCredentials: async () => undefined })
+    await done
+    expect(deps.captureV2Command).not.toHaveBeenCalledWith(expect.arrayContaining(["--can-keep"]))
+  })
+
   it("points at doctor when the new agent doesn't start", async () => {
     const { done, deps, out, setExitCode } = run(["hatch", "--answers", answersFile(ANSWERS)], { canAskPerson: () => true, captureV2Command: async () => ({ exitCode: 1, stdout: "", stderr: "no" }) })
     await done
@@ -270,6 +299,13 @@ describe("hatching with the guide on ouro-v2", () => {
     const runSerpentGuide = guide(false)
     await run(args, { runSerpentGuide, findOuroV2: () => null, listDiscoveredAgents: () => [] }).done
     expect(runSerpentGuide).toHaveBeenCalledWith()
+  })
+
+  it("doesn't start the guide on Linux when ouro-v2 can't keep a key", async () => {
+    const runSerpentGuide = guide(true)
+    const { done } = run(["hatch"], { platform: "linux", canAskPerson: () => true, runSerpentGuide, captureV2Command: async () => ({ exitCode: 4, stdout: "", stderr: '{"error":{"code":"credential_error","problem":"no keyring"}}' }) })
+    await expect(done).rejects.toMatchObject({ code: "key-not-kept" })
+    expect(runSerpentGuide).not.toHaveBeenCalled()
   })
 
   it("starts nothing when the person leaves the guide", async () => {

@@ -1740,7 +1740,8 @@ function writeConnectorIntro(
 }
 
 function formatLocalUnlockStoreLine(store: { kind: string; secure: boolean }): string {
-  return `local unlock store: ${store.kind}${store.secure ? "" : " (explicit plaintext fallback)"}`
+  const how = store.kind === "sealed-file" ? " (encrypted to this machine and user)" : store.secure ? "" : " (explicit plaintext fallback)"
+  return `local unlock store: ${store.kind}${how}`
 }
 
 function writeCommandOutcome(
@@ -2733,10 +2734,27 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
   })
 }
 
+/** Refuses to make an agent on a Linux machine where ouro-v2 says it couldn't keep the agent's key. */
+async function refuseIfV2CannotKeepAKey(provider: AgentProvider, deps: OuroCliDeps): Promise<void> {
+  if ((deps.platform ?? process.platform) !== "linux") return
+  const { v2Runner } = await import("./v2-lifecycle")
+  const answer = await v2Runner(deps)(["auth", "--provider", provider, "--can-keep", "--json"])
+  let error: { code?: string; problem?: string } | undefined
+  try {
+    error = (JSON.parse(answer?.stderr || answer?.stdout || "{}") as { error?: typeof error }).error
+  } catch {
+    // An ouro-v2 from before --can-keep says so in words; saving the key then tells how it went.
+  }
+  if (error?.code !== "credential_error") return
+  throw Object.assign(new Error(`An agent made here couldn't start: ${error.problem}. Nothing was changed. Once that is fixed, run ouro hatch again.`), { code: "key-not-kept" })
+}
+
 /** Hatches an agent for ouro-v2 from flags, an answers file and questions. */
 async function hatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<string> {
   const input = await resolveHatchOnV2(command, deps)
   const { agentName, provider } = input
+  // Copilot's key can be read from the agent's vault instead.
+  if (!input.vaultUnlockSecret || provider !== "github-copilot") await refuseIfV2CannotKeepAKey(provider, deps)
   const { vaultLocked } = await deps.runHatchFlow!(input)
   await performSystemSetup(deps)
   if (vaultLocked) {
@@ -2756,6 +2774,7 @@ async function hatchWithGuide(deps: OuroCliDeps): Promise<string> {
   if (onV2 && !canAskPerson(deps)) {
     throw needsTerminal(`Hatching an agent asks questions, and there is no terminal to ask them in. Nothing was changed. Run ouro hatch in a terminal, or answer in a file: ${HATCH_ANSWERS_HELP}`)
   }
+  if (onV2) await refuseIfV2CannotKeepAKey("anthropic", deps)
   // System setup first — ouro command, subagents, UTI — before the interactive specialist
   await performSystemSetup(deps)
   if (onV2) {
@@ -3522,7 +3541,7 @@ async function executeVaultStatus(
     `agent: ${command.agent}`,
     `vault: ${vault.email} at ${vault.serverUrl}`,
     "vault locator: agent.json",
-    `local unlock store: ${status.store ? `${status.store.kind}${status.store.secure ? "" : " (explicit plaintext fallback)"}` : "unavailable"}`,
+    status.store ? formatLocalUnlockStoreLine(status.store) : "local unlock store: unavailable",
     `local unlock: ${status.stored ? "available" : "missing"}`,
   ]
 

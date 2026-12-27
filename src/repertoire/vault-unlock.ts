@@ -5,7 +5,7 @@ import * as path from "node:path"
 import { emitNervesEvent } from "../nerves/runtime"
 import { getVaultServerUrlCandidates, normalizeVaultServerUrl } from "../heart/identity"
 import {
-  localSecretFile, localSecretPlatform, openLocalSecretStore, secretToolAvailable,
+  canSealHere, localSecretFile, localSecretPlatform, openLocalSecretStore, secretServiceAnswers, secretToolAvailable,
   type LocalSecretDeps, type LocalSecretSlot, type LocalSecretStoreKind,
 } from "./local-secret-store"
 
@@ -140,7 +140,7 @@ function missingSecureStoreMessage(config: VaultUnlockConfig): string {
     "",
     "On macOS, Ouro uses Keychain automatically.",
     "On Windows, Ouro uses a CurrentUser DPAPI-encrypted local file automatically.",
-    "On Linux/WSL, install and configure Secret Service/libsecret, or choose the explicit plaintext fallback on a trusted machine.",
+    "On Linux/WSL, Ouro uses the Secret Service, or a file sealed to this machine where none answers. This machine has neither a Secret Service nor a readable /etc/machine-id: add one, or choose the explicit plaintext fallback on a trusted machine.",
     `On a headless appliance, set ${VAULT_UNLOCK_STORE_ENV}=plaintext-file for the ouro service and every ouro command (hatch, vault, up) so they all use the plaintext fallback.`,
     "",
     config.agentName
@@ -291,8 +291,13 @@ export function resolveVaultUnlockStore(
     return { kind: "windows-dpapi", secure: true, location: localSecretFile("windows-dpapi", slot, deps) }
   }
 
-  if (currentPlatform === "linux" && secretToolAvailable(deps)) {
-    return { kind: "linux-secret-service", secure: true, location: "Secret Service via secret-tool" }
+  if (currentPlatform === "linux") {
+    if (secretServiceAnswers(slot, deps)) {
+      return { kind: "linux-secret-service", secure: true, location: "Secret Service via secret-tool" }
+    }
+    if (canSealHere(deps)) {
+      return { kind: "sealed-file", secure: false, location: localSecretFile("sealed-file", slot, deps) }
+    }
   }
 
   throw new Error(missingSecureStoreMessage(canonicalConfig))
