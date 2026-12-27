@@ -160,7 +160,7 @@ mod tests {
         let bin = home.join("release/bin");
         program(&bin, "ffmpeg", "n9.1-7-gb19b76de55-20261130");
         program(&bin, "ffprobe", version);
-        let archive = home.join("pair.tar.xz");
+        let archive = home.join(format!("pair-{version}.tar.xz"));
         assert!(
             Command::new("tar")
                 .arg("-cJf")
