@@ -1,0 +1,1 @@
+The lived-in test runner now stops its throwaway agents and removes their temporary bundles even if the test script is killed. Failed runs and runs started with `--keep-artifacts` print where to find their files. Earlier runs are left alone.
