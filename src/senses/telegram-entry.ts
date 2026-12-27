@@ -13,6 +13,7 @@ if (!agentName) {
 import { configureDaemonRuntimeLogger } from "../heart/daemon/runtime-logging"
 import { emitNervesEvent } from "../nerves/runtime"
 import { exitSense } from "./entry-failure"
+import { leaveCommandsRunning } from "../repertoire/stop-process-tree"
 
 configureDaemonRuntimeLogger("telegram")
 emitNervesEvent({
@@ -42,7 +43,10 @@ Promise.all([
     }
     const app = await startTelegramSenseApp(agentName, true)
     let stopping: Promise<void> | undefined
-    const stop = (): void => { stopping ??= app.stop() }
+    const stop = (): void => {
+      leaveCommandsRunning()
+      stopping ??= app.stop()
+    }
     process.once("SIGTERM", stop)
     process.once("SIGINT", stop)
     await app.run()
