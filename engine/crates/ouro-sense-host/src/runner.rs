@@ -260,6 +260,23 @@ pub struct Beside {
     pub takes: bool,
 }
 
+/// The chat's replies since this particular line was handed over, oldest first.
+pub struct Omission<'a> {
+    pub line: Handed<'a>,
+    pub got: &'a [String],
+}
+
+/// A runner that can durably record one wake for several lines or fail the whole group.
+pub trait OmissionBatcher {
+    fn left_out_together(
+        &self,
+        sense: &str,
+        conversation_id: &str,
+        lines: &[Omission<'_>],
+        trust: Trust,
+    ) -> Result<(), String>;
+}
+
 /// Runs a turn for the host. The host steers and cancels a running turn through the
 /// [`CancelToken`] it passes (`TurnRequest::cancel`, or `cancel` on resume): a runner that hands
 /// that token to the turn loop gets live steering and barge-in with nothing more to do. Guidance
@@ -372,6 +389,11 @@ pub trait TurnRunner: Send + Sync {
         _unsure: bool,
     ) -> Result<(), String> {
         Err("this runner has no agent to wake".into())
+    }
+
+    /// Other runners keep their independent per-line outcomes, including retries.
+    fn omission_batcher(&self) -> Option<&dyn OmissionBatcher> {
+        None
     }
 
     /// Records `note` where the agent's `report_friction` tool writes. A runner with no friction

@@ -27,8 +27,8 @@ use crate::notice::{Notice, NoticeOutcome, NoticeRouter};
 use crate::outage_replay::{Booking, Replays};
 use crate::relay::{self, Handed, Relayed};
 use crate::runner::{
-    ApprovalDecision, ApprovalPrompt, FrictionNote, ReplyTo, TurnReply, TurnRequest, TurnRunner,
-    is_already_claimed_approval_reply,
+    ApprovalDecision, ApprovalPrompt, FrictionNote, Omission, ReplyTo, TurnReply, TurnRequest,
+    TurnRunner, is_already_claimed_approval_reply,
 };
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
@@ -310,6 +310,22 @@ struct Conv {
     turn: Turn,
     queue: VecDeque<Job>,
     unheard: side::Unheard,
+    left_out: Vec<LeftOut>,
+}
+
+/// Hand-offs judged separately, still running until their shared wake has been recorded.
+struct LeftOut {
+    sense: String,
+    chat: String,
+    trust: Trust,
+    turn: String,
+    items: Vec<OmittedLine>,
+}
+
+struct OmittedLine {
+    job: Job,
+    attempt: u32,
+    got: Vec<String>,
 }
 
 /// The turn a conversation's worker is on, from taking up its job until it is finished.
@@ -335,6 +351,8 @@ struct Turn {
     opening: Job,
     /// Who hears each message it reads (see [`Host::said`]).
     tell: Option<Sender<Told>>,
+    /// A normal omission is grouped only after this job has finished judging it.
+    left_out: Option<LeftOut>,
 }
 
 /// One message a turn was given, in its sender's own words.
@@ -397,6 +415,7 @@ impl Turn {
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
+            left_out: None,
         }
     }
 
@@ -461,6 +480,7 @@ impl Conv {
             turn: Turn::new(job, ck, now_ms),
             queue: VecDeque::new(),
             unheard: Default::default(),
+            left_out: Vec::new(),
         }
     }
 
@@ -1554,24 +1574,74 @@ impl Host {
             return true;
         }
         let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
-        self.tell_left_out(ctx, handed, &got, unsure)
+        let trust = Handed::trust_of(&job.params);
+        if !unsure
+            && !handed.in_doubt()
+            && self.inner.runner.omission_batcher().is_some()
+            && let Some(turn) = turn
+        {
+            let waiting = self.on_turn(&job.key, |current| {
+                current.left_out = Some(LeftOut {
+                    sense: job.sense_id.clone(),
+                    chat: conversation_id.clone(),
+                    trust,
+                    turn,
+                    items: vec![OmittedLine {
+                        job: job.clone(),
+                        attempt: ctx.attempt,
+                        got,
+                    }],
+                });
+            });
+            if waiting.is_none() {
+                let error = Err("the chat closed before its wake could be queued".into());
+                self.record_left_out(job, ctx.attempt, &error);
+            }
+            return false;
+        }
+        let told =
+            self.inner
+                .runner
+                .left_out(&job.sense_id, conversation_id, handed, trust, &got, unsure);
+        self.record_left_out(job, ctx.attempt, &told);
+        told.is_ok()
     }
 
-    /// Wakes the agent about a handed message ([`crate::runner::TurnRunner::left_out`]).
-    fn tell_left_out(
-        &self,
-        ctx: &Ctx<'_>,
-        handed: &Handed<'_>,
-        got: &[String],
-        unsure: bool,
-    ) -> bool {
-        let (job, runner) = (ctx.job, &self.inner.runner);
-        let (chat, trust) = (&job.params.conversation_id, Handed::trust_of(&job.params));
-        let told = runner.left_out(&job.sense_id, chat, handed, trust, got, unsure);
-        if let Err(error) = &told {
+    fn flush_left_out(&self, batch: LeftOut) {
+        let told = ouro_core::panics::catch(|| {
+            let runner = self
+                .inner
+                .runner
+                .omission_batcher()
+                .ok_or("the runner stopped grouping wakes")?;
+            let lines = batch.items.iter().map(|item| {
+                Some(Omission {
+                    line: Handed::of(&item.job.params)?,
+                    got: &item.got,
+                })
+            });
+            let lines = lines
+                .collect::<Option<Vec<_>>>()
+                .ok_or("could not read a handed message")?;
+            runner.left_out_together(&batch.sense, &batch.chat, &lines, batch.trust)
+        })
+        .unwrap_or_else(|why| Err(format!("wake worker panicked: {why}")));
+        for item in batch.items {
+            self.record_left_out(&item.job, item.attempt, &told);
+            if told.is_ok()
+                && let Err(error) = self.inner.store.complete_turn(&item.job.key)
+            {
+                self.alert("relay_settle_failed", &item.job.key, &error.to_string());
+            }
+            self.release(&item.job.key);
+        }
+    }
+
+    fn record_left_out(&self, job: &Job, attempt: u32, told: &Result<(), String>) {
+        if let Err(error) = told {
             let max = self.inner.config.max_turn_attempts;
             let _ = self.inner.store.fail_turn(&job.key, error, max);
-            self.book_replay(job, ctx.attempt);
+            self.book_replay(job, attempt);
         }
         self.emit(
             "relay_left_out",
@@ -1581,7 +1651,6 @@ impl Host {
                 ("told", json!(told.is_ok())),
             ],
         );
-        told.is_ok()
     }
 
     /// The last message someone wrote in a chat (not one the agent relayed into it): its
@@ -2259,7 +2328,9 @@ impl Host {
             for steer in absorbed {
                 self.release(&steer.key);
             }
-            self.release(&key);
+            if !job.is_handed() {
+                self.release(&key);
+            }
             next = following;
         }
     }
@@ -2391,6 +2462,8 @@ impl Host {
     /// turn took in, and the next job.
     fn finish_turn(&self, ck: &str) -> (Vec<Job>, Option<Job>) {
         let now = self.now();
+        let mut release = None;
+        let mut wakes = Vec::new();
         let (absorbed, following, unseen) = {
             let mut convs = lock(&self.inner.convs);
             let Some(conv) = convs.get_mut(ck) else {
@@ -2398,6 +2471,25 @@ impl Host {
             };
             // Closed already unless the turn's runner panicked.
             let unseen = conv.close();
+            // Keep omitted hand-offs active until the wake is durable, so reconnect can't
+            // reclaim them. Even a final hand-off that was said or deferred ends the batch.
+            if let Some(line) = conv.turn.left_out.take() {
+                if let Some(batch) = conv.left_out.iter_mut().find(|b| {
+                    b.turn == line.turn
+                        && b.sense == line.sense
+                        && b.chat == line.chat
+                        && b.trust == line.trust
+                }) {
+                    batch.items.extend(line.items);
+                } else {
+                    conv.left_out.push(line);
+                }
+            } else if conv.turn.opening.is_handed() {
+                release = Some(conv.turn.key.clone());
+            }
+            if !conv.queue.front().is_some_and(Job::is_handed) {
+                wakes = std::mem::take(&mut conv.left_out);
+            }
             let absorbed = std::mem::take(&mut conv.turn.absorbed);
             let following = conv.queue.pop_front();
             // It answered, or chose not to answer, everything else.
@@ -2417,6 +2509,12 @@ impl Host {
             (absorbed, following, unseen)
         };
         self.report_unseen(&unseen);
+        for wake in wakes {
+            self.flush_left_out(wake);
+        }
+        if let Some(key) = release {
+            self.release(&key);
+        }
         (absorbed, following)
     }
 
