@@ -385,6 +385,20 @@ fn verdict(
     }
     let mut says = green_says(&activity, now_ms);
     says += &running;
+    if let Some(peers) = entry["busy_peers"].as_array().filter(|p| !p.is_empty()) {
+        let names = peers
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        says += &format!(
+            "; busy peers: {}; retrying automatically",
+            redactor.redact(&names)
+        );
+    }
+    if let Some(error) = entry["busy_peers"]["error"].as_str() {
+        says += &format!("; {}", redactor.redact(error));
+    }
     if let Some(detail) = entry["health"]["detail"].as_str() {
         says += &format!("; {}", redactor.redact(detail));
     }
