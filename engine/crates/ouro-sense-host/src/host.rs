@@ -5292,13 +5292,14 @@ impl Host {
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
         let recovery = retry.filter(|_| link.sense_id == "imessage");
+        let guarded = retry.filter(|_| matches!(link.sense_id.as_str(), "imessage" | "a2a"));
         let method = if recovery.is_some() {
             method::RECOVER_OUTBOUND
         } else {
             method::OUTBOUND
         };
         link.request_with_on_ok(method, params, receipt_timeout(params.attachments.len()), move |v| {
-            if let Some(attempt) = retry {
+            if let Some(attempt) = guarded {
                 if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
                     host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
                     host.inner.replays.request_sweep();
@@ -6507,6 +6508,9 @@ impl Host {
         };
         let joined = joined.filter(|_| !job.is_handed());
         let turn = joined.unwrap_or_else(|| job.key.clone());
+        if turn != job.key && self.has_unresolved_approval_outbound(&turn) {
+            return false;
+        }
         let mut answered = self.answered(&job.key) || self.answered(&turn);
         let mut legacy = turn != job.key;
         if job.sense_id == "a2a" {
@@ -6556,7 +6560,8 @@ impl Host {
     /// conclusively settled as a non-approval payload (including an orphan `Approval` or
     /// `LegacyUnknown` payload row with no journal row, an approval payload whose receipt
     /// digest does not match the stored payload, an unsettled journal row lacking a payload
-    /// row, or any store read failure).
+    /// row, or any store read failure). A legacy peer key aged from unknown to cleared
+    /// also blocks replay: the model must not mint another key around that fence.
     fn has_unresolved_approval_outbound(&self, turn_key: &str) -> bool {
         let store = &self.inner.store;
         for n in 1u32.. {
@@ -6579,6 +6584,14 @@ impl Host {
                 }
                 (Some(rec), Some(stored)) => {
                     if rec.status == SideEffectStatus::Cleared {
+                        if rec.is_peer_send() || stored.payload["transport"] == "a2a" {
+                            self.alert(
+                                "outbound_unknown",
+                                &key,
+                                "cleared peer send has no refusal proof; not replaying the turn",
+                            );
+                            return true;
+                        }
                         continue;
                     }
                     if rec.receipt.is_some() {
@@ -6597,7 +6610,11 @@ impl Host {
                     }
                 }
                 (Some(rec), None) => {
-                    if rec.receipt.is_some() || rec.status == SideEffectStatus::Cleared {
+                    if rec.receipt.is_some()
+                        || (rec.status == SideEffectStatus::Cleared
+                            && !rec.is_peer_send()
+                            && !ouro_arc::answers(turn_key).starts_with("a2a:"))
+                    {
                         continue;
                     }
                     return true;
