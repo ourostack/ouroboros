@@ -28,8 +28,8 @@ export interface PendingMessage {
   mode?: "reflect" | "plan" | "relay"
   obligationId?: string
   requestId?: string
-  /** A friend's held summary item, or a private sync advisory that never requires a reply. */
-  disposition?: "held_notice" | "sync_notice"
+  /** A routine notice held for the friend's return summary instead of being sent. */
+  disposition?: "held_notice"
 }
 
 export function getPendingDir(agentName: string, friendId: string, channel: string, key: string, agentRoot = getAgentRoot(agentName)): string {

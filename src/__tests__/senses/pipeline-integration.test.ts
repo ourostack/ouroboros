@@ -11,12 +11,13 @@ import { runAgent, type ChannelCallbacks, type ProviderRuntime, type RunAgentOpt
 import { getChannelCapabilities } from "@ouro.bot/friends"
 import type { Channel, ChannelCapabilities, FriendRecord, ResolvedContext, FriendStore } from "@ouro.bot/friends"
 import type { UsageData } from "../../mind/context"
-import { claimPending, getPrivateRuntimePendingDir, type PendingMessage } from "../../mind/pending"
+import { claimPending, getPrivateRuntimePendingDir, hasPendingMessages, queuePendingMessage, type PendingMessage } from "../../mind/pending"
 import { checkBundleSyncHealth } from "../../heart/sync-health"
 import { refreshContextLossSentinel } from "../../heart/context-loss-sentinel"
 import { listBundleSyncRows } from "../../heart/daemon/agent-discovery"
 import * as bundleState from "../../heart/bundle-state"
 import * as turnPacket from "../../heart/start-of-turn-packet"
+import * as promptBuilder from "../../mind/prompt"
 import * as sync from "../../heart/sync"
 import { handleInboundTurn } from "../../senses/pipeline"
 import type { InboundTurnInput } from "../../senses/pipeline"
@@ -174,12 +175,13 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     }
   })
 
-  it("delivers one private bundle sync notice and one recovery, even after a failed pull and interrupted turns", async () => {
+  it.each(["interrupted", "prompt fallback", "hidden failures", "daemonless CLI", "heartbeat"])("private bundle sync notice delivery: %s", async (scenario) => {
     const bundlesRoot = path.dirname(agentRoot)
     const pendingDir = getPrivateRuntimePendingDir(getAgentName(), agentRoot)
     const pendingSync = sync.pendingSyncPath(agentRoot)
     const firstFailedAt = "2026-12-25T08:12:00.000Z"
     const now = Date.parse("2026-12-25T10:26:00.000Z")
+    fs.mkdirSync(path.join(agentRoot, ".git"))
     fs.mkdirSync(path.dirname(pendingSync), { recursive: true })
     fs.writeFileSync(path.join(agentRoot, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
     fs.writeFileSync(pendingSync, JSON.stringify({
@@ -195,8 +197,9 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     const check = () => checkBundleSyncHealth(listBundleSyncRows({ bundlesRoot, machineId: null, ...git }), bundlesRoot)
     const pull = vi.spyOn(sync, "preTurnPull").mockResolvedValue({ ok: false, error: "git fetch failed: disconnected" })
     const push = vi.spyOn(sync, "postTurnPush").mockReturnValue({ ok: true })
-    const turn = async (outcome: "aborted" | "rested", scoped = false) => {
-      const capabilities = getChannelCapabilities("inner")
+    const turn = async (outcome: "aborted" | "rested" | "settled", scoped = false, throwBeforeModel = false) => {
+      const channel = outcome === "settled" ? "cli" : "inner"
+      const capabilities = getChannelCapabilities(channel)
       const friend = makeFriend({ id: "self", trustLevel: "family" })
       const controller = new AbortController()
       const requests: string[][] = []
@@ -211,14 +214,17 @@ describe("pipeline integration — full UX/AX scenarios", () => {
             controller.abort()
             throw new Error("interrupted")
           }
-          return { content: "", toolCalls: [{ id: "pause", name: "rest", arguments: "{}" }], outputItems: [], usage: usageData }
+          const tool = channel === "inner" ? { name: "rest", arguments: "{}" }
+            : { name: "settle", arguments: JSON.stringify({ answer: "ok", intent: "complete" }) }
+          return { content: "", toolCalls: [{ id: "pause", ...tool }], outputItems: [], usage: usageData }
         },
       }
       const result = await handleInboundTurn(makeIntegrationInput({
-        channel: "inner", sessionKey: "dialog", capabilities, pendingDir, claimPending, signal: controller.signal,
+        channel, sessionKey: "dialog", capabilities, claimPending, signal: controller.signal,
+        pendingDir: channel === "cli" ? path.join(agentRoot, "state", "pending", "cli") : pendingDir,
         friendResolver: { resolve: async () => ({ friend, channel: capabilities }) },
         sessionLoader: { loadOrCreate: async () => ({ ...makeSession(), sessionPath: path.join(agentRoot, "dialog.json") }) },
-        runAgent,
+        runAgent: throwBeforeModel ? async () => { throw new Error("before request") } : runAgent,
         runAgentOptions: {
           providerRuntimeOverride: runtime, skipKeptNotes: true, tools: [restTool],
           toolContext: {
@@ -235,7 +241,35 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     }
     try {
       vi.setSystemTime(now)
+      if (scenario === "heartbeat") {
+        const { createPrivateRuntimeWorker } = await import("../../senses/private-runtime-worker")
+        fs.mkdirSync(path.join(agentRoot, "habits"), { recursive: true })
+        fs.writeFileSync(path.join(agentRoot, "habits", "heartbeat.md"), "---\ntitle: Heartbeat\ncadence: 30m\nstatus: active\n---\nCheck in.")
+        const run = vi.fn().mockResolvedValue({ turnOutcome: "rested", restStatus: "HEARTBEAT_OK" })
+        const worker = createPrivateRuntimeWorker(run, (dir) => hasPendingMessages(dir ?? pendingDir))
+        await worker.handleMessage({ type: "heartbeat" })
+        check()
+        vi.setSystemTime(now + 60_000)
+        await worker.handleMessage({ type: "heartbeat" })
+        expect(run).toHaveBeenCalledTimes(1)
+        queuePendingMessage(pendingDir, { from: "other", content: "ordinary work", timestamp: Date.now() })
+        vi.setSystemTime(now + 120_000)
+        await worker.handleMessage({ type: "heartbeat" })
+        expect(run).toHaveBeenCalledTimes(2)
+        return
+      }
+      if (scenario === "daemonless CLI") {
+        pull.mockResolvedValue({ ok: false, error: "git fetch failed: Permission denied (publickey)." })
+        expect(await turn("settled")).toEqual([expect.stringMatching(/SSH key/)])
+      }
       expect(check().status).toBe("warn")
+      if (scenario === "prompt fallback") {
+        const build = vi.spyOn(promptBuilder, "buildSystem").mockRejectedValueOnce(new Error("failed prompt"))
+        try { expect(await turn("rested")).toEqual([]) } finally { build.mockRestore() }
+      }
+      if (scenario === "hidden failures") {
+        for (let i = 0; i < 3; i++) await expect(turn("rested", true, true)).rejects.toThrow("before request")
+      }
       expect(await turn("rested", true)).toEqual([])
       const interrupted = await turn("aborted")
       expect(pull).toHaveBeenCalled()
