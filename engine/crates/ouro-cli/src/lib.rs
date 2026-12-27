@@ -972,7 +972,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "mcp updates",
         aliases: &[],
-        summary: "Choose automatic updates or keep the exact version for one Friends MCP server. Automatic updates try a new release before switching",
+        summary: "Pin one Friends MCP server to its exact version, or let it follow new releases again, as it does by default. A new release is tried before it replaces the running one",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,

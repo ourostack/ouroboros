@@ -6,7 +6,7 @@ use super::{
     Startup, Status, parse_entries,
 };
 use crate::agent_json::{McpEdit, edit_mcp};
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Weak};
@@ -37,6 +37,30 @@ fn version(entry: &McpServerEntry) -> Option<Version> {
     Version::parse(spec.strip_prefix(FRIENDS)?.strip_prefix('@')?).ok()
 }
 
+/// Whether two entries differ in nothing but the exact Friends version they launch.
+fn same_launch(ours: &McpServerEntry, theirs: &McpServerEntry) -> bool {
+    let (Some(_), Some(version)) = (version(ours), version(theirs)) else {
+        return false;
+    };
+    let mut moved = ours.clone();
+    if let McpEntryTransport::Stdio { args, .. } = &mut moved.transport {
+        args[1] = format!("{FRIENDS}@{version}");
+    }
+    moved == *theirs
+}
+
+/// Why this build can't take a release that names the Ouro it needs in `engines["ouro-v2"]`,
+/// as one that writes its records in a new form does.
+fn needs_newer_ouro(next: &Version, needs: Option<&str>, ouro: &str) -> Option<String> {
+    let needs = needs?;
+    let here = Version::parse(ouro.trim_start_matches("v2-")).ok();
+    let met = VersionReq::parse(needs)
+        .ok()
+        .zip(here)
+        .is_some_and(|(needs, here)| needs.matches(&here));
+    (!met).then(|| format!("{next} needs ouro-v2 {needs} and this is {ouro}; updates held"))
+}
+
 /// Records the owner's choice for just this entry. Neither the server nor npm runs here.
 pub fn set_updates(root: &Path, server: &str, enabled: bool) -> Result<String, String> {
     let (text, config) = read_config(root)?;
@@ -53,11 +77,14 @@ pub fn set_updates(root: &Path, server: &str, enabled: bool) -> Result<String, S
 }
 
 fn mode(config: &Value, name: &str) -> &'static str {
+    // Unmarked follows the agent's own setting, which is on by default: an exact version is the
+    // only launch Ouro manages, so it can't also be the sign of a deliberate pin (#3850).
     match config["mcpServers"][name].get("autoUpdate") {
-        None => "held",
         Some(Value::Bool(false)) => "pinned",
-        Some(Value::Bool(true)) if config.get("autoUpdate").is_none_or(|on| *on == true) => "auto",
-        Some(Value::Bool(true)) => "paused",
+        None | Some(Value::Bool(true)) if config.get("autoUpdate").is_none_or(|on| *on == true) => {
+            "auto"
+        }
+        None | Some(Value::Bool(true)) => "paused",
         _ => "invalid",
     }
 }
@@ -137,7 +164,12 @@ pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
     }
 }
 
-fn published(registry: &str) -> Result<Version, String> {
+struct Release {
+    version: Version,
+    needs: Option<String>,
+}
+
+fn published(registry: &str) -> Result<Release, String> {
     let response = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(super::DEFAULT_CONNECT_TIMEOUT)
@@ -154,7 +186,10 @@ fn published(registry: &str) -> Result<Version, String> {
     if manifest["name"] != FRIENDS || !manifest["deprecated"].is_null() {
         return Err(invalid.into());
     }
-    Version::parse(manifest["version"].as_str().ok_or(invalid)?).map_err(|_| invalid.into())
+    let version = Version::parse(manifest["version"].as_str().ok_or(invalid)?)
+        .map_err(|_| invalid.to_string())?;
+    let needs = manifest["engines"]["ouro-v2"].as_str().map(String::from);
+    Ok(Release { version, needs })
 }
 
 struct Candidate {
@@ -168,13 +203,13 @@ struct Candidate {
 impl ServerSlot {
     fn candidate(
         &mut self,
-        latest: Option<&Result<Version, String>>,
+        latest: Option<&Result<Release, String>>,
         config: Result<(String, Value), String>,
     ) -> Option<Candidate> {
         let package = self.package.as_mut()?;
         package.pending = false;
         if let Some(result) = latest {
-            package.published = result.as_ref().ok().cloned();
+            package.published = result.as_ref().ok().map(|r| r.version.clone());
             package.check_error = result.as_ref().err().cloned();
         }
         let Ok((text, config)) = config else {
@@ -196,7 +231,19 @@ impl ServerSlot {
         if !next.cmp_precedence(&package.launch).is_gt() {
             return None;
         }
-        if !parse_entries(&config).0.contains(&self.entry) {
+        if let Some(Ok(release)) = latest
+            && let Some(why) =
+                needs_newer_ouro(next, release.needs.as_deref(), ouro_core::build::VERSION)
+        {
+            package.check_error = Some(why);
+            return None;
+        }
+        // Another machine that shares this bundle may have saved a version first. Follow it here
+        // too, unless the file names a newer one than the registry does.
+        if !parse_entries(&config).0.iter().any(|theirs| {
+            same_launch(&self.entry, theirs)
+                && version(theirs).is_some_and(|v| v.cmp_precedence(next).is_le())
+        }) {
             package.check_error = Some("server settings changed; run `ouro-v2 restart`".into());
             return None;
         }
@@ -379,5 +426,43 @@ impl McpClientTools {
             drop(inner);
             drop(retired);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_release_waits_for_the_ouro_it_needs() {
+        let next = Version::parse("0.1.0-alpha.61").unwrap();
+        let why = |needs, ouro| needs_newer_ouro(&next, needs, ouro);
+        assert_eq!(why(None, "v2-2.0.0"), None);
+        assert_eq!(why(Some(">=2.0.0"), "v2-2.0.1"), None);
+        assert_eq!(
+            why(Some(">=2.1.0"), "v2-2.0.1").unwrap(),
+            "0.1.0-alpha.61 needs ouro-v2 >=2.1.0 and this is v2-2.0.1; updates held"
+        );
+        // Neither a build whose number can't be compared nor a rule we can't read counts as met.
+        assert!(why(Some(">=2.0.0"), "v2-alpha.110").is_some());
+        assert!(why(Some("soon"), "v2-2.0.0").is_some());
+    }
+
+    #[test]
+    fn only_a_deliberate_pin_or_the_agents_own_setting_stops_updates() {
+        let of = |config: Value| mode(&config, "friends");
+        assert_eq!(of(json!({"mcpServers":{"friends":{}}})), "auto");
+        assert_eq!(
+            of(json!({"mcpServers":{"friends":{"autoUpdate":false}}})),
+            "pinned"
+        );
+        assert_eq!(
+            of(json!({"autoUpdate":false,"mcpServers":{"friends":{}}})),
+            "paused"
+        );
+        assert_eq!(
+            of(json!({"mcpServers":{"friends":{"autoUpdate":"no"}}})),
+            "invalid"
+        );
     }
 }

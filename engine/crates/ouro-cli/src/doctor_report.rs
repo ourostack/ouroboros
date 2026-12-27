@@ -255,8 +255,7 @@ pub(super) fn report_with(
                 server["stderr_tail"] = json!(tail);
             }
         }
-        data["mcp"] =
-            json!({"servers": servers, "target": crate::shortest_name(daemon.bundle().root())});
+        data["mcp"] = json!({"servers": servers});
         if probe && let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
             // Null when the daemon couldn't be asked.
             data["mcp"]["sign_ins"] = client.mcp_sign_ins().unwrap_or_default();
@@ -1812,7 +1811,7 @@ fn is_desk_server(server: &Value) -> bool {
 
 /// Connection health and update health are separate: retaining a good connection doesn't
 /// mean the published fix is running, or that the daemon binary needs rolling back.
-fn package_line(server: &Value, target: &str) -> Option<Line> {
+fn package_line(server: &Value) -> Option<Line> {
     let package = server.get("package")?;
     let name = text(&server["name"]);
     let running = match (server["status"].as_str(), package["running"].as_str()) {
@@ -1826,16 +1825,6 @@ fn package_line(server: &Value, target: &str) -> Option<Line> {
     let behind = package["behind"] == true;
     match package["mode"].as_str() {
         Some("pinned") => line.says.push_str("; pinned"),
-        Some("held") => {
-            line.says.push_str("; exact version held");
-            if behind {
-                line.unread = true;
-                line.says.push_str(&format!(
-                    ". To opt in: `ouro-v2 mcp updates {} --mode auto {target}`",
-                    shell_word(&name)
-                ));
-            }
-        }
         Some("paused") => line
             .says
             .push_str("; automatic updates paused in agent.json"),
@@ -1960,8 +1949,7 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
         out.push(Line::green("mcp", says));
     }
     out[0].unread = unread;
-    let target = mcp["target"].as_str().unwrap_or("--agent <agent>");
-    out.extend(servers.iter().filter_map(|s| package_line(s, target)));
+    out.extend(servers.iter().filter_map(|s| package_line(s)));
     out.extend(unsaid);
     out
 }
@@ -2774,8 +2762,7 @@ for line in sys.stdin:
         let daemon = Daemon::open(&root).unwrap();
         let tools = daemon.mcp_tools();
         let report = || {
-            let mut mcp = daemon.status().unwrap()["mcp_servers"].clone();
-            mcp["target"] = json!(crate::shortest_name(&root));
+            let mcp = daemon.status().unwrap()["mcp_servers"].clone();
             let printed = render("ada", &mcp_lines(&mcp)).join("\n");
             println!("{printed}");
             printed
@@ -2790,7 +2777,8 @@ for line in sys.stdin:
                         .unwrap()
                         .unwrap();
                     assert_eq!(request.url(), "/@ouro.bot%2ffriends/latest");
-                    let release = json!({"name":"@ouro.bot/friends", "version":version});
+                    let needs = if version.ends_with(".62") { ">=99.0.0" } else { ">=0.0.0" };
+                    let release = json!({"name":"@ouro.bot/friends", "version":version, "engines":{"ouro-v2":needs}});
                     request
                         .respond(tiny_http::Response::from_string(release.to_string()))
                         .unwrap();
@@ -2809,29 +2797,14 @@ for line in sys.stdin:
         let before = report();
         assert!(before.contains("2 of 2 servers connected"));
         assert!(before.contains(
-            "`friends`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; exact version held"
+            "`friends`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; automatic update pending until idle"
         ));
-        assert!(before.contains(&format!(
-            "ouro-v2 mcp updates friends --mode auto --bundle {}",
-            root.display()
-        )));
         assert!(
             before
                 .contains("`desk-fixed`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; pinned")
         );
 
-        let args = [
-            "mcp",
-            "updates",
-            "friends",
-            "--mode",
-            "auto",
-            "--bundle",
-            root.to_str().unwrap(),
-        ];
-        let picked = crate::run(&args.map(String::from), &mut std::io::empty());
-        assert_eq!(picked.exit, 0, "{}", picked.stderr);
-        assert!(picked.stdout.contains("Automatic updates on"));
+        // Nobody chose anything for this server: it follows the agent's own setting.
         assert_eq!(current()["package"]["mode"], "auto");
         check(new, &|| false);
         assert_eq!(release("friends"), old);
@@ -2845,7 +2818,6 @@ for line in sys.stdin:
         assert!(report().contains("`friends`: running 0.1.0-alpha.58, published 0.1.0-alpha.58"));
         let saved = fs::read_to_string(&file).unwrap();
         let mut expected = config;
-        expected["mcpServers"]["friends"]["autoUpdate"] = json!(true);
         expected["mcpServers"]["friends"]["args"][1] = json!("@ouro.bot/friends@0.1.0-alpha.58");
         assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), expected);
 
@@ -2905,6 +2877,22 @@ for line in sys.stdin:
         fs::write(&file, expected.to_string()).unwrap();
         assert_eq!(current()["package"]["running"], new);
         assert_eq!(release("friends"), new);
+
+        // Another machine sharing the bundle saved alpha.60 first. An older release than that never
+        // replaces it in the file, and this machine follows once the registry has it.
+        expected["mcpServers"]["friends"]["autoUpdate"] = json!(true);
+        fs::write(&file, expected.to_string()).unwrap();
+        check("0.1.0-alpha.59", &|| true);
+        assert!(report().contains("server settings changed; run `ouro-v2 restart`"));
+        check("0.1.0-alpha.60", &|| true);
+        assert_eq!(release("friends"), "0.1.0-alpha.60");
+        check("0.1.0-alpha.62", &|| true);
+        assert!(report().contains("0.1.0-alpha.62 needs ouro-v2 >=99.0.0"));
+        assert_eq!(release("friends"), "0.1.0-alpha.60");
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&file).unwrap()).unwrap(),
+            expected
+        );
     }
 
     #[test]
