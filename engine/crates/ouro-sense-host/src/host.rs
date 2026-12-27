@@ -3006,21 +3006,18 @@ impl Host {
         if starts {
             self.note_writing(ctx.job, true, false);
         }
-        // Neither dots nor edits should reveal a possible silence sentinel.
-        if stream.id.is_none() && crate::runner::may_become_silent(&stream.buffer) {
-            return;
-        }
-        if let Some(typing) = group_typing {
-            let mut active = lock(typing);
-            if !*active {
-                self.typing(ctx.link, &ctx.job.params, TypingState::Start);
-                *active = true;
-            }
-        }
-        if !ctx.link.capabilities.streaming_edits {
+        // A sense that only sends the final answer can never show pre-tool words. They
+        // might be followed by rest, so they must not start typing in a group either.
+        if !ctx.link.capabilities.streaming_edits
+            || (stream.id.is_none() && crate::runner::may_become_silent(&stream.buffer))
+        {
             return;
         }
         let kind = if stream.id.is_none() {
+            if let Some(typing) = group_typing {
+                self.typing(ctx.link, &ctx.job.params, TypingState::Start);
+                *lock(typing) = true;
+            }
             stream.id = Some(stream_id(ctx));
             OutboundKind::StreamStart
         } else {
@@ -3179,7 +3176,12 @@ impl Host {
                 } else {
                     OutboundKind::Message
                 };
-                self.deliver(ctx, kind, stream_id, &t, None)
+                let p = &ctx.job.params;
+                let type_in = (stream.is_some()
+                    && stream_id.is_none()
+                    && identity::is_group(&p.transport, &p.transport_meta))
+                .then_some(p);
+                self.deliver(ctx, kind, stream_id, &t, type_in)
             }
             TurnReply::Silent | TurnReply::Sent => {
                 if let (Some(id), Some(started)) = (stream_id, stream) {
@@ -4732,16 +4734,23 @@ impl Host {
         kind: OutboundKind,
         stream_id: Option<String>,
         text: &str,
-        ui: Option<ComposedUi>,
+        type_in: Option<&InboundParams>,
     ) -> bool {
         ctx.sent += 1;
         if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);
+        if let Some(p) = type_in {
+            self.typing(ctx.link, p, TypingState::Start);
+        }
         // A journaled answer is resent under its key until it lands or the agent is told it
         // didn't, so the turn is over either way. Left open, its messages would be answered twice.
-        self.deliver_keyed(ctx, &key, kind, stream_id, text, ui, None) || self.plain_answer(&key)
+        let delivered = self.deliver_keyed(ctx, &key, kind, stream_id, text, None, None);
+        if let Some(p) = type_in {
+            self.typing(ctx.link, p, TypingState::Stop);
+        }
+        delivered || self.plain_answer(&key)
     }
 
     /// What the call waiting on `p` would run with, read from the stored request its digest binds,

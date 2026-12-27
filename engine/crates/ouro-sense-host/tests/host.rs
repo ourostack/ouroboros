@@ -2342,6 +2342,30 @@ fn group_rest_sends_no_typing_even_across_renewals() {
 }
 
 #[test]
+fn private_progress_before_rest_does_not_show_typing_in_a_final_only_group() {
+    let rig = rig_with(
+        FnRunner::new(|_, on_delta| {
+            on_delta("Checking.");
+            on_delta(ouro_core::turn::STEP_END);
+            TurnReply::Silent
+        }),
+        |c| c.settle_ms = 0,
+    );
+    let caps = Capabilities {
+        typing: true,
+        ..text_caps()
+    };
+    let (client, rec) = connected(&rig, caps);
+    let mut group = dm("check", "Can you check?");
+    group.transport_meta = json!({"is_group": true});
+    client.send_inbound(&group).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(typing_seen(&rig, &rec).is_empty());
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn typing_starts_at_the_first_clear_reply_in_a_group_and_immediately_in_a_dm() {
     for (group, streaming_edits) in [(true, false), (true, true), (false, false)] {
         let gate = Arc::new(Gate::default());
@@ -2365,6 +2389,10 @@ fn typing_starts_at_the_first_clear_reply_in_a_group_and_immediately_in_a_dm() {
             ..text_caps()
         };
         let (client, rec) = connected(&rig, caps);
+        if group && !streaming_edits {
+            let at_send = gate.clone();
+            *rec.during.lock().unwrap() = Some(Box::new(move || at_send.pass()));
+        }
         let mut msg = dm("ask", "Are we late?");
         msg.transport_meta = json!({"is_group": group});
         client.send_inbound(&msg).unwrap();
@@ -2372,11 +2400,17 @@ fn typing_starts_at_the_first_clear_reply_in_a_group_and_immediately_in_a_dm() {
             gate.wait_reached(n);
             let seen = typing_seen(&rig, &rec);
             gate.release();
-            if group && n < 3 {
+            if group && (!streaming_edits || n < 3) {
                 assert!(seen.is_empty(), "before a definite reply: {seen:?}");
             } else {
                 assert_eq!(seen, [TypingState::Start]);
             }
+        }
+        if group && !streaming_edits {
+            gate.wait_reached(4);
+            let at_send = rec.typing.lock().unwrap().clone();
+            gate.release();
+            assert_eq!(at_send, [TypingState::Start]);
         }
         assert!(rig.host.wait_idle(T));
         assert_eq!(
