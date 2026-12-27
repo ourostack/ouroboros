@@ -1781,6 +1781,13 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         Trust::Family,
     );
     assert!(raw.contains("\"next_run\":\"paused"), "{raw}");
+    // Ending it, as doctor suggests for a status it can't read, holds through a new rhythm.
+    for change in [json!({"status": "cancelled"}), json!({"cadence": "2h"})] {
+        let mut input = change;
+        input["id"] = json!("heartbeat");
+        let (raw, err) = tune(input, Trust::Family);
+        assert!(!err && raw.contains("\"next_run\":\"cancelled"), "{raw}");
+    }
     // The owner's messages here come over the CLI, so only one in a chat is activity.
     for next_run in [
         "after the next conversation settles",
