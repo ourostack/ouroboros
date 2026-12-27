@@ -5321,13 +5321,9 @@ impl Daemon {
         }
         if let Some(to) = &req.reply_to {
             // The exact `send_message` arguments for a word where this turn's message was written.
-            let mut args = json!({"sense": to.sense, "conversation_id": to.conversation_id});
-            if let Some(id) = &to.in_reply_to {
-                args["in_reply_to"] = json!(id);
-            }
             lines.push(format!(
                 "reply_to: {}",
-                neutralize_turn_context_tags(&args.to_string())
+                neutralize_turn_context_tags(&to.arguments().to_string())
             ));
             if let Some(id) = &to.message_id {
                 // What `in_reply_to` takes to answer this message inline.
