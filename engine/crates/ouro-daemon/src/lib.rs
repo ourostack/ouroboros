@@ -5623,10 +5623,9 @@ impl Daemon {
         else {
             return;
         };
-        let running = (self.mcp_tools).running_version(
-            friends_living::FRIENDS_SERVER,
-            friends_living::FRIENDS_PACKAGE,
-        );
+        let running = self
+            .mcp_tools
+            .friends_version(friends_living::FRIENDS_SERVER);
         let last_word = (!friends_living::takes_late(running.as_ref())).then(|| {
             // Asked once, so of all it ever sent there: a message told later may be older.
             self.last_words.in_room(&room, || {

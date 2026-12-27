@@ -1,14 +1,21 @@
 //! Living relationships through the bundle's `friends` MCP server (@ouro.bot/friends), when the
 //! bundle configures one. Each sense turn is observed: the person's message before the turn, then
 //! each one the turn reads, and each one it delivered there once that step is saved, with when it
-//! was sent, and how it answered, in the order the agent read and wrote them. friends before
-//! [`takes_late`] counts as owed only what was sent after the agent's last word. So it is told of a
-//! message read after the agent wrote or rested there, though sent before, without its time
-//! ([`LastWords`]). Before the agent speaks, friends' `perceive` adds the social picture of the
-//! room to the turn's context: who's here and their local time, whose turn it is, how the agent's
-//! last messages landed, the room's norms and the agent's impressions of each person. friends
-//! writes no friend record, so none of this touches trust. Without a `friends` server, nothing
-//! here runs.
+//! was sent, and how it answered, in the order the agent read and wrote them.
+//!
+//! A turn that goes on after a restart tells again what it had read, and only then what it had
+//! written, since nothing saved says which came first. friends knows a message it has by its id,
+//! so that changes nothing, unless it never heard one the turn wrote. From [`takes_late`] on it
+//! then takes every message the turn had read, even one read later, for answered by that one.
+//!
+//! friends before [`takes_late`] counts as owed only what was sent after the agent's last word. So
+//! it is told of a message read after the agent wrote or rested there, though sent before, without
+//! its time ([`LastWords`]).
+//!
+//! Before the agent speaks, friends' `perceive` adds the social picture of the room to the turn's
+//! context: who's here and their local time, whose turn it is, how the agent's last messages
+//! landed, the room's norms and the agent's impressions of each person. friends writes no friend
+//! record, so none of this touches trust. Without a `friends` server, nothing here runs.
 
 use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
 use ouro_sense_host::host::Said;
