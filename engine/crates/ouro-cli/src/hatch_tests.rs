@@ -10,7 +10,6 @@ const SECRETS: [&str; 2] = ["sk-secret-1", "77:bot-secret"];
 struct Here {
     home: tempfile::TempDir,
     mac: bool,
-    keeps: bool,
     did: RefCell<Vec<String>>,
     /// The step that fails, until it is cleared.
     fails: Cell<&'static str>,
@@ -25,7 +24,6 @@ impl Here {
         Self {
             home: tempfile::tempdir().unwrap(),
             mac: true,
-            keeps: true,
             did: RefCell::default(),
             fails: Cell::new(""),
             held: None,
@@ -85,7 +83,6 @@ impl Here {
             bundles: self.home.path().join("AgentBundles"),
             account: "nora".into(),
             mac: self.mac,
-            keeps: self.keeps,
             keep: &|_, provider, secret| {
                 let kept = self.step("keep", format!("kept {provider} {secret}"));
                 kept.then_some(()).ok_or_else(|| "keep broke".into())
@@ -246,7 +243,11 @@ fn a_model_that_doesnt_answer_leaves_nothing_behind() {
     let wrong = with(json!({"humanName": "Nroa", "helpWith": "scool"}));
     for (step, says, did) in [
         ("held", "held broke", &[][..]),
-        ("keep", "keep broke", &["kept anthropic sk-secret-1"]),
+        (
+            "keep",
+            "keep broke",
+            &["kept anthropic sk-secret-1", "put back anthropic nothing"],
+        ),
         (
             "answers",
             "claude-opus-5-5 on `anthropic`",
@@ -292,6 +293,13 @@ fn a_key_kept_from_before_is_put_back() {
         "{}",
         error.problem
     );
+
+    here.stuck.set(false);
+    here.fails.set("");
+    let said = here.hatch(&answers()).summary;
+    assert!(said.contains("replaced it"), "{said}");
+    let said = Here::new().hatch(&answers()).summary;
+    assert!(!said.contains("replaced it"), "{said}");
 }
 
 #[test]
@@ -404,12 +412,6 @@ fn a_wrong_answer_is_named_before_anything_is_made() {
     };
     let error = elsewhere.refuses(&answers());
     assert!(error.said.contains("only on a Mac"), "{}", error.said);
-    let forgetful = Here {
-        keeps: false,
-        ..Here::new()
-    };
-    let error = forgetful.refuses(&answers());
-    assert_eq!(error.code, "computer_cant");
 }
 
 #[test]

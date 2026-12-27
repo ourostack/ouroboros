@@ -93,7 +93,7 @@ impl LocalStore {
                 keychain_write(c, secret, self.kind, slot)
             }
             StoreKind::WindowsDpapi => {
-                let sealed = dpapi("protect", "secret", secret)?;
+                let sealed = dpapi("protect", "secret", secret, POWERSHELL_WAIT)?;
                 self.write_file(slot, &format!("{}\n", *sealed))
             }
             StoreKind::SealedFile => self.write_file(slot, &seal(slot, secret)?),
@@ -153,7 +153,7 @@ impl LocalStore {
         }
         let secret = match self.kind {
             StoreKind::SealedFile => unseal(slot, &file, text)?,
-            StoreKind::WindowsDpapi => dpapi("unprotect", "ciphertext", text)?,
+            StoreKind::WindowsDpapi => dpapi("unprotect", "ciphertext", text, POWERSHELL_WAIT)?,
             _ => Zeroizing::new(text.to_owned()),
         };
         Ok(Some(Zeroizing::new(secret.trim().to_owned())).filter(|s| !s.is_empty()))
@@ -168,6 +168,78 @@ impl LocalStore {
                 file.display()
             ))
         })
+    }
+}
+
+/// The credentials v2 keeps for one Windows account, each in a file only that account can open.
+#[derive(Debug, Clone)]
+pub struct WindowsCredentials {
+    folder: PathBuf,
+}
+
+impl WindowsCredentials {
+    /// `None` when this account has no folder of its own to keep them in.
+    pub fn of_this_account() -> Option<Self> {
+        let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty());
+        let local = local
+            .map(PathBuf::from)
+            .or_else(|| Some(std::env::home_dir()?.join("AppData/Local")))?;
+        Some(Self {
+            folder: local.join("Ouro/credentials"),
+        })
+    }
+
+    fn file(&self, service: &str, account: &str) -> PathBuf {
+        let id = sha256_hex(&format!("{service}\0{account}"));
+        self.folder.join(format!("{}.dpapi", &id[..24]))
+    }
+
+    /// Stops waiting for Windows at `deadline`. One that isn't there is answered at once.
+    pub fn get(
+        &self,
+        service: &str,
+        account: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Secret>, VaultError> {
+        let file = self.file(service, account);
+        let sealed = match std::fs::read_to_string(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                let at = file.display();
+                return Err(VaultError::failed(format!("{at} can't be read: {e}")));
+            }
+            Ok(sealed) => sealed,
+        };
+        let wait = deadline.map_or(POWERSHELL_WAIT, |end| {
+            end.saturating_duration_since(Instant::now())
+                .min(POWERSHELL_WAIT)
+        });
+        dpapi("unprotect", "ciphertext", sealed.trim(), wait)
+            .map(Some)
+            .map_err(|e| {
+                VaultError::failed(format!(
+                    "{} can't be opened: {e}. Only the Windows account that saved it can open it; if this is that account, save the credential again",
+                    file.display()
+                ))
+            })
+    }
+
+    pub fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), VaultError> {
+        let sealed = dpapi("protect", "secret", secret, POWERSHELL_WAIT)?;
+        let file = self.file(service, account);
+        write_private(&file, &sealed)
+            .map_err(|e| VaultError::failed(format!("{} can't be written: {e}", file.display())))
+    }
+
+    pub fn delete(&self, service: &str, account: &str) -> Result<(), VaultError> {
+        let file = self.file(service, account);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(VaultError::failed(format!(
+                "{} can't be removed: {e}",
+                file.display()
+            ))),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -489,7 +561,7 @@ if ($payload.mode -eq "protect") {
 "#;
 
 /// Windows' own protection for this user, through PowerShell.
-fn dpapi(mode: &str, name: &str, value: &str) -> Result<Secret, VaultError> {
+fn dpapi(mode: &str, name: &str, value: &str, wait: Duration) -> Result<Secret, VaultError> {
     // By its own path and from its own folder, so nothing in the working folder or on PATH can
     // stand in for it. It keeps this process's environment: without it, it never finished in CI.
     let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -499,7 +571,7 @@ fn dpapi(mode: &str, name: &str, value: &str) -> Result<Secret, VaultError> {
     c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy"]);
     c.args(["Bypass", "-Command", DPAPI_SCRIPT]);
     let ask = Zeroizing::new(json!({"mode": mode, name: value}).to_string());
-    let ran = run(c, Some(&ask), POWERSHELL_WAIT);
+    let ran = run(c, Some(&ask), wait);
     if ran.status == Some(0) && !ran.said.is_empty() {
         return Ok(ran.said);
     }
@@ -636,12 +708,47 @@ mod tests {
         assert!(said.contains("another machine"), "{said}");
     }
 
+    #[test]
+    fn a_windows_credential_that_isnt_kept_is_none_and_a_damaged_one_is_said() {
+        let home = tempfile::tempdir().unwrap();
+        let kept = WindowsCredentials {
+            folder: home.path().join("credentials"),
+        };
+        assert_eq!(kept.get("agent", "providers/x", None).unwrap(), None);
+        kept.delete("agent", "providers/x").unwrap();
+        write_private(&kept.file("agent", "providers/x"), "bm90IHNlYWxlZA==").unwrap();
+        let said = kept.get("agent", "providers/x", None).unwrap_err();
+        assert!(said.to_string().contains("save the credential again"));
+        assert_eq!(kept.get("agent", "providers/y", None).unwrap(), None);
+        assert_eq!(kept.get("other", "providers/x", None).unwrap(), None);
+        kept.delete("agent", "providers/x").unwrap();
+        assert_eq!(kept.get("agent", "providers/x", None).unwrap(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_credential_is_kept_sealed_and_comes_back() {
+        let home = tempfile::tempdir().unwrap();
+        let kept = WindowsCredentials {
+            folder: home.path().join("credentials"),
+        };
+        for secret in ["sk-first", r#"{"githubToken":"sk-é \"two\""}"#] {
+            kept.set("agent", "providers/x", secret).unwrap();
+            let file = std::fs::read_to_string(kept.file("agent", "providers/x")).unwrap();
+            assert!(!file.contains("sk-"));
+            let back = kept.get("agent", "providers/x", None).unwrap().unwrap();
+            assert_eq!(back.as_str(), secret);
+        }
+        let now = Some(Instant::now());
+        assert!(kept.get("agent", "providers/x", now).is_err());
+    }
+
     #[cfg(windows)]
     #[test]
     fn dpapi_opens_what_it_protected() {
-        let sealed = dpapi("protect", "secret", "s3cret").unwrap();
+        let sealed = dpapi("protect", "secret", "s3cret", POWERSHELL_WAIT).unwrap();
         assert!(!sealed.contains("s3cret"));
-        let opened = dpapi("unprotect", "ciphertext", &sealed).unwrap();
+        let opened = dpapi("unprotect", "ciphertext", &sealed, POWERSHELL_WAIT).unwrap();
         assert_eq!(opened.as_str(), "s3cret");
     }
 }

@@ -218,7 +218,7 @@ impl KeychainBackend for MemoryKeychain {
 /// Native OS keychain adapter:
 /// - macOS: `security` Keychain
 /// - Linux: `secret-tool` (freedesktop Secret Service)
-/// - Windows: PowerShell DPAPI / Credential Manager helper (or clean unavailable error if absent)
+/// - Windows: a DPAPI file only this Windows account can open
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsKeychain;
 
@@ -434,6 +434,13 @@ mod macos_saves {
     }
 }
 
+#[cfg(windows)]
+fn windows_credentials() -> Result<ouro_vault::WindowsCredentials, String> {
+    ouro_vault::WindowsCredentials::of_this_account().ok_or_else(|| {
+        "this Windows account has no folder of its own to keep credentials in".into()
+    })
+}
+
 impl OsKeychain {
     fn lookup(
         &self,
@@ -479,9 +486,14 @@ impl OsKeychain {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             Ok((!text.is_empty()).then_some(text))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
         {
-            let _ = (service, account, deadline, Command::new("cmd"));
+            let kept = windows_credentials()?.get(service, account, deadline)?;
+            Ok(kept.map(|secret| secret.to_string()))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            let _ = (service, account, deadline);
             Ok(None)
         }
     }
@@ -612,9 +624,13 @@ impl KeychainBackend for OsKeychain {
                 Err("linux secret-tool refused credential write".into())
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
         {
-            let _ = (service, account, secret, Command::new("cmd"));
+            Ok(windows_credentials()?.set(service, account, secret)?)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        {
+            let _ = (service, account, secret);
             Err(
                 "OS keychain write requires a configured vault backend or unlocked desktop keychain on this platform"
                     .into(),
@@ -637,7 +653,11 @@ impl KeychainBackend for OsKeychain {
                 .status();
             Ok(())
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        #[cfg(windows)]
+        {
+            Ok(windows_credentials()?.delete(service, account)?)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
             let _ = (service, account);
             Ok(())
@@ -655,7 +675,7 @@ impl KeychainBackend for OsKeychain {
         }
         #[cfg(target_os = "windows")]
         {
-            "windows-credential-manager"
+            "windows-dpapi"
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
@@ -1439,11 +1459,6 @@ impl CredentialManager {
                 provider: provider.into(),
             });
         };
-        if cfg!(windows) {
-            // A Windows copy reads the vault itself and keeps nothing in the keychain.
-            self.cache_secret(provider, &secret, None);
-            return Ok(CredentialSource::Vault);
-        }
         let secret = self.with_kept_integration(provider, secret);
         self.store(provider, &secret).or_else(|refused| {
             if refused.macos_save_repair().is_some() {

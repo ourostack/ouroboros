@@ -90,6 +90,22 @@ curl -fsSL "${URL:?GitHub did not list the releases. Try again in an hour}" |
 
 If your shell doesn't find `ouro-v2` after that, use `~/.local/bin/ouro-v2`.
 
+On Windows, run this in PowerShell instead, and use `~\.local\bin\ouro-v2.exe` if the shell doesn't find `ouro-v2`:
+
+```powershell
+$releases = Invoke-RestMethod "https://api.github.com/repos/ourostack/ouroboros/releases?per_page=100"
+$url = $releases.assets.browser_download_url |
+  Where-Object { $_ -like "*/ouro-v2-v2-*-x86_64-pc-windows-msvc.zip" } | Select-Object -First 1
+$zip = "$env:TEMP\ouro-v2.zip"
+$unpacked = "$env:TEMP\ouro-v2-unpacked"
+$bin = "$HOME\.local\bin"
+Invoke-WebRequest $url -OutFile $zip
+Expand-Archive $zip $unpacked -Force
+New-Item -ItemType Directory -Force $bin | Out-Null
+Get-ChildItem $unpacked -Recurse -Filter *.exe | Copy-Item -Destination $bin -Force
+& "$bin\ouro-v2.exe" --version
+```
+
 ### Install a shared binary
 
 Test a branch in `target/`. To install from source, run this in `engine/` from a clean checkout of a commit on `origin/main`. Choose the directory where your daemon starts `ouro-v2`:
@@ -111,7 +127,7 @@ On macOS, grant the few permissions the engine needs once, up front: [macOS perm
 
 `ouro-v2 hatch --answers <file>` makes a person their own agent on this computer and starts it. An agent on ouro-v2 can ask them the questions in a chat and, with somebody it trusts as family, run this for them, using its built-in [`set-up-an-agent`](crates/ouro-hands/skills/set-up-an-agent/SKILL.md) skill. The skill shows the answers file and says which accounts work.
 
-The answers name the computer the person chose, and `hatch` installs nothing on any other. It makes nothing until the model account has answered a test. If something stops it after that, run the same command again and it carries on from there. On a Mac it can connect Telegram, so the person never needs a terminal. On Linux they talk to it with `ouro-v2 chat`. On Windows `ouro-v2` can't keep a model credential yet, so `hatch` refuses before it makes anything.
+The answers name the computer the person chose, and `hatch` installs nothing on any other. It makes nothing until the model account has answered a test. If something stops it after that, run the same command again and it carries on from there. On a Mac it can connect Telegram, so the person never needs a terminal. On Linux and Windows they talk to it with `ouro-v2 chat`. After the computer restarts, somebody has to start it again with `ouro-v2 up --agent <agent>`.
 
 ### Check what is running
 
