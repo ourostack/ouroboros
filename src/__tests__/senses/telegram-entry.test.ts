@@ -101,3 +101,18 @@ it("says why when an error ends it after it started", async () => {
   await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1))
   expect(said).toHaveBeenCalledWith("broke later")
 })
+
+it.each([["is gone", { connected: false, send: vi.fn() }], ["never started it", { connected: true, send: undefined }]])("still exits when the daemon %s", async (_what, daemon) => {
+  boot.start.mockRejectedValue(new Error("no owner on record"))
+  vi.spyOn(console, "error").mockImplementation(() => undefined)
+  const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
+  const { send, connected } = process
+  try {
+    Object.assign(process, daemon)
+    await import("../../senses/telegram-entry")
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1))
+    if (daemon.send) expect(daemon.send).not.toHaveBeenCalled()
+  } finally {
+    Object.assign(process, { send, connected })
+  }
+})
