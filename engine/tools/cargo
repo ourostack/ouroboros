@@ -133,8 +133,7 @@ run_commit() {
     git commit-tree "$@"
 }
 
-# The worktree as a commit of its own; the branch and the index stay as they are. Untracked files
-# go only from engine/, because the repository is public.
+# The worktree as a commit of its own; the branch and the index stay as they are.
 cp "$(git rev-parse --git-path index)" "$index"
 new=$(git -C "$root" ls-files --others --exclude-standard -- engine)
 tree=$(export GIT_INDEX_FILE=$index; git -C "$root" add -u && git -C "$root" add -A -- engine && git write-tree) ||
@@ -150,6 +149,11 @@ fi
 nonce=$(uuidgen) && [ -n "$nonce" ] || stop "couldn't identify this run."
 owner=$(run_commit "$sha^{tree}" -p "$sha" -m "Owner of cargo-run-$nonce") || stop "couldn't mark the commit for this run."
 zero=${owner//?/0}
+if [ "$(tr '[:upper:]' '[:lower:]' <<< "$repo")" = ourostack/ouroboros ]; then
+  say "Sending your worktree, including uncommitted changes, to the public repository $repo. Anyone can still read the commit after we delete the temporary ref."
+else
+  say "Sending your worktree, including uncommitted changes, to $repo. If it's public, anyone can still read the commit after we delete the temporary ref."
+fi
 ref=refs/run/${index##*/}
 # Only a successful new-ref receipt proves ownership, never readback alone.
 push_ref "$zero" "$owner" | awk -F '\t' -v pair="$owner:$ref" '$1 == "*" && $2 == pair {created=1} END {exit !created}' ||
