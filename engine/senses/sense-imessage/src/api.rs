@@ -81,6 +81,23 @@ pub struct BlueBubblesApi {
     own: Mutex<OwnHandles>,
 }
 
+/// Only a message found in the destination chat can reach `selectedMessageGuid`.
+pub(crate) struct ReplyTarget(String);
+
+impl ReplyTarget {
+    pub(crate) fn guid(&self) -> &str {
+        &self.0
+    }
+}
+
+fn target_refusal(why: &str) -> RpcError {
+    RpcError {
+        code: code::TERMINAL,
+        message: format!("Nothing was sent. {why}"),
+        data: Some(json!({"not_sent": true})),
+    }
+}
+
 impl BlueBubblesApi {
     pub fn new(cfg: BlueBubblesConfig) -> Result<Self, String> {
         Self::with_send_health(cfg, Arc::new(SendHealth::new()))
@@ -154,23 +171,182 @@ impl BlueBubblesApi {
 
     fn post_json(&self, path: &str, body: &Value) -> Result<Value, RpcError> {
         let url = self.endpoint(path)?;
-        let resp = self
+        let mut request = self
             .agent
             .post(&url)
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string());
+            .set("Content-Type", "application/json");
         let send = body["chatGuid"].as_str().zip(body["tempGuid"].as_str());
-        json_response(path, resp, &self.password, send)
+        if send.is_some() || path == "api/v1/message/react" {
+            if body["selectedMessageGuid"].is_string() {
+                request = request.timeout(self.post_budget());
+            }
+            let resp = request.send_string(&body.to_string());
+            return self.message_response(path, resp, send);
+        }
+        if path == "api/v1/message/query" && body["chatGuid"].is_string() {
+            request = request.timeout(self.lookup_budget());
+        }
+        handle_json_response(path, request.send_string(&body.to_string()), &self.password)
+    }
+
+    // Copilot, 2026-12-27: leave room inside the host's 15 s wait for the target
+    // read and one status check. Two seconds each is an estimate for local reads.
+    // Keep at least two thirds for the post on shorter timeouts.
+    fn lookup_budget(&self) -> Duration {
+        Duration::from_secs(2).min(self.timeout / 6)
+    }
+
+    fn post_budget(&self) -> Duration {
+        self.timeout - 2 * self.lookup_budget()
+    }
+
+    fn message_response(
+        &self,
+        path: &str,
+        resp: Result<ureq::Response, ureq::Error>,
+        send: Option<(&str, &str)>,
+    ) -> Result<Value, RpcError> {
+        json_response(path, resp, &self.password, send, |mut error| {
+            if error
+                .data
+                .as_ref()
+                .is_some_and(|data| data["not_sent"] == true)
+            {
+                return error;
+            }
+            // A disconnected helper isn't proof that Messages crashed, or that
+            // the post failed. Never repeat a post to diagnose a lost answer.
+            let disconnected = self
+                .read("api/v1/server/info", Some(self.lookup_budget()))
+                .is_ok_and(|info| {
+                    info["status"] == 200 && info["data"]["helper_connected"] == false
+                });
+            error.code = code::UNCONFIRMED;
+            if disconnected {
+                error
+                    .message
+                    .push_str(". BlueBubbles reports its Messages helper is disconnected");
+            }
+            error
+                .message
+                .push_str(". Delivery is unknown. Check the chat before sending again.");
+            error
+        })
+    }
+
+    pub(crate) fn reply_target(
+        &self,
+        chat: &str,
+        id: Option<&str>,
+    ) -> Result<Option<ReplyTarget>, RpcError> {
+        id.map(|id| self.resolve_target(chat, id)).transpose()
+    }
+
+    /// Query by prefix, not by recency: an older match also makes a short ID ambiguous.
+    fn resolve_target(&self, chat: &str, id: &str) -> Result<ReplyTarget, RpcError> {
+        let id = id.trim();
+        let unverified = || {
+            target_refusal(
+                "Could not verify the message ID. Check that BlueBubbles can read this chat and use the full message ID.",
+            )
+        };
+        if chat.trim().is_empty()
+            || id.is_empty()
+            || id.contains(['%', '_'])
+            || id.contains(char::is_control)
+        {
+            return Err(target_refusal(
+                "Use the full message ID from the destination chat, without wildcards.",
+            ));
+        }
+        let rows = self
+            .query_messages(
+                json!({
+                    "chatGuid": chat, "with": ["chat"], "limit": ROWS_PER_READ,
+                    "where": [{
+                        "statement": "message.guid LIKE :prefix",
+                        "args": {"prefix": format!("{id}%")},
+                    }],
+                }),
+                true,
+            )
+            .map_err(|_| unverified())?;
+        let mut matches = Vec::new();
+        for (_, row) in &rows {
+            let chats = row["chats"]
+                .as_array()
+                .filter(|c| !c.is_empty())
+                .ok_or_else(unverified)?;
+            if chats
+                .iter()
+                .any(|c| c["guid"].as_str().is_none_or(str::is_empty))
+            {
+                return Err(unverified());
+            }
+            if !chats.iter().any(|c| c["guid"] == chat) {
+                continue;
+            }
+            if !chats.iter().all(|c| c["guid"] == chat)
+                || (!row["chatGuid"].is_null() && row["chatGuid"] != chat)
+            {
+                return Err(unverified());
+            }
+            let guid = row["guid"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.starts_with("ouro:")
+                        && !s.contains(char::is_whitespace)
+                        && !s.contains(char::is_control)
+                })
+                .ok_or_else(unverified)?;
+            if guid
+                .get(..id.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(id))
+            {
+                matches.push(guid);
+            }
+        }
+        matches.sort_unstable();
+        matches.dedup();
+        if matches.contains(&id) {
+            return Ok(ReplyTarget(id.into()));
+        }
+        match matches.as_slice() {
+            [] => Err(target_refusal(
+                "No message in this chat matches that ID. Use the full message_id from the turn context or the message heading.",
+            )),
+            [guid] => Ok(ReplyTarget((*guid).into())),
+            _ => {
+                // Copilot, 2026-12-27: three examples keep a broad prefix readable; a UX
+                // estimate, not a limit on which rows count toward ambiguity.
+                let examples = matches[..matches.len().min(3)].join(", ");
+                Err(target_refusal(&format!(
+                    "That ID matches several messages in this chat. Check the message heading and use its full ID. Matches include: {examples}."
+                )))
+            }
+        }
     }
 
     /// Sends a text message (optionally replying to a message guid) and returns the server guid.
-    /// Formatting goes along where the chat can show it. A server that refuses the formatted
-    /// message (BlueBubbles does below macOS 15) sent nothing, so it goes out again plain.
     pub fn send_text(
         &self,
         chat_guid: &str,
         bubble: &Bubble,
         reply_to_guid: Option<&str>,
+        temp_guid: &str,
+    ) -> Result<String, RpcError> {
+        let reply = self.reply_target(chat_guid, reply_to_guid)?;
+        self.send_resolved_text(chat_guid, bubble, reply.as_ref(), temp_guid)
+    }
+
+    /// Formatting goes along where the chat can show it. A server that refuses the formatted
+    /// message (BlueBubbles does below macOS 15) sent nothing, so it goes out again plain.
+    pub(crate) fn send_resolved_text(
+        &self,
+        chat_guid: &str,
+        bubble: &Bubble,
+        reply_to_guid: Option<&ReplyTarget>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
         let send = |formatting: &[StyleRange]| {
@@ -224,7 +400,7 @@ impl BlueBubblesApi {
         chat_guid: &str,
         text: &str,
         formatting: &[StyleRange],
-        reply_to_guid: Option<&str>,
+        reply_to_guid: Option<&ReplyTarget>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
         let mut payload = json!({
@@ -234,7 +410,7 @@ impl BlueBubblesApi {
             "method": "private-api",
         });
         if let (Some(reply), Some(obj)) = (reply_to_guid, payload.as_object_mut()) {
-            obj.insert("selectedMessageGuid".into(), json!(reply));
+            obj.insert("selectedMessageGuid".into(), json!(reply.guid()));
         }
         if let (false, Some(obj)) = (formatting.is_empty(), payload.as_object_mut()) {
             obj.insert("textFormatting".into(), json!(formatting));
@@ -254,13 +430,14 @@ impl BlueBubblesApi {
         reply_to_guid: Option<&str>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
+        let reply = self.reply_target(chat_guid, reply_to_guid)?;
         let bytes = std::fs::read(file_path).map_err(|e| {
             RpcError::new(
                 code::TERMINAL,
                 format!("cannot read attachment file: {}", e.kind()),
             )
         })?;
-        self.upload(chat_guid, &bytes, filename, mime, reply_to_guid, temp_guid)
+        self.upload(chat_guid, &bytes, filename, mime, reply.as_ref(), temp_guid)
     }
 
     pub(crate) fn upload(
@@ -269,7 +446,7 @@ impl BlueBubblesApi {
         bytes: &[u8],
         filename: &str,
         mime: &str,
-        reply_to_guid: Option<&str>,
+        reply_to_guid: Option<&ReplyTarget>,
         temp_guid: &str,
     ) -> Result<String, RpcError> {
         let path = "api/v1/message/attachment";
@@ -297,7 +474,7 @@ impl BlueBubblesApi {
             ("method", "private-api"),
         ]
         .into_iter()
-        .chain(reply_to_guid.map(|guid| ("selectedMessageGuid", guid)))
+        .chain(reply_to_guid.map(|reply| ("selectedMessageGuid", reply.guid())))
         {
             body.extend_from_slice(
                 format!(
@@ -315,15 +492,17 @@ impl BlueBubblesApi {
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let resp = self
-            .agent
-            .post(&url)
+        let mut request = self.agent.post(&url);
+        if reply_to_guid.is_some() {
+            request = request.timeout(self.post_budget());
+        }
+        let resp = request
             .set(
                 "Content-Type",
                 &format!("multipart/form-data; boundary={boundary}"),
             )
             .send_bytes(&body);
-        let outcome = json_response(path, resp, &self.password, Some((chat_guid, temp_guid)));
+        let outcome = self.message_response(path, resp, Some((chat_guid, temp_guid)));
         let now = now_ms();
         match outcome {
             Ok(parsed) => {
@@ -368,6 +547,8 @@ impl BlueBubblesApi {
         target_message_guid: &str,
         tapback: &str,
     ) -> Result<String, RpcError> {
+        let target = self.resolve_target(chat_guid, target_message_guid)?;
+        let target_message_guid = target.guid();
         let payload = json!({
             "chatGuid": chat_guid,
             "selectedMessageGuid": target_message_guid,
@@ -853,7 +1034,7 @@ fn handle_json_response(
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
 ) -> Result<Value, RpcError> {
-    json_response(path, resp, password, None)
+    json_response(path, resp, password, None, std::convert::identity)
 }
 
 fn json_response(
@@ -861,10 +1042,34 @@ fn json_response(
     resp: Result<ureq::Response, ureq::Error>,
     password: &str,
     send: Option<(&str, &str)>,
+    timeout: impl Fn(RpcError) -> RpcError,
 ) -> Result<Value, RpcError> {
+    let failure = |status, body: &Value| {
+        let error = response_error(path, status, body, password, send);
+        if matches!(status, 408 | 504) {
+            timeout(error)
+        } else {
+            error
+        }
+    };
     match resp {
         Ok(r) => {
-            let text = r.into_string().unwrap_or_default();
+            let text = r.into_string().map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    timeout(RpcError::new(
+                        code::RETRYABLE,
+                        format!("BlueBubbles request timed out on {path}"),
+                    ))
+                } else {
+                    RpcError::new(
+                        code::RETRYABLE,
+                        format!("BlueBubbles response read failed on {path}"),
+                    )
+                }
+            })?;
             if text.trim().is_empty() {
                 return Ok(Value::Null);
             }
@@ -872,7 +1077,7 @@ fn json_response(
             if let Some(status) = parsed.get("status").and_then(Value::as_u64)
                 && (400..=599).contains(&status)
             {
-                return Err(response_error(path, status as u16, &parsed, password, send));
+                return Err(failure(status as u16, &parsed));
             }
             if send.is_some() && parsed["data"]["error"].as_i64().is_some_and(|n| n != 0) {
                 return Err(RpcError::new(
@@ -882,14 +1087,17 @@ fn json_response(
             }
             Ok(parsed)
         }
-        Err(ureq::Error::Status(status, r)) => Err(response_error(
-            path,
-            status,
-            &error_body(r).unwrap_or(Value::Null),
-            password,
-            send,
-        )),
-        Err(ureq::Error::Transport(t)) => Err(classify_transport(path, &t)),
+        Err(ureq::Error::Status(status, r)) => {
+            Err(failure(status, &error_body(r).unwrap_or(Value::Null)))
+        }
+        Err(ureq::Error::Transport(t)) => {
+            let error = classify_transport(path, &t);
+            Err(if is_timeout_transport(&t) {
+                timeout(error)
+            } else {
+                error
+            })
+        }
     }
 }
 

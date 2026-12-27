@@ -228,22 +228,259 @@ fn start_mock_bb() -> std::io::Result<(std::net::SocketAddr, CallLog, Posts)> {
             let url = req.url().to_string();
             let mut body = String::new();
             let _ = req.as_reader().read_to_string(&mut body);
-            let parsed = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+            let mut parsed = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+            if url.starts_with("/api/v1/message/attachment") {
+                let target = body
+                    .split("name=\"selectedMessageGuid\"\r\n\r\n")
+                    .nth(1)
+                    .and_then(|s| s.lines().next());
+                parsed = json!({"selectedMessageGuid": target});
+            }
+            let reply = if url.starts_with("/api/v1/message/query") {
+                let chat = &parsed["chatGuid"];
+                if chat.is_string() {
+                    assert_eq!(parsed["where"][0]["statement"], "message.guid LIKE :prefix");
+                    assert_eq!(parsed["with"], json!(["chat"]));
+                }
+                let prefix = parsed["where"][0]["args"]["prefix"]
+                    .as_str()
+                    .and_then(|p| p.strip_suffix('%'));
+                let mut rows = Vec::new();
+                for (row, (room, id)) in [
+                    ("iMessage;-;+15550199", "msg-in-1"),
+                    ("orchard", "BLUEBIRD-one"),
+                    ("orchard", "green-two"),
+                    ("orchard", "green-three"),
+                    ("orchard", "green-two-more"),
+                    ("meadow", "BLUEBIRD-elsewhere"),
+                    ("meadow", "green-elsewhere"),
+                    ("partial", "BLUEBIRD-first"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    // A misbehaving service also returns another chat's matching IDs.
+                    if (chat == room || *room == "meadow")
+                        && prefix.is_some_and(|p| id.to_lowercase().starts_with(&p.to_lowercase()))
+                    {
+                        rows.push(
+                            json!({"originalROWID": row+1, "guid": id, "chats":[{"guid":room}]}),
+                        );
+                    }
+                }
+                let total = if chat == "partial" {
+                    rows.len() + 1
+                } else {
+                    rows.len()
+                };
+                json!({"status":200, "data":rows, "metadata":{
+                    "limit":parsed["limit"], "offset":0, "total":total, "count":rows.len()
+                }})
+            } else if url.starts_with("/api/v1/message/attachment") {
+                json!({"status": 200, "data": {"guid": "bb-file-1"}})
+            } else if url.starts_with("/api/v1/message/text") && parsed["chatGuid"] == "meadow" {
+                json!({"status": 504, "message": "Timeout waiting for the caption"})
+            } else if url.starts_with("/api/v1/server/info") {
+                json!({"status":200, "data":{"helper_connected":true}})
+            } else if url.starts_with("/api/v1/message/text") {
+                json!({"status": 200, "data": {"guid": "bb-sent-1"}})
+            } else if url.starts_with("/api/v1/message/react") {
+                json!({"status": 200, "data": {"guid": "bb-react-1"}})
+            } else {
+                json!({"status": 200})
+            };
             seen_clone
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((url.clone(), parsed));
-            let reply = if url.starts_with("/api/v1/message/text") {
-                json!({"status": 200, "data": {"guid": "bb-sent-1"}}).to_string()
-            } else if url.starts_with("/api/v1/message/react") {
-                json!({"status": 200, "data": {"guid": "bb-react-1"}}).to_string()
-            } else {
-                json!({"status": 200}).to_string()
-            };
-            responded(req.respond(tiny_http::Response::from_string(reply)));
+                .push((url, parsed));
+            responded(req.respond(tiny_http::Response::from_string(reply.to_string())));
         }
     });
     Ok((addr, seen, posts))
+}
+
+#[test]
+fn reply_targets_are_checked_before_the_first_file_text_or_tapback() {
+    let (addr, calls, _) = start_mock_bb().unwrap();
+    let (host, connector) = MockHost::new("reply-test", Limits::default(), true);
+    let staging = tempfile::tempdir().unwrap();
+    let file = staging.path().join("note.txt");
+    std::fs::write(&file, "note").unwrap();
+    let cfg = IMessageConfig::new(
+        "127.0.0.1:0",
+        &format!("http://{addr}"),
+        "test",
+        "test-hook",
+        staging.path().into(),
+    );
+    let sense =
+        IMessageSense::start(cfg, "reply-test", Arc::new(connector), Arc::new(NullSink)).unwrap();
+    let wait = Duration::from_secs(3);
+    assert!(sense.client().wait_connected(wait));
+    let send = |id, chat: &str, target: &str, with_file| {
+        let mut out = stream_frame(OutboundKind::Message, &format!("send-{id}"), "See the note");
+        out.meta = host.meta();
+        out.stream_id = None;
+        out.conversation_id = chat.into();
+        out.in_reply_to = Some(target.into());
+        if with_file {
+            out.attachments.push(ouro_sense_sdk::AttachmentRef {
+                handle: "note".into(),
+                name: Some("note.txt".into()),
+                mime: "text/plain".into(),
+                path: Some(file.to_string_lossy().into()),
+                bytes: 4,
+            });
+        }
+        assert!(host.push(method::OUTBOUND, &out, Some(id)));
+        host.recv_response(id, wait).expect("send response")
+    };
+    let react = |id, target: &str| {
+        let p = ReactionParams {
+            meta: host.meta(),
+            idempotency_key: format!("react-{id}"),
+            transport: "imessage".into(),
+            conversation_id: "orchard".into(),
+            target_external_id: target.into(),
+            name: "heart".into(),
+        };
+        assert!(host.push(method::REACTION, &p, Some(id)));
+        host.recv_response(id, wait).expect("reaction response")
+    };
+    let sent = || {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(url, body)| {
+                let kind = url.split('?').next()?.strip_prefix("/api/v1/message/")?;
+                matches!(kind, "text" | "attachment" | "react")
+                    .then(|| (kind.to_string(), body["selectedMessageGuid"].clone()))
+            })
+            .collect::<Vec<_>>()
+    };
+    for (error, reason) in [
+        (send(1, "orchard", "green", true), "several"),
+        (send(2, "orchard", "green-elsewhere", false), "No message"),
+        (react(3, "green"), "several"),
+        (react(4, "missing"), "No message"),
+        (send(5, "partial", "bluebird", true), "verify"),
+        (send(6, "orchard", " ", false), "full"),
+        (send(9, "orchard", "g%", false), "without wildcards"),
+        (react(10, "g_"), "without wildcards"),
+    ] {
+        let error = error.unwrap_err();
+        eprintln!("{} Send requests: {}", error.message, sent().len());
+        assert_eq!(error.code, code::TERMINAL);
+        assert_eq!(error.data.unwrap()["not_sent"], true);
+        assert!(error.message.contains("Nothing was sent") && error.message.contains(reason));
+        assert!(!error.message.contains("elsewhere"));
+        if reason == "several" {
+            assert!(error.message.contains("green-two") && error.message.contains("green-three"));
+        }
+    }
+    assert!(sent().is_empty());
+    let receipt = send(7, "orchard", "bluebird", true).unwrap();
+    assert_eq!(receipt["other_message_ids"], json!(["bb-file-1"]));
+    assert_eq!(receipt["external_message_id"], "bb-sent-1");
+    assert_eq!(send(7, "orchard", "bluebird", true).unwrap(), receipt);
+    react(8, "bluebird").unwrap();
+    eprintln!("Confirmed reply and tapback: {:?}", sent());
+    assert_eq!(
+        sent(),
+        ["attachment", "text", "react"].map(|kind| (kind.into(), json!("BLUEBIRD-one")))
+    );
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["chatGuid"] == "orchard"
+                && body["where"][0]["args"]["prefix"] == "bluebird%")
+            .count(),
+        2
+    );
+    react(11, "green-two").unwrap();
+    assert_eq!(
+        sent().last().unwrap().1,
+        "green-two",
+        "an exact ID wins over a longer prefix match"
+    );
+    let caption = send(12, "meadow", "bluebird", true).unwrap_err();
+    eprintln!("Caption after upload: {}", caption.message);
+    assert_eq!(caption.code, code::UNCONFIRMED);
+    assert!(caption.message.contains("accepted file 1"));
+    assert!(caption.message.contains("Delivery is unknown"));
+    assert!(
+        !caption.message.contains("disconnected") && !caption.message.contains("Nothing was sent")
+    );
+    assert_eq!(sent().len(), 6, "neither part was sent twice");
+    sense.stop();
+}
+
+#[test]
+fn direct_attachment_text_and_channel_reaction_cannot_skip_target_validation() {
+    use ouro_sense_sdk::{ActionName, ActionRequest, SenseHandler};
+    let (addr, calls, _) = start_mock_bb().unwrap();
+    let api = sense_imessage::BlueBubblesApi::new(sense_imessage::BlueBubblesConfig {
+        base_url: format!("http://{addr}"),
+        password: "test".into(),
+        allow_loopback_http: true,
+        timeout: Duration::from_secs(3),
+    })
+    .unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let bubble = sense_imessage::Bubble {
+        text: "note".into(),
+        formatting: vec![],
+    };
+    let action = |target| {
+        stream_handler(addr).unwrap().execute_action(&ActionRequest {
+        meta: ouro_sense_sdk::HostMeta { nonce:"n".into(), seq:1 },
+        request_id:"tap".into(), action:ActionName::ChannelReact, deadline:u64::MAX,
+        args:json!({"conversation_id":"orchard","target_external_id":target,"name":"heart"}),
+    })
+    };
+    assert!(
+        api.send_text("orchard", &bubble, Some("green"), "text")
+            .is_err()
+    );
+    let attach = |id| {
+        api.send_attachment(
+            "orchard",
+            file.path(),
+            "note.txt",
+            "text/plain",
+            Some(id),
+            "file",
+        )
+    };
+    assert!(attach("missing").is_err());
+    assert!(
+        action("green")
+            .error
+            .unwrap()
+            .message
+            .contains("Nothing was sent")
+    );
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(url, _)| url.starts_with("/api/v1/message/query?"))
+    );
+    attach("bluebird").unwrap();
+    assert_eq!(
+        action("bluebird").result.unwrap()["message_guid"],
+        "bb-react-1"
+    );
+    let calls = calls.lock().unwrap();
+    let targets: Vec<_> = calls
+        .iter()
+        .filter_map(|(_, body)| body["selectedMessageGuid"].as_str())
+        .collect();
+    assert_eq!(targets, ["BLUEBIRD-one"; 2]);
 }
 
 #[test]
@@ -786,7 +1023,7 @@ fn health_endpoint_tracks_consecutive_send_failures_and_recovers() {
 }
 
 #[test]
-fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
+fn send_text_timeouts_leave_delivery_unknown_and_flip_health_without_leaking_secrets() {
     let password = "ultra-secret-bb-password-999";
     let (bb_addr, posts) = start_scripted_bb(vec![
         ScriptedReply::Delay(
@@ -829,8 +1066,12 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     let err1 = send_outbound(&host, &sense, &posts, 201, "to-1", "first timeout")
         .unwrap()
         .unwrap_err();
-    assert_eq!(err1.code, code::RETRYABLE);
+    eprintln!("No independent status: {}", err1.message);
+    assert_eq!(err1.code, code::UNCONFIRMED);
     assert!(err1.message.contains("timed out"), "got: {}", err1.message);
+    assert!(err1.message.contains("Delivery is unknown"));
+    assert!(!err1.message.contains("crash") && !err1.message.contains("disconnected"));
+    assert_eq!(err1.data, None);
     assert!(!err1.message.contains(password));
     let (status, body) = get_health(listen).unwrap();
     assert_eq!(status, 200);
@@ -839,7 +1080,7 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     let err2 = send_outbound(&host, &sense, &posts, 202, "to-2", "second timeout")
         .unwrap()
         .unwrap_err();
-    assert_eq!(err2.code, code::RETRYABLE);
+    assert_eq!(err2.code, code::UNCONFIRMED);
     assert!(!err2.message.contains(password));
     let (status, body) = get_health(listen).unwrap();
     assert_eq!(status, 503);
@@ -862,6 +1103,70 @@ fn send_text_timeouts_are_retryable_and_flip_health_without_leaking_secrets() {
     assert!(body.get("last_error").is_none());
 
     sense.stop();
+}
+
+#[test]
+fn a_timeout_reports_a_disconnected_helper_but_only_an_explicit_error_reports_a_crash() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let api = sense_imessage::BlueBubblesApi::new(sense_imessage::BlueBubblesConfig {
+        base_url: format!("http://{}", server.server_addr().to_ip().unwrap()),
+        password: "test".into(),
+        allow_loopback_http: true,
+        timeout: Duration::from_millis(250),
+    })
+    .unwrap();
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let receive = || {
+                server
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap()
+                    .expect("expected a request")
+            };
+            let stalled = receive();
+            assert!(stalled.url().starts_with("/api/v1/message/text?"));
+            let status = receive();
+            assert!(status.url().starts_with("/api/v1/server/info?"));
+            status
+                .respond(tiny_http::Response::from_string(
+                    json!({"status":200,"data":{"helper_connected":false}}).to_string(),
+                ))
+                .unwrap();
+            let next = receive();
+            assert!(next.url().starts_with("/api/v1/message/text?"));
+            next.respond(
+                tiny_http::Response::from_string(
+                    json!({"status":500,"error":{"message":"Messages crashed"}}).to_string(),
+                )
+                .with_status_code(500),
+            )
+            .unwrap();
+        });
+        let send = |key: &str| {
+            api.send_text(
+                "orchard",
+                &sense_imessage::Bubble {
+                    text: key.into(),
+                    formatting: vec![],
+                },
+                None,
+                key,
+            )
+            .unwrap_err()
+        };
+        let timeout = send("first");
+        eprintln!("Disconnected helper: {}", timeout.message);
+        assert_eq!(timeout.code, code::UNCONFIRMED);
+        assert!(timeout.message.contains("helper is disconnected"));
+        assert!(
+            timeout.message.contains("Delivery is unknown") && !timeout.message.contains("crash")
+        );
+        let crash = send("second");
+        eprintln!("Explicit service error: {}", crash.message);
+        assert!(crash.message.contains("Messages crashed"));
+        assert_eq!(crash.data, None);
+        worker.join().unwrap();
+    });
 }
 
 /// BlueBubbles posting what became of a text this Mac sent.

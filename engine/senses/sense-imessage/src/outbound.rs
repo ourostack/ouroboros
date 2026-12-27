@@ -9,7 +9,7 @@
 //! fails is retried by the upkeep loop with backoff, and a keepalive refresh that crosses a stop
 //! in flight is cleared again once it lands.
 
-use crate::api::{BlueBubblesApi, canonical_to_tapback};
+use crate::api::{BlueBubblesApi, ReplyTarget, canonical_to_tapback};
 use crate::delivery::{Book, Delivery, Part, hash, uncertain};
 use crate::find_my;
 use crate::format::{Bubble, render_imessage};
@@ -129,7 +129,7 @@ impl<T> BoundedMap<T> {
 
 struct Stream {
     chat_guid: String,
-    reply_to: Option<String>,
+    reply_to: Option<ReplyTarget>,
     message_guid: String,
     session: StreamSession,
     on_screen: String,
@@ -367,18 +367,20 @@ impl IMessageHandler {
     fn post_parts(
         &self,
         p: &OutboundParams,
-        delivery: &Delivery<'_>,
+        delivery: &mut Delivery<'_>,
         parts: &[Part],
         started: Instant,
     ) -> Result<Vec<String>, RpcError> {
         delivery.prepare(parts)?;
         let mut guids = Vec::new();
         for (slot, part) in parts.iter().enumerate() {
-            let guid = delivery.deliver(slot, part, started + VERDICT_BY, |temp| {
+            let result = delivery.deliver(slot, part, started + VERDICT_BY, |temp| {
                 let chat = &p.conversation_id;
-                let reply = p.in_reply_to.as_deref();
+                let reply = delivery.reply_to.as_ref();
                 match part {
-                    Part::Text { bubble, .. } => self.api.send_text(chat, bubble, reply, temp),
+                    Part::Text { bubble, .. } => {
+                        self.api.send_resolved_text(chat, bubble, reply, temp)
+                    }
                     Part::File {
                         index,
                         name,
@@ -409,6 +411,18 @@ impl IMessageHandler {
                             })
                     }
                 }
+            });
+            let guid = result.map_err(|mut error| {
+                if slot > 0 && error.code == code::UNCONFIRMED {
+                    let accepted = parts[..slot].iter().map(Part::label).collect::<Vec<_>>();
+                    error.message = format!(
+                        "BlueBubbles accepted {}; {} is unconfirmed: {}",
+                        accepted.join(", "),
+                        part.label(),
+                        error.message
+                    );
+                }
+                error
             })?;
             guids.push(guid);
         }
@@ -423,7 +437,7 @@ impl IMessageHandler {
         let started = Instant::now();
         let mut books = lock(&self.deliveries);
         let book = self.delivery_book(&mut books)?;
-        let delivery = book.lookup(&self.api, p, recovering)?;
+        let mut delivery = book.lookup(&self.api, p, recovering)?;
         if let Some(receipt) = delivery.receipt {
             return Ok(receipt);
         }
@@ -470,7 +484,7 @@ impl IMessageHandler {
         if parts.is_empty() {
             return Err(RpcError::new(code::TERMINAL, "message has no text"));
         }
-        let mut guids = self.post_parts(p, &delivery, &parts, started)?;
+        let mut guids = self.post_parts(p, &mut delivery, &parts, started)?;
         self.check_none_failed(p, &delivery, &parts, &guids, started)?;
         delivery.finish(DeliveryReceipt {
             external_message_id: guids.remove(primary),
@@ -567,11 +581,16 @@ impl IMessageHandler {
                 text: "\u{2026}".into(),
                 formatting: vec![],
             });
-        let reply_to = p.in_reply_to.clone();
+        let reply_to = self
+            .api
+            .reply_target(&p.conversation_id, p.in_reply_to.as_deref())?;
         let temp_guid = format!("ouro:stream:{sid}");
-        let guid =
-            self.api
-                .send_text(&p.conversation_id, &first, reply_to.as_deref(), &temp_guid)?;
+        let guid = self.api.send_resolved_text(
+            &p.conversation_id,
+            &first,
+            reply_to.as_ref(),
+            &temp_guid,
+        )?;
         let stream = Stream {
             chat_guid: p.conversation_id.clone(),
             reply_to,
@@ -635,8 +654,8 @@ impl IMessageHandler {
         } else {
             let mut books = lock(&self.deliveries);
             let book = self.delivery_book(&mut books)?;
-            let delivery = book.lookup(&self.api, p, false)?;
-            self.post_parts(p, &delivery, &parts, Instant::now())?
+            let mut delivery = book.lookup(&self.api, p, false)?;
+            self.post_parts(p, &mut delivery, &parts, Instant::now())?
         };
         let mut s = lock(&stream);
         s.files = files;
@@ -719,9 +738,12 @@ impl IMessageHandler {
         while s.extra.len() + 1 < parts.len() {
             let idx = s.extra.len() + 1;
             let temp = format!("ouro:overflow:{}:{idx}", s.message_guid);
-            let guid =
-                self.api
-                    .send_text(&s.chat_guid, &parts[idx], s.reply_to.as_deref(), &temp)?;
+            let guid = self.api.send_resolved_text(
+                &s.chat_guid,
+                &parts[idx],
+                s.reply_to.as_ref(),
+                &temp,
+            )?;
             s.extra.push(guid);
         }
         Ok(())
@@ -911,7 +933,10 @@ impl SenseHandler for IMessageHandler {
                 else {
                     return ActionResult::error(
                         &req.request_id,
-                        RpcError::new(code::INVALID_PARAMS, "missing target_external_id"),
+                        RpcError::new(
+                            code::INVALID_PARAMS,
+                            "Nothing was sent. Set target_external_id to the full message ID from this chat.",
+                        ),
                     );
                 };
                 let Some(name) = req.args.get("name").and_then(|v| v.as_str()) else {
@@ -1101,6 +1126,13 @@ mod tests {
                 let mut body = String::new();
                 let _ = req.as_reader().read_to_string(&mut body);
                 let sent: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                if req.url().starts_with("/api/v1/message/query") {
+                    let reply = json!({"status":200, "metadata":{
+                        "offset":0, "limit":sent["limit"], "total":1, "count":1
+                    }, "data":[{"originalROWID":1,"guid":"msg-7","chats":[{"guid":CHAT}]}]});
+                    let _ = req.respond(tiny_http::Response::from_string(reply.to_string()));
+                    continue;
+                }
                 if req.url().starts_with("/api/v1/message/text") {
                     let text = sent["message"].as_str().unwrap_or_default().to_string();
                     let inline = sent["selectedMessageGuid"].as_str().map(str::to_string);
