@@ -134,7 +134,7 @@ ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 migrate-arc --bundle ~/AgentBundles/<agent>.ouro --export --json
 ouro-v2 auth --bundle ~/AgentBundles/<agent>.ouro --provider anthropic --check --json
-ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json
+ouro-v2 up --bundle ~/AgentBundles/<agent>.ouro --json   # for a test's throwaway agent, see tools/lived-in/README.md
 ouro-v2 status --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 sessions --agent <agent> --json
 ouro-v2 sessions --agent <agent> --show <session-id>

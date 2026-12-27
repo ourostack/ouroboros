@@ -329,6 +329,73 @@ echo result
                 self.assertEqual([call.args[0] for call in request.call_args_list], ["GET"])
                 child.stop.assert_called_once()
 
+    def slow(self, name, body):
+        program = self.base / name
+        program.write_text(f"#!{sys.executable}\nimport os, signal, subprocess, sys, time\n{body}")
+        program.chmod(0o700)
+
+    def test_a_child_slow_to_stop_and_a_killed_one_are_both_cleaned_up(self):
+        self.slow("sense-imessage", "signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.5), sys.exit()))\n"
+                                    "print('ready', flush=True)\ntime.sleep(20)\n")
+        for kill in (False, True):
+            with self.subTest(kill=kill):
+                with li.World("A", li.Context(self.base)) as world:
+                    child = world._spawn("sense-imessage", [])
+                    log = world.logs / "sense-imessage.log"
+                    self.assertTrue(li.wait_until(lambda: "ready" in log.read_text(), 10))
+                    if kill:
+                        child.kill()
+                        self.assertEqual(child.wait(5), -signal.SIGKILL)
+                self.assertFalse(li.pid_alive(child.pid))
+                self.assertFalse(world.root.exists())
+
+    def test_a_process_that_left_the_group_cannot_keep_the_folder(self):
+        # It goes on making files in the world for two seconds after everything else stopped.
+        writer = ("import os, sys, time\nend = time.time() + 2\n"
+                  "os.mkdir(sys.argv[1])\nos.chdir(sys.argv[1])\n"
+                  "while time.time() < end:\n    open(str(time.time()), 'w').close()\n")
+        self.slow("sense-imessage", f"subprocess.Popen([sys.executable, '-c', {writer!r}, "
+                                    "os.environ['HOME'] + '/busy'], start_new_session=True)\n"
+                                    "print('ready', flush=True)\ntime.sleep(20)\n")
+        with li.World("A", li.Context(self.base)) as world:
+            world._spawn("sense-imessage", [])
+            self.assertTrue(li.wait_until((world.home / "busy").exists, 10))
+        self.assertFalse(world.root.exists())
+        self.assertFalse(list(self.base.glob("ouro-lived-in-removing-*")))
+
+    def test_files_that_cannot_be_removed_stay_where_the_output_says(self):
+        root = self.base / "fresh"
+        root.mkdir()
+        with contextlib.ExitStack() as handles:
+            handles.callback(os.chdir, Path.cwd())
+            files = agent_run._Files(root, handles)
+            files.mkdir(Path("logs"))
+            with mock.patch.object(agent_run.shutil, "rmtree", side_effect=OSError("busy")), \
+                    mock.patch.object(agent_run.time, "monotonic", side_effect=[0, 5]), \
+                    self.assertRaisesRegex(OSError, f"could not remove {root}: busy"):
+                files.remove()
+        self.assertTrue((root / "logs").is_dir())
+        self.assertFalse(list(self.base.glob("ouro-lived-in-removing-*")))
+
+    def test_trouble_tidying_up_does_not_replace_the_verdict(self):
+        def judged(passed):
+            def scenario(ctx):
+                with li.World("A", ctx) as w:
+                    pass
+                w.home.rename(w.root / "moved")
+                result = li.ScenarioResult("A", "Synthetic")
+                result.check("reply", passed, "synthetic")
+                return result
+            return scenario
+
+        for passed in (True, False):
+            with self.subTest(passed=passed), mock.patch.dict(li.SCENARIOS, A=judged(passed)), \
+                    mock.patch.object(li, "log") as logged:
+                result = li.run_one("A", li.Context(self.base))
+                self.assertEqual((result.passed, result.error), (passed, None))
+                self.assertEqual([c.name for c in result.checks], ["reply"])
+                self.assertTrue(any("could not tidy up" in c.args[0] for c in logged.call_args_list))
+
     def test_an_earlier_artifact_directory_is_never_replaced(self):
         out = self.base / "out"
         (out / "A").mkdir(parents=True)

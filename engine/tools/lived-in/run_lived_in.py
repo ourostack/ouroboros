@@ -1913,9 +1913,17 @@ class World:
         self.start_daemon()
         self.start_sense()
 
+    def shut_down(self) -> None:
+        """Stops the daemon the way a person does, and expects it to end cleanly."""
+        code, _, said = self.run_cli("down")
+        ended = self.daemon.wait(timeout=10) if code == 0 else None
+        if ended != 0:
+            raise HarnessError(f"`ouro-v2 down` exited {code}, the daemon {ended}: {said}")
+        self.stop_daemon()
+
     def restart(self) -> None:
         self.stop_sense(wait=False)
-        self.stop_daemon()
+        self.shut_down()
         self.start()
 
     def start_daemon(self, timeout: float = START_SECONDS) -> None:
@@ -4617,7 +4625,7 @@ def scenario_v(ctx: Context) -> ScenarioResult:
             # 1. The first copy ran on its machine before, alone, and left its note on the remote.
             first.start_daemon()
             noted = wait_until(lambda: "machine_first-copy" in copies_refs(remote), 30, 0.25)
-            first.stop_daemon()
+            first.shut_down()
             # 2. Both machines' bundles get the habit. Its run writes a file, then says so; the
             # first copy's call to the model is held, so its run is under way when its machine
             # goes down. Each time the model is asked, it names a new file.
@@ -5484,20 +5492,23 @@ def why_no_desk() -> str:
 def run_one(sid: str, ctx: Context) -> ScenarioResult:
     log(f"scenario {sid}: {TITLES[sid]}")
     started = time.monotonic()
+    # A failed check is a normal return, not an exception, so a world waits for the verdict to
+    # know whether to keep its files. V has two.
+    worlds: List[World] = []
+    result: Optional[ScenarioResult] = None
     try:
-        # A failed check is a normal return, not an exception. Both worlds in V
-        # need the same verdict, independent of scenarios running alongside it.
-        with ExitStack() as worlds:
-            result = None
-
-            def defer(world: World) -> None:
-                worlds.callback(lambda: world.finish(result is None or not result.passed))
-
-            result = SCENARIOS[sid](replace(ctx, defer_verdict=defer))
+        result = SCENARIOS[sid](replace(ctx, defer_verdict=worlds.append))
     except HarnessError as err:
         result = ScenarioResult(sid, TITLES[sid], error=f"harness: {err}")
     except Exception as err:  # report, keep going with the other scenarios
         result = ScenarioResult(sid, TITLES[sid], error=f"{type(err).__name__}: {err}")
+    finally:
+        for world in worlds:
+            try:
+                world.finish(result is None or not result.passed)
+            except Exception as err:
+                # Files left behind say nothing about the build this scenario judged.
+                log(f"scenario {sid}: could not tidy up: {type(err).__name__}: {err}")
     result.seconds = round(time.monotonic() - started, 1)
     failed = [c.name for c in result.checks if not c.passed]
     verdict = "PASS" if result.passed else "FAIL"
