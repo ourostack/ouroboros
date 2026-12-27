@@ -2334,6 +2334,10 @@ mod tests {
         }
         let list = format!("{api}?per_page=50");
         transport.json_map.insert(list, json!(all));
+        let tags = releases.iter().map(|(tag, ..)| format!("refs/tags/{tag}"));
+        let tags: Vec<Value> = tags.map(|tag| json!({"ref": tag})).collect();
+        let list = api.replace("/releases", "/git/matching-refs/tags/v2-");
+        transport.json_map.insert(list, json!(tags));
         transport
     }
 
@@ -2517,14 +2521,8 @@ mod tests {
 
         // Read one at a time by tag, one that gets no answer isn't stepped past.
         let api = format!("https://api.github.com/repos/{DEFAULT_REPO}");
-        let refs: Vec<Value> = releases
-            .iter()
-            .map(|(tag, ..)| json!({"ref": format!("refs/tags/{tag}")}))
-            .collect();
         let list = format!("{api}/releases?per_page=50");
         github.json_map.insert(list, json!([]));
-        let list = format!("{api}/git/matching-refs/tags/v2-");
-        github.json_map.insert(list, json!(refs));
         struct Down<'a>(&'a MockTransport);
         impl ReleaseTransport for Down<'_> {
             fn get_json(&self, url: &str) -> Result<Value, String> {
