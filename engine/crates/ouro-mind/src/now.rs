@@ -412,6 +412,15 @@ impl NowBoard {
         }
         let (mut idle, live): (Vec<_>, Vec<_>) = self.work.iter().partition(|w| w.idle());
         out.extend(live.iter().map(|w| format!("- on {}", w.line())));
+        // An idle card needs no nudge while every ask on it is parked.
+        idle.retain(|w| {
+            let mut on = self
+                .asked
+                .iter()
+                .filter(|a| a.kept_by.as_deref().ok() == Some(w.id.as_str()))
+                .peekable();
+            on.peek().is_none() || on.any(|a| a.decision.is_none() || !a.left.is_empty())
+        });
         if idle.is_empty() {
             return;
         }

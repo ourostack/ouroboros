@@ -90,6 +90,13 @@ impl Chat {
 fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     let c = Chat::new();
     let id = c.idea();
+    write(
+        c.daemon.bundle().root(),
+        "desk/shop/catalogue/task.md",
+        "---\nstatus: processing\n---\n",
+    );
+    c.track(json!({"action":"link","id":id,"kept_by":"shop/catalogue"}))
+        .unwrap();
     delivered(&c.daemon, "result", "elsewhere", "The catalogue is ready");
     let board = c.next_turn();
     assert!(
@@ -98,6 +105,11 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     );
     assert!(
         !board.contains("left: catalogue") && !board.contains("coming due: promise"),
+        "{board}"
+    );
+    assert!(
+        board.contains("on shop/catalogue [")
+            && !board.contains("shop/catalogue (last update unknown)"),
         "{board}"
     );
     assert!(
@@ -111,6 +123,14 @@ fn an_idea_being_talked_through_says_so_to_the_next_strand() {
     let saved = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
     assert_eq!(saved["state"], "talking");
     assert_eq!(saved["record"]["status"], "asked");
+    c.nora("next", "Check the prices.");
+    c.track(json!({"action":"open","friend":"Nora","words":"Check the prices.",
+        "state":"go","owners":["Nora"],"steps":["prices"],"covers":["prices"],"kept_by":"shop/catalogue"})).unwrap();
+    let shared = c.next_turn();
+    assert!(
+        shared.contains("shop/catalogue (last update unknown)"),
+        "{shared}"
+    );
 }
 
 #[test]

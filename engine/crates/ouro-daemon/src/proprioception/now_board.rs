@@ -169,21 +169,7 @@ impl View<'_> {
             board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
             let work = running.and_then(|rows| self.work(since, open, &active, &rows, now_ms));
             match work {
-                Ok((mut work, unnamed)) => {
-                    // A result on a parked card is not a reason to relaunch it. A separate
-                    // active ask on the same card still counts.
-                    work.retain(|w| {
-                        if !w.idle() {
-                            return true;
-                        }
-                        let mut on = board
-                            .asked
-                            .iter()
-                            .filter(|a| a.kept_by.as_deref().ok() == Some(w.id.as_str()))
-                            .peekable();
-                        on.peek().is_none()
-                            || on.any(|a| a.decision.is_none() || !a.left.is_empty())
-                    });
+                Ok((work, unnamed)) => {
                     board.work = work;
                     board.unnamed = unnamed;
                 }
