@@ -50,7 +50,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 mod updates;
@@ -606,6 +606,8 @@ pub struct McpClientTools {
     /// the same moment restart it once.
     restart_locks: Vec<Mutex<()>>,
     update_lock: Mutex<()>,
+    /// Where [`updates`] asks about releases at a start, in place of public npm.
+    registry: OnceLock<String>,
     inner: Mutex<InnerState>,
     /// Answers `sampling/createMessage` for servers configured with `"sampling": true`.
     sampler: Option<Arc<dyn ClientHandler>>,
@@ -2166,6 +2168,7 @@ impl McpClientTools {
             startup_log: Arc::new(NullSink),
             restart_locks,
             update_lock: Mutex::new(()),
+            registry: OnceLock::new(),
             inner: Mutex::new(InnerState {
                 attempted: false,
                 closed: false,
@@ -2273,6 +2276,7 @@ impl McpClientTools {
         std::thread::scope(|scope| {
             for (idx, entry, startup, first) in starts {
                 scope.spawn(move || {
+                    let entry = self.pick_release(idx, entry, &startup);
                     let outcome = if first {
                         self.start_at_boot(&entry, &startup)
                     } else {
@@ -2280,6 +2284,7 @@ impl McpClientTools {
                     };
                     drop(startup);
                     self.publish_start(idx, outcome);
+                    self.remember_release(idx);
                 });
             }
         });
@@ -2568,6 +2573,7 @@ impl McpClientTools {
         };
 
         // Vault notes were reported when the server first started, so a restart drops them.
+        let entry = self.pick_release(idx, entry, &startup);
         let outcome = self.connect_before(&entry, &startup);
         let revival = Revival::of(&entry);
         let mut inner = self.lock_inner();

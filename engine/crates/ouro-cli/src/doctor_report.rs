@@ -2218,6 +2218,10 @@ fn package_line(server: &Value) -> Option<Line> {
             "; kept the previous version after {version} failed: {why}; retries hourly"
         ));
     }
+    if let Some(why) = package["too_new"].as_str() {
+        line.unread = true;
+        line.says.push_str(&format!("; {why}"));
+    }
     if let Some(why) = package["check_error"].as_str() {
         line.unread = true;
         line.says.push_str(&format!("; {why}"));
@@ -3083,17 +3087,12 @@ mod tests {
         assert_eq!(stderr_tail(&kept, &outside), None, "only the kept files");
     }
 
-    #[test]
+    /// An `npx` in `root` that starts a stand-in for whichever Friends release it is given.
     #[cfg(unix)]
-    fn a_connected_mcp_server_must_show_whether_the_published_fix_is_running() {
-        use ouro_daemon::heart::copies::Turn;
+    fn fake_friends(root: &std::path::Path) {
+        use std::fs;
         use std::os::unix::fs::PermissionsExt;
-        use std::{fs, time::Duration};
 
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("ada.ouro");
-        fs::create_dir_all(root.join("psyche")).unwrap();
-        fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
         let npx = root.join("npx");
         // The real Friends handshake reports 0.1.0 even on alpha.58. Ask the tool
         // separately which release is serving the call, not just what Doctor claims.
@@ -3110,6 +3109,7 @@ if version.endswith('.59'):
 for line in sys.stdin:
     req = json.loads(line)
     if 'id' not in req: continue
+    if req.get('params', {}).get('arguments', {}).get('stop'): sys.exit(4)
     result = {
         'initialize': {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
             'serverInfo': {'name': 'friends-mcp-server', 'version': '0.1.0'}},
@@ -3121,6 +3121,210 @@ for line in sys.stdin:
         )
         .unwrap();
         fs::set_permissions(&npx, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// A made-up npm on this machine. A Friends release ending in `.62` or `.64` needs a newer
+    /// Ouro. With no latest release it answers nothing useful.
+    #[cfg(unix)]
+    struct FakeNpm(std::sync::Arc<tiny_http::Server>);
+
+    #[cfg(unix)]
+    impl FakeNpm {
+        fn new(latest: &str) -> Self {
+            let server = std::sync::Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+            let (npm, latest) = (std::sync::Arc::clone(&server), latest.to_string());
+            std::thread::spawn(move || {
+                for request in npm.incoming_requests() {
+                    if latest.is_empty() {
+                        request.respond(tiny_http::Response::empty(503)).unwrap();
+                        continue;
+                    }
+                    let asked = request.url().strip_prefix("/@ouro.bot%2ffriends/").unwrap();
+                    let version = match asked {
+                        "latest" => latest.clone(),
+                        exact => exact.to_string(),
+                    };
+                    let needs = if version.ends_with(".62") || version.ends_with(".64") {
+                        ">=99.0.0"
+                    } else {
+                        ">=0.0.0"
+                    };
+                    let release = json!({"name":"@ouro.bot/friends", "version":version, "engines":{"ouro-v2":needs}});
+                    let answer = tiny_http::Response::from_string(release.to_string());
+                    request.respond(answer).unwrap();
+                }
+            });
+            Self(server)
+        }
+
+        fn port(&self) -> u16 {
+            self.0.server_addr().to_ip().unwrap().port()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeNpm {
+        fn drop(&mut self) {
+            self.0.unblock();
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_restart_on_an_older_ouro_runs_the_last_friends_release_that_worked_there() {
+        use ouro_daemon::heart::copies::Turn;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        fs::create_dir_all(root.join("psyche")).unwrap();
+        fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        fake_friends(&root);
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let file = root.join("agent.json");
+        // What sync brings from another machine.
+        let save = |version: &str| {
+            let friends = json!({"command":"npx", "args":["-y",format!("@ouro.bot/friends@{version}"),"--dir","friends"], "env":{"PATH":root}});
+            let config = json!({"name":"ada","outward":lane,"inner":lane,"desk":false,"mcpServers":{"friends":friends}});
+            fs::write(&file, config.to_string()).unwrap();
+        };
+        let open = |port: u16| {
+            let daemon = Daemon::open(&root).unwrap();
+            daemon.mcp_tools().registry_on_loopback(port);
+            daemon
+        };
+        let answers = |daemon: &Daemon| {
+            let call = (daemon.mcp_tools()).call("friends", "release", json!({}));
+            call.unwrap().unwrap()
+        };
+        // A daemon that has just started, and the release that answers in it.
+        let restart = |port: u16| {
+            let daemon = open(port);
+            let runs = answers(&daemon);
+            (daemon, runs)
+        };
+        let report = |daemon: &Daemon| {
+            render("ada", &mcp_lines(&daemon.status().unwrap()["mcp_servers"])).join("\n")
+        };
+        let check = |daemon: &Daemon, port: u16| {
+            (daemon.mcp_tools()).check_updates_on_loopback(Some(port), Turn::Alone, || true);
+        };
+        let npm = FakeNpm::new("0.1.0-alpha.62");
+        let port = npm.port();
+        let needs = "0.1.0-alpha.62 needs ouro-v2 >=99.0.0";
+
+        // Nothing has worked here yet, so the saved release runs all the same.
+        save("0.1.0-alpha.64");
+        let (daemon, runs) = restart(port);
+        assert_eq!(runs, "0.1.0-alpha.64");
+        check(&daemon, port);
+        let says = report(&daemon);
+        assert!(
+            says.contains("0.1.0-alpha.64 needs ouro-v2 >=99.0.0"),
+            "{says}"
+        );
+        assert!(
+            says.contains("this machine remembers no earlier release that works with this Ouro"),
+            "{says}"
+        );
+
+        // One that works here is remembered once npm has said this Ouro is new enough for it.
+        save("0.1.0-alpha.61");
+        let (daemon, runs) = restart(port);
+        assert_eq!(runs, "0.1.0-alpha.61");
+        check(&daemon, port);
+
+        save("0.1.0-alpha.62");
+        let synced = fs::read_to_string(&file).unwrap();
+        let silent = FakeNpm::new("");
+        // The daemon that runs the older release sees the newer one arrive, so later starts know
+        // what it needs without npm. A daemon also checks as it starts, often before its first
+        // turn needs the server.
+        check(&daemon, port);
+        for (checked_first, asks) in [(false, silent.port()), (true, port), (false, port)] {
+            let daemon = open(asks);
+            if checked_first {
+                check(&daemon, port);
+            }
+            assert_eq!(answers(&daemon), "0.1.0-alpha.61");
+            for checked in [false, true] {
+                if checked {
+                    check(&daemon, port);
+                }
+                let says = report(&daemon);
+                assert!(says.contains("running 0.1.0-alpha.61"), "{says}");
+                assert!(
+                    says.contains(
+                        "0.1.0-alpha.61, the last one that worked on this machine, runs until then"
+                    ),
+                    "{says}"
+                );
+                assert_eq!(says.matches(needs).count(), 1, "{says}");
+            }
+            // The other machines keep the release they can run.
+            assert_eq!(fs::read_to_string(&file).unwrap(), synced);
+        }
+
+        // Without npm's word on a release it hasn't met, it starts what is saved. Once it can
+        // tell, it says so, and goes back when the server next starts.
+        save("0.1.0-alpha.64");
+        let (daemon, runs) = restart(silent.port());
+        assert_eq!(runs, "0.1.0-alpha.64");
+        check(&daemon, port);
+        let says = report(&daemon);
+        assert!(
+            says.contains("its next start goes back to 0.1.0-alpha.61"),
+            "{says}"
+        );
+        let _ = (daemon.mcp_tools()).call("friends", "release", json!({"stop":true}));
+        assert_eq!(answers(&daemon), "0.1.0-alpha.61");
+
+        // A pinned release is the owner's choice, so it isn't swapped.
+        save("0.1.0-alpha.62");
+        ouro_daemon::hands::mcp_client::set_updates(&root, "friends", false).unwrap();
+        let (daemon, runs) = restart(port);
+        assert_eq!(runs, "0.1.0-alpha.62");
+        check(&daemon, port);
+        let says = report(&daemon);
+        assert!(
+            says.contains(needs) && says.contains("agent.json pins it"),
+            "{says}"
+        );
+
+        // A release this Ouro is new enough for starts, whatever worked before it.
+        save("0.1.0-alpha.63");
+        assert_eq!(restart(port).1, "0.1.0-alpha.63");
+
+        // A Friends from before alpha.60 can't read what a later one has written.
+        save("0.1.0-alpha.58");
+        let (daemon, _) = restart(port);
+        daemon
+            .mcp_tools()
+            .check_updates_on_loopback(Some(port), Turn::Alone, || false);
+        save("0.1.0-alpha.62");
+        let (daemon, runs) = restart(port);
+        assert_eq!(runs, "0.1.0-alpha.62");
+        let says = report(&daemon);
+        assert!(says.contains(needs), "{says}");
+        assert!(
+            says.contains(
+                "0.1.0-alpha.58, the last one that worked on this machine, can't read its records"
+            ),
+            "{says}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_connected_mcp_server_must_show_whether_the_published_fix_is_running() {
+        use ouro_daemon::heart::copies::Turn;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        fs::create_dir_all(root.join("psyche")).unwrap();
+        fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        fake_friends(&root);
         let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
         let entry = json!({"command":"npx", "args":["-y","@ouro.bot/friends@0.1.0-alpha.57","--dir","friends"],
             "env":{"PATH":root}, "sampling":true});
@@ -3130,7 +3334,15 @@ for line in sys.stdin:
             "mcpServers":{"friends":entry,"desk-fixed":pin}});
         let file = root.join("agent.json");
         fs::write(&file, config.to_string()).unwrap();
-        let daemon = Daemon::open(&root).unwrap();
+        // These starts can't ask npm what the saved release needs.
+        let silent = FakeNpm::new("");
+        let offline = silent.port();
+        let open = || {
+            let daemon = Daemon::open(&root).unwrap();
+            daemon.mcp_tools().registry_on_loopback(offline);
+            daemon
+        };
+        let daemon = open();
         let tools = daemon.mcp_tools();
         let report_of = |daemon: &Daemon| {
             let mcp = daemon.status().unwrap()["mcp_servers"].clone();
@@ -3140,25 +3352,10 @@ for line in sys.stdin:
         };
         let report = || report_of(&daemon);
         let check_on = |daemon: &Daemon, version: &str, turn: Turn, idle: &dyn Fn() -> bool| {
-            let registry = tiny_http::Server::http("127.0.0.1:0").unwrap();
-            let port = registry.server_addr().to_ip().unwrap().port();
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let request = registry
-                        .recv_timeout(Duration::from_secs(5))
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(request.url(), "/@ouro.bot%2ffriends/latest");
-                    let needs = if version.ends_with(".62") { ">=99.0.0" } else { ">=0.0.0" };
-                    let release = json!({"name":"@ouro.bot/friends", "version":version, "engines":{"ouro-v2":needs}});
-                    request
-                        .respond(tiny_http::Response::from_string(release.to_string()))
-                        .unwrap();
-                });
-                daemon
-                    .mcp_tools()
-                    .check_updates_on_loopback(Some(port), turn, idle);
-            });
+            let npm = FakeNpm::new(version);
+            daemon
+                .mcp_tools()
+                .check_updates_on_loopback(Some(npm.port()), turn, idle);
         };
         let check =
             |version: &str, idle: &dyn Fn() -> bool| check_on(&daemon, version, Turn::Alone, idle);
@@ -3218,8 +3415,7 @@ for line in sys.stdin:
             4
         );
         assert_eq!(
-            Daemon::open(&root)
-                .unwrap()
+            open()
                 .mcp_tools()
                 .call("friends", "release", json!({}))
                 .unwrap()
@@ -3295,7 +3491,7 @@ for line in sys.stdin:
         // by one. Once somebody saves it, this one follows.
         let new_form = saved();
         fs::write(&file, new_form.replace("alpha.63", "alpha.58")).unwrap();
-        let shared = Daemon::open(&root).unwrap();
+        let shared = open();
         shared.mcp_tools().ensure_connected();
         for turn in [Turn::First, Turn::Later, Turn::Later] {
             check_on(&shared, "0.1.0-alpha.63", turn, &|| true);
@@ -3311,7 +3507,7 @@ for line in sys.stdin:
 
         // Another machine saved a release that can't start here, and the one after it fixes that.
         fs::write(&file, new_form.replace("alpha.63", "alpha.58")).unwrap();
-        let stuck = Daemon::open(&root).unwrap();
+        let stuck = open();
         stuck.mcp_tools().ensure_connected();
         fs::write(&file, new_form.replace("alpha.63", "alpha.59")).unwrap();
         check_on(&stuck, "0.1.0-alpha.59", Turn::First, &|| true);
@@ -3324,14 +3520,14 @@ for line in sys.stdin:
         // A machine whose file already names a release that needs a newer Ouro says so.
         let good = saved();
         fs::write(&file, good.replace("alpha.63", "alpha.62")).unwrap();
-        let behind = Daemon::open(&root).unwrap();
+        let behind = open();
         behind.mcp_tools().ensure_connected();
         check_on(&behind, "0.1.0-alpha.62", Turn::Alone, &|| true);
         assert!(report_of(&behind).contains("0.1.0-alpha.62 needs ouro-v2 >=99.0.0"));
 
         // A server whose release can't start gets the next one, which is what fixes it.
         fs::write(&file, good.replace("alpha.63", "alpha.59")).unwrap();
-        let broken = Daemon::open(&root).unwrap();
+        let broken = open();
         broken.mcp_tools().ensure_connected();
         assert!(report_of(&broken).contains("`friends` isn't running"));
         check_on(&broken, "0.1.0-alpha.63", Turn::Alone, &|| true);

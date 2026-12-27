@@ -1,5 +1,7 @@
 //! Keep the serving connection until an exact replacement has answered discovery. The
-//! version in agent.json is the last one that worked, including for the next daemon start.
+//! version in agent.json is the last one that worked, including for the next daemon start. Another
+//! machine may have saved one that needs a newer Ouro than this machine has, so each machine also
+//! remembers the last one that worked on it, and starts that instead ([`McpClientTools::pick_release`]).
 
 use super::{
     Client, Connection, McpClientTools, McpEntryTransport, McpServerEntry, ServerSlot, ServerState,
@@ -7,10 +9,13 @@ use super::{
 };
 use crate::agent_json::{McpEdit, edit_mcp};
 use crate::heart::copies::Turn;
+use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_core::{Clock, SystemClock};
 use semver::{Version, VersionReq};
 use serde_json::{Value, json};
-use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak, mpsc};
+use std::time::Duration;
 
 const FRIENDS: &str = "@ouro.bot/friends";
 const REGISTRY: &str = "https://registry.npmjs.org";
@@ -111,9 +116,20 @@ pub(super) struct Package {
     /// Why an update that is on waits, for more than a quiet moment.
     held: Option<String>,
     rollback: Option<(Version, String)>,
+    /// What npm said of `launch`, once it has.
+    known: Option<Release>,
+    /// The release agent.json names when it needs a newer Ouro than this, and what runs because
+    /// of that.
+    too_new: Option<(Version, String)>,
 }
 
 impl Package {
+    fn knows_launch_fits(&self) -> Option<&Release> {
+        self.known
+            .as_ref()
+            .filter(|known| known.version == self.launch && known.unmet().is_none())
+    }
+
     pub(super) fn status(
         &self,
         slot: &ServerSlot,
@@ -136,6 +152,10 @@ impl Package {
             .zip(self.published.as_ref())
             .map(|(now, new)| new.cmp_precedence(now).is_gt());
         let choice = config.map(|root| mode(root, &slot.entry.name));
+        let too_new = self.too_new.as_ref().map(|(_, why)| why);
+        let held = self.held.as_ref().filter(|held| {
+            choice == Some("auto") && !too_new.is_some_and(|why| why.contains(held.as_str()))
+        });
         json!({
             "name": FRIENDS,
             "mode": choice,
@@ -143,7 +163,8 @@ impl Package {
             "running": running.as_ref().map(Version::to_string),
             "published": self.published.as_ref().map(Version::to_string),
             "behind": behind,
-            "check_error": self.check_error.as_ref().or(self.held.as_ref().filter(|_| choice == Some("auto"))),
+            "check_error": self.check_error.as_ref().or(held),
+            "too_new": too_new,
             "rollback": self.rollback.as_ref().filter(|_| choice == Some("auto")).map(|(v, why)| json!({"version": v.to_string(), "why": why})),
         })
     }
@@ -183,22 +204,117 @@ pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
                 check_error: None,
                 held: None,
                 rollback: None,
+                known: None,
+                too_new: None,
             });
         }
     }
 }
 
+#[derive(Clone, PartialEq)]
 struct Release {
     version: Version,
     needs: Option<String>,
 }
 
-fn published(registry: &str) -> Result<Release, String> {
+impl Release {
+    fn unmet(&self) -> Option<String> {
+        needs_newer_ouro(
+            &self.version,
+            self.needs.as_deref(),
+            ouro_core::build::VERSION,
+        )
+    }
+}
+
+/// What this machine remembers of one server's releases, in `state/`, which isn't synced.
+#[derive(Default, PartialEq)]
+struct Kept {
+    /// The last one that worked here.
+    good: Option<Release>,
+    /// The last one that needs a newer Ouro, so a start without npm knows too.
+    refused: Option<Release>,
+}
+
+impl Kept {
+    fn path(root: &Path, server: &str) -> PathBuf {
+        let file = format!("{}.releases.json", super::sanitize_ident(server));
+        root.join("state").join("mcp").join(file)
+    }
+
+    fn read(root: &Path, server: &str) -> Self {
+        let kept = std::fs::read_to_string(Self::path(root, server))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_default();
+        let release = |key: &str| {
+            Some(Release {
+                version: Version::parse(kept[key]["version"].as_str()?).ok()?,
+                needs: kept[key]["needs"].as_str().map(String::from),
+            })
+        };
+        Self {
+            good: release("good"),
+            refused: release("refused"),
+        }
+    }
+
+    fn write(&self, root: &Path, server: &str) -> Result<(), String> {
+        let path = Self::path(root, server);
+        let folder = path.parent().ok_or("no folder for it")?;
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+        let release = |of: &Option<Release>| {
+            of.as_ref()
+                .map(|r| json!({"version": r.version.to_string(), "needs": r.needs}))
+        };
+        let kept = json!({"good": release(&self.good), "refused": release(&self.refused)});
+        crate::models::write_atomically(&path, &format!("{kept}\n"))
+    }
+
+    fn knows(&self, version: &Version) -> Option<&Release> {
+        [&self.good, &self.refused]
+            .into_iter()
+            .flatten()
+            .find(|release| release.version == *version)
+    }
+}
+
+/// What a start does about a saved release that needs a newer Ouro.
+enum Instead {
+    /// Run this one, the last that worked on this machine.
+    Runs(Release),
+    /// Run the saved one all the same, for this reason.
+    Saved(String),
+}
+
+fn instead(saved: &Version, good: Option<Release>, pinned: bool) -> Instead {
+    if pinned {
+        return Instead::Saved("agent.json pins it".into());
+    }
+    match good.filter(|good| good.version.cmp_precedence(saved).is_lt() && good.unmet().is_none()) {
+        None => Instead::Saved(
+            "this machine remembers no earlier release that works with this Ouro".into(),
+        ),
+        Some(good) if splits_records(&good.version, saved) => Instead::Saved(format!(
+            "{}, the last one that worked on this machine, can't read its records",
+            good.version
+        )),
+        Some(good) => Instead::Runs(good),
+    }
+}
+
+/// `wanted` is an exact version, or none for the newest release.
+fn published(
+    registry: &str,
+    wanted: Option<&Version>,
+    timeout: Duration,
+) -> Result<Release, String> {
+    let which = wanted.map_or_else(|| "latest".into(), Version::to_string);
     let response = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(super::DEFAULT_CONNECT_TIMEOUT)
+        .timeout(timeout)
         .build()
-        .get(&format!("{registry}/@ouro.bot%2ffriends/latest"))
+        .get(&format!("{registry}/@ouro.bot%2ffriends/{which}"))
         .call()
         .map_err(|_| "could not reach the public npm registry")?;
     let invalid = "npm did not return an exact Friends release";
@@ -207,11 +323,15 @@ fn published(registry: &str) -> Result<Release, String> {
     }
     let body = response.into_string().map_err(|_| invalid)?;
     let manifest: Value = serde_json::from_str(&body).map_err(|_| invalid)?;
-    if manifest["name"] != FRIENDS || !manifest["deprecated"].is_null() {
+    // What a saved release needs is the same after it is deprecated.
+    if manifest["name"] != FRIENDS || (wanted.is_none() && !manifest["deprecated"].is_null()) {
         return Err(invalid.into());
     }
     let version = Version::parse(manifest["version"].as_str().ok_or(invalid)?)
         .map_err(|_| invalid.to_string())?;
+    if wanted.is_some_and(|wanted| *wanted != version) {
+        return Err(invalid.into());
+    }
     let needs = manifest["engines"]["ouro-v2"].as_str().map(String::from);
     Ok(Release { version, needs })
 }
@@ -289,8 +409,11 @@ impl ServerSlot {
         // Two machines that each save their own choice leave the bundle's sync a conflict, so
         // one takes a new release and the others follow the file, or take it an hour later.
         // One that already failed here isn't followed again before the release after it.
-        let moved =
-            saved.cmp_precedence(&package.launch).is_gt() && failed.as_ref() != Some(&saved);
+        // Nor is one already known to need a newer Ouro.
+        let too_new = package.too_new.as_ref().map(|(version, _)| version);
+        let moved = saved.cmp_precedence(&package.launch).is_gt()
+            && failed.as_ref() != Some(&saved)
+            && too_new != Some(&saved);
         let next = if moved && turn != Turn::Alone {
             saved
         } else if turn == Turn::Unsure {
@@ -362,6 +485,12 @@ impl McpClientTools {
         self.check_registry(hourly.then_some(REGISTRY), turn, idle);
     }
 
+    /// Has the next start ask a synthetic registry about releases.
+    #[cfg(feature = "stand-in")]
+    pub fn registry_on_loopback(&self, port: u16) {
+        let _ = self.registry.set(format!("http://127.0.0.1:{port}"));
+    }
+
     /// Exercise the production check against a synthetic registry in CLI tests.
     #[cfg(feature = "stand-in")]
     pub fn check_updates_on_loopback(
@@ -373,6 +502,210 @@ impl McpClientTools {
         if self.update_due(port.is_some()) {
             let url = port.map(|port| format!("http://127.0.0.1:{port}"));
             self.check_registry(url.as_deref(), turn, idle);
+        }
+    }
+
+    /// What a start of server `idx` runs. A saved release that needs a newer Ouro gives way to the
+    /// last one that worked on this machine. agent.json keeps its version, for the machines that
+    /// can run it. Asks npm only when this machine has another release to go back to and doesn't
+    /// know yet what the saved one needs. When npm is silent, the saved one starts.
+    pub(super) fn pick_release(
+        &self,
+        idx: usize,
+        entry: McpServerEntry,
+        startup: &Startup,
+    ) -> McpServerEntry {
+        let Some(saved) = version(&entry) else {
+            return entry;
+        };
+        let kept = Kept::read(&self.bundle_root, &entry.name);
+        // The hourly check may have asked already: a daemon's first one runs before its first turn.
+        let known = {
+            let inner = self.lock_inner();
+            let package = inner.slots.get(idx).and_then(|slot| slot.package.as_ref());
+            package.and_then(|package| package.known.clone())
+        }
+        .filter(|known| known.version == saved)
+        .or_else(|| kept.knows(&saved).cloned());
+        let pinned = self.pins(&entry.name);
+        let release = match known {
+            Some(release) => release,
+            None if kept.good.is_none() || pinned => return entry,
+            None => match self.ask_before_start(&saved, startup) {
+                Some(release) => release,
+                None => return entry,
+            },
+        };
+        self.keep_refused(&entry.name, &release);
+        let too_new = release
+            .unmet()
+            .map(|why| (why, instead(&saved, kept.good, pinned)));
+        let mut inner = self.lock_inner();
+        let Some(slot) = inner.slots.get_mut(idx) else {
+            return entry;
+        };
+        let Some(package) = &mut slot.package else {
+            return entry;
+        };
+        package.known = Some(release);
+        match too_new {
+            None => {}
+            Some((why, Instead::Saved(because))) => {
+                package.too_new =
+                    Some((saved, format!("{why}; it runs anyway, because {because}")));
+            }
+            Some((why, Instead::Runs(good))) => {
+                let McpEntryTransport::Stdio { args, .. } = &mut slot.entry.transport else {
+                    return entry;
+                };
+                args[1] = format!("{FRIENDS}@{}", good.version);
+                package.too_new = Some((
+                    saved,
+                    format!(
+                        "{why}; {}, the last one that worked on this machine, runs until then",
+                        good.version
+                    ),
+                ));
+                package.launch = good.version.clone();
+                package.known = Some(good);
+            }
+        }
+        slot.entry.clone()
+    }
+
+    /// What npm says `saved` needs, if it answers in time.
+    fn ask_before_start(&self, saved: &Version, startup: &Startup) -> Option<Release> {
+        // Slugger, 2026-12-27: half of what is left, so the server still has time to start when
+        // npm is slow. A judgement, not a measurement.
+        let patience = startup.remaining() / 2;
+        let registry = self.registry.get().map_or(REGISTRY, String::as_str);
+        let (registry, saved) = (registry.to_string(), saved.clone());
+        let (tx, rx) = mpsc::sync_channel(1);
+        // In a thread of its own, because ureq's timeout doesn't cover a name lookup that hangs.
+        let _worker = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(published(&registry, Some(&saved), patience));
+        });
+        rx.recv_timeout(patience).ok()?.ok()
+    }
+
+    fn pins(&self, server: &str) -> bool {
+        read_config(&self.bundle_root).is_ok_and(|(_, config)| mode(&config, server) == "pinned")
+    }
+
+    /// Remembers the release server `idx` runs, once it has connected and npm has said that this
+    /// Ouro is new enough for it.
+    pub(super) fn remember_release(&self, idx: usize) {
+        let worked = {
+            let inner = self.lock_inner();
+            inner.slots.get(idx).and_then(|slot| {
+                let ServerState::Connected { client, .. } = &slot.state else {
+                    return None;
+                };
+                let good = slot.package.as_ref()?.knows_launch_fits()?;
+                (running(client, &good.version).as_ref() == Some(&good.version))
+                    .then(|| (slot.entry.name.clone(), good.clone()))
+            })
+        };
+        let Some((server, good)) = worked else { return };
+        self.keep(&server, |kept| kept.good = Some(good));
+    }
+
+    fn keep_refused(&self, server: &str, release: &Release) {
+        if release.unmet().is_some() {
+            self.keep(server, |kept| kept.refused = Some(release.clone()));
+        }
+    }
+
+    fn keep(&self, server: &str, change: impl FnOnce(&mut Kept)) {
+        // A start and a check may both have something to add.
+        let _one_writer = self.lock_inner();
+        let before = Kept::read(&self.bundle_root, server);
+        let mut kept = Kept::read(&self.bundle_root, server);
+        change(&mut kept);
+        if kept == before {
+            return;
+        }
+        if let Err(error) = kept.write(&self.bundle_root, server) {
+            self.startup_log.emit(
+                TelemetryEvent::new(
+                    "daemon",
+                    "mcp_releases_error",
+                    Level::Error,
+                    SystemClock.now_ms(),
+                )
+                .attr("server", self.redactor.redact(server))
+                .attr("error", self.redactor.redact(&error)),
+            );
+        }
+    }
+
+    /// Finds out what the release each server launches needs, where that isn't known yet.
+    fn check_launches(&self, registry: &str, latest: Option<&Release>) {
+        let unknown: Vec<_> = self
+            .lock_inner()
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, slot)| {
+                let package = slot.package.as_ref().filter(|p| p.known.is_none())?;
+                Some((idx, slot.entry.name.clone(), package.launch.clone()))
+            })
+            .collect();
+        for (idx, server, launch) in unknown {
+            let release = match latest.filter(|latest| latest.version == launch) {
+                Some(latest) => latest.clone(),
+                None => match published(registry, Some(&launch), super::DEFAULT_CONNECT_TIMEOUT) {
+                    Ok(release) => release,
+                    Err(_) => continue,
+                },
+            };
+            self.keep_refused(&server, &release);
+            let too_new = release.unmet().map(|why| {
+                let good = Kept::read(&self.bundle_root, &server).good;
+                match instead(&launch, good, self.pins(&server)) {
+                    Instead::Saved(because) => format!("{why}; it runs anyway, because {because}"),
+                    Instead::Runs(good) => format!(
+                        "{why}; its next start goes back to {}, the last one that worked on this machine",
+                        good.version
+                    ),
+                }
+            });
+            let mut inner = self.lock_inner();
+            if let Some(package) = inner.slots[idx].package.as_mut()
+                && package.launch == launch
+                && package.known.is_none()
+            {
+                package.known = Some(release);
+                package.too_new = too_new.map(|why| (launch, why));
+            }
+        }
+    }
+
+    /// Remembers a release agent.json names for the next start when it needs a newer Ouro, so that
+    /// start knows without npm. Sync can bring one while an older release runs here.
+    fn check_saved(&self, registry: &str, latest: Option<&Release>) {
+        let Ok((_, config)) = read_config(&self.bundle_root) else {
+            return;
+        };
+        for entry in parse_entries(&config).0 {
+            let Some(saved) = version(&entry) else {
+                continue;
+            };
+            let launched = self.lock_inner().slots.iter().any(|slot| {
+                slot.entry.name == entry.name
+                    && (slot.package.as_ref()).is_some_and(|package| package.launch == saved)
+            });
+            let kept = Kept::read(&self.bundle_root, &entry.name);
+            if launched || kept.knows(&saved).is_some() {
+                continue;
+            }
+            let release = match latest.filter(|latest| latest.version == saved) {
+                Some(latest) => Ok(latest.clone()),
+                None => published(registry, Some(&saved), super::DEFAULT_CONNECT_TIMEOUT),
+            };
+            if let Ok(release) = release {
+                self.keep_refused(&entry.name, &release);
+            }
         }
     }
 
@@ -398,7 +731,24 @@ impl McpClientTools {
         let Ok(_checking) = self.update_lock.try_lock() else {
             return;
         };
-        let latest = url.map(published);
+        let latest = url.map(|url| published(url, None, super::DEFAULT_CONNECT_TIMEOUT));
+        self.take_updates(latest.as_ref(), turn, idle);
+        if let Some(url) = url {
+            let latest = latest.as_ref().and_then(|latest| latest.as_ref().ok());
+            self.check_launches(url, latest);
+            self.check_saved(url, latest);
+        }
+        for idx in 0..self.restart_locks.len() {
+            self.remember_release(idx);
+        }
+    }
+
+    fn take_updates(
+        &self,
+        latest: Option<&Result<Release, String>>,
+        turn: Turn,
+        idle: impl Fn() -> bool,
+    ) {
         let indices: Vec<_> = self
             .lock_inner()
             .slots
@@ -421,7 +771,7 @@ impl McpClientTools {
                 if inner.closed {
                     return;
                 }
-                inner.slots[idx].candidate(latest.as_ref(), config, turn)
+                inner.slots[idx].candidate(latest, config, turn)
             };
             let Some(candidate) = candidate else { continue };
             // A call to a server that is down waits for the new release's answer. One to a server
@@ -494,6 +844,12 @@ impl McpClientTools {
                 continue;
             }
             package.rollback = None;
+            package.too_new = None;
+            // One another machine saved is looked up by the next hourly check.
+            package.known = (package.published.as_ref() == Some(&next)).then(|| Release {
+                version: next.clone(),
+                needs: package.needs.clone(),
+            });
             package.launch = next;
             slot.entry = candidate.entry;
             slot.tools = conn.tools;
