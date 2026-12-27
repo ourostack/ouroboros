@@ -21,7 +21,6 @@ import type { ToolContext } from "./tools-base"
 import { tickedReplayFriend } from "./tools-awaiting"
 import { getAgentRoot } from "../heart/identity"
 import { hasRelationshipRole } from "../heart/product/active"
-import { guardInvocation } from "./guardrails"
 
 /** MCP tools whose applied writes are family-only, and which stamp the caller for their audit line. */
 export const OWNER_ONLY_WRITE_TOOLS: ReadonlySet<string> = new Set(["media_quality_profile", "media_release_profile", "media_audio_rule", "media_blocklist"])
@@ -142,7 +141,9 @@ export const declaresDryRun = (schema: object | undefined): boolean =>
   Object.hasOwn(((schema as { properties?: object } | undefined)?.properties ?? {}), "dry_run")
 
 /** What a tool call in a turn is checked for, for `ouro mcp call` from that turn's shell: `turn` is its OURO_TURN. */
-export function guardShellMcpCall(input: { turn: string; server: string; tool: string; surfacedName: string; inputSchema: object | undefined; args: Record<string, unknown> }): GuardedMcpArgs {
+export async function guardShellMcpCall(input: { turn: string; server: string; tool: string; surfacedName: string; inputSchema: object | undefined; args: Record<string, unknown> }): Promise<GuardedMcpArgs> {
+  // Loaded here so starting the daemon doesn't load it.
+  const { guardInvocation } = await import("./guardrails")
   const caller = readTurn(input.turn)
   const named = `${input.server}/${input.tool}`
   const whose = caller.stale
