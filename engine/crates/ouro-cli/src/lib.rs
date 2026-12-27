@@ -322,7 +322,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "restart",
         aliases: &[],
-        summary: "Restart the daemon and its senses on the binaries and settings now on disk; safe to run from inside the agent, whose running turns go on after it",
+        summary: "Restart the daemon and its senses from disk, resuming running turns, or use --sense to restart just one local sense",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -330,6 +330,10 @@ const COMMANDS: &[Command] = &[
         flags: &[
             BUNDLE,
             AGENT,
+            Flag::str_opt(
+                "sense",
+                "Restart only this sense's loaded launchd job, leaving the daemon and other senses running",
+            ),
             Flag::str_opt(
                 "replacing",
                 "Set by the restart this command starts: when the daemon being replaced started",
@@ -4639,6 +4643,14 @@ fn execute(
         });
     }
 
+    if p.command == "restart" && has(p, "sense") && has(p, "replacing") {
+        return Err(Usage {
+            thing: "--sense".into(),
+            problem: "`--sense` can't be combined with `--replacing`".into(),
+            fix: "leave out `--replacing` to restart only one sense".into(),
+            valid: vec!["--sense".into(), "--agent".into(), "--bundle".into()],
+        });
+    }
     if p.command == "doctor"
         && flag(p, "sense").is_some()
         && let Some(other) = ["all", "fix", "tell"].into_iter().find(|o| has(p, o))

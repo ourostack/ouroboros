@@ -654,6 +654,8 @@ struct Inner {
     telemetry: Arc<dyn TelemetrySink>,
     notices: NoticeRouter,
     links: Mutex<HashMap<String, Arc<SenseLink>>>,
+    /// Dropping a sender ends that silence watch, even if the new link soon goes away.
+    silent: Mutex<HashMap<String, Sender<()>>>,
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<HashMap<String, Conv>>,
     active_keys: Mutex<HashSet<String>>,
@@ -930,6 +932,7 @@ impl Host {
                 telemetry: parts.telemetry,
                 notices,
                 links: Mutex::new(HashMap::new()),
+                silent: Mutex::new(HashMap::new()),
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::new(HashMap::new()),
                 active_keys: Mutex::new(HashSet::new()),
@@ -1668,6 +1671,7 @@ impl Host {
             self.inner.idle.1.notify_all();
         }
         self.inner.replays.stop();
+        lock(&self.inner.silent).clear();
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
             l.close();
@@ -2045,6 +2049,15 @@ impl Host {
             );
             return;
         }
+        {
+            let links = lock(&self.inner.links);
+            if links
+                .get(&hello.sense_id)
+                .is_some_and(|l| Arc::ptr_eq(l, &link))
+            {
+                lock(&self.inner.silent).remove(&hello.sense_id);
+            }
+        }
         self.emit(
             "connected",
             Level::Info,
@@ -2096,6 +2109,21 @@ impl Host {
                 std::thread::sleep(beat.min(Duration::from_secs(1)));
                 let silent = link.silent_for();
                 if silent > limit && link.is_open() {
+                    let (stop, cancel) = std::sync::mpsc::channel();
+                    {
+                        let links = lock(&host.inner.links);
+                        let mut watches = lock(&host.inner.silent);
+                        if host.inner.closed.load(Ordering::SeqCst)
+                            || !links
+                                .get(&link.sense_id)
+                                .is_some_and(|l| Arc::ptr_eq(l, &link))
+                            || !link.is_open()
+                            || link.silent_for() <= limit
+                        {
+                            continue;
+                        }
+                        watches.insert(link.sense_id.clone(), stop);
+                    }
                     host.emit(
                         "silent",
                         Level::Warn,
@@ -2105,6 +2133,10 @@ impl Host {
                         ],
                     );
                     link.close();
+                    host.inner
+                        .runner
+                        .recover_silent(&host, &link.sense_id, cancel);
+                    return;
                 }
             }
         });

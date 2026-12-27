@@ -2421,6 +2421,66 @@ fn typing_is_renewed_for_as_long_as_a_turn_runs() {
 }
 
 #[test]
+fn a_hung_chat_answers_again_without_an_operator() {
+    use ouro_sense_host::host::Host;
+    use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+
+    struct Jobs(Sender<(SenseClient, Arc<Recorder>)>);
+    impl TurnRunner for Jobs {
+        fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+            TurnReply::Text(format!("Got {}", req.text))
+        }
+
+        fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+            unreachable!()
+        }
+
+        fn recover_silent(&self, host: &Host, sense: &str, cancel: Receiver<()>) {
+            assert_eq!(sense, "chat");
+            assert!(!host.is_connected(sense));
+            assert_eq!(
+                cancel.recv_timeout(Duration::ZERO),
+                Err(RecvTimeoutError::Timeout)
+            );
+            let (client, rec) = connect(host, sense, "tok-chat", text_caps());
+            assert!(client.wait_connected(T));
+            assert_eq!(cancel.recv_timeout(T), Err(RecvTimeoutError::Disconnected));
+            self.0.send((client, rec)).unwrap();
+        }
+    }
+
+    let (jobs, restart) = channel();
+    let clock = Arc::new(ouro_core::exec::ManualClock::new(1));
+    let rig = rig_on(clock.clone(), Arc::new(Jobs(jobs)), |c| {
+        c.limits.heartbeat_interval_ms = 100;
+        c.settle_ms = 0;
+    });
+    let (plugin, host_end) = duplex();
+    let h = rig.host.clone();
+    let stuck = std::thread::spawn(move || h.serve_connection(host_end));
+    let mut out = FrameWriter::new(plugin.writer);
+    out.send(&hello("chat", "tok-chat")).unwrap();
+    let mut reader = FrameReader::new(plugin.reader, 1024 * 1024);
+    assert!(reader.next_frame().unwrap().is_some());
+    // A question is on record, but no more frames come, not even health. Keep the
+    // process end open: launchd has not seen an exit.
+    let key = journal_turn(&rig, "chat", &dm("before", "my question"));
+    clock.advance(60_000);
+    let (client, rec) = restart.recv_timeout(T).expect("the chat stayed down");
+    stuck.join().unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(turn_status(&rig, &key), Some(TurnStatus::Completed));
+    assert_eq!(rec.texts(), ["Got my question"]);
+    client.send_inbound(&dm("after", "my message")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["Got my question", "Got my message"]);
+    client.shutdown();
+    rig.host.shutdown();
+    assert!(restart.try_recv().is_err());
+}
+
+#[test]
 fn a_sense_that_goes_silent_is_dropped_and_one_that_beats_stays() {
     use ouro_sense_sdk::transport::{FrameReader, FrameWriter, duplex};
     // 100 ms beats: a silent sense drops after 400 ms, slack enough that a loaded CI runner

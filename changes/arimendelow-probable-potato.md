@@ -1,0 +1,1 @@
+On a Mac, a local sense that stops sending heartbeats now gets time to reconnect, then restarts with longer waits between tries. The agent hears if it stays offline. `ouro-v2 restart --sense <name>` requests a restart of just that sense without interrupting the daemon or other senses.
