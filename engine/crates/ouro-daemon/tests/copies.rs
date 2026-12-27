@@ -39,7 +39,6 @@ use sense_teams::connector::ConversationRef;
 use sense_teams::inbound::build_inbound;
 use sense_teams::{BotApi, Hub, OutboundConfig, StaticToken, TeamsHandler};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -4709,7 +4708,10 @@ mod phone {
             })
         };
         let ask = |key| ask_for(key, "+15550142");
-        let digest = format!("{:x}", Sha256::digest("+15550142\0"));
+        let digest = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest("+15550142\0"))
+        };
         let began = |key| {
             let attempt = ouro_arc::SideEffectAttempt {
                 idempotency_key: key,
