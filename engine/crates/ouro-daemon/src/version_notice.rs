@@ -1,7 +1,8 @@
 //! One change of running engine, on one admitted turn of this bundle.
 
-use crate::{Daemon, ENGINE_VERSION, push_line, resume};
+use crate::{Daemon, push_line, resume};
 use ouro_arc::ArcStore;
+use ouro_core::build;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{ContentBlock, Message};
 use ouro_mind::now::gist;
@@ -12,6 +13,7 @@ use std::io::{self, BufReader};
 
 pub(super) struct Claim {
     _lock: File,
+    build: String,
     before: Option<String>,
 }
 
@@ -23,9 +25,9 @@ impl Claim {
         saved: &mut [Message],
         key: &str,
         answered: bool,
-    ) -> Option<&'static str> {
+    ) -> Option<&str> {
         if answered {
-            return Some(ENGINE_VERSION);
+            return Some(&self.build);
         }
         if let Some(opening) = saved.iter_mut().rfind(|m| resume::turn_key(m) == Some(key))
             && turn_context_of(opening).is_some()
@@ -46,7 +48,8 @@ impl Daemon {
     /// Keep the claim until the first saved assistant step. Other sessions go on without
     /// waiting; dropping the file (including on process exit) releases an uncommitted claim.
     pub(super) fn version_notice(&self, arc: &ArcStore, evidence: &mut String) -> Option<Claim> {
-        let (lock, previous) = match claim(arc) {
+        let build = build::identity();
+        let (lock, previous) = match claim(arc, &build) {
             Ok(change) => change?,
             Err(error) => {
                 self.sink.emit(
@@ -76,20 +79,21 @@ impl Daemon {
                 None
             }
         };
-        let text = notice(&previous, ENGINE_VERSION, log);
+        let text = notice(&previous, &build, log);
         let before = render_turn_context(evidence);
         push_line(evidence, &self.redactor.redact(&text));
         Some(Claim {
             _lock: lock,
+            build,
             before,
         })
     }
 }
 
-fn claim(arc: &ArcStore) -> io::Result<Option<(File, String)>> {
+fn claim(arc: &ArcStore, build: &str) -> io::Result<Option<(File, String)>> {
     let pending = || {
         arc.told_runtime_version()
-            .map(|v| v.filter(|v| v != ENGINE_VERSION))
+            .map(|v| v.filter(|v| v != build))
             .map_err(io::Error::other)
     };
     if pending()?.is_none() {
@@ -106,6 +110,9 @@ fn claim(arc: &ArcStore) -> io::Result<Option<(File, String)>> {
         Err(TryLockError::Error(e)) => Err(e),
     }
 }
+
+/// What every build outside a release job calls its version.
+const UNRELEASED: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize)]
 struct Changelog {
@@ -142,7 +149,7 @@ enum Stage {
 // labels get a neutral "changed" rather than an invented direction.
 fn release(tag: &str) -> Option<([u64; 3], Stage)> {
     // The npm harness's 0.1.0-alpha.N line has its own counter, unrelated to v2-alpha.N.
-    if tag.trim_start_matches('v').starts_with("0.1.0-alpha.") {
+    if tag == UNRELEASED || tag.trim_start_matches('v').starts_with("0.1.0-alpha.") {
         return None;
     }
     let tag = tag
@@ -184,7 +191,12 @@ fn release(tag: &str) -> Option<([u64; 3], Stage)> {
 
 fn notice(previous: &str, current: &str, log: Option<Changelog>) -> String {
     let (Some(from), Some(to)) = (release(previous), release(current)) else {
-        return format!("Ouroboros changed from {} to {current}.", gist(previous));
+        // Builds from before the notice left only this version, which no release ever had.
+        let previous = match previous {
+            UNRELEASED => "an earlier source build".into(),
+            other => gist(other),
+        };
+        return format!("Ouroboros changed from {previous} to {current}.");
     };
     if from == to {
         return format!("Ouroboros changed from {previous} to {current}.");
@@ -250,6 +262,14 @@ mod tests {
         assert_eq!(
             notice("v2-dryrun", "v2-alpha.10", log()),
             "Ouroboros changed from v2-dryrun to v2-alpha.10."
+        );
+        assert_eq!(
+            notice("v2-2.0.1", "source build 0123456789ab", log()),
+            "Ouroboros changed from v2-2.0.1 to source build 0123456789ab."
+        );
+        assert_eq!(
+            notice(UNRELEASED, "v2-2.0.1", log()),
+            "Ouroboros changed from an earlier source build to v2-2.0.1."
         );
         assert_eq!(
             notice("0.1.0-alpha.1814", "v2-alpha.75", log()),
