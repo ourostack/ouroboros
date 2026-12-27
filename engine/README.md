@@ -47,6 +47,12 @@ Most crates belong to one organ of the agent (senses in, mind between, hands out
 | 5 | `ouro-sim` | Seeded deterministic fault-injection simulator (6 real-crate scenarios: SQLite WAL/snapshot crash recovery, side-effect `attempted`/reconcile crash, 100% provider 429 outage + `/pause` + mechanical compaction, 1,000-notice storm, adversarial plugin spoofing, concurrent turn locks & sub-agent budgets) |
 | 5 | `ouro-eval` | Clean synthetic `.ouro` bundle fixtures, 5 behavioral cutover evals, counts-only telemetry healing, and controlled-runner resource budget benchmarks (`ouro-eval bench`) |
 
+### Where a record came from
+
+The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place beside promises, scheduled tasks, watches, child jobs and individual diary and note appends. Arc snapshots carry these records under `record_sources/`. A scheduled task also carries its source in the private note exchanged between copies, separately from where it should send a reply. A shell job’s source stays with its local job registry.
+
+`Outside` means the work began outside a chat. `Unknown` means the evidence is missing or ambiguous. The reader uses what older records already say without rewriting them. Sources and the recent participant lists a sense reports are evidence only. They do not set access, change search results or add names to outgoing messages.
+
 ### Isolated First-Party Sense Plugins (`senses/`, 7 crates)
 
 | Plugin | Transport | Highlights |

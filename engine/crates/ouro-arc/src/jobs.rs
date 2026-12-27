@@ -174,6 +174,12 @@ impl ArcStore {
     }
 
     pub fn register_job(&self, job: &NewJob) -> Result<()> {
+        self.register_job_from(job, &crate::Source::default())
+    }
+
+    /// A job and its log are machine-local. Their origin belongs in the same database,
+    /// never in the command's environment or in the log itself.
+    pub fn register_job_from(&self, job: &NewJob, source: &crate::Source) -> Result<()> {
         self.transaction(|tx| {
             tx.conn().execute(
                 "INSERT INTO jobs (job_id, pid, pgid, start_time_ns, command, sandbox_profile, \
@@ -190,8 +196,30 @@ impl ArcStore {
                     remembered(tx)?
                 ],
             )?;
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2)",
+                params![
+                    format!("job_source:{}", job.job_id),
+                    serde_json::to_string(source)?
+                ],
+            )?;
             Ok(())
         })
+    }
+
+    pub fn job_source(&self, job_id: &str) -> Result<crate::Source> {
+        let saved: Option<String> = self
+            .lock_conn()
+            .query_row(
+                "SELECT body FROM runtime_blobs WHERE key = ?1",
+                [format!("job_source:{job_id}")],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(saved
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>> {

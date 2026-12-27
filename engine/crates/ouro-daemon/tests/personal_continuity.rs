@@ -151,6 +151,145 @@ impl Harness {
     }
 }
 
+#[test]
+fn a_note_made_in_a_chat_belongs_to_that_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let tools =
+        ouro_daemon::DaemonTools::new(h.root.clone(), h.clock.clone()).with_store(h.store.clone());
+    let line = "- 2026-12-10: same words\n";
+    let file = "notes/friend-sam-lee.md";
+    for (n, (session, depth, source)) in [
+        (
+            "teams:team:room#thread#side/sub-1",
+            1,
+            "teams:team:room#thread",
+        ),
+        ("imessage:other", 0, "imessage:other"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = tools.execute(
+            &ToolCall {
+                id: format!("write-{n}"),
+                name: "friend_note_write".into(),
+                input: json!({"friend":"sam-lee","text":"same words","source":"imessage:fake"}),
+            },
+            &ToolContext {
+                bundle_id: "continuity-agent".into(),
+                session_id: session.into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth: depth,
+                action_key: None,
+            },
+        );
+        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.content.contains(source));
+        let start = (n * line.len()) as u64;
+        let origin = h.store.note_source(file, start, line).unwrap();
+        assert_eq!(origin.place, ouro_arc::Place::Chat(source.into()));
+        assert_eq!(origin.said_by, None, "the note's subject isn't its author");
+        assert_eq!(origin.at_ms, Some(NOW));
+    }
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("desk/_record").join(file)).unwrap(),
+        line.repeat(2)
+    );
+    assert_eq!(
+        h.store.note_source(file, 0, "different\n").unwrap().place,
+        ouro_arc::Place::Unknown
+    );
+    assert_eq!(tools.search("team:room")["matches"], json!([]));
+}
+
+#[test]
+fn an_unconfirmed_account_is_nobody_i_know() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    friend(
+        &h.root,
+        "unverified",
+        json!({
+            "id":"unverified", "name":"Pat", "trustLevel":"friend", "admissionState":"unverified"
+        }),
+    );
+    for chat in ["red", "blue"] {
+        h.store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    idempotency_key: chat,
+                    transport: "teams",
+                    payload: &json!({"friend_id":"unverified","params":{
+                        "transport":"teams","conversation_id":chat,
+                        "content_blocks":[{"kind":"text","text":"pack the atlas"}]
+                    }}),
+                },
+                NOW,
+            )
+            .unwrap();
+        let opened = h.ok(
+            "track_promise",
+            json!({"action":"open","friend":"Pat","words":"pack the atlas"}),
+        );
+        let source = h
+            .store
+            .record_source(KIND_OBLIGATIONS, opened["id"].as_str().unwrap())
+            .unwrap();
+        assert!(source.said_by.is_none());
+        assert_eq!(
+            source.place,
+            if chat == "red" {
+                ouro_arc::Place::Chat("teams:red".into())
+            } else {
+                ouro_arc::Place::Unknown
+            }
+        );
+    }
+}
+
+#[test]
+fn a_quoted_promise_keeps_the_speaking_chat_across_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    h.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                idempotency_key: "teams:one",
+                transport: "teams",
+                payload: &json!({"friend_id":"friend-jordan","params":{
+                    "transport":"teams","conversation_id":"source:room","thread_id":"one",
+                    "transport_meta":{"tenant_id":"example-org"},
+                    "content_blocks":[{"kind":"text","text":"pack the atlas"}]
+                }}),
+            },
+            NOW - 1,
+        )
+        .unwrap();
+    let opened = h.ok(
+        "track_promise",
+        json!({"action":"open","friend":"Jordan","words":"pack the atlas"}),
+    );
+    let id = opened["id"].as_str().unwrap();
+    let source = h.store.record_source(KIND_OBLIGATIONS, id).unwrap();
+    assert_eq!(
+        source.place,
+        ouro_arc::Place::Chat("teams:source:room#one".into())
+    );
+    assert_eq!(source.tenant.as_deref(), Some("example-org"));
+    assert_eq!(source.at_ms, Some(NOW - 1));
+    assert!(!opened.to_string().contains("source:room"));
+    assert_eq!(
+        h.ok("recall_memory", json!({"query":"example-org"}))["hit_count"],
+        0
+    );
+    ouro_arc::export_snapshots(&h.store, &h.root).unwrap();
+    let other = ArcStore::open(&dir.path().join("other.db")).unwrap();
+    ouro_arc::rebuild_from_snapshots(&h.root, &other).unwrap();
+    assert_eq!(other.record_source(KIND_OBLIGATIONS, id).unwrap(), source);
+}
+
 fn hit_cites(result: &Value) -> Vec<String> {
     result["hits"]
         .as_array()

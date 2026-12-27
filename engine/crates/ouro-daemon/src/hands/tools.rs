@@ -1853,6 +1853,47 @@ impl DaemonTools {
         .map(|v| v.to_string())
     }
 
+    fn append_memory(
+        &self,
+        ctx: &ToolContext,
+        kind: DeskKind,
+        name: &str,
+        text: &str,
+    ) -> Result<String, String> {
+        let opened;
+        let store = match &self.store {
+            Some(store) => store.as_ref(),
+            None => {
+                opened = ArcStore::open_bundle(&self.bundle_root).map_err(|e| e.to_string())?;
+                &opened
+            }
+        };
+        let source = store
+            .tool_source(ctx, self.clock.now_ms())
+            .map_err(|e| e.to_string())?;
+        let (path, start, data) = self
+            .desk
+            .append_located(kind, name, text)
+            .map_err(|e| e.to_string())?;
+        let file = path
+            .strip_prefix(self.bundle_root.join("desk/_record"))
+            .map_err(|e| e.to_string())?
+            .to_string_lossy()
+            .replace('\\', "/");
+        store
+            .keep_note_source(&file, start, &data, &source)
+            .map_err(|e| {
+                format!(
+                    "appended to {}, but could not save its source: {e}; do not append again",
+                    path.display()
+                )
+            })?;
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+        Ok(format!("appended to {}", path.display()))
+    }
+
     /// A note that starts with its day, today's unless it names one, so a search can tell its age.
     fn dated(&self, text: &str) -> String {
         let first = text.lines().next().unwrap_or_default();
@@ -2156,26 +2197,21 @@ impl ToolExecutor for DaemonTools {
                 .as_str()
                 .ok_or_else(|| "`text` is required".to_string())
                 .and_then(|text| {
-                    self.desk
-                        .append(
-                            DeskKind::Diary,
-                            &ouro_arc::day_from_ms(self.clock.now_ms()),
-                            text,
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string())
+                    self.append_memory(
+                        ctx,
+                        DeskKind::Diary,
+                        &ouro_arc::day_from_ms(self.clock.now_ms()),
+                        text,
+                    )
                 }),
             "friend_note_write" => {
                 match (call.input["friend"].as_str(), call.input["text"].as_str()) {
-                    (Some(friend), Some(text)) => self
-                        .desk
-                        .append(
-                            DeskKind::Notes,
-                            &format!("friend-{friend}"),
-                            &self.dated(text),
-                        )
-                        .map(|p| format!("appended to {}", p.display()))
-                        .map_err(|e| e.to_string()),
+                    (Some(friend), Some(text)) => self.append_memory(
+                        ctx,
+                        DeskKind::Notes,
+                        &format!("friend-{friend}"),
+                        &self.dated(text),
+                    ),
                     _ => Err("`friend` and `text` are required".into()),
                 }
             }

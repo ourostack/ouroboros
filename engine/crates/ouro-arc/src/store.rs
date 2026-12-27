@@ -325,6 +325,7 @@ impl<'a> Tx<'a> {
         ];
         args.extend(t.scope_param());
         if self.conn.execute(&sql, params_from_iter(args))? == 1 {
+            self.forget_record_source(kind, id)?;
             return Ok(());
         }
         match self.get_raw(&t, id)? {

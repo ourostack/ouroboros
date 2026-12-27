@@ -176,6 +176,18 @@ impl JobManager {
         cwd: &Path,
         session: &str,
     ) -> Result<String, JobError> {
+        let source = self.store.source_for_session(session, None)?;
+        self.start_from(spec, command, cwd, session, &source)
+    }
+
+    pub(crate) fn start_from(
+        &self,
+        spec: &SandboxSpec,
+        command: &str,
+        cwd: &Path,
+        session: &str,
+        source: &ouro_arc::Source,
+    ) -> Result<String, JobError> {
         let id = format!("job-{}", random_hex(&OsRng, 6));
         let job_dir = self.dir.join(&id);
         let log = job_dir.join("out.log");
@@ -192,15 +204,18 @@ impl JobManager {
         cmd.container_name = Some(format!("ouro-{id}"));
         let mut detached = self.sandbox.spawn_detached(&spec, &cmd, &log)?;
         let token = inspect_process(detached.pid).map_or(0, |i| token(i.start_token));
-        let registered = self.store.register_job(&NewJob {
-            job_id: id.clone(),
-            pid: detached.pid,
-            pgid: Some(detached.pgid),
-            start_time_ns: token,
-            command: command.to_string(),
-            sandbox_profile: format!("{}:{}", detached.backend.name(), spec.profile),
-            log_path: log.to_string_lossy().into_owned(),
-        });
+        let registered = self.store.register_job_from(
+            &NewJob {
+                job_id: id.clone(),
+                pid: detached.pid,
+                pgid: Some(detached.pgid),
+                start_time_ns: token,
+                command: command.to_string(),
+                sandbox_profile: format!("{}:{}", detached.backend.name(), spec.profile),
+                log_path: log.to_string_lossy().into_owned(),
+            },
+            source,
+        );
         if let Err(e) = registered {
             kill_tree(detached.pid, detached.container.as_ref());
             let _ = detached.child.wait();

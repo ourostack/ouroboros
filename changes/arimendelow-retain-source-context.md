@@ -1,0 +1,1 @@
+Saved notes and promises keep their original chat when work passes to a child or a scheduled job on another copy. When the source is unclear, the agent records that uncertainty. Who can see the work stays the same.

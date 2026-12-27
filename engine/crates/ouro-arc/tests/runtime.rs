@@ -31,6 +31,85 @@ fn a_send_binding_survives_restart_without_rebinding_to_a_changed_file() {
 }
 
 #[test]
+fn a_public_repo_is_everyone() {
+    let event = json!({"source":"github","received_at_ms":10,
+        "payload":{"repository":{"full_name":"sample/atlas","visibility":"public"}}});
+    assert_eq!(
+        Source::legacy(&event).place,
+        Place::Repository("sample/atlas".into())
+    );
+    assert_eq!(People::observed(&event, 10, 11).who, Who::Everyone);
+    assert_eq!(People::observed(&event, 10, 60_011).who, Who::Unknown);
+}
+
+#[test]
+fn a_place_nobody_can_list_is_unknown() {
+    let b = bundle();
+    let store = store_in(b.path());
+    assert_eq!(store.send_people("missing", 50).unwrap().who, Who::Unknown);
+    for metadata in [
+        json!({}),
+        json!({"participants":[]}),
+        json!({"participants":["pat",null]}),
+    ] {
+        let observed = json!({"params":{"transport_meta":metadata,"sender_external_id":"pat"}});
+        assert_eq!(People::observed(&observed, 10, 11).who, Who::Unknown);
+    }
+}
+
+#[test]
+fn somebody_who_joined_late_has_a_date() {
+    let observed = json!({"params":{"transport_meta":{
+        "participants":["pat",{"handle":"sam","joined_at_ms":15}]
+    }}});
+    let people = People::observed(&observed, 20, 22);
+    assert_eq!(people.age_ms, Some(2));
+    let Who::These(accounts) = people.who else {
+        panic!("missing participants")
+    };
+    assert_eq!(accounts["pat"], None);
+    assert_eq!(accounts["sam"], Some(15));
+}
+
+#[test]
+fn a_place_with_two_thousand_people_is_one_lookup() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let participants: Vec<_> = (0..2_000).map(|n| format!("account-{n}")).collect();
+    let payload =
+        json!({"params":{"conversation_id":"room","transport_meta":{"participants":participants}}});
+    s.record_inbound(&inbound("group", &payload), 100).unwrap();
+    let send = json!({"transport":"test","conversation_id":"room","text":"hello"});
+    let attempt = SideEffectAttempt {
+        idempotency_key: "send",
+        action: "sense.outbound",
+        digest: "test",
+        supports_idempotency: false,
+        can_reconcile: false,
+    };
+    s.begin_side_effect_with_payload(&attempt, &send, None, 102)
+        .unwrap();
+    s.record_receipt("send", &json!({"external_message_id":"abc"}), 103)
+        .unwrap();
+    s.record_inbound(&inbound("later", &json!({"params":{"conversation_id":"room","transport_meta":{"participants":["later"]}}})), 104).unwrap();
+    let people = s.send_people("send", 105).unwrap();
+    let Who::These(accounts) = people.who else {
+        panic!("missing participants")
+    };
+    assert_eq!(accounts.len(), 2_000);
+    assert!(!accounts.contains_key("later"));
+    assert_eq!(people.age_ms, Some(5));
+    assert_eq!(s.send_people("send", 60_100).unwrap().age_ms, Some(60_000));
+    assert_eq!(s.send_people("send", 60_101).unwrap().who, Who::Unknown);
+    s.record_inbound(
+        &inbound("bad", &json!({"params":{"conversation_id":"room","transport_meta":{"participants":"[\"wrong\"]"}}})),
+        101,
+    ).unwrap();
+    assert_eq!(s.send_people("send", 105).unwrap().who, Who::Unknown);
+    assert_eq!(s.side_effect_payload("send").unwrap(), Some(send));
+}
+
+#[test]
 fn duplicate_inbound_burst_yields_exactly_one_fresh() {
     let b = bundle();
     let s = store_in(b.path());
@@ -678,6 +757,29 @@ fn a_damaged_shell_session_salt_is_reported_instead_of_changing_ids() {
             Err(ArcError::CorruptRow { .. })
         ));
     }
+}
+
+#[test]
+fn a_background_jobs_origin_survives_restart_but_stays_off_its_log() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let source = ouro_arc::Source::session("teams:room#one", Some(41));
+    s.register_job_from(&job("local", 17), &source).unwrap();
+    s.set_job_status("local", 1, JobStatus::Exited, Some(0))
+        .unwrap();
+    drop(s);
+    let s = store_in(b.path());
+    assert_eq!(s.job_source("local").unwrap(), source);
+    assert_eq!(
+        s.job_source("missing").unwrap().place,
+        ouro_arc::Place::Unknown
+    );
+    assert_eq!(
+        s.get_job("local").unwrap().unwrap().log_path,
+        "state/jobs/local.log"
+    );
+    ouro_arc::export_snapshots(&s, b.path()).unwrap();
+    assert!(!b.path().join("arc/record_sources/jobs").exists());
 }
 
 #[test]

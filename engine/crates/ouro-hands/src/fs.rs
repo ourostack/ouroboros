@@ -4,7 +4,6 @@
 
 use crate::{diagnose, grep, text};
 use ouro_arc::{ArcStore, not_live_db};
-use ouro_core::waiting::BESIDE;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -212,11 +211,7 @@ impl Place {
 
 /// The chat `ctx`'s turn is in: the one that started it, or that scheduled its task.
 pub fn chat_of(store: Option<&ArcStore>, ctx: &ToolContext) -> String {
-    let started = ctx
-        .session_id
-        .rsplitn(ctx.subagent_depth as usize + 1, "/sub-");
-    let started = started.last().unwrap_or_default();
-    let started = started.strip_suffix(BESIDE).unwrap_or(started);
+    let started = ctx.starting_session();
     let task = started.strip_prefix("scheduled:").zip(store);
     let task = task.and_then(|(id, store)| store.get_scheduled_task(id).ok()?);
     let made_in = task.and_then(|task| task.body.created_by_session);

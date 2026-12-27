@@ -439,7 +439,11 @@ impl ChildRegistry {
         self.store
             .transaction(|tx| match tx.get_record(SUBAGENT_ARC_KIND, id)? {
                 Some(existing) => tx.cas_update(SUBAGENT_ARC_KIND, id, existing.generation, body),
-                None => tx.put_record(SUBAGENT_ARC_KIND, id, body),
+                None => {
+                    let session = body["parent_session"].as_str().unwrap_or_default();
+                    let source = tx.session_source(session, body["started_at_ms"].as_u64())?;
+                    tx.put_record_from(SUBAGENT_ARC_KIND, id, body, &source)
+                }
             })
             .is_ok()
     }
@@ -739,6 +743,29 @@ mod tests {
             .unwrap()
             .body["state"]
             .clone()
+    }
+
+    #[test]
+    fn a_child_keeps_the_scheduling_chat_when_its_parent_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mut task = store.wake_task("parent".into(), "job".into(), "pack".into(), "friend", 41);
+        task.created_by_session = Some("teams:first".into());
+        store.create_scheduled_task(&task).unwrap();
+        let registry = ChildRegistry::for_store(&store);
+        registry.start(
+            "sub-child",
+            "scheduled:parent",
+            CancelToken::new(),
+            json!({"id":"sub-child"}),
+        );
+        registry.finish("sub-child", ended(SubagentStatus::Completed, "packed"), 42);
+        store
+            .delete_record(ouro_arc::KIND_SCHEDULED_TASKS, "parent", 1)
+            .unwrap();
+        let source = store.record_source(SUBAGENT_ARC_KIND, "sub-child").unwrap();
+        assert_eq!(source.place, ouro_arc::Place::Chat("teams:first".into()));
+        assert_eq!(source.at_ms, Some(41));
     }
 
     #[test]
