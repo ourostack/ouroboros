@@ -11,6 +11,7 @@ use ouro_mind::testing::ScriptedModel;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const NOW: u64 = 1_796_860_800_000; // 2026-12-10T00:00:00Z
 const HOUR: u64 = 60 * 60 * 1000;
@@ -402,8 +403,9 @@ fn a_reading_that_fails_is_tried_again_and_holds_up_nobody_else() {
         json!([]),
         json!([]),
     );
-    let handler = move |request: &ModelRequest, call: usize| {
-        if call == 0 {
+    let failed = AtomicBool::new(false);
+    let handler = move |request: &ModelRequest, _: usize| {
+        if step(request) == "read" && !failed.swap(true, Ordering::SeqCst) {
             return say("I couldn't find anything of note.".into());
         }
         let mut events = Vec::new();
