@@ -26,6 +26,7 @@ use crate::control_api::EventBus;
 use crate::credentials::CredentialWait;
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunOutcome, HabitRunner};
+use crate::heart::{habit_pause, notes};
 use crate::recent_exchange::recent_exchange;
 use crate::{
     Daemon, DaemonError, Result, SYNTHETIC_PROVIDER, SessionMediaExecutor, SyntheticModel,
@@ -61,6 +62,8 @@ use std::time::Duration;
 pub const DEFAULT_SCHEDULER_TICK: Duration = Duration::from_secs(30);
 /// How often the scheduler thread reads job monitors between ticks.
 const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+// 5 minutes: the #4042 agent 2026-12-27, notice a closure within minutes without calling GitHub every tick; a guess.
+const PAUSE_GITHUB_INTERVAL_MS: u64 = 5 * 60_000;
 
 /// When this process's scheduler thread last went round, by the daemon's clock; 0 before it runs.
 static TICKED_MS: AtomicU64 = AtomicU64::new(0);
@@ -684,6 +687,7 @@ pub struct BackgroundScheduler {
     waiting: [Mutex<Option<CredentialWait>>; 2],
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
+    checked_pauses_ms: AtomicU64,
 }
 
 impl BackgroundScheduler {
@@ -712,6 +716,7 @@ impl BackgroundScheduler {
             reconciled: AtomicBool::new(false),
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
+            checked_pauses_ms: AtomicU64::new(0),
         }
     }
 
@@ -1067,6 +1072,27 @@ impl BackgroundScheduler {
         now_ms: u64,
         report: &mut TickReport,
     ) -> bool {
+        if claimed.task.id.starts_with(habit_pause::PREFIX) {
+            self.daemon.refresh_bundle();
+            match habit_pause::stale(arc, &claimed.task.id) {
+                Ok(false) => {}
+                Ok(true) => {
+                    let done = arc.complete_scheduled_task(
+                        &claimed.task.id,
+                        &claimed.claim_token,
+                        "rested",
+                    );
+                    report.errors.extend(done.err().map(|e| e.to_string()));
+                    return false;
+                }
+                Err(e) => {
+                    report.errors.push(e.to_string());
+                    let released = arc.release_scheduled_task_claim(&claimed);
+                    report.errors.extend(released.err().map(|e| e.to_string()));
+                    return false;
+                }
+            }
+        }
         // A peer that changed its key since the task was made is reached at its DID now.
         let root = self.daemon.bundle().root();
         let address = |conv: &str| BundleFriends::new(root).current_did(conv);
@@ -1462,7 +1488,7 @@ impl BackgroundScheduler {
             }
         };
 
-        for rec in habit_records {
+        for rec in &habit_records {
             if runs >= max_runs {
                 break;
             }
@@ -1470,7 +1496,7 @@ impl BackgroundScheduler {
                 report.skipped_paused = true;
                 return None;
             }
-            let due = arc.habit_due(&rec, now_ms);
+            let due = arc.habit_due(rec, now_ms);
             if due.invalid_cadence {
                 self.emit(
                     TelemetryEvent::new("scheduler", "habit_schedule_invalid", Level::Warn, now_ms)
@@ -1516,7 +1542,7 @@ impl BackgroundScheduler {
             // A run earlier in this tick can take minutes, and the habit may have been paused,
             // edited or removed on disk meanwhile: run it only as it still stands, and leave a
             // changed one for the next tick to judge afresh.
-            if runs > 0 && !self.habit_unchanged_since_listed(arc, &rec) {
+            if runs > 0 && !self.habit_unchanged_since_listed(arc, rec) {
                 self.emit(
                     TelemetryEvent::new(
                         "scheduler",
@@ -1537,7 +1563,7 @@ impl BackgroundScheduler {
                     continue;
                 }
                 // Asking may have brought word that another copy just ran it.
-                let due = arc.habit_due(&rec, now_ms).next_ms;
+                let due = arc.habit_due(rec, now_ms).next_ms;
                 if due.is_none_or(|at| at > now_ms) {
                     copies.habit_ended(&rec.id);
                     continue;
@@ -1579,7 +1605,7 @@ impl BackgroundScheduler {
                     && completed
                     && trust == Trust::Family
                     && runs < max_runs
-                    && self.habit_unchanged_since_listed(arc, &rec)
+                    && self.habit_unchanged_since_listed(arc, rec)
                     && !self.daemon.is_paused()
                     && scheduler_lane(&self.daemon) == LaneName::Inner
                 {
@@ -1602,7 +1628,34 @@ impl BackgroundScheduler {
                 }
             }
         }
+        if !self.daemon.is_paused() {
+            self.check_pauses(arc, &habit_records, report);
+        }
         waiting
+    }
+
+    fn check_pauses(&self, arc: &ArcStore, habits: &[Record], report: &mut TickReport) {
+        let now = self.daemon.clock().now_ms();
+        let last = self.checked_pauses_ms.load(Ordering::Relaxed);
+        let github = last == 0 || now.saturating_sub(last) >= PAUSE_GITHUB_INTERVAL_MS;
+        let mut errors = Vec::new();
+        let lookup: &(dyn Fn(&str) -> notes::Ended + Sync) = &notes::on_github;
+        match habit_pause::check(arc, habits, now, github.then_some(lookup), &mut errors) {
+            Ok(true) => self.daemon.mark_snapshots_dirty(),
+            Ok(false) => {}
+            Err(e) => errors.push(e.to_string()),
+        }
+        if github {
+            self.checked_pauses_ms.store(now.max(1), Ordering::Relaxed);
+        }
+        for e in errors {
+            let error = self.daemon.redactor().redact(&e);
+            self.emit(
+                TelemetryEvent::new("scheduler", "habit_pause_check_failed", Level::Warn, now)
+                    .attr("error", error.as_str()),
+            );
+            report.errors.push(error);
+        }
     }
 
     /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the

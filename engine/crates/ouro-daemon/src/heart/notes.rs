@@ -51,6 +51,22 @@ static DROP_WHEN: LazyLock<Regex> = LazyLock::new(|| {
 static ONE_REF: LazyLock<Regex> = LazyLock::new(|| {
     pattern(r"(?:(?P<owner>[\w-]+)/)?(?P<repo>[\w.-]*)(?:#|/pull/|/issues/)(?P<n>\d+)")
 });
+
+/// A standalone reference has no surrounding card to supply the owner or repository.
+pub(super) fn github_ref(raw: &str) -> Option<String> {
+    let name = raw.strip_prefix("https://github.com/").unwrap_or(raw);
+    let c = ONE_REF.captures(name)?;
+    let (owner, repo, number) = (c.name("owner")?.as_str(), &c["repo"], &c["n"]);
+    if &c[0] != name
+        || !name.is_ascii()
+        || matches!(repo, "" | "." | "..")
+        || number.parse::<u64>().ok()? == 0
+        || name.contains('#') != (raw == name)
+    {
+        return None;
+    }
+    Some(format!("{owner}/{repo}#{number}"))
+}
 /// A repository a card's frontmatter names.
 static CARD_REPO: LazyLock<Regex> =
     LazyLock::new(|| pattern(r#"(?:name: ['"]?|github\.com/)([\w-]+/[\w.-]+)"#));
@@ -204,13 +220,7 @@ pub(crate) fn past(
         .flat_map(|(n, c)| full(n, &c["refs"]))
         .filter_map(|(_, full)| full)
         .collect();
-    let found: BTreeMap<&String, Ended> = std::thread::scope(|s| {
-        let asked: Vec<_> = waited.iter().map(|r| (r, s.spawn(|| ended(r)))).collect();
-        let answer = |t: std::thread::ScopedJoinHandle<'_, Ended>| {
-            t.join().unwrap_or_else(|_| Err("the check failed".into()))
-        };
-        asked.into_iter().map(|(r, t)| (r, answer(t))).collect()
-    });
+    let found = check_refs(&waited, ended);
 
     let mut past = Vec::new();
     for note in &notes {
@@ -248,7 +258,7 @@ pub(crate) fn past(
                     last = None;
                     continue;
                 };
-                match &found[&full] {
+                match &found[full.as_str()] {
                     Err(why) => {
                         says(format!("waits on {full}, which can't be read: {why}"), None);
                         last = None;
@@ -300,6 +310,22 @@ pub(crate) fn past(
     }
     past.dedup();
     past
+}
+
+pub(super) fn check_refs<'a>(
+    waited: &'a BTreeSet<String>,
+    ended: &(dyn Fn(&str) -> Ended + Sync),
+) -> BTreeMap<&'a str, Ended> {
+    std::thread::scope(|s| {
+        let asked: Vec<_> = waited
+            .iter()
+            .map(|r| (r.as_str(), s.spawn(|| ended(r))))
+            .collect();
+        let answer = |t: std::thread::ScopedJoinHandle<'_, Ended>| {
+            t.join().unwrap_or_else(|_| Err("the check failed".into()))
+        };
+        asked.into_iter().map(|(r, t)| (r, answer(t))).collect()
+    })
 }
 
 /// Deletes `line` from `file` as it reads now, and says so in the diary.

@@ -1,0 +1,1 @@
+When you pause a habit with `tune_habit`, say why and when to review it. The agent gets one private reminder at that time or when a GitHub issue or pull request closes. The habit stays paused until you resume it. Choose `permanent` to skip the reminder. `list_scheduled_tasks` shows the reason and end, and the agent hears once about older pauses with no recorded end.
