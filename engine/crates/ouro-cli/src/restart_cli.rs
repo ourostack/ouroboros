@@ -188,20 +188,42 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
 /// with none running, or one too old to know how, this process does. On an error nothing was
 /// stopped.
 pub(crate) fn submit(agent: &str, bundle: &Path) -> Result<(), String> {
+    submit_with(
+        bundle,
+        |desc| {
+            ControlClient::from_descriptor(desc)
+                .action("restart", &json!({}))
+                .map(drop)
+        },
+        |old| launchd::submit_restart(&launchd::system, &launchd::agents_dir(), agent, bundle, old),
+    )
+}
+
+fn submit_with(
+    bundle: &Path,
+    ask: impl FnOnce(&ouro_daemon::DaemonDescriptor) -> Result<(), String>,
+    local: impl FnOnce(u64) -> Result<(), String>,
+) -> Result<(), String> {
     let mut unreachable = None;
-    if let Some(desc) = read_descriptor(bundle) {
-        match ControlClient::from_descriptor(&desc).action("restart", &json!({})) {
-            Ok(_) => return Ok(()),
+    let old = if let Some(desc) = read_descriptor(bundle) {
+        match ask(&desc) {
+            Ok(()) => return Ok(()),
             Err(e) if e.starts_with("HTTP 404") || nobody_there(&e) => {}
             Err(e) if e.starts_with("HTTP ") => {
                 return Err(e.trim_start_matches("HTTP 409: ").to_string());
             }
             Err(e) => unreachable = Some(e),
         }
-    }
-    let (run, agents) = (&launchd::system, launchd::agents_dir());
-    let old = last_started(bundle);
-    launchd::submit_restart(run, &agents, agent, bundle, old).map_err(|e| {
+        // The job may already have started even if its reply was lost. Use its
+        // original launchd job key if we still need to submit it ourselves.
+        if last_started(bundle) > desc.started_at_ms {
+            return Ok(());
+        }
+        desc.started_at_ms
+    } else {
+        0
+    };
+    local(old).map_err(|e| {
         match unreachable {
             Some(why) => format!(
                 "{e}. The daemon does this when it can be reached, and it could not be: {why}. A shell below Family trust has no network: run this from the owner's chat or terminal"
@@ -1143,6 +1165,41 @@ mod tests {
         assert_eq!(turns_running(dir.path()), None);
         let e = submit("nobody", dir.path()).unwrap_err();
         assert!(e.contains("Family trust"), "{e}");
+    }
+
+    #[test]
+    fn a_lost_restart_reply_does_not_restart_the_replacement() {
+        let dir = described("127.0.0.1:1");
+        let bundle = dir.path();
+        let result = submit_with(
+            bundle,
+            |desc| {
+                let mut replacement = desc.clone();
+                replacement.started_at_ms += 1;
+                ouro_daemon::write_descriptor(bundle, &replacement).unwrap();
+                Err("could not read the daemon's reply: unexpected EOF".into())
+            },
+            |_| panic!("the replacement must not be restarted"),
+        );
+        assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn a_local_restart_uses_the_same_job_while_the_descriptor_is_gone() {
+        let dir = described("127.0.0.1:1");
+        let bundle = dir.path();
+        let result = submit_with(
+            bundle,
+            |desc| {
+                ouro_daemon::remove_descriptor(bundle, desc.pid);
+                Err("the connection closed".into())
+            },
+            |old| {
+                assert_eq!(old, 7);
+                Err("local restart unavailable".into())
+            },
+        );
+        assert!(result.unwrap_err().contains("local restart unavailable"));
     }
 
     #[test]
