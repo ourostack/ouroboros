@@ -627,7 +627,8 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
             .then(|| serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}")))
     });
     let resumed = store
-        .recent_turns(0, 2)
+        // Those of "desk" and "observer", and the one that tells the agent of the kill.
+        .recent_turns(0, 3)
         .unwrap()
         .iter()
         .find(|turn| turn.key == "k")
