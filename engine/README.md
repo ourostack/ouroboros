@@ -197,7 +197,11 @@ The other copies leave that work alone while the machine's note is less than 3 m
 
 A copy that can't reach the bundle's git remote, or can't read a note because it lacks the key, can't tell whether that machine is up. It leaves the machine's work alone until it has read the notes and seen the machine go quiet, so the work runs late if the machine died meanwhile. `ouro-v2 doctor` then has a `waiting` line with the work and the reason. Work that names no machine, and messages from people, don't wait for this. With `sync` off or no remote in the bundle's git, the copy counts as the only one and runs everything.
 
-A background job, a watch and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and watches are lost with it.
+A background job and its watch stay on the machine that started them. Another copy never acts on a copied process id: `job_kill` there says which machine it runs on.
+
+**After a restore**, `ouro-v2 doctor` names watches and cut-off turns waiting for a machine it can't hear. A watch's turn is listed with it. Work whose origin the backup can't identify is grouped under `machine unknown`. Silence never ends it. If the machine is permanently lost, a Family member can say so to the agent, or the agent can decide in a Family turn. Use `declare_machine_lost` with `machine` set to the id from Doctor, the machine's name or `machine unknown`. The answer gives the last contact and what to check and start again. Nothing restarts automatically. Habits, ordinary tasks and messages still follow the rules below.
+
+The declaration covers work made before it, not a permanent ban on the machine. Repeating it after the machine returns and takes new watches ends those too. Copies share the declaration in their encrypted Git notes. A returning copy reads them before resuming old work. If it is running but cut off, its old watches carry on until it reconnects, so one you restart can act twice. Without a shared remote the old machine won't know.
 
 **Pause a watch without cancelling it.** On the machine shown by `list_scheduled_tasks`, use `tune_watch {"id":"<watch-id>","status":"paused"}`. The scheduler saves the pause, stops the job and holds even an already queued wake across restarts. If a wake is running, wait for that turn to finish and try again. The board and task list say `paused`. Stopping a process by hand does not save a pause.
 
