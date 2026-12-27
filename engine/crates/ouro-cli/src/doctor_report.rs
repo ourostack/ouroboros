@@ -133,6 +133,7 @@ pub(super) fn report_with(
     crate::doctor_fix::add_findings(&mut data, &unoffered);
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
+    let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
     let (custody, readable) = if probe {
         let (mut found, readable, sign_ins) = crate::doctor_custody::probe(daemon);
@@ -148,7 +149,9 @@ pub(super) fn report_with(
             found.extend(kept.custody(&agent_cfg.name, daemon.bundle().root()));
         }
         #[cfg(target_os = "macos")]
-        login::probe(&mut data);
+        if real {
+            login::probe(&mut data);
+        }
         (found, readable)
     } else {
         (Vec::new(), Vec::new())
@@ -234,7 +237,6 @@ pub(super) fn report_with(
     }
     data["copies"] = copies;
     // An agent on the stand-in model has no work to be missing anything for.
-    let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
     if cfg!(target_os = "macos") && real {
         let missing = crate::doctor_tools::missing(daemon, home);
         let one_mac =
@@ -550,9 +552,21 @@ fn keychain_has_vault_unlock(account: &str) -> bool {
             .is_ok_and(|out| out.status.success())
 }
 
-pub(super) const LOGIN_REPLACED: &str = "custody_login_keychain_replaced";
-// The notification key used by older doctors, including reports from a peer.
-pub(super) const LOGIN_WARNING: &str = "macOS auto-login is configured, but this session does not prove that its password unlocks the login keychain";
+const LOGIN_REPLACED: &str = "custody_login_keychain_replaced";
+pub(super) const LOGIN_AT_BOOT: &str = "login_keychain_at_restart";
+
+fn login_line(retained: bool) -> Line {
+    let says = if retained {
+        "macOS auto-login opened and kept the original login keychain at the last restart"
+    } else {
+        "macOS auto-login: the login keychain's status at the last restart is unknown"
+    };
+    Line {
+        unread: !retained,
+        problem: Some(LOGIN_AT_BOOT.into()),
+        ..Line::green("custody", says)
+    }
+}
 
 /// [`probe_senses`] for one sense alone.
 pub(crate) fn probe_sense(data: &mut Value, bundle_root: &std::path::Path, sense: &str) {
@@ -2574,31 +2588,18 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             .iter()
             .filter(finding)
             .filter(|d| custody(d))
-            .map(|d| Line {
-                problem: match d["code"].as_str() {
-                    Some("custody_login_password_unverified") => Some(LOGIN_WARNING.into()),
-                    Some(LOGIN_REPLACED) => Some(LOGIN_REPLACED.into()),
-                    _ => None,
+            .map(|d| match d["code"].as_str() {
+                // An older peer's file dates don't establish either outcome.
+                Some("custody_login_password_unverified") => login_line(false),
+                Some(LOGIN_REPLACED) => Line {
+                    problem: Some(LOGIN_AT_BOOT.into()),
+                    ..Line::red("custody", d)
                 },
-                ..Line::red("custody", d)
+                _ => Line::red("custody", d),
             }),
     );
     if let Some(result) = data["login_keychain"].as_str() {
-        out.push(if result == "retained" {
-            Line::green(
-                "custody",
-                "macOS auto-login opened and kept the original login keychain at the last restart",
-            )
-        } else {
-            Line {
-                unread: true,
-                problem: Some(LOGIN_REPLACED.into()),
-                ..Line::green(
-                    "custody",
-                    "macOS auto-login: the login keychain's status at the last restart is unknown",
-                )
-            }
-        });
+        out.push(login_line(result == "retained"));
     }
     if let Some(providers) = data["vault_provider_copies"].as_array() {
         out.push(Line::green(
