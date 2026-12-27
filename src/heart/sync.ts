@@ -718,8 +718,8 @@ async function defaultOwnerNotifier(agentRoot: string, agentName: string, notice
   })
 }
 
-/** Fire and forget: a turn never waits on a notice. */
-export function tellOwner(agentRoot: string, agentName: string, notice: SyncOwnerNotice): void {
+/** Sync fires and forgets. A one-off run can await its notice before exiting. */
+export function tellOwner(agentRoot: string, agentName: string, notice: SyncOwnerNotice): Promise<boolean> {
   emitNervesEvent({
     component: "heart",
     event: "heart.sync_owner_notice",
@@ -727,8 +727,9 @@ export function tellOwner(agentRoot: string, agentName: string, notice: SyncOwne
     meta: { agentRoot, noticeId: notice.noticeId },
   })
   const send: SyncOwnerNotifier = ownerNotifier ?? ((name, body) => defaultOwnerNotifier(agentRoot, name, body))
-  void Promise.resolve()
+  return Promise.resolve()
     .then(() => send(agentName, notice))
+    .then(() => true)
     .catch((err: unknown) => {
       emitNervesEvent({
         level: "warn",
@@ -737,6 +738,7 @@ export function tellOwner(agentRoot: string, agentName: string, notice: SyncOwne
         message: "sync: could not tell the owner",
         meta: { agentRoot, noticeId: notice.noticeId, error: errorText(err) },
       })
+      return false
     })
 }
 

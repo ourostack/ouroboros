@@ -121,6 +121,8 @@ Benches last until the provider's `Retry-After`, otherwise an hour for spent cre
 
 This is not silent. Every switch is an `engine.provider_fallback` nerves event, every bench is `engine.provider_cooldown`, every answered turn records the provider that served it as `engine.provider_served`, and the move back is `engine.provider_fallback_recovered`. The owner gets one plain notice when a backup takes over (Telegram, or the private runtime queue when Telegram is absent), at most once a day. It promises a return only for a throttle or an outage: for spent credit or a rejected key it says that nobody knows yet whether that provider comes back. When every entry failed and spent credit or a rejected key is among the reasons, the owner gets one notice a day that nothing can answer (`engine.provider_chain_failed`); it needs no model. The friend-facing "switch to <provider>" text appears only when every entry in the chain failed.
 
+All processes using the same agent bundle share benches and notice history in `state/provider-fallback.sqlite`. A one-off run or a restart doesn't retry a benched primary when a backup is ready, or repeat an alert. The two notices have separate rolling 24-hour limits. The backup notice also needs a new outage: only a successful response from the affected primary ends the previous one, not the expiry of its bench.
+
 Without `providerFallback`, nothing falls back automatically.
 
 ### Reply gate in group chats
