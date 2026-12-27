@@ -4,9 +4,15 @@
 
 [ouroboros.bot](https://ouroboros.bot/) · [GitHub (`ourostack/ouroboros`)](https://github.com/ourostack/ouroboros) · [Ouroboros v2](https://github.com/ourostack/ouroboros#two-engines-one-bundle-format)
 
-## Quickstart
+## New here?
 
-Requires **Node.js 22 or later** (macOS, Linux, or Windows WSL2):
+[Install Ouroboros v2](https://github.com/ourostack/ouroboros#install-v2), then run `npx ouro.bot@latest` to make your first agent on it. Ouroboros has two engines, and without v2's `ouro-v2` on the machine you get v1, which takes survival fixes only.
+
+[What state each engine is in, and which to pick](https://github.com/ourostack/ouroboros#two-engines-one-bundle-format) · [Moving an agent from v1 to v2, and back](https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md)
+
+## Quickstart for v1
+
+Requires **Node.js 22.12 or later** (macOS, Linux, or Windows WSL2):
 
 ```sh
 npx ouro.bot@latest up      # install @ouro.bot/cli, set up the ouro command, and start the daemon
@@ -31,12 +37,6 @@ ouro status                 # inspect daemon health, agents, senses, and workers
 ouro version                # show the installed ouro and ouro-v2
 ouro rollback               # go back after an update broke something
 ```
-
-## v1 or v2?
-
-Ouroboros has two engines, and this command works with both. **New here? Pick v2, which is in beta:** [install it first](https://github.com/ourostack/ouroboros#install-v2), then run the command above, and the agent you make runs on v2. Without `ouro-v2` on the machine, you get v1, which takes survival fixes only.
-
-[What beta means](https://github.com/ourostack/ouroboros#two-engines-one-bundle-format) · [Moving an agent from v1 to v2, and back](https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md)
 
 ## Links
 

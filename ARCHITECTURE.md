@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the runtime architecture of Ouroboros across the **shipping TypeScript v1 runtime (`src/`)** and the **clean-sheet Rust v2 engine (`engine/`)** currently coexisting on `main`.
+This document describes the runtime architecture of Ouroboros across the **TypeScript v1 runtime (`src/`)** and the **clean-sheet Rust v2 engine (`engine/`)** currently coexisting on `main`.
 
 ## Anatomy
 
@@ -35,7 +35,7 @@ The names describe; they never gate. `check-dag.py` checks which crate may depen
 
 [What state each engine is in, and which to pick](README.md#two-engines-one-bundle-format). For the full Rust v2 design and crate dependency graph, see [`engine/README.md`](engine/README.md) and [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](docs/rfc/0001-ouroboros-v2-rust-engine.md). For step-by-step migration with lossless rollback, see [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md).
 
-The sections below document the v1 runtime currently shipped via `@ouro.bot/cli` and the bundle/policy contracts preserved across both engines.
+The sections below document the v1 runtime in `@ouro.bot/cli` and the bundle/policy contracts preserved across both engines.
 
 ## Core Runtime Model
 
@@ -413,7 +413,7 @@ Top-level repo layout:
 
 - `engine/` — the Rust v2 multi-crate workspace (23 crates: 16 core/SDK/CLI/verification crates + 7 isolated senses, plus native Apple/Windows Ouro HX companions in `engine/apps/` and `Dockerfile.v2`)
 - `plugins/` — pinned Agent Plugins 1.0 catalog (`marketplace.json`, `ouroboros-agent`, and extracted vertical packages)
-- `src/` — the shipping v1 TypeScript harness code (`arc`, `heart`, `mind`, `repertoire`, `senses`, `nerves`; see [Anatomy](#anatomy))
+- `src/` — the v1 TypeScript harness code (`arc`, `heart`, `mind`, `repertoire`, `senses`, `nerves`; see [Anatomy](#anatomy))
 - `actions/` — Ouro Actions single-source door declarations and generated manifests
 - `SerpentGuide.ouro/` & `RepairGuide.ouro/` — packaged specialist bundles for `ouro hatch` and repair flows
 - `skills/` — harness-level skills shipped with the repo

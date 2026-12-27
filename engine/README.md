@@ -7,7 +7,7 @@
 - **Native Ouro HX Companions:** [macOS SwiftUI](apps/apple/README.md) · [Windows WinUI 3](apps/windows/README.md)
 - **Pinned Agent Plugins 1.0:** [`plugins/`](../plugins/README.md) · [`plugins/marketplace.json`](../plugins/marketplace.json)
 
-> **Status:** beta. [What that means, and which engine to pick](../README.md#two-engines-one-bundle-format).
+> [What state v2 is in, and which engine to pick](../README.md#two-engines-one-bundle-format).
 
 ## Verified Resource Budgets & Engineering Bar
 

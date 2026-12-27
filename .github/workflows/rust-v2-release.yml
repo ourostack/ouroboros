@@ -569,6 +569,7 @@ jobs:
           DIST="${{ runner.temp }}/release-dist"
           # The page opens with what the README says about v2's state, then lists the changes.
           sed -n '/<!-- v2-state:start -->/,/<!-- v2-state:end -->/{/<!--/!p;}' README.md > "$RUNNER_TEMP/state.md"
+          test -s "$RUNNER_TEMP/state.md" || { echo "::error::README.md has no text between its v2-state markers"; exit 1; }
           # This creates the tag. Never "Latest": that is v1's npm release, which coverage.yml reads.
           gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
             --target "$GITHUB_SHA" \

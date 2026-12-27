@@ -38,7 +38,7 @@ On Linux and in WSL2 you also need an unlocked keyring, where the agent keeps it
    ```
 
    If you downloaded it with a browser on a Mac, first run `xattr -dr com.apple.quarantine .` there: the programs are signed but not notarized, so macOS blocks them.
-3. Make your first agent. The guide asks who it is and which model it uses, and it runs on v2 because `ouro-v2` is there:
+3. Make your first agent. The guide asks who it is and which model it uses, and it runs on v2 because `ouro-v2` is there. (If this machine already runs v1 agents, a new one is made on v1 too, until you [move them](docs/migrations/v1-to-v2-cutover.md).)
 
    ```sh
    npx ouro.bot@latest
