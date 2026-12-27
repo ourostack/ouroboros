@@ -3502,7 +3502,7 @@ fn one_beat_in_four_is_its_own() {
     let body = beats.beat();
     for said in [
         "Fixing bikes with Kit.",
-        "What do you care about today?",
+        "what do you care about today?",
         "desk_record_write",
         "own_beat_every",
     ] {
