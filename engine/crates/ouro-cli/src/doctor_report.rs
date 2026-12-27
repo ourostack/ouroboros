@@ -768,8 +768,6 @@ pub(crate) struct Line {
     /// there. Such a line that is `ok` prints as `unproven`, not `green`.
     /// With a `problem` too, a line that is `ok` says that only for the problem.
     pub unread: bool,
-    /// When what a green line rests on ended, if that was before it was read.
-    pub as_of_ms: Option<u64>,
     pub owner: Option<crate::doctor_fleet::Owner>,
 }
 

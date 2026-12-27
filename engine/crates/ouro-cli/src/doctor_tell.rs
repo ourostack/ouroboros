@@ -8,7 +8,7 @@
 //! agent's own [`peers::doctor_said`], so neither repeats the other. A line is written there just
 //! before it is sent and taken out if the send fails, so the next run tries again. Each red line is
 //! read again just before it is sent. What a `--probe` run told, only a `--probe` run can clear,
-//! since the others don't look at all it did. Nor does a green that is older than the telling.
+//! since the others don't look at all it did. Nor does a green read before the telling.
 //!
 //! The first run after this Mac restarted finds services that haven't started yet. It names them
 //! in one line, and the next run sends the ones still red. A restart is one since that file was
@@ -295,7 +295,11 @@ pub(crate) fn tell(
         for (m, mut lines) in again(&doubted).into_iter().filter(reported) {
             if let Some(read) = results.iter_mut().find(|(r, _)| *r == m) {
                 for l in lines.iter_mut().filter(|l| m.agent == INFRA && l.unread) {
-                    if let Some(red) = read.1.iter().find(|r| r.area == l.area && !r.ok) {
+                    if let Some(red) = read
+                        .1
+                        .iter()
+                        .find(|r| r.area == l.area && !r.ok && !r.unread)
+                    {
                         *l = red.clone();
                     }
                 }
@@ -306,17 +310,8 @@ pub(crate) fn tell(
     let results = &*results;
     let mut fresh = to_say(results, &at, now);
     let mut cleared = news(results, &told).1;
-    // Another run may have told of a failure since this one read a pass, and GitHub can still list
-    // the pass before the failure as the newest.
-    let green_since = |k: &str| {
-        let lines = results
-            .iter()
-            .flat_map(|(m, ls)| ls.iter().map(move |l| (m, l)));
-        let of = lines.filter(|(m, l)| k.starts_with(&format!("{} {}:", m.agent, l.area)));
-        of.filter_map(|(_, l)| l.as_of_ms)
-            .fold(run.read_ms, u64::min)
-    };
-    cleared.retain(|k| (run.probe || !probed[k]) && at[k] <= green_since(k));
+    // Another run may have told of a failure since this one read that line as green.
+    cleared.retain(|k| (run.probe || !probed[k]) && at[k] <= run.read_ms);
     // Red both times, though a fault may word itself anew. A first look that got no report
     // (`doctor`) can't say which of these it would have seen.
     fresh.retain(|(_, m, l)| {
@@ -383,6 +378,8 @@ pub(crate) fn tell(
     for k in &cleared {
         next.remove(k);
     }
+    // Later than the second look, so a run that read a green before it clears nothing.
+    let now = now_ms();
     for (k, m, l) in &fresh {
         at.insert(k.clone(), now);
         probed.insert(k.clone(), run.probe);
@@ -1259,20 +1256,16 @@ mod tests {
     }
 
     #[test]
-    fn an_older_pass_does_not_clear_a_newer_failure() {
+    fn a_pass_read_before_the_failure_was_told_does_not_clear_it() {
         let runs = runs();
         let before = now_ms() - 60_000;
         let failed = mail_mx(Some(false), FAILED);
         assert_eq!(runs.run(None, &failed, &failed)["new_red"], 1);
-        let mut passed = mail_mx(Some(true), "succeeded");
+        let passed = mail_mx(Some(true), "succeeded");
         // Read before another run told of the failure.
         runs.read_ms.set(Some(before));
         assert_eq!(runs.run(None, &passed, &passed)["cleared"], 0);
-        // Read since, but it ended before the failure was told.
         runs.read_ms.set(None);
-        passed[0].1[1].as_of_ms = Some(before);
-        assert_eq!(runs.run(None, &passed, &passed)["cleared"], 0);
-        passed[0].1[1].as_of_ms = Some(now_ms() + 60_000);
         assert_eq!(runs.run(None, &passed, &passed)["cleared"], 1);
     }
 

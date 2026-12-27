@@ -683,14 +683,14 @@ pub(crate) fn outcome(
 ) -> (OutcomeBuilder, String) {
     let read_ms = crate::doctor_tell::now_ms();
     let mut results = check_all(members, home, mode);
-    // What the agent told of the fleet knows to be red, or any agent here.
-    let hears = |m: &&Member| m.ssh.is_none() && tell.is_none_or(|t| t == m.agent);
-    let told: BTreeMap<String, String> = members
-        .iter()
-        .filter(hears)
-        .flat_map(|m| crate::doctor_tell::infra_told(&m.local_root(home)))
-        .collect();
     let check_infra = || -> Vec<Line> {
+        // What the agent told of the fleet knows to be red, or any agent here.
+        let hears = |m: &&Member| m.ssh.is_none() && tell.is_none_or(|t| t == m.agent);
+        let told: BTreeMap<String, String> = members
+            .iter()
+            .filter(hears)
+            .flat_map(|m| crate::doctor_tell::infra_told(&m.local_root(home)))
+            .collect();
         let github = &crate::doctor_build::gh_api;
         let checked = infra.iter();
         checked

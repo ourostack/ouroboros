@@ -254,7 +254,10 @@ pub(crate) fn report(status: Option<&Value>, github: Option<Github>) -> Value {
                 } else {
                     SOURCE_REPAIR
                 }
-            } else if unverified || off_main || installed["on_main"] == false {
+            } else if unverified
+                || off_main
+                || (installed["on_main"] == false && out["unread"] != true)
+            {
                 RELEASE_REPAIR
             } else {
                 &restart
@@ -306,14 +309,11 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
     };
     let main = gh(&format!("repos/{REPO}/commits/main"), ".sha");
     let tag = gh(
-        &format!("repos/{REPO}/releases?per_page=30"),
+        &format!("repos/{REPO}/releases?per_page=100"),
         r#"[.[] | select(.tag_name | startswith("v2-"))][0].tag_name // empty"#,
     );
     let unread = |why: &str| json!({"ok": true, "unread": true, "says": format!("{}; not compared with main: {why}", plain()), "running": listed});
     let (main, tag) = match (main, tag) {
-        (Ok(_), Ok(t)) if t.is_empty() => {
-            return unread("GitHub's newest 30 releases hold no v2 release");
-        }
         (Ok(m), Ok(t)) => (m, t),
         (Err(e), _) | (_, Err(e)) => return unread(e.why()),
     };
@@ -354,7 +354,12 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
             });
             continue;
         }
-        let to_tag = compare(&tag, commit);
+        let to_tag = match tag.as_str() {
+            "" => Err(NoAnswer::NotNow(
+                "none of GitHub's newest 100 releases is a v2 one".into(),
+            )),
+            tag => compare(tag, commit),
+        };
         let has_tag = to_tag
             .as_deref()
             .is_ok_and(|s| s.starts_with("identical ") || s.starts_with("ahead "));
@@ -565,6 +570,30 @@ mod tests {
         let refused = |_: &str, _: &str| Err(limited());
         let v = report(Some(&status), Some(&refused));
         assert_eq!(v["ok"], true, "{v}");
+        // A daemon that is only behind the installed branch build is restarted onto it.
+        let mut behind = status.clone();
+        behind["agent"] = json!("slugger");
+        behind["installed_engine"]["commit"] = json!(OLD);
+        behind["missing_commits"] = json!([OLD]);
+        let v = report(Some(&behind), Some(&refused));
+        assert!(
+            v["fix"]
+                .as_str()
+                .is_some_and(|f| f.contains("ouro-v2 restart")),
+            "{v}"
+        );
+        // With no v2 release to be found, a build on main is still green and an unknown one red.
+        let no_tag = |path: &str, jq: &str| match path.contains("releases") {
+            true => Ok(String::new()),
+            false => github(path, jq),
+        };
+        let judged = |commit: &str| {
+            let v = verdict(&run(&[("daemon", commit)]), Some(&no_tag));
+            (v["ok"] == true, v["unread"] == true)
+        };
+        assert_eq!(judged(OLD), (true, false));
+        assert_eq!(judged("unknown"), (false, false));
+        assert_eq!(judged(BRANCH), (true, true));
         // One that GitHub doesn't know at all was never pushed: that is an answer.
         let unknown = |path: &str, jq: &str| match path.contains("compare/") {
             true => Err(NoAnswer::read("gh: Not Found (HTTP 404)")),
