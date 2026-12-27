@@ -4,6 +4,7 @@
 //! Teams; nothing ever moves the bot. The bot's registration and every address are made up:
 //! nothing here reaches Azure, Teams or a tunnel.
 
+use crate::copy_repos::{init_bundle, init_remote};
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{MemorySink, NullSink};
 use ouro_core::{Clock, ManualClock};
@@ -14,8 +15,7 @@ use ouro_daemon::senses::teams_endpoint::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const SECOND: u64 = 1_000;
@@ -30,16 +30,6 @@ fn url(machine: &str) -> String {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap()
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
 }
 
 /// What the copies share besides their notes: each bot's registration and which addresses
@@ -147,9 +137,7 @@ impl World {
             net: Arc::default(),
         };
         lock(&world.net.points).insert(BOT_A.into(), url("mini"));
-        let remote = world.dir.path().join("remote.git");
-        std::fs::create_dir(&remote).unwrap();
-        git(&remote, &["init", "-q", "--bare"]);
+        init_remote(world.dir.path());
         world
     }
 
@@ -169,12 +157,7 @@ impl World {
         std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
         let key = format!("{}=", "A".repeat(43));
         std::fs::write(root.join("state/copies.key"), key).unwrap();
-        git(&root, &["init", "-q"]);
-        let remote = self.dir.path().join("remote.git");
-        git(
-            &root,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
+        init_bundle(&root, self.dir.path());
         let setup = set_up.offers.map(|offers| {
             let text = json!({
                 "url": offers,
