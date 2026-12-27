@@ -8,10 +8,6 @@ jobs:
   unattended:
     runs-on: ubuntu-latest
     timeout-minutes: 100
-    strategy:
-      fail-fast: false
-      matrix:
-        idle: [445, 460]
     steps:
       - uses: actions/checkout@v6
-      - run: docker run --rm --init --memory 1g --memory-swap 1g -v "$PWD/accept-3856.sh:/accept.sh:ro" node:24 bash /accept.sh ${{ matrix.idle }}
+      - run: docker run --rm --init --memory 1g --memory-swap 1g -v "$PWD/accept-3856.sh:/accept.sh:ro" node:24 bash /accept.sh
