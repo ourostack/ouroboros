@@ -1,0 +1,449 @@
+use super::*;
+use ouro_core::{ToolCall, ToolContext, ToolExecutor};
+use ouro_daemon::MemoryTools;
+use serde_json::Value;
+
+const IDEA: &str = "Been thinking we could do click and collect. What would that look like?";
+const STEPS: [&str; 4] = ["catalogue", "basket", "collection", "delivery"];
+
+struct Chat {
+    _dir: tempfile::TempDir,
+    daemon: Daemon,
+    tools: MemoryTools,
+    clock: Arc<ManualClock>,
+}
+
+impl Chat {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        write(
+            &root,
+            "friends/friend-nora.json",
+            &json!({
+                "id":"friend-nora", "name":"Nora", "kind":"human", "trustLevel":"acquaintance",
+                "externalIds":[{"provider":"imessage","externalId":"+15550100300"}]
+            })
+            .to_string(),
+        );
+        let clock = Arc::new(ManualClock::new(T1430));
+        let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+        let tools = MemoryTools::new(
+            root,
+            Arc::new(daemon.arc_store().unwrap()),
+            clock.clone(),
+            Arc::new(ouro_core::redact::SecretRedactor::new()),
+        );
+        Self {
+            _dir: dir,
+            daemon,
+            tools,
+            clock,
+        }
+    }
+
+    fn nora(&self, key: &str, text: &str) {
+        self.clock.advance(MIN);
+        inbound(&self.daemon, key, "shop", "+15550100300", None, text);
+    }
+
+    fn track(&self, input: Value) -> Result<Value, String> {
+        let out = self.tools.execute(
+            &ToolCall {
+                id: "call".into(),
+                name: "track_promise".into(),
+                input,
+            },
+            &ToolContext {
+                bundle_id: "agent".into(),
+                session_id: "imessage:shop".into(),
+                trust: Trust::Own,
+                approved: false,
+                subagent_depth: 0,
+                action_key: None,
+            },
+        );
+        if out.is_error {
+            Err(out.content)
+        } else {
+            Ok(serde_json::from_str(&out.content).unwrap())
+        }
+    }
+
+    fn idea(&self) -> Value {
+        self.nora("idea", IDEA);
+        self.track(
+            json!({"action":"open", "friend":"Nora", "words":IDEA, "steps":STEPS,
+            "why":"shorter queues", "owners":["Nora"], "due":"2026-12-20"}),
+        )
+        .unwrap()["id"]
+            .clone()
+    }
+
+    fn next_turn(&self) -> String {
+        let model = Recording(Mutex::new(Vec::new()));
+        habit_turn(&self.daemon, &model)
+    }
+}
+
+#[test]
+fn an_idea_being_talked_through_says_so_to_the_next_strand() {
+    let c = Chat::new();
+    let id = c.idea();
+    delivered(&c.daemon, "result", "elsewhere", "The catalogue is ready");
+    let board = c.next_turn();
+    assert!(
+        board.contains("still talking: nothing's been started") && board.contains("shorter queues"),
+        "{board}"
+    );
+    assert!(
+        !board.contains("left: catalogue") && !board.contains("coming due: promise"),
+        "{board}"
+    );
+    assert!(
+        c.track(json!({"action":"step","id":id,"step":"catalogue","note":"result arrived"}))
+            .is_err()
+    );
+    assert!(
+        c.track(json!({"action":"close","id":id,"outcome":"kept"}))
+            .is_err()
+    );
+    let saved = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(saved["state"], "talking");
+    assert_eq!(saved["record"]["status"], "asked");
+}
+
+#[test]
+fn do_it_is_a_go() {
+    let c = Chat::new();
+    let id = c.idea();
+    c.nora("yes", "Do it.");
+    let saved = c
+        .track(
+            json!({"action":"decide","id":id,"state":"go","words":"Do it.",
+        "covers":["catalogue","basket","collection"]}),
+        )
+        .unwrap();
+    assert_eq!(saved["state"], "go");
+    let board = c.next_turn();
+    for part in [
+        "friend-nora",
+        "Do it.",
+        "imessage:imessage:bb:msg:yes",
+        "imessage:shop",
+        "2026-12-20T14:32:00Z",
+        "covers: catalogue; basket; collection",
+    ] {
+        assert!(board.contains(part), "missing {part}: {board}");
+    }
+    assert!(!board.contains("collection; delivery"), "{board}");
+    let detail = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(detail["covers"], json!(&STEPS[..3]));
+    assert_eq!(detail["record"]["words"], IDEA);
+    let hits = c.tools.execute(
+        &ToolCall {
+            id: "search".into(),
+            name: "recall_memory".into(),
+            input: json!({"kinds":["obligations"]}),
+        },
+        &ToolContext {
+            bundle_id: "agent".into(),
+            session_id: "other".into(),
+            trust: Trust::Own,
+            approved: false,
+            subagent_depth: 0,
+            action_key: None,
+        },
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&hits.content).unwrap()["hits"][0]["decision"],
+        detail["decision"]
+    );
+}
+
+#[test]
+fn a_yes_covers_only_what_it_names() {
+    let c = Chat::new();
+    c.nora("direct", "Build the basket only.");
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"Build the basket only.",
+        "state":"go","owners":["Nora"],"steps":STEPS,"covers":["basket"]}),
+        )
+        .unwrap();
+    assert_eq!(opened["state"], "go");
+    let id = &opened["id"];
+    let step = |name| c.track(json!({"action":"step","id":id,"step":name,"note":"built"}));
+    assert!(step("delivery").is_err());
+    assert_eq!(step("basket").unwrap()["status"], "asked");
+    assert!(
+        c.track(json!({"action":"close","outcome":"kept","id":id}))
+            .is_err()
+    );
+    for covers in [json!([]), json!(["other"]), json!(["delivery"])] {
+        assert!(c.track(json!({"action":"decide","id":id,"state":"go","words":"Build the basket only.","covers":covers})).is_err());
+    }
+}
+
+#[test]
+fn a_rocket_with_nothing_agreed_is_not_a_go() {
+    let c = Chat::new();
+    c.nora("rocket", "🚀");
+    let saved = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"🚀","owners":["Nora"],
+        "state":"go","steps":["launch"],"covers":["launch"]}),
+        )
+        .unwrap();
+    assert_eq!(saved["state"], "talking");
+    let id = &saved["id"];
+    assert!(c.track(json!({"action":"decide","id":id,"state":"go","message":"imessage:imessage:bb:msg:rocket","covers":["launch"]})).is_err());
+}
+
+#[test]
+fn later_waits_and_says_so() {
+    let c = Chat::new();
+    let id = c.idea();
+    for (key, words, state) in [
+        ("yes", "Do it", "go"),
+        ("wait", "Later", "later"),
+        ("end", "Stop", "stopped"),
+    ] {
+        c.nora(key, words);
+        let mut decision = json!({"action":"decide","state":state,"id":id,"words":words});
+        if state == "go" {
+            decision["covers"] = json!(STEPS);
+        }
+        let changed = c.track(decision).unwrap();
+        assert_eq!(changed["state"], state);
+        if state != "go" {
+            let board = c.next_turn();
+            assert!(
+                board.contains(state) && !board.contains("left: catalogue"),
+                "{board}"
+            );
+            assert!(
+                c.track(
+                    json!({"action":"decide","id":id,"state":"go","words":"Do it",
+                "message":"imessage:imessage:bb:msg:yes","covers":STEPS,"standing":true})
+                )
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_yes_from_somebody_whose_thing_it_isnt_is_not_a_go() {
+    let c = Chat::new();
+    let id = c.idea();
+    inbound(&c.daemon, "pat", OWNER_CHAT, OWNER, None, "Go ahead");
+    for owners in [Value::Null, json!(["Pat"])] {
+        let err = c.track(json!({"action":"decide","id":id,"state":"go","who":"Pat",
+            "words":"Go ahead","message":"imessage:imessage:bb:msg:pat","owners":owners,"covers":STEPS})).unwrap_err();
+        assert!(err.contains("owner"), "{err}");
+    }
+    assert_eq!(
+        c.tools.promise(id.as_str().unwrap()).unwrap().unwrap()["state"],
+        "talking"
+    );
+}
+
+#[test]
+fn a_standing_yes_from_a_co_owner_keeps_its_own_source_and_the_original_return_chat() {
+    let c = Chat::new();
+    inbound(
+        &c.daemon,
+        "standing",
+        "sam",
+        SAM,
+        None,
+        "You can always edit our catalogue.",
+    );
+    c.nora("shop", IDEA);
+    let opened = c
+        .track(json!({"action":"open","friend":"Nora","words":IDEA,
+        "owners":["Nora","Sam"],"reversible":true,"steps":STEPS}))
+        .unwrap();
+    let id = &opened["id"];
+    let saved = c
+        .track(json!({"action":"decide","id":id,"state":"go","who":"Sam",
+        "standing":true,"words":"You can always edit our catalogue.",
+        "message":"imessage:imessage:bb:msg:standing","covers":["catalogue"]}))
+        .unwrap();
+    assert_eq!(saved["covers"], json!(["catalogue"]));
+    let board = c.next_turn();
+    assert!(
+        board.contains("imessage:sam")
+            && board.contains("imessage:shop")
+            && board.contains("standing"),
+        "{board}"
+    );
+    let mut req = TurnRequest::new("imessage:shop", "hi");
+    req.friend_id = Some("friend-nora".into());
+    req.trust = Trust::Acquaintance;
+    let model = Recording(Mutex::new(Vec::new()));
+    c.daemon.run_turn(&req, &model).unwrap();
+    let private = turn_context(&model.0.lock().unwrap()[0]);
+    assert!(
+        !private.contains("always edit") && !private.contains("imessage:sam"),
+        "{private}"
+    );
+}
+
+#[test]
+fn a_reference_or_part_of_a_message_is_only_my_reading() {
+    let c = Chat::new();
+    c.nora("no", "Don't build it.");
+    for words in ["build it", "uild it", "Do it", "!!"] {
+        let opened = c.track(json!({"action":"open","friend":"Nora","state":"go","owners":["Nora"],
+            "message":"imessage:imessage:bb:msg:no","words":words,"steps":["build"],"covers":["build"]})).unwrap();
+        assert_eq!(opened["state"], "talking");
+        let detail = c
+            .tools
+            .promise(opened["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(detail["record"]["words"].is_null());
+        assert!(detail["decision"].as_str().unwrap().contains("my reading"));
+    }
+    let board = c.next_turn();
+    assert!(!board.contains("Nora asked: \"build it\""), "{board}");
+}
+
+#[test]
+fn a_named_message_must_be_the_owners_own_and_unambiguous() {
+    let c = Chat::new();
+    c.nora("old", "Do it.");
+    c.nora("new", "Wait.");
+    inbound(&c.daemon, "other", "sam", SAM, None, "Do it.");
+    for message in [Value::Null, json!("imessage:imessage:bb:msg:other")] {
+        let saved = c
+            .track(json!({"action":"open","friend":"Nora","words":"Do it.",
+            "state":"go","owners":["Nora"],"message":message,"steps":["order"],"covers":["order"]}))
+            .unwrap();
+        assert_eq!(saved["state"], "talking");
+    }
+    let arc = c.daemon.arc_store().unwrap();
+    for (key, chat) in [("a", "shop"), ("b", "other")] {
+        arc.record_inbound(&InboundEvent { transport:"imessage", idempotency_key:key,
+            payload:&json!({"params":{"conversation_id":chat,"transport":"imessage",
+                "sender_external_id":"+15550100300","content_blocks":[{"kind":"text","text":"Do it."}],
+                "transport_meta":{"message_id":"42"}}})}, c.clock.now_ms()).unwrap();
+    }
+    let ambiguous = c
+        .track(json!({"action":"open","friend":"Nora","words":"Do it.",
+        "state":"go","owners":["Nora"],"message":"42","steps":["order"],"covers":["order"]}))
+        .unwrap_err();
+    assert!(ambiguous.contains("several messages"), "{ambiguous}");
+}
+
+#[test]
+fn questions_wait_for_answers_and_lookup_does_not_send_or_grant_anything() {
+    let c = Chat::new();
+    let arc = c.daemon.arc_store().unwrap();
+    arc.put_record(
+        ouro_arc::KIND_OBLIGATIONS,
+        "try",
+        &json!({
+            "content":"The catalogue import failed on empty rows", "status":"not_kept"
+        }),
+    )
+    .unwrap();
+    c.nora("start", "Import the catalogue.");
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"Import the catalogue.",
+        "owners":["Nora"],"steps":["import"],"state":"go","covers":["import"],
+        "needs":[{"question":"Which file?","of":"Nora","by":"Friday","if_no_answer":"wait"}]}),
+        )
+        .unwrap();
+    let id = &opened["id"];
+    let step = || {
+        c.track(
+            json!({"action":"step","id":id,"step":"import","note":"imported","told":"not needed"}),
+        )
+    };
+    let before = arc.timeline(&ouro_arc::Span::default()).unwrap();
+    let reply = c
+        .track(json!({"action":"ask","id":id,"query":"catalogue"}))
+        .unwrap();
+    assert_eq!(reply["needs"][0]["question"], "Which file?");
+    assert!(
+        reply["related"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == "try"),
+        "{reply}"
+    );
+    assert_eq!(arc.timeline(&ouro_arc::Span::default()).unwrap(), before);
+    assert!(step().is_err());
+    c.track(json!({"action":"decide","id":id,"needs":[]}))
+        .unwrap();
+    assert_eq!(step().unwrap()["status"], "kept");
+}
+
+#[test]
+fn shared_irreversible_work_needs_each_owners_words_for_the_same_step() {
+    let c = Chat::new();
+    c.nora("order", "Buy both.");
+    let opened = c
+        .track(json!({"action":"open","friend":"Nora","words":"Buy both.",
+        "owners":["Sam","Nora"],"state":"go","steps":["bread","milk"],"covers":["bread","milk"]}))
+        .unwrap();
+    assert_eq!(opened["state"], "talking");
+    c.clock.advance(MIN);
+    inbound(&c.daemon, "sam", "shop", SAM, None, "Just bread.");
+    let changed = c
+        .track(json!({"action":"decide","id":opened["id"],"who":"Sam",
+        "state":"go","words":"Just bread.","covers":["bread"]}))
+        .unwrap();
+    assert_eq!(changed["covers"], json!(["bread"]));
+}
+
+#[test]
+fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
+    let c = Chat::new();
+    let arc = c.daemon.arc_store().unwrap();
+    let id = c.idea();
+    let task = json!({"id":"result","title":"result","prompt":"report","schedule":"once",
+        "enabled":true,"one_shot":true,"status":"active","target_sense":"imessage",
+        "target_conversation_id":"shop","next_run_ms":T1430 + 2*MIN});
+    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "result", &task)
+        .unwrap();
+    c.track(json!({"action":"link","id":id,"kept_by":"result"}))
+        .unwrap();
+    let done = |chat: &str| {
+        let old = arc
+            .get_record(ouro_arc::KIND_SCHEDULED_TASKS, "result")
+            .unwrap()
+            .unwrap();
+        let mut task = old.body;
+        c.clock.advance(MIN);
+        task["status"] = json!("completed");
+        task["target_conversation_id"] = json!(chat);
+        task["last_run_ms"] = json!(c.clock.now_ms());
+        arc.cas_update(
+            ouro_arc::KIND_SCHEDULED_TASKS,
+            "result",
+            old.generation,
+            &task,
+        )
+        .unwrap();
+    };
+    let sweep = || {
+        ouro_daemon::heart::obligations::sweep(&arc, c.daemon.bundle().root(), c.clock.now_ms())
+            .kept
+    };
+    done("shop");
+    assert!(sweep().is_empty());
+    c.nora("go", "Do it.");
+    c.track(json!({"action":"decide","id":id,"state":"go","words":"Do it.","covers":STEPS}))
+        .unwrap();
+    assert!(sweep().is_empty());
+    done("elsewhere");
+    assert!(sweep().is_empty());
+    done("shop");
+    assert_eq!(sweep().len(), 1);
+}

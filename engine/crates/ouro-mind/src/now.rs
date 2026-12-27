@@ -96,6 +96,7 @@ pub struct Asked {
     pub friend_id: String,
     pub who: String,
     pub words: String,
+    pub decision: Option<String>,
     /// How many of its steps are done, and the ones that are not.
     pub done: usize,
     pub left: Vec<String>,
@@ -312,7 +313,14 @@ impl NowBoard {
             .iter()
             .filter(|a| self.may_read_promise(Some(&a.friend_id)))
         {
-            let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
+            let mut line = if a.words.is_empty() {
+                format!("- my reading for {}", clean(&a.who))
+            } else {
+                format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words))
+            };
+            if let Some(decision) = &a.decision {
+                line.push_str(&format!("; {}", clean(decision)));
+            }
             if !a.left.is_empty() {
                 let left: Vec<String> = a.left.iter().map(|s| clean(s)).collect();
                 line.push_str(&format!("; {} done, left: {}", a.done, left.join("; ")));
@@ -321,6 +329,7 @@ impl NowBoard {
                 line.push_str(&format!("; due {due}"));
             }
             match &a.kept_by {
+                Ok(on) if on.is_empty() => {}
                 Ok(on) => line.push_str(&format!("; on {}", clean(on))),
                 Err(why) => line.push_str(&format!("; {}", clean(why))),
             }
@@ -766,6 +775,7 @@ mod tests {
                 friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "book it".into(),
+                decision: None,
                 done: 0,
                 left: Vec::new(),
                 kept_by: Ok("trips/ferry".into()),
@@ -814,6 +824,7 @@ mod tests {
                 friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "book\nit".into(),
+                decision: None,
                 done: 0,
                 left: Vec::new(),
                 kept_by: Ok("trips/boat".into()),
@@ -901,6 +912,7 @@ mod tests {
                 friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "private ask".into(),
+                decision: None,
                 left: vec!["private step".into()],
                 done: 0,
                 due: None,

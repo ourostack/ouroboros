@@ -3,7 +3,7 @@
 pub(crate) mod fix;
 
 use crate::heart::notes::{self, Past};
-use crate::heart::obligations::{ASKED, PROMISE_KINDS, due_ms, unkept};
+use crate::heart::obligations::{ASKED, PROMISE_KINDS, ask, due_ms, unkept};
 use crate::proprioception::now_board::View;
 use crate::proprioception::related::Desk;
 use ouro_arc::{
@@ -237,6 +237,7 @@ fn read_body(
     for kind in PROMISE_KINDS.into_iter().filter(|_| mine) {
         for r in arc.list(kind)? {
             if lifecycle_open(kind, &r.body) == Some(true)
+                && ask::has_work(&r.body)
                 && let Some(at) = due_ms(
                     record_due_ms(&r.body),
                     record_time_ms(&r.body).filter(|_| r.body["status"] != ASKED),

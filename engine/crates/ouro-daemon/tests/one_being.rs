@@ -24,6 +24,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod saved_asks;
+
 /// 2026-12-20T14:30:00Z.
 const T1430: u64 = 1_797_777_000_000;
 const MIN: u64 = 60_000;
@@ -898,23 +900,14 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
             Ok(serde_json::from_str::<serde_json::Value>(&out.content).unwrap())
         }
     };
-    let words = "book the boat, then tell Sam";
+    let words = "Book the boat, then tell Sam. Don't call her!";
     let open = |friend: &str, words: &str| {
         track(json!({"action": "open", "friend": friend, "words": words,
+                     "message": "imessage:imessage:bb:msg:E1", "state": "go", "owners": ["Pat"],
+                     "covers": ["book the boat", "tell Sam"],
                      "steps": ["book the boat", " ", "tell Sam"]}))
     };
-    // Only their own words count: not a paraphrase, part of a word, someone else's message,
-    // nothing at all, or an agent's.
-    for (friend, words, why) in [
-        ("Pat", "book a boat", "no message from Pat says"),
-        ("Pat", "ook the boat", "no message from Pat says"),
-        ("Sam", words, "no message from Sam says"),
-        ("Pat", "!!", "no message from Pat says"),
-        ("Bot", words, "Bot is an agent"),
-    ] {
-        let refused = open(friend, words).unwrap_err();
-        assert!(refused.contains(why), "{refused}");
-    }
+    assert!(open("Bot", words).unwrap_err().contains("Bot is an agent"));
     for (input, why) in [
         (json!({"promise": "p", "steps": ["a"]}), "go with `words`"),
         (json!({"words": words, "steps": "a"}), "a list of strings"),
@@ -937,16 +930,17 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         d.run_turn(&req, &model).unwrap();
         turn_context(&model.0.lock().unwrap().pop().unwrap())
     };
-    let line = "- Pat asked: \"book the boat, then tell Sam\"";
+    let line = format!("- Pat asked: \"{words}\"");
     // Weeks on it is still there, with no date and no lapse, and only where Family reads.
     clock.advance(40 * 86_400_000);
     ouro_daemon::heart::obligations::sweep(&arc, &root, clock.now_ms());
     let seen = board(OWNER_CHAT, "friend-owner");
-    let whole =
-        format!("{line}; 0 done, left: book the boat; tell Sam; nothing is set to keep it [");
-    assert!(seen.contains(&whole), "{seen}");
-    assert_eq!(seen.matches("tell Sam").count(), 2, "{seen}");
-    assert!(!board("chat-sam", "friend-sam").contains(line));
+    assert!(
+        seen.contains(&line) && seen.contains("0 done, left: book the boat; tell Sam"),
+        "{seen}"
+    );
+    assert!(seen.contains("nothing is set to keep it"), "{seen}");
+    assert!(!board("chat-sam", "friend-sam").contains(&line));
 
     let step = |id: &serde_json::Value, step: &str| {
         track(json!({"action": "step", "id": id, "step": step, "note": "done it"}))
@@ -959,9 +953,8 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
     assert_eq!(step(&id, "book the boat").unwrap()["left"], 1);
     let seen = board(OWNER_CHAT, "friend-owner");
     assert!(
-        seen.contains(&format!(
-            "{line}; 1 done, left: tell Sam; nothing is set to keep it ["
-        )),
+        seen.contains(&line)
+            && seen.contains("1 done, left: tell Sam; nothing is set to keep it ["),
         "{seen}"
     );
     let last = step(&id, "tell Sam").unwrap();
@@ -969,7 +962,7 @@ fn what_a_person_asked_for_stays_on_every_turn_until_each_step_is_done() {
         (&last["left"], &last["status"]),
         (&json!(0), &json!("kept"))
     );
-    assert!(!board(OWNER_CHAT, "friend-owner").contains(line));
+    assert!(!board(OWNER_CHAT, "friend-owner").contains(&line));
     let refused = step(&id, "tell Sam").unwrap_err();
     assert!(refused.contains("has no steps"), "{refused}");
 }
@@ -1029,6 +1022,8 @@ fn a_promise_closed_without_the_message_that_told_them_shows_as_not_told() {
     let open = || {
         track(
             json!({"action": "open", "friend": "Pat", "words": "look into gateways too",
+                     "message": "imessage:imessage:bb:msg:E1", "state": "go", "owners": ["Pat"],
+                     "covers": ["research gateways"],
                      "steps": ["research gateways"]}),
         )["id"]
             .clone()
