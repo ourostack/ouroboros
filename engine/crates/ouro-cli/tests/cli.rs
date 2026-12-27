@@ -1358,6 +1358,87 @@ fn version_flag_reports_version_in_text_and_json_without_bundle() {
     assert!(error["fix"].as_str().unwrap().contains("update --version"));
 }
 
+fn assert_socket_after_up(up: &Value, status: &Value) {
+    let data = &status["data"];
+    let source = if data["daemon_addr"].is_string() {
+        "daemon"
+    } else if data["daemon_silent"].is_object() {
+        "local fallback (daemon not answering)"
+    } else {
+        "local"
+    };
+    let expected = up["data"]["sense_socket"].as_str();
+    let actual = data["sense_socket"].as_str();
+    let same_socket = expected.is_some() && actual == expected;
+    assert!(
+        data["daemon_running"] == true && same_socket,
+        "status after up: {}",
+        json!({
+            "source": source,
+            "daemon_running": data["daemon_running"].as_bool(),
+            "ready": data["ready"].as_bool(),
+            "up_has_socket": expected.is_some(),
+            "status_has_socket": actual.is_some(),
+            "same_socket": same_socket,
+        })
+    );
+}
+
+#[test]
+fn status_keeps_the_socket_from_up_when_the_running_daemon_stops_answering() {
+    for hang_up_on in ["/v1/health", "/v1/status"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path(), "synthetic");
+        let b = root.to_str().unwrap();
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let socket = root.join("custom.sock");
+        write(
+            &root,
+            "state/daemon.json",
+            &json!({
+                "pid": std::process::id(), "addr": server.server_addr().to_string(),
+                "agent": "synthetic", "token": "test", "started_at_ms": 1,
+                "sense_socket": socket,
+            })
+            .to_string(),
+        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let next = |path: &str| {
+                    let request = server
+                        .recv_timeout(ouro_daemon::ControlClient::DEFAULT_READ_TIMEOUT)
+                        .unwrap()
+                        .expect("control request");
+                    assert_eq!(request.url(), path);
+                    request
+                };
+                let answer = |path| {
+                    next(path)
+                        .respond(tiny_http::Response::from_string(r#"{"ok":true}"#))
+                        .unwrap();
+                };
+                answer("/v1/health");
+                answer("/v1/usage");
+                if hang_up_on == "/v1/status" {
+                    answer("/v1/health");
+                }
+                // Drop the reply, not the listener: the daemon still runs.
+                drop(next(hang_up_on).into_writer());
+            });
+            let up = json_of(&call(&["up", "--synthetic", "--bundle", b, "--json"]));
+            assert_eq!(up["data"]["already_running"], true);
+            assert!(up["data"]["sense_socket"] == json!(socket));
+            let status = json_of(&call(&["status", "--bundle", b, "--json"]));
+            assert_socket_after_up(&up, &status);
+            let data = &status["data"];
+            assert_eq!(data["status"], "not_answering");
+            assert_eq!(data["ready"], false);
+            assert_eq!(data["daemon_silent"]["pid"], std::process::id());
+            assert!(data.get("daemon_addr").is_none());
+        });
+    }
+}
+
 #[test]
 fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
     let dir = tempfile::tempdir().unwrap();
@@ -1377,11 +1458,7 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(
-        up_out.status.success(),
-        "up failed: {}",
-        String::from_utf8_lossy(&up_out.stderr)
-    );
+    assert!(up_out.status.success(), "up failed: {}", up_out.status);
     let up_v: Value = serde_json::from_slice(&up_out.stdout).unwrap();
     assert_eq!(up_v["data"]["already_running"], false);
     #[cfg(any(unix, windows))]
@@ -1389,10 +1466,7 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
         let sock = up_v["data"]["sense_socket"]
             .as_str()
             .expect("sense_socket reported");
-        assert!(
-            std::fs::symlink_metadata(sock).is_ok(),
-            "sense socket exists at {sock}"
-        );
+        assert!(std::fs::symlink_metadata(sock).is_ok(), "up socket missing");
     }
 
     let st_out = Command::new(exe)
@@ -1400,11 +1474,16 @@ fn up_binds_sense_socket_and_mcp_serve_proxies_to_live_daemon() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    assert!(st_out.status.success());
+    assert!(
+        st_out.status.success(),
+        "status after up failed: {}",
+        st_out.status
+    );
     let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
-    assert_eq!(st_v["data"]["daemon_running"], true);
     #[cfg(any(unix, windows))]
-    assert!(st_v["data"]["sense_socket"].is_string());
+    assert_socket_after_up(&up_v, &st_v);
+    #[cfg(not(any(unix, windows)))]
+    assert_eq!(st_v["data"]["daemon_running"], true);
 
     // Launch mcp-serve WITHOUT --synthetic against the live daemon.
     let replies = serve_with_env(
