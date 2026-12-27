@@ -1,0 +1,1 @@
+On v1, a refused tool call no longer costs you an independent search or status check in the same step. The agent gets each result or refusal in order. Calls that may depend on the refused work stay on hold, and an action that needs approval still has to be requested alone.

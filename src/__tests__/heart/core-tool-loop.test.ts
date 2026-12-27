@@ -328,28 +328,42 @@ describe("relationship-scoped canonical option boundaries", () => {
     expect(execTool).not.toHaveBeenCalled()
   })
 
-  it("A001a coverage rejects every companion when one currently authorized batch member is revoked", async () => {
+  it("returns the search and status in order when the shell call between them is refused", async () => {
     const { resolveToolDefinition } = await import("../../repertoire/tools")
     const toolContext = context()
-    const names = ["house_status", "house_chore"]
+    const calls = [
+      { name: "web_search", args: { query: "fictional show" } },
+      { name: "shell", args: { command: "synthetic-request" } },
+      { name: "house_status", args: {} },
+    ]
     toolContext.relationshipAuthorization.profileId = "sample-owner"
-    toolContext.relationshipAuthorization.advertisedToolNames.push("house_chore")
-    const authorizeTool = vi.fn(async (name: string) => name === "house_status"
+    toolContext.relationshipAuthorization.advertisedToolNames.push("shell", "web_search")
+    const authorizeTool = vi.fn(async (name: string) => name === "shell"
       ? { allowed: false as const, reason: "relationship revoked" }
       : { allowed: true as const, receiptId: "remaining-authority" })
-    const custom = vi.fn(async () => "must not run")
-    mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, names.map((name, index) => ({
-      index, id: `blocked-batch-${index}`, function: { name, arguments: "{}" },
+    const custom = vi.fn(async (name: string) => `fixture result: ${name}`)
+    mockCreate.mockReturnValueOnce(makeStream([makeChunk("unverified draft", calls.map(({ name, args }, index) => ({
+      index, id: `call-${name}`, function: { name, arguments: JSON.stringify(args) },
     })))]))
-    mockCreate.mockReturnValueOnce(call("settle", { answer: "blocked", intent: "blocked" }))
-    const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "read both statuses" }]
+    mockCreate.mockReturnValueOnce(call("settle", { answer: "Here are the two results." }))
+    const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "Look up the show and check the house." }]
+    const callbacks = makeCallbacks({ onToolDispatch: vi.fn() })
     const { runAgent } = await import("../../heart/core")
-    expect((await runAgent(messages, makeCallbacks(), "telegram", undefined, {
-      tools: names.map((name) => resolveToolDefinition(name)!.tool), execTool: custom,
+    await runAgent(messages, callbacks, "telegram", undefined, {
+      tools: calls.map(({ name }) => resolveToolDefinition(name)!.tool), execTool: custom,
       toolContext: { ...toolContext, relationshipAuthorization: { ...toolContext.relationshipAuthorization, authorizeTool } },
-    })).outcome).toBe("blocked")
-    expect(custom).not.toHaveBeenCalled()
-    expectRefusalKept(messages, "blocked-batch-1", "another call in this batch failed current authorization")
+    })
+    const receipts = [
+      { role: "tool", tool_call_id: "call-web_search", content: "fixture result: web_search" },
+      { role: "tool", tool_call_id: "call-shell", content: expect.stringContaining("relationship revoked") },
+      { role: "tool", tool_call_id: "call-house_status", content: "fixture result: house_status" },
+    ]
+    expect(mockCreate.mock.calls[1][0].messages.slice(-3)).toEqual(receipts)
+    expect(messages.filter((message) => message.role === "tool").slice(0, 3)).toEqual(receipts)
+    expect(custom.mock.calls.map(([name]) => name)).toEqual(["web_search", "house_status"])
+    expect(callbacks.onToolDispatch).not.toHaveBeenCalledWith("shell")
+    expect(callbacks.onTextChunk).not.toHaveBeenCalledWith("unverified draft")
+    expect(JSON.stringify(messages)).not.toContain("unverified draft")
   })
 
   it.each([
@@ -2123,7 +2137,7 @@ describe("runAgent tool loop guard", () => {
     expect(result).toMatchObject({ outcome: "observed" })
   })
 
-  it("rejects an entire malformed tool batch before any handler without an approval coordinator", async () => {
+  it("does not assume an unclassified tool is independent of a malformed call", async () => {
     mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
       { index: 0, id: "call_valid_probe", function: { name: "probe", arguments: JSON.stringify({ value: "safe" }) } },
       { index: 1, id: "call_invalid_probe", function: { name: "probe", arguments: "{" } },
@@ -2160,12 +2174,11 @@ describe("runAgent tool loop guard", () => {
 
     expect(result.outcome).toBe("settled")
     expect(execTool).not.toHaveBeenCalled()
-    // Only the settle after the rejection was shown as started, and nothing reached a handler.
     expect(callbacks.onToolDispatch).not.toHaveBeenCalled()
-    expectRefusalKept(messages, "call_valid_probe", "another call in this batch had invalid arguments")
+    expectRefusalKept(messages, "call_valid_probe", "may depend on it")
     expect(boundaryReceipts).toEqual([
       expect.objectContaining({ name: "probe", reason: "invalid_arguments", invoked: false }),
-      expect.objectContaining({ name: "probe", reason: "invalid_arguments", invoked: false }),
+      expect.objectContaining({ name: "probe", reason: "dependency_rejected", invoked: false }),
     ])
   })
 
@@ -2985,14 +2998,14 @@ describe("runAgent tool loop guard", () => {
       expectRefusalKept(messages, "call_schema_drift", expectedFragment)
     })
 
-    it("rejects every valid companion when one call in the batch has invalid arguments", async () => {
+    it("returns the independent read after a malformed shell call without proposing approval", async () => {
       mockCreate.mockReset()
       mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [
         { index: 0, id: "call_invalid", function: { name: "shell", arguments: "{}" } },
         { index: 1, id: "call_valid", function: { name: "read_file", arguments: JSON.stringify({ path: "/tmp/status" }) } },
       ])]))
-      mockCreate.mockReturnValueOnce(settled("batch rejected"))
-      const execTool = vi.fn()
+      mockCreate.mockReturnValueOnce(settled("status received"))
+      const execTool = vi.fn(async () => "synthetic status")
       const propose = vi.fn()
       const messages: any[] = [{ role: "user", content: "restart and inspect" }]
       const { runAgent } = await import("../../heart/core")
@@ -3003,9 +3016,10 @@ describe("runAgent tool loop guard", () => {
         approvalCoordinator: { propose },
       } as any)
 
-      expect(execTool).not.toHaveBeenCalled()
+      expect(execTool).toHaveBeenCalledExactlyOnceWith("read_file", { path: "/tmp/status" }, expect.anything())
       expect(propose).not.toHaveBeenCalled()
-      expectRefusalKept(messages, "call_valid", "another call in this batch had invalid arguments")
+      expectRefusalKept(messages, "call_invalid", "invalid tool arguments")
+      expect(messages).toContainEqual({ role: "tool", tool_call_id: "call_valid", content: "synthetic status" })
     })
 
     it("keeps genuinely non-protected low-risk shell calls unchanged", async () => {
@@ -3307,7 +3321,7 @@ describe("runAgent tool loop guard", () => {
       ["unadvertised", [call("probe", "safe"), call("not_advertised", "invalid")]],
       ["sole-call", [call("probe", "safe"), call("observe", "invalid", {})]],
       ["required-dispatch", [call("probe", "safe"), call("probe", "invalid", { value: "blocked" })]],
-    ] as const)("rejects the entire %s batch before any sibling or handler runs", async (kind, batch) => {
+    ] as const)("does not run the unclassified probe in a %s batch", async (kind, batch) => {
       const messages: ChatCompletionMessageParam[] = [{ role: "user", content: "test batch" }]
       const { runtime, callerViews, views } = runtimeFor([response("rejected prose", [...batch]), response("", [call("observe", "accepted", {})])], messages)
       const execTool = vi.fn(async () => "receipt")
@@ -3329,7 +3343,7 @@ describe("runAgent tool loop guard", () => {
       expect(callerViews[1]).toHaveLength(kept ? 4 : 1)
       expect(JSON.stringify([messages, capture.mock.calls])).not.toContain("rejected prose")
       if (kept) {
-        expectRefusalKept(messages, "safe", kind === "malformed" ? "another call in this batch had invalid arguments" : "was not advertised")
+        expectRefusalKept(messages, "safe", "may depend on it")
         expectRefusalKept(messages, "invalid", kind === "malformed" ? "malformed JSON" : "was not advertised")
       } else {
         expect(JSON.stringify(views[1])).toContain("rejected prose")
