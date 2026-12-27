@@ -363,6 +363,10 @@ impl Host {
                 self.inner.config.build, newest.inbound_key
             );
             let mut payload = newest.payload.clone();
+            if let Some(fields) = payload.as_object_mut() {
+                fields.remove("peer_sends");
+                fields.remove("peer_files");
+            }
             payload["key"] = json!(key);
             payload["came_from"] = json!(newest.machine);
             let recorded = store.record_inbound(
