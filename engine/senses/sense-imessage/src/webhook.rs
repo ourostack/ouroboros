@@ -229,7 +229,8 @@ impl Webhook {
             return Reply::text(200, "duplicate");
         }
         let mut late = Vec::new();
-        let mut carried = Vec::new();
+        // The files this message brings, or tells of as lost.
+        let mut settled = Vec::new();
         if !pending_attachments.is_empty() {
             let mut staged = Vec::new();
             let mut errors = Vec::new();
@@ -237,13 +238,15 @@ impl Webhook {
                 match self.stage(desc, slot.clone()) {
                     Ok(file) => {
                         staged.push(file);
-                        carried.push(desc.guid.as_str());
+                        settled.push(desc.guid.as_str());
                     }
                     Err(e) => {
                         let follows = e.code == code::RETRYABLE;
                         errors.push(lost(desc, &e.message, follows));
                         if follows {
                             late.push((desc.clone(), slot));
+                        } else {
+                            settled.push(desc.guid.as_str());
                         }
                     }
                 }
@@ -282,7 +285,7 @@ impl Webhook {
                 .iter()
                 .map(|d| d.guid.as_str())
                 .collect();
-            booked.settle(ack, &guids, &carried);
+            booked.settle(ack, &guids, &settled);
         }
         match outcome {
             Ok(ack) => {

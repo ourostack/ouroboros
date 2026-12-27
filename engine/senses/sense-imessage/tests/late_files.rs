@@ -192,10 +192,7 @@ fn a_photo_is_not_given_up_while_this_mac_or_bluebubbles_was_off() {
 
     // Back a day later, before BlueBubbles is.
     let day = now_ms() + 24 * 60 * MINUTE_MS;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let closed = "127.0.0.1:1".parse().unwrap();
     let early = sense(closed, &host, dir.path());
     for minute in 0..20 {
         assert!(early.webhook.fetch_late(day + minute * MINUTE_MS));

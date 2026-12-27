@@ -56,8 +56,9 @@ pub(crate) struct Booked<'a> {
 }
 
 impl Booked<'_> {
-    /// Settles the message's files, `guids`, by the host's answer. `carried` went with it.
-    pub(crate) fn settle(mut self, ack: &InboundAck, guids: &[&str], carried: &[&str]) {
+    /// Settles the message's files, `guids`, by the host's answer. It brought `settled`, or told of
+    /// them as lost.
+    pub(crate) fn settle(mut self, ack: &InboundAck, guids: &[&str], settled: &[&str]) {
         if self.wanted.is_empty() {
             return;
         }
@@ -71,7 +72,7 @@ impl Booked<'_> {
                 // The first time, the message came whole or booked its files itself.
                 !added.contains(&f.params.idempotency_key)
             } else {
-                !carried.contains(&guid)
+                !settled.contains(&guid)
             }
         });
         for f in self.wanted.iter_mut() {
