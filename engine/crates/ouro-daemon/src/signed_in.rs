@@ -57,9 +57,12 @@ fn hold<P>(
             backend,
             why: detail,
         },
-        _ => DaemonError::CredentialRequired {
-            provider: provider(),
-        },
+        _ => {
+            standing.missing();
+            DaemonError::CredentialRequired {
+                provider: provider(),
+            }
+        }
     })?;
     let of = if name == SECOND_COPILOT {
         "github-copilot"

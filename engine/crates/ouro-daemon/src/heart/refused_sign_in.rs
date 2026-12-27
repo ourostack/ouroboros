@@ -4,13 +4,17 @@
 //! and none of the turn's work is lost. Three things end it: the lane gets another credential or
 //! another model, the model answers after all, or the turn or daemon is stopped.
 
-use crate::credentials::CredentialManager;
+use crate::credentials::{
+    CredentialError, CredentialLookup, CredentialManager, SECOND_COPILOT, is_copilot,
+};
 use crate::heart::copies::Copies;
-use crate::providers::{LOOK_AGAIN, LiveLanes};
+use crate::providers::{LOOK_AGAIN, LaneExecutorRegistry, LiveLanes, parse_lane_fallbacks};
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, Clock, ModelError, ModelExecutor, ModelRequest, ModelStream, NotYet};
 use ouro_mind::LaneName;
+use ouro_mind::bundle::BundleWatcher;
+use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -29,10 +33,41 @@ const STOP_CHECK: Duration = Duration::from_millis(50);
 #[derive(Clone)]
 pub(crate) struct SignIns {
     pub(crate) lanes: Arc<Mutex<Arc<LiveLanes>>>,
+    pub(crate) registry: Arc<Mutex<Option<LaneExecutorRegistry>>>,
+    pub(crate) watcher: Arc<Mutex<BundleWatcher>>,
+    pub(crate) lookup: Option<CredentialLookup>,
+    pub(crate) handed_lanes: Option<Vec<LaneName>>,
     pub(crate) credentials: Arc<CredentialManager>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) sink: Arc<dyn TelemetrySink>,
     pub(crate) stopping: CancelToken,
+}
+
+impl SignIns {
+    fn live(&self) -> Arc<LiveLanes> {
+        Arc::clone(&self.lanes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// A chain reports only one refusal, but any of its refused sign-ins could be repaired.
+    fn refused_on(&self, lane: LaneName, provider: &str) -> BTreeSet<String> {
+        let live = self.live();
+        let mut names = BTreeSet::new();
+        if !self.reads_stored(&live, lane) {
+            return names;
+        }
+        let primary = live.agent.lane(lane).provider.iter().cloned();
+        let others = parse_lane_fallbacks(&live.agent, lane);
+        let refused = |name: &str| name == provider || self.credentials.refused(name);
+        for name in primary.chain(others.into_iter().map(|target| target.provider)) {
+            if refused(&name) || (is_copilot(&name) && refused(SECOND_COPILOT)) {
+                if is_copilot(&name) {
+                    names.insert(SECOND_COPILOT.to_string());
+                }
+                names.insert(name);
+            }
+        }
+        names
+    }
 }
 
 /// The journal entry of a turn that waits.
@@ -93,8 +128,7 @@ where
 
     /// Takes up the lane's model if it isn't the one asked last.
     fn move_on(&self, sign_ins: &SignIns) -> bool {
-        let live = sign_ins.lanes.lock();
-        let live = Arc::clone(&live.unwrap_or_else(PoisonError::into_inner));
+        let live = sign_ins.live();
         let mut moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
         let asked = moved
             .as_ref()
@@ -112,10 +146,100 @@ where
 
     /// Waits until the model is worth asking again. The turn beats all the while, so nothing takes
     /// it for one that hangs.
-    fn wait(&self, sign_ins: &SignIns, cancel: &CancelToken) -> Result<(), ModelError> {
+    fn wait(
+        &self,
+        sign_ins: &SignIns,
+        cancel: &CancelToken,
+        provider: &str,
+        refused_ms: u64,
+    ) -> Result<(), ModelError> {
         let since = Instant::now();
-        while since.elapsed() < ASK_AGAIN && !self.move_on(sign_ins) {
+        while !self.move_on(sign_ins) {
+            let elapsed = sign_ins.clock.now_ms().saturating_sub(refused_ms);
+            if since.elapsed() >= ASK_AGAIN || Duration::from_millis(elapsed) >= ASK_AGAIN {
+                self.refresh(sign_ins, cancel, provider)?;
+                self.move_on(sign_ins);
+                break;
+            }
             self.pause(LOOK_AGAIN, sign_ins, cancel)?;
+        }
+        self.check_stop(sign_ins, cancel)
+    }
+
+    fn refresh(
+        &self,
+        sign_ins: &SignIns,
+        cancel: &CancelToken,
+        provider: &str,
+    ) -> Result<(), ModelError> {
+        let names = sign_ins.refused_on(self.lane, provider);
+        if names.is_empty() {
+            return Ok(());
+        }
+        self.check_stop(sign_ins, cancel)?;
+        // The vault may take seconds. A cancelled turn or an explicit reload need not wait
+        // for it. Only this turn, never the reader, can install the result.
+        let credentials = Arc::clone(&sign_ins.credentials);
+        let stopped = sign_ins.stopping.clone();
+        let cancelled = cancel.clone();
+        let read = std::thread::spawn(move || {
+            names
+                .into_iter()
+                .take_while(|_| !stopped.is_cancelled() && !cancelled.is_cancelled())
+                .map(|name| {
+                    let as_of = credentials.times_forgotten(&name);
+                    // Bound a keychain helper to one existing poll interval.
+                    let found = credentials.read_for_retry(&name, LOOK_AGAIN);
+                    (name, as_of, found)
+                })
+                .collect::<Vec<_>>()
+        });
+        while !read.is_finished() {
+            self.pause(STOP_CHECK, sign_ins, cancel)?;
+            if self.move_on(sign_ins) {
+                return Ok(());
+            }
+        }
+        let readings = read
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let _watcher = sign_ins
+            .watcher
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.check_stop(sign_ins, cancel)?;
+        if self.move_on(sign_ins) {
+            return Ok(());
+        }
+        for (name, as_of, result) in readings {
+            match result {
+                Ok(found) => {
+                    if sign_ins.credentials.take_repair(&name, as_of, found) {
+                        sign_ins.rebuild(&name);
+                    }
+                }
+                Err(CredentialError::Missing { .. }) => {}
+                Err(error) => sign_ins.sink.emit(
+                    TelemetryEvent::new(
+                        "daemon",
+                        "sign_in_unread",
+                        Level::Warn,
+                        sign_ins.clock.now_ms(),
+                    )
+                    .attr("credential", name)
+                    .attr("why", sign_ins.credentials.redact(&error.to_string())),
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    fn check_stop(&self, sign_ins: &SignIns, cancel: &CancelToken) -> Result<(), ModelError> {
+        if sign_ins.stopping.is_cancelled() {
+            return Err(self.leave("the daemon is stopping"));
+        }
+        if cancel.is_cancelled() {
+            return Err(ModelError::Cancelled);
         }
         Ok(())
     }
@@ -129,12 +253,7 @@ where
         cancel.beat();
         let until = Instant::now() + time;
         while Instant::now() < until {
-            if sign_ins.stopping.is_cancelled() {
-                return Err(self.leave("the daemon is stopping"));
-            }
-            if cancel.is_cancelled() {
-                return Err(ModelError::Cancelled);
-            }
+            self.check_stop(sign_ins, cancel)?;
             std::thread::sleep(STOP_CHECK);
         }
         Ok(())
@@ -228,9 +347,9 @@ where
                 }
             };
             let provider = provider.unwrap_or_else(|| {
-                let live = sign_ins.lanes.lock();
-                let live = live.unwrap_or_else(PoisonError::into_inner);
-                live.agent
+                sign_ins
+                    .live()
+                    .agent
                     .lane(self.lane)
                     .provider
                     .clone()
@@ -246,10 +365,13 @@ where
                 }
             }
             let now = sign_ins.clock.now_ms();
-            let unread = NotYet { provider, why };
+            let unread = NotYet {
+                provider: provider.clone(),
+                why,
+            };
             let noted = sign_ins.credentials.wait_for_sign_in(unread, now);
             waiting = Some((noted, cancel.waiting()));
-            self.wait(sign_ins, cancel)?;
+            self.wait(sign_ins, cancel, &provider, now)?;
             // Whoever gave up on the answer and asked again gets the same one.
             if let Some(waiter) = &self.waiter
                 && let Err(e) = waiter.arc.join_resent(&waiter.key, now)

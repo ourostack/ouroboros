@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -257,6 +257,40 @@ pub(crate) fn provider_vault(
         })?)
     };
     (Arc::new(read), Arc::new(save))
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_retry_reads_the_supported_vault_afresh_without_writing_back_a_stale_answer() {
+    let keychain = Arc::new(MemoryKeychain::new());
+    let stored = Arc::new(Mutex::new("old-spare"));
+    let vault = Arc::clone(&stored);
+    let credentials = CredentialManager::new("test", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(move |name| {
+            assert_eq!(name, SECOND_COPILOT);
+            Ok(Some(vault.lock().unwrap().to_string().into()))
+        }));
+    let budget = crate::providers::LOOK_AGAIN;
+    assert!(credentials.provider_has_vault_copy(SECOND_COPILOT).unwrap());
+    *stored.lock().unwrap() = "new-spare";
+    let before = credentials.times_forgotten(SECOND_COPILOT);
+    let found = credentials.read_for_retry(SECOND_COPILOT, budget).unwrap();
+    assert_eq!(found.secret.as_str(), "new-spare");
+    assert!(
+        keychain
+            .get("ouroboros-v2.test", "providers/github-copilot-second")
+            .unwrap()
+            .is_none()
+    );
+    credentials.delete(SECOND_COPILOT).unwrap();
+    assert!(!credentials.take_repair(SECOND_COPILOT, before, found));
+    assert!(credentials.held_providers().is_empty());
+    assert!(matches!(
+        credentials.read_for_retry("anthropic", budget),
+        Err(CredentialError::Missing { .. })
+    ));
 }
 
 #[cfg(test)]
@@ -726,10 +760,9 @@ pub struct CredentialManager {
     redactor: Arc<SecretRedactor>,
     /// The turns waiting to read each provider's credential.
     waits: Mutex<BTreeMap<String, Waiting>>,
-    /// How the provider took each credential, until [`Self::forget`].
+    /// How the provider took each credential, until it is replaced or forgotten.
     standings: Mutex<BTreeMap<String, Arc<Standing>>>,
-    /// How often [`Self::forget`] ran for each provider, so whoever keeps something read before
-    /// then knows it may be out of date.
+    /// The generation of each credential, so a reader knows when its copy is out of date.
     forgotten: Mutex<HashMap<String, u64>>,
 }
 
@@ -748,6 +781,9 @@ pub(crate) struct Standing(Mutex<Taken>);
 
 #[derive(Default)]
 struct Taken {
+    /// An executor remembers that this sign-in was absent, even if another reader later
+    /// fills the memory cache.
+    missing: bool,
     refused: Option<Refusal>,
     /// When a model last answered with it.
     answered_ms: Option<u64>,
@@ -767,6 +803,10 @@ struct Refusal {
 impl Standing {
     fn taken(&self) -> MutexGuard<'_, Taken> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn missing(&self) {
+        self.taken().missing = true;
     }
 
     /// Notes a refusal, and says whether it is news.
@@ -836,14 +876,16 @@ struct ReadOnlyProviderVault {
 impl ReadOnlyProviderVault {
     /// The vault's copy, from a recent read if that was for the same `as_of`: the credential's
     /// [`CredentialManager::times_forgotten`].
-    fn get(&self, name: &str, as_of: u64) -> ProviderVaultRead {
+    fn get(&self, name: &str, as_of: u64, since: Option<Instant>) -> ProviderVaultRead {
         let mut last = self
             .last
             .lock()
             .map_err(|_| "provider vault reader is unavailable")?;
-        // A single doctor probe reads both lanes and checks custody; share the vault response.
+        // Doctor shares one answer across probes. Concurrent retries can share a read that
+        // finished after they began, but never reuse the answer from before the repair.
         if let Some((at, read_for, result)) = last.get(name)
             && *read_for == as_of
+            && since.is_none_or(|start| *at >= start)
             && at.elapsed() < std::time::Duration::from_secs(30)
         {
             return result.clone();
@@ -921,6 +963,12 @@ impl CredentialManager {
     pub(crate) fn standing(&self, name: &str) -> Arc<Standing> {
         let mut standings = self.standings();
         Arc::clone(standings.entry(name.into()).or_default())
+    }
+
+    pub(crate) fn refused(&self, name: &str) -> bool {
+        self.standings()
+            .get(name)
+            .is_some_and(|s| s.taken().refused.is_some())
     }
 
     fn standings(&self) -> MutexGuard<'_, BTreeMap<String, Arc<Standing>>> {
@@ -1089,9 +1137,7 @@ impl CredentialManager {
         Ok(None)
     }
 
-    /// Hides `secret` from what is written out, and remembers it for the next lookup. One read
-    /// `as_of` a [`Self::times_forgotten`] that has passed is out of date and isn't remembered.
-    fn cache_secret(&self, provider: &str, secret: &str, as_of: Option<u64>) -> Zeroizing<String> {
+    fn protect_secret(&self, secret: &str) -> Zeroizing<String> {
         let trimmed = secret.trim();
         self.redactor.add_vault_value(trimmed);
         if trimmed.starts_with('{')
@@ -1115,7 +1161,13 @@ impl CredentialManager {
                 }
             }
         }
-        let z = Zeroizing::new(trimmed.to_string());
+        Zeroizing::new(trimmed.to_string())
+    }
+
+    /// Hides `secret` from what is written out, and remembers it for the next lookup. One read
+    /// `as_of` a [`Self::times_forgotten`] that has passed is out of date and isn't remembered.
+    fn cache_secret(&self, provider: &str, secret: &str, as_of: Option<u64>) -> Zeroizing<String> {
+        let z = self.protect_secret(secret);
         if let Ok(mut guard) = self.memory.write()
             && as_of.is_none_or(|as_of| self.times_forgotten(provider) == as_of)
         {
@@ -1167,17 +1219,36 @@ impl CredentialManager {
                 source: CredentialSource::Memory,
             });
         }
+        let mut found = self.read_stored(provider, lookup, None)?;
+        found.secret = self.cache_secret(provider, &found.secret, Some(as_of));
+        Ok(found)
+    }
+
+    fn read_stored(
+        &self,
+        provider: &str,
+        lookup: &CredentialLookup,
+        retry_budget: Option<Duration>,
+    ) -> Result<ResolvedCredential, CredentialError> {
         if let Some(val) = self.provider_vault_secret(provider)? {
             return Ok(ResolvedCredential {
-                secret: self.cache_secret(provider, &val, Some(as_of)),
+                secret: val,
                 source: CredentialSource::Vault,
             });
         }
         let item = Self::item_path(provider);
-        let keychain_error = match self.keychain.get(&self.service_name(), &item) {
+        let since = retry_budget.map(|_| Instant::now());
+        let keychain = || match retry_budget {
+            Some(budget) => {
+                self.keychain
+                    .get_before(&self.service_name(), &item, Instant::now() + budget)
+            }
+            None => self.keychain.get(&self.service_name(), &item),
+        };
+        let keychain_error = match keychain() {
             Ok(Some(val)) if !val.trim().is_empty() => {
                 return Ok(ResolvedCredential {
-                    secret: self.cache_secret(provider, &val, Some(as_of)),
+                    secret: Zeroizing::new(val),
                     source: CredentialSource::Keychain,
                 });
             }
@@ -1187,23 +1258,26 @@ impl CredentialManager {
                 detail,
             }),
         };
-        if let Some(val) = self.read_provider_vault(provider)? {
+        if let Some(val) = self.read_provider_vault(provider, since)? {
             // Put the vault's copy back where this machine keeps v2's, so the next start doesn't
             // need the vault. A keychain that can't take it costs only that. The vault can take many
             // seconds, and one stored here meanwhile is newer than what it answered.
             if keychain_error.is_none() {
-                if let Ok(Some(newer)) = self.keychain.get(&self.service_name(), &item)
+                if let Ok(Some(newer)) = keychain()
                     && !newer.trim().is_empty()
                 {
                     return Ok(ResolvedCredential {
-                        secret: self.cache_secret(provider, &newer, Some(as_of)),
+                        secret: Zeroizing::new(newer),
                         source: CredentialSource::Keychain,
                     });
                 }
-                let _ = self.keychain.set(&self.service_name(), &item, &val);
+                // A retry is read-only: a delete or reload may have overtaken it.
+                if retry_budget.is_none() {
+                    let _ = self.keychain.set(&self.service_name(), &item, &val);
+                }
             }
             return Ok(ResolvedCredential {
-                secret: self.cache_secret(provider, &val, Some(as_of)),
+                secret: val,
                 source: CredentialSource::Vault,
             });
         }
@@ -1216,9 +1290,8 @@ impl CredentialManager {
                 if let Some(val) = found
                     && !val.trim().is_empty()
                 {
-                    let secret = self.cache_secret(provider, &val, Some(as_of));
                     return Ok(ResolvedCredential {
-                        secret,
+                        secret: Zeroizing::new(val),
                         source: CredentialSource::Env,
                     });
                 }
@@ -1227,6 +1300,49 @@ impl CredentialManager {
         Err(keychain_error.unwrap_or_else(|| CredentialError::Missing {
             provider: provider.into(),
         }))
+    }
+
+    pub(crate) fn read_for_retry(
+        &self,
+        provider: &str,
+        budget: Duration,
+    ) -> Result<ResolvedCredential, CredentialError> {
+        let mut found = self.read_stored(provider, &CredentialLookup::default(), Some(budget))?;
+        found.secret = self.protect_secret(&found.secret);
+        if is_copilot(provider) || provider == SECOND_COPILOT {
+            ouro_providers::CopilotConfig::from_credential_str(&found.secret).map_err(|error| {
+                CredentialError::Invalid {
+                    provider: provider.into(),
+                    detail: error.to_string(),
+                }
+            })?;
+        }
+        Ok(found)
+    }
+
+    /// Keep an unchanged sign-in's refusal history. A concurrent reload or another waiter's
+    /// repair wins over a slow read.
+    pub(crate) fn take_repair(
+        &self,
+        provider: &str,
+        as_of: u64,
+        found: ResolvedCredential,
+    ) -> bool {
+        let mut memory = self.memory.write().unwrap_or_else(PoisonError::into_inner);
+        if self.times_forgotten(provider) != as_of {
+            return false;
+        }
+        if memory.get(provider) == Some(&found.secret) {
+            // `store` can have filled memory and discarded the previous standing without
+            // the lane having picked up the new credential yet.
+            return self
+                .standings()
+                .get(provider)
+                .is_none_or(|s| std::mem::take(&mut s.taken().missing));
+        }
+        memory.insert(provider.into(), found.secret);
+        self.replaced(provider);
+        true
     }
 
     fn provider_vault_secret(
@@ -1278,10 +1394,11 @@ impl CredentialManager {
     fn read_provider_vault(
         &self,
         provider: &str,
+        since: Option<Instant>,
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
         match (&self.provider_vault, provider) {
             (Some(vault), "github-copilot" | SECOND_COPILOT) => vault
-                .get(provider, self.times_forgotten(provider))
+                .get(provider, self.times_forgotten(provider), since)
                 .map_err(|detail| CredentialError::Backend {
                     backend: "vaultwarden",
                     detail,
@@ -1293,7 +1410,7 @@ impl CredentialManager {
     /// Proof of a vault copy, not merely a working credential in memory or the OS keychain.
     pub fn provider_has_vault_copy(&self, provider: &str) -> Result<bool, CredentialError> {
         Ok(self.provider_vault_secret(provider)?.is_some()
-            || self.read_provider_vault(provider)?.is_some())
+            || self.read_provider_vault(provider, None)?.is_some())
     }
 
     /// Stores a provider credential in the agent vault (if configured) or OS keychain, and primes
@@ -1394,9 +1511,6 @@ impl CredentialManager {
             })?;
             self.vault_answer_is_old(provider);
         }
-        if let Ok(mut guard) = self.memory.write() {
-            guard.remove(provider);
-        }
         let item = Self::item_path(provider);
         if let Some(vault) = &self.vault {
             for field in ["apiKey", "token", "secret"] {
@@ -1404,6 +1518,7 @@ impl CredentialManager {
             }
         }
         let _ = self.keychain.delete(&self.service_name(), &item);
+        self.forget(provider);
         Ok(())
     }
 
@@ -1434,7 +1549,7 @@ impl CredentialManager {
             self.cache_secret(provider, &secret, None);
             return Ok(CredentialSource::Vault);
         }
-        let Some(secret) = self.read_provider_vault(provider)? else {
+        let Some(secret) = self.read_provider_vault(provider, None)? else {
             return Err(CredentialError::Missing {
                 provider: provider.into(),
             });
@@ -1499,6 +1614,10 @@ impl CredentialManager {
     pub fn forget(&self, provider: &str) {
         let mut memory = self.memory.write().unwrap_or_else(PoisonError::into_inner);
         memory.remove(provider);
+        self.replaced(provider);
+    }
+
+    fn replaced(&self, provider: &str) {
         self.standings().remove(provider);
         // Under the lock, so nothing read before this is remembered after it.
         *self.counts().entry(provider.into()).or_default() += 1;
