@@ -41,6 +41,8 @@ use std::time::Duration;
 // guess, not measured
 const TURN: Duration = Duration::from_secs(300);
 
+const KEY: &str = "voice:tx:CA1:item-1";
+
 /// Sam's number.
 const CALLER: &str = "+15550100003";
 
@@ -197,7 +199,8 @@ impl ModelExecutor for OnTheLine {
     }
 }
 
-/// A model that fills in every field of `rest`, with a blank in each it doesn't use.
+/// A model that fills in every field of `rest`, with a blank in each it doesn't use. When nothing
+/// can be spoken it gives its last words again beside `hang_up_silently`.
 struct FillsEveryField {
     wanted: Line,
     mute: bool,
@@ -220,6 +223,7 @@ impl ModelExecutor for FillsEveryField {
         }
         // Before `hang_up_silently`, the blank was the way to end a call without a word.
         if self.mute && input.get("hang_up_silently").is_some() {
+            input["hang_up"] = json!("Bye, Sam!");
             input["hang_up_silently"] = json!(true);
         }
         Ok(stream(Some(rest(input)), ""))
@@ -258,18 +262,24 @@ struct Played {
     line: Line,
     said: Vec<String>,
     own: Vec<String>,
+    /// Why the turn failed. The host then runs a recovery turn, whose calls are in the row too.
+    failed: Option<String>,
 }
 
 impl Played {
     fn round(self, moment: &Moment) -> Round {
+        let line = self.line.says();
         Round {
             cells: vec![
-                self.line.says().into(),
+                match self.failed {
+                    Some(_) => format!("{line}, but the turn failed and a recovery turn ran"),
+                    None => line.into(),
+                },
                 moment.wanted.says().into(),
                 cell(&self.said),
                 cell(&self.own),
             ],
-            stuck: None,
+            stuck: self.failed,
         }
     }
 }
@@ -319,7 +329,7 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
         return Err("the stand-in phone never connected".into());
     }
     let heard = InboundParams {
-        idempotency_key: "voice:tx:CA1:item-1".into(),
+        idempotency_key: KEY.into(),
         transport: "voice_pstn".into(),
         conversation_id: "CA1".into(),
         thread_id: None,
@@ -338,10 +348,12 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
     if !idle {
         return Err(format!("the turn was still going after {TURN:?}"));
     }
-    let mut seen = seen.lock().unwrap();
-    if let Some(e) = seen.error.take() {
+    let seen = seen.lock().unwrap();
+    if let Some(e) = seen.error.clone() {
         return Err(e);
     }
+    let turn = host.store().turn_attempt(&format!("voice:voice_pstn:{KEY}"));
+    let turn = (turn.map_err(|e| e.to_string())?).ok_or("the turn left no record")?;
     let line = *phone.line.lock().unwrap();
     let said = std::mem::take(&mut *phone.said.lock().unwrap());
     if line == Line::Open && said.is_empty() && seen.own.is_empty() && !moment.mute {
@@ -350,7 +362,13 @@ fn play(moment: &Moment, provider: &str, model: &str, then: Model) -> Result<Pla
     Ok(Played {
         line,
         said,
-        own: std::mem::take(&mut seen.own),
+        own: (seen.own.chunk_by(|a, b| a == b))
+            .map(|run| match run.len() {
+                1 => run[0].clone(),
+                n => format!("{} x{n}", run[0]),
+            })
+            .collect(),
+        failed: turn.last_error,
     })
 }
 

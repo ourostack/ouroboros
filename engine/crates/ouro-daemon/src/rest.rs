@@ -15,6 +15,7 @@ use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::ActionName;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -38,6 +39,8 @@ pub(crate) struct Rest {
     reply: Option<ReplyTo>,
     /// The phone call this turn is on. Whoever is on the line, the agent may leave it.
     call: Option<ReplyTo>,
+    /// Whether last words already failed to end it this turn.
+    words_failed: AtomicBool,
     owed: Mutex<Vec<Owed>>,
     has_copies: bool,
     decision: OnceLock<RestDecision>,
@@ -272,6 +275,7 @@ impl Rest {
             host: None,
             reply: None,
             call: None,
+            words_failed: AtomicBool::new(false),
             owed: Mutex::default(),
             has_copies: false,
             decision: OnceLock::new(),
@@ -412,9 +416,14 @@ impl Rest {
             Ok(true) if words.is_empty() => Ok("; you hung up"),
             Ok(true) => Ok("; they heard your last words, then you hung up"),
             Ok(false) => Ok("; they had already hung up"),
-            Err(e) => Err(format!(
-                "{e}. To hear them, rest without hang_up. To try again, give hang_up your last words, or pass hang_up_silently: true to say nothing more."
-            )),
+            Err(e) => {
+                if !words.is_empty() {
+                    self.words_failed.store(true, Ordering::SeqCst);
+                }
+                Err(format!(
+                    "{e}. To hear them, rest without hanging up. To try your last words again, give hang_up alone. To hang up without them, pass hang_up_silently: true."
+                ))
+            }
         }
     }
 
@@ -457,7 +466,7 @@ impl ToolExecutor for Rest {
                 " On this phone call, rest keeps the line open and listens, unless you hang up.",
             );
             args["properties"]["hang_up"] = json!({"type":"string","description":"Ends this phone call. Give your last words, such as your goodbye: they hear all of it, then the line drops. A goodbye sent as a reply leaves the line open. Left out or blank, you stay on the line."});
-            args["properties"]["hang_up_silently"] = json!({"type":"boolean","description":"true drops the line now without another word, even while they talk. For when your last words can't be spoken, or you've already said goodbye."});
+            args["properties"]["hang_up_silently"] = json!({"type":"boolean","description":"true hangs up without another word, once they've heard what you're already saying; if they talk over that, the line stays open. For when your last words can't be spoken, or you've already said goodbye. Given with hang_up, your last words are tried first."});
         }
         vec![ToolDescriptor::new("rest", about, args).with_effect(
             if self.reply.is_some() {
@@ -522,12 +531,14 @@ impl ToolExecutor for Rest {
         // Some models fill every field, and a call cut off can't be taken back: a blank `hang_up`
         // isn't one.
         if !last_words.is_empty() || silently {
-            match self.hang_up(last_words) {
+            // With both, the words are said, unless that has already failed.
+            let give_up = silently && self.words_failed.load(Ordering::SeqCst);
+            match self.hang_up(if give_up { "" } else { last_words }) {
                 Ok(how) => result.push_str(how),
                 Err(e) => return ToolOutcome::error(e),
             }
         } else if self.call.is_some() {
-            result.push_str("; the line is still open");
+            result.push_str("; you didn't hang up");
         }
         let owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
         for (reply, line) in reminders(&owed, &self.redactor, false) {

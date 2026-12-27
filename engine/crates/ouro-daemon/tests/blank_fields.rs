@@ -1,5 +1,7 @@
 //! Some models fill in every field of a tool and put `""` in the ones they don't use. Every
-//! built-in tool reads such a field as left out.
+//! built-in tool reads such a field as left out. This calls the ones a daemon always lists; those
+//! a turn or a Mac's Messages adds (`rest`, `subagent_spawn`, `read_chat`) are tested with their
+//! own set-up. A call that needs a vault or a connected sense may stop there first.
 
 use ouro_core::Trust;
 use ouro_core::exec::{Clock, ManualClock};
@@ -20,7 +22,6 @@ fn calls() -> Vec<(&'static str, Value)> {
             json!({"sender": "pat@example.com", "decision": "let_in"}),
         ),
         ("peek_session", json!({})),
-        ("read_chat", json!({})),
         ("recall_memory", json!({})),
         ("recall_memory", json!({"query": "boat", "kinds": [""]})),
         (
@@ -65,8 +66,8 @@ fn calls() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// Goes to the web, so its own tests cover it with a stand-in.
-const ELSEWHERE: [&str; 1] = ["web_search"];
+/// It goes to the web, so nothing here calls it.
+const NOT_CALLED: [&str; 1] = ["web_search"];
 
 fn bundle(dir: &Path) -> std::path::PathBuf {
     let root = dir.join("companion.ouro");
@@ -138,9 +139,12 @@ fn a_blank_optional_field_is_the_same_as_leaving_it_out() {
         .unwrap();
     let calls = calls();
     let mut wrong = Vec::new();
+    for (name, _) in &calls {
+        assert!(tools.iter().any(|t| t.name == *name), "no tool `{name}`");
+    }
     for tool in tools {
         let fields = optional_text(&tool.input_schema);
-        if fields.is_empty() || ELSEWHERE.contains(&&*tool.name) {
+        if fields.is_empty() || NOT_CALLED.contains(&&*tool.name) {
             continue;
         }
         let mut tried = calls

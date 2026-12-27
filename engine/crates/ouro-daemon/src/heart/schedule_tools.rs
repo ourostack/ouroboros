@@ -765,22 +765,6 @@ impl ScheduleTools {
             .as_ref()
             .ok_or_else(|| "this runtime has no bundle to edit habits in".to_string())?;
         let path = root.join("habits").join(format!("{id}.md"));
-        let text = std::fs::read_to_string(&path)
-            .ok()
-            .or_else(|| self.write_out_builtin_habit(id, &path))
-            .ok_or_else(|| {
-                let known: Vec<String> = self
-                    .store
-                    .list(KIND_HABITS)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| r.id)
-                    .collect();
-                format!(
-                    "no habit `{id}` (habits/{id}.md); your habits: {}",
-                    known.join(", ")
-                )
-            })?;
         let mut changes: Vec<(&str, String)> = Vec::new();
         for key in ["cadence", "after_activity", "status", "machine"] {
             let Some(v) = input.get(key) else { continue };
@@ -829,6 +813,22 @@ impl ScheduleTools {
                     .into(),
             );
         }
+        let text = std::fs::read_to_string(&path)
+            .ok()
+            .or_else(|| self.write_out_builtin_habit(id, &path))
+            .ok_or_else(|| {
+                let known: Vec<String> = self
+                    .store
+                    .list(KIND_HABITS)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                format!(
+                    "no habit `{id}` (habits/{id}.md); your habits: {}",
+                    known.join(", ")
+                )
+            })?;
         let updated = set_frontmatter(&text, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
         std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;

@@ -93,7 +93,7 @@ pub fn cell(list: &[String]) -> String {
 pub struct Round {
     /// The table's cells after the model.
     pub cells: Vec<String>,
-    /// Why the turn was ended for repeating itself.
+    /// Why the turn was ended, such as for repeating itself.
     pub stuck: Option<String>,
 }
 
@@ -149,7 +149,7 @@ impl Table {
                 println!("| {moment} | {model} | {} |", round.cells.join(" | "));
                 if let Some(stuck) = &round.stuck {
                     let stuck = format!("{moment}, {model}: {stuck}");
-                    eprintln!("Repeated itself: {stuck}");
+                    eprintln!("The turn was ended: {stuck}");
                     self.loops.push(stuck);
                 }
                 Some(round)
@@ -191,7 +191,7 @@ impl Table {
     /// What a model chose is the finding, never a failure. A round that couldn't run is one.
     pub fn end(self) -> ExitCode {
         for stuck in &self.loops {
-            println!("\nRepeated itself: {stuck}");
+            println!("\nThe turn was ended: {stuck}");
         }
         for failure in &self.failures {
             println!("\nNot counted: {failure}");
