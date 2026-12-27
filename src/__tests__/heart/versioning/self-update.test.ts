@@ -633,6 +633,7 @@ describe("runSelfUpdate", () => {
     expect(summary).not.toContain("next pass")
     expect(m.intent?.mode).toBe("pinned")
     expect(m.state).toMatchObject({ deferredSince: since, notifiedAgent: "caretaker", failedVersions: [] })
+    expect(formatUpdateStatusLine(m.state, { now: NOW, macUpdates: null })).toContain(`retry: \`ouro update ${target}\``)
     expect(m.deps.notifyDeferred).toHaveBeenCalledWith(expect.stringContaining("--version check timed out"), since)
     expect(m.deps.install).not.toHaveBeenCalled()
   })
