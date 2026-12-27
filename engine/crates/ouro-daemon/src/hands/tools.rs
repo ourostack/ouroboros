@@ -2449,12 +2449,12 @@ impl BundleExtensions {
 
     /// The bundle's plugins and skills, with the built-in Desk when the agent has it and the
     /// plugins `agent.json` names, or why one of those is missing. A lockfile that can't be read,
-    /// perhaps because it is half saved, leaves `last_pins` in use, so a plugin that guards the
-    /// agent with a hook isn't switched off by it.
+    /// perhaps because it is half saved, leaves the pinned plugins of `last` in use, even one whose
+    /// folder has changed since, so a plugin that guards the agent with a hook isn't switched off.
     pub fn load(
         bundle_root: &Path,
         from_desk: Vec<Result<Plugin, String>>,
-        last_pins: &Lockfile,
+        last: Option<&Self>,
     ) -> Self {
         let mut plugins = Vec::new();
         let mut broken = Vec::new();
@@ -2467,11 +2467,20 @@ impl BundleExtensions {
             Err(ErrorKind::NotFound) => Ok(Lockfile::default()),
             Err(e) => Err(format!("it can't be read: {e}")),
         };
-        let pins = pins.unwrap_or_else(|why| {
+        let (pins, kept) = pins.map(|pins| (pins, None)).unwrap_or_else(|why| {
             plugin_diagnostics.push(format!("{LOCKFILE}: {why}"));
-            last_pins.clone()
+            (last.map(|l| l.pins.clone()).unwrap_or_default(), last)
         });
         for name in pins.plugins.keys() {
+            // The root tells a pinned plugin from one of Desk's with the same name.
+            let root = plugins_dir.join(name).canonicalize().ok();
+            let loaded = kept.and_then(|last| {
+                (last.plugins.iter()).find(|p| p.name == *name && Some(&p.root) == root.as_ref())
+            });
+            if let Some(plugin) = loaded {
+                plugins.push(plugin.clone());
+                continue;
+            }
             let (store, pins, name) = (PluginStore::new(&plugins_dir), pins.clone(), name.clone());
             let load = move || {
                 load_pinned(&store, &pins, &name).map_err(|e| format!("plugin `{name}`: {e}"))
