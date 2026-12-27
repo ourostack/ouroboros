@@ -66,7 +66,7 @@ import type { LettersCommand, LettersWriter } from "../letters/writer"
 import { FrontendSessionService, lazyFrontendAuthority } from "../frontend-session-service"
 import { frontendSocketPathForDaemon, startFrontendSocketServer, type FrontendSocketServer } from "../frontend-socket"
 import { FrontendJournalStore } from "../frontend-journal"
-import { cadenceDueSinceMs, cadenceRetrySuffix, cadenceOccurrenceStartMs, evaluateCadenceDue } from "./cadence"
+import { cadenceDueSinceMs, cadenceRetrySuffix, cadenceOccurrenceStartMs, evaluateCadenceDue, parseCadenceToMs } from "./cadence"
 import { PrivateRuntimeDispatchTimeoutError } from "./process-manager"
 
 /** The habit wakes that come from a clock rather than from someone asking. */
@@ -1974,6 +1974,10 @@ export class OuroDaemon {
     const dueState = evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs, habit.created)
     if (dueState !== null && !dueState.due) {
       return { kind: "skipped", habit, skipReason: `habit not due yet: last ran ${habit.lastRun ?? "never"}, cadence ${habit.cadence}` }
+    }
+    // A cron's occurrence is its own time. `lastRun` stays put when runs are lost, so an id made from it would refuse every later time.
+    if (dueState?.occurrenceId && parseCadenceToMs(habit.cadence) === null) {
+      return { kind: "ready", habit, occurrenceId: `${options.trigger}:${dueState.occurrenceId}` }
     }
     if (habit.lastRun === null) {
       return { kind: "ready", habit, occurrenceId: `${options.trigger}:first-run:${habit.cadence}${cadenceRetrySuffix(habit.cadence, null, nowMs, habit.created)}` }
