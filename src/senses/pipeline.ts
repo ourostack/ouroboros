@@ -1182,9 +1182,9 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     if (fs.existsSync(path.join(agentRoot, "state", "pending-sync.json"))) {
       const failure = readBundleSyncFailure(agentRoot)
       const push = pushStreak(failure)
+      if (failure && push && syncFailure && repeatsPushFailure(syncFailure, failure)) syncFailure = undefined
       if (failure && push && isBundlePushFailure(failure)) {
         pendingPush = pushReason(push)
-        if (syncFailure && repeatsPushFailure(syncFailure, failure)) syncFailure = undefined
       } else if (!syncFailure) {
         syncFailure = failure ? `bundle ${describeSyncFailure(failure)}` : "bundle sync failed earlier; state/pending-sync.json is unreadable"
       }
