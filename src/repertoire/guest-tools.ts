@@ -11,7 +11,7 @@ import { SELF_FRIEND_ID } from "./relationship-authorization"
  */
 const GUEST_TOOLS: ReadonlySet<string> = new Set([
   // Answering in their own chat.
-  "settle", "speak", "observe", "rest", "react", "set_reply_target", "voice_end_call", "save_friend_note", "find_tools", "report_failure",
+  "settle", "speak", "observe", "rest", "react", "set_reply_target", "voice_end_call", "voice_play_audio", "save_friend_note", "find_tools", "report_failure",
   // The attachments they sent.
   "list_recent_attachments", "materialize_attachment", "describe_image",
   // Coming back to them later; the turn that wakes is a guest's too.
@@ -66,6 +66,7 @@ export function guestCallRefusal(name: string, args: Record<string, unknown>, tu
     if (!own) return `${String(args.name)} isn't an await this person asked for, so i leave it alone here.`
   }
   if (name === "list_recent_attachments" && !turn.attachmentIds) return "i can't list attachments here, because the list covers every chat. use the attachment id shown with the message."
+  if (name === "voice_play_audio" && (args.source === "file" || args.source === "url")) return "only my family can have me play a file or a link on a call. a tone is fine."
   if (name === "send_message") {
     if (args.friendId === SELF_FRIEND_ID || args.channel === "inner") return "only my family can hand work to my own private turns. do it in this turn, or say what i can't do here."
     if (args.voiceAudioSource === "file" || args.voiceAudioSource === "url") return "only my family can have me play a file or a link on a call."

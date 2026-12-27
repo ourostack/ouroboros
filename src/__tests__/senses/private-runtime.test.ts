@@ -2806,7 +2806,7 @@ describe("private runtime", () => {
       ["a peer without a trusted delegation grant", { grant: false }, true, /no longer holds a delegation grant \(no_grant\)/u],
       ["a peer whose record names a different DID than the grant pins", { grant: "other-did" }, true, /no longer holds a delegation grant \(grant_did_mismatch\)/u],
       ["a peer whose only grant is the legacy one on its own record", { grant: false, delegationGrant: { scope: "principal_commands", grantedAt: "2026-10-02T00:00:00.000Z", source: "agent-written" } }, true, /no longer holds a delegation grant \(no_grant\)/u],
-      ["a peer that is no longer family", { trustLevel: "friend" }, true, /no longer holds a delegation grant \(not_family\)/u],
+      ["a peer that is no longer family", { trustLevel: "friend" }, true, /admission or profile is not active/u],
       ["a peer whose admission was revoked", { admissionState: "revoked" }, true, /admission or profile is not active/u],
       ["an agent with no resolvable owner", {}, false, /delegating owner cannot be resolved/u],
       ["an agent with two owners", {}, "second", /delegating owner cannot be resolved/u],

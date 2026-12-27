@@ -467,11 +467,10 @@ describe("pipeline integration — full UX/AX scenarios", () => {
       expect(input.postTurn).toHaveBeenCalledTimes(1)
       expect(input.accumulateFriendTokens).toHaveBeenCalledTimes(1)
 
-      // All tools returned in tool list (guardrails at exec time, not channel-level blocking)
       const toolsAvailable = getToolsForChannel(caps, undefined, context)
       const toolNames = toolsAvailable.map((t) => t.function.name)
       for (const localTool of LOCAL_TOOL_NAMES) {
-        expect(toolNames).toContain(localTool)
+        expect(toolNames).not.toContain(localTool)
       }
     })
   })
@@ -536,20 +535,18 @@ describe("pipeline integration — full UX/AX scenarios", () => {
       expect(input.runAgent).toHaveBeenCalledTimes(1)
       expect(input.postTurn).toHaveBeenCalledTimes(1)
 
-      // All tools returned in tool list (guardrails at exec time, not channel-level blocking)
       const toolsAvailable = getToolsForChannel(caps, undefined, context)
       const toolNames = toolsAvailable.map((t) => t.function.name)
       for (const localTool of LOCAL_TOOL_NAMES) {
-        expect(toolNames).toContain(localTool)
+        expect(toolNames).not.toContain(localTool)
       }
     })
   })
 
-  // ── Scenario 8: CLI user -> no gate, full tools ───────────────────
+  // ── Scenario 8: CLI user -> no gate ───────────────────
 
   describe("scenario 8: CLI user", () => {
-    it("no gate enforcement, full tools regardless of trust level", async () => {
-      // Even a stranger on CLI gets full tools (local sense type)
+    it("no gate enforcement, but this machine's tools are family's", async () => {
       const friend = makeFriend({ trustLevel: "stranger", name: "TerminalUser" })
       const caps = getChannelCapabilities("cli")
       const context: ResolvedContext = { friend, channel: caps }
@@ -571,11 +568,10 @@ describe("pipeline integration — full UX/AX scenarios", () => {
       expect(input.postTurn).toHaveBeenCalledTimes(1)
       expect(input.accumulateFriendTokens).toHaveBeenCalledTimes(1)
 
-      // Full tools — CLI is not a remote channel, so no blocking
       const toolsAvailable = getToolsForChannel(caps, undefined, context)
       const toolNames = toolsAvailable.map((t) => t.function.name)
       for (const localTool of LOCAL_TOOL_NAMES) {
-        expect(toolNames).toContain(localTool)
+        expect(toolNames).not.toContain(localTool)
       }
     })
 
@@ -639,10 +635,10 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     })
   })
 
-  // ── Cross-scenario: friend on BB gets full tools (family equivalence) ─
+  // ── Cross-scenario: friend on BB ─
 
   describe("cross-scenario: friend trust on BB", () => {
-    it("friend on BB gets full tools same as family", async () => {
+    it("friend on BB talks freely, without this machine's tools", async () => {
       const friend = makeFriend({ trustLevel: "friend", name: "BestFriend" })
       const caps = getChannelCapabilities("bluebubbles")
       const context: ResolvedContext = { friend, channel: caps }
@@ -662,7 +658,7 @@ describe("pipeline integration — full UX/AX scenarios", () => {
       const toolsAvailable = getToolsForChannel(caps, undefined, context)
       const toolNames = toolsAvailable.map((t) => t.function.name)
       for (const localTool of LOCAL_TOOL_NAMES) {
-        expect(toolNames).toContain(localTool)
+        expect(toolNames).not.toContain(localTool)
       }
     })
   })
@@ -679,17 +675,17 @@ describe("pipeline integration — full UX/AX scenarios", () => {
       isGroupChat?: boolean
       groupHasFamilyMember?: boolean
     }> = [
-      // All tools are now always returned in the tool list (guardrails at exec time, not channel-level blocking)
+      // This machine's tools are family's, whatever the channel.
       { label: "family on BB", trustLevel: "family", channel: "bluebubbles", expectAllowed: true, expectLocalTools: true },
-      { label: "friend on BB", trustLevel: "friend", channel: "bluebubbles", expectAllowed: true, expectLocalTools: true },
-      { label: "acquaintance on BB 1:1", trustLevel: "acquaintance", channel: "bluebubbles", expectAllowed: false, expectLocalTools: true },
-      { label: "stranger on BB", trustLevel: "stranger", channel: "bluebubbles", expectAllowed: false, expectLocalTools: true },
+      { label: "friend on BB", trustLevel: "friend", channel: "bluebubbles", expectAllowed: true, expectLocalTools: false },
+      { label: "acquaintance on BB 1:1", trustLevel: "acquaintance", channel: "bluebubbles", expectAllowed: false, expectLocalTools: false },
+      { label: "stranger on BB", trustLevel: "stranger", channel: "bluebubbles", expectAllowed: false, expectLocalTools: false },
       { label: "family on Teams", trustLevel: "family", channel: "teams", expectAllowed: true, expectLocalTools: true },
-      { label: "stranger on Teams", trustLevel: "stranger", channel: "teams", expectAllowed: true, expectLocalTools: true },
-      { label: "acquaintance on Teams", trustLevel: "acquaintance", channel: "teams", expectAllowed: true, expectLocalTools: true },
+      { label: "stranger on Teams", trustLevel: "stranger", channel: "teams", expectAllowed: true, expectLocalTools: false },
+      { label: "acquaintance on Teams", trustLevel: "acquaintance", channel: "teams", expectAllowed: true, expectLocalTools: false },
       { label: "family on CLI", trustLevel: "family", channel: "cli", expectAllowed: true, expectLocalTools: true },
-      { label: "stranger on CLI", trustLevel: "stranger", channel: "cli", expectAllowed: true, expectLocalTools: true },
-      { label: "acquaintance in BB group+family", trustLevel: "acquaintance", channel: "bluebubbles", expectAllowed: true, expectLocalTools: true, isGroupChat: true, groupHasFamilyMember: true },
+      { label: "stranger on CLI", trustLevel: "stranger", channel: "cli", expectAllowed: true, expectLocalTools: false },
+      { label: "acquaintance in BB group+family", trustLevel: "acquaintance", channel: "bluebubbles", expectAllowed: true, expectLocalTools: false, isGroupChat: true, groupHasFamilyMember: true },
     ]
 
     for (const s of scenarios) {
