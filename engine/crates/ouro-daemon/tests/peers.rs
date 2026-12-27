@@ -354,6 +354,9 @@ fn one_answer_settles_nothing_and_a_wrong_verdict_is_corrected() {
     assert_eq!(verdicts(&[None, UP, None, UP, None, UP, None]).0, [link(4)]);
     let slow = [vec![None, DOWN, DOWN], [UP, UP, None].repeat(4)].concat();
     assert_eq!(verdicts(&slow).0, [dark(3), link(7)]);
+    // What it said before it went silent for an hour doesn't count once it is back.
+    let rebooted = [vec![None, None, None, UP, UP], vec![None; 60], vec![UP; 3]].concat();
+    assert_eq!(verdicts(&rebooted).0, [dark(3), link(68)]);
     // One that said its daemon was down, then that it runs, and then nothing, isn't said to be down.
     let (said, seen) = verdicts(&[None, UP, UP, DOWN, DOWN, UP, UP, None, None, None, None]);
     assert_eq!(said, [link(3), dark(10)]);

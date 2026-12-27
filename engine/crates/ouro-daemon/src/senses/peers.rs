@@ -113,7 +113,8 @@ pub struct Seen {
     #[serde(default)]
     pub ran_at_miss: u32,
     /// Checks at which its machine said that its daemon runs, since it last said that none does or
-    /// the peer went dark. One at which it couldn't say doesn't count either way.
+    /// the peer went dark. One at which it couldn't say doesn't count either way, until a dark
+    /// peer's machine hasn't said it for [`DARK_AFTER`] checks.
     #[serde(default)]
     pub ran: u32,
     /// Checks at which it said that none runs, since it last ran for [`DARK_AFTER`] in a row.
@@ -430,6 +431,10 @@ pub fn observe(
             }
         }
         Some(false) => (seen.ran, seen.down) = (0, seen.down.saturating_add(1)),
+        // It may have gone down again since: what it said before a long silence no longer counts.
+        None if seen.dark && seen.misses.saturating_sub(seen.ran_at_miss) >= DARK_AFTER => {
+            seen.ran = 0;
+        }
         None => {}
     }
     if seen.misses < DARK_AFTER {
