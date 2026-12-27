@@ -53,6 +53,8 @@ The [continuity store](crates/ouro-arc/src/places.rs) keeps the original place b
 
 `Unknown` means nobody noted where it came from, as for every record from before this and what a habit saves; a record's body is never searched for a guess. Sources are evidence only. They do not set access or change search results, and `arc_query` leaves them out.
 
+Background commands and helpers keep the place they were started for in the same way. A helper's place is in `record_sources/` too. A background job's place is only in the database of the machine that runs it, and an ordinary `arc_query` leaves it out of `runtime_blobs`.
+
 ### Isolated First-Party Sense Plugins (`senses/`, 7 crates)
 
 | Plugin | Transport | Highlights |

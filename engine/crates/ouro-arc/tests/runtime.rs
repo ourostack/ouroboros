@@ -636,7 +636,27 @@ fn job(id: &str, pid: u32) -> NewJob {
         command: "sleep 1".into(),
         sandbox_profile: "default".into(),
         log_path: format!("state/jobs/{id}.log"),
+        source: ouro_arc::Source::default(),
     }
+}
+
+#[test]
+fn a_background_job_keeps_its_place_on_this_machine_only() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let source = ouro_arc::Source::session("teams:room#one", Some(41));
+    let mut started = job("local", 17);
+    started.source = source.clone();
+    s.register_job(&started).unwrap();
+    s.set_job_status("local", 1, JobStatus::Exited, Some(0))
+        .unwrap();
+    drop(s);
+    let s = store_in(b.path());
+    assert_eq!(s.job_source("local").unwrap(), source);
+    let unknown = ouro_arc::Source::default();
+    assert_eq!(s.job_source("from-before").unwrap(), unknown);
+    ouro_arc::export_snapshots(&s, b.path()).unwrap();
+    assert!(!b.path().join("arc/record_sources").exists());
 }
 
 #[test]
