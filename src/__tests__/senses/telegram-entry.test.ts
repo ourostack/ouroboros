@@ -71,3 +71,21 @@ it.each([new Error("failed startup"), "primitive failure"])("reports real startu
   await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1))
   expect(boot.log).toHaveBeenCalledWith(expect.objectContaining({ event: "senses.entry_error" }))
 })
+
+it("tells the daemon why it failed, and exits only once that is sent", async () => {
+  boot.start.mockRejectedValue(new Error("no owner on record"))
+  vi.spyOn(console, "error").mockImplementation(() => undefined)
+  const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
+  const { send, connected } = process
+  const sent = vi.fn()
+  try {
+    Object.assign(process, { send: sent, connected: true })
+    await import("../../senses/telegram-entry")
+    await vi.waitFor(() => expect(sent).toHaveBeenCalledWith({ type: "ouro.exitReason", reason: "no owner on record" }, undefined, undefined, expect.any(Function)))
+    expect(exit).not.toHaveBeenCalled()
+    sent.mock.calls[0]![3]()
+    expect(exit).toHaveBeenCalledWith(1)
+  } finally {
+    Object.assign(process, { send, connected })
+  }
+})

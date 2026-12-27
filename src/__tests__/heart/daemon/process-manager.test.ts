@@ -200,6 +200,22 @@ describe("daemon process manager", () => {
     expect(lastCall?.[0].status).toBe("running")
   })
 
+  it("logs why a sense says it is exiting, even when the message arrives after the exit", async () => {
+    const child = new MockChild()
+    spawn.mockReturnValue(child)
+    now.mockReturnValue(1_000)
+    const emit = vi.spyOn(nervesRuntime, "emitNervesEvent")
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn })
+    await manager.startAgent("slugger")
+    child.emit("message", { type: "ouro.exitReason" })
+    child.emit("exit", 1, null)
+    child.emit("message", { type: "ouro.exitReason", reason: "no owner on record" })
+    expect(emit.mock.calls.map(([event]) => event).filter((event) => event.event === "daemon.agent_exit_reason")).toEqual([expect.objectContaining({
+      level: "error", message: "slugger stopped because of an error: no owner on record", meta: { error: "no owner on record", agent: "slugger", pid: 4321 },
+    })])
+    emit.mockRestore()
+  })
+
   it("sends runtime credential bootstrap over IPC after spawning", async () => {
     const child = new MockChild()
     spawn.mockReturnValue(child)
