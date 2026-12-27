@@ -10,15 +10,28 @@ $bundle = Join-Path $Root 'keeper.ouro'
 $options = @{
     Account = $env:USERNAME
     Executable = $exe
-    Bundle = $bundle
+    Bundle = "$bundle\"
     CredentialFile = Join-Path $Root 'provider.json'
 }
-try {
-    & $register @options -ErrorAction Stop -Bundle 'relative.ouro'
-    throw 'A relative path was accepted.'
-} catch {
-    if (!$_.Exception.Message.StartsWith('Use an absolute path')) { throw }
+function Assert-Refusal([hashtable]$Override, [string]$Expected) {
+    $params = $options.Clone()
+    foreach ($key in $Override.Keys) { $params[$key] = $Override[$key] }
+    try {
+        & $register @params
+        throw "Expected registration to fail: $Expected"
+    } catch {
+        if (!$_.Exception.Message.StartsWith($Expected)) { throw }
+        Write-Host "Refused: $($_.Exception.Message)"
+    }
 }
+Assert-Refusal @{ Bundle = 'relative.ouro' } 'Use an absolute path'
+Assert-Refusal @{ CredentialFile = Join-Path $bundle 'agent.json' } 'Point -CredentialFile'
+Assert-Refusal @{ Account = 'domain\Keeper' } 'Use the name of an existing'
+Assert-Refusal @{ Executable = $options.CredentialFile } 'Use ouro-v2.exe'
+Assert-Refusal @{ CredentialFile = $bundle } 'Expected a bundle directory'
+
+& $exe up --check --bundle $bundle --credential-file $options.CredentialFile --json | Out-Null
+if ($LASTEXITCODE) { throw 'Preflight failed for the synthetic provider file.' }
 $task = & $register @options
 $daemon = $null
 $sense = $null
@@ -35,12 +48,7 @@ try {
         $definition.Actions.Exec.Arguments -match '--trust') {
         throw 'The registered task does not match the limited, noninteractive boot contract.'
     }
-    try {
-        & $register @options
-        throw 'Duplicate registration succeeded.'
-    } catch {
-        if (!$_.Exception.Message.StartsWith("$($task.TaskName) already exists.")) { throw }
-    }
+    Assert-Refusal @{} "$($task.TaskName) already exists."
 
     Start-ScheduledTask -InputObject $task
     $descriptor = Join-Path $bundle 'state\daemon.json'
@@ -72,6 +80,7 @@ try {
     if ($LASTEXITCODE -or !$status.data.daemon_running -or !$status.data.ready) {
         throw 'ouro-v2 status did not see a ready daemon.'
     }
+    Write-Host 'ouro-v2 status confirmed data.daemon_running and data.ready.'
     $turn = Invoke-RestMethod @api -Uri "$url/conversations/cli/messages" -Method Post `
         -ContentType 'application/json' -Body '{"message":"Check unattended startup","trust":"friend"}'
     if ($turn.text -ne 'Boot check received.') { throw 'No reply from the synthetic provider.' }

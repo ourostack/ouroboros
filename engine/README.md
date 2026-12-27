@@ -169,11 +169,15 @@ If both the daemon and observer die before recording exit, a session can stay in
 
 ### Start a Windows copy before anyone signs in
 
-Use a native Windows x64 install and [Register-OuroStartup.ps1](tools/Register-OuroStartup.ps1) from the matching source. Task Scheduler runs `ouro-v2 up --foreground` at boot, not at logon. It starts **the daemon**, not a desktop, WSL or an external sense. It does not raise trust: if the sandbox is unavailable, the default shell stays closed.
+Windows Task Scheduler starts `ouro-v2 up --foreground` at boot, without an interactive session. This starts the daemon, not external senses. If the sandbox is unavailable, the default shell stays closed.
 
-Use an existing, dedicated local account with **Log on as a batch job**, read access to the installation and provider file, and write access to its private bundle. Use fixed local paths. The task uses a limited S4U logon: no password is saved, and it cannot rely on a desktop keychain, encrypted files, mapped drives or Windows network credentials. Have the operator provision the lane's `--credential-file` outside the bundle, readable only by the account and administrators. The task records the path, never the value. Don't paste a credential into the command or use SYSTEM.
+**1. Check the account and files.** Use a native Windows x64 install and fixed local paths. The script creates no account and changes no file permissions.
 
-From an elevated PowerShell in `engine`, register once. The script neither creates an account nor changes file permissions. Stop any other supervisor of this bundle first.
+- Use a dedicated local account, not SYSTEM. It needs **Log on as a batch job**, read access to the install and write access to its private bundle.
+- Have the operator provision the lane's provider file outside the bundle, readable only by the account and administrators. Supply the path, never the value.
+- The task uses limited S4U logon without saving a password. Don't rely on a desktop keychain, EFS-encrypted files, mapped drives or Windows network credentials.
+
+**2. Register and try it.** Stop any other supervisor of this bundle. In elevated PowerShell, run [Register-OuroStartup.ps1](tools/Register-OuroStartup.ps1) from the matching source's `engine` directory. The last line starts the task now.
 
 ```powershell
 $exe = 'C:\Program Files\Ouro\ouro-v2.exe'
@@ -183,18 +187,18 @@ $task = .\tools\Register-OuroStartup.ps1 -Account Keeper -Executable $exe `
 Start-ScheduledTask -InputObject $task
 ```
 
-The last line tries the task now. Check the running copy from an account already trusted to read its private state:
+**3. Check the copy.** From an account trusted to read its private state, look for both `data.daemon_running` and `data.ready`. A running task alone isn't enough.
 
 ```powershell
 Get-ScheduledTaskInfo -TaskName 'Ouro-v2-keeper.ouro'
 & $exe status --bundle $bundle --json
 ```
 
-Look for both `data.daemon_running` and `data.ready`. A running task alone isn't enough. If no daemon answers, check `LastTaskResult` (`0x80070569` means batch logon is unavailable). Have the operator check the account policy and paths, then run `& $exe up --check --bundle $bundle --credential-file 'C:\Ouro Private\provider.json'` as the task account before retrying. Don't print `state\daemon.json`: it contains the control token.
+**If it doesn't start:** check `LastTaskResult` (`0x80070569` means batch logon is unavailable). Have the operator check the account policy and paths, then run `& $exe up --check --bundle $bundle --credential-file 'C:\Ouro Private\provider.json'` as the task account before retrying. Don't print `state\daemon.json`: it contains the control token.
 
-To stop now, run `& $exe down --bundle $bundle` with access to that state. The next boot starts it again. To prevent that, run `Disable-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'` as administrator. To retire the task or change paths, stop it and use `Unregister-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'` before registering again. The bundle and provider file stay in place.
+**To stop now:** run `& $exe down --bundle $bundle` with access to that state. To prevent the next boot from starting it again, run `Disable-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'` as administrator. To retire it or change paths, stop it and use `Unregister-ScheduledTask -TaskName 'Ouro-v2-keeper.ouro'` before registering again. The files stay in place.
 
-The Windows release check inspects the boot trigger and starts that task **on demand** in Session 0 under the disposable runner account, with a loopback provider and a separately launched test sense. It does not reboot Windows or prove the target account has access. For acceptance, the operations owner must restart the machine, leave everyone signed out, and confirm a new daemon since boot, a provider turn, a connected sense and a sandboxed tool at default trust. A manual start or a family-trust command does not count.
+**What still needs a reboot:** the Windows release check inspects the boot trigger and starts the task on demand in Session 0 under the disposable runner account, with a loopback provider and a separately launched test sense. It cannot prove a real boot or the target account's access. The operations owner must restart the machine, leave everyone signed out and confirm a new daemon since boot, a provider turn, a connected sense and a sandboxed tool at default trust. A manual start or a family-trust command does not count.
 
 ### Where a provider credential lives (`ouro-v2`)
 

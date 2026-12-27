@@ -23,12 +23,13 @@ function LocalItem([string]$Path, [bool]$Directory) {
 
 $exe = LocalItem $Executable $false
 $root = LocalItem $Bundle $true
+$bundlePath = $root.FullName.TrimEnd('\')
 $credential = LocalItem $CredentialFile $false
 if ($exe.Name -ne 'ouro-v2.exe' -or $root.Name -notmatch '^[\w .-]+\.ouro$' -or
     !(Test-Path -LiteralPath (Join-Path $root.FullName 'agent.json') -PathType Leaf)) {
     throw 'Use ouro-v2.exe and a .ouro directory containing agent.json. Use letters, numbers, spaces, dots, underscores or hyphens in its name.'
 }
-if (!$credential.Length -or $credential.FullName.StartsWith($root.FullName + '\', [StringComparison]::OrdinalIgnoreCase)) {
+if (!$credential.Length -or $credential.FullName.StartsWith($bundlePath + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Point -CredentialFile at a nonempty private file outside the bundle.'
 }
 if ($Account -match '[\\/@*?\[\]]' -or !(Get-LocalUser -Name $Account).Enabled) {
@@ -41,7 +42,7 @@ if (Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $name) {
 }
 $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$Account" -LogonType S4U -RunLevel Limited
 $action = New-ScheduledTaskAction -Execute $exe.FullName -WorkingDirectory $exe.DirectoryName `
-    -Argument ('up --foreground --bundle "{0}" --credential-file "{1}"' -f $root.FullName, $credential.FullName)
+    -Argument ('up --foreground --bundle "{0}" --credential-file "{1}"' -f $bundlePath, $credential.FullName)
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
 Register-ScheduledTask -TaskName $name -TaskPath '\' -Principal $principal -Action $action `
