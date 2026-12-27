@@ -100,7 +100,13 @@ impl Tools {
     pub fn waiting(&self, name: &str) -> Option<Waiting> {
         let (_, build) = (self.builds.iter()).find(|(built, _)| *built == name)?;
         let to = self.dirs.last()?.join(name);
-        self.can_get(name).then(|| build.waiting(&to))
+        self.can_get(name).then(|| {
+            if name == "whisper-cli" {
+                build.waiting_shared(&to)
+            } else {
+                build.waiting(&to)
+            }
+        })
     }
 
     /// Downloads `name` if this computer lacks it.
@@ -113,6 +119,8 @@ impl Tools {
                     build
                         .unpack(&to)
                         .or_else(|why| to.is_dir().then_some(()).ok_or(why))
+                } else if name == "whisper-cli" {
+                    build.fetch_isolated(&dir.join(name), true)
                 } else {
                     build.fetch(&dir.join(name))
                 }
@@ -149,36 +157,80 @@ impl Download {
     /// A shared data file, not a program. Each writer checks its own bytes before publication:
     /// an open descriptor to a common `.part` could keep writing even after another daemon's rename.
     pub fn fetch_shared(&self, to: &Path) -> Result<(), String> {
+        self.fetch_isolated(to, false)
+    }
+
+    fn fetch_isolated(&self, to: &Path, executable: bool) -> Result<(), String> {
         if to.is_file() {
-            return Ok(());
+            return self
+                .matches_digest(to)
+                .then_some(())
+                .ok_or_else(|| format!("{} does not match its expected checksum", to.display()));
         }
-        let got = self.download_shared(to);
+        let got = self.download_shared(to, executable);
         // A concurrent download can have succeeded even if ours failed.
-        Self::note(to, got.or_else(|why| self.is(to).then_some(()).ok_or(why)))
+        Self::note(
+            to,
+            got.or_else(|why| self.matches_digest(to).then_some(()).ok_or(why)),
+        )
     }
 
     fn writer_prefix(&self) -> String {
-        format!("{}.part-", self.sha256)
+        format!("{}.part-ouro-", self.sha256)
     }
 
-    fn download_shared(&self, to: &Path) -> Result<(), String> {
+    fn writers(&self, to: &Path) -> impl Iterator<Item = (u32, PathBuf)> + use<> {
+        let prefix = self.writer_prefix();
+        to.parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(move |entry| {
+                let name = entry.file_name();
+                let (pid, nonce) = name.to_str()?.strip_prefix(&prefix)?.split_once('-')?;
+                if nonce.is_empty() || !nonce.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                    return None;
+                }
+                let pid = pid.parse::<u32>().ok()?;
+                (pid != 0 && entry.file_type().ok()?.is_file()).then(|| (pid, entry.path()))
+            })
+    }
+
+    fn download_shared(&self, to: &Path, executable: bool) -> Result<(), String> {
         let dir = to.parent().unwrap_or(to);
         let name = to.file_name().unwrap_or_default().to_string_lossy();
         let io = |e: std::io::Error| format!("could not download {name}: {e}");
         std::fs::create_dir_all(dir).map_err(io)?;
         let pending = tempfile::Builder::new()
-            .prefix(&self.writer_prefix())
+            .prefix(&format!("{}{}-", self.writer_prefix(), std::process::id()))
             .tempfile_in(dir)
             .map_err(io)?
             .into_temp_path();
-        // Only a stopped download has the resumable name. One writer can take it.
-        let paused = self.part(to);
-        if let Err(e) = std::fs::rename(&paused, &pending)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(io(e));
+        // The daemon, not curl, owns the descriptor. After a crash, one new writer can
+        // claim those bytes by rename. An older CLI downloader may still own its plain .part.
+        let crashed = self
+            .writers(to)
+            .filter_map(|(pid, path)| (!crate::turn::is_os_pid_alive(pid)).then_some(path));
+        let paused = (!executable).then(|| self.part(to));
+        for path in paused.into_iter().chain(crashed) {
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                continue;
+            }
+            match std::fs::rename(path, &pending) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(e)),
+            }
         }
-        self.download_to(to, Some(pending))
+        self.download_to(to, Some(pending), executable)
     }
 
     /// Keeps why the last try for `to` failed beside it, for doctor, which is another process.
@@ -198,15 +250,9 @@ impl Download {
 
     /// Follow the furthest writer, not the sum of concurrent copies of the same bytes.
     pub fn waiting_shared(&self, to: &Path) -> Waiting {
-        let prefix = self.writer_prefix();
-        let writers = to
-            .parent()
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-            .map(|entry| entry.path());
+        let writers = self
+            .writers(to)
+            .filter_map(|(pid, path)| crate::turn::is_os_pid_alive(pid).then_some(path));
         Self::progress(to, writers)
     }
 
@@ -241,16 +287,21 @@ impl Download {
         if to.is_file() {
             return Ok(());
         }
-        self.download_to(to, None)
+        self.download_to(to, None, true)
     }
 
-    fn download_to(&self, to: &Path, pending: Option<tempfile::TempPath>) -> Result<(), String> {
+    fn download_to(
+        &self,
+        to: &Path,
+        pending: Option<tempfile::TempPath>,
+        executable: bool,
+    ) -> Result<(), String> {
         let name = to.file_name().unwrap_or_default().to_string_lossy();
         let fail = |why: String| format!("could not download {name}: {why}");
         let part = pending
             .as_deref()
             .map_or_else(|| self.part(to), Path::to_path_buf);
-        if !self.is(&part) {
+        if !self.matches_digest(&part) {
             let io = |e: std::io::Error| fail(e.to_string());
             std::fs::create_dir_all(to.parent().unwrap_or(to)).map_err(io)?;
             let mut file = std::fs::File::options()
@@ -280,6 +331,10 @@ impl Download {
             drop(file);
             if !out.status.success() {
                 if let Some(pending) = pending
+                    && !executable
+                    && !self
+                        .writers(to)
+                        .any(|(pid, other)| other != part && crate::turn::is_os_pid_alive(pid))
                     && !to.is_file()
                     && part.metadata().is_ok_and(|m| m.len() > 0)
                 {
@@ -287,7 +342,7 @@ impl Download {
                 }
                 return Err(fail(String::from_utf8_lossy(&out.stderr).trim().into()));
             }
-            if !self.is(&part) {
+            if !self.matches_digest(&part) {
                 if pending.is_none() && to.is_file() {
                     return Ok(());
                 }
@@ -295,15 +350,20 @@ impl Download {
                 return Err(fail("what came is not the file it should be".into()));
             }
         }
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            if let Err(e) = std::fs::set_permissions(&part, mode)
+                && pending.is_some()
+            {
+                return Err(fail(e.to_string()));
+            }
+        }
         if let Some(pending) = pending {
             return pending
                 .persist_noclobber(to)
                 .map_err(|e| fail(e.error.to_string()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o755));
         }
         std::fs::rename(&part, to).map_err(|e| fail(e.to_string()))
     }
@@ -339,7 +399,7 @@ impl Download {
         unpacked.map_err(|e| format!("could not unpack {}: {e}", archive.display()))
     }
 
-    fn is(&self, file: &Path) -> bool {
+    pub fn matches_digest(&self, file: &Path) -> bool {
         let mut hash = Sha256::new();
         std::fs::File::open(file)
             .and_then(|mut f| std::io::copy(&mut f, &mut hash))
@@ -351,6 +411,38 @@ impl Download {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_dead_writers_partial_can_resume_a_shared_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Download {
+            url: "file:///offline".into(),
+            sha256: format!("{:x}", Sha256::digest(b"complete")),
+        };
+        let mut writer = Command::new("true").spawn().unwrap();
+        assert!(writer.wait().unwrap().success());
+        let part = |pid| {
+            dir.path()
+                .join(format!("{}{pid}-fixture", model.writer_prefix()))
+        };
+        let live = part(std::process::id());
+        let dead = part(writer.id());
+        let user = dir.path().join("my model");
+        std::fs::write(&live, "working").unwrap();
+        std::fs::write(&user, "private").unwrap();
+        std::os::unix::fs::symlink(
+            &user,
+            dead.with_extension(format!("part-ouro-{}-link", writer.id())),
+        )
+        .unwrap();
+        std::fs::write(&dead, "complete").unwrap();
+        let to = dir.path().join("model.bin");
+        model.fetch_shared(&to).unwrap();
+        assert_eq!(std::fs::read(to).unwrap(), b"complete");
+        assert!(!dead.exists());
+        assert_eq!(std::fs::read(live).unwrap(), b"working");
+        assert_eq!(std::fs::read(user).unwrap(), b"private");
+    }
 
     #[test]
     fn a_program_that_comes_in_an_archive_is_unpacked_whole_or_not_at_all() {

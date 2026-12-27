@@ -1248,13 +1248,15 @@ fn files_join_the_running_turn_with_their_content_and_the_text_after_them() {
 #[derive(Debug, Default)]
 struct NewEar {
     online: AtomicBool,
-    tried: AtomicBool,
+    tries: std::sync::atomic::AtomicUsize,
+    download: Option<SlowEar>,
 }
 
 impl ouro_sense_host::transcribe::Transcriber for NewEar {
     fn transcribe(&self, _: &std::path::Path) -> Result<String, String> {
-        self.set_up()?;
-        Ok("call me back".into())
+        self.ready()
+            .then(|| "call me back".into())
+            .ok_or("not ready".into())
     }
 
     fn ready(&self) -> bool {
@@ -1262,9 +1264,37 @@ impl ouro_sense_host::transcribe::Transcriber for NewEar {
     }
 
     fn set_up(&self) -> Result<(), String> {
-        self.tried.store(true, Ordering::SeqCst);
+        let first = self.tries.fetch_add(1, Ordering::SeqCst) == 0;
+        if let Some(download) = &self.download {
+            if first {
+                download.0.pass();
+            }
+            self.online.store(true, Ordering::SeqCst);
+        }
         self.ready().then_some(()).ok_or("no network".into())
     }
+}
+
+#[test]
+fn a_burst_of_voice_notes_shares_one_setup_attempt() {
+    let ear = Arc::new(NewEar {
+        download: Some(SlowEar(Gate::default())),
+        ..NewEar::default()
+    });
+    let gate = &ear.download.as_ref().unwrap().0;
+    let runner = FnRunner::new(|_, _| TurnReply::Text("ok".into()));
+    let rig = rig_with(runner, |c| c.media.transcriber = Some(ear.clone()));
+    let (client, _) = connected(&rig, text_caps());
+    client.send_inbound(&voice_note(&rig, "first")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&voice_note(&rig, "second")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    gate.release();
+    wait_for("both transcripts", || {
+        host_events(&rig, "voice_note_transcribed").len() == 2
+    });
+    assert_eq!(ear.tries.load(Ordering::SeqCst), 1);
+    client.shutdown();
 }
 
 #[test]
@@ -1286,8 +1316,9 @@ fn a_voice_note_sent_during_set_up_is_answered_at_once_and_its_transcript_follow
     rig.host.get_ready_for_files();
     client.send_inbound(&dm("hello", "hello")).unwrap();
     assert!(rig.host.wait_idle(T));
-    assert!(
-        !ear.tried.load(Ordering::SeqCst),
+    assert_eq!(
+        ear.tries.load(Ordering::SeqCst),
+        0,
         "text needs no speech model"
     );
     texts.lock().unwrap().clear();

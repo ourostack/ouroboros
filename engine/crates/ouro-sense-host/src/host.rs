@@ -632,6 +632,25 @@ pub struct HostParts {
     pub telemetry: Arc<dyn TelemetrySink>,
 }
 
+type SpeechAttempt = OnceLock<Result<(), String>>;
+
+#[derive(Default)]
+struct FileSetup {
+    why: String,
+    speech: std::sync::Weak<SpeechAttempt>,
+}
+
+impl FileSetup {
+    fn speech_attempt(&mut self) -> Arc<SpeechAttempt> {
+        if let Some(attempt) = self.speech.upgrade() {
+            return attempt;
+        }
+        let attempt = Arc::new(SpeechAttempt::new());
+        self.speech = Arc::downgrade(&attempt);
+        attempt
+    }
+}
+
 struct Inner {
     config: HostConfig,
     auth: Authenticator,
@@ -652,8 +671,7 @@ struct Inner {
     held: Mutex<Vec<Job>>,
     /// Late files being opened, by key.
     unheard: Mutex<HashSet<String>>,
-    /// Why the last try to get what opening files needs failed.
-    cannot_open: Mutex<String>,
+    files: Mutex<FileSetup>,
     closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<HashSet<String>>, Condvar),
@@ -923,7 +941,7 @@ impl Host {
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
                 unheard: Mutex::new(HashSet::new()),
-                cannot_open: Mutex::new(String::new()),
+                files: Mutex::default(),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
@@ -1770,7 +1788,7 @@ impl Host {
         meta.remove("attachment_errors");
         meta.insert(LATE_FILE_META.into(), json!(true));
         p.transport_meta = Value::Object(meta);
-        let so_far = match lock(&self.inner.cannot_open).as_str() {
+        let so_far = match lock(&self.inner.files).why.as_str() {
             "" => String::new(),
             why => format!(" ({why}; trying again)"),
         };
@@ -1839,9 +1857,16 @@ impl Host {
             // ffmpeg first: it comes in seconds, the model that hears in minutes.
             let sees = media.get_ffmpeg.filter(|_| see).map_or(Ok(()), |get| get());
             let ear = media.transcriber.as_ref().filter(|_| hear);
-            let hears = ear.map_or(Ok(()), |ear| ear.set_up());
+            let hears = ear.map_or(Ok(()), |ear| {
+                // Notes that arrive together share just this attempt. The host holds no guard
+                // while downloading, and the last caller drops the result so a failure can retry.
+                let attempt = lock(&self.inner.files).speech_attempt();
+                attempt
+                    .get_or_init(|| if ear.ready() { Ok(()) } else { ear.set_up() })
+                    .clone()
+            });
             let why = sees.and(hears).err().unwrap_or_default();
-            let said = std::mem::replace(&mut *lock(&self.inner.cannot_open), why.clone());
+            let said = std::mem::replace(&mut lock(&self.inner.files).why, why.clone());
             if why.is_empty() {
                 continue;
             }

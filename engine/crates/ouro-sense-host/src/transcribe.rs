@@ -68,6 +68,8 @@ pub struct Whisper {
     pub model_dirs: Vec<PathBuf>,
     pub model: Download,
     pub tools: Tools,
+    #[cfg(unix)]
+    verified: std::sync::OnceLock<(String, std::fs::Metadata)>,
 }
 
 impl Whisper {
@@ -81,13 +83,18 @@ impl Whisper {
                 sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2".into(),
             },
             tools: Tools::of_this_computer(),
+            #[cfg(unix)]
+            verified: std::sync::OnceLock::new(),
         }
     }
 
     /// How the download of the model is going, if there is none here.
     pub fn waiting_for_model(&self) -> Option<Waiting> {
-        if find_model(&self.model_dirs).is_some() {
-            return None;
+        if let Some(path) = find_model(&self.model_dirs) {
+            return self
+                .check_model(&path)
+                .err()
+                .map(|e| Waiting::Failed(e.to_string()));
         }
         Some(self.model.waiting_shared(&self.download_path()?))
     }
@@ -97,7 +104,47 @@ impl Whisper {
     }
 
     fn find(&self) -> Result<WhisperCpp, Missing> {
-        WhisperCpp::discover_in(&self.model_dirs, &self.tools.dirs)
+        let found = WhisperCpp::discover_in(&self.model_dirs, &self.tools.dirs)?;
+        self.check_model(&found.model)?;
+        Ok(found)
+    }
+
+    fn check_model(&self, path: &Path) -> Result<(), Missing> {
+        // Only our shared download has a pinned digest. A person's own model can differ.
+        if self.download_path().as_deref() != Some(path) {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        let current = path.metadata().ok().filter(|meta| {
+            use std::os::unix::fs::MetadataExt;
+            // Two same-size rewrites can share a filesystem timestamp. Only remember a
+            // checksum once the file's change-time second has already ended.
+            std::time::UNIX_EPOCH
+                .elapsed()
+                .is_ok_and(|now| i128::from(meta.ctime()) < i128::from(now.as_secs()))
+        });
+        #[cfg(unix)]
+        if let (Some(meta), Some((sha, old))) = (&current, self.verified.get()) {
+            use std::os::unix::fs::MetadataExt;
+            if sha == &self.model.sha256
+                && meta.dev() == old.dev()
+                && meta.ino() == old.ino()
+                && meta.len() == old.len()
+                && meta.modified().ok() == old.modified().ok()
+                && meta.ctime() == old.ctime()
+                && meta.ctime_nsec() == old.ctime_nsec()
+            {
+                return Ok(());
+            }
+        }
+        if !self.model.matches_digest(path) {
+            return Err(Missing::InvalidModel(path.display().to_string()));
+        }
+        #[cfg(unix)]
+        if let Some(meta) = current {
+            let _ = self.verified.set((self.model.sha256.clone(), meta));
+        }
+        Ok(())
     }
 
     // A saved voice note can be read directly, without the inbound host's setup step.
@@ -122,7 +169,7 @@ impl Transcriber for Whisper {
     fn ready(&self) -> bool {
         match self.find() {
             Err(Missing::WhisperCli) => !self.tools.can_get("whisper-cli"),
-            Err(Missing::Model(_)) => false,
+            Err(Missing::Model(_) | Missing::InvalidModel(_)) => false,
             Ok(_) | Err(Missing::Converter) => true,
         }
     }
@@ -141,6 +188,10 @@ pub enum Missing {
     Converter,
     #[error("no whisper model in {0}")]
     Model(String),
+    #[error(
+        "the shared speech model at {0} failed its checksum; move it aside to download a fresh copy"
+    )]
+    InvalidModel(String),
 }
 
 #[derive(Debug, Clone)]
