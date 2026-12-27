@@ -312,32 +312,34 @@ const GLOB_MAY_GROW = /[`$]|[@?*+!]\(/
  * `d[sonarr]`, left over from quoted code, can't, and `fri*` can. This asks what the glob matches and never whether the shell
  * would expand it, because no reading of the text answers that safely. A `[…]` counts as any character, and a `*` or `?` that
  * could mean more than it says (git's crosses folders) counts as matching. In a program (`isShell` false) nothing joins or expands
- * it, and a `{…}` is a value put into text, so it counts as any text.
+ * it, a `{…}` is a value put into text, so it counts as any text, and a `.` may be a regular expression's, so it counts as any character.
  */
 function globCouldMatch(word: string, home: string, folder: "psyche" | "friends", command: string, program: string, isShell = true): boolean {
   const parts = word.split("/")
   const rest = parts.slice(parts.findIndex((part) => SHELL_GLOB.test(part)))
   if (isShell && /[*?]/.test(word) && (program === "git" || GLOB_MAY_GROW.test(command))) return true
-  if ((isShell && word.includes("{")) || rest.includes("..") || word.split("[").length !== word.split("]").length) return true
-  const pattern = new RegExp(`^${rest[0]!.replace(/\{[^}]*\}?|\[[^\]]*\]|[*?.+}]/g, (piece) => piece === "*" || /^[{}]/.test(piece) ? ".*" : piece === "." || piece === "+" ? `\\${piece}` : ".")}$`, "i")
+  if (rest.includes("..") || (isShell && (word.includes("{") || word.split("[").length !== word.split("]").length))) return true
+  const pattern = new RegExp(`^${rest[0]!.replace(/\{[^}]*\}?|\[[^\]]*\]?|[*?.+}]/g, (piece) => piece === "*" || /^[{}]/.test(piece) ? ".*" : (isShell && piece === ".") || piece === "+" ? `\\${piece}` : ".")}$`, "i")
   return fs.readdirSync(home).some((name) => pattern.test(name) && (insideAgentFolder(path.join(home, name), home, folder) || holdsAgentFolder(path.join(home, name), home)))
 }
 
 /** A stretch of shell with nothing in it that could open a comment, a here-document or a substitution, or match a file, and only simple quoted text. */
 const PLAIN_SHELL = String.raw`(?:[\w./~:=,@%+-]|[ \t]|>|>&|&&|;|\n|\||'[\w ./~:=,@%+&?()#-]*'|"[\w ./~:=,@%+&?()#-]*")*`
+/** Where a command's name stands: at the start or after a separator, so `sort jq '…'` hands no program to jq. */
+const COMMAND_STARTS = String.raw`(?:${PLAIN_SHELL}(?:&&|[;\n|])[ \t]*)?`
 const ONLY_PLAIN_SHELL = new RegExp(`^${PLAIN_SHELL}$`)
 /** Python, Node or jq given its program as text, or that program written to a file of its own kind. */
-const CODE_HEREDOC = new RegExp(String.raw`^(${PLAIN_SHELL}(?:(?:python3?|node)(?:[ \t]+[\w./~-]+)*|cat[ \t]*>[ \t]*[\w./~-]+\.(?:py|js|cjs|mjs|ts)))[ \t]*<<[ \t]*(['"])(\w+)\2[ \t]*\n(?:([\s\S]*?)\n)??\3(?=\n|$)`)
-const CODE_ARGUMENT = new RegExp(String.raw`^(${PLAIN_SHELL}(?:python3?[ \t]+-c|node[ \t]+(?:-e|--eval)|jq(?:[ \t]+-\w+)*))[ \t]+(?:'([^']*)'|"([^"\\$` + "`" + String.raw`!]*)")(?=[\s;|&]|$)`)
+const CODE_HEREDOC = new RegExp(String.raw`^(${COMMAND_STARTS}(?:(?:python3?|node)(?:[ \t]+[\w./~-]+)*|cat[ \t]*>[ \t]*[\w./~-]+\.(?:py|js|cjs|mjs|ts)))[ \t]*<<[ \t]*(['"])(\w+)\2[ \t]*\n(?:([\s\S]*?)\n)??\3(?=\n|$)`)
+const CODE_ARGUMENT = new RegExp(String.raw`^(${COMMAND_STARTS}(?:python3?[ \t]+-c|node[ \t]+(?:-e|--eval)|jq(?:[ \t]+-\w+)*))[ \t]+(?:'([^']*)'|"([^"\\$` + "`" + String.raw`!]*)")(?=[\s;|&]|$)`)
 /** What turns text in a program into file patterns or shell commands. */
-const CODE_USES_PATTERNS = /glob|fnmatch|system|popen|spawn|exec|subprocess|child_process|eval|shell/i
+const CODE_USES_PATTERNS = /glob|fnmatch|system|popen|spawn|exec|subprocess|child_process|eval|shell|webbrowser|ctypes|runpy/i
 /** What may stand beside a program that is read as code: none of these runs its input or its arguments, or removes a file. */
 const BESIDE_PROGRAMS = new Set(["python", "python3", "node", "cd", "cat", "echo", "ls", "head", "tail", "grep", "wc", "sort", "uniq", "cut", "jq", "curl", "date", "sleep", "true"])
 
 /** Options that make a BESIDE_PROGRAMS command run a command itself, or read its addresses and options from a file. */
-const RUNS_BY_OPTION = /\s(?:--(?:run|comp|conf)|-\w*K)/
-/** A letter outside a class: `fri*` names something to match, while `??`, `***` and `[0]` in a program are operators, masks and indexes. */
-const namesSomething = (pattern: string) => /[a-z]/i.test(pattern.replace(/\[[^\]]*\]?/g, ""))
+const RUNS_BY_OPTION = /\s(?:--(?:ru|co(?![lu]))|-[^-\s]\S*K|-K)/
+/** Up to three marks alone (`*`, `??`, `***`) are an operator or a mask in a program; anything longer may be a name to match. */
+const isOperatorOrMask = (word: string) => /^[*?]{1,3}$/.test(word)
 
 /** A program handed to Python, Node or jq, and the shell that ran before it. */
 interface HandedProgram { before: string; text: string }
@@ -384,7 +386,7 @@ function shellReachesFriendsStore(command: string, agentRoot: string): StoreReac
     ?? programs.map(({ before, text }) => wordsReachFriendsStore(`${moves(before)}\n${text}`, agentRoot, false)).find((reach) => reach !== null) ?? null
 }
 
-/** `isShell` says that the text is shell, where every glob is a file pattern; in a program only one that names something may be. */
+/** `isShell` says that the text is shell, where every glob is a file pattern; in a program an operator or a mask isn't one. */
 function wordsReachFriendsStore(command: string, agentRoot: string, isShell: boolean): StoreReach | null {
   const folder = "friends"
   const segments = command.split(PSYCHE_SHELL_SEPARATORS).map(shellWordsLoosely)
@@ -399,7 +401,7 @@ function wordsReachFriendsStore(command: string, agentRoot: string, isShell: boo
       if (program === "git" && /^(?:-m|--message|-F|--file)$/.test(words[index - 1] ?? "")) continue
       const word = shellHomeExpanded(raw)
       try {
-        if (!prose && isShellGlob(word) && (isShell || namesSomething(word))) {
+        if (!prose && isShellGlob(word) && (isShell || !isOperatorOrMask(word))) {
           // The folder the glob starts in, before its first wildcard segment.
           const parts = word.split("/")
           const literal = parts.slice(0, parts.findIndex((part) => SHELL_GLOB.test(part))).join("/")

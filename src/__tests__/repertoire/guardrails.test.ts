@@ -1413,6 +1413,12 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["that a Node program matches names with", `node - <<'E'\nfor (const d of names) if (d.match("fri*")) fs.rmSync(d)\nE`],
       ["that quotes hide in an option", `python3 -c 'print(\n"*")' > big; sort "--compress-"'program=sh' big`],
       ["with a value put into it in a program", `python3 - <<'E'\nif p.match(f"fri{x}*"): drop(p)\nE`],
+      ["of marks alone in a program", `python3 - <<'E'\nfor p in here:\n  if p.match("???????"): drop(p)\nE`],
+      ["of a class and a mark in a program", `python3 - <<'E'\nif p.match("[f]*"): drop(p)\nE`],
+      ["written as a regular expression", `node - <<'E'\nif (d.match("f.*s$") || d.match( "f.*s" )) drop(d)\nE`],
+      ["that sort runs by a shorter option", `python3 -c 'print(\n"*")' > big; sort --co=sh big`],
+      ["behind an option that looks like a jq filter", `python3 -c 'print(\n"*")' > big; sort jq '--compress-program=sh' big`],
+      ["that curl reads by a joined option", `cat > x.js <<'E'\noutput = "*"\nE\ncurl "-#K" x.js`],
     ])("still refuses a pattern %s (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
