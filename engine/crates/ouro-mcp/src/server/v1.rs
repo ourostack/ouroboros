@@ -18,7 +18,7 @@ use super::{
 use crate::util::lock;
 use serde_json::{Value, json};
 use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Why a conversation turn did not come back with a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,8 +60,9 @@ pub trait V1Driver: Send + Sync {
     /// Whether the daemon is up, which version runs and how busy it is. Never fails: a daemon
     /// that is down is reported as down.
     fn status(&self) -> ReadReply;
-    /// The agent's latest sessions and whether background work is running.
-    fn catchup(&self) -> Result<ReadReply, String>;
+    /// Check whether this session's reply can be previewed after reading the summaries:
+    /// the turn may have finished while the read was in progress.
+    fn catchup(&self, can_preview_reply: &dyn Fn() -> bool) -> Result<ReadReply, String>;
     /// The agent's newest diary lines with task and session counts.
     fn context(&self) -> Result<ReadReply, String>;
     /// What the agent wrote down about `query`.
@@ -81,7 +82,10 @@ pub(super) struct Session {
 #[derive(Default)]
 struct Replies {
     sending: usize,
-    missed: Vec<String>,
+    // Only the latest answer can be a preview. Its delivery or recovery owns it
+    // until a successful write, even while check_response is writing it.
+    latest: Weak<String>,
+    missed: Vec<Arc<String>>,
     announce: bool,
 }
 
@@ -102,7 +106,10 @@ impl Session {
 
     // The driver's cursor has already advanced. Keep only answers the transport
     // couldn't return, and re-arm a notice if its own response is lost.
-    fn track(&self, ctx: &CallContext, sending: bool, messages: Vec<String>) {
+    fn track(&self, ctx: &CallContext, sending: bool, messages: Vec<Arc<String>>) {
+        if sending && let Some(answer) = messages.last() {
+            lock(&self.replies).latest = Arc::downgrade(answer);
+        }
         let replies = Arc::clone(&self.replies);
         ctx.delivery.on_finish(move |written| {
             let mut replies = lock(&replies);
@@ -127,7 +134,7 @@ impl Session {
         };
         let mut messages = std::mem::take(&mut replies.missed);
         replies.announce = false;
-        messages.extend(pending);
+        messages.extend(pending.into_iter().map(Arc::new));
         if messages.is_empty() {
             let text = if replies.sending == 0 {
                 "no pending messages"
@@ -137,8 +144,9 @@ impl Session {
             return Ok(ToolCallResult::text(text).with_structured(json!({"messages": []})));
         }
         drop(replies);
-        let result = ToolCallResult::text(messages.join("\n\n---\n\n"))
-            .with_structured(json!({"messages": messages}));
+        let text: Vec<_> = messages.iter().map(|m| m.as_str()).collect();
+        let result = ToolCallResult::text(text.join("\n\n---\n\n"))
+            .with_structured(json!({"messages": text}));
         self.track(ctx, false, messages);
         Ok(result)
     }
@@ -230,7 +238,7 @@ impl<B: ServerBackend, D: V1Driver> V1Backend<B, D> {
         &self,
         args: &Value,
         driver: &dyn V1Driver,
-        recover: &mut Vec<String>,
+        recover: &mut Vec<Arc<String>>,
     ) -> ToolCallResult {
         let card = |code: &str| turn_card(code, &self.agent);
         let message = text_arg(args, "message");
@@ -266,9 +274,9 @@ fn read_result(r: ReadReply) -> ToolCallResult {
 }
 
 /// A finished turn as v1 answered it: the agent's reply text.
-fn turn_reply(turn: TurnResult, recover: &mut Vec<String>) -> ToolCallResult {
+fn turn_reply(turn: TurnResult, recover: &mut Vec<Arc<String>>) -> ToolCallResult {
     if turn.status == "refused" {
-        recover.push(turn.text.clone());
+        recover.push(Arc::new(turn.text.clone()));
         return ToolCallResult::text(turn.text.clone()).with_structured(json!({
             "status": "refused", "text": turn.text, "received": true, "retryable": false,
             "silent": false, "approval": null,
@@ -295,7 +303,7 @@ fn turn_reply(turn: TurnResult, recover: &mut Vec<String>) -> ToolCallResult {
     }
     let text = text.trim_start().to_string();
     if !silent && turn.status != "in_progress" {
-        recover.push(text.clone());
+        recover.push(Arc::new(text.clone()));
     }
     ToolCallResult::text(text).with_structured(json!({
         "status": turn.status,
@@ -429,7 +437,14 @@ impl<B: ServerBackend, D: V1Driver> ServerBackend for V1Backend<B, D> {
                 self.send_message(&args, driver, &mut recover)
             }
             "status" => read_result(driver.status()),
-            "catchup" => self.read("catchup", "sessions", driver.catchup()),
+            "catchup" => self.read(
+                "catchup",
+                "sessions",
+                driver.catchup(&|| {
+                    let replies = lock(&session.replies);
+                    replies.sending == 0 && replies.latest.upgrade().is_none()
+                }),
+            ),
             "get_context" => self.read("get_context", "diary, tasks or sessions", driver.context()),
             "get_task" => self.read("get_task", "tasks folder", driver.tasks()),
             "search_facts" => {
@@ -545,8 +560,14 @@ mod tests {
                 data: json!({"daemon": {"running": true}}),
             }
         }
-        fn catchup(&self) -> Result<ReadReply, String> {
-            self.reply()
+        fn catchup(&self, can_preview_reply: &dyn Fn() -> bool) -> Result<ReadReply, String> {
+            let mut reply = self.reply()?;
+            reply.data["last_message"] = json!(if can_preview_reply() {
+                "latest answer"
+            } else {
+                ""
+            });
+            Ok(reply)
         }
         fn context(&self) -> Result<ReadReply, String> {
             self.reply()
@@ -817,6 +838,10 @@ mod tests {
         let held = server
             .handle_tracked(&conn, call(2, "send_message"), &delivery)
             .unwrap();
+        let preview = |id| {
+            server.handle(&conn, call(id, "catchup")).unwrap()["result"]["structuredContent"]["last_message"].clone()
+        };
+        assert_eq!(preview(6), "");
         let poll = server.handle(&conn, call(3, "check_response")).unwrap();
         assert!(text(&poll["result"]).contains("No reply yet"));
         server.handle(
@@ -827,11 +852,17 @@ mod tests {
         let ready = conn.begin_write(&held);
         assert!(!ready);
         delivery.finish(ready);
-        let check = server.handle(&conn, call(4, "check_response")).unwrap();
+        let collection = Delivery::default();
+        let check = server
+            .handle_tracked(&conn, call(4, "check_response"), &collection)
+            .unwrap();
         assert_eq!(
             check["result"]["structuredContent"]["messages"],
             json!(["ready"])
         );
+        assert_eq!(preview(7), "");
+        collection.finish(conn.begin_write(&check));
+        assert_eq!(preview(8), "latest answer");
         let status = server.handle(&conn, call(5, "status")).unwrap();
         assert_eq!(status["result"]["content"].as_array().unwrap().len(), 1);
     }
