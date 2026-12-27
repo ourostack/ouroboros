@@ -41,6 +41,11 @@ export interface CliErrorCard {
 export interface CliDoorCard {
   id: string;
   group: string;
+  /**
+   * One line of 6 to 200 characters saying when to pick this over its neighbours, with at least three words that aren't
+   * in its name or description, and none of "always", "never", "do not", "use this whenever" or "you must".
+   * `npm run check:cards` checks it.
+   */
   when: string;
   effect: "read" | "write" | "consequential" | "person-only";
   errors: readonly CliErrorCard[];
