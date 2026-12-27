@@ -866,16 +866,6 @@ impl ArcStore {
                 }
                 TurnStatus::Pending => {
                     let attempt = turn.attempts + 1;
-                    // Keep the start of the original turn before a replay replaces it. A tool
-                    // send from that turn still counts, but one from the turn ahead does not.
-                    if turn.attempts > 0 && inbound_key.starts_with("imessage:") {
-                        tx.conn().execute(
-                            "UPDATE inbound_journal SET payload = json_insert(payload, '$.first_started_ms', t.last_started_ms)
-                             FROM turn_attempts t WHERE t.inbound_key = ?1 AND idempotency_key = ?1
-                             AND transport = 'imessage' AND t.last_started_ms IS NOT NULL",
-                            [inbound_key],
-                        )?;
-                    }
                     set_turn(
                         tx,
                         inbound_key,
@@ -1438,19 +1428,16 @@ impl ArcStore {
         })
     }
 
-    /// The turn may be finishing on a different attempt than the one that called
-    /// `send_message`. Read both ends from the journal, not the restarted host's clock.
+    /// A replay can finish after another turn in the same chat. Only sends bound
+    /// to this turn's own tool calls count, regardless of the inbound key's shape.
     pub fn echoes_imessage(&self, turn: &str, chat: &str, text: &str) -> Result<bool> {
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
                 "SELECT json_extract(p.payload, '$.text') FROM side_effect_journal j
                  JOIN side_effect_payloads p USING (idempotency_key)
-                 WHERE j.action = 'sense.outbound' AND j.status IN ('attempted', 'unknown', 'receipt')
-                   AND j.attempted_at_ms >= (
-                     SELECT coalesce(json_extract(i.payload, '$.first_started_ms'), t.last_started_ms)
-                     FROM turn_attempts t JOIN inbound_journal i ON i.idempotency_key = t.inbound_key
-                     WHERE t.inbound_key = ?1)
-                   AND instr(j.idempotency_key, 'tool:send_message:imessage:' || ?2 || ':') = 1
+                 JOIN runtime_blobs owner ON owner.key = 'send-turn:' || j.idempotency_key
+                 WHERE owner.body = json_quote(?1)
+                   AND j.action = 'sense.outbound' AND j.status IN ('attempted', 'unknown', 'receipt')
                    AND json_extract(p.payload, '$.transport') = 'imessage'
                    AND json_extract(p.payload, '$.conversation_id') = ?2",
             )?;
@@ -1465,7 +1452,7 @@ impl ArcStore {
     }
 
     /// A direct tool send also checks for late receipts. A handoff only needs to know
-    /// about unsettled text. Neither should present a live attempt as a warning in chat.
+    /// about unsettled text. The history window cannot expire a live upload.
     pub fn imessage_repeat(
         &self,
         chat: &str,
@@ -1479,8 +1466,9 @@ impl ArcStore {
             let key: Option<String> = tx.conn().query_row(
                 "SELECT j.idempotency_key FROM side_effect_journal j
                  JOIN side_effect_payloads p USING (idempotency_key)
-                 WHERE j.action = 'sense.outbound' AND j.attempted_at_ms >= ?1
+                 WHERE j.action = 'sense.outbound'
                    AND j.idempotency_key IS NOT ?2 AND p.payload_kind = 'non_approval'
+                   AND (j.status = 'attempted' OR j.attempted_at_ms >= ?1)
                    AND (j.status IN ('attempted', 'unknown') OR
                        (?2 IS NOT NULL AND j.status = 'receipt' AND EXISTS
                          (SELECT 1 FROM runtime_blobs WHERE key = 'send-check:' || j.idempotency_key)))
@@ -1624,10 +1612,31 @@ impl ArcStore {
     /// The target, which knows this key, says no attempt at it ever happened or will. Finish
     /// the reply's turn in the same transaction so recovery cannot replay it after a crash.
     pub fn record_refusal(&self, key: &str, turn_key: Option<&str>, now_ms: u64) -> Result<()> {
+        self.store_refusal(key, turn_key, None, now_ms)
+    }
+
+    /// A recovery refusal, like a recovery receipt, can only settle its own attempt.
+    pub fn record_attempt_refusal(&self, key: &str, attempt: u32, now_ms: u64) -> Result<()> {
+        self.store_refusal(key, None, Some(attempt), now_ms)
+    }
+
+    fn store_refusal(
+        &self,
+        key: &str,
+        turn_key: Option<&str>,
+        attempt: Option<u32>,
+        now_ms: u64,
+    ) -> Result<()> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if rec.status != SideEffectStatus::Attempted {
                 return Err(not_allowed(key, &rec, "only an attempt can be refused"));
+            }
+            if let Some(expected) = attempt {
+                if rec.attempts != expected {
+                    return Err(not_allowed(key, &rec, "another attempt owns the send"));
+                }
+                note_send_check(tx, key, "iMessage refused the send.", false)?;
             }
             set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
             let mark = |name: String| -> Result<()> {

@@ -1051,6 +1051,17 @@ fn a_mid_turn_update_to_the_turns_own_reply_to_is_sent_once_and_kept_once_in_his
         world.outbox.sent(),
         [("chat-9".to_string(), UPDATE_TEXT.to_string())]
     );
+    let store = world.daemon.arc_store().unwrap();
+    assert!(
+        store
+            .echoes_imessage("imessage:imessage:inbound-0", "chat-9", UPDATE_TEXT)
+            .unwrap()
+    );
+    assert!(
+        !store
+            .echoes_imessage("imessage:imessage:inbound-1", "chat-9", UPDATE_TEXT)
+            .unwrap()
+    );
     let history = world.history("imessage:chat-9");
     let note = history
         .iter()

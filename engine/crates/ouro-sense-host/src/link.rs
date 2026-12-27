@@ -77,6 +77,7 @@ fn checked_receipt(params: &OutboundParams, value: Value) -> Result<Value, LinkE
 struct PendingRequest {
     tx: Sender<Reply>,
     on_ok: Option<OnOkHook>,
+    checking_receipt: bool,
 }
 
 pub struct SenseLink {
@@ -288,7 +289,26 @@ impl SenseLink {
     ) -> Result<(u64, mpsc::Receiver<Reply>), LinkError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        lock(&self.pending).insert(id, PendingRequest { tx, on_ok });
+        {
+            let mut pending = lock(&self.pending);
+            // The sense processes requests serially. A second lookup could spend
+            // its deadline in the queue and discard a refusal reported only once.
+            let checking_receipt = method == method::OUTBOUND_RECEIPT;
+            if checking_receipt && pending.values().any(|p| p.checking_receipt) {
+                return Err(LinkError::Rejected(RpcError::new(
+                    code::UNCONFIRMED,
+                    "another iMessage receipt check is in progress",
+                )));
+            }
+            pending.insert(
+                id,
+                PendingRequest {
+                    tx,
+                    on_ok,
+                    checking_receipt,
+                },
+            );
+        }
         let value = serde_json::to_value(params).unwrap_or(Value::Null);
         let method = method.to_string();
         if let Err(e) = self.send_stamped(

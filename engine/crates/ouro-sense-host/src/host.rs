@@ -4982,6 +4982,33 @@ impl Host {
                 // Only a receipt can make a spoken approval eligible for an answer.
                 return approval.is_none();
             }
+            // A recovery lookup can carry a retryable transport code and still say
+            // definitively that nothing went. Don't retry it or hide it as unknown.
+            let recovering_message = retry.filter(|_| {
+                link.sense_id == "imessage"
+                    && params.transport == "imessage"
+                    && params.kind == OutboundKind::Message
+                    && approval.is_none()
+            });
+            if let Some(attempt) = recovering_message
+                && error.imessage_refused()
+                && self.plain_answer(key)
+            {
+                if let Err(error) =
+                    self.inner
+                        .store
+                        .record_attempt_refusal(key, attempt, self.now())
+                {
+                    self.alert("outbound_refusal_not_saved", key, &error.to_string());
+                    return false;
+                }
+                self.alert(
+                    "outbound_failed",
+                    key,
+                    "iMessage refused the send; nothing was sent",
+                );
+                return true;
+            }
             let refused = match &error {
                 LinkError::Rejected(e) => Some(e),
                 LinkError::Disconnected | LinkError::Timeout => None,
@@ -5027,12 +5054,7 @@ impl Host {
                         && approval.is_none()
                         && self.plain_answer(key) =>
                 {
-                    if let Some(attempt) = retry
-                        && link.sense_id == "imessage"
-                        && params.transport == "imessage"
-                        && params.kind == OutboundKind::Message
-                        && !error.imessage_refused()
-                    {
+                    if let Some(attempt) = recovering_message {
                         let detail = failure_detail(&self.inner.config.redactor, &e.message);
                         return self.park_imessage(
                             key,

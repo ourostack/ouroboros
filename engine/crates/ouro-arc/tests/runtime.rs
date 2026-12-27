@@ -18,11 +18,11 @@ fn inbound<'a>(key: &'a str, payload: &'a serde_json::Value) -> InboundEvent<'a>
 fn a_send_binding_survives_restart_without_rebinding_to_a_changed_file() {
     let b = bundle();
     let first = store_in(b.path());
-    first.bind_send("step-and-call", "file-a").unwrap();
+    first.bind_send("turn", "step-and-call", "file-a").unwrap();
     drop(first);
     let back = store_in(b.path());
-    back.bind_send("step-and-call", "file-a").unwrap();
-    assert!(back.bind_send("step-and-call", "file-b").is_err());
+    back.bind_send("turn", "step-and-call", "file-a").unwrap();
+    assert!(back.bind_send("turn", "step-and-call", "file-b").is_err());
     assert_eq!(
         back.bound_send("step-and-call").unwrap().as_deref(),
         Some("file-a")
@@ -343,6 +343,7 @@ fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
     other.retry_with_same_key(key, 3).unwrap();
     assert!(store.retry_planned_attempt(key, generation, 4).is_err());
     assert!(!store.expire_attempt(key, generation, 4).unwrap());
+    assert!(store.record_attempt_refusal(key, generation, 4).is_err());
     assert!(
         store
             .record_attempt_receipt(key, generation, &late, 4)
@@ -353,6 +354,11 @@ fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
         SideEffectStatus::Attempted
     );
     assert!(other.expire_attempt(key, generation + 1, 5).unwrap());
+    assert!(
+        store
+            .record_attempt_refusal(key, generation + 1, 6)
+            .is_err()
+    );
     assert!(
         store
             .record_attempt_receipt(key, generation + 1, &late, 6)
