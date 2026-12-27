@@ -135,7 +135,10 @@ impl Recovery<'_> {
                 Some(job) => Ok(job),
                 None => sense_job(self.run, self.agents_dir, bundle, self.id),
             };
-            let able = job.as_ref().map(|job| job.loadable(self.run));
+            let able = match &job {
+                Ok(job) => job.loadable(self.run),
+                Err(_) => Ok(()),
+            };
             // Asking launchd takes seconds on a busy Mac, and it may have reconnected meanwhile.
             if (self.connected)() {
                 continue;
@@ -146,9 +149,7 @@ impl Recovery<'_> {
                 self.tell(failed.as_deref());
             }
             let done = job.and_then(|job| {
-                let done = able
-                    .unwrap_or(Ok(()))
-                    .and_then(|()| self.restart(&job, tries));
+                let done = able.and_then(|()| self.restart(&job, tries));
                 if done.is_err() && !job.loaded(self.run) {
                     unloaded = Some(job);
                 }
@@ -489,7 +490,7 @@ mod tests {
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let label = format!("bot.ouro.test.frozen-sense.{}", std::process::id());
         let job = json!({"Label": label, "RunAtLoad": true, "KeepAlive": true,
-            "ThrottleInterval": 5, "ProgramArguments":
+            "ThrottleInterval": 20, "ProgramArguments":
             [program, "--sense-socket", root.join("state/sense.sock")]});
         let plist = dir.join("mail.plist");
         std::fs::write(&plist, job.to_string()).unwrap();
