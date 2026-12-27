@@ -15,6 +15,7 @@
 
 use crate::ax::{AxRef, OutcomeBuilder, OutcomeState};
 use crate::doctor_report::Line;
+use crate::launchd_check::UpdateJob;
 use crate::previous::{self, Hold};
 use crate::{ExecResult, TOOL_NAME, failure, updater};
 use ouro_core::{Clock, SystemClock};
@@ -728,21 +729,67 @@ fn manual_line(installed: Option<&str>) -> Line {
     }
 }
 
+fn enabled_line(job: UpdateJob, pending: Option<String>) -> Line {
+    let why = match job {
+        UpdateJob::Unsupported => {
+            return Line::green(
+                "update",
+                format!(
+                    "updates only by hand here, since automatic updates run under macOS launchd: run `{TOOL_NAME} update`"
+                ),
+            );
+        }
+        UpdateJob::Loaded => {
+            return Line::green(
+                "update",
+                pending.unwrap_or_else(|| {
+                    "automatic updates are on; this copy's loaded LaunchAgent matches this install".into()
+                }),
+            );
+        }
+        UpdateJob::Missing => {
+            "this copy can't start its update job because it has no LaunchAgent plist"
+        }
+        UpdateJob::Unloaded => "this copy's LaunchAgent is not loaded",
+        UpdateJob::Inactive => "this copy's LaunchAgent is loaded but not running",
+        UpdateJob::Drift => "the loaded LaunchAgent doesn't match its plist",
+        UpdateJob::Mismatch => "the LaunchAgent doesn't start this copy from this install",
+        UpdateJob::Unreadable => "doctor couldn't verify this copy's LaunchAgent",
+    };
+    let next = pending.unwrap_or_else(|| format!("run `{TOOL_NAME} update` by hand"));
+    Line {
+        unread: true,
+        ..Line::green("update", format!("`autoUpdate` is on, but {why}; {next}"))
+    }
+}
+
 /// Doctor's `update` line. A rollback that still needs attention takes precedence over
 /// checking for newer releases, even when automatic updates have since been turned off.
-pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Option<&Hold>) -> Line {
-    let green = |says: &str| Line::green("update", says.to_string());
-    if on && !cfg!(target_os = "macos") {
-        return green(&format!(
-            "updates only by hand here, since automatic updates run under macOS launchd: run `{TOOL_NAME} update`"
-        ));
+pub(crate) fn line(
+    on: bool,
+    job: UpdateJob,
+    installed: Option<&str>,
+    state: &State,
+    hold: Option<&Hold>,
+) -> Line {
+    if on && job == UpdateJob::Unsupported {
+        return enabled_line(job, None);
     }
     if let Some(hold) = hold.filter(|_| on) {
-        return green(&hold.why());
+        let mut line = enabled_line(job, None);
+        if line.unread {
+            line.says.push_str(&format!(
+                "; automatic updates are also on hold until {}",
+                ouro_arc::format_iso8601_utc(hold.until_ms)
+            ));
+        } else {
+            line.says = hold.why();
+        }
+        return line;
     }
     // A rollback is news while its build is installed; one it could not check, until another
     // build is.
-    if cfg!(target_os = "macos")
+    if job != UpdateJob::Unsupported
         && let Some(failed) = &state.failed
         && (installed == Some(failed.from.as_str())
             || (!failed.rolled_back && installed == Some(failed.tag.as_str())))
@@ -754,10 +801,14 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                     "the automatic update to {} failed at {when} ({}), so {} was put back",
                     failed.tag, failed.why, failed.from
                 ),
-                if on {
+                if on && job == UpdateJob::Loaded {
                     format!(
-                        "a newer release installs at the next lull; `{TOOL_NAME} update --version {}` tries this one again",
+                        "a newer release can be tried at the next lull; `{TOOL_NAME} update --version {}` tries this one again",
                         failed.tag
+                    )
+                } else if on {
+                    format!(
+                        "automatic updates aren't verified; run `{TOOL_NAME} update --check` to check for a newer release"
                     )
                 } else {
                     format!(
@@ -786,9 +837,7 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
         };
     }
     if on {
-        waiting(installed, state)
-            .map(|says| green(&says))
-            .unwrap_or_else(|| green("installs a newer release by itself at a lull"))
+        enabled_line(job, waiting(installed, state))
     } else {
         manual_line(installed)
     }
@@ -1443,15 +1492,27 @@ mod tests {
         assert!(text.contains("wait until 2023-11-14T22:13:20"), "{text}");
         assert!(text.contains("`ouro-v2 update`"), "{text}");
 
-        if cfg!(target_os = "macos") {
-            let doctor = line(true, Some(OLD), &State::default(), Some(&hold));
-            assert!(doctor.ok);
-            assert!(
-                doctor.says.contains("wait until 2023-11-14"),
-                "{}",
-                doctor.says
-            );
-        }
+        let doctor = line(
+            true,
+            UpdateJob::Loaded,
+            Some(OLD),
+            &State::default(),
+            Some(&hold),
+        );
+        assert!(doctor.ok);
+        assert!(
+            doctor.says.contains("wait until 2023-11-14"),
+            "{}",
+            doctor.says
+        );
+        let missing = line(
+            true,
+            UpdateJob::Missing,
+            Some(OLD),
+            &State::default(),
+            Some(&hold),
+        );
+        assert!(missing.unread && missing.says.contains("on hold until 2023-11-14"));
 
         *world.hold.borrow_mut() = None;
         run(&world);
@@ -1895,13 +1956,11 @@ mod tests {
         world.release = Some(NEWER);
         *world.turns.borrow_mut() = vec![1];
         assert!(matches!(run(&world), Done::Waiting(_)));
-        if cfg!(target_os = "macos") {
-            let red = line(true, Some(OLD), &world.state(), None);
-            assert!(!red.ok);
-            assert!(red.says.contains("v2-alpha.48 failed"), "{}", red.says);
-            let next = "v2-alpha.49 has waited to install since";
-            assert!(red.says.contains(next), "{}", red.says);
-        }
+        let red = line(true, UpdateJob::Loaded, Some(OLD), &world.state(), None);
+        assert!(!red.ok);
+        assert!(red.says.contains("v2-alpha.48 failed"), "{}", red.says);
+        let next = "v2-alpha.49 has waited to install since";
+        assert!(red.says.contains(next), "{}", red.says);
     }
 
     #[test]
@@ -1910,10 +1969,7 @@ mod tests {
         assert!(matches!(run(&world), Done::Waiting(_)));
         let state = world.state();
         assert_eq!(state.looked_ms, world.now.get());
-        if !cfg!(target_os = "macos") {
-            return;
-        }
-        let says = line(true, Some(OLD), &state, None).says;
+        let says = line(true, UpdateJob::Loaded, Some(OLD), &state, None).says;
         let at = ouro_arc::format_iso8601_utc;
         for part in [
             format!("{NEW} has waited to install since {}", at(state.seen_ms)),
@@ -1923,13 +1979,21 @@ mod tests {
         ] {
             assert!(says.contains(&part), "{part}: {says}");
         }
+        // A saved wait doesn't prove the job is still loaded.
+        let unloaded = line(true, UpdateJob::Unloaded, Some(OLD), &state, None);
+        assert!(unloaded.unread && unloaded.says.contains("not loaded"));
+        assert!(unloaded.says.contains(&says), "{}", unloaded.says);
+        assert!(unloaded.says.contains("`ouro-v2 update`"));
         // Someone installed it by hand, and the job hasn't looked since.
-        let says = line(true, Some(NEW), &state, None).says;
-        assert!(says.contains("at a lull"), "{says}");
+        let says = line(true, UpdateJob::Loaded, Some(NEW), &state, None).says;
+        assert!(
+            !says.contains("has waited") && says.contains("loaded"),
+            "{says}"
+        );
 
         world.auto_update.set(false);
         assert!(matches!(run(&world), Done::Held(_)));
-        let says = line(true, Some(OLD), &world.state(), None).says;
+        let says = line(true, UpdateJob::Loaded, Some(OLD), &world.state(), None).says;
         assert!(says.contains("`autoUpdate` is off for slugger"), "{says}");
         assert!(!says.contains("turn(s)"), "{says}");
     }
@@ -2174,24 +2238,29 @@ mod tests {
         let failed = state.failed.as_ref().unwrap();
         assert!(failed.rolled_back);
 
-        let red = line(true, Some(OLD), &state, None);
-        if cfg!(target_os = "macos") {
-            assert!(!red.ok);
-            assert_eq!(red.area, "update");
-            assert!(red.says.contains("v2-alpha.48 failed"), "{}", red.says);
-            assert!(
-                red.says.contains("v2-alpha.47 was put back"),
-                "{}",
-                red.says
-            );
-            let manual = line(false, Some(OLD), &state, None);
-            assert!(!manual.ok && manual.says == red.says);
-            assert!(manual.fix.unwrap().contains("`autoUpdate` is off"));
-            // Once another build is installed, the line is about that one.
-            assert!(line(true, Some("v2-alpha.49"), &state, None).ok);
-        } else {
-            assert!(red.ok && red.says.contains("only by hand"), "{}", red.says);
-        }
+        let red = line(true, UpdateJob::Loaded, Some(OLD), &state, None);
+        assert!(!red.ok);
+        assert_eq!(red.area, "update");
+        assert!(red.says.contains("v2-alpha.48 failed"), "{}", red.says);
+        assert!(
+            red.says.contains("v2-alpha.47 was put back"),
+            "{}",
+            red.says
+        );
+        let manual = line(false, UpdateJob::Missing, Some(OLD), &state, None);
+        assert!(!manual.ok && manual.says == red.says);
+        assert!(manual.fix.unwrap().contains("`autoUpdate` is off"));
+        let missing = line(true, UpdateJob::Missing, Some(OLD), &state, None);
+        assert!(!missing.ok && missing.says == red.says);
+        assert!(missing.fix.unwrap().contains("`ouro-v2 update --check`"));
+        // Once another build is installed, the line is about that one.
+        assert!(line(true, UpdateJob::Loaded, Some("v2-alpha.49"), &state, None).ok);
+        let other = line(true, UpdateJob::Unsupported, Some(OLD), &state, None);
+        assert!(
+            other.ok && other.says.contains("only by hand"),
+            "{}",
+            other.says
+        );
 
         // It never tries the same bad build again; a newer one installs.
         world.steps.borrow_mut().clear();
@@ -2268,17 +2337,15 @@ mod tests {
         let state = broken.state();
         assert!(!state.failed.as_ref().unwrap().rolled_back);
         // The new build is still installed, and the line stays red until another is.
-        let red = line(true, Some(NEW), &state, None);
-        assert!(line(true, Some("v2-alpha.49"), &state, None).ok);
-        if cfg!(target_os = "macos") {
-            assert!(!red.ok);
-            let fix = red.fix.unwrap();
-            assert!(
-                fix.contains("ouro-v2 update --version v2-alpha.47")
-                    && fix.contains("ouro-v2 restart --agent slugger"),
-                "{fix}"
-            );
-        }
+        let red = line(true, UpdateJob::Missing, Some(NEW), &state, None);
+        assert!(line(true, UpdateJob::Loaded, Some("v2-alpha.49"), &state, None).ok);
+        assert!(!red.ok);
+        let fix = red.fix.unwrap();
+        assert!(
+            fix.contains("ouro-v2 update --version v2-alpha.47")
+                && fix.contains("ouro-v2 restart --agent slugger"),
+            "{fix}"
+        );
     }
 
     /// Real launchd, under a label of the test's own: both runs find no job, both ask for one.
@@ -2341,19 +2408,15 @@ mod tests {
     #[test]
     fn the_line_says_what_this_install_does() {
         let state = State::default();
-        let on = line(true, Some(OLD), &state, None);
-        let off = line(false, None, &state, None);
+        let on = line(true, UpdateJob::Unsupported, Some(OLD), &state, None);
+        let off = line(false, UpdateJob::Missing, None, &state, None);
         assert!(on.ok && off.ok && off.unread);
         assert!(
             off.says.contains("without a verified v2 release tag"),
             "{}",
             off.says
         );
-        if cfg!(target_os = "macos") {
-            assert!(on.says.contains("at a lull"), "{}", on.says);
-        } else {
-            assert!(on.says.contains("only by hand"), "{}", on.says);
-        }
+        assert!(on.says.contains("only by hand"), "{}", on.says);
     }
 
     /// The real job, launchd and restarts, with the real v2-alpha.74 as the build before and this
