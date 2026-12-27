@@ -188,6 +188,71 @@ describe("runSelfUpdate", () => {
     expect(m.deps.notifyDeferred).toHaveBeenLastCalledWith(expect.stringContaining("below the 250 MB floor"), new Date(NOW).toISOString())
   })
 
+  it("lets the woken agent run the suggested retry and keeps the newer pass's result", async () => {
+    const m = machine()
+    let busy = false
+    m.deps.acquireLock = () => {
+      if (busy) return null
+      busy = true
+      return () => { busy = false }
+    }
+    m.deps.memory = () => ({ availableBytes: 1, floorBytes: 2 })
+    m.deps.notifyDeferred = () => "caretaker"
+    await runSelfUpdate(m.deps)
+    m.deps.now = () => NOW + 86_400_000
+    let retry
+    m.deps.wakeDeferred = async () => {
+      m.deps.now = () => NOW + 86_401_000
+      m.deps.memory = () => null
+      retry = await runSelfUpdate(m.deps)
+    }
+    await runSelfUpdate(m.deps)
+    expect(retry).toMatchObject({ outcome: "updated" })
+    expect(m.state?.outcome).toBe("updated")
+    expect(busy).toBe(false)
+  })
+
+  it("does not wake a second time when a worker already started the turn but the acknowledgement timed out", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-wake-timeout-"))
+    const root = path.join(homeDir, "AgentBundles", "caretaker.ouro")
+    fs.mkdirSync(root, { recursive: true })
+    fs.writeFileSync(path.join(root, "agent.json"), JSON.stringify({ sync: { enabled: true } }))
+    const local = createDefaultSelfUpdateDeps({ homeDir, socketPath: path.join(homeDir, "test.sock") })
+    const m = machine()
+    let now = NOW
+    let busy = false
+    const deps: SelfUpdateDeps = {
+      ...m.deps, readState: local.readState, writeState: local.writeState, notifyDeferred: local.notifyDeferred, wakeDeferred: local.wakeDeferred,
+      acquireLock: () => busy ? null : m.release,
+      now: () => now, diskSpace: () => ({ freeBytes: 0, neededBytes: 1 }),
+    }
+    const wake = vi.mocked(sendDaemonCommand).mockReset().mockImplementation(async (_socket, command) => {
+      if (command.kind !== "private.wake") throw new Error("expected a private wake")
+      const decision = await requestPrivateTurnDecision({
+        ...command, origin: "daemon.private.wake", providerLane: "inner", reason: command.reason!,
+        triggerSource: command.triggerSource!, originRefs: command.originRefs!, budgetClass: command.budgetClass!,
+      }, {
+        bundlesRoot: path.join(homeDir, "AgentBundles"),
+        resolveProviderLane: () => ({ lane: "inner", provider: "fake", model: "test", source: "agent.json" }),
+      })
+      const executions = path.join(root, "state", "private-runtime", "executions")
+      fs.mkdirSync(executions, { recursive: true })
+      fs.writeFileSync(path.join(executions, `${decision.receiptId}.json`), JSON.stringify({ receiptId: decision.receiptId, idempotencyKey: decision.idempotencyKey, requestFingerprint: decision.requestFingerprint }))
+      busy = true
+      throw new Error("dispatch timed out")
+    })
+    await runSelfUpdate(deps)
+    now += 86_400_000
+    expect((await runSelfUpdate(deps)).state?.noticeWoken).toBe(true)
+    expect(local.readState()?.noticeWoken).toBeUndefined()
+    busy = false
+    now += 3_600_000
+    await runSelfUpdate(deps)
+    expect(wake).toHaveBeenCalledOnce()
+    expect(local.readState()?.noticeWoken).toBe(true)
+    expect(local.readState()?.noticeError).toBeUndefined()
+  })
+
   it("carries the last known wait from older records without sending raw installer output to an agent", async () => {
     const state: SelfUpdateState = {
       schemaVersion: 1, lastRunAt: new Date(NOW - 86_400_000).toISOString(), currentVersion: "0.1.0-alpha.805",
@@ -720,7 +785,7 @@ describe("runSelfUpdate", () => {
     expect(roomy.deps.reclaimDisk).not.toHaveBeenCalled()
   })
 
-  it.each(["daemon", "intent", "missing current"])("keeps a previous release needed by %s even when npm would not fit", async reason => {
+  it.each(["daemon", "intent", "missing current", "unknown daemon", "silent daemon"])("protects the previous release under disk pressure: %s", async reason => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-protected-"))
     try {
       const cli = path.join(homeDir, ".ouro-cli")
@@ -731,12 +796,14 @@ describe("runSelfUpdate", () => {
       if (reason !== "missing current") fs.mkdirSync(path.join(versions, current))
       fs.symlinkSync(path.join(versions, current), path.join(cli, "CurrentVersion"))
       fs.symlinkSync(path.join(versions, previous), path.join(cli, "previous"))
+      const socketPath = path.join(homeDir, "test.sock")
+      if (reason === "silent daemon") fs.writeFileSync(socketPath, "")
       const m = machine({
-        current, daemonVersion: reason === "daemon" ? previous : null,
+        current, daemonVersion: reason === "daemon" ? previous : reason === "unknown daemon" ? "unknown" : null,
         intent: reason === "intent" ? { schemaVersion: 1, mode: "latest", targetVersion: previous } : null,
       })
       m.deps.diskSpace = withNpm => ({ freeBytes: 170, neededBytes: withNpm ? 220 : 160 })
-      m.deps.reclaimDisk = createDefaultSelfUpdateDeps({ homeDir }).reclaimDisk
+      m.deps.reclaimDisk = createDefaultSelfUpdateDeps({ homeDir, socketPath }).reclaimDisk
       m.deps.install = async (_version, _found, beforeNpm) => { beforeNpm(); return "npmjs" }
       expect((await runSelfUpdate(m.deps)).outcome).toBe("install-failed")
       expect(fs.existsSync(path.join(versions, previous))).toBe(true)
