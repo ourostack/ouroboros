@@ -30,9 +30,9 @@ export interface DaemonManagedAgent {
   /** Rereads the agent's vault config into the daemon's cache. A restart calls it, so the new worker gets what
    *  `ouro vault config set` or `ouro connect` wrote since the daemon last read the vault. */
   refreshRuntimeCredentials?: () => Promise<void>
-  /** Runs the worker inside this process instead of spawning `entry`. It uses this process's credentials, and is never
-   *  unloaded when idle: stopping it would free nothing. */
-  startInProcess?: () => ChildProcess
+  /** Runs the worker inside this process instead of spawning `entry`, or returns null to have it spawned after all.
+   *  Inside, it uses this process's credentials and is never unloaded when idle: stopping it would free nothing. */
+  startInProcess?: () => ChildProcess | null
 }
 
 export interface DaemonAgentSnapshot {
@@ -127,6 +127,8 @@ interface AgentRuntimeState {
   config: DaemonManagedAgent
   snapshot: DaemonAgentSnapshot
   process: ChildProcess | null
+  /** The worker runs in this process, not in one of its own. */
+  inProcess: boolean
   startInFlight: boolean
   startAttemptedAtMs: number | null
   startAttemptId: number
@@ -340,6 +342,7 @@ export class DaemonProcessManager {
         displacedReason: null,
         idleTimer: null,
         idleUnloading: false,
+        inProcess: false,
         idleUnloadPromise: null,
         snapshot: {
           name: agent.name,
@@ -457,7 +460,7 @@ export class DaemonProcessManager {
       const runCwd = getRepoRoot()
       const entryScript = path.join(getRepoRoot(), "dist", state.config.entry)
 
-      if (!state.config.startInProcess && this.existsSyncFn && !this.existsSyncFn(entryScript)) {
+      if (this.existsSyncFn && !this.existsSyncFn(entryScript)) {
         state.snapshot.status = "crashed"
         emitNervesEvent({
           level: "error",
@@ -489,9 +492,11 @@ export class DaemonProcessManager {
           ? [`--max-old-space-size=${this.workerMaxOldSpaceMb}`]
           : []
         const args = [...nodeArgs, entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
-        if (state.config.startInProcess) {
+        const inside = state.config.startInProcess?.() ?? null
+        state.inProcess = inside !== null
+        if (inside) {
           bootstrap = null
-          child = state.config.startInProcess()
+          child = inside
         } else {
           bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
           child = this.spawnFn("node", args, {
@@ -613,7 +618,7 @@ export class DaemonProcessManager {
         meta: {
           agent,
           pid: child.pid ?? null,
-          ...(state.config.startInProcess ? { inProcess: true } : {}),
+          ...(state.inProcess ? { inProcess: true } : {}),
           cwd: runCwd,
           ...(this.workerMaxOldSpaceMb !== null ? { maxOldSpaceMb: this.workerMaxOldSpaceMb } : {}),
         },
@@ -1228,7 +1233,7 @@ export class DaemonProcessManager {
 
   private canIdleUnload(state: AgentRuntimeState): boolean {
     return this.workerIdleMs !== null
-      && !state.config.startInProcess
+      && !state.inProcess
       && !this.shutdownRequested
       && !state.stopRequested
       && state.process !== null
