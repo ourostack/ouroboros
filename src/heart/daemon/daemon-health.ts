@@ -4,6 +4,18 @@ import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { LogEvent } from "../../nerves"
 
+/** Owner channels and bundle pushes share the same grace period for transient outages. */
+export const OUTAGE_NOTICE_THRESHOLD_MS = 15 * 60_000
+
+/** "4 min", "2 h 14 min", "13 h". */
+export function formatOutageDuration(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000))
+  if (minutes < 60) return `${minutes} min`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`
+}
+
 export interface DegradedComponent {
   component: string
   reason: string

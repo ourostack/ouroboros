@@ -14,7 +14,7 @@ import * as path from "path"
 import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, type PendingMessage } from "../mind/pending"
 import { emitNervesEvent } from "../nerves/runtime"
 import { writeJsonAtomicSync } from "./atomic-file"
-import { formatOutageDuration, OWNER_OUTAGE_THRESHOLD_MS } from "./daemon/owner-channel-outage"
+import { formatOutageDuration, OUTAGE_NOTICE_THRESHOLD_MS } from "./daemon/daemon-health"
 import { tryAcquireSyncLockSync } from "./sync-lock"
 
 interface SyncFailureStreak {
@@ -272,7 +272,7 @@ function notifyBundleSync(agentRoot: string, failure: BundleSyncFailure | null, 
   if (!failure || !push || since === null || last?.since === since) return
   // Two attempts and 15 min: Copilot 2026-12-27, give transient failures the owner outage grace period;
   // derived from the existing outage policy. A repeated key refusal needs an access check, not a longer wait.
-  if (push.consecutiveFailures < 2 || (push.cause !== "key" && now - since < OWNER_OUTAGE_THRESHOLD_MS)) return
+  if (push.consecutiveFailures < 2 || (push.cause !== "key" && now - since < OUTAGE_NOTICE_THRESHOLD_MS)) return
   const elapsed = now - since < 60_000 ? "less than a minute" : formatOutageDuration(now - since)
   queue(since, `At ${new Date(now).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(since).toISOString()}). ${pushReason(push)}`)
 }
