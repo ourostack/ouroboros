@@ -977,8 +977,8 @@ export class OuroDaemon {
   private readonly schedulerFireVerifier?: OuroDaemonOptions["schedulerFireVerifier"]
   private readonly schedulerFireConsumer?: OuroDaemonOptions["schedulerFireConsumer"]
   private readonly orphanStartupDrain: (socketPath: string) => Promise<void>
-  /** The habit runs this daemon started, by receipt. `slowWorker` is the start time of a worker that was slow to answer and may still be at it. */
-  private readonly habitRuns = new Map<string, { habit: string; startedMs: number; state: "going" | "ended"; slowWorker?: string }>()
+  /** The habit runs this daemon started, by receipt. One that failed or was cut off is taken out. */
+  private readonly habitRuns = new Map<string, { habit: string; ended: boolean }>()
   private readonly socketAnswering: (socketPath: string) => Promise<boolean>
   private readonly externalEventSourceReadiness: (agent: string, source: string) => Promise<void>
   private readonly hasLocalAgentBundle: (agent: string) => boolean
@@ -2008,7 +2008,14 @@ export class OuroDaemon {
    * next timer wake is refused as its duplicate. If that run is gone and no other was tried, it runs again once.
    */
   private async handleHabitWake(command: Extract<DaemonCommand, { kind: "private.wake" }>, habit: HabitFile): Promise<DaemonResponse> {
-    if (TIMER_HABIT_SOURCES.includes(String(command.triggerSource)) && this.habitIsRunning(command.agent, habit)) {
+    if (TIMER_HABIT_SOURCES.includes(String(command.triggerSource))
+      && [...this.habitRuns.values()].some((run) => !run.ended && run.habit === `${command.agent}:${habit.name}`)) {
+      emitNervesEvent({
+        component: "daemon",
+        event: "daemon.habit_wake_still_running",
+        message: "habit wake skipped because an earlier run of it is still going",
+        meta: { agent: command.agent, habitName: habit.name, triggerSource: command.triggerSource },
+      })
       return this.skippedHabitDispatchResponse({ agent: command.agent, habitName: habit.name, skipReason: "an earlier run of it is still going" })
     }
     const response = await this.startHabitRun(command, habit)
@@ -2025,37 +2032,29 @@ export class OuroDaemon {
   }
 
   private async startHabitRun(command: Extract<DaemonCommand, { kind: "private.wake" }>, habit: HabitFile): Promise<DaemonResponse> {
-    const run = { habit: `${command.agent}:${habit.name}`, startedMs: Date.now(), state: "going" as const }
+    const run = { habit: `${command.agent}:${habit.name}`, ended: false }
     let receiptId = ""
+    const over = (endedWell: boolean): void => {
+      if (endedWell) run.ended = true
+      else this.habitRuns.delete(receiptId)
+    }
     try {
       const response = await this.handlePrivateRuntimeWake(command, (decision) => {
         receiptId = decision.receiptId
         this.habitRuns.set(receiptId, run)
       })
-      if (receiptId) this.habitRuns.set(receiptId, { ...run, state: "ended" })
+      over(true)
       return response
     } catch (error) {
-      if (error instanceof PrivateRuntimeDispatchTimeoutError) this.habitRuns.set(receiptId, { ...run, slowWorker: this.habitWorkerStart(command.agent) })
-      else this.habitRuns.delete(receiptId)
+      if (error instanceof PrivateRuntimeDispatchTimeoutError) void error.over.then(over)
+      else over(false)
       throw error
     }
   }
 
-  private habitWorkerStart(agent: string): string {
-    const worker = this.processManager.listAgentSnapshots().find((snapshot) => snapshot.name === agent && snapshot.channel === "private-runtime")
-    return worker?.status === "running" ? String(worker.startedAt) : "gone"
-  }
-
-  private habitIsRunning(agent: string, habit: HabitFile): boolean {
-    return [...this.habitRuns.values()].some((run) => run.habit === `${agent}:${habit.name}`
-      && run.state === "going"
-      && (run.slowWorker === undefined || run.slowWorker === this.habitWorkerStart(agent))
-      && !(habit.lastRun !== null && Date.parse(habit.lastRun) >= run.startedMs))
-  }
-
   /** Whether the habit is still due, the run behind `receiptId` is gone (none is going), and no other timer run was tried since it fell due. */
   private onlyRunWasLost(agent: string, habit: HabitFile, receiptId: string): boolean {
-    if (this.habitRuns.get(receiptId)?.state === "ended") return false
+    if (this.habitRuns.get(receiptId)?.ended) return false
     const nowMs = Date.now()
     if (!evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs)?.due) return false
     const sinceMs = cadenceDueSinceMs(habit.cadence, habit.lastRun, nowMs)

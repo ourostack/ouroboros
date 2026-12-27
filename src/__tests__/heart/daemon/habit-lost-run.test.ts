@@ -34,13 +34,13 @@ describe("a habit run cut off by a stop or a crash", () => {
   }
 
   /** A daemon that has just started, whose worker answers each run with `run`. */
-  function daemon(run: () => Promise<void>, worker: { status: string; startedAt: string } = { status: "running", startedAt: "worker-1" }) {
+  function daemon(run: () => Promise<void>) {
     const dispatchToAgent = vi.fn(run)
     const created = new OuroDaemon({
       socketPath: path.join(bundlesRoot, "daemon.sock"),
       bundlesRoot,
       processManager: {
-        listAgentSnapshots: () => [{ name: "slugger", channel: "private-runtime", ...worker }],
+        listAgentSnapshots: () => [{ name: "slugger", channel: "private-runtime", status: "running", startedAt: "" }],
         startAgent: async () => undefined,
         dispatchToAgent,
       },
@@ -54,7 +54,6 @@ describe("a habit run cut off by a stop or a crash", () => {
     } as never)
     return {
       dispatchToAgent,
-      worker,
       send: (command: Parameters<OuroDaemon["handleCommand"]>[0]) => created.handleCommand(command),
       /** What the scheduler's overdue check, or launchd, sends at `ms`. */
       async wake(ms: number, trigger: HabitRunTrigger = "overdue"): Promise<unknown> {
@@ -119,13 +118,19 @@ describe("a habit run cut off by a stop or a crash", () => {
     expect(going.dispatchToAgent).toHaveBeenCalledTimes(1)
   })
 
-  it("waits for a run that was slow to answer until its worker is gone", async () => {
-    const slow = daemon(async () => { throw new PrivateRuntimeDispatchTimeoutError("timed out") })
+  it.each([
+    ["was cancelled, failed or lost its worker", false, "woke private runtime for slugger"],
+    ["ended well but wasn't recorded as done", true, "duplicate"],
+  ] as const)("leaves a run that was slow to answer alone until it is over: it %s", async (_name, endedWell, then) => {
+    let over!: (endedWell: boolean) => void
+    const slow = daemon(async () => { throw new PrivateRuntimeDispatchTimeoutError("timed out", new Promise((resolve) => { over = resolve })) })
     await expect(slow.wake(at(9, 1))).rejects.toThrow("timed out")
     await expect(slow.wake(at(9, 10))).resolves.toMatchObject({ message: expect.stringContaining("still going") })
-    slow.worker.status = "stopped"
+    over(endedWell)
+    await Promise.resolve()
     slow.dispatchToAgent.mockImplementation(endsWell)
-    await expect(slow.wake(at(9, 15))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+    await expect(slow.wake(at(9, 15))).resolves.toMatchObject({ message: expect.stringContaining(then) })
+    await expect(slow.wake(at(9, 1, 10))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
   })
 
   it.each(["launchd", "manual"] as const)("never follows a %s run that is still going with a second one", async (trigger) => {
@@ -141,15 +146,6 @@ describe("a habit run cut off by a stop or a crash", () => {
     await first
     await expect(running.wake(at(9, 15))).resolves.toBe("not due")
     expect(running.dispatchToAgent).toHaveBeenCalledTimes(1)
-  })
-
-  it("runs the next day after a slow run that finished without its answer being heard", async () => {
-    const slow = daemon(async () => { throw new PrivateRuntimeDispatchTimeoutError("timed out") })
-    await expect(slow.wake(at(9, 1))).rejects.toThrow("timed out")
-    vi.setSystemTime(at(9, 20))
-    await endsWell()
-    slow.dispatchToAgent.mockImplementation(endsWell)
-    await expect(slow.wake(at(9, 1, 10))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
   })
 
   it("isn't repeated when it ended but couldn't be recorded as done", async () => {

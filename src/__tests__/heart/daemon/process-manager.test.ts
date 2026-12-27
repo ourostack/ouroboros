@@ -4,6 +4,7 @@ import { EventEmitter } from "events"
 import {
   DaemonProcessManager,
   type DaemonManagedAgent,
+  PrivateRuntimeDispatchTimeoutError,
 } from "../../../heart/daemon/process-manager"
 import * as nervesRuntime from "../../../nerves/runtime"
 
@@ -2281,6 +2282,29 @@ describe("daemon process manager", () => {
     await expect(dispatch).rejects.toThrow("private-runtime dispatch failed")
 
     sendCallback?.(new Error("late IPC callback"))
+  })
+
+  it("tells whoever waited for a timed-out dispatch when its turn is over", async () => {
+    const child = new MockChild()
+    spawn.mockReturnValue(child)
+    now.mockReturnValue(1_000)
+    const manager = new DaemonProcessManager({ agents, spawn, now, setTimeoutFn, clearTimeoutFn })
+    await manager.startAgent("slugger")
+    const timedOut = async () => {
+      const dispatch = manager.dispatchToAgent("slugger", { type: "habit" }, { timeoutMs: 10 }).catch((error) => error)
+      const { dispatchId } = child.send.mock.calls.at(-1)?.[0] as { dispatchId: string }
+      timers.at(-1)?.cb()
+      const error = await dispatch
+      expect(error).toBeInstanceOf(PrivateRuntimeDispatchTimeoutError)
+      return { dispatchId, over: (error as PrivateRuntimeDispatchTimeoutError).over }
+    }
+    const [well, cancelled, lost] = [await timedOut(), await timedOut(), await timedOut()]
+    child.emit("message", { type: "ouro.privateRuntimeDispatchResult", dispatchId: well.dispatchId, ok: true })
+    child.emit("message", { type: "ouro.privateRuntimeDispatchResult", dispatchId: cancelled.dispatchId, ok: false, error: "cancelled" })
+    await expect(well.over).resolves.toBe(true)
+    await expect(cancelled.over).resolves.toBe(false)
+    child.emit("exit", 1, null)
+    await expect(lost.over).resolves.toBe(false)
   })
 
   it("drops a timed-out startup dispatch when startup eventually succeeds", async () => {
