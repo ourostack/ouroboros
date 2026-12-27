@@ -1,0 +1,1 @@
+- The macOS builds of `ouro-v2` and its senses are now notarized by Apple and run with its hardened runtime, so a Mac can check with Apple that they were scanned and come from us.
