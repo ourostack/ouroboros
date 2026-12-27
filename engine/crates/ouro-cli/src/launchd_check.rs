@@ -432,14 +432,14 @@ mod tests {
             check_jobs("slugger", Path::new(BUNDLE), &mut report, &run);
             report
         };
-        let missing = report(true, Err("no such domain".into()));
+        let missing = report(true, Err("Could not find domain for user gui: 501".into()));
         assert_eq!(missing["ok"], true);
         assert_eq!(missing["diagnostics"][0]["code"], "launchd_gui_missing");
         let denied = report(true, Err("Operation not permitted".into()));
         assert_eq!(denied["diagnostics"][0]["code"], "launchd_gui_check_failed");
         assert_eq!(report(true, Ok(String::new()))["diagnostics"], json!([]));
         assert_eq!(
-            report(false, Err("no such domain".into()))["diagnostics"],
+            report(false, Err("Could not find domain for user gui: 501".into()))["diagnostics"],
             json!([])
         );
     }

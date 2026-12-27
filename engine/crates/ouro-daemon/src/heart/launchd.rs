@@ -108,7 +108,12 @@ pub enum GuiError {
 /// The user's launchd desktop domain, not a promise that a child can register a GUI app.
 pub fn check_gui(run: Runner<'_>, domain: &str) -> Result<(), GuiError> {
     run("launchctl", &["print", domain]).map(drop).map_err(|e| {
-        if e.contains("Could not find domain for user gui:") || e.contains("no such domain") {
+        // The second is macOS's answer for a user who has processes here but no desktop.
+        let missing = [
+            "Could not find domain for user gui:",
+            "Domain does not support specified action",
+        ];
+        if missing.iter().any(|said| e.contains(said)) {
             GuiError::NoLogin(domain.into(), e)
         } else {
             GuiError::CheckFailed(domain.into(), e)
@@ -1020,12 +1025,19 @@ mod tests {
         submit(&answering("\t\"bot.ouro.v2.slugger\" => enabled\n")).unwrap();
 
         calls.borrow_mut().clear();
-        let nobody = |program: &str, args: &[&str]| match args {
-            ["print", "gui/501"] => Err("Could not find domain for user gui: 501".into()),
-            _ => mac(&own, &[], &calls)(program, args),
+        let answers = |said: &'static str| {
+            let (own, calls) = (&own, &calls);
+            move |program: &str, args: &[&str]| match args {
+                ["print", "gui/501"] => Err(said.to_string()),
+                _ => mac(own, &[], calls)(program, args),
+            }
         };
-        let e = submit(&nobody).unwrap_err();
-        assert!(e.contains("no graphical login for gui/501"), "{e}");
+        let elsewhere = "Could not print domain: 125: Domain does not support specified action";
+        let nobody = answers("Bad request.\nCould not find domain for user gui: 501");
+        for run in [&answers(elsewhere), &nobody] {
+            let e = submit(run).unwrap_err();
+            assert!(e.contains("no graphical login for gui/501"), "{e}");
+        }
         let service = Service::new(&nobody, "x", "/x.plist".into()).unwrap();
         assert!(service.reload(&nobody, Duration::ZERO).is_err());
         assert!(!calls.borrow().iter().any(|c| c.contains("bootout")));

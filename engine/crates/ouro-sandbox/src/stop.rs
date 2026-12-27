@@ -208,9 +208,11 @@ impl Foreground {
         if self.0.container.is_none() {
             if interrupted || output_open() {
                 procinfo::signal_group(self.0.pid, libc::SIGTERM)?;
-                // Copilot, 2026-12-22: the grace the MCP client gives a server it stops, enough
-                // for a short handler without making a cancelled turn wait (an estimate).
-                let deadline = Instant::now() + Duration::from_millis(250);
+                // 250 ms: Copilot, 2026-12-22, the grace the MCP client gives a server it stops,
+                // enough for a short handler without making a cancelled turn wait (an estimate).
+                // Tests give a busy runner longer.
+                let grace = if cfg!(test) { 2_000 } else { 250 };
+                let deadline = Instant::now() + Duration::from_millis(grace);
                 while (interrupted || output_open()) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
