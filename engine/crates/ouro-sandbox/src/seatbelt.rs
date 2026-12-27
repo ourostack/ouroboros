@@ -113,9 +113,13 @@ pub fn profile(
 pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxError> {
     let resolved = paths::resolve(spec)?;
     let mut profile = profile(&resolved, &paths::system_read_paths(), spec.network);
-    if spec.guest {
+    let path = if spec.guest {
         profile.push_str(&guest_rules());
-    }
+        // Guests can run the system's timeout, but not the Perl wrapper.
+        SYSTEM_PATH.into()
+    } else {
+        crate::timeout::on_path(SYSTEM_PATH.into())
+    };
     let mut command = Command::new(SANDBOX_EXEC);
     command
         .arg("-p")
@@ -125,11 +129,23 @@ pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxE
         .args(&cmd.args)
         .current_dir(&cmd.cwd)
         .env_clear()
-        .env("PATH", crate::timeout::on_path(SYSTEM_PATH.into()))
+        .env("PATH", path)
         .envs(cmd.env.iter().map(|(k, v)| (k, v)));
     Ok(Launch {
         command,
         backend: BackendKind::Seatbelt,
         container: None,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn a_guest_can_run_the_timeout_its_shell_finds() -> Result<(), Box<dyn std::error::Error>> {
+    let mut spec = SandboxSpec::locked_down("guest");
+    spec.guest = true;
+    let script = "if command -v timeout; then timeout 1 true; else test ! -x /usr/bin/timeout; fi";
+    let cmd = CommandSpec::new("/bin/sh", &["-c", script], "/");
+    let out = prepare(&spec, &cmd)?.command.output()?;
+    assert!(out.status.success(), "{out:?}");
+    Ok(())
 }

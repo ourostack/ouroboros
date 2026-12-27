@@ -1,1 +1,1 @@
-On macOS, `ouro-v2` shell calls now find Ouro's `timeout` before any installed copy. This keeps a command under `timeout` from holding the call open after the shell stops. To use another copy, name it by its full path.
+On macOS, `ouro-v2` now puts its own `timeout` first for Family turns and the agent's own work so the command stops with the shell call. To use another copy, name it by its full path. Guests still use the system's `timeout` where available.
