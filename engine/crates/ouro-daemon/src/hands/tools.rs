@@ -2640,6 +2640,7 @@ fn outbound_files(value: &Value) -> Result<Vec<OutboundFile>, String> {
 
 pub struct BaseToolsSpec<'a> {
     pub bundle_root: &'a Path,
+    pub event_relay: Option<crate::senses::events::Relay>,
     pub workspace_root: &'a Path,
     pub store: Arc<ArcStore>,
     pub sandbox: Arc<Sandbox>,
@@ -2819,6 +2820,7 @@ pub fn build_base_tools_with_credentials(
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
         .with_copies(Arc::clone(&spec.copies))
+        .with_event_relay(spec.event_relay)
         .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));
