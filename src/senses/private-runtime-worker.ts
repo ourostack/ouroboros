@@ -451,10 +451,16 @@ function readPriorSessionSummary(agentRoot: string, operationId: string | null):
   }
 }
 
+function turnOutcomeOf(result: unknown): unknown {
+  return result && typeof result === "object" && "turnOutcome" in result ? result.turnOutcome : undefined
+}
+
 export function createPrivateRuntimeWorker(
   runTurn: (options: PrivateRuntimeWorkerRunOptions) => Promise<unknown> = (options) => runPrivateRuntimeTurn(options),
   hasPendingWork: (pendingDir?: string) => boolean = defaultHasPendingWork,
   nowSource: () => number = () => Date.now(),
+  /** For a worker inside the daemon, which a stop doesn't end: what it cut off or hadn't started is left as if its process had died, so it is still due. */
+  stopped?: AbortSignal,
 ): PrivateRuntimeWorkerController {
   let running = false
   const queue: QueueEntry[] = []
@@ -632,6 +638,10 @@ export function createPrivateRuntimeWorker(
         activeCompletion = currentCompletion
         nextExternalEventHeartbeat = undefined
         nextCompletion = undefined
+        if (stopped?.aborted) {
+          currentExternalEventHeartbeat?.()
+          throw stopped.reason
+        }
         const currentHabitRun: PreparedHabitRun | null = currentReason === "habit" && currentHabitName
           ? await prepareHabitRun(currentHabitName, currentTrigger, new Date(nowSource()).toISOString())
           : null
@@ -720,10 +730,9 @@ export function createPrivateRuntimeWorker(
           })
         }
         currentExternalEventHeartbeat?.()
+        if (stopped?.aborted && (turnErrors.length > 0 || turnOutcomeOf(turnResult) === "aborted")) throw stopped.reason
         if (currentExternalEvent) {
-          const turnOutcome = turnResult && typeof turnResult === "object" && "turnOutcome" in turnResult
-            ? turnResult.turnOutcome
-            : undefined
+          const turnOutcome = turnOutcomeOf(turnResult)
           const failureReason = turnErrors.length > 0 || turnOutcome === "errored"
             ? "private-runtime external-event turn failed"
             : blockedAutonomyTurn || turnOutcome === "blocked" || turnOutcome === "suspended"
@@ -800,8 +809,7 @@ export function createPrivateRuntimeWorker(
         // approved private-turn decision, which only the daemon issues, so the
         // run ends here and the pending work waits for the next authorized turn.
         if (hasPendingWork(currentHabitRun?.paths.pendingDir)) {
-          if (currentExternalEvent && (turnErrors.length > 0
-            || (turnResult && typeof turnResult === "object" && "turnOutcome" in turnResult && turnResult.turnOutcome === "errored"))) {
+          if (currentExternalEvent && (turnErrors.length > 0 || turnOutcomeOf(turnResult) === "errored")) {
             finalizeCurrentHabitRun()
             settleCurrentCompletion()
             break
