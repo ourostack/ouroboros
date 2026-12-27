@@ -2,7 +2,7 @@
 
 `ouro.bot` is the `npx`-friendly bootstrap wrapper for [`@ouro.bot/cli`](https://www.npmjs.com/package/@ouro.bot/cli) — the Ouroboros agent harness.
 
-[ouroboros.bot](https://ouroboros.bot/) · [GitHub (`ourostack/ouroboros`)](https://github.com/ourostack/ouroboros) · [Rust v2 Engine Preview](https://github.com/ourostack/ouroboros/tree/main/engine)
+[ouroboros.bot](https://ouroboros.bot/) · [GitHub (`ourostack/ouroboros`)](https://github.com/ourostack/ouroboros) · [Ouroboros v2](https://github.com/ourostack/ouroboros#two-engines-one-bundle-format)
 
 ## Quickstart
 
@@ -32,10 +32,11 @@ ouro version                # show the installed ouro and ouro-v2
 ouro rollback               # go back after an update broke something
 ```
 
-## v1 (npm) and Rust v2 (`ouro-v2`)
+## v1 or v2?
 
-- **Today (`npx ouro.bot@latest`)**: installs and runs the shipping TypeScript **v1** alpha runtime (`@ouro.bot/cli`).
-- **Next (`ouro-v2`, preview)**: the clean-sheet 22-crate Rust v2 engine lives under [`engine/`](https://github.com/ourostack/ouroboros/tree/main/engine) with standalone cross-platform binaries (`v2-*` prereleases on GitHub Releases), native Apple SwiftUI and Windows WinUI 3 companions, and a lossless, reversible `.ouro` bundle cutover path documented in [`docs/migrations/v1-to-v2-cutover.md`](https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md).
+Ouroboros has two engines, and this command works with both. **New here? Pick v2, which is in beta:** [install it first](https://github.com/ourostack/ouroboros#install-v2), then run the command above, and the agent you make runs on v2. Without `ouro-v2` on the machine, you get v1, which takes survival fixes only.
+
+[What beta means](https://github.com/ourostack/ouroboros#two-engines-one-bundle-format) · [Moving an agent from v1 to v2, and back](https://github.com/ourostack/ouroboros/blob/main/docs/migrations/v1-to-v2-cutover.md)
 
 ## Links
 

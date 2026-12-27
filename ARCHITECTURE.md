@@ -26,14 +26,14 @@ The names describe; they never gate. `check-dag.py` checks which crate may depen
 
 | Aspect | v1 TypeScript (`src/`, `@ouro.bot/cli`) | v2 Rust (`engine/`, `ouro-v2`) |
 |---|---|---|
-| **Distribution** | Shipping alpha on npm (`npx ouro.bot@latest`, Node >= 22.12) | Preview on `main` (`v2-*` cross-platform binaries, distroless container, `SHA256SUMS.txt`, SLSA provenance) |
+| **Distribution** | npm (`npx ouro.bot@latest`, Node >= 22.12) | GitHub releases (`v2-*` cross-platform binaries, `SHA256SUMS.txt`, SLSA provenance) and a distroless container |
 | **Continuity store** | File-backed JSON under `arc/` | Bundled SQLite WAL (`state/ouro.db`) with CAS generations + deterministic git-synced `arc/` snapshots + reversible v1 import |
 | **Senses** | In-repo adapters under `src/senses/` | Isolated out-of-process plugins (`engine/senses/*`) speaking **Sense Protocol v1** (`sense-ahp`, `sense-teams`, `sense-imessage`, `sense-telegram`, `sense-mail`, `sense-voice`, `sense-a2a`) |
 | **Protocols & extensions** | Stdio MCP bridge + bundled skills | MCP `2025-11-25` (stdio + Streamable HTTP + App Views + OAuth 2.1), ACP (`acp-serve`), pinned Agent Plugins 1.0 (`plugins/`), native OS sandboxing (`ouro-sandbox`), in-process sub-agents |
 | **Human surfaces** | Terminal CLI | Thin Ouro AX CLI (`ouro-v2`) + native Ouro HX companions ([macOS SwiftUI](engine/apps/apple/README.md) & [Windows WinUI 3](engine/apps/windows/README.md)) over loopback Control API |
 | **v2 Simplifications** | — | Single-source Ouro AX CLI + native Ouro HX apps, native AHP `1.0.0` (`sense-ahp`), hosted encrypted mail (`sense-mail`, no local cleartext listener), and extracted product verticals (`plugins/`) |
 
-For the full Rust v2 design and crate dependency graph, see [`engine/README.md`](engine/README.md) and [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](docs/rfc/0001-ouroboros-v2-rust-engine.md). For step-by-step migration with lossless rollback, see [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md).
+[What state each engine is in, and which to pick](README.md#two-engines-one-bundle-format). For the full Rust v2 design and crate dependency graph, see [`engine/README.md`](engine/README.md) and [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](docs/rfc/0001-ouroboros-v2-rust-engine.md). For step-by-step migration with lossless rollback, see [`docs/migrations/v1-to-v2-cutover.md`](docs/migrations/v1-to-v2-cutover.md).
 
 The sections below document the v1 runtime currently shipped via `@ouro.bot/cli` and the bundle/policy contracts preserved across both engines.
 

@@ -567,10 +567,13 @@ jobs:
           PREVIOUS: ${{ needs.resolve-version.outputs.previous }}
         run: |
           DIST="${{ runner.temp }}/release-dist"
+          # The page opens with what the README says about v2's state, then lists the changes.
+          sed -n '/<!-- v2-state:start -->/,/<!-- v2-state:end -->/{/<!--/!p;}' README.md > "$RUNNER_TEMP/state.md"
           # This creates the tag. Never "Latest": that is v1's npm release, which coverage.yml reads.
           gh release create "$VERSION" "$DIST"/ouro-v2-* "$DIST/SHA256SUMS.txt" \
             --target "$GITHUB_SHA" \
             --title "Ouroboros $VERSION" \
+            --notes-file "$RUNNER_TEMP/state.md" \
             --generate-notes \
             --notes-start-tag "$PREVIOUS" \
             --latest=false

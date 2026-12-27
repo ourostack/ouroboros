@@ -1,0 +1,1 @@
+- **v2 is in beta.** The README, the npm page and every new `ouro-v2` release page say so, say what to expect from it, and tell a new person to pick v2 and how to install it. Version numbers stay as they are.
