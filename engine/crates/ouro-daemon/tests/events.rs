@@ -526,6 +526,8 @@ fn an_unlisted_repository_warns_but_a_local_event_can_still_wake_the_watch() {
         sources(json!([])),
         wired("github"),
         sources(json!([])),
+        wired("github"),
+        sources(json!([])),
     ]);
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
@@ -543,6 +545,10 @@ fn an_unlisted_repository_warns_but_a_local_event_can_still_wake_the_watch() {
         (
             r"^github\s+example/project#42\s+pull_request closed",
             "github example/project#42 pull_request closed",
+        ),
+        (
+            r"^github(\s+)example/project#43",
+            "github example/project#43 issues opened",
         ),
     ] {
         let reply = watch(&w, pattern);
@@ -614,6 +620,7 @@ fn a_pattern_covering_multiple_repositories_does_not_ask_for_a_list() {
         "^github example/project.*#7",
         "^github example/project",
         r"^github example/project\s*.*",
+        r"^github(\s+)example/project#7|^github(\s+)example/other#7",
     ];
     let (url, seen) = relay_server(vec![wired("github"); patterns.len()]);
     let w = world(Some(
