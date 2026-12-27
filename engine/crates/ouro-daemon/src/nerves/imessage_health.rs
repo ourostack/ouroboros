@@ -2680,7 +2680,7 @@ mod tests {
         assert_eq!(sh["senses"]["imessage"], json!({"ok": true, "code": null}));
         assert_eq!(
             doctor["senses"][0]["says"],
-            "connected; nothing in or out yet"
+            "connected; nothing in or out yet; too little history to tell how often messages arrive"
         );
         assert_eq!(
             sh["breaches"],

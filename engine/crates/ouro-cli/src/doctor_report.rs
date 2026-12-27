@@ -742,6 +742,7 @@ fn probe_senses(data: &mut Value, word: &str, probe: impl Fn(&str) -> Result<Val
             }
             s["actor"] = json!("agent-runnable");
             s["ok"] = json!(false);
+            s["incoming"] = Value::Null;
         }
     }
     // A line shows one problem. Another it was red for before has not cleared until it is green.
@@ -768,10 +769,17 @@ pub(crate) struct Line {
     /// there. Such a line that is `ok` prints as `unproven`, not `green`.
     /// With a `problem` too, a line that is `ok` says that only for the problem.
     pub unread: bool,
+    /// Traffic alone can't prove delivery. Unlike an unread check, it doesn't keep a
+    /// previous fault open after the sense has recovered.
+    pub incoming_unproven: bool,
     pub owner: Option<crate::doctor_fleet::Owner>,
 }
 
 impl Line {
+    pub(crate) fn unproven(&self) -> bool {
+        self.ok && (self.unread || self.incoming_unproven)
+    }
+
     pub(crate) fn green(area: &str, says: impl Into<String>) -> Self {
         Self {
             area: area.into(),
@@ -802,7 +810,7 @@ impl Line {
     }
 
     pub fn to_json(&self) -> Value {
-        let mut line = json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem, "unread": self.unread});
+        let mut line = json!({"area": self.area, "ok": self.ok, "says": self.says, "fix": self.fix, "actor": self.actor, "problem": self.problem, "unread": self.unread, "unproven": self.unproven()});
         if let Some(owner) = &self.owner {
             line["owner"] = json!(owner);
         }
@@ -1974,7 +1982,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
         out.push(if s["ok"] == json!(true) {
-            Line::green(&area, text(&s["says"]))
+            Line {
+                incoming_unproven: matches!(s["incoming"].as_str(), Some("quiet" | "unproven")),
+                ..Line::green(&area, text(&s["says"]))
+            }
         } else {
             Line {
                 area,
@@ -2324,7 +2335,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 actor: update["actor"].as_str().map(str::to_string),
                 problem: update["problem"].as_str().map(str::to_string),
                 unread: update["unread"] == true,
-                owner: None,
+                ..Line::default()
             });
         }
     }
@@ -2334,7 +2345,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
 /// `all green`, `N red` or, when nothing is red, `N unproven`.
 pub(crate) fn headline(lines: &[Line]) -> String {
     let red = lines.iter().filter(|l| !l.ok).count();
-    let unproven = lines.iter().filter(|l| l.ok && l.unread).count();
+    let unproven = lines.iter().filter(|l| l.unproven()).count();
     match (red, unproven) {
         (0, 0) => "all green".into(),
         (0, n) => format!("nothing red, {n} unproven"),
@@ -2357,7 +2368,7 @@ pub(crate) fn row(l: &Line, width: usize) -> String {
     let mut row = format!(
         "{:<width$}  {:<5}  {}",
         l.area,
-        match (l.ok, l.unread) {
+        match (l.ok, l.unproven()) {
             (true, false) => "green",
             (true, true) => "unproven",
             (false, _) => "red",
@@ -3280,6 +3291,35 @@ mod tests {
         let fix = "run `ouro connect voice --agent 'my agent'`";
         assert_eq!(d["senses"][5]["fix"], fix);
         assert_eq!(d["ok"], json!(false));
+    }
+
+    #[test]
+    fn quiet_and_unknown_traffic_are_unproven_without_hiding_a_recovery() {
+        let mut d = data();
+        d["senses"] = json!([
+            {"sense":"mail","ok":true,"incoming":"quiet","says":"unusually quiet"},
+            {"sense":"voice","ok":true,"incoming":"unproven","says":"too little history"},
+            {"sense":"a2a","ok":true,"incoming":"usual","says":"connected"}
+        ]);
+        d["diagnostics"] = json!([]);
+        let report = lines(&d);
+        let printed = render("sample", &report);
+        assert_eq!(printed[0], "sample: nothing red, 2 unproven");
+        assert!(printed[1].contains("unproven  unusually quiet"));
+        assert!(printed[2].contains("unproven  too little history"));
+        assert!(printed[3].contains("green  connected"));
+        assert!(
+            report[..3]
+                .iter()
+                .all(|l| l.ok && !l.unread && l.fix.is_none())
+        );
+        assert_eq!(report[0].to_json()["unproven"], true);
+
+        probe_senses(&mut d, "sample", |_| {
+            Ok(json!({"ok":false,"error":"read failed"}))
+        });
+        assert!(render("sample", &lines(&d))[1].contains("red    its live round trip failed"));
+        assert!(d["senses"][0]["incoming"].is_null());
     }
 
     #[test]
