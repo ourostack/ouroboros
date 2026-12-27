@@ -43,12 +43,29 @@ fn size(bytes: usize) -> String {
 
 /// What a sandboxed turn is told when its command fails. A refusal reads differently in every program
 /// (or not at all), so this states the limits instead of guessing from the output.
-fn if_blocked(guest: bool) -> Value {
+fn if_blocked(guest: bool, editors: bool) -> Value {
     let mut told = json!({
         "by": "the shell sandbox",
         "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
         "fix": "write to $TMPDIR (in the agent's bundle, a guest's only place to write) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     });
+    if editors {
+        told["why"] = json!(
+            "only a session started with `--trust family` runs outside it; this one reads system files and the open folder, writes only $TMPDIR, and has no network or keychain"
+        );
+        let build = match (guest, cfg!(target_os = "macos")) {
+            (true, true) => "",
+            (false, true) => {
+                " to build or test, copy it to $TMPDIR and work there without the network, after `export DEVELOPER_DIR=/Library/Developer/CommandLineTools`;"
+            }
+            (_, false) => {
+                " to build or test, copy it to $TMPDIR and work there, with the system's own tools and no network;"
+            }
+        };
+        told["fix"] = json!(format!(
+            "change the project's files with the file tools;{build} leave a commit to the owner, who can also start the session with `ouro-v2 acp-serve --trust family`"
+        ));
+    }
     if guest && cfg!(target_os = "macos") {
         // Not every macOS ships all of them.
         let here = |name: &&&str| {
@@ -264,7 +281,7 @@ impl ShellTools {
             "sandbox": mode(&out.backend),
         });
         if !spec.unsandboxed && out.exit_code != Some(0) {
-            body["if_blocked"] = if_blocked(spec.guest);
+            body["if_blocked"] = if_blocked(spec.guest, self.place.is_editors());
         }
         if out.timed_out {
             body["note"] = json!(format!(
@@ -342,7 +359,7 @@ impl ShellTools {
         let mut body = self.jobs.describe(job, tail_bytes);
         if job.exit_code.is_some_and(|code| code != 0) && !job.sandbox_profile.starts_with("none:")
         {
-            body["if_blocked"] = if_blocked(guest);
+            body["if_blocked"] = if_blocked(guest, self.place.is_editors());
         }
         ToolOutcome::ok(self.redactor.redact(&body.to_string()))
     }
@@ -407,7 +424,7 @@ impl ToolExecutor for ShellTools {
             " in sh"
         };
         let shell_description = format!(
-            "Run a shell command{}. Unsandboxed in a Family turn (owner and family); otherwise a sandbox keeps it to the workspace and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, runs only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is saved in the file `full_output` names, except for guests. background true returns a job_id that outlives a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
+            "Run a shell command{}. Unsandboxed in a Family turn (owner and family); else a sandbox keeps it to the workspace (read-only in editor sessions) and $TMPDIR, with no network. For guests it reads only `skills` and their chat's files in the bundle and, on a Mac, only everyday commands (no Python or Git). `sandbox` in the result says which. Output past {} per stream is in `full_output`'s file, except for guests. background true returns a job_id valid after a daemon restart. wake_on runs it there and wakes you on exit or a match: filter there, not in turns. timeout_ms is at most 600000.",
             in_shell,
             size(self.spec.limits.max_capture_bytes)
         );
