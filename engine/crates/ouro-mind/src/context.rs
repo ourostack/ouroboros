@@ -33,6 +33,18 @@ pub fn trim_messages(
     measured_tokens: usize,
     keep_from: usize,
 ) -> TrimReport {
+    let report = trim_report(messages, budget, measured_tokens, keep_from);
+    messages.drain(..report.messages_dropped);
+    report
+}
+
+/// The same cut as [`trim_messages`], before discarding any turn metadata.
+pub fn trim_report(
+    messages: &[Message],
+    budget: &ContextBudget,
+    measured_tokens: usize,
+    keep_from: usize,
+) -> TrimReport {
     let target = budget.target_tokens();
     let mut report = TrimReport {
         target_tokens: target,
@@ -52,7 +64,6 @@ pub fn trim_messages(
         remaining -= per_message * (end - cut) as f64;
         cut = end;
     }
-    messages.drain(..cut);
     report.messages_dropped = cut;
     report
 }
