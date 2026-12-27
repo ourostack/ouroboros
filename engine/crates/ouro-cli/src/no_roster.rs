@@ -1,15 +1,16 @@
 //! What ouro-v2 answers to v1's `move` and `presence` commands. The copies of an agent on ouro-v2
 //! need no roster, home or handoff, so ouro-v2 has neither command. It answers them in the words
 //! v1 uses for its agents on ouro-v2 (`NO_ROSTER` in src/heart/daemon/cli-exec.ts), so the answer
-//! stays once v1 is gone. It answers only a line its own parser refused, and only one of v1's own
-//! forms of these commands: nothing runs, nothing is written, and no use is counted.
+//! stays once v1 is gone. It answers only a line its own parser refused whose words are one of v1's
+//! forms of these commands, with only the flags v1 takes there ([`read`]): nothing runs, nothing is
+//! written, and no use is counted.
 
 use crate::ax::{
     AxErrorShape, EXIT_ERROR, EXIT_USAGE, NextStep, OutcomeBuilder, TOOL_NAME, next_step,
 };
 use crate::{
-    Output, Parsed, absolute, doctor_fleet, find_bundle_dir, lookup, ouro_update, render_outcome,
-    shortest_name, user_home_dir,
+    Output, Parsed, Usage, absolute, doctor_fleet, find_bundle_dir, lookup, ouro_update,
+    render_outcome, shortest_name, user_home_dir,
 };
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use std::collections::BTreeMap;
@@ -52,10 +53,12 @@ struct Typed<'a> {
     json: bool,
 }
 
-/// `args` read as one of v1's forms of `move` and `presence`, the flags v1 takes in each, plus
-/// ouro-v2's `--bundle` and `--json`. `None` for any other line, which ouro-v2 refuses as it
-/// refuses any line it doesn't know: an answer to a guess could suggest what wasn't asked, such
-/// as a move without the `--dry-run` that v1 doesn't take here either.
+/// `args` read as one of v1's forms of `move` and `presence`: its words, and only the flags v1
+/// takes in that form, plus `--json`, and ouro-v2's `--bundle` wherever `--agent` is taken. Flags
+/// may come anywhere and as `--flag value` or `--flag=value`, as ouro-v2 takes them; a v1 line it
+/// suggests is written in v1's own spelling. `None` for any other line, which ouro-v2 refuses as it
+/// refuses any line it doesn't know: an answer to a guess could suggest what wasn't asked, such as
+/// a move without the `--dry-run` that v1 doesn't take here either.
 fn read(args: &[String]) -> Option<Typed<'_>> {
     let (mut words, mut flags, mut json) = (Vec::new(), BTreeMap::new(), false);
     let mut i = 0;
@@ -162,11 +165,7 @@ fn roster(typed: &Typed) -> Output {
     };
     let bundle = match find_bundle_dir(&doctor) {
         Ok(bundle) => bundle,
-        Err(Ok(mut outcome)) => {
-            outcome.action = typed.form.name().to_string();
-            return render_outcome(&outcome, String::new(), typed.json);
-        }
-        Err(Err(usage)) => return crate::usage_output(usage, typed.json),
+        Err(found) => return not_found(typed, named, by_path.is_some(), found),
     };
     let name = bundle
         .file_stem()
@@ -229,6 +228,98 @@ fn roster(typed: &Typed) -> Output {
     )
 }
 
+/// The answer when no bundle here is the agent meant. A name that `~/.ouro-cli/fleet.json` places
+/// on ouro-v2 on another machine still gets doctor's line, which reaches it there. Otherwise it is
+/// doctor's own refusal, with the agents there are; `move` names its agent as a word, so its
+/// refusal says that word and how `move` takes one, never a flag `move` doesn't take.
+fn not_found(
+    typed: &Typed,
+    named: Option<&str>,
+    by_path: bool,
+    found: Result<Box<OutcomeBuilder>, Usage>,
+) -> Output {
+    if let Some(name) = named.filter(|_| !by_path)
+        && let Some(host) = on_v2_elsewhere(name)
+    {
+        let doctor = format!("{TOOL_NAME} doctor --agent {}", shell_word(name));
+        return refuse(
+            typed,
+            Refusal {
+                code: "usage",
+                exit: EXIT_USAGE,
+                problem: format!(
+                    "{name} runs on ouro-v2, {NO_ROSTER}; fleet.json places it on {host}"
+                ),
+                fix: format!("run `{doctor}`, which {DOCTOR_SAYS}"),
+                next: Some(next_step(doctor, DOCTOR_SAYS)),
+            },
+        );
+    }
+    if typed.form != Form::Move {
+        return match found {
+            Ok(mut outcome) => {
+                outcome.action = typed.form.name().to_string();
+                render_outcome(&outcome, String::new(), typed.json)
+            }
+            Err(usage) => crate::usage_output(usage, typed.json),
+        };
+    }
+    let (code, exit, problem, names, detail) = match found {
+        Ok(outcome) => {
+            let Some(shape) = outcome.error.clone() else {
+                return render_outcome(&outcome, String::new(), typed.json);
+            };
+            (
+                shape.code,
+                shape.exit,
+                shape.problem,
+                shape.valid.unwrap_or_default(),
+                shape.detail,
+            )
+        }
+        Err(usage) => (
+            "usage".to_string(),
+            EXIT_USAGE,
+            usage.problem,
+            Vec::new(),
+            None,
+        ),
+    };
+    let usage = format!("{TOOL_NAME} move <name> here");
+    let fix = if names.is_empty() {
+        format!("run `{usage}` with the name of an agent's folder here")
+    } else {
+        format!(
+            "run `{usage}` with one of the agents here: {}",
+            names.join(", ")
+        )
+    };
+    let shape = AxErrorShape {
+        code,
+        exit,
+        thing: format!("move {} here", shell_word(named.unwrap_or_default())),
+        problem,
+        fix: Some(fix),
+        actor: Some("agent-runnable".into()),
+        valid: Some(if names.is_empty() { vec![usage] } else { names }),
+        detail,
+    };
+    answer_with(typed, shape, Vec::new())
+}
+
+/// The machine `~/.ouro-cli/fleet.json` runs `name` on, when that is ouro-v2 on another machine.
+/// It takes the entry `ouro-v2 doctor --agent <name>` would (`doctor_for_fleet`), so the answer
+/// names the same machine the doctor line reaches.
+fn on_v2_elsewhere(name: &str) -> Option<String> {
+    let home = user_home_dir()?;
+    let fleet = doctor_fleet::read_fleet(&doctor_fleet::fleet_path(&home)).ok()?;
+    fleet
+        .into_iter()
+        .find(|m| m.agent == name && (m.ssh.is_some() || m.v1))
+        .filter(|m| !m.v1)
+        .and_then(|m| m.ssh)
+}
+
 /// How the doctor line names the agent at `bundle`. A path the person gave stays that path. A
 /// name stays a name only where doctor would take it to this very bundle: one that
 /// `~/.ouro-cli/fleet.json` places on another machine or on v1 sends doctor there instead.
@@ -260,7 +351,12 @@ fn v1_line(typed: &Typed, bundle: &Path) -> Option<String> {
     let at = user_home_dir()?
         .join("AgentBundles")
         .join(format!("{stem}.ouro"));
-    if absolute(&at) != bundle {
+    // The same folder by another path, such as through a link, is still the one v1 reaches.
+    let same = match (at.canonicalize(), bundle.canonicalize()) {
+        (Ok(at), Ok(bundle)) => at == bundle,
+        _ => absolute(&at) == bundle,
+    };
+    if !same {
         return None;
     }
     let agent = agent_word(bundle);
@@ -290,23 +386,34 @@ struct Refusal {
 }
 
 fn refuse(typed: &Typed, refusal: Refusal) -> Output {
-    // The answer repeats what was typed, so a secret typed in the wrong place is redacted.
-    let redactor = ouro_core::redact::SecretRedactor::new();
-    let next: Vec<NextStep> = refusal
-        .next
-        .into_iter()
-        .map(|step| next_step(redactor.redact(&step.command), step.why))
-        .collect();
+    let next: Vec<NextStep> = refusal.next.into_iter().collect();
     let shape = AxErrorShape {
         code: refusal.code.into(),
         exit: refusal.exit,
         thing: typed.form.name().into(),
-        problem: redactor.redact(&refusal.problem),
-        fix: Some(redactor.redact(&refusal.fix)),
+        problem: refusal.problem,
+        fix: Some(refusal.fix),
         actor: Some("agent-runnable".into()),
         valid: (!next.is_empty()).then(|| next.iter().map(|step| step.command.clone()).collect()),
         detail: None,
     };
+    answer_with(typed, shape, next)
+}
+
+fn answer_with(typed: &Typed, mut shape: AxErrorShape, next: Vec<NextStep>) -> Output {
+    // The answer repeats what was typed, so a secret typed in the wrong place is redacted.
+    let redactor = ouro_core::redact::SecretRedactor::new();
+    shape.thing = redactor.redact(&shape.thing);
+    shape.problem = redactor.redact(&shape.problem);
+    shape.fix = shape.fix.map(|fix| redactor.redact(&fix));
+    shape.valid = shape
+        .valid
+        .map(|valid| valid.iter().map(|v| redactor.redact(v)).collect());
+    shape.detail = shape.detail.map(|detail| redactor.redact_value(&detail));
+    let next: Vec<NextStep> = next
+        .into_iter()
+        .map(|step| next_step(redactor.redact(&step.command), step.why))
+        .collect();
     let mut outcome = OutcomeBuilder::failed(typed.form.name(), shape);
     outcome.next = next;
     render_outcome(&outcome, String::new(), typed.json)

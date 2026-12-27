@@ -243,6 +243,81 @@ fn a_doctor_line_by_name_is_not_one_the_fleet_list_sends_elsewhere() {
 }
 
 #[test]
+fn an_agent_only_the_fleet_list_knows_is_sent_to_the_doctor_line_that_reaches_it_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    on_v1(home, "oldie");
+    // A new machine where slugger isn't cloned: `ouro-v2 doctor --agent slugger` checks it there.
+    let fleet = json!({"agents": [
+        {"agent": "slugger", "ssh": "old-mac"},
+        {"agent": "butler", "ssh": "unraid", "engine": "v1"},
+        // Doctor takes the first entry with this name that has a machine or runs on v1: here, v1's.
+        {"agent": "twin", "ssh": "a", "engine": "v1"},
+        {"agent": "twin", "ssh": "b"},
+    ]});
+    write(home, ".ouro-cli/fleet.json", &fleet.to_string());
+    let before = files(home);
+    for args in [
+        &["move", "slugger", "here", "--json"][..],
+        &["presence", "status", "--agent", "slugger", "--json"],
+    ] {
+        let ran = ouro_v2(home, args);
+        assert_eq!(ran.exit, EXIT_USAGE, "{args:?}: {}", ran.out);
+        let v = json_of(&ran);
+        assert_eq!(v["next"][0]["command"], "ouro-v2 doctor --agent slugger");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("slugger {NO_ROSTER}")),
+            "{message}"
+        );
+        assert!(
+            message.contains("fleet.json places it on old-mac"),
+            "{message}"
+        );
+    }
+    // One the fleet list runs on v1 elsewhere is no agent on ouro-v2, and isn't here either; nor
+    // is one whose entry doctor would take is on v1, whatever a later entry says.
+    for name in ["butler", "twin"] {
+        let ran = ouro_v2(home, &["move", name, "here", "--json"]);
+        assert_eq!(ran.exit, EXIT_ERROR, "{name}: {}", ran.out);
+        assert_eq!(json_of(&ran)["error"]["code"], "agent_not_found", "{name}");
+    }
+    // A name repeated in the answer is redacted everywhere, its details too.
+    let ran = ouro_v2(home, &["move", "sk-proj-abcdefgh1234", "here", "--json"]);
+    assert_eq!(ran.exit, EXIT_ERROR);
+    assert!(!ran.out.contains("abcdefgh1234"), "{}", ran.out);
+    // A path given is that path, whatever the fleet list says of its name.
+    let nowhere = home.join("slugger.ouro");
+    let ran = ouro_v2(
+        home,
+        &["presence", "join", "--bundle", nowhere.to_str().unwrap()],
+    );
+    assert_eq!(ran.exit, EXIT_ERROR);
+    assert!(ran.err.contains("has no agent.json"), "{}", ran.err);
+    assert_eq!(files(home), before, "an answer wrote something");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bundle_reached_through_a_link_still_gets_v1s_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let kept = on_v1_in(&home.join("kept"), "linked");
+    std::fs::create_dir_all(home.join("AgentBundles")).unwrap();
+    std::os::unix::fs::symlink(&kept, home.join("AgentBundles/linked.ouro")).unwrap();
+    let ran = ouro_v2(
+        home,
+        &["presence", "status", "--bundle", kept.to_str().unwrap()],
+    );
+    assert_eq!(ran.exit, EXIT_USAGE);
+    assert!(
+        ran.err.contains("`ouro presence status --agent linked`"),
+        "{}",
+        ran.err
+    );
+}
+
+#[test]
 fn an_agent_on_v1_is_sent_back_to_v1_only_where_v1_reaches_that_bundle() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
@@ -374,18 +449,19 @@ fn a_wrong_agent_or_a_line_in_no_form_of_v1s_is_refused_with_nothing_suggested_f
     let v = json_of(&ran);
     assert_eq!(v["action"], "move");
     assert_eq!(v["error"]["code"], "agent_not_found");
-    assert!(
-        v["error"]["fix"]
-            .as_str()
-            .unwrap()
-            .contains("--agent slugger"),
-        "{v}"
-    );
+    assert_eq!(v["error"]["thing"], "move nobody here");
+    // `move` takes its agent as a word, so the fix names no flag it would refuse.
+    let fix = v["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("`ouro-v2 move <name> here`"), "{v}");
+    assert!(fix.contains("slugger"), "{v}");
+    assert!(!fix.contains("--agent") && !fix.contains("--bundle"), "{v}");
     assert!(!ran.out.contains("doctor --agent nobody"), "{}", ran.out);
 
     let ran = ouro_v2(home, &["move", "../slugger", "here"]);
     assert_eq!(ran.exit, EXIT_USAGE);
+    assert!(ran.err.contains("move ../slugger here"), "{}", ran.err);
     assert!(ran.err.contains("plain bundle name"), "{}", ran.err);
+    assert!(!ran.err.contains("--agent"), "{}", ran.err);
 
     // Two agents on ouro-v2 and neither named: it says which to name, as doctor does.
     let ran = ouro_v2(home, &["presence", "status", "--json"]);
