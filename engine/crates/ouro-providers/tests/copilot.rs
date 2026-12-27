@@ -917,6 +917,98 @@ fn plain_github_token_falls_back_to_direct_bearer_when_exchange_returns_401_or_4
     );
 }
 
+/// GitHub answers 404 for a token kind it doesn't exchange, such as a fine-grained one.
+#[test]
+fn a_token_github_does_not_exchange_is_used_as_it_is() {
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.route("/chat/completions", FakeResponse::sse(CHAT_SSE));
+    t.push(FakeResponse::json(404, &json!({"message": "Not Found"})));
+    let cfg = CopilotConfig::from_credential_str("github_pat_made_up").unwrap();
+    let p = CopilotProvider::new(cfg, t.clone(), Arc::new(ManualClock::new(1_000)));
+    for _ in 0..2 {
+        assert_eq!(text_of(&events(&p, &req("gemini-4-neon"))), "via chat");
+    }
+    let reqs = t.requests();
+    let sent = |path: &str| reqs.iter().filter(|r| r.url.contains(path)).count();
+    assert_eq!(sent("copilot_internal/v2/token"), 1);
+    for r in &reqs[1..] {
+        assert_eq!(r.header("authorization"), Some("Bearer github_pat_made_up"));
+    }
+
+    // A search remembers it too.
+    let t = Arc::new(FakeTransport::new());
+    t.route(
+        "/responses",
+        FakeResponse::json(200, &json!({"output": []})),
+    );
+    t.push(FakeResponse::json(404, &json!({"message": "Not Found"})));
+    let cfg = CopilotConfig::auto("github_pat_made_up");
+    let p = CopilotProvider::new(cfg, t.clone(), Arc::new(ManualClock::new(1_000)));
+    for _ in 0..2 {
+        p.web_search("made up", 3).unwrap();
+    }
+    assert_eq!(t.requests().len(), 3, "one exchange, two searches");
+
+    // A 404 from the model call is still about the model.
+    let t = Arc::new(FakeTransport::new());
+    t.route("/models", FakeResponse::new(200, MODELS));
+    t.push(FakeResponse::json(404, &json!({"message": "Not Found"})));
+    t.push(FakeResponse::json(404, &json!({"message": "Not Found"})));
+    let cfg = CopilotConfig::auto("github_pat_made_up");
+    let p = CopilotProvider::new(cfg, t, Arc::new(ManualClock::new(1_000)));
+    let err = fail(&p, &req("gemini-4-neon")).to_string();
+    assert_eq!(err, "invalid request or response: HTTP 404: Not Found");
+}
+
+#[test]
+fn a_failed_exchange_names_the_exchange_and_asks_no_model() {
+    let policy = r#"{"error":{"code":"content_policy_violation","message":"no"}}"#;
+    for (answer, retried, asked_wait, says) in [
+        (FakeResponse::new(503, "down"), true, None, "HTTP 503: down"),
+        (
+            FakeResponse::new(429, "busy").with_header("retry-after", "7"),
+            true,
+            Some(7_000),
+            "GitHub is limiting requests",
+        ),
+        (
+            FakeResponse::new(403, "secondary rate limit"),
+            true,
+            None,
+            "GitHub is limiting requests",
+        ),
+        (
+            FakeResponse::new(403, policy),
+            false,
+            None,
+            "refused by a policy",
+        ),
+        // The status counts, not one that the answer quotes.
+        (
+            FakeResponse::new(409, "saw HTTP 403"),
+            false,
+            None,
+            "HTTP 409",
+        ),
+        (FakeResponse::new(200, "{}"), false, None, "no `token`"),
+    ] {
+        let t = Arc::new(FakeTransport::new());
+        t.push(answer);
+        let cfg = CopilotConfig::auto("github_pat_made_up");
+        let p = CopilotProvider::new(cfg, t.clone(), Arc::new(ManualClock::new(1_000)));
+        let err = fail(&p, &req("gemini-4-neon"));
+        let text = err.to_string();
+        assert!(text.contains("Copilot token exchange failed: "), "{text}");
+        assert!(text.contains(says) && !text.contains("made_up"), "{text}");
+        assert_eq!(err.is_outage(), retried, "{text}");
+        assert!(!matches!(err, ModelError::InvalidRequest(_)), "{text}");
+        let wait = ouro_providers::wire::retry_after_hint_ms(&err);
+        assert_eq!(wait, asked_wait, "{text}");
+        assert_eq!(t.requests().len(), 1, "{text}");
+    }
+}
+
 #[test]
 fn copilot_clamps_max_tokens_and_negotiates_discovered_effort_across_routes() {
     let (t, _, p) = setup();
