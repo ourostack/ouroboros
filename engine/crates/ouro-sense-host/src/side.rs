@@ -18,6 +18,7 @@
 //! restart brings it in too.
 
 use super::*;
+use crate::control::WaitWord;
 use crate::runner::{Beside, SILENT_REPLY};
 use ouro_core::waiting::BESIDE;
 
@@ -88,9 +89,31 @@ pub(super) struct Unheard {
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
     held_ms: u64,
+    /// How many side turns failed whoever told the turn to wait: ever, which keeps their keys
+    /// apart, and since they last wrote. When the next may try.
+    failed: u32,
+    in_a_row: u32,
+    again_ms: u64,
 }
 
 impl Unheard {
+    /// `job` came at `now`, and is owed a word.
+    pub(super) fn wrote(&mut self, now: u64, job: Job) {
+        self.waiting.push((now, job));
+        (self.in_a_row, self.again_ms) = (0, 0);
+    }
+
+    /// The side turn for `jobs` failed while their turn is paused, so nothing else will answer
+    /// them: another tries, each one after twice as long.
+    fn try_again(&mut self, now: u64, jobs: &[Job]) {
+        let jobs = jobs.iter().map(|job| (now, job.clone()));
+        self.waiting.splice(0..0, jobs);
+        self.again_ms =
+            now.saturating_add(ANSWER_AFTER_MS.saturating_mul(1 << self.in_a_row.min(9)));
+        self.failed += 1;
+        self.in_a_row += 1;
+    }
+
     /// Something reached the chat at `at`.
     fn heard(&mut self, at: u64) {
         self.waiting.retain(|(came, _)| *came > at);
@@ -108,10 +131,12 @@ impl Unheard {
 struct Errand {
     /// The messages it answers, all from one person.
     jobs: Vec<Job>,
-    /// When the first came.
+    /// When the first came, and when this side turn began.
     since_ms: u64,
-    /// How many of them, from the first, the busy turn hadn't read, so they are marked as taken.
-    taken: usize,
+    began_ms: u64,
+    /// Those of them the busy turn hadn't read, up to the first it had, now marked as taken.
+    /// One that an earlier side turn took and gave back isn't among them.
+    taken: Vec<Job>,
     /// The busy turn's session, and what it runs on.
     chat: String,
     /// How long it has run, and how long since anything in it moved.
@@ -119,30 +144,44 @@ struct Errand {
     still_ms: u64,
     /// The message it opened with, when that isn't one of `jobs`.
     asked: Option<String>,
+    /// Its control handle, when they told it to wait and it does.
+    paused: Option<CancelToken>,
+    /// How many side turns failed them before this one.
+    failed: u32,
 }
 
 impl Errand {
     /// Whether the busy turn has read none of them, so what they ask is the side turn's to do.
     fn takes(&self) -> bool {
-        self.taken == self.jobs.len()
+        self.taken.len() == self.jobs.len()
     }
 
     /// The key of the side turn, and of the message it sends.
     fn key(&self) -> String {
-        format!("side:{}", self.jobs[0].key)
+        match self.failed {
+            0 => format!("side:{}", self.jobs[0].key),
+            n => format!("side:{}:{n}", self.jobs[0].key),
+        }
     }
 }
 
 impl Job {
     /// Marks it as taken by a side turn, for whichever turn reads it. Returns the words it steered
-    /// with, and those it does now.
+    /// with, and those it does now. `None` when it steered with none, or was taken before.
     fn take(&mut self) -> Option<(String, String)> {
+        if self.taken() {
+            return None;
+        }
         let waited = self.waited.take();
         self.waited = Some(waited.map_or(TAKEN.into(), |line| format!("{TAKEN}\n{line}")));
         let was = self.steer.clone()?;
         let now = format!("{TAKEN}\n{was}");
         self.steer = Some(now.clone());
         Some((was, now))
+    }
+
+    fn taken(&self) -> bool {
+        self.waited.as_deref().is_some_and(|w| w.starts_with(TAKEN))
     }
 }
 
@@ -154,19 +193,54 @@ impl Mailbox {
     }
 }
 
-impl Conv {
-    /// Takes the message `key` for a side turn, unless the busy turn has read it.
-    fn take(&mut self, key: &str) -> bool {
-        if let Some(job) = self.queue.iter_mut().find(|job| job.key == key) {
-            job.take();
-            return true;
+impl Turn {
+    /// Pauses the turn, or lets it go on.
+    pub(super) fn hear(&mut self, word: WaitWord) {
+        let Some(token) = self.open_mailbox().map(|mailbox| &mailbox.token) else {
+            return;
+        };
+        match word {
+            WaitWord::Wait => token.pause(),
+            WaitWord::GoOn => {
+                token.carry_on();
+            }
         }
-        let Some(mailbox) = self.turn.open_mailbox() else {
+    }
+
+    /// Its control handle while it is paused, for a message from whoever it answers.
+    fn paused_for(&self, job: &Job, ck: &str) -> Option<CancelToken> {
+        let token = &self.mailbox.as_ref()?.token;
+        (token.is_paused() && self.same_voice(job, ck)).then(|| token.clone())
+    }
+}
+
+impl Conv {
+    /// Puts first the oldest message from whoever told the turn to wait. False when none waits.
+    fn paused_first(&mut self, ck: &str) -> bool {
+        let waiting = &mut self.unheard.waiting;
+        let theirs = |(_, job): &(u64, Job)| self.turn.paused_for(job, ck).is_some();
+        let Some(at) = waiting.iter().position(theirs) else {
             return false;
         };
-        let (mut unread, token) = mailbox.unread();
-        let words = unread.find(|job| job.key == key).and_then(Job::take);
-        words.is_some_and(|(was, now)| token.reword(&was, &now))
+        waiting[..=at].rotate_right(1);
+        true
+    }
+
+    /// Takes the message `key` for a side turn. False when another had taken it, `None` when the
+    /// busy turn has read it.
+    fn take(&mut self, key: &str) -> Option<bool> {
+        if let Some(job) = self.queue.iter_mut().find(|job| job.key == key) {
+            let first = !job.taken();
+            job.take();
+            return Some(first);
+        }
+        let (mut unread, token) = self.turn.open_mailbox()?.unread();
+        let job = unread.find(|job| job.key == key)?;
+        if job.taken() {
+            return Some(false);
+        }
+        let (was, now) = job.take()?;
+        token.reword(&was, &now).then_some(true)
     }
 
     /// The errand the oldest unanswered message starts, with every other its sender left.
@@ -182,7 +256,12 @@ impl Conv {
             });
         self.unheard.waiting = others;
         let jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
-        let taken = jobs.iter().take_while(|job| self.take(&job.key)).count();
+        let paused = self.turn.paused_for(&jobs[0], ck);
+        let taken = jobs
+            .iter()
+            .map_while(|job| Some((self.take(&job.key)?, job)));
+        let taken = taken.filter(|(first, _)| *first);
+        let taken = taken.map(|(_, job)| job.clone()).collect();
         let busy = self.snapshot(now_ms);
         let opening = &self.turn.opening;
         let asked = (jobs.iter().all(|job| job.key != opening.key))
@@ -191,11 +270,14 @@ impl Conv {
         Some(Errand {
             jobs,
             since_ms,
+            began_ms: now_ms,
             taken,
             chat: busy.session_id,
             ran_ms: now_ms.saturating_sub(busy.started_ms),
             still_ms: busy.still_ms,
             asked: asked.map(|said| said.text),
+            paused,
+            failed: self.unheard.failed,
         })
     }
 
@@ -245,6 +327,27 @@ impl Host {
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
             && self.reply_to(job, &session_of(ck, p)).is_some()
             && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
+    }
+
+    /// The [`WaitWord`] that `job`, a message the agent owes a word, is, when it is nothing more.
+    pub(super) fn wait_word(&self, job: &Job) -> Option<WaitWord> {
+        let said = job.said().filter(|_| job.files.is_empty())?;
+        control::wait_word(&said.text, &self.inner.config.agent_id)
+    }
+
+    /// Tells the sub-agents of the chat of `p` the `word` its turn has `heard`, after the turn, so
+    /// none it was starting is missed. A group's don't stop, since nothing says which of its people
+    /// one is for, but the one its turn was starting did, so it goes on with the turn.
+    pub(super) fn tell_jobs(&self, word: WaitWord, heard: bool, p: &InboundParams, ck: &str) {
+        let (session, runner) = (session_of(ck, p), &self.inner.runner);
+        let group = identity::is_group(&p.transport, &p.transport_meta);
+        match word {
+            WaitWord::Wait if !group => {
+                runner.pause_jobs(&session);
+            }
+            WaitWord::GoOn if !group || heard => runner.carry_on_jobs(&session),
+            _ => {}
+        }
     }
 
     /// Whether a group message is meant for the agent: it mentions it, names it or answers it.
@@ -317,17 +420,24 @@ impl Host {
         }
         let due = self.on_conv(ck, |conv| {
             let mailbox = conv.turn.mailbox.as_ref();
-            if mailbox.is_some_and(|m| m.token.waits()) {
+            if mailbox.is_some_and(|m| m.token.waits() && !m.token.is_paused()) {
                 conv.unheard.held_ms = now;
             }
-            conv.unheard.due().filter(|due| *due <= now)?;
+            if conv.unheard.again_ms > now {
+                return None;
+            }
+            // Whoever told it to wait is answered at once: it says nothing by itself.
+            let paused = conv.paused_first(ck);
+            if !paused {
+                conv.unheard.due().filter(|due| *due <= now)?;
+            }
             let (came, job) = conv.unheard.waiting.first()?;
-            Some((*came, job.params.clone()))
+            Some((*came, job.params.clone(), paused))
         });
-        let Some((came, params)) = due.flatten() else {
+        let Some((came, params, paused)) = due.flatten() else {
             return;
         };
-        if let Some(at) = self.reached(&params, came) {
+        if !paused && let Some(at) = self.reached(&params, came) {
             self.on_conv(ck, |conv| conv.unheard.heard(at));
             return;
         }
@@ -380,6 +490,7 @@ impl Host {
         let beside = Beside {
             chat: errand.chat.clone(),
             takes: errand.takes(),
+            paused: errand.paused.clone(),
         };
         let text = match self.inner.runner.run_beside(&request, &beside) {
             TurnReply::Text(text) => text,
@@ -409,7 +520,7 @@ impl Host {
     /// Journals what `errand` took, to come in again once its side turn ends. Active until then,
     /// so a sense that reconnects leaves it alone.
     fn keep_back(&self, errand: &Errand) {
-        for job in &errand.jobs[..errand.taken] {
+        for job in &errand.taken {
             let key = back_key(&job.key);
             let payload = json!({
                 "sense_id": job.sense_id,
@@ -495,17 +606,26 @@ impl Host {
     /// while it ran: its words answered none of that.
     fn end_beside(&self, ck: &str, errand: &Errand, ended: &str) {
         let (now, p) = (self.now(), &errand.jobs[0].params);
+        // One that may have told them, by its answer or a `send_message`, isn't tried again.
+        let sent = (self.inner.store).may_have_sent(&p.conversation_id, errand.began_ms);
+        let failed =
+            matches!(ended, "failed" | "panicked" | "not delivered") && !sent.unwrap_or(true);
         self.on_conv(ck, |conv| {
             for (came, _) in &mut conv.unheard.waiting {
                 *came = (*came).max(now + 1);
             }
+            if failed && conv.turn.paused_for(&errand.jobs[0], ck).is_some() {
+                conv.unheard.try_again(now + 1, &errand.jobs);
+            } else {
+                conv.unheard.in_a_row = 0;
+            }
         });
         let side = errand.key();
-        for job in &errand.jobs[..errand.taken] {
+        for job in &errand.taken {
             self.give_again(job, &side);
         }
         // It was the busy turn's all along, which may be about to say the same.
-        if errand.taken == 0
+        if errand.taken.is_empty()
             && ended == "not delivered"
             && let Some(wrote) = self.side_wrote(&side)
         {
@@ -538,18 +658,39 @@ impl Host {
             "Answer what you know or can look up, and do something small if they ask for it. Leave \
              anything long, and anything that spends, books, needs approval or writes to someone \
              else, to that turn, and tell them it comes next."
+        } else if errand.paused.is_some() {
+            "That turn gets these messages when it goes on, so start nothing: look something up \
+             if it helps, and tell them how it stands."
         } else {
             "That turn has read these messages and may be doing what they ask, so start nothing: \
              look something up if it helps, and tell them how it stands."
         };
-        let mut brief = format!(
-            "{BRIEF} Your turn in this chat has been busy for {}, and \
-             last moved {} ago, so they have heard nothing since they wrote. Write one short \
-             message that is true now. Your final text goes straight to them, and that turn is \
-             told what you said. {may} If nothing true would help them, reply {SILENT_REPLY}.]\n",
-            minutes(errand.ran_ms),
-            minutes(errand.still_ms),
-        );
+        let ran = minutes(errand.ran_ms);
+        let mut brief = if errand.paused.is_some() {
+            let command = match cfg!(windows) {
+                true => "A command it was running can't be held on this computer and runs on",
+                false => "A command it was running is frozen where it was",
+            };
+            format!(
+                "{BRIEF} They told you to wait, so your turn in this chat, which had run for \
+                 {ran}, is paused. {command}, any other call under way finishes by itself, and \
+                 nothing new starts until `paused_work` lets it carry on or stops it. A command \
+                 you left running in the background isn't held, so don't say it is. Use that \
+                 when they say which, or when what they wrote is clearly no reason to wait. \
+                 Otherwise leave it paused. Write one short message that is true now, such as \
+                 what is on hold and what you need from them. Your final text goes straight to \
+                 them, and that turn is told what you said. {may}]\n"
+            )
+        } else {
+            format!(
+                "{BRIEF} Your turn in this chat has been busy for {ran}, and \
+                 last moved {} ago, so they have heard nothing since they wrote. Write one short \
+                 message that is true now. Your final text goes straight to them, and that turn is \
+                 told what you said. {may} If nothing true would help them, reply \
+                 {SILENT_REPLY}.]\n",
+                minutes(errand.still_ms),
+            )
+        };
         if let Some(asked) = &errand.asked {
             brief += &format!(
                 "That turn was asked: \"{}\"\n",

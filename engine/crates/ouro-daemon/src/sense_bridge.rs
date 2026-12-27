@@ -14,6 +14,7 @@
 
 use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
+use crate::hands::tools::child_registry::ChildRegistry;
 use crate::proprioception::receipts;
 use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
 use crate::{Daemon, TurnRequest};
@@ -381,10 +382,24 @@ impl TurnRunner for DaemonTurnRunner {
             .map(|tool| format!("That turn's last tool call: {tool}.\n"));
         turn.message = format!("{}\n{}{so_far}", req.text, tool.unwrap_or_default());
         turn.beside = Some(beside.takes);
+        turn.paused = beside.paused.clone().map(|token| (chat.to_string(), token));
         // The key its history is saved under, by which its deliveries are found if it fails.
         let key = turn.inbound_key.clone();
         let key = key.unwrap_or_else(|| format!("sense:{}", random_hex(&OsRng, 12)));
         self.answer(turn, &key, req, &mut |_| {})
+    }
+
+    fn pause_jobs(&self, session: &str) -> bool {
+        let session = self.daemon.canonical_session(session);
+        let store = self.daemon.arc_store();
+        store.is_ok_and(|store| ChildRegistry::for_store(&store).pause(&session))
+    }
+
+    fn carry_on_jobs(&self, session: &str) {
+        let session = self.daemon.canonical_session(session);
+        if let Ok(store) = self.daemon.arc_store() {
+            ChildRegistry::for_store(&store).carry_on(&session, None);
+        }
     }
 
     fn did_beside(&self, session: &str, key: &str) -> Option<Vec<String>> {

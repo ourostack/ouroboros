@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use ouro_arc::InboundEvent;
-use ouro_core::exec::{ManualClock, Trust};
+use ouro_core::exec::{CancelToken, ManualClock, Trust};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
@@ -857,4 +857,257 @@ fn ended(rig: &Rig) -> Vec<String> {
     let over = events.filter(|e| e.name == "side_turn");
     over.map(|e| e.attrs["ended"].as_str().unwrap().into())
         .collect()
+}
+
+/// A chat whose own turns are at a tool until `gate` lets them go, with their handles.
+fn at_a_tool(gate: &Arc<Gate>) -> (Chat, Arc<Mutex<Vec<CancelToken>>>) {
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let (gate, held) = (gate.clone(), turns.clone());
+    let chat = Chat::new(typing(), false, move |req, _| {
+        held.lock().unwrap().push(req.cancel.clone());
+        let _call = req.cancel.in_call();
+        gate.pass();
+        TurnReply::Silent
+    });
+    (chat, turns)
+}
+
+#[test]
+fn a_bare_stop_pauses_the_chats_turn_at_once() {
+    let gate = Arc::new(Gate::default());
+    let (chat, turns) = at_a_tool(&gate);
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    chat.nora("k2", "STOP!");
+    // No time passes on the host's clock, and no model has been asked anything yet.
+    wait_for("the pause", || turns.lock().unwrap()[0].is_paused());
+    let asked = chat.side(1);
+    assert!(asked.contains("They told you to wait"), "{asked}");
+    assert!(wrote(&asked).contains("STOP!"), "{asked}");
+    wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
+    // Everything else she says while it is paused is answered as fast.
+    chat.nora("k3", "which photos are left?");
+    assert!(chat.side(2).contains("which photos are left?"));
+    let turn = turns.lock().unwrap()[0].clone();
+    assert!(turn.is_paused() && !turn.is_cancelled());
+    chat.end(&gate);
+}
+
+#[test]
+fn a_stop_while_it_only_thinks_pauses_it_too() {
+    let gate = Arc::new(Gate::default());
+    let turns = Arc::new(Mutex::new(Vec::new()));
+    let (busy, held) = (gate.clone(), turns.clone());
+    let chat = Chat::new(typing(), false, move |req, _| {
+        held.lock().unwrap().push(req.cancel.clone());
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    chat.nora("k2", "stop");
+    wait_for("the pause", || turns.lock().unwrap()[0].is_paused());
+    assert!(chat.side(1).contains("They told you to wait"));
+    chat.end(&gate);
+}
+
+/// Nothing else would answer her while the turn is paused.
+#[test]
+fn a_paused_chat_whose_side_turn_fails_gets_another() {
+    let gate = Arc::new(Gate::default());
+    let sides = Arc::new(Mutex::new(Vec::new()));
+    let (busy, asked) = (gate.clone(), sides.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id != SIDE {
+            busy.pass();
+            return TurnReply::Silent;
+        }
+        let mut asked = asked.lock().unwrap();
+        asked.push((req.inbound_key.clone(), req.text.clone()));
+        match asked.len() {
+            1 | 2 => TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "the model is out".into(),
+            },
+            _ => TurnReply::Text("On hold.".into()),
+        }
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    for (key, text) in [("k1", "copy the photos over"), ("k2", "stop")] {
+        let said = inbound("chat-dm", "c1", "alice-ext", key, text);
+        client.send_inbound(&said).unwrap();
+        gate.wait_reached(1);
+    }
+    wait_for("the first to fail", || ended(&rig).len() == 1);
+    // Not again at once, with the model out.
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(sides.lock().unwrap().len(), 1);
+    clock.advance(31 * SEC);
+    wait_for("the second to fail", || ended(&rig).len() == 2);
+    // What she writes next is tried at once, with what nobody answered.
+    let said = inbound("chat-dm", "c1", "alice-ext", "k3", "what's left?");
+    client.send_inbound(&said).unwrap();
+    wait_for("the third's words", || rec.texts() == ["On hold."]);
+    let sides = sides.lock().unwrap().clone();
+    let (_, last) = &sides[2];
+    assert!(sides[1].1.contains("stop"), "{}", sides[1].1);
+    assert!(
+        last.contains("stop") && last.contains("what's left?"),
+        "{last}"
+    );
+    // A key used before may be on the record with other words.
+    assert!(sides[0].0 != sides[1].0 && sides[1].0 != sides[2].0 && sides[0].0 != sides[2].0);
+    (0..9).for_each(|_| gate.release());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["On hold."]);
+    client.shutdown();
+}
+
+#[test]
+fn a_word_to_a_paused_chat_that_may_have_arrived_is_not_sent_again() {
+    let gate = Arc::new(Gate::default());
+    let (chat, _) = at_a_tool(&gate);
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    chat.nora("k2", "stop");
+    wait_for("the side turn's end", || {
+        ended(&chat.rig) == ["not delivered"]
+    });
+    chat.pass(31);
+    assert_eq!(chat.asked().len(), 1);
+    chat.end(&gate);
+}
+
+#[test]
+fn a_side_turn_that_wrote_to_a_paused_chat_and_then_failed_is_not_tried_again() {
+    let (gate, wrote) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let (busy, side) = (gate.clone(), wrote.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id != SIDE {
+            busy.pass();
+            return TurnReply::Silent;
+        }
+        side.pass();
+        TurnReply::Failed {
+            retryable: true,
+            outage: true,
+            detail: "the model is out".into(),
+        }
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    for (key, text) in [("k1", "copy the photos over"), ("k2", "stop")] {
+        let said = inbound("chat-dm", "c1", "alice-ext", key, text);
+        client.send_inbound(&said).unwrap();
+        gate.wait_reached(1);
+    }
+    wrote.wait_reached(1);
+    // As its `send_message` would.
+    rig.host
+        .send_proactive("chat", "c1", "On hold.", "w1")
+        .unwrap();
+    (0..9).for_each(|_| wrote.release());
+    wait_for("the side turn's end", || ended(&rig) == ["failed"]);
+    clock.advance(31 * SEC);
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(ended(&rig), ["failed"]);
+    (0..9).for_each(|_| gate.release());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["On hold."]);
+    client.shutdown();
+}
+
+#[test]
+fn what_was_paused_can_carry_on() {
+    let gate = Arc::new(Gate::default());
+    let (chat, turns) = at_a_tool(&gate);
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    let turn = turns.lock().unwrap()[0].clone();
+    for (wait, go_on) in [("hang on", "ok, carry on"), ("wait", "go ahead")] {
+        chat.nora(wait, wait);
+        wait_for("the pause", || turn.is_paused());
+        chat.nora(go_on, go_on);
+        wait_for("it to go on", || !turn.is_paused());
+    }
+    assert!(!turn.is_cancelled());
+    chat.end(&gate);
+}
+
+#[test]
+fn it_works_in_hebrew_and_spanish() {
+    for (wait, go_on) in [("רגע!", "תמשיך"), ("¡Espera!", "continúa")] {
+        let gate = Arc::new(Gate::default());
+        let (chat, turns) = at_a_tool(&gate);
+        chat.nora("k1", "copy the photos over");
+        gate.wait_reached(1);
+        let turn = turns.lock().unwrap()[0].clone();
+        chat.nora("k2", wait);
+        wait_for(wait, || turn.is_paused());
+        chat.nora("k3", go_on);
+        wait_for(go_on, || !turn.is_paused());
+        chat.end(&gate);
+    }
+}
+
+#[test]
+fn an_ordinary_question_pauses_nothing() {
+    let gate = Arc::new(Gate::default());
+    let (chat, turns) = at_a_tool(&gate);
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    chat.nora("k2", "where's the bus stop?");
+    chat.nora("k3", "I can't wait to see them");
+    assert!(chat.asked().is_empty());
+    assert!(!turns.lock().unwrap()[0].is_paused());
+    chat.end(&gate);
+}
+
+#[test]
+fn a_wait_that_is_not_for_me_or_not_from_who_asked_pauses_nothing() {
+    let gate = Arc::new(Gate::default());
+    let (chat, turns) = at_a_tool(&gate);
+    let group = json!({"is_group": true});
+    let ask = "testagent, copy the photos over";
+    chat.send("alice-ext", "k1", ask, group.clone());
+    gate.wait_reached(1);
+    let turn = turns.lock().unwrap()[0].clone();
+    for (key, from, text) in [
+        ("k2", "bob-ext", "wait"),
+        ("k3", "bob-ext", "wait for me"),
+        ("k4", "alice-ext", "hang on"),
+        ("k5", "bob-ext", "testagent, stop"),
+    ] {
+        chat.send(from, key, text, group.clone());
+    }
+    assert!(chat.asked().is_empty());
+    assert!(!turn.is_paused());
+    // Hers to stop, when it is the agent she tells.
+    chat.send("alice-ext", "k6", "testagent, stop", group);
+    wait_for("the pause", || turn.is_paused());
+    assert!(chat.side(1).contains("testagent, stop"));
+    chat.end(&gate);
+}
+
+#[test]
+fn other_chats_and_their_jobs_carry_on() {
+    let gate = Arc::new(Gate::default());
+    let (chat, turns) = at_a_tool(&gate);
+    let other = inbound("chat-dm", "c2", "bob-ext", "o1", "book the van");
+    chat.client.send_inbound(&other).unwrap();
+    gate.wait_reached(1);
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(2);
+    chat.nora("k2", "stop");
+    wait_for("the pause", || turns.lock().unwrap()[1].is_paused());
+    assert!(!turns.lock().unwrap()[0].is_paused());
+    chat.end(&gate);
 }

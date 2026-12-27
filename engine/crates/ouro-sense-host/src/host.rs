@@ -2252,18 +2252,29 @@ impl Host {
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
         let owed = self.owes_a_word(&job, &ck).then(|| (now, job.clone()));
-        let (start, joined) = {
+        let word = owed.as_ref().and_then(|(_, job)| self.wait_word(job));
+        let params = word.map(|word| (word, job.params.clone()));
+        let (start, joined, heard) = {
             let mut convs = lock(&self.inner.convs);
             let (conv, first) = match convs.entry(ck.clone()) {
                 Entry::Occupied(conv) => (conv.into_mut(), false),
                 Entry::Vacant(at) => (at.insert(Conv::new(&job, &ck, now)), true),
             };
-            conv.unheard.waiting.extend(owed);
+            if let Some((now, job)) = owed {
+                conv.unheard.wrote(now, job);
+            }
+            let heard = word.filter(|_| !first && conv.turn.same_voice(&job, &ck));
+            if let Some(word) = heard {
+                conv.turn.hear(word);
+            }
             match first {
-                true => (Some(job), 0),
-                false => (None, conv.admit(job, &ck)),
+                true => (Some(job), 0, false),
+                false => (None, conv.admit(job, &ck), heard.is_some()),
             }
         };
+        if let Some((word, p)) = params {
+            self.tell_jobs(word, heard, &p, &ck);
+        }
         self.emit_steered(&transport, joined);
         let host = self.clone();
         let Some(job) = start else {

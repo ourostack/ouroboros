@@ -238,7 +238,22 @@ struct TurnSignals {
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
     waiting: AtomicU64,
+    /// How many tool calls are under way.
+    calls: AtomicU64,
+    pause: Mutex<Pause>,
     parent: Option<Arc<TurnSignals>>,
+}
+
+/// Whether someone told a turn to wait.
+#[derive(Debug, Default)]
+struct Pause {
+    since: Option<Instant>,
+    /// How long it was paused before.
+    total: Duration,
+    /// The calls under way are to end, and the turn to go on without them.
+    stop_calls: bool,
+    /// Nothing they wrote has been read since it was paused.
+    unread: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -415,7 +430,85 @@ impl CancelToken {
 
     /// Whether the turn only waits, so nothing should show it as being at work.
     pub fn waits(&self) -> bool {
-        self.0.root().waiting.load(Ordering::SeqCst) > 0
+        self.0.root().waiting.load(Ordering::SeqCst) > 0 || self.is_paused()
+    }
+
+    fn pause_state(&self) -> std::sync::MutexGuard<'_, Pause> {
+        let pause = &self.0.root().pause;
+        pause.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds the turn where it is: a command it runs is frozen, any other call under way ends by
+    /// itself, and nothing new starts until [`Self::carry_on`] or [`Self::stop_calls`].
+    pub fn pause(&self) {
+        let mut pause = self.pause_state();
+        pause.since.get_or_insert_with(Instant::now);
+        pause.unread = true;
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.pause_state().since.is_some()
+    }
+
+    /// Lets a paused turn go on from where it was held. False when it wasn't paused.
+    pub fn carry_on(&self) -> bool {
+        let mut pause = self.pause_state();
+        let Some(since) = pause.since.take() else {
+            return false;
+        };
+        pause.total += since.elapsed();
+        drop(pause);
+        self.beat();
+        true
+    }
+
+    /// Ends the commands a paused turn runs, and lets the turn go on without them. False when it
+    /// wasn't paused.
+    pub fn stop_calls(&self) -> bool {
+        {
+            let mut pause = self.pause_state();
+            pause.stop_calls = pause.since.is_some() && self.has_call();
+        }
+        self.carry_on()
+    }
+
+    /// Whether the turn was paused and what they wrote then is still to be read, so nothing it had
+    /// decided on may start.
+    pub(crate) fn held_unread(&self) -> bool {
+        let unread = self.pause_state().unread;
+        unread && self.has_steering()
+    }
+
+    /// Whether the call under way was told to end without its turn.
+    pub fn call_stopped(&self) -> bool {
+        self.pause_state().stop_calls
+    }
+
+    /// How long the turn has been paused in all, which counts against no time limit.
+    pub fn paused_for(&self) -> Duration {
+        let pause = self.pause_state();
+        pause.total + pause.since.map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Whether a tool call is under way.
+    pub fn has_call(&self) -> bool {
+        self.0.root().calls.load(Ordering::SeqCst) > 0
+    }
+
+    /// Marks a tool call as under way until the returned value is dropped.
+    pub fn in_call(&self) -> InCall {
+        let root = self.0.root();
+        root.calls.fetch_add(1, Ordering::SeqCst);
+        root.beat();
+        InCall(self.clone())
+    }
+
+    /// Waits while the turn is paused, or until it is cancelled.
+    pub(crate) fn hold_while_paused(&self) {
+        while self.is_paused() && !self.is_cancelled() {
+            self.beat();
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// How far the turn is.
@@ -603,11 +696,19 @@ impl CancelToken {
         } else if count <= steering.queued.len() {
             // A barge-in can already have closed and drained this mailbox.
             steering.take(count).for_each(drop);
+            let all_read = steering.queued.is_empty();
+            drop(steering);
+            let mut pause = self.pause_state();
+            // While it is still paused, what they paused it with may be on its way.
+            if all_read && pause.since.is_none() {
+                pause.unread = false;
+            }
         }
     }
 
     /// Drains queued guidance in arrival order for callers outside the turn loop.
     pub fn take_guidance(&self) -> Vec<(String, Vec<ContentBlock>)> {
+        self.pause_state().unread = false;
         let mut steering = self.steering();
         let count = steering.queued.len();
         steering.take(count).collect()
@@ -667,6 +768,23 @@ impl Drop for Within {
 
 /// A turn's wait for something outside it ([`CancelToken::waiting`]).
 pub struct Waits(CancelToken);
+
+/// See [`CancelToken::in_call`].
+#[derive(Debug)]
+pub struct InCall(CancelToken);
+
+impl Drop for InCall {
+    fn drop(&mut self) {
+        let root = self.0.0.root();
+        // Under the lock, so a stop meant for this call can't reach the next one.
+        let mut pause = self.0.pause_state();
+        if root.calls.fetch_sub(1, Ordering::SeqCst) == 1 {
+            pause.stop_calls = false;
+        }
+        drop(pause);
+        root.beat();
+    }
+}
 
 impl Drop for Waits {
     fn drop(&mut self) {
@@ -1398,6 +1516,9 @@ pub trait SubagentSpawner: Send + Sync {
     -> Result<SubagentHandle, SpawnError>;
     fn status(&self, handle: &SubagentHandle) -> Option<SubagentResult>;
     fn cancel(&self, handle: &SubagentHandle) -> bool;
+
+    /// Holds the sub-agent where it is, or lets it go on.
+    fn hold(&self, _handle: &SubagentHandle, _held: bool) {}
 
     /// How often the sub-agent has shown progress ([`CancelToken::beats`]).
     fn beats(&self, _handle: &SubagentHandle) -> u64 {

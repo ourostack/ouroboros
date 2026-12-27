@@ -251,13 +251,15 @@ pub struct FrictionNote {
 }
 
 /// The busy turn that [`TurnRunner::run_beside`] answers for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Beside {
     /// Its session.
     pub chat: String,
     /// Whether it has read none of the messages, so what they ask may be done here. Otherwise
     /// this turn only looks things up.
     pub takes: bool,
+    /// Its control handle, when the person this turn answers told it to wait and it does.
+    pub paused: Option<CancelToken>,
 }
 
 /// Runs a turn for the host. The host steers and cancels a running turn through the
@@ -302,6 +304,12 @@ pub trait TurnRunner: Send + Sync {
     fn run_beside(&self, req: &TurnRequest, _beside: &Beside) -> TurnReply {
         self.run(req, &mut |_| {})
     }
+    /// Holds the background jobs of `session` where they are. Whether any is held now.
+    fn pause_jobs(&self, _session: &str) -> bool {
+        false
+    }
+    /// Lets the jobs of `session` that [`Self::pause_jobs`] held go on.
+    fn carry_on_jobs(&self, _session: &str) {}
     /// The tool calls the side turn `key` made in `session`, for whoever takes over what it left.
     /// `None` when that can't be known.
     fn did_beside(&self, _session: &str, _key: &str) -> Option<Vec<String>> {
