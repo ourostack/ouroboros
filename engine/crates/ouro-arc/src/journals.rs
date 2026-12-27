@@ -271,6 +271,9 @@ pub struct PeerWait {
     pub machine: Option<String>,
     pub due_ms: u64,
     pub until_ms: u64,
+    /// Turn replies (including cards) already belong to the chat's own record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reply: bool,
 }
 
 const PEER_WAITS: &str = "busy_peer_sends";
@@ -445,9 +448,23 @@ fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
     })
 }
 
-// A cleared effect normally permits another attempt. A target's terminal refusal does not.
-fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
-    flag_in(tx, &format!("refused:{key}"))
+// Older builds aged unknown sends to `cleared` without checking the peer. That state
+// alone cannot reopen an A2A key, including one missing its original transport.
+fn can_reopen(tx: &Tx<'_>, rec: &SideEffectRecord) -> Result<bool> {
+    let key = &rec.idempotency_key;
+    if rec.status != SideEffectStatus::Cleared || flag_in(tx, &format!("refused:{key}"))? {
+        return Ok(false);
+    }
+    if rec.action != "sense.outbound" {
+        return Ok(true);
+    }
+    let stored = load_side_effect_payload_with_approval(tx, key)?;
+    Ok(!rec.is_peer_send()
+        && stored.is_some_and(|s| {
+            s.payload["transport"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty() && t != "a2a")
+        }))
 }
 
 fn flag_in(tx: &Tx<'_>, name: &str) -> Result<bool> {
@@ -1138,7 +1155,7 @@ impl ArcStore {
 
     /// Bind a direct peer send to the exact turn that asked for it before dispatch. The
     /// journal, not a tool result or a matching string of words, owns its eventual outcome.
-    pub fn bind_peer_send(&self, turn: &str, key: &str) -> Result<()> {
+    pub fn bind_peer_send(&self, turn: &str, key: &str, covered: &[String]) -> Result<()> {
         self.transaction(|tx| {
             let send = require_side_effect(tx, key)?;
             if !send.is_peer_send() || send.status != SideEffectStatus::Attempted {
@@ -1157,6 +1174,16 @@ impl ArcStore {
                     &send,
                     "the sending turn is no longer running",
                 ));
+            }
+            // Record membership, not a timestamp: several messages may share a clock
+            // tick, and an unread message may have arrived before the tool ran.
+            for member in covered {
+                tx.conn().execute(
+                    "UPDATE inbound_journal SET payload = json_insert( \
+                        json_insert(payload, '$.peer_sends', json('[]')), '$.peer_sends[#]', ?1) \
+                     WHERE idempotency_key = ?2",
+                    params![key, member],
+                )?;
             }
             Ok(())
         })
@@ -1339,10 +1366,7 @@ impl ArcStore {
                         Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
                             key: a.idempotency_key.into(),
                         }),
-                        Some(rec)
-                            if rec.status == SideEffectStatus::Cleared
-                                && !terminal_refusal(tx, a.idempotency_key)? =>
-                        {
+                        Some(rec) if can_reopen(tx, &rec)? && payload["transport"] != "a2a" => {
                             if stored.payload != *payload {
                                 return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
                                     stored,
@@ -1402,10 +1426,7 @@ impl ArcStore {
                     Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
                         key: a.idempotency_key.into(),
                     }),
-                    Some(rec)
-                        if rec.status == SideEffectStatus::Cleared
-                            && !terminal_refusal(tx, a.idempotency_key)? =>
-                    {
+                    Some(rec) if can_reopen(tx, &rec)? && payload["transport"] != "a2a" => {
                         let inserted = insert_side_effect_payload_with_approval(
                             tx,
                             a.idempotency_key,
@@ -2015,10 +2036,7 @@ fn begin_side_effect_in_tx(
         Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
             key: a.idempotency_key.into(),
         }),
-        Some(rec)
-            if rec.status == SideEffectStatus::Cleared
-                && !terminal_refusal(tx, a.idempotency_key)? =>
-        {
+        Some(rec) if can_reopen(tx, &rec)? => {
             let attempt = rec.attempts + 1;
             tx.conn().execute(
                 "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \
