@@ -1946,7 +1946,8 @@ struct TrimmingExecutor<'a> {
     clock: &'a dyn Clock,
     guard: TurnGuard,
     /// Where the turn's own steps start. A turn that goes on after a restart or an approval has
-    /// some from before `guard.start`, which a trim takes only when nothing older is left.
+    /// some from before `guard.start`: their output goes only when taking all that is older isn't
+    /// enough, and their messages never do.
     keep_from: usize,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
@@ -2134,19 +2135,14 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
         // The cut is made in the saved history too, so it is chosen where every call is in sight.
         let whole = self.trimmed(&state, &guarded);
-        let cut = |keep_from: usize| {
-            trim_report(
-                &whole,
-                &working,
-                &self.budget,
-                self.budget.context_window.saturating_mul(2),
-                keep_from.saturating_sub(state.dropped),
-            )
-        };
-        let mut trim = cut(self.keep_from);
-        if !trim.trimmed() {
-            trim = cut(self.guard.start);
-        }
+        let trim = trim_report(
+            &whole,
+            &working,
+            &self.budget,
+            self.budget.context_window.saturating_mul(2),
+            self.keep_from.saturating_sub(state.dropped),
+            self.guard.start.saturating_sub(state.dropped),
+        );
         if !trim.trimmed() {
             return Err(overflow);
         }
@@ -6711,7 +6707,7 @@ impl Daemon {
                 "estimate",
             ),
         };
-        let trim = trim_report(&history, &history, &budget, measured, own);
+        let trim = trim_report(&history, &history, &budget, measured, own, own);
         if trim.trimmed() {
             drop_tool_outputs(&mut history, trim.outputs_before, self.bundle().root());
             history.drain(..trim.messages_dropped);

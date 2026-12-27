@@ -644,6 +644,11 @@ fn a_retried_turn_gives_up_its_earlier_output_when_nothing_older_is_left() {
     let mut earlier = noras_request_and_a_listing();
     earlier.truncate(3);
     earlier[0].id = Some("turn:k1".into());
+    let hello = attach_turn_context(
+        &Message::user_text("Good morning."),
+        "time_utc: 2025-12-31T08:00:00Z\nsense: cli\ntrust: Family",
+    );
+    earlier.splice(0..0, [hello, Message::assistant_text("Morning, Nora.")]);
     seed_history(&root, "house", &earlier);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|n, _| match n {
@@ -657,8 +662,9 @@ fn a_retried_turn_gives_up_its_earlier_output_when_nothing_older_is_left() {
         .unwrap();
 
     assert_completed(&report);
-    assert_eq!((report.overflow_retries, report.trimmed_messages), (1, 0));
+    assert_eq!((report.overflow_retries, report.trimmed_messages), (1, 2));
     let calls = model.requests(Call::Loop);
+    assert_eq!(calls[1].messages[0].id, calls[0].messages[2].id);
     let result = calls[1].messages.iter().flat_map(|m| &m.content);
     let left: Vec<_> = result
         .filter_map(|b| match b {

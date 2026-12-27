@@ -170,9 +170,30 @@ fn output_a_request_leaves_out_makes_no_room() {
         sent[at].content.clear();
     }
     let budget = ContextBudget::new(20_000, 20);
-    let report = trim_report(&stored, &sent, &budget, 40_000, stored.len());
+    let report = trim_report(&stored, &sent, &budget, 40_000, stored.len(), stored.len());
     assert_eq!(report.outputs_dropped, 0);
     assert!(report.messages_dropped > 0, "{report:?}");
+}
+
+/// A turn that goes on after an approval has its question and the approved call in the stored
+/// history, and the call's result comes after. Dropping either would leave a result alone.
+#[test]
+fn a_resumed_turn_gives_up_only_its_earlier_output_and_only_last() {
+    let mut messages = vec![Message::user_text("Good morning.")];
+    messages.push(Message::user_text("What is in the shed?"));
+    messages.extend(call("shed", "list_files", &"shed/a.txt\n".repeat(3_600)));
+    let [approved, result] = call("barn", "list_files", &"barn/b.txt\n".repeat(3_600));
+    messages.push(approved);
+    let resumed = messages.len();
+    messages.push(result);
+    let budget = ContextBudget::new(20_000, 20);
+    let report = trim_report(&messages, &messages, &budget, 200_000, 1, resumed);
+    assert_eq!((report.messages_dropped, report.outputs_dropped), (1, 1));
+    assert_eq!(report.outputs_before, 4, "the approved call's result stays");
+
+    // When what is older is enough, the turn keeps all of its own.
+    let report = trim_report(&messages, &messages, &budget, 17_000, 1, resumed);
+    assert_eq!((report.messages_dropped, report.outputs_dropped), (1, 0));
 }
 
 /// Starting a job again to see its id would run it twice.

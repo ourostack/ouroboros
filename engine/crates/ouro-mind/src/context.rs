@@ -67,7 +67,14 @@ pub fn trim_messages(
     measured_tokens: usize,
     keep_from: usize,
 ) -> TrimReport {
-    let report = trim_report(messages, messages, budget, measured_tokens, keep_from);
+    let report = trim_report(
+        messages,
+        messages,
+        budget,
+        measured_tokens,
+        keep_from,
+        keep_from,
+    );
     drop_tool_outputs(messages, report.outputs_before, Path::new(""));
     messages.drain(..report.messages_dropped);
     report
@@ -83,12 +90,16 @@ pub fn trim_messages(
 /// tool calls and the tool results after it, or any other single message, so the history left
 /// never opens with a tool result. It may open with the agent's own message, which providers
 /// take (the live contract check sends them that shape, `starts_with_a_tool_call`).
+///
+/// If even that isn't enough, output the current turn got before `own_before` goes: a turn that
+/// goes on after a restart or an approval may have filled the window itself. Its messages stay.
 pub fn trim_report(
     messages: &[Message],
     sent: &[Message],
     budget: &ContextBudget,
     measured_tokens: usize,
     keep_from: usize,
+    own_before: usize,
 ) -> TrimReport {
     let target = budget.target_tokens();
     let mut report = TrimReport {
@@ -105,21 +116,24 @@ pub fn trim_report(
 
     let estimated = estimate_tokens(sent) + session_media_estimate_gap(sent);
     let share = remaining / estimated.max(1) as f64;
-    for at in 0..keep_from {
-        if remaining <= target as f64 {
-            return report;
+    let mut take_outputs = |range: std::ops::Range<usize>, remaining: &mut f64| {
+        for at in range {
+            if *remaining <= target as f64 {
+                return;
+            }
+            if sent[at].removed.is_some() {
+                continue;
+            }
+            let outputs = old_outputs(sent, at);
+            if !outputs.is_empty() {
+                let freed: usize = outputs.iter().map(|(_, tokens)| tokens).sum();
+                *remaining -= share * freed as f64;
+                report.outputs_dropped += outputs.len();
+                report.outputs_before = at + 1;
+            }
         }
-        if sent[at].removed.is_some() {
-            continue;
-        }
-        let outputs = old_outputs(sent, at);
-        if !outputs.is_empty() {
-            let freed: usize = outputs.iter().map(|(_, tokens)| tokens).sum();
-            remaining -= share * freed as f64;
-            report.outputs_dropped += outputs.len();
-            report.outputs_before = at + 1;
-        }
-    }
+    };
+    take_outputs(0..keep_from, &mut remaining);
 
     let per_message = remaining / messages.len() as f64;
     let mut cut = 0;
@@ -128,13 +142,14 @@ pub fn trim_report(
         remaining -= per_message * (end - cut) as f64;
         cut = end;
     }
+    take_outputs(keep_from..own_before.min(sent.len()), &mut remaining);
     report.messages_dropped = cut;
     report
 }
 
 /// Puts [`OUTPUT_LEFT`] in place of what the tool calls in `messages[..before]` returned, with
-/// the path of anything saved of it and the id of any job it is about. Each call stays and keeps its result, since providers
-/// refuse a call without one. Doing it again changes nothing.
+/// the path of anything saved of it and the id of any job it is about. Each call stays and keeps
+/// its result, since providers refuse a call without one. Doing it again changes nothing.
 pub fn drop_tool_outputs(messages: &mut [Message], before: usize, bundle_root: &Path) {
     for at in 0..before.min(messages.len()) {
         for (block, _) in old_outputs(messages, at) {
