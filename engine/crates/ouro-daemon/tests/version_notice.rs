@@ -312,13 +312,40 @@ fn returning_from_a_legacy_build_announces_its_version_once() {
 }
 
 #[test]
+fn a_failed_metadata_refresh_does_not_repeat_a_saved_notice() {
+    let dir = bundle(Some("v2-alpha.9"));
+    let root = dir.path().join("reader.ouro");
+    // Refuse the metadata writer's staging file but leave state/ouro.db writable.
+    fs::create_dir(root.join(".bundle-meta.json.tmp-ouro")).unwrap();
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+    for session in ["first", "after-restart"] {
+        let daemon = Daemon::open(&root).unwrap();
+        daemon.run_turn(&turn(session), &model).unwrap();
+        assert_eq!(
+            daemon
+                .arc_store()
+                .unwrap()
+                .told_runtime_version()
+                .unwrap()
+                .as_deref(),
+            Some(ENGINE_VERSION)
+        );
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("bundle-meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["runtimeVersion"], "v2-alpha.9");
+    }
+    let requests = model.requests();
+    assert!(notice(&requests[0]).is_some());
+    assert_eq!(notice(&requests[1]), None);
+}
+
+#[test]
 fn an_unreported_intermediate_build_does_not_replace_the_baseline() {
     for initial in ["v2-alpha.7", ENGINE_VERSION] {
         let dir = bundle(Some(initial));
         let root = dir.path().join("reader.ouro");
         let arc = ouro_arc::ArcStore::open_bundle(&root).unwrap();
-        arc.seed_runtime_version(&root, "v2-alpha.8").unwrap();
-        ouro_arc::update_bundle_runtime_version(&root, "v2-alpha.8").unwrap();
+        arc.observe_runtime_version(&root, "v2-alpha.8").unwrap();
         drop(arc);
         let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
         Daemon::open(&root)
