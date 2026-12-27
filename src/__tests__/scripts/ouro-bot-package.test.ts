@@ -51,6 +51,10 @@ if (args[0] === "view") {
 }
 
 if (args[0] === "install") {
+  if (!args.includes("--ignore-scripts")) {
+    process.stderr.write("npm error gyp ERR! not found: make\\n")
+    process.exit(1)
+  }
   const prefixIndex = args.indexOf("--prefix")
   const prefix = args[prefixIndex + 1]
   const packageRef = args.find((arg) => arg.startsWith("@ouro.bot/cli@"))
