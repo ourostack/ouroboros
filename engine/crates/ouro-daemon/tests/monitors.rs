@@ -412,20 +412,31 @@ fn an_event_watch_reports_input_even_when_nothing_matches() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_waiting() {
     let w = world();
-    let Some(id) = w.monitor(
-        "while [ ! -f go ]; do sleep 0.1; done; echo the mac is up; exit 4",
-        json!({"wake_on": "exit", "prompt": "Tell Ari the Mac is back."}),
-    ) else {
-        return;
-    };
+    w.card(false);
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "while [ ! -f go ]; do sleep 0.1; done; echo the mac is up; exit 4",
+            json!({"wake_on": "exit", "max_wakes": 2, "prompt": "Tell Ari the Mac is back."}),
+        )
+        .unwrap();
+    jobs.keep(&w.record(&id).job_id);
     assert_eq!(w.status(&id), TASK_WATCHING);
     let (list, _) = w.call("list_scheduled_tasks", json!({"include_completed": false}));
     let listed = &list["scheduled_tasks"][0];
     assert_eq!(listed["status"], "watching");
     assert_eq!(listed["watch"]["wake_on"], "exit");
+    let board = w.board();
+    assert!(
+        board.contains("Tell Ari the Mac is back.")
+            && board.contains("nothing I can see is set to wake me")
+            && !board.contains("may cover some"),
+        "{board}"
+    );
 
     let calls = w.model.all().len();
     for _ in 0..3 {

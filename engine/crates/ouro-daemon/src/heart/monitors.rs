@@ -745,6 +745,11 @@ pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> 
     live.map(|t| t.id.clone()).collect()
 }
 
+/// Exit always spends the final wake, even with a larger budget.
+pub(crate) fn standing(monitor: &JobMonitor) -> bool {
+    monitor.wake_on != WakeOn::Exit && monitor.max_wakes > 1
+}
+
 /// What a watch is for, as its machine tells the agent's other copies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Watched {
@@ -783,7 +788,7 @@ pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> V
             observation: Observation::here(arc, &groups, &t.id, &monitor),
             what: ouro_mind::now::gist(&t.prompt),
             cards,
-            standing: monitor.max_wakes > 1,
+            standing: standing(&monitor),
         })
     })
     .collect()

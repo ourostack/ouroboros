@@ -389,11 +389,12 @@ impl View<'_> {
                     .map_or_else(monitors::Observation::default, |m| {
                         monitors::Observation::here(self.arc, &groups, &task.id, m)
                     });
-                let standing = watches.get(&task.id).is_some_and(|m| m.max_wakes > 1);
+                let standing = watches.get(&task.id).is_some_and(monitors::standing);
                 local.insert(&task.id, line(task.prompt.clone(), obs, standing));
             }
         }
         let mut shown = HashSet::<&String>::new();
+        let mut shown_cards = HashSet::new();
         let work = targets
             .iter()
             .filter_map(|(id, asked)| {
@@ -428,7 +429,6 @@ impl View<'_> {
                     }
                 }
                 for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
-                    on_card.push(&w.id);
                     work.watches
                         .push(line(place(on, &w.what), w.observation, false));
                 }
@@ -447,6 +447,7 @@ impl View<'_> {
                 }
                 if asked.is_some() || work.idle() || work.watches.iter().any(|w| w.stopped) {
                     shown.extend(on_card);
+                    shown_cards.insert(id);
                     Some(work)
                 } else {
                     None
@@ -459,7 +460,8 @@ impl View<'_> {
             .map(|(_, watch)| watch)
             .collect();
         for (on, watch) in &there {
-            if !shown.contains(&watch.id) {
+            // Older copies sent the cards but not the watch id.
+            if !watch.cards.iter().any(|id| shown_cards.contains(id)) {
                 unnamed.push(line(
                     place(on, &watch.what),
                     watch.observation,
