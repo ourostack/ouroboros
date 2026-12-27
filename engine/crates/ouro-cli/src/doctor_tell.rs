@@ -109,6 +109,12 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                     Some(p) if l.ok => line == peers::problem(&l.area, Some(p), ""),
                     _ => line.starts_with(&format!("{}:", l.area)),
                 })
+            || lines.iter().filter(|l| l.unread || !l.ok).any(|l| {
+                l.problem.as_deref().is_some_and(|p| {
+                    let refusal = crate::doctor_custody::refusal_of(p);
+                    line == peers::problem(&l.area, Some(&refusal), "")
+                })
+            })
     })
 }
 
