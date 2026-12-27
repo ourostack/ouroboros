@@ -1109,6 +1109,61 @@ fn a_daemon_that_stops_during_a_side_turn_answers_her_once() {
     gate.release();
 }
 
+/// She was told "I'll do that next", then the daemon stops and comes back to a busy turn. She isn't
+/// told how it stands again half a minute later, and whoever tells her knows what she was told.
+#[test]
+fn a_restart_does_not_hurry_the_follow_up() {
+    const TABLE: &str = "book a table for two";
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    let host = chat.rig.host.clone();
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    chat.pass(1);
+    chat.nora("k2", TABLE);
+    chat.pass(30);
+    chat.side(1);
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    chat.client.shutdown();
+    host.shutdown();
+
+    let (busy, asked) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+    let (stuck, asks) = (busy.clone(), asked.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == SIDE {
+            asks.lock().unwrap().push(req.text.clone());
+            return TurnReply::Text("Still on the album.".into());
+        }
+        stuck.pass();
+        TurnReply::Silent
+    });
+    let Chat { rig, clock, .. } = chat;
+    let rig = reopen_on(clock.clone(), rig, runner);
+    let (client, _rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    busy.wait_reached(1);
+    let about_the_table = || {
+        let asked = asked.lock().unwrap();
+        asked.iter().find(|a| wrote(a).contains(TABLE)).cloned()
+    };
+    clock.advance(60 * SEC);
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(about_the_table(), None);
+    wait_for("a follow-up", || {
+        clock.advance(60 * SEC);
+        about_the_table().is_some()
+    });
+    let asked = about_the_table().unwrap();
+    assert!(asked.contains("It told them \"side: 1\"."), "{asked}");
+    (0..9).for_each(|_| busy.release());
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    // The old daemon's thread ends with the test.
+    gate.release();
+}
+
 /// How each side turn that is over ended.
 fn ended(rig: &Rig) -> Vec<String> {
     let events = rig.sink.events().into_iter();

@@ -27,17 +27,15 @@ jobs:
           restore-keys: rust-v2-ubuntu-latest-
       - run: |
           set +e -uo pipefail
-          cp crates/ouro-sense-host/src/side.rs /tmp/side.rs; cp crates/ouro-sense-host/src/host.rs /tmp/host.rs
           echo "=== with the fix"
-          cargo test -p ouro-sense-host > /tmp/new.txt 2>&1; new=$?
-          grep -aE '^test result|FAILED|panicked|^error|^warning: unused' /tmp/new.txt
-          [ $new = 0 ] || grep -aE -A25 '^error|panicked at' /tmp/new.txt | head -150
-          cargo clippy -p ouro-sense-host --all-targets -- -D warnings > /tmp/clippy.txt 2>&1; clip=$?; tail -25 /tmp/clippy.txt
-          echo "=== before the reader's fixes"
-          git fetch -q --depth=1 origin arimendelow/side-promise-is-followed-up
-          for f in side host; do git show FETCH_HEAD:engine/crates/ouro-sense-host/src/$f.rs > crates/ouro-sense-host/src/$f.rs; done
-          cargo test -p ouro-sense-host --test ouro-sense-host side:: > /tmp/old.txt 2>&1; old=$?
-          grep -aE '^test .*FAILED|^test result|^error' /tmp/old.txt
+          new=0
+          for i in 1 2 3; do cargo test -p ouro-sense-host --test ouro-sense-host side:: > /tmp/new.txt 2>&1 || new=1; grep -aE '^test .*FAILED|^test result|^error' /tmp/new.txt; done
+          [ $new = 0 ] || grep -aE -A25 '^error|panicked at' /tmp/new.txt | head -120
+          cargo clippy -p ouro-sense-host --all-targets -- -D warnings > /tmp/clippy.txt 2>&1; clip=$?; tail -5 /tmp/clippy.txt
+          echo "=== with a restart starting the wait at 30 s"
+          sed -i 's/if told { NEWS_AFTER_MS } else { ANSWER_AFTER_MS }/if told { ANSWER_AFTER_MS } else { ANSWER_AFTER_MS }/' crates/ouro-sense-host/src/side.rs; git diff --stat
+          cargo test -p ouro-sense-host --test ouro-sense-host a_restart_does_not_hurry > /tmp/old.txt 2>&1; old=$?
+          grep -aE '^test .*FAILED|^test result|^error|assertion' /tmp/old.txt
           echo "old=$old new=$new clippy=$clip"
           [ $old != 0 ] && [ $new = 0 ] && [ $clip = 0 ]
 
