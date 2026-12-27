@@ -82,7 +82,7 @@ fn timed(root: &Path, count: u64) -> Result<Vec<f64>, String> {
 
 fn one(client: &ControlClient, daemon: &Daemon, n: u64) -> Result<f64, String> {
     let message = "Reply with only: ok";
-    let mut req = TurnRequest::new(format!("time-{n}"), message);
+    let mut req = TurnRequest::new(&format!("time-{n}"), message);
     req.trust = Trust::Own;
     req.inbound_key = Some(format!("{COMMAND}:{n}"));
     let body = json!({"message": message, "lane": LaneName::Outward.as_str(),
