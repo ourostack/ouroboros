@@ -3,6 +3,13 @@
 
 use super::*;
 use ouro_arc::PeerWait;
+use ouro_sense_sdk::{A2A_REQUESTS, A2A_WINDOW_MS};
+
+#[derive(Default, Serialize, Deserialize)]
+struct PeerTraffic {
+    requests: VecDeque<u64>,
+    last_retry: Option<u64>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PeerDelivery {
@@ -11,6 +18,68 @@ pub enum PeerDelivery {
 }
 
 impl Host {
+    /// The remote limit is shared by all messages from this address. Count first sends,
+    /// but only delay retries. Keep the rolling window across daemon restarts.
+    pub(super) fn peer_dispatch(&self, retry: bool) -> ouro_arc::Result<bool> {
+        const KIND: &str = "outbound_traffic";
+        self.inner.store.transaction(|tx| {
+            let old = tx.get_record(KIND, "a2a")?;
+            let mut traffic: PeerTraffic = match &old {
+                Some(record) => serde_json::from_value(record.body.clone())?,
+                None => PeerTraffic::default(),
+            };
+            let now = self.now();
+            traffic
+                .requests
+                .retain(|t| now.saturating_sub(*t) < A2A_WINDOW_MS);
+            let limit = A2A_REQUESTS as usize;
+            if retry {
+                // Busy-path review, 2026-12-27: space automatic attempts at the receiver's
+                // default rate and leave at least one place for fresh traffic (conservative).
+                let spacing = A2A_WINDOW_MS.div_ceil(u64::from(A2A_REQUESTS));
+                if traffic.requests.len() + 1 >= limit
+                    || traffic
+                        .last_retry
+                        .is_some_and(|at| now.saturating_sub(at) < spacing)
+                {
+                    return Ok(false);
+                }
+                traffic.last_retry = Some(now);
+            }
+            traffic.requests.push_back(now);
+            while traffic.requests.len() > limit {
+                traffic.requests.pop_front();
+            }
+            let body = serde_json::to_value(traffic)?;
+            match old {
+                Some(record) => tx.cas_update(KIND, "a2a", record.generation, &body)?,
+                None => tx.put_record(KIND, "a2a", &body)?,
+            };
+            Ok(true)
+        })
+    }
+
+    /// Legacy A2A rows may claim transport idempotence without any refusal evidence.
+    /// Neither a reconnect nor the live sweep may spend that as permission to write.
+    pub(super) fn fence_interrupted_peer(&self, rec: &SideEffectRecord, params: &OutboundParams) {
+        let key = &rec.idempotency_key;
+        let Some(_claim) = self.claim_send(key) else {
+            return;
+        };
+        match self
+            .inner
+            .store
+            .expire_attempt(key, rec.attempts, self.now())
+        {
+            Ok(true) => self.tell_agent(
+                params,
+                "peer delivery was interrupted; no whole-message refusal, so not resending",
+            ),
+            Ok(false) => {}
+            Err(e) => self.alert("peer_recovery_failed", key, &e.to_string()),
+        }
+    }
+
     /// Only direct, text-only peer messages. A hand-off has its own recovery owner.
     pub fn send_peer_message(
         &self,
@@ -163,14 +232,22 @@ impl Host {
         let Ok(link) = self.link_for("a2a") else {
             return Ok(false);
         };
+        if !self.peer_dispatch(true).map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
         self.inner.runner.sending("a2a");
         if !store
-            .claim_peer_retry(&wait, &stored, self.now())
+            .claim_peer_retry(&wait, &stored, self.inner.clock.as_ref())
             .map_err(|e| e.to_string())?
         {
             return Ok(false);
         }
         let attempt = wait.attempt + 1;
+        if self.now() >= wait.until_ms {
+            // Commit itself took the remaining time. No bytes went out on this attempt.
+            self.defer_peer(&params, wait.digest, attempt, wait.until_ms)?;
+            return Ok(false);
+        }
         match link.request(method::OUTBOUND, &params, SEND_TIMEOUT) {
             Ok(receipt) => {
                 store

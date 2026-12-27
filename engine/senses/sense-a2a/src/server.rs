@@ -59,8 +59,8 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            max_requests: 60,
-            window_ms: 60_000,
+            max_requests: ouro_sense_sdk::A2A_REQUESTS,
+            window_ms: ouro_sense_sdk::A2A_WINDOW_MS,
         }
     }
 }
