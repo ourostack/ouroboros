@@ -561,39 +561,96 @@ enum Call {
     No,
     /// "Pip remind me at 5" does, "Pip lands at 5" doesn't, and they open alike.
     Maybe,
-    /// The same, where the name opens its own sentence: "Thanks Kit! Pip remind me at 5".
-    Opens,
+    /// The same, where the name opens or closes a sentence of its own: "Thanks Kit! Pip remind
+    /// me at 5".
+    Own,
+    /// The same, and that sentence is a question: "Thanks Kit! Can you book it Pip?"
+    Asked,
     /// It tags or greets them, sets their name apart, or asks them straight out.
     Sure,
 }
 
+/// What of `text`, in lower case, comes after the last time it names `name`.
+fn after_last(text: &str, name: &str) -> String {
+    let (text, name) = (text.to_lowercase(), name.trim().to_lowercase());
+    let word = |&(i, _): &(usize, &str)| {
+        !text[..i].ends_with(char::is_alphanumeric)
+            && !text[i + name.len()..].starts_with(char::is_alphanumeric)
+    };
+    let last = text.rmatch_indices(&name).find(word);
+    last.map_or_else(String::new, |(i, _)| text[i + name.len()..].to_string())
+}
+
+/// The one of `others` that `text` surely calls on: after it names `agent`, or else at all.
+fn surely<'a>(text: &str, agent: &str, others: &[&'a str]) -> Option<&'a str> {
+    let sure = |text: &str, name: &str| call(text, name) == Call::Sure;
+    let called = || others.iter().copied().filter(|name| sure(text, name));
+    let rest = after_last(text, agent);
+    called()
+        .find(|name| sure(&rest, name))
+        .or_else(|| called().next())
+}
+
 /// Whom `text` calls on: "you" for `agent`, or one of `others`. Somebody else has to be surely
 /// called. A call on the agent only has to be possible: it can tell one that wasn't, and never
-/// hears of one that is missed.
+/// hears of one that is missed. Where both are named, a question is whose sentence it is in.
 pub(crate) fn whom<'a>(
     text: &str,
     agent: &str,
     others: impl Iterator<Item = &'a str>,
 ) -> Option<&'a str> {
-    let (agent, at) = call(text, agent);
-    let called = others
-        .map(|name| (name, call(text, name)))
-        .find(|(_, (call, _))| *call == Call::Sure);
-    match called {
-        _ if agent == Call::Sure => Some("you"),
-        Some((_, (_, theirs))) if agent == Call::Opens && at > theirs => Some("you"),
-        Some((name, _)) => Some(name),
-        None => (agent > Call::No).then_some("you"),
+    let called = call(text, agent);
+    let Some(name) = surely(text, agent, &others.collect::<Vec<_>>()) else {
+        return (called > Call::No).then_some("you");
+    };
+    // "Thanks Kit! Pip I need a table. Can you book it?" goes on asking the agent.
+    let goes_on = || {
+        let rest = after_last(text, agent);
+        rest.contains(['?', '？']) && call(&rest, name) < Call::Sure
+    };
+    let agents = called >= Call::Asked || (called == Call::Own && goes_on());
+    Some(if agents { "you" } else { name })
+}
+
+/// Which of `others` `text` may call on, when it may call on `agent` too.
+pub(crate) fn or_you<'a>(
+    text: &str,
+    agent: &str,
+    others: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let others: Vec<_> = others.collect();
+    let possibly = || {
+        let mut others = others.iter().copied();
+        others.find(|name| call(text, name) > Call::No)
+    };
+    match call(text, agent) {
+        Call::No | Call::Maybe => None,
+        Call::Own | Call::Asked => surely(text, agent, &others).or_else(possibly),
+        // "Pip, can you add @Kit?" tags Kit and asks the agent.
+        Call::Sure => surely(&text.replace('@', ""), agent, &others),
     }
 }
 
-/// How surely `text` calls on `name`, or on its first name, and at which line and byte.
-fn call(text: &str, name: &str) -> (Call, (usize, usize)) {
+/// Whether a message that calls on somebody else is plainly not the agent's: it doesn't name it,
+/// and has no second sentence. "Thanks Kit! Can you book a table?" may be anyone's.
+pub(crate) fn only_theirs(text: &str, agent: &str) -> bool {
+    let more = |(i, c): (usize, char)| {
+        let rest = &text[i + c.len_utf8()..];
+        ['.', '!', '?', '？', '…', '\n'].contains(&c)
+            && rest.starts_with(char::is_whitespace)
+            && rest.contains(char::is_alphanumeric)
+    };
+    let text_lines = text.lines().filter(|l| l.contains(char::is_alphanumeric));
+    text_lines.count() < 2 && !text.char_indices().any(more) && !crate::room::names(text, agent)
+}
+
+/// How surely `text` calls on `name`, or on its first name.
+fn call(text: &str, name: &str) -> Call {
     let name = name.trim().to_lowercase();
     let first = name.split_whitespace().next().unwrap_or_default();
     let text = text.to_lowercase().replace('’', "'");
-    let mut best = (Call::No, (0, 0));
-    for (n, line) in text.lines().enumerate() {
+    let mut best = Call::No;
+    for line in text.lines() {
         for name in [name.as_str(), first] {
             if name.is_empty() {
                 continue;
@@ -603,7 +660,7 @@ fn call(text: &str, name: &str) -> (Call, (usize, usize)) {
                 if !before.ends_with(char::is_alphanumeric)
                     && !after.starts_with(char::is_alphanumeric)
                 {
-                    best = best.max((called(before.trim(), name, after), (n, i)));
+                    best = best.max(called(before.trim(), name, after));
                 }
             }
         }
@@ -644,6 +701,20 @@ fn called(before: &str, name: &str, after: &str) -> Call {
             .unwrap_or_default(),
     );
     let opens = sentence.iter().all(|w| LEADS.contains(&w.as_str()));
+    // The rest of the name's sentence. A stop inside "7.30" doesn't end it.
+    let stop = after.char_indices().find(|&(i, c)| {
+        let rest = &after[i + c.len_utf8()..];
+        ['.', '!', '?', '？', '…'].contains(&c) && !rest.starts_with(char::is_alphanumeric)
+    });
+    let rest = stop.map_or(after, |(i, _)| &after[..i]);
+    let own = |yes: bool| match stop {
+        _ if !yes => Call::No,
+        Some((_, '?' | '？')) => Call::Asked,
+        _ => Call::Own,
+    };
+    let apart = after
+        .trim_start()
+        .starts_with([',', ':', '!', '?', '.', '…', '-', '—']);
     if !opens && !before.ends_with([',', '.', '!', '?', ':', '…']) {
         // "You're a star Pip" and "what do you think Pip?", but not "did you ask Pip".
         const TO: [&str; 25] = [
@@ -654,13 +725,30 @@ fn called(before: &str, name: &str, after: &str) -> Call {
         const KIND: [&str; 7] = [
             "you're", "thanks", "thank", "cheers", "ta", "night", "sorry",
         ];
-        if !ends || any(&led[led.len() - 1..], &TO) {
+        // "Kit and Pip, can you both come?"
+        if before.ends_with(" and") && apart && any(&words(rest), &["you", "both"]) {
+            return own(true);
+        }
+        if !words(rest).is_empty() || any(&led[led.len() - 1..], &TO) {
             return Call::No;
         }
         // "Sorry, can you help Kit?" thanks nobody.
         let asks = any(&sentence, &HELPERS) || any(&sentence, &["please"]);
-        let asked = after.contains(['?', '？']) || any(&led, &["you", "your", "please"]);
-        return sure(any(&sentence, &KIND) && !asks).max(maybe(asked));
+        let asked =
+            matches!(stop, Some((_, '?' | '？'))) || any(&sentence, &["you", "your", "please"]);
+        // "Kit, can you feed Pip?" and "Kit can you feed Pip?" are Kit's.
+        let theirs = sentence
+            .get(1)
+            .is_some_and(|w| HELPERS.contains(&w.as_str()))
+            && sentence.get(2).is_some_and(|w| w == "you")
+            && !(any(&sentence[..1], &LEADS) || any(&sentence[..1], &ASKS));
+        let alone = !theirs
+            && !before
+                .rsplit(['.', '!', '?', '…', ':'])
+                .next()
+                .is_some_and(|s| s.contains(','));
+        let possible = if alone { own(asked) } else { maybe(asked) };
+        return sure(ends && any(&sentence, &KIND) && !asks).max(possible);
     }
     if ends {
         // "Who booked it? Pip." is an answer.
@@ -669,9 +757,6 @@ fn called(before: &str, name: &str, after: &str) -> Call {
         return sure((opens && !answers) || marked);
     }
     let asked = after.contains(['?', '？']);
-    let apart = after
-        .trim_start()
-        .starts_with([',', ':', '!', '?', '.', '…', '-', '—']);
     let helps = HELPERS.contains(&next[0].as_str());
     let second = next.get(1).map_or("", String::as_str);
     if next[0] == "and" || next[0] == "or" {
@@ -682,6 +767,12 @@ fn called(before: &str, name: &str, after: &str) -> Call {
         let you = next.get(3).is_some_and(|w| w == "you");
         let helps = (next.get(2)).is_some_and(|w| HELPERS.contains(&w.as_str()));
         return sure(you && helps).max(maybe(any(&next, &["you", "both"])));
+    }
+    // "Nora, Kit and I are vegetarian, can you find a place?" lists her.
+    let listed = after.starts_with(',')
+        && (next.windows(2).take(3)).any(|w| w[0] == "and" && ["i", "me"].contains(&w[1].as_str()));
+    if listed {
+        return if opens { own(true) } else { Call::No };
     }
     if apart || (helps && second == "you") {
         return Call::Sure;
@@ -701,7 +792,7 @@ fn called(before: &str, name: &str, after: &str) -> Call {
         return Call::Sure;
     }
     let maybe = |yes: bool| match yes {
-        true if opens => Call::Opens,
+        true if opens => own(true),
         yes => maybe(yes),
     };
     if helps {
@@ -722,6 +813,18 @@ fn questions_in(
     now: u64,
 ) -> (String, Vec<crate::rest::Owed>) {
     let mut questions = Vec::new();
+    let others = |s: &Said| {
+        let who = s.who.clone();
+        let people = group.map_or(&[][..], |group| &group.participants);
+        people
+            .iter()
+            .map(|p| {
+                p.friend
+                    .as_ref()
+                    .map_or(p.handle.as_str(), |(name, _)| name.as_str())
+            })
+            .filter(move |name| one_line(name) != who)
+    };
     let recent_start = said.len().saturating_sub(20);
     let mut unanswered: usize = 0;
     for (index, s) in said.iter().enumerate() {
@@ -736,14 +839,8 @@ fn questions_in(
         });
         let words = split_headings(&s.text).1;
         let text = one_line(&words);
-        let target = group.map_or("you", |group| {
-            let people = group.participants.iter().map(|p| {
-                p.friend
-                    .as_ref()
-                    .map_or(p.handle.as_str(), |(name, _)| name.as_str())
-            });
-            let others = people.filter(|name| one_line(name) != s.who);
-            whom(&words, agent, others).unwrap_or("the room")
+        let target = group.map_or("you", |_| {
+            whom(&words, agent, others(s)).unwrap_or("the room")
         });
         if target == "you" {
             unanswered = 0;
@@ -775,9 +872,18 @@ fn questions_in(
             let cue = match *target {
                 "you" => ": owed",
                 "the room" => "",
-                _ => "; not you",
+                _ if only_theirs(&split_headings(&s.text).1, agent)
+                    && crate::room::answers(&s.text) != Some("you") =>
+                {
+                    "; not you"
+                }
+                _ => "",
             };
-            format!("{} asked {}{age}{cue}", s.who, one_line(target))
+            let or = or_you(&split_headings(&s.text).1, agent, others(s)).map_or_else(
+                || one_line(target),
+                |name| format!("{} or you", one_line(name)),
+            );
+            format!("{} asked {or}{age}{cue}", s.who)
         },
     );
     let recent = &said[recent_start..];
@@ -1388,7 +1494,7 @@ mod tests {
             "a pipe froze\nPip can you call someone?",
             "which one, @pip",
         ] {
-            assert!(call(text, "Pip").0 > Call::No, "{text}");
+            assert!(call(text, "Pip") > Call::No, "{text}");
         }
         for text in [
             "Pip told me he comes at 10",
@@ -1404,11 +1510,11 @@ mod tests {
             "did you ask Pip",
             "a pipe froze",
         ] {
-            assert_eq!(call(text, "Pip").0, Call::No, "{text}");
+            assert_eq!(call(text, "Pip"), Call::No, "{text}");
         }
-        assert_eq!(call("ok will do", "Will").0, Call::No);
-        assert_eq!(call("Will someone help?", "Will").0, Call::No);
-        assert_eq!(call("Will, can you help?", "Will Hart").0, Call::Sure);
+        assert_eq!(call("ok will do", "Will"), Call::No);
+        assert_eq!(call("Will someone help?", "Will"), Call::No);
+        assert_eq!(call("Will, can you help?", "Will Hart"), Call::Sure);
     }
 
     #[test]
@@ -1437,9 +1543,9 @@ mod tests {
             ("what do you think Pip?", Some("you")),
             ("Kit what time is it?", Some("Kit")),
             ("Pip lands at 5", Some("you")),
-            ("Thanks Kit! Pip remind me at 5", Some("you")),
+            ("Thanks Kit! Pip remind me at 5", Some("Kit")),
             ("Thanks Kit. Pip is the table booked?", Some("you")),
-            ("Kit, sounds good\nPip book the table for 8", Some("you")),
+            ("Kit, sounds good\nPip book the table for 8", Some("Kit")),
             (
                 "Pip keeps double-booking us. Kit, can you look?",
                 Some("Kit"),
@@ -1458,10 +1564,74 @@ mod tests {
             ("you're a star Kit", Some("Kit")),
             ("what time is it Pip?", Some("you")),
             ("any ideas Pip?", Some("you")),
+            ("Thanks Kit! What do you think Pip?", Some("you")),
+            ("Can you book it Pip? Thanks Kit!", Some("you")),
+            ("Kit and Pip, can you both come at 5?", Some("you")),
+            (
+                "Pip is it tonight, or tomorrow? Kit, can you drive?",
+                Some("you"),
+            ),
+            (
+                "Pip is there a table at 7.30? Kit, can you drive?",
+                Some("you"),
+            ),
+            ("Kit, can you fix it? Pip keeps crashing", Some("Kit")),
+            ("Kit, can you feed Pip?", Some("Kit")),
+            ("Kit can you feed Pip?", Some("Kit")),
+            ("what can you do Pip?", Some("you")),
+            ("Kit, check and confirm the table?", Some("Kit")),
+            ("Thanks Nora! Pip book it. Kit, can you drive?", Some("Kit")),
+            (
+                "Thanks Kit! Pip the sink leaks. Can you call someone? A pipe burst",
+                Some("you"),
+            ),
+            (
+                "Thanks Kit! Pip I need a table for 8. Can you book it?",
+                Some("you"),
+            ),
+            (
+                "Kit, sounds good\nPip book the table for 8. Is that ok?",
+                Some("you"),
+            ),
+            (
+                "Nora, Kit and I are vegetarian, can you find a place?",
+                None,
+            ),
+            ("Coming: Nora, Kit and me. Can you book a table?", None),
         ] {
             let others = ["Nora Field", "Kit", "Mark"].into_iter();
             let to_first = whom(text, "Pip", others);
             assert_eq!(to_first, to, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_message_that_may_call_on_the_agent_as_well_says_so() {
+        for (text, or) in [
+            ("Thanks Kit! Pip remind me at 5", Some("Kit")),
+            ("Pip remind me at 5. Thanks Kit!", Some("Kit")),
+            ("Thanks Kit! Remind me at 5 please Pip", Some("Kit")),
+            ("Thanks Kit! Can you book it Pip?", Some("Kit")),
+            ("Kit and Pip, can you both come at 5?", Some("Kit")),
+            ("Kit, can you fix it? Pip keeps crashing", Some("Kit")),
+            ("Kit, can you feed Pip?", None),
+            ("Kit, ask Pip what the total was", None),
+            ("Pip remind me at 5", None),
+            ("Pip can you feed Kit?", None),
+            ("@Pip can you add @Kit to the invite?", None),
+            ("Pip, can you remind @Kit at 5?", None),
+            ("Pip, never mind. Kit, can you book it?", Some("Kit")),
+            ("Kit, can you ask @Pip to book it?", Some("Kit")),
+            ("Thanks Pip, Kit can you drive?", Some("Kit")),
+            ("Thanks Pip! Kit is there any milk left?", Some("Kit")),
+            ("Thanks Nora! Pip book it. Kit, can you drive?", Some("Kit")),
+            ("Pip and Kit, are you both free?", None),
+            ("Thanks Pip! Kit, can you drive?", Some("Kit")),
+            ("Pip keeps crashing, can you fix it Kit?", Some("Kit")),
+            ("Can you fix it Kit? Pip keeps crashing", Some("Kit")),
+        ] {
+            let others = ["Nora Field", "Kit", "Mark"].into_iter();
+            assert_eq!(or_you(text, "Pip", others), or, "{text}");
         }
     }
 }

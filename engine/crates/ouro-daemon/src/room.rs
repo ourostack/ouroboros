@@ -40,7 +40,7 @@ fn quote(text: &str) -> String {
 }
 
 /// Who the message `text` answers in its thread, by its heading: `you`, or a name.
-fn answers(text: &str) -> Option<&str> {
+pub(crate) fn answers(text: &str) -> Option<&str> {
     let mut headings = text
         .lines()
         .map_while(|line| line.strip_prefix('[')?.strip_suffix(']'));
@@ -49,7 +49,7 @@ fn answers(text: &str) -> Option<&str> {
 }
 
 /// Whether `name` is a word of `text`.
-fn names(text: &str, name: &str) -> bool {
+pub(crate) fn names(text: &str, name: &str) -> bool {
     let (text, name) = (text.to_lowercase(), name.trim().to_lowercase());
     !name.is_empty()
         && text.match_indices(&name).any(|(i, _)| {
@@ -106,13 +106,30 @@ pub(crate) fn facts(
                 })
                 .map(one_line)
         };
-        let to = match meant_for(text, &who, group, agent) {
-            Some("you") => "you".to_string(),
+        let others = (group.participants.iter().map(name_of)).filter(|name| one_line(name) != who);
+        let called = recent_exchange::whom(&words, agent, others.clone());
+        // "Kit, can you drive?", in reply to the agent.
+        let threaded = called.filter(|name| *name != "you" && answers(text) == Some("you"));
+        let or_you = recent_exchange::or_you(&words, agent, others).or(threaded);
+        let to = match (or_you, meant_for(text, &who, group, agent)) {
+            (Some(name), _) => format!("{} or you, unclear which", one_line(name)),
+            (None, Some("you")) => "you".to_string(),
             // "Kit, ask Pip …" is Kit's, and may still want something from Pip.
-            Some(name) if named => one_line(name),
-            Some(name) => format!("{}, not you", one_line(name)),
-            None if named => "you or about you, unclear which".into(),
-            None => {
+            (None, Some(name)) if named => format!(
+                "{}; it names you too, who it may be for or about",
+                one_line(name)
+            ),
+            (None, Some(name)) if recent_exchange::only_theirs(&words, agent) => {
+                format!("{}, not you", one_line(name))
+            }
+            (None, Some(name)) => format!("{}, or partly for anyone", one_line(name)),
+            (None, None) if named => {
+                let also = other().map_or_else(String::new, |name| {
+                    format!("; it names {name} too, who it may be for or about")
+                });
+                format!("you or about you, unclear which{also}")
+            }
+            (None, None) => {
                 let other = other();
                 let sure = other.as_ref().map_or("by name", |_| "for sure");
                 let after = match said.last() {
@@ -408,9 +425,37 @@ mod tests {
         let replies = |who: &str| format!("[message m2, replying to {who}: \"Rain\" (message m1)]");
         for (text, to, named) in [
             ("Nora, what time?", "Nora Field, not you", "isn't"),
-            ("nora: Pip told me", "Nora Field", "is"),
-            ("Nora, ask Pip the total", "Nora Field", "is"),
+            (
+                "nora: Pip told me",
+                "Nora Field; it names you too, who it may be for or about",
+                "is",
+            ),
+            (
+                "Nora, ask Pip the total",
+                "Nora Field; it names you too, who it may be for or about",
+                "is",
+            ),
+            (
+                "Thanks Nora! Pip remind me at 5",
+                "Nora Field or you, unclear which",
+                "is",
+            ),
+            (
+                "Thanks Nora! Can you book a table?",
+                "Nora Field, or partly for anyone",
+                "isn't",
+            ),
+            (
+                &format!("{}\nNora, can you drive?", replies("you")),
+                "Nora Field or you, unclear which",
+                "isn't",
+            ),
             ("Nora thinks it was 340. Pip?", "you", "is"),
+            (
+                "Nora, Pip and I are stuck, can you drive?",
+                "you or about you, unclear which; it names Nora Field too, who it may be for or about",
+                "is",
+            ),
             ("so Pip, what's the count?", "you", "is"),
             ("Pip can you check?", "you", "is"),
             ("thanks Pip", "you", "is"),
