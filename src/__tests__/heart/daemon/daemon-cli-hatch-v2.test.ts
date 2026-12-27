@@ -72,8 +72,9 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(fs.readFileSync(path.join(root, ".gitignore"), "utf-8")).toBe("state/\ndesk/.state/\n")
     const backup = read(root, "state/first-backup.json")
     expect(backup.name).toMatch(/^ouro-[a-f0-9-]+$/)
-    expect(backup.files).toEqual(expect.arrayContaining(["agent.json", ".gitignore", "bundle-meta.json"]))
-    expect(backup.files).not.toContainEqual(expect.stringMatching(/^state\//))
+    expect(Object.keys(backup.files)).toEqual(expect.arrayContaining(["agent.json", ".gitignore", "bundle-meta.json"]))
+    expect(Object.keys(backup.files)).not.toContainEqual(expect.stringMatching(/^state\//))
+    expect(JSON.parse(Buffer.from(backup.files["agent.json"], "base64").toString())).toEqual(agent)
     expect(deps.runV2Command).toHaveBeenCalledWith("auth", ["auth", "--provider", "anthropic", "--credential-stdin", "--bundle", root], { input: "sk-ant-api-1" })
     expect(deps.captureV2Command).toHaveBeenCalledWith(["up", "--bundle", root])
     expect(deps.startDaemonProcess).not.toHaveBeenCalled()
@@ -97,6 +98,22 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(deps.runV2Command).toHaveBeenCalledWith("auth", expect.arrayContaining(["openai-codex"]), { input: "sk-1" })
     expect(deps.startV2Chat).toHaveBeenCalledWith("Ada", root)
     expect(deps.startChat).not.toHaveBeenCalled()
+  })
+
+  it("waits for the first up to report on the copy before opening chat", async () => {
+    const order: string[] = []
+    const { done } = run(["hatch", "--answers", answersFile(ANSWERS)], {
+      canAskPerson: () => true,
+      captureV2Command: async ([verb, , root]) => {
+        expect(verb).toBe("up")
+        expect(read(root!, "state/first-backup.json").files["agent.json"]).toBeTruthy()
+        return { exitCode: 0, stdout: "Private backup of the initial files", stderr: "" }
+      },
+      writeStdout: (text) => { if (text.includes("Private backup")) order.push("reported") },
+      startV2Chat: async () => { order.push("chat"); return 0 },
+    })
+    await done
+    expect(order).toEqual(["reported", "chat"])
   })
 
   it("makes a vault when given its unlock secret, before any file is written", async () => {

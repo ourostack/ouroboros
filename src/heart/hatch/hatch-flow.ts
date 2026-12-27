@@ -257,8 +257,9 @@ export async function runHatchFlow(input: HatchFlowInput, deps: HatchFlowDeps = 
   if (onV2) {
     const { makeV2Bundle } = await import("./v2-bundle")
     makeV2Bundle(bundleRoot)
+  } else {
+    setHatchlingEnabled(bundleRoot, true)
   }
-  setHatchlingEnabled(bundleRoot, true)
 
   emitNervesEvent({
     component: "daemon",

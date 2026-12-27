@@ -1,9 +1,11 @@
 //! A first, private copy of the files hatch created. This never configures periodic sync,
 //! publishes a bundle's existing git history, or picks a destination for an older bundle.
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ouro_daemon::heart::git::{git_in, run_until};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 pub(crate) struct Report {
     pub message: String,
     confirmed: bool,
+    previously_verified: bool,
     repository: Option<String>,
     revision: Option<String>,
 }
@@ -27,7 +30,8 @@ struct Account {
 #[derive(Serialize, Deserialize)]
 struct Copy {
     name: String,
-    files: Vec<String>,
+    attempt: String,
+    files: BTreeMap<String, String>,
     owner: Option<Account>,
     repo_id: Option<u64>,
     revision: Option<String>,
@@ -86,6 +90,7 @@ impl Attempt<'_> {
         if repo["full_name"] != full
             || repo["owner"]["id"].as_u64() != copy.owner.as_ref().map(|user| user.id)
             || copy.repo_id.is_some_and(|expected| expected != id)
+            || repo["description"] != format!("Ouro backup {}", copy.attempt)
         {
             return Err(
                 "GitHub returned a different repository; check the account and repository".into(),
@@ -131,7 +136,7 @@ impl Attempt<'_> {
             copy.owner = Some(user);
             self.save(copy)?;
         }
-        if copy.repo_id.is_none() && copy.revision.is_none() {
+        if copy.repo_id.is_none() {
             // Creation may already have succeeded before the last `up` ended. The same
             // random name and account let the read below reconcile a lost reply.
             let created = self.github(&[
@@ -140,6 +145,8 @@ impl Attempt<'_> {
                 &format!("name={}", copy.name),
                 "-F",
                 "private=true",
+                "-f",
+                &format!("description=Ouro backup {}", copy.attempt),
             ]);
             if let Ok(repo) = &created {
                 copy.repo_id = Some(
@@ -155,7 +162,7 @@ impl Attempt<'_> {
 
         let scratch = tempfile::tempdir().map_err(io)?;
         let git = |args: &[&str]| {
-            let mut cmd = git_in(self.root);
+            let mut cmd = git_in(scratch.path());
             // A separate index and object store, and no hooks, signing or URL rewrites
             // from this machine's repositories. Push only to the address we checked.
             cmd.env(
@@ -164,10 +171,6 @@ impl Attempt<'_> {
             )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GIT_TEMPLATE_DIR")
-            .arg("--git-dir")
-            .arg(scratch.path().join(".git"))
-            .arg("--work-tree")
-            .arg(self.root)
             .args([
                 "-c",
                 "user.name=Ouro",
@@ -187,13 +190,12 @@ impl Attempt<'_> {
         };
         git(&["init", "-q", "--initial-branch=main"])?;
         let url = format!("https://github.com/{full}.git");
-        let remote = || git(&["ls-remote", &url, "refs/heads/main"]);
+        let remote = || git(&["ls-remote", "--refs", &url]);
         if remote()?.is_empty() {
-            if !copy.files.iter().any(|file| file == "agent.json") {
+            if !copy.files.contains_key("agent.json") {
                 return Err("the backup list has no agent.json".into());
             }
-            let mut add = vec!["--literal-pathspecs", "add", "--"];
-            for file in &copy.files {
+            for (file, contents) in &copy.files {
                 if file != ".gitignore"
                     && file.split('/').any(|part| {
                         part.is_empty()
@@ -204,13 +206,16 @@ impl Attempt<'_> {
                 {
                     return Err("unexpected file in state/first-backup.json".into());
                 }
-                let path = self.root.join(file);
-                if !fs::symlink_metadata(&path).map_err(io)?.is_file() {
-                    return Err(format!("{} isn't a regular file", path.display()));
+                let path = scratch.path().join(file);
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir).map_err(io)?;
                 }
-                add.push(file);
+                let bytes = STANDARD
+                    .decode(contents)
+                    .map_err(|_| "unreadable file in the first backup")?;
+                fs::write(path, bytes).map_err(io)?;
             }
-            git(&add)?;
+            git(&["add", "--all", "--", "."])?;
             git(&["commit", "-qm", "Keep the new agent's files"])?;
             let revision = git(&["rev-parse", "HEAD"])?;
             copy.revision = Some(revision.clone());
@@ -232,6 +237,7 @@ impl Attempt<'_> {
         }
         self.private(copy, &full)?;
         copy.confirmed = true;
+        copy.files.clear();
         self.save(copy)?;
         Ok(full)
     }
@@ -241,7 +247,7 @@ fn io(e: std::io::Error) -> String {
     format!("couldn't read or save the first backup: {e}")
 }
 
-pub(crate) fn for_up(root: &Path, agent: &str) -> Option<Report> {
+pub(crate) fn for_up(root: &Path) -> Option<Report> {
     let record = root.join("state/first-backup.json");
     if matches!(record.try_exists(), Ok(false)) {
         return None;
@@ -264,19 +270,30 @@ pub(crate) fn for_up(root: &Path, agent: &str) -> Option<Report> {
             .map_err(|_| "another up is checking the backup")?;
         let mut copy: Copy = serde_json::from_slice(&fs::read(&attempt.record).map_err(io)?)
             .map_err(|_| "can't read state/first-backup.json")?;
+        let previous = copy.confirmed;
         let full = attempt.backup(&mut copy)?;
+        let status = if previous {
+            "Previously verified private backup"
+        } else {
+            "Private backup"
+        };
         Ok(Report {
             message: format!(
-                " Private backup of the initial files: https://github.com/{full}. Later changes and local state stay here."
+                " {status} of the initial files: https://github.com/{full}. Later changes and local state stay here."
             ),
             confirmed: true,
+            previously_verified: previous,
             repository: Some(full),
             revision: copy.revision,
         })
     };
     Some(back_up().unwrap_or_else(|why| Report {
-        message: format!(" No confirmed backup: {why}. Retry `ouro-v2 up --agent {agent}`."),
+        message: format!(
+            " No confirmed backup: {why}. Retry `ouro-v2 up {}`.",
+            crate::shortest_name(root)
+        ),
         confirmed: false,
+        previously_verified: false,
         repository: None,
         revision: None,
     }))

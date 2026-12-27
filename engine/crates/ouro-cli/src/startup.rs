@@ -11,11 +11,21 @@ pub(crate) fn valid_name(agent: &str) -> bool {
     !agent.is_empty()
         && agent
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
 }
 
-/// Existing jobs can carry settings `up` knows nothing about. Only ever publish a new file.
-fn install(path: &Path, text: &str, plist: Option<Runner<'_>>) -> Result<(), String> {
+pub(crate) fn unit_agent(agent: &str) -> String {
+    agent.replace(' ', "\\x20")
+}
+
+/// An interruption must leave either the old job or the whole new one. Only the minder
+/// replaces an existing job, after checking which bundle it belongs to.
+pub(crate) fn write_job(
+    path: &Path,
+    text: &str,
+    plist: Option<Runner<'_>>,
+    replace: bool,
+) -> Result<(), String> {
     let io = |e: std::io::Error| format!("can't write {}: {e}", path.display());
     let dir = path.parent().ok_or("no service directory")?;
     fs::create_dir_all(dir).map_err(io)?;
@@ -35,7 +45,12 @@ fn install(path: &Path, text: &str, plist: Option<Runner<'_>>) -> Result<(), Str
             ],
         )?;
     }
-    file.persist_noclobber(path).map_err(|e| io(e.error))?;
+    if replace {
+        file.persist(path)
+    } else {
+        file.persist_noclobber(path)
+    }
+    .map_err(|e| io(e.error))?;
     Ok(())
 }
 
@@ -45,9 +60,10 @@ fn mac_job(
     agent: &str,
     bundle: &Path,
     exe: &Path,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if launchd::runs_daemon(run, dir, agent, bundle)? {
-        return Ok(());
+        // An existing job can have its own conditions for starting.
+        return Ok(String::new());
     }
     let label = launchd::label_for(agent);
     let plist = dir.join(format!("{label}.plist"));
@@ -64,7 +80,9 @@ fn mac_job(
         "ProcessType": launchd::PROCESS_TYPE, "RunAtLoad": true, "KeepAlive": true,
         "StandardOutPath": log, "StandardErrorPath": log,
     });
-    install(&plist, &job.to_string(), Some(run))
+    write_job(&plist, &job.to_string(), Some(run), false)?;
+    service.loadable(run)?;
+    Ok(" Installed a LaunchAgent for the next login.".to_string())
 }
 
 /// systemd expands specifiers and variables even inside double quotes.
@@ -81,7 +99,7 @@ pub(crate) fn unit_path(path: &Path) -> Result<String, String> {
 }
 
 fn unit(home: &Path, agent: &str) -> (String, PathBuf) {
-    let name = format!("ouro-v2-{agent}.service");
+    let name = format!("ouro-v2-daemon-{}.service", unit_agent(agent));
     let file = home.join(".config/systemd/user").join(&name);
     (name, file)
 }
@@ -165,19 +183,20 @@ fn linux_job(
                 "another job uses {name}; check `systemctl --user cat {name}`"
             ));
         }
-        install(&file, &text, None)?;
+        write_job(&file, &text, None, false)?;
     } else if fs::read_to_string(&file).map_err(|e| e.to_string())? != text {
         return Err(format!(
             "{} already runs a different command",
             file.display()
         ));
     }
-    if new || !enabled() {
+    let enable = new || !enabled();
+    if enable {
         run("systemctl", &["--user", "daemon-reload"])?;
-        check_unit(run, &name, &file)?;
+    }
+    check_unit(run, &name, &file)?;
+    if enable {
         run("systemctl", &["--user", "enable", &name])?;
-    } else {
-        check_unit(run, &name, &file)?;
     }
     if !running {
         run("systemctl", &["--user", "start", &name])?;
@@ -211,6 +230,10 @@ pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String>
         return Ok(None);
     }
     let run = &launchd::system;
+    if run("systemctl", &["--user", "is-active", &name]).is_err() {
+        // An interrupted install may have left only a file and a detached daemon.
+        return Ok(None);
+    }
     check_unit(run, &name, &file)?;
     run("systemctl", &["--user", "stop", &name])?;
     Ok(Some(name))
@@ -223,14 +246,14 @@ pub(crate) fn prepare(agent: &str, bundle: &Path, running: bool) -> (Option<Stri
         let home = crate::user_home_dir().ok_or("no home directory")?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         if cfg!(target_os = "macos") {
-            mac_job(
+            let said = mac_job(
                 &launchd::system,
                 &launchd::agents_dir(),
                 agent,
                 bundle,
                 &exe,
             )?;
-            Ok((None, " launchd starts it at login.".to_string()))
+            Ok((None, said))
         } else if cfg!(target_os = "linux") {
             linux_job(&launchd::system, &home, agent, bundle, &exe, running)
         } else {
@@ -241,7 +264,8 @@ pub(crate) fn prepare(agent: &str, bundle: &Path, running: bool) -> (Option<Stri
         (
             None,
             format!(
-                " Couldn't confirm automatic startup: {why}. Retry `ouro-v2 up --agent {agent}`."
+                " Couldn't confirm automatic startup: {why}. Retry `ouro-v2 up {}`.",
+                crate::shortest_name(bundle)
             ),
         )
     })
