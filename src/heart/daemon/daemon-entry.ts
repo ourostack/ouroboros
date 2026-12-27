@@ -481,6 +481,22 @@ const ownerChannelOutageWatcher = new OwnerChannelOutageWatcher({
   displayName: (agent) => { try { return loadAgentConfig({ agentName: agent, agentRoot: path.join(getAgentBundlesRoot(), `${agent}.ouro`) }).displayName ?? agent } catch { return agent } },
 })
 
+// Made once: each remembers for an hour that its bridge answered.
+const mcpCanaryProbes = managedAgents.map((agent) => createMcpStatusCanaryProbe({
+  agent,
+  socketPath,
+  command: process.execPath,
+  commandArgs: [
+    path.join(__dirname, "ouro-bot-entry.js"),
+    "mcp-serve",
+    "--agent",
+    agent,
+    "--socket",
+    socketPath,
+  ],
+  ignoreOverviewHealth: true,
+}))
+
 const healthMonitor = new HealthMonitor({
   afterChecks: (results) => ownerChannelOutageWatcher.check(results),
   processManager,
@@ -510,20 +526,7 @@ const healthMonitor = new HealthMonitor({
   )],
   senseProbeProvider: () => [
     ...senseManager.listHealthProbes(),
-    ...managedAgents.map((agent) => createMcpStatusCanaryProbe({
-      agent,
-      socketPath,
-      command: process.execPath,
-      commandArgs: [
-        path.join(__dirname, "ouro-bot-entry.js"),
-        "mcp-serve",
-        "--agent",
-        agent,
-        "--socket",
-        socketPath,
-      ],
-      ignoreOverviewHealth: true,
-    })),
+    ...mcpCanaryProbes,
   ],
   alertSink: (message) => {
     emitNervesEvent({

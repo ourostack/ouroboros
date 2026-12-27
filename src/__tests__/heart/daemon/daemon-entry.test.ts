@@ -829,6 +829,9 @@ describe("daemon entrypoint", () => {
     expect(createMcpStatusCanaryProbeMock).toHaveBeenCalledWith(
       expect.objectContaining({ agent: "ouroboros", ignoreOverviewHealth: true }),
     )
+    await daemonOptions.healthMonitor.runChecks()
+    // One check per agent for the daemon's life, so what it remembers lasts from round to round.
+    expect(createMcpStatusCanaryProbeMock).toHaveBeenCalledTimes(2)
     await expect(daemonOptions.router.send({
       from: "slugger",
       to: "ouroboros",
