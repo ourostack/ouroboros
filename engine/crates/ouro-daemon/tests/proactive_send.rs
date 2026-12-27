@@ -994,23 +994,218 @@ fn busy_peer_send_message_reports_waiting_and_only_records_a_real_receipt() {
     plugin.shutdown();
 }
 
-#[test]
-fn busy_peer_control_api_returns_the_same_wait_not_a_delivery() {
-    struct Busy(AtomicUsize);
-    impl SenseHandler for Busy {
-        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Err(RpcError {
-                code: ouro_sense_sdk::code::RETRYABLE,
-                message: "busy".into(),
-                data: Some(json!({"verdict":"refused","peer_code":-32012,"whole_message":true})),
-            })
+#[derive(Default)]
+struct Busy(Mutex<Vec<String>>);
+
+impl SenseHandler for Busy {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.lock().unwrap().push(p.idempotency_key.clone());
+        if p.idempotency_key.starts_with("out:") {
+            return Ok(DeliveryReceipt {
+                external_message_id: "second".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            });
         }
+        Err(RpcError {
+            code: ouro_sense_sdk::code::RETRYABLE,
+            message: "busy".into(),
+            data: Some(json!({"verdict":"refused","peer_code":-32012,"whole_message":true})),
+        })
     }
+}
+
+fn peer_inbound(key: &str, text: &str) -> InboundParams {
+    InboundParams {
+        idempotency_key: key.into(),
+        transport: "a2a".into(),
+        conversation_id: PEER.into(),
+        thread_id: None,
+        sender_external_id: PEER.into(),
+        sent_at: 0,
+        content_blocks: vec![ContentBlock::Text { text: text.into() }],
+        attachments: vec![],
+        transport_meta: json!({"peer":true}),
+    }
+}
+
+#[test]
+fn busy_review_queued_same_chat_tool_owns_the_answer_not_a_second_final() {
     let world = World::new();
     let host = world.daemon.sense_host().unwrap();
     let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
-    let peer = Arc::new(Busy(AtomicUsize::new(0)));
+    let peer = Arc::new(Busy::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    plugin
+        .send_inbound(&peer_inbound("request", UPDATE))
+        .unwrap();
+    assert!(host.wait_idle(WAIT));
+    let keys = peer.0.lock().unwrap().clone();
+    assert_eq!(
+        host.store()
+            .peer_submission("a2a:a2a:request", Some("did:key:other"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        host.store()
+            .peer_submission("a2a:a2a:other", Some(PEER))
+            .unwrap(),
+        None
+    );
+    plugin.shutdown();
+    host.shutdown();
+    assert!(keys[0].starts_with("tool:send_message:"), "{keys:?}");
+    assert!(keys.iter().all(|k| k == &keys[0]), "{keys:?}");
+}
+
+#[test]
+fn busy_review_confirmed_tool_answer_covers_joined_rows_after_restart() {
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Outbox::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    plugin
+        .send_inbound(&peer_inbound("request", UPDATE))
+        .unwrap();
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(peer.sent().len(), 1);
+    assert!(peer.sent()[0].1.starts_with(UPDATE_TEXT));
+    plugin.shutdown();
+    host.shutdown();
+    // Durable cut after complete_turn(reader), before settle_absorbed(member).
+    let member = "a2a:a2a:joined";
+    let p = peer_inbound("joined", "also check Friday");
+    host.store()
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "a2a",
+                idempotency_key: member,
+                payload: &json!({"key":member,"sense_id":"a2a","params":p,"bound_approval":null}),
+            },
+            1_000,
+        )
+        .unwrap();
+    host.store()
+        .join_turn("a2a:a2a:request", member, 1_000)
+        .unwrap();
+    let restarted = build_sense_host(
+        world.daemon.clone(),
+        world.model.clone(),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    world.daemon.attach_sense_host(restarted.clone());
+    let plugin = connect(&restarted, "a2a", &token, peer.clone());
+    assert!(restarted.wait_idle(WAIT));
+    plugin.shutdown();
+    restarted.shutdown();
+    assert_eq!(peer.sent().len(), 1, "the answered member ran again");
+    assert_eq!(
+        restarted
+            .store()
+            .turn_attempt(member)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        0
+    );
+}
+
+#[test]
+fn busy_review_joined_message_uses_the_readers_exact_tool_receipt_on_another_sense() {
+    let mut world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    world.deliver_from(FAMILY_PHONE, "chat-9", UPDATE);
+    assert!(host.wait_idle(WAIT));
+    world.plugin.take().unwrap().shutdown();
+    let reader = "imessage:imessage:inbound-0";
+    let member = "imessage:imessage:joined";
+    let mut p = peer_inbound("joined", "also check Friday");
+    p.transport = "imessage".into();
+    p.conversation_id = "chat-9".into();
+    p.sender_external_id = FAMILY_PHONE.into();
+    p.transport_meta = Value::Null;
+    host.store().record_inbound(&ouro_arc::InboundEvent {
+        transport:"imessage", idempotency_key:member,
+        payload:&json!({"key":member,"sense_id":"imessage","params":p,"bound_approval":null}),
+    }, 1_000).unwrap();
+    host.store().join_turn(reader, member, 1_000).unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "imessage").unwrap();
+    let plugin = connect(&host, "imessage", &token, world.outbox.clone());
+    assert!(host.wait_idle(WAIT));
+    plugin.shutdown();
+    host.shutdown();
+    assert_eq!(world.outbox.sent(), [("chat-9".into(), UPDATE_TEXT.into())]);
+    assert_eq!(
+        host.store().turn_attempt(member).unwrap().unwrap().attempts,
+        0
+    );
+}
+
+#[test]
+fn busy_review_queued_reminder_does_not_book_a_second_send() {
+    use ouro_core::{ModelEvent, StopReason};
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Busy::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let mut task = host.store().wake_task(
+        "peer-reminder".into(),
+        "note".into(),
+        "send a note".into(),
+        "friend",
+        1_000,
+    );
+    task.target_sense = Some("a2a".into());
+    task.target_conversation_id = Some(PEER.into());
+    host.store().create_scheduled_task(&task).unwrap();
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        |_, step| {
+            Ok(if step == 0 {
+                vec![
+                    ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                        "call",
+                        "send_message",
+                        json!({"sense":"a2a","conversation_id":PEER,"text":"a reminder"}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![
+                    ModelEvent::TextDelta("waiting".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            })
+        },
+    )));
+    let scheduler =
+        BackgroundScheduler::new(world.daemon.clone(), model, SchedulerConfig::default());
+    let report = scheduler.tick();
+    let state = host
+        .store()
+        .get_scheduled_task(&task.id)
+        .unwrap()
+        .unwrap()
+        .body;
+    let receipts = host.store().list_habit_receipts(Some(&task.id)).unwrap();
+    plugin.shutdown();
+    host.shutdown();
+    assert!(!peer.0.lock().unwrap().is_empty(), "{report:?}");
+    assert!(!state.enabled && state.next_run_ms.is_none(), "{state:?}");
+    assert_eq!(receipts[0].outcome, "queued");
+}
+
+#[test]
+fn busy_peer_control_api_returns_the_same_wait_not_a_delivery() {
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Busy::default());
     let plugin = connect(&host, "a2a", &token, peer.clone());
     let server = ControlServer::start(
         world.daemon.clone(),
@@ -1032,7 +1227,7 @@ fn busy_peer_control_api_returns_the_same_wait_not_a_delivery() {
     assert_eq!(pending["queued"], true);
     assert_eq!(pending["idempotency_key"], "same-api-key");
     assert_eq!(client.send_sense_message("a2a", &body).unwrap(), pending);
-    assert_eq!(peer.0.load(Ordering::SeqCst), 1);
+    assert_eq!(peer.0.lock().unwrap().len(), 1);
     plugin.shutdown();
     host.shutdown();
 }

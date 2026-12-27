@@ -935,7 +935,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.alive_ms')"
+                     '$.stepped', '$.alive_ms', '$.peer_sends')"
                 )
             };
             let sql = format!(
@@ -1133,6 +1133,57 @@ impl ArcStore {
                 params![to_i64(now_ms, "now_ms")?, inbound_key],
             )?;
             Ok(())
+        })
+    }
+
+    /// Bind a direct peer send to the exact turn that asked for it before dispatch. The
+    /// journal, not a tool result or a matching string of words, owns its eventual outcome.
+    pub fn bind_peer_send(&self, turn: &str, key: &str) -> Result<()> {
+        self.transaction(|tx| {
+            let send = require_side_effect(tx, key)?;
+            if !send.is_peer_send() || send.status != SideEffectStatus::Attempted {
+                return Err(not_allowed(key, &send, "not a pending peer send"));
+            }
+            let changed = tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_insert( \
+                   json_insert(payload, '$.peer_sends', json('[]')), '$.peer_sends[#]', ?1) \
+                 WHERE idempotency_key = ?2 AND EXISTS (SELECT 1 FROM turn_attempts \
+                    WHERE inbound_key = ?2 AND status = 'running')",
+                params![key, turn],
+            )?;
+            if changed != 1 {
+                return Err(not_allowed(
+                    key,
+                    &send,
+                    "the sending turn is no longer running",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// For a chat, only its own peer counts. A reminder supplies its delivery target.
+    pub fn peer_submission(
+        &self,
+        turn: &str,
+        target: Option<&str>,
+    ) -> Result<Option<SideEffectStatus>> {
+        self.read_transaction(|tx| {
+            let status: Option<String> = tx.conn().query_row(
+                "SELECT j.status FROM inbound_journal i, json_each(i.payload, '$.peer_sends') s \
+                 JOIN side_effect_journal j ON j.idempotency_key = s.value \
+                 JOIN side_effect_payloads p ON p.idempotency_key = s.value \
+                 WHERE i.idempotency_key = ?1 AND j.action = 'sense.outbound' \
+                 AND json_extract(p.payload, '$.transport') = 'a2a' \
+                 AND json_extract(p.payload, '$.conversation_id') = COALESCE(?2, \
+                    CASE WHEN json_extract(i.payload, '$.sense_id') = 'a2a' \
+                    THEN json_extract(i.payload, '$.params.conversation_id') END) \
+                 ORDER BY j.status = 'receipt' DESC, j.status = 'attempted' DESC LIMIT 1",
+                params![turn, target], |row| row.get(0),
+            ).optional()?;
+            status
+                .map(|s| SideEffectStatus::parse(&s, turn))
+                .transpose()
         })
     }
 
