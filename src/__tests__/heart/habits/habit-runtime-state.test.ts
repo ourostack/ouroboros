@@ -119,6 +119,20 @@ describe("habit-runtime-state", () => {
     expect(resolved.lastRun).toBe("2026-03-27T10:00:00.000Z")
   })
 
+  it("counts a never-run habit with no made date from its file's last change, or leaves it as it is when the file is gone", () => {
+    const bundleRoot = makeTempDir("habit-runtime-created")
+    cleanup.push(bundleRoot)
+    const habit = makeHabit({ lastRun: null, created: null })
+    expect(applyHabitRuntimeState(bundleRoot, habit)).toEqual(habit)
+
+    const changed = new Date("2026-03-20T09:00:00.000Z")
+    const file = path.join(bundleRoot, "habits", "heartbeat.md")
+    fs.mkdirSync(path.dirname(file))
+    fs.writeFileSync(file, "Check in.")
+    fs.utimesSync(file, changed, changed)
+    expect(applyHabitRuntimeState(bundleRoot, habit).created).toBe(changed.toISOString())
+  })
+
   it("records habit runs in runtime state without rewriting legacy definition bytes", () => {
     const bundleRoot = makeTempDir("habit-runtime-record")
     cleanup.push(bundleRoot)
