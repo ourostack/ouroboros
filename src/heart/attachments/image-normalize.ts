@@ -5,6 +5,7 @@ import * as path from "node:path"
 import type { Sharp } from "sharp"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { writeFileAtomic } from "../atomic-file"
+import { missingOptionalPackage } from "../optional-packages"
 import type { AttachmentRecord } from "./types"
 
 export const MAX_ATTACHMENT_DOWNLOAD_BYTES_IMAGE = 32 * 1024 * 1024
@@ -24,10 +25,36 @@ export function needsPhotoCheck(mimeType: string, name: string, bytes: Buffer): 
     || /^image\/(?:hei[cf]|jpe?g)\b/i.test(mimeType) || /\.(?:hei[cf]|jpe?g)$/i.test(name)
 }
 
+/** Skip length-prefixed headers, including any complete JPEG thumbnail in EXIF. */
+function hasJpegScan(bytes: Buffer): boolean {
+  let offset = 2 // Start of image
+  while (offset + 4 <= bytes.length && bytes[offset] === 0xff) {
+    const marker = bytes[offset + 1]
+    if (marker === 0xff) {
+      offset++ // Padding between markers
+      continue
+    }
+    const length = bytes.readUInt16BE(offset + 2)
+    if (length < 2) return false
+    offset += 2 + length
+    if (marker === 0xda) return bytes.indexOf(Buffer.from([0xff, 0xd9]), offset) > offset
+  }
+  return false
+}
+
 async function canPassThroughOnLinux(sourcePath: string, mimeType: string, name: string): Promise<boolean> {
   if (mimeType === "image/jpeg") {
-    const { default: sharp } = await import("sharp").catch(missingConverter)
-    const source = sharp(await fs.readFile(sourcePath))
+    const bytes = await fs.readFile(sourcePath)
+    const codec = await import("sharp").catch((error) => {
+      if (missingOptionalPackage(error) === "sharp") return null
+      return missingConverter(error)
+    })
+    if (!codec) {
+      if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return false
+      if (!hasJpegScan(bytes)) unreadablePicture(new Error("Incomplete JPEG scan"))
+      return true
+    }
+    const source = codec.default(bytes)
     if ((await source.metadata().catch(unreadablePicture)).format !== "jpeg") return false
     // Reading metadata alone succeeds even when the JPEG ends partway through a scan.
     await source.stats().catch(unreadablePicture)
