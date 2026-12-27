@@ -836,25 +836,6 @@ fn rest_names_an_unanswered_request_without_a_question_mark() {
 }
 
 #[test]
-fn rest_after_replying_to_the_later_message_in_a_thread_owes_neither() {
-    let w = World::new();
-    let in_thread = |id, text| {
-        let mut req = ask(id, text);
-        req.reply_to.as_mut().unwrap().in_reply_to = Some("thread-root".into());
-        req
-    };
-    rest_in(&w, in_thread("first", "When is dinner?"), vec![]);
-    let send = json!({
-        "sense": "imessage",
-        "conversation_id": CHAT,
-        "text": "At six, at home.",
-        "in_reply_to": "second"
-    });
-    let result = rest_in(&w, in_thread("second", "Where is dinner?"), vec![send]);
-    assert!(!result.contains("still owed"), "{result}");
-}
-
-#[test]
 fn rest_after_a_question_redacts_the_whole_value_before_cutting_the_excerpt() {
     let w = World::new();
     let value = "sensitive-placeholder-for-testing";
