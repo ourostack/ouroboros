@@ -2336,7 +2336,8 @@ const FAILED_TURN_RED_MS: u64 = 3 * 60 * 60 * 1_000;
 /// The area of the heartbeat, and of each habit that can't run, which the agent is told of once.
 pub(crate) const HABITS: &str = "habits";
 
-const RUNTIME_CODES: [&str; 5] = [
+const RUNTIME_CODES: [&str; 6] = [
+    "waiting_for_machine",
     imessage_health::codes::TURN_STUCK,
     imessage_health::codes::TURN_FAILED_RECENTLY,
     imessage_health::codes::OUTBOUND_SEND_UNRESOLVED,
@@ -2685,6 +2686,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 "senses_answering"
                     | "runtime_self_healing"
                     | "habits_can_run"
+                    | "machine_work"
                     | "outward_lane_complete"
                     | "inner_lane_complete"
             ) && !c.starts_with("imessage")

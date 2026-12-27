@@ -137,6 +137,147 @@ fn starts(file: &Path) -> usize {
     std::fs::read_to_string(file).map_or(0, |text| text.lines().count())
 }
 
+fn backup_with_cut_off_watch(old: &Machine, new: &Machine) {
+    let store = old.store();
+    store.set_machine("machine_old").unwrap();
+    let task: ScheduledTask = serde_json::from_value(json!({
+        "id":"watch-build", "title":"Build", "prompt":"private instructions",
+        "schedule":"when an event matches", "one_shot":true, "enabled":true,
+        "machine_id":"machine_old", "created_at_ms":1, "next_run_ms":2, "status":"running"
+    }))
+    .unwrap();
+    store.create_scheduled_task(&task).unwrap();
+    store
+        .put_record(
+            ouro_arc::KIND_JOB_MONITORS,
+            &task.id,
+            &json!({
+                "job_id":"", "command":"", "cwd":"", "wake_on":"event", "pattern":"build finished",
+                "expires_at_ms":3, "max_wakes":1
+            }),
+        )
+        .unwrap();
+    let key = "scheduled:watch-build:2";
+    let event = ouro_arc::InboundEvent {
+        transport: "scheduler",
+        idempotency_key: key,
+        payload: &json!({"session":"scheduled:watch-build","owner":{"owner_pid":2_000_000_000}}),
+    };
+    store.record_inbound(&event, 2).unwrap();
+    store.begin_turn(key, 3, 2).unwrap();
+    store.backup_to(&bundle_db_path(&new.root())).unwrap();
+}
+
+#[test]
+fn doctor_names_the_watch_and_cut_off_turn_after_a_restore_without_a_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = Machine::new(dir.path(), "old", "old");
+    let mut new = Machine::new(dir.path(), "new", "old");
+    git(&new.root(), &["remote", "remove", "origin"]);
+    backup_with_cut_off_watch(&old, &new);
+    let key = "scheduled:watch-build:2";
+    let (root, home) = (new.root(), new.home.clone());
+    let doctor = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(["doctor", "--bundle"])
+            .arg(&root)
+            .args(args)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let cold = doctor(&[]);
+    assert!(cold.contains("machine_old") && cold.contains(key), "{cold}");
+    assert_eq!(new.store().machine().as_deref(), Some("machine_old"));
+    new.start();
+    let before = doctor(&[]);
+    println!("{before}");
+    assert!(
+        before
+            .lines()
+            .any(|l| l.trim_start().starts_with("work ") && l.contains(" red "))
+            && !before.contains("nothing stuck")
+    );
+    for name in ["machine_old", "watch-build", key, "declare_machine_lost"] {
+        assert!(before.contains(name), "{name}: {before}");
+    }
+    let report = doctor(&["--json"]);
+    assert!(report.contains(key) && !report.contains("private instructions"));
+    assert_eq!(
+        new.store().turn_attempt(key).unwrap().unwrap().status,
+        ouro_arc::TurnStatus::Pending
+    );
+    // The offline model echoes only the start of the result. The daemon tests
+    // check the complete tool answer, including the instructions for each watch.
+    let said = new.tool("declare_machine_lost", &json!({"machine":"machine_old"}));
+    assert!(said.contains("last contact unknown"), "{said}");
+    assert_eq!(
+        new.store().turn_attempt(key).unwrap().unwrap().status,
+        ouro_arc::TurnStatus::Abandoned
+    );
+    let after = doctor(&[]);
+    println!("{after}");
+    assert!(after.contains("green  nothing stuck") && !after.contains(key));
+    assert_eq!(
+        old.store()
+            .get_scheduled_task("watch-build")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "running"
+    );
+}
+
+#[test]
+fn a_returning_daemon_reads_the_loss_before_recovering_its_due_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    let mut old = Machine::new(dir.path(), "old", "old");
+    let mut new = Machine::new(dir.path(), "new", "old");
+    backup_with_cut_off_watch(&old, &new);
+    new.start();
+    wait_for("the new copy's first note", Duration::from_secs(30), || {
+        Command::new("git")
+            .current_dir(dir.path().join("remote.git"))
+            .args([
+                "--git-dir=.",
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/ouro/copies/machine_new",
+            ])
+            .status()
+            .unwrap()
+            .success()
+            .then_some(())
+    });
+    let said = new.tool("declare_machine_lost", &json!({"machine":"machine_old"}));
+    assert!(said.contains("last contact unknown"), "{said}");
+    old.start();
+    let store = old.store();
+    assert_eq!(
+        store
+            .get_scheduled_task("watch-build")
+            .unwrap()
+            .unwrap()
+            .body
+            .status,
+        "cancelled"
+    );
+    let turn = store
+        .turn_attempt("scheduled:watch-build:2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.status, ouro_arc::TurnStatus::Abandoned);
+    assert_eq!(turn.attempts, 1, "the old wake never ran again");
+    assert!(!old.remind("new work", 5).is_empty());
+}
+
 #[test]
 fn a_live_monitor_and_a_running_turn_stay_on_their_machine() {
     let dir = tempfile::tempdir().unwrap();

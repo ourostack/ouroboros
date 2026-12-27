@@ -1152,34 +1152,38 @@ impl ArcStore {
 
     /// Cancels and disables a scheduled task by id atomically.
     pub fn cancel_scheduled_task(&self, id: &str) -> Result<ScheduledTask> {
-        self.transaction(|tx| {
-            let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
-                return Err(ArcError::NotFound {
-                    kind: KIND_SCHEDULED_TASKS.into(),
-                    id: id.into(),
-                });
-            };
-            let mut task: ScheduledTask =
-                serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
-                    table: KIND_SCHEDULED_TASKS.into(),
-                    id: id.into(),
-                    detail: e.to_string(),
-                })?;
-            task.enabled = false;
-            task.status = "cancelled".into();
-            task.next_run_ms = None;
-            task.claim_token = None;
-            task.claimed_at_ms = None;
-            tx.cas_update(
-                KIND_SCHEDULED_TASKS,
-                id,
-                rec.generation,
-                &serde_json::to_value(&task)?,
-            )?;
-            Ok(task)
-        })
+        self.transaction(|tx| cancel_task(tx, id))
     }
+}
 
+pub(crate) fn cancel_task(tx: &crate::store::Tx<'_>, id: &str) -> Result<ScheduledTask> {
+    let Some(rec) = tx.get_record(KIND_SCHEDULED_TASKS, id)? else {
+        return Err(ArcError::NotFound {
+            kind: KIND_SCHEDULED_TASKS.into(),
+            id: id.into(),
+        });
+    };
+    let mut task: ScheduledTask =
+        serde_json::from_value(rec.body).map_err(|e| ArcError::CorruptRow {
+            table: KIND_SCHEDULED_TASKS.into(),
+            id: id.into(),
+            detail: e.to_string(),
+        })?;
+    task.enabled = false;
+    task.status = "cancelled".into();
+    task.next_run_ms = None;
+    task.claim_token = None;
+    task.claimed_at_ms = None;
+    tx.cas_update(
+        KIND_SCHEDULED_TASKS,
+        id,
+        rec.generation,
+        &serde_json::to_value(&task)?,
+    )?;
+    Ok(task)
+}
+
+impl ArcStore {
     /// Atomically claims the earliest due active scheduled task inside an `IMMEDIATE` transaction.
     ///
     /// `status = "running"` keeps anyone else from claiming it. `next_run_ms` stays at the claimed

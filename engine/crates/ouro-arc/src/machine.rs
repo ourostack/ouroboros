@@ -10,7 +10,7 @@ use std::path::Path;
 const MACHINE: &str = "machine";
 
 /// Stands for the machine a database came from when it can't say which that was.
-const UNKNOWN: &str = "another machine";
+pub const UNKNOWN_MACHINE: &str = "another machine";
 
 impl ArcStore {
     /// The machine this database is on, once [`Self::set_machine`] has said.
@@ -29,21 +29,38 @@ impl ArcStore {
     /// Says that this database is now on `machine`. The rows that don't say who made them become
     /// the machine's it was on before. One that never knew its machine was on this one, unless
     /// its first job ran from a folder this machine doesn't have. Then its jobs and turns are
-    /// [`UNKNOWN`]'s, and its tasks stay without a machine until another copy says.
+    /// [`UNKNOWN_MACHINE`]'s, as are its watches. Other tasks wait for another copy to say.
     pub fn set_machine(&self, machine: &str) -> Result<()> {
         self.transaction(|tx| {
             let before = remembered(tx)?;
+            // An earlier restore may already have marked the jobs and turns
+            // foreign, without marking their watches. Event watches have no job.
+            let unknown = before.is_none() && came_from_elsewhere(tx)?;
+            if unknown
+                || tx.conn().query_row(
+                    "SELECT EXISTS (SELECT 1 FROM jobs WHERE machine_id = ?1)",
+                    [UNKNOWN_MACHINE],
+                    |r| r.get(0),
+                )?
+            {
+                tx.conn().execute(
+                    "UPDATE scheduled_tasks SET body = json_set(body, '$.machine_id', ?1), \
+                     generation = generation + 1 WHERE json_extract(body, '$.machine_id') IS NULL \
+                     AND id IN (SELECT id FROM arc_records WHERE kind = 'job_monitors')",
+                    [UNKNOWN_MACHINE],
+                )?;
+            }
             if before.as_deref() == Some(machine) {
                 return Ok(());
             }
             let made_by = match before {
-                None if !came_from_elsewhere(tx)? => Some(machine.to_string()),
+                None if !unknown => Some(machine.to_string()),
                 before => before,
             };
             for table in MADE_ON_A_MACHINE {
                 tx.conn().execute(
                     &format!("UPDATE {table} SET machine_id = ?1 WHERE machine_id IS NULL"),
-                    params![made_by.as_deref().unwrap_or(UNKNOWN)],
+                    params![made_by.as_deref().unwrap_or(UNKNOWN_MACHINE)],
                 )?;
             }
             if let Some(made_by) = made_by {
@@ -76,7 +93,7 @@ pub(crate) fn remembered(tx: &Tx<'_>) -> Result<Option<String>> {
 
 /// Whether the first job on record kept its log (`<bundle>/state/jobs/<job>/out.log`) in a
 /// bundle folder that isn't on this machine.
-fn came_from_elsewhere(tx: &Tx<'_>) -> Result<bool> {
+pub(crate) fn came_from_elsewhere(tx: &Tx<'_>) -> Result<bool> {
     let log: Option<String> = tx
         .conn()
         .query_row(

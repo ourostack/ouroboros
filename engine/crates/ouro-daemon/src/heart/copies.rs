@@ -52,6 +52,7 @@ use zeroize::Zeroizing;
 mod calls;
 pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+pub(crate) mod loss;
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 
@@ -164,6 +165,9 @@ struct Note {
     /// What those are for.
     #[serde(default)]
     watching: Vec<Watched>,
+    /// Latest explicit declaration for each machine, including ones that have returned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    losses: BTreeMap<String, u64>,
     /// Where people reach the agent's iMessage account, when its sense is connected there.
     #[serde(default)]
     addresses: Vec<String>,
@@ -1021,6 +1025,13 @@ impl Copies {
             answers: self.calls.made_here().then_some(here.answers),
             watches: self.calls.made_here().then_some(watches),
             watching,
+            // Two unrelated backups can both say "machine unknown". That
+            // placeholder is local evidence, not a shared machine identity.
+            losses: {
+                let mut losses = store.machine_losses().map_err(err)?;
+                losses.remove(ouro_arc::UNKNOWN_MACHINE);
+                losses
+            },
             addresses: here.addresses,
             shown: self.shown_lately(now),
         })
@@ -1103,13 +1114,25 @@ impl Copies {
             None => Err("the notes can't be listed".to_string()),
         });
         let (notes, mut unread) = read.unwrap_or_default();
+        let losses = self.learn_losses(&notes).map_err(|error| {
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "loss_not_applied",
+                    Level::Error,
+                    self.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+            error.to_string()
+        })?;
         let now = self.clock.now_ms();
         let (mut receipts, mut done, mut shown) = (Vec::new(), Vec::new(), Vec::new());
         let mut state = lock(&self.state);
         unread.retain(|(m, at)| *m != self.place.machine && now.saturating_sub(*at) < FORGOTTEN);
         state.unread = unread;
         let known_here = notes.iter().any(|n| n.machine == self.place.machine);
-        for note in notes {
+        for mut note in notes {
             if note.machine == self.place.machine {
                 if state.noted_ms == 0 {
                     // What it was without before it restarted, it still is until that connects.
@@ -1120,12 +1143,19 @@ impl Copies {
                 }
                 continue;
             }
+            if let Some(before) = losses.get(&note.machine) {
+                note.drop_old_watches(*before);
+            }
             receipts.extend(note.receipts.iter().cloned());
             let ran = note.turns.iter().filter(|t| t.state == "done");
             done.extend(ran.map(|t| t.key.clone()));
             shown.push((note.name.clone(), note.shown.clone()));
             match state.peers.get_mut(&note.machine) {
-                Some(peer) if peer.note.at_ms == note.at_ms => {}
+                Some(peer) if peer.note.at_ms == note.at_ms => {
+                    if let Some(before) = losses.get(&note.machine) {
+                        peer.note.drop_old_watches(*before);
+                    }
+                }
                 Some(peer) => {
                     *peer = Peer::new(note, now, Some(peer));
                 }
@@ -1667,13 +1697,9 @@ impl Copies {
     pub fn beat(&self) {
         let first = lock(&self.state).noted_ms == 0;
         if first {
-            if self.open().and_then(|()| self.have_key()).is_err() {
-                // So that doctor can say another copy is there.
-                let _ = self.read(&[]);
+            if !self.first_read() {
                 return;
             }
-            // Whether this machine was here before shows only until its first note.
-            let _ = self.read(&[]);
         } else {
             let _ = self.have_key();
         }
@@ -1700,6 +1726,14 @@ impl Copies {
             // Company, new or back: it must hear what happened before it starts to act.
             let _ = self.publish(false);
         }
+    }
+
+    /// Whether this machine was here before shows only until its first note.
+    /// Even without a key, read so Doctor can say another copy is there.
+    fn first_read(&self) -> bool {
+        let ready = self.open().and_then(|()| self.have_key()).is_ok();
+        let _ = self.read(&[]);
+        ready
     }
 
     /// Runs the beats on a thread of their own until the handle is dropped.
@@ -1763,6 +1797,27 @@ pub fn meet(daemon: &Arc<Daemon>, host: Option<&Arc<Host>>) -> Option<Beating> {
     ));
     daemon.set_copies(Arc::clone(&copies));
     copies.make_calls_with(daemon);
+    // Recovery and the monitor scan start before the first background beat can
+    // finish. A returning copy with work to resume must listen first, even when
+    // it was alone last time. An unreachable remote does not bar local work.
+    let returning = match copies.store.machine_work() {
+        Ok(work) => work.contains_key(&copies.place.machine),
+        Err(error) => {
+            copies.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "return_check_failed",
+                    Level::Error,
+                    copies.clock.now_ms(),
+                )
+                .attr("error", error.to_string()),
+            );
+            true
+        }
+    };
+    if returning {
+        copies.first_read();
+    }
     if let Some(host) = host {
         host.set_copies(copies.clone());
     }

@@ -1862,6 +1862,320 @@ fn cut_off_in(store: &ArcStore, session: &str, key: &str, at_ms: u64) {
     store.recover_incomplete(5).unwrap();
 }
 
+mod machine_loss {
+    use super::*;
+    use ouro_arc::{KIND_JOB_MONITORS, TurnStatus};
+    use ouro_core::{ToolCall, ToolContext, ToolExecutor};
+
+    fn ask(
+        tools: &ouro_daemon::ScheduleTools,
+        machine: &str,
+        trust: Trust,
+    ) -> Result<Value, String> {
+        let result = tools.execute(
+            &ToolCall {
+                id: "lost".into(),
+                name: "declare_machine_lost".into(),
+                input: json!({"machine": machine}),
+            },
+            &ToolContext {
+                bundle_id: "twin".into(),
+                session_id: "desk".into(),
+                trust,
+                approved: true,
+                subagent_depth: 0,
+                action_key: None,
+            },
+        );
+        if result.is_error {
+            Err(result.content)
+        } else {
+            Ok(serde_json::from_str(&result.content).unwrap())
+        }
+    }
+
+    fn declare(copy: &Copy, machine: &str, trust: Trust) -> Result<Value, String> {
+        let tools =
+            ouro_daemon::ScheduleTools::new(Arc::new(copy.store.clone()), copy.daemon.clock())
+                .with_copies(Arc::new(std::sync::OnceLock::from(copy.copies.clone())));
+        ask(&tools, machine, trust)
+    }
+
+    fn watch(copy: &Copy, id: &str, at: u64) {
+        let task: ScheduledTask = serde_json::from_value(json!({
+            "id":id, "title":id, "prompt":format!("report {id}"),
+            "schedule":"an event", "one_shot":true, "enabled":true, "status":"watching",
+            "created_at_ms":at, "machine_id":copy.machine,
+        }))
+        .unwrap();
+        copy.store.create_scheduled_task(&task).unwrap();
+        copy.store.put_record(KIND_JOB_MONITORS, id, &json!({
+            "job_id":"", "command":"", "cwd":"", "wake_on":"event", "pattern":"build finished",
+            "expires_at_ms":at+60*MINUTE, "max_wakes":2
+        })).unwrap();
+    }
+
+    fn status(copy: &Copy, id: &str) -> String {
+        copy.store
+            .get_scheduled_task(id)
+            .unwrap()
+            .unwrap()
+            .body
+            .status
+    }
+
+    #[test]
+    fn unknown_is_a_separate_group_and_a_copied_job_is_only_a_record() {
+        let w = World::new();
+        let old = w.start("mini");
+        watch(&old, "build", T0);
+        watch(&old, "event", T0);
+        watch(&old, "known", T0);
+        old.store
+            .register_job(&ouro_arc::NewJob {
+                job_id: "job".into(),
+                pid: 2_000_000_000,
+                pgid: None,
+                start_time_ns: 0,
+                command: "read-build".into(),
+                sandbox_profile: "none".into(),
+                log_path: w
+                    .dir
+                    .path()
+                    .join("gone/twin.ouro/state/jobs/job/out.log")
+                    .display()
+                    .to_string(),
+            })
+            .unwrap();
+        cut_off_in(&old.store, "scheduled:build", "scheduled:build:1", T0);
+        cut_off_in(&old.store, "terminal", "desk-1", T0);
+        w.copy_database();
+        let db = rusqlite::Connection::open(ouro_arc::bundle_db_path(&w.root("studio"))).unwrap();
+        db.execute_batch(
+            "DELETE FROM runtime_blobs WHERE key = 'machine';
+            UPDATE jobs SET machine_id = NULL;
+            UPDATE turn_attempts SET machine_id = NULL;
+            UPDATE scheduled_tasks SET body = json_remove(body, '$.machine_id') WHERE id != 'known';
+            UPDATE arc_records SET body = json_set(body, '$.command','read-build', '$.job_id','job',
+                '$.wake_on','line') WHERE kind = 'job_monitors' AND id = 'build';",
+        )
+        .unwrap();
+        drop(db);
+        w.clock.advance(SECOND);
+        let new = w.start("studio");
+        new.daemon.interrupted_turns().unwrap();
+        assert!(
+            new.store
+                .claim_due_scheduled_task(w.clock.now_ms(), "never", false, &[])
+                .unwrap()
+                .is_none()
+        );
+        let doctor = new.daemon.doctor();
+        let messages: Vec<_> = doctor["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "waiting_for_machine")
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages.iter().any(|m| m.contains("machine unknown")
+            && m.contains("desk-1")
+            && m.contains("scheduled:build:1")
+            && m.contains("event")
+            && !m.contains("`known`")));
+        let tools =
+            ouro_daemon::ScheduleTools::new(Arc::new(new.store.clone()), new.daemon.clock());
+        let said = ask(&tools, "machine unknown", Trust::Family).unwrap();
+        assert_eq!(
+            said["contact_and_warnings"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap(),
+            "If that machine is ever started again, it will not know."
+        );
+        let build = &said["ended_watches"]["build"];
+        assert_eq!(build["restart"]["input"]["command"], "read-build");
+        assert_eq!(build["turns"], json!(["scheduled:build:1"]));
+        assert_eq!(said["ended_turns"], json!(["desk-1"]));
+        assert_eq!(new.store.running_job_count().unwrap(), 0);
+        assert_eq!(old.store.running_job_count().unwrap(), 1);
+        assert_eq!(status(&new, "known"), "watching");
+        assert_eq!(status(&new, "event"), "cancelled");
+        assert_eq!(status(&new, "build"), "cancelled");
+        assert!(!new.daemon.doctor().to_string().contains("machine unknown"));
+        new.copies.beat();
+        old.copies.beat();
+        assert!(old.store.machine_losses().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_family_can_end_earlier_watches_and_a_second_loss_covers_new_work() {
+        let w = World::new();
+        let a = w.start("mini");
+        watch(&a, "before", T0);
+        cut_off_in(&a.store, "scheduled:before", "scheduled:before:1", T0);
+        a.remind("ordinary", T0 + MINUTE);
+        cut_off_in(&a.store, "scheduled:ordinary", "scheduled:ordinary:1", T0);
+        cut_off_in(&a.store, "habit:pulse", "habit:pulse:1", T0);
+        w.copy_database();
+        let b = w.start("studio");
+        w.clock.advance(SECOND);
+        let key = "scheduled:before:2";
+        a.store
+            .record_inbound(
+                &ouro_arc::InboundEvent {
+                    transport: "scheduler",
+                    idempotency_key: key,
+                    payload: &json!({"session":"scheduled:before"}),
+                },
+                w.clock.now_ms(),
+            )
+            .unwrap();
+        a.store.begin_turn(key, 3, w.clock.now_ms()).unwrap();
+        a.copies.beat();
+        b.copies.beat();
+        watch(&b, "replacement", T0);
+        for trust in Trust::ALL.into_iter().filter(|t| *t != Trust::Family) {
+            assert!(declare(&b, "mini", trust).unwrap_err().contains("Family"));
+        }
+        assert!(
+            declare(&b, "typo", Trust::Family)
+                .unwrap_err()
+                .contains("mini")
+        );
+        assert!(b.store.machine_losses().unwrap().is_empty());
+        assert!(
+            !b.daemon
+                .doctor()
+                .to_string()
+                .contains("waiting_for_machine")
+        );
+        let at = w.clock.now_ms();
+        let said = declare(&b, "mini", Trust::Family).unwrap();
+        println!("{said}");
+        assert_eq!(
+            said["contact_and_warnings"][0],
+            "mini was last heard 0 seconds ago."
+        );
+        assert!(
+            said["contact_and_warnings"][1]
+                .as_str()
+                .unwrap()
+                .contains("can act twice")
+        );
+        let ended = &said["ended_watches"]["before"];
+        assert_eq!(ended["turns"], json!(["scheduled:before:1", key]));
+        assert_eq!(ended["restart"]["input"]["on_event"], "build finished");
+        assert_eq!(ended["what"], "report before");
+        assert_eq!(status(&b, "before"), "cancelled");
+        assert_eq!(status(&b, "replacement"), "watching");
+        assert_eq!(status(&a, "before"), "watching");
+        for key in ["scheduled:ordinary:1", "habit:pulse:1"] {
+            assert_eq!(
+                b.store.turn_attempt(key).unwrap().unwrap().status,
+                TurnStatus::Pending
+            );
+        }
+        // The other machine starts a watch at the boundary while partitioned.
+        watch(&a, "after", at);
+        w.clock.advance(SECOND);
+        let repeat = declare(&b, "mini", Trust::Family).unwrap();
+        assert_eq!(repeat["ended_watches"], json!({}));
+        assert_eq!(repeat["work_before_ms"], at);
+        a.copies.beat();
+        assert_eq!(status(&a, "before"), "cancelled");
+        assert_eq!(
+            a.store
+                .turn_attempt("scheduled:before:1")
+                .unwrap()
+                .unwrap()
+                .status,
+            TurnStatus::Abandoned
+        );
+        assert_eq!(
+            a.store.turn_attempt(key).unwrap().unwrap().status,
+            TurnStatus::Abandoned
+        );
+        assert_eq!(status(&a, "after"), "watching");
+        w.clock.advance(SECOND);
+        a.copies.beat();
+        b.copies.beat();
+        let again = declare(&b, "mini", Trust::Family).unwrap();
+        assert_eq!(again["ended_watches"]["after"]["what"], "report after");
+        assert!(again["ended_watches"]["before"].is_null());
+        a.copies.beat();
+        assert_eq!(status(&a, "after"), "cancelled");
+        assert_eq!(status(&b, "replacement"), "watching");
+    }
+
+    #[test]
+    fn a_returning_copy_carries_on_only_until_it_reads_the_declaration() {
+        let w = World::new();
+        let a = w.start("mini");
+        watch(&a, "gone", T0);
+        a.copies.beat();
+        w.copy_database();
+        drop(a);
+        let b = w.start("studio");
+        w.clock.advance(4 * MINUTE);
+        b.copies.beat();
+        assert!(
+            b.daemon
+                .doctor()
+                .to_string()
+                .contains("waiting_for_machine")
+        );
+        assert_eq!(status(&b, "gone"), "watching");
+        declare(&b, "mini", Trust::Family).unwrap();
+        watch(&b, "new", w.clock.now_ms());
+        let remote = |at: &str| git(&w.root("mini"), &["remote", "set-url", "origin", at]);
+        remote("missing.git");
+        let back = w.start("mini");
+        back.copies.beat();
+        assert_eq!(status(&back, "gone"), "watching");
+        remote(w.dir.path().join("remote.git").to_str().unwrap());
+        back.copies.beat();
+        assert_eq!(status(&back, "gone"), "cancelled");
+        assert_eq!(status(&b, "new"), "watching");
+        assert!(back.scheduler.tick().monitors_fired.is_empty());
+        let monitor = back
+            .store
+            .get_record(KIND_JOB_MONITORS, "gone")
+            .unwrap()
+            .unwrap();
+        assert_eq!(monitor.body["done"], true);
+        assert_eq!(back.asked("report gone"), 0);
+    }
+
+    #[test]
+    fn a_declaration_does_not_consume_a_message_or_repeat_a_possible_answer() {
+        for sent in [false, true] {
+            let (w, first, teams, hangs) = copied_with_teams_up(sent);
+            if sent {
+                hangs.store(false, SeqCst);
+                assert!(first.host.wait_idle(Duration::from_secs(30)));
+                assert_eq!(sent_by(&teams), 1);
+                // The backup predates the attempt. Its only evidence is the
+                // original machine's last note, as in normal message recovery.
+                w.clock.advance(SECOND);
+                first.copies.beat();
+            }
+            teams.sense.shutdown();
+            until_teams_is_gone(&first);
+            let second = w.start("studio");
+            second.copies.beat();
+            let said = declare(&second, "mini", Trust::Family).unwrap();
+            assert_eq!(said["ended_turns"], json!([]));
+            let there = w.teams_on(&second);
+            w.pass_for_chats_while_busy(8 * MINUTE, &[&second]);
+            hangs.store(false, SeqCst);
+            assert_eq!(sent_by(&there), usize::from(!sent));
+        }
+    }
+}
+
 #[test]
 fn a_cut_off_run_the_notes_no_longer_reach_is_given_up_and_the_next_one_runs() {
     // It was down for long, or next to a copy with much to do.
