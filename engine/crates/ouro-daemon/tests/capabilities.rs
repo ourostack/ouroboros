@@ -651,7 +651,7 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     let (list_raw, list_err) = last_tool_result_from_sessions(&root);
     assert!(!list_err, "{list_raw}");
     let list_json: Value = serde_json::from_str(&list_raw).unwrap();
-    assert_eq!(list_json["count"], 3, "{list_json}");
+    assert_eq!(list_json["count"], 4, "{list_json}");
     let listed_names: Vec<&str> = list_json["skills"]
         .as_array()
         .unwrap()
@@ -729,7 +729,7 @@ fn daemon_end_to_end_skills_sense_status_arc_query_friction_habits_and_runtime_v
     assert_eq!(status_json["session"]["sense"], "teams");
     assert_eq!(status_json["session"]["effective_trust"], "friend");
     assert_eq!(status_json["lanes"]["outward"]["provider"], "synthetic");
-    assert_eq!(status_json["extensions"]["skills_count"], 3);
+    assert_eq!(status_json["extensions"]["skills_count"], 4);
     assert_eq!(status_json["mcp_servers"]["configured"], 1);
     assert_eq!(status_json["mcp_servers"]["failed"], 1);
     assert!(
