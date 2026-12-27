@@ -119,6 +119,24 @@ describe("signing an ouro-v2 agent in", () => {
     expect(deps.writeStdout).toHaveBeenLastCalledWith(expect.stringMatching(said))
   })
 
+  it.each([
+    ["minimax", { apiKey: "k" }, "k"],
+    ["github-copilot", { githubToken: "gho_synthetic" }, JSON.stringify({ githubToken: "gho_synthetic" })],
+  ])("hands %s over directly when ouro-v2 can't read the vault ouro saved it in", async (provider, credentials, input) => {
+    const bundlesRoot = home({ slugger: "v2" })
+    setLanes(bundlesRoot, provider, provider, VAULT)
+    const setExitCode = vi.fn()
+    const { deps, run } = cli(bundlesRoot, {
+      storeAuthCredentials: async () => undefined, setExitCode, promptSecret: async () => "k", canAskPerson: () => true,
+      collectAuthCredentials: vi.fn(async () => credentials),
+      runV2Command: vi.fn(async (_name: string, args: string[]) => args.includes("--from-vault") ? 1 : 0),
+    })
+    await run("auth", "--agent", "slugger")
+    expect(deps.runV2Command.mock.calls).toEqual([fromVault(bundlesRoot, provider), stored(provider, bundlesRoot, input)])
+    expect(setExitCode).not.toHaveBeenCalled()
+    expect(deps.writeStdout).toHaveBeenLastCalledWith("ouro-v2 couldn't use the copy in slugger's vault, so ouro is giving it the credential directly.")
+  })
+
   it("counts a credential the vault took but couldn't read back as saved", async () => {
     const bundlesRoot = home({ slugger: "v2" })
     setLanes(bundlesRoot, "github-copilot", "github-copilot", VAULT)
