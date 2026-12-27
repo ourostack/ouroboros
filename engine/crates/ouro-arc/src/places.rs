@@ -10,6 +10,7 @@
 
 use crate::error::Result;
 use crate::machine::remembered;
+use crate::util::sha256_hex;
 use crate::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, Tx, UNIFIED_THREAD_TRANSPORTS};
 use ouro_core::ToolContext;
 use serde::de::DeserializeOwned;
@@ -109,6 +110,12 @@ impl Source {
     }
 }
 
+/// A line of a diary or friend file is known by its words, for the files are plain text that git
+/// merges, people edit and the agent moves lines between: neither file nor position lasts.
+fn line_key(line: &str) -> String {
+    format!("lines/{}", sha256_hex(line.trim().as_bytes()))
+}
+
 // Both a kind (obligations/inner) and an id may contain slashes.
 fn record_key(kind: &str, id: &str) -> String {
     format!("{}-{kind}/{id}", kind.len())
@@ -139,7 +146,11 @@ impl Tx<'_> {
     }
 
     fn saved_source(&self, kind: &str, id: &str) -> Result<Source> {
-        let kept = self.get_record(SOURCES, &record_key(kind, id))?;
+        self.source_at(&record_key(kind, id))
+    }
+
+    fn source_at(&self, key: &str) -> Result<Source> {
+        let kept = self.get_record(SOURCES, key)?;
         let read = kept.and_then(|r| serde_json::from_value(r.body).ok());
         Ok(read.unwrap_or_default())
     }
@@ -167,6 +178,34 @@ impl ArcStore {
 
     pub fn record_source(&self, kind: &str, id: &str) -> Result<Source> {
         self.read_transaction(|tx| tx.saved_source(kind, id))
+    }
+
+    /// Keeps where each line of `text` comes from. Called before the text is saved, so that no line
+    /// is ever there with its source lost on the way. The same words from two places are from
+    /// neither for certain.
+    pub fn keep_line_sources(&self, text: &str, source: &Source) -> Result<()> {
+        self.transaction(|tx| {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let key = line_key(line);
+                match tx.get_record(SOURCES, &key)? {
+                    None => tx.put_record(SOURCES, &key, &serde_json::to_value(source)?)?,
+                    Some(kept) => {
+                        let known = serde_json::from_value::<Source>(kept.body);
+                        if known.is_ok_and(|known| known.agrees_with(source)) {
+                            continue;
+                        }
+                        let unknown = serde_json::to_value(Source::default())?;
+                        tx.cas_update(SOURCES, &key, kept.generation, &unknown)?
+                    }
+                };
+            }
+            Ok(())
+        })
+    }
+
+    /// Where a line of a diary or friend file comes from.
+    pub fn line_source(&self, line: &str) -> Result<Source> {
+        self.read_transaction(|tx| tx.source_at(&line_key(line)))
     }
 
     /// An old peer's task may arrive before the note with its source. Do not rewrite the

@@ -198,6 +198,58 @@ fn an_unconfirmed_account_is_nobody_i_know() {
 }
 
 #[test]
+fn a_note_made_in_a_chat_belongs_to_that_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    let tools =
+        ouro_daemon::DaemonTools::new(h.root.clone(), h.clock.clone()).with_store(h.store.clone());
+    let write = |tool: &str, text: &str, session: &str, subagent_depth: u32| {
+        let result = tools.execute(
+            &ToolCall {
+                id: "write".into(),
+                name: tool.into(),
+                input: json!({"friend": "sam-lee", "text": text}),
+            },
+            &ToolContext {
+                bundle_id: "continuity-agent".into(),
+                session_id: session.into(),
+                trust: Trust::Family,
+                approved: false,
+                subagent_depth,
+                action_key: None,
+            },
+        );
+        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.content.contains("room"), "{}", result.content);
+    };
+    let from = |line: &str| h.store.line_source(line).unwrap();
+    let room = ouro_arc::Place::Chat("teams:room".into());
+    write("friend_note_write", "likes maps", "teams:room/sub-1", 1);
+    write("desk_record_write", "One.\n\n  Two.", "teams:room", 0);
+    let notes = std::fs::read_to_string(h.root.join("desk/_record/notes/friend-sam-lee.md"));
+    let notes = notes.unwrap();
+    assert_eq!(notes.lines().count(), 1, "{notes}");
+    for line in [notes.lines().next().unwrap(), "One.", "Two."] {
+        let source = from(line);
+        assert_eq!(
+            (source.place, source.at_ms),
+            (room.clone(), Some(NOW)),
+            "{line}"
+        );
+        assert_eq!(source.said_by, None, "whom a note is about didn't say it");
+    }
+    // Again in the same chat, it is still from there. Somewhere else, it may be from either.
+    write("desk_record_write", "One.", "teams:room", 0);
+    assert_eq!(from("One.").place, room);
+    write("desk_record_write", "One.", "imessage:other", 0);
+    assert_eq!(from("One."), ouro_arc::Source::default());
+    write("desk_record_write", "One.", "teams:room", 0);
+    assert_eq!(from("One."), ouro_arc::Source::default());
+    assert_eq!(from("written before this"), ouro_arc::Source::default());
+    assert_eq!(tools.search("teams:room")["matches"], json!([]));
+}
+
+#[test]
 fn a_promise_in_my_own_words_belongs_to_the_chat_i_made_it_in() {
     let dir = tempfile::tempdir().unwrap();
     let h = Harness::new(dir.path());

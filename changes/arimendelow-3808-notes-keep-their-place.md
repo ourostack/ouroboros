@@ -1,0 +1,1 @@
+Each line the agent writes in its diary or in a friend's notes now has the chat it was written in kept beside it. Lines from before this, and the same words written in two chats, say that their place is unknown. Nothing the agent shows or decides uses it yet.
