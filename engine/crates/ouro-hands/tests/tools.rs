@@ -156,6 +156,101 @@ fn spec() -> SandboxSpec {
     SandboxSpec::locked_down("workspace").network(NetworkScope::Deny)
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "changes a disposable AppContainer profile on the Windows CI runner"]
+fn windows_friend_shell() {
+    use ouro_sandbox::{install_windows_shell, uninstall_windows_shell, windows_shell_status};
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("test copy.ouro");
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(root.join("agent.json"), "{}").unwrap();
+    std::fs::write(root.join("state/private"), "daemon-only").unwrap();
+    std::fs::write(dir.path().join("outside"), "outside-only").unwrap();
+    let sandbox = Arc::new(Sandbox::for_bundle(&root));
+    let shell = ShellTools::new(
+        root.clone(),
+        spec(),
+        sandbox.clone(),
+        manager(&root, sandbox),
+    );
+    let friend = |command: &str, background: bool| {
+        shell.execute(
+            &ToolCall {
+                id: "c".into(),
+                name: "shell".into(),
+                input: json!({"command":command, "background":background}),
+            },
+            &ToolContext {
+                trust: Trust::Friend,
+                ..ctx()
+            },
+        )
+    };
+    let refused = || {
+        let out = friend("echo unconfined", false);
+        assert!(
+            out.is_error && out.content.contains("sandbox_unavailable"),
+            "{out:?}"
+        );
+    };
+    refused();
+    install_windows_shell(&root).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        install_windows_shell(&root).unwrap();
+        let status = windows_shell_status(&root).unwrap();
+        assert!(status.profile && status.entry, "{status:?}");
+        let run = |command: &str| {
+            let out = friend(command, false);
+            let body: Value = serde_json::from_str(&out.content)
+                .unwrap_or_else(|_| panic!("{command}: {}", out.content));
+            assert!(
+                body["sandbox"].as_str().unwrap().starts_with("windows:"),
+                "{body}"
+            );
+            body
+        };
+        let ok = run("echo confined & hostname");
+        assert_eq!(ok["exit_code"], 0, "{ok}");
+        assert!(ok["stdout"].as_str().unwrap().contains("confined"), "{ok}");
+        for (file, contents) in [
+            (r"..\outside", "outside-only"),
+            (r"state\private", "daemon-only"),
+            ("agent.json", "{}"),
+        ] {
+            let read = run(&format!("type {file}"));
+            assert_ne!(read["exit_code"], 0, "{read}");
+            assert!(
+                !read["stdout"].as_str().unwrap().contains(contents),
+                "{read}"
+            );
+            let write = run(&format!("echo changed>{file}"));
+            assert_ne!(write["exit_code"], 0, "{write}");
+            assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), contents);
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let network = run(&format!("curl.exe -q --max-time 3 http://{address}/"));
+        assert_eq!(network["exit_code"], 7, "{network}");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let background = friend("echo changed>state\\private", true);
+        assert!(background.is_error && background.content.contains("sandbox unavailable"));
+    }));
+    uninstall_windows_shell(&root).unwrap();
+    let status = windows_shell_status(&root).unwrap();
+    assert!(!status.entry && !status.profile, "{status:?}");
+    refused();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
 fn can_sandbox(work: &Path) -> bool {
     Sandbox::detect()
         .select(&spec().reads(work).writes(work))

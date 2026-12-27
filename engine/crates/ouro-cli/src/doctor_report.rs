@@ -1971,6 +1971,45 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         ));
     }
 
+    if let Some(status) = data["sandbox"].get("windows") {
+        let native = &data["sandbox"]["native"];
+        let present = |key: &str| {
+            if status[key] == true {
+                "present"
+            } else {
+                "missing"
+            }
+        };
+        let ready = status["profile"] == true
+            && status["entry"] == true
+            && native["guarantees"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|g| g == "network denial"));
+        let mut says = match status["error"].as_str() {
+            Some(e) => {
+                format!("could not check the AppContainer profile and bundle access entry: {e}")
+            }
+            None => format!(
+                "AppContainer profile {}, bundle access entry {}",
+                present("profile"),
+                present("entry")
+            ),
+        };
+        if !ready {
+            if let Some(why) = native["missing"][0].as_str()
+                && status["profile"] == true
+                && status["entry"] == true
+            {
+                says.push_str(&format!("; {why}"));
+            } else {
+                says.push_str("; to set up the shell, run `ouro-v2 doctor --bundle <path> --windows-shell install`");
+            }
+        }
+        out.push(Line {
+            unread: !ready,
+            ..Line::green("shell", says)
+        });
+    }
     for s in data["senses"].as_array().unwrap_or(&empty) {
         let area = text(&s["sense"]);
         out.push(if s["ok"] == json!(true) {

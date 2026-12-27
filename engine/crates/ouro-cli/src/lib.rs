@@ -453,6 +453,12 @@ const COMMANDS: &[Command] = &[
         flags: &[
             BUNDLE,
             AGENT,
+            #[cfg(windows)]
+            Flag::enum_opt(
+                "windows-shell",
+                &["install", "uninstall"],
+                "With --bundle only: add or remove this copy's AppContainer profile and folder access entry for foreground commands",
+            ),
             Flag::bool_opt(
                 "probe",
                 "Also call each model in each lane's chain (its own and each providerFallback) once, live, with a one-line request",
@@ -4484,6 +4490,21 @@ fn execute(
         });
     }
 
+    #[cfg(windows)]
+    if p.command == "doctor"
+        && has(p, "windows-shell")
+        && (!has(p, "bundle")
+            || p.flags
+                .keys()
+                .any(|k| !matches!(k.as_str(), "bundle" | "windows-shell")))
+    {
+        return Err(Usage {
+            thing: "--windows-shell".into(),
+            problem: "install or uninstall only for one explicit bundle".into(),
+            fix: "run `ouro-v2 doctor --bundle <path> --windows-shell install` or replace install with uninstall".into(),
+            valid: vec!["--bundle".into(), "--windows-shell".into()],
+        });
+    }
     if p.command == "doctor"
         && flag(p, "sense").is_some()
         && let Some(other) = ["all", "fix", "tell"].into_iter().find(|o| has(p, o))
@@ -4769,6 +4790,37 @@ fn execute_for_bundle(
         "cancel" => cancel_cli::run(p, &daemon),
         "flight" => flight_cli::run(p, &daemon, stdout),
         "peer-board" => peer_board_cli::run(&daemon, agent),
+        #[cfg(windows)]
+        "doctor" if has(p, "windows-shell") => {
+            let root = daemon.bundle().root();
+            let install = flag(p, "windows-shell") == Some("install");
+            let result = if install {
+                ouro_daemon::install_windows_shell(root)
+            } else {
+                ouro_daemon::uninstall_windows_shell(root)
+            };
+            match result {
+                Ok(status) => {
+                    let action = if install { "installed" } else { "removed" };
+                    let text = format!(
+                        "{agent}: {action} the Windows shell profile and bundle access entry"
+                    );
+                    let mut out = OutcomeBuilder::done("doctor", &text);
+                    out.data = Some(json!({"sandbox": {"windows": status}}));
+                    ExecResult::Outcome {
+                        outcome: Box::new(out),
+                        text,
+                    }
+                }
+                Err(e) => refused(Box::new(failure(
+                    "doctor",
+                    "fix_failed",
+                    format!("Windows shell: {e}"),
+                    "check `ouro-v2 doctor --bundle <path>` in the account that runs this copy"
+                        .into(),
+                ))),
+            }
+        }
         "doctor" if has(p, "fix") => {
             doctor_fix::run(&daemon, agent, has(p, "dry-run"), has(p, "probe"))
         }

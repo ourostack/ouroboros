@@ -39,6 +39,7 @@ impl From<ouro_arc::ArcError> for JobError {
 pub(crate) fn mode(profile: &str) -> String {
     match profile.split(':').next().unwrap_or(profile) {
         "none" => "none: ran like the owner's own terminal (Family trust)".into(),
+        "windows" => "windows: AppContainer, no bundle files or network".into(),
         backend => format!("{backend}: workspace files only, no network"),
     }
 }

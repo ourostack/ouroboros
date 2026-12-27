@@ -1,0 +1,432 @@
+//! One account and one real bundle directory identify a Windows shell installation. The
+//! non-inheriting entry lets cmd use the directory as its cwd, never list it or open its files.
+
+use crate::winfile::{WindowsFile, facts};
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::fs::File;
+use std::io;
+use std::mem::size_of_val;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::NetworkManagement::WindowsFirewall::NetworkIsolationGetAppContainerConfig;
+use windows_sys::Win32::Security::Authorization::*;
+use windows_sys::Win32::Security::Isolation::*;
+use windows_sys::Win32::Security::*;
+use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapFree};
+use windows_sys::Win32::System::SystemServices::{
+    ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
+};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+const ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+
+#[derive(Debug, serde::Serialize)]
+pub struct WindowsShellStatus {
+    pub name: String,
+    pub profile: bool,
+    pub entry: bool,
+}
+
+pub(crate) struct Sid(PSID);
+
+impl Drop for Sid {
+    fn drop(&mut self) {
+        // SAFETY: owned output of a successful Userenv SID allocation.
+        #[allow(unsafe_code)]
+        unsafe {
+            FreeSid(self.0);
+        }
+    }
+}
+
+struct Local(HLOCAL);
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        // SAFETY: owned LocalAlloc output from the Windows security APIs.
+        #[allow(unsafe_code)]
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
+pub(super) fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn result(code: u32) -> io::Result<()> {
+    if code == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code as i32))
+    }
+}
+
+fn profile_result(hr: i32) -> io::Result<()> {
+    if hr < 0 {
+        Err(io::Error::other(format!(
+            "AppContainer profile: HRESULT {hr:#x}"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn token(process: HANDLE) -> io::Result<OwnedHandle> {
+    let mut raw = null_mut();
+    // SAFETY: OpenProcessToken writes one owned handle on success.
+    #[allow(unsafe_code)]
+    unsafe {
+        check(OpenProcessToken(process, TOKEN_QUERY, &mut raw))?;
+        Ok(OwnedHandle::from_raw_handle(raw))
+    }
+}
+
+fn name(id: WindowsFile) -> io::Result<String> {
+    // SAFETY: aligned storage for TOKEN_USER and the largest Windows SID. The referenced
+    // user SID is borrowed only while that buffer is live.
+    #[allow(unsafe_code)]
+    unsafe {
+        let token = token(GetCurrentProcess())?;
+        let mut buf = [0usize;
+            (size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+        let mut n = 0;
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut n,
+        ))?;
+        let user = (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let bytes = std::slice::from_raw_parts(user.cast::<u8>(), GetLengthSid(user) as usize);
+        let digest = Sha256::new()
+            .chain_update(bytes)
+            .chain_update(id.id_text())
+            .finalize();
+        // Userenv limits monikers to 64 characters, including the publisher prefix.
+        Ok(format!("Ouro.{}", &format!("{digest:x}")[..59]))
+    }
+}
+
+pub(super) struct Bundle {
+    file: File,
+    name: String,
+    moniker: Vec<u16>,
+    sid: Sid,
+}
+
+impl Bundle {
+    pub(super) fn open(root: &Path, change: bool) -> io::Result<Self> {
+        let path = crate::paths::still_real(root).map_err(io::Error::other)?;
+        if path.extension().is_none_or(|s| s != "ouro") || !path.join("agent.json").is_file() {
+            return Err(io::Error::other(
+                "expected a real .ouro bundle with agent.json",
+            ));
+        }
+        let file = File::options()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | if change { WRITE_DAC } else { 0 })
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        let meta = file.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("bundle is not a plain directory"));
+        }
+        let name = name(facts(&file)?)?;
+        let moniker: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let mut sid = null_mut();
+        // SAFETY: terminated name and writable output; this derives an identity, not a profile.
+        #[allow(unsafe_code)]
+        unsafe {
+            profile_result(DeriveAppContainerSidFromAppContainerName(
+                moniker.as_ptr(),
+                &mut sid,
+            ))?;
+        }
+        Ok(Self {
+            file,
+            name,
+            moniker,
+            sid: Sid(sid),
+        })
+    }
+
+    pub(super) fn sid(&self) -> PSID {
+        self.sid.0
+    }
+
+    fn profile(&self) -> io::Result<bool> {
+        let mut text = null_mut();
+        let mut path = null_mut();
+        // SAFETY: the SID and its Windows-allocated, nul-terminated string remain live for
+        // Userenv. Copy its returned path before releasing the COM allocation.
+        #[allow(unsafe_code)]
+        unsafe {
+            check(ConvertSidToStringSidW(self.sid(), &mut text))?;
+            let _text = Local(text.cast());
+            let hr = GetAppContainerFolderPath(text, &mut path);
+            if matches!(hr as u32, 0x80070002 | 0x80070003 | 0x80070490) {
+                return Ok(false);
+            }
+            profile_result(hr)?;
+            if path.is_null() {
+                return Err(io::Error::other("Windows returned no profile path"));
+            }
+            let mut len = 0;
+            while *path.add(len) != 0 {
+                len += 1;
+            }
+            let folder = PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(path, len)));
+            CoTaskMemFree(path.cast());
+            match folder.symlink_metadata() {
+                Ok(m) => Ok(m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+    }
+
+    fn set_profile(&self, install: bool) -> io::Result<()> {
+        let name = self.moniker.as_ptr();
+        // SAFETY: all strings are terminated. Request no capabilities and own only the SID
+        // returned from a successful creation. Deletion is scoped to this account and name.
+        #[allow(unsafe_code)]
+        unsafe {
+            if !install {
+                return profile_result(DeleteAppContainerProfile(name));
+            }
+            let mut sid = null_mut();
+            profile_result(CreateAppContainerProfile(
+                name,
+                name,
+                name,
+                null(),
+                0,
+                &mut sid,
+            ))?;
+            drop(Sid(sid));
+        }
+        Ok(())
+    }
+
+    fn entry(&self, wanted: Option<bool>) -> io::Result<bool> {
+        let handle = self.file.as_raw_handle();
+        let (mut acl, mut sd) = (null_mut(), null_mut());
+        // SAFETY: GetSecurityInfo owns the ACL inside its returned descriptor. Only inspect
+        // validated basic ACEs, whose SID starts at SidStart. Never rewrite an ambiguous ACL.
+        #[allow(unsafe_code)]
+        unsafe {
+            result(GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut sd,
+            ))?;
+            let _sd = Local(sd);
+            if acl.is_null() || IsValidAcl(acl) == 0 {
+                return Err(io::Error::other("bundle lacks a valid DACL"));
+            }
+            let mut present = false;
+            for index in 0..u32::from((*acl).AceCount) {
+                let mut raw = null_mut();
+                check(GetAce(acl, index, &mut raw))?;
+                let kind = u32::from((*raw.cast::<ACE_HEADER>()).AceType);
+                if !matches!(kind, ACCESS_ALLOWED_ACE_TYPE | ACCESS_DENIED_ACE_TYPE) {
+                    return Err(io::Error::other("unsupported bundle access entry"));
+                }
+                let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+                let sid = (&raw mut (*ace).SidStart).cast();
+                if EqualSid(sid, self.sid()) == 0 {
+                    continue;
+                }
+                if present
+                    || kind != ACCESS_ALLOWED_ACE_TYPE
+                    || (*ace).Header.AceFlags != 0
+                    || (*ace).Mask != ACCESS
+                {
+                    return Err(io::Error::other(
+                        "unexpected or inheritable AppContainer entry on bundle; left unchanged",
+                    ));
+                }
+                present = true;
+            }
+            let Some(add) = wanted.filter(|v| *v != present) else {
+                return Ok(present);
+            };
+            let access = EXPLICIT_ACCESS_W {
+                grfAccessPermissions: ACCESS,
+                grfAccessMode: if add { GRANT_ACCESS } else { REVOKE_ACCESS },
+                Trustee: TRUSTEE_W {
+                    TrusteeForm: TRUSTEE_IS_SID,
+                    ptstrName: self.sid().cast(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut new_acl = null_mut();
+            result(SetEntriesInAclW(1, &access, acl, &mut new_acl))?;
+            let _acl = Local(new_acl.cast());
+            let mut descriptor = SECURITY_DESCRIPTOR::default();
+            let ptr = (&raw mut descriptor).cast();
+            check(InitializeSecurityDescriptor(
+                ptr,
+                SECURITY_DESCRIPTOR_REVISION,
+            ))?;
+            check(SetSecurityDescriptorDacl(ptr, 1, new_acl, 0))?;
+            // Unlike SetSecurityInfo, this does not propagate inherited rights down the tree.
+            check(SetKernelObjectSecurity(
+                handle,
+                DACL_SECURITY_INFORMATION,
+                ptr,
+            ))?;
+            Ok(add)
+        }
+    }
+
+    fn status(&self) -> io::Result<WindowsShellStatus> {
+        Ok(WindowsShellStatus {
+            name: self.name.clone(),
+            profile: self.profile()?,
+            entry: self.entry(None)?,
+        })
+    }
+
+    pub(super) fn verify(&self) -> io::Result<()> {
+        let status = self.status()?;
+        if !status.profile || !status.entry {
+            return Err(io::Error::other(format!(
+                "AppContainer profile present: {}; bundle access entry present: {}. Run `ouro-v2 doctor --bundle <path> --windows-shell install`",
+                status.profile, status.entry
+            )));
+        }
+        let mut count = 0;
+        let mut exemptions = null_mut();
+        // SAFETY: Windows returns `count` entries and owns neither the array nor their SIDs
+        // after success. NetworkIsolationGetAppContainerConfig specifies the process heap.
+        #[allow(unsafe_code)]
+        unsafe {
+            result(NetworkIsolationGetAppContainerConfig(
+                &mut count,
+                &mut exemptions,
+            ))?;
+            let mut exempt = false;
+            let heap = GetProcessHeap();
+            for i in 0..count {
+                let sid = (*exemptions.add(i as usize)).Sid;
+                exempt |= EqualSid(sid, self.sid()) != 0;
+                HeapFree(heap, 0, sid);
+            }
+            if !exemptions.is_null() {
+                HeapFree(heap, 0, exemptions.cast());
+            }
+            if exempt {
+                return Err(io::Error::other(
+                    "Windows Firewall permits loopback for this AppContainer",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn windows_shell_status(root: &Path) -> io::Result<WindowsShellStatus> {
+    Bundle::open(root, false)?.status()
+}
+
+pub fn install_windows_shell(root: &Path) -> io::Result<WindowsShellStatus> {
+    let bundle = Bundle::open(root, true)?;
+    let before = bundle.status()?;
+    if !before.profile {
+        bundle.set_profile(true)?;
+    }
+    let install = || {
+        bundle.entry(Some(true))?;
+        bundle.verify()?;
+        bundle.status()
+    };
+    install().map_err(|error| {
+        let rollback = || -> io::Result<()> {
+            if !before.entry {
+                bundle.entry(Some(false))?;
+            }
+            if !before.profile {
+                bundle.set_profile(false)?;
+            }
+            Ok(())
+        };
+        match rollback() {
+            Ok(()) => error,
+            Err(e) => io::Error::other(format!("{error}; rollback failed: {e}")),
+        }
+    })
+}
+
+pub fn uninstall_windows_shell(root: &Path) -> io::Result<WindowsShellStatus> {
+    let bundle = Bundle::open(root, true)?;
+    bundle.entry(Some(false))?;
+    if bundle.profile()? {
+        bundle.set_profile(false)?;
+    }
+    let after = bundle.status()?;
+    if after.profile || after.entry {
+        return Err(io::Error::other(
+            "Windows shell uninstall did not remove both prerequisites",
+        ));
+    }
+    Ok(after)
+}
+
+#[test]
+#[ignore = "changes a disposable AppContainer profile on the Windows CI runner"]
+#[allow(clippy::unwrap_used)]
+fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
+    use crate::{CommandSpec, Sandbox, SandboxError, SandboxSpec};
+    use ouro_core::CancelToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("fixture.ouro");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("agent.json"), "{}").unwrap();
+    let sandbox = Sandbox::for_bundle(&root);
+    let run = || {
+        sandbox.run(
+            &SandboxSpec::locked_down("workspace"),
+            &CommandSpec::new("cmd", &["/C", "echo ran"], &root),
+            &CancelToken::new(),
+            None,
+        )
+    };
+    let bundle = Bundle::open(&root, true).unwrap();
+    install_windows_shell(&root).unwrap();
+    let test = std::panic::catch_unwind(|| {
+        assert_eq!(run().unwrap().stdout.trim(), "ran");
+        bundle.entry(Some(false)).unwrap();
+        assert!(bundle.profile().unwrap());
+        assert!(matches!(run(), Err(SandboxError::Unavailable { .. })));
+        bundle.entry(Some(true)).unwrap();
+        bundle.set_profile(false).unwrap();
+        assert!(bundle.entry(None).unwrap());
+        assert!(matches!(run(), Err(SandboxError::Unavailable { .. })));
+    });
+    uninstall_windows_shell(&root).unwrap();
+    if let Err(error) = test {
+        std::panic::resume_unwind(error);
+    }
+}

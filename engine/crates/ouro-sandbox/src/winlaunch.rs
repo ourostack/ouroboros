@@ -1,0 +1,298 @@
+//! windows-spawn handles ordinary commands, but does not expose SECURITY_CAPABILITIES.
+//! Supply them at creation alongside the same kill-on-close and observation jobs.
+
+use crate::appcontainer::{Bundle, check, token};
+use std::io::{self, PipeReader};
+use std::mem::size_of_val;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Command, ExitStatus};
+use std::ptr::{null, null_mut};
+use windows_spawn::Job;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::*;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+
+pub(super) struct Process {
+    handle: OwnedHandle,
+    pub(super) pid: u32,
+}
+
+impl Process {
+    pub(super) fn wait(&self, ms: u32) -> io::Result<Option<ExitStatus>> {
+        let handle = self.handle.as_raw_handle();
+        // SAFETY: the process handle stays open across the wait and exit-code query.
+        #[allow(unsafe_code)]
+        unsafe {
+            match WaitForSingleObject(handle, ms) {
+                WAIT_TIMEOUT => Ok(None),
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    check(GetExitCodeProcess(handle, &mut code))?;
+                    Ok(Some(ExitStatus::from_raw(code)))
+                }
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+}
+
+pub(super) struct Suspended {
+    process: Process,
+    thread: OwnedHandle,
+    bundle: Bundle,
+    stdout: PipeReader,
+    stderr: PipeReader,
+}
+
+impl AsHandle for Suspended {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        self.process.handle.as_handle()
+    }
+}
+
+impl Suspended {
+    pub(super) fn resume(self) -> io::Result<(Process, PipeReader, PipeReader)> {
+        // The observer can take time to start. Recheck while the child still cannot run.
+        self.bundle.verify()?;
+        // SAFETY: the primary thread is owned and suspended. On failure the caller drops
+        // the job, which has contained this process since CreateProcessW.
+        #[allow(unsafe_code)]
+        if unsafe { ResumeThread(self.thread.as_raw_handle()) } != 1 {
+            return Err(io::Error::other("could not resume the confined command"));
+        }
+        Ok((self.process, self.stdout, self.stderr))
+    }
+}
+
+fn verify_token(process: &OwnedHandle, expected: PSID) -> io::Result<()> {
+    let token = token(process.as_raw_handle())?;
+    // SAFETY: scalar flags and counts use DWORD storage; the SID query needs pointer
+    // alignment and space for the largest SID. Its pointer is used only inside that buffer.
+    #[allow(unsafe_code)]
+    unsafe {
+        let get = |class, ptr, len| {
+            let mut used = 0;
+            check(GetTokenInformation(
+                token.as_raw_handle(),
+                class,
+                ptr,
+                len,
+                &mut used,
+            ))
+        };
+        let mut lpac = 0u32;
+        get(
+            TokenIsLessPrivilegedAppContainer,
+            (&raw mut lpac).cast(),
+            size_of_val(&lpac) as u32,
+        )?;
+        let mut caps = TOKEN_GROUPS::default();
+        get(
+            TokenCapabilities,
+            (&raw mut caps).cast(),
+            size_of_val(&caps) as u32,
+        )?;
+        let mut buf = [0usize; 1 + (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+        get(
+            TokenAppContainerSid,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+        )?;
+        let sid = (*buf.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer;
+        if lpac == 0 || caps.GroupCount != 0 || sid.is_null() || EqualSid(sid, expected) == 0 {
+            return Err(io::Error::other(
+                "Windows did not give the command the requested confined token",
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct Attributes(Vec<usize>);
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: only an initialized attribute list is put in this guard.
+        #[allow(unsafe_code)]
+        unsafe {
+            DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast());
+        }
+    }
+}
+
+fn system_directory() -> io::Result<String> {
+    let mut buf = [0; MAX_PATH as usize];
+    // SAFETY: the buffer holds exactly the supplied number of wide characters.
+    #[allow(unsafe_code)]
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(io::Error::other(
+            "cannot resolve the Windows system directory",
+        ));
+    }
+    String::from_utf16(&buf[..n]).map_err(io::Error::other)
+}
+
+pub(super) fn create(
+    command: &Command,
+    job: &Job,
+    observation: Option<&Job>,
+) -> io::Result<Suspended> {
+    let cwd = command
+        .get_current_dir()
+        .ok_or_else(|| io::Error::other("missing bundle"))?;
+    let bundle = Bundle::open(cwd, false)?;
+    bundle.verify()?;
+    let system = system_directory()?;
+    let windows = Path::new(&system)
+        .parent()
+        .and_then(Path::to_str)
+        .ok_or_else(|| io::Error::other("missing Windows directory"))?;
+    let program = format!(r"{system}\cmd.exe");
+    let application: Vec<_> = program.encode_utf16().chain([0]).collect();
+    let text = command
+        .get_args()
+        .next()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| io::Error::other("expected cmd command text"))?;
+    let mut line: Vec<_> = format!(r#""{program}" /d /s /c "{text}""#)
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let cwd: Vec<_> = cwd.as_os_str().encode_wide().chain([0]).collect();
+    // No parent environment, shell AutoRun, current-directory search or user PATH.
+    let mut env = format!("ComSpec={program}\0NoDefaultCurrentDirectoryInExePath=1\0");
+    for (key, value) in command.get_envs() {
+        if key == "OURO_SESSION_ID"
+            && let Some(value) = value.and_then(|v| v.to_str())
+        {
+            env.push_str(&format!("OURO_SESSION_ID={value}\0"));
+        }
+    }
+    env.push_str(&format!(
+        "PATH={system}\0SystemRoot={windows}\0windir={windows}\0\0"
+    ));
+    let env: Vec<_> = env.encode_utf16().collect();
+    let (stdin, eof) = io::pipe()?;
+    drop(eof);
+    let (stdout, out) = io::pipe()?;
+    let (stderr, err) = io::pipe()?;
+    let handles = [
+        stdin.as_raw_handle(),
+        out.as_raw_handle(),
+        err.as_raw_handle(),
+    ];
+    let jobs: Vec<_> = observation
+        .into_iter()
+        .chain([job])
+        .map(|j| j.as_handle().as_raw_handle())
+        .collect();
+    let security = SECURITY_CAPABILITIES {
+        AppContainerSid: bundle.sid(),
+        ..Default::default()
+    };
+    let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    let attributes = [
+        (
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&raw const security).cast(),
+            size_of_val(&security),
+        ),
+        (
+            PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
+            (&raw const lpac).cast(),
+            size_of_val(&lpac),
+        ),
+        (
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            handles.as_ptr().cast(),
+            size_of_val(&handles),
+        ),
+        (
+            PROC_THREAD_ATTRIBUTE_JOB_LIST,
+            jobs.as_ptr().cast(),
+            size_of_val(jobs.as_slice()),
+        ),
+    ];
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: keep the aligned list and all borrowed attribute values alive through creation.
+    // Only the three child pipe ends are inherited. The command line is writable; both
+    // returned handles transfer to OwnedHandle exactly once after successful creation.
+    #[allow(unsafe_code)]
+    let (process, thread) = unsafe {
+        for handle in handles {
+            check(SetHandleInformation(
+                handle,
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            ))?;
+        }
+        let count = attributes.len() as u32;
+        let mut size = 0;
+        InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast();
+        check(InitializeProcThreadAttributeList(list, count, 0, &mut size))?;
+        let _list = Attributes(storage);
+        for (key, value, bytes) in attributes {
+            check(UpdateProcThreadAttribute(
+                list,
+                0,
+                key as usize,
+                value,
+                bytes,
+                null_mut(),
+                null(),
+            ))?;
+        }
+        let startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: handles[0],
+                hStdOutput: handles[1],
+                hStdError: handles[2],
+                ..Default::default()
+            },
+            lpAttributeList: list,
+        };
+        check(CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
+            env.as_ptr().cast(),
+            cwd.as_ptr(),
+            &startup.StartupInfo,
+            &mut info,
+        ))?;
+        (
+            OwnedHandle::from_raw_handle(info.hProcess),
+            OwnedHandle::from_raw_handle(info.hThread),
+        )
+    };
+    verify_token(&process, bundle.sid())?;
+    Ok(Suspended {
+        process: Process {
+            handle: process,
+            pid: info.dwProcessId,
+        },
+        thread,
+        bundle,
+        stdout,
+        stderr,
+    })
+}

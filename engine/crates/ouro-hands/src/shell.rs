@@ -43,6 +43,13 @@ fn size(bytes: usize) -> String {
 /// What a sandboxed turn is told when its command fails. A refusal reads differently in every program
 /// (or not at all), so this states the limits instead of guessing from the output.
 fn if_blocked(guest: bool) -> Value {
+    if cfg!(windows) {
+        return json!({
+            "by": "the Windows shell sandbox",
+            "why": "AppContainer commands can run system programs but cannot open bundle files or use the network",
+            "fix": "use read_file or write_file for files this turn can reach; run commands in the foreground at the bundle root",
+        });
+    }
     let mut told = json!({
         "by": "the shell sandbox",
         "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",

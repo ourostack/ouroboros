@@ -3,6 +3,8 @@
 use crate::exec::{ContainerHandle, Launch, remove_container};
 use crate::procinfo;
 use crate::spec::SandboxError;
+#[cfg(windows)]
+use crate::windows::{Child, Prepared};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
@@ -10,7 +12,7 @@ use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(windows)]
-use windows_spawn::{Child, Job};
+use windows_spawn::Job;
 
 /// The foreground commands running now. Held while one starts, so none is missed.
 static RUNNING: Mutex<Vec<Arc<Running>>> = Mutex::new(Vec::new());
@@ -133,11 +135,11 @@ impl Foreground {
         launch: &mut Launch,
         #[cfg(windows)] _cancel: &ouro_core::CancelToken,
         #[cfg(windows)] deadline: std::time::Instant,
-        #[cfg(windows)] prepared: impl FnOnce(&windows_spawn::SuspendedChild),
+        #[cfg(windows)] prepared: impl FnOnce(&Prepared),
     ) -> Result<(Child, Self), SandboxError> {
         #[cfg(windows)]
         let (suspended, job, observer) =
-            crate::windows::prepare_foreground(&launch.command, _cancel, deadline)
+            crate::windows::prepare_foreground(launch, _cancel, deadline)
                 .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         #[cfg(windows)]
         prepared(&suspended);

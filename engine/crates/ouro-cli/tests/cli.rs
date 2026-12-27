@@ -53,6 +53,53 @@ fn json_of(out: &Output) -> Value {
     serde_json::from_str(text.trim()).unwrap()
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "changes a disposable AppContainer profile on the Windows CI runner"]
+fn windows_shell_doctor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let path = root.to_str().unwrap();
+    let change = |verb: &str| {
+        call(&[
+            "doctor",
+            "--bundle",
+            path,
+            "--windows-shell",
+            verb,
+            "--json",
+        ])
+    };
+    assert_eq!(
+        call(&["doctor", "--windows-shell", "install"]).exit,
+        EXIT_USAGE
+    );
+    let installed = change("install");
+    let during = call(&["doctor", "--bundle", path, "--json"]);
+    let removed = change("uninstall");
+    let after = call(&["doctor", "--bundle", path, "--json"]);
+    assert_eq!(installed.exit, EXIT_DONE, "{}", installed.stderr);
+    assert_eq!(removed.exit, EXIT_DONE, "{}", removed.stderr);
+    for (out, expected) in [(during, true), (after, false)] {
+        let data = &json_of(&out)["data"];
+        let status = &data["sandbox"]["windows"];
+        assert_eq!(status["entry"], expected, "{status}");
+        assert_eq!(status["profile"], expected, "{status}");
+        let line = data["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["area"] == "shell")
+            .unwrap();
+        let says = line["says"].as_str().unwrap();
+        let word = if expected { "present" } else { "missing" };
+        assert!(
+            says.contains(&format!("profile {word}")) && says.contains(&format!("entry {word}")),
+            "{line}"
+        );
+    }
+}
+
 #[test]
 fn help_json_describes_every_command_with_flags_effects_and_refusals() {
     let out = call(&["help", "--json"]);
