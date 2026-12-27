@@ -75,11 +75,11 @@ function coerceTimeMs(value: number | string | Date): number | null {
   return Number.isFinite(time) ? time : null
 }
 
-/** When a habit was made, from its `created`: a day or a time, or null when that can't be read. */
-export function createdMs(created: string | null): number | null {
-  if (created === null) return null
+/** When a day or a time was, in ms, or null when it can't be read. */
+export function dayOrTimeMs(value: string | null): number | null {
+  if (value === null) return null
   // Date.parse reads a bare day as UTC, which is the day before in the Americas.
-  return coerceTimeMs(/^\d{4}-\d{2}-\d{2}$/.test(created) ? `${created}T00:00` : created)
+  return coerceTimeMs(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00` : value)
 }
 
 function cronRunsOn(cron: CronTimes, day: Date): boolean {
@@ -210,7 +210,7 @@ export function cadenceRetrySuffix(raw: unknown, lastRun: string | null, nowMs: 
   const intervalMs = parseCadenceToMs(raw)
   if (intervalMs === null) return ""
   if (lastRun === null) {
-    const missedFirstRuns = Math.floor((nowMs - (createdMs(created) ?? nowMs)) / intervalMs)
+    const missedFirstRuns = Math.floor((nowMs - (dayOrTimeMs(created) ?? nowMs)) / intervalMs)
     return missedFirstRuns >= 1 ? `:retry:${missedFirstRuns}` : ""
   }
   const lastRunMs = Date.parse(lastRun)
@@ -227,16 +227,18 @@ export function cadenceDueSinceMs(raw: unknown, lastRun: string | null, nowMs: n
   return lastRun === null ? 0 : Date.parse(lastRun)
 }
 
-/** Since when a lost run counts as this time's: the cron's last time, or one interval ago. */
-export function cadenceTriedSinceMs(raw: unknown, nowMs: number): number {
+/** When the occurrence whose id is current now began: the cron's last time, or the start of this interval since the last run, or since it was made. */
+export function cadenceOccurrenceStartMs(raw: unknown, lastRun: string | null, nowMs: number, created: string | null): number {
   const intervalMs = parseCadenceToMs(raw)
-  return intervalMs === null ? cadenceDueSinceMs(raw, null, nowMs) : nowMs - intervalMs
+  if (intervalMs === null) return cadenceDueSinceMs(raw, lastRun, nowMs)
+  const fromMs = dayOrTimeMs(lastRun ?? created)
+  return fromMs === null ? 0 : nowMs - ((nowMs - fromMs) % intervalMs)
 }
 
 /** A habit that has never run owes the times since it was made, and any earlier today. */
 function firstRunOwedSinceMs(created: string | null, nowMs: number): number {
   const today = new Date(nowMs).setHours(0, 0, 0, 0)
-  return Math.min(today, createdMs(created) ?? today)
+  return Math.min(today, dayOrTimeMs(created) ?? today)
 }
 
 /** Whether a habit is due, or null when its cadence can't be read. */

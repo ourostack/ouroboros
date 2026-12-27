@@ -216,13 +216,16 @@ describe("a habit run cut off by a stop or a crash", () => {
     await expect(daemon(endsWell).wake(at(8, 0, 7))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
   })
 
-  it("isn't tried a third time when launchd wakes a weekly habit whose two runs were cut off", async () => {
+  it.each([
+    ["launchd", ["overdue", "overdue"]],
+    ["the overdue check", ["launchd", "launchd"]],
+  ] as const)("isn't tried a third time when %s wakes a weekly habit whose two runs were cut off", async (_name, lost) => {
     habit("0 9 * * mon")
     writeHabitLastRun(agentRoot, "brief", new Date(at(9, 2, -1)).toISOString())
-    await expect(daemon(cutOff).wake(at(8, 45, 7))).rejects.toThrow("disconnected")
-    await expect(daemon(cutOff).wake(at(8, 50, 7))).rejects.toThrow("disconnected")
+    for (const [minute, trigger] of lost.entries()) await expect(daemon(cutOff).wake(at(8, 45 + minute, 7), trigger)).rejects.toThrow("disconnected")
     const third = daemon(endsWell)
-    await expect(third.wake(at(9, 0, 7), "launchd")).resolves.toMatchObject({ message: expect.stringContaining("already tried twice") })
+    await expect(third.wake(at(9, 0, 7), lost[0] === "launchd" ? "overdue" : "launchd")).resolves.toMatchObject({ message: expect.stringContaining("already tried twice") })
+    expect(third.dispatchToAgent).not.toHaveBeenCalled()
     await expect(third.wake(at(9, 0, 13), "launchd")).resolves.toMatchObject({ message: "woke private runtime for slugger" })
   })
 
@@ -234,9 +237,16 @@ describe("a habit run cut off by a stop or a crash", () => {
     await later.wake(at(9, 10, 6), trigger)
     await later.wake(at(8, 55, 7), trigger)
     expect(later.dispatchToAgent).not.toHaveBeenCalled()
-    await expect(later.wake(at(9, 6, 7), trigger)).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+    await expect(later.wake(at(9, 1, 7), trigger)).resolves.toMatchObject({ message: "woke private runtime for slugger" })
     await later.wake(at(9, 11, 7), trigger)
     expect(later.dispatchToAgent).toHaveBeenCalledTimes(1)
+  })
+
+  it("runs a new interval habit once an interval while its runs keep being cut off", async () => {
+    neverRun("1d", "2026-07-06", at(9, 0, 6))
+    const failing = daemon(cutOff)
+    for (const day of [6, 7, 8]) for (const minute of [0, 5, 10]) await failing.wake(at(9, minute, day)).catch(() => undefined)
+    expect(failing.dispatchToAgent).toHaveBeenCalledTimes(4)
   })
 
   it.each([["run this week", true], ["never run, made since Monday", false]])("doesn't run a weekly habit on a day launchd wakes it early: %s", async (_name, ran) => {
