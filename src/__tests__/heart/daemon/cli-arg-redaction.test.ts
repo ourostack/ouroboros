@@ -32,4 +32,18 @@ describe("redactCliArgs", () => {
     expect(redactCliArgs(["friction", "add", "--severity", "low", "my", "diagnosis"]))
       .toEqual(["friction", "add", "[redacted]", "[redacted]", "[redacted]", "[redacted]"])
   })
+
+  it("keeps hiding private text on a line that also mentions the vault", () => {
+    expect(redactCliArgs(["memory", "search", "vault", "status"])).toEqual(["memory", "search", "[redacted]", "[redacted]"])
+    expect(redactCliArgs(["friction", "add", "--item", "payroll", "vault"])).toEqual(["friction", "add", "[redacted]", "[redacted]", "[redacted]"])
+    expect(redactCliArgs(["vault", "config", "set", "--key", "k", "--value", "status"])).toEqual(["vault", "config", "set", "--key", "k", "--value", "[redacted]"])
+    expect(redactCliArgs(["msg", "--from", "vault", "--message", "status"])).toEqual(["msg", "--from", "[redacted]", "--message", "[redacted]"])
+  })
+
+  it("shows a vault line's own words and flags, and hides the rest", () => {
+    expect(redactCliArgs(["help", "vault"])).toEqual(["help", "vault"])
+    expect(redactCliArgs(["vault", "unlock", "--from-escrow"])).toEqual(["vault", "unlock", "--from-escrow"])
+    expect(redactCliArgs(["vault", "create", "--generate-unlock-secret", "--email=a@example.com", "stray"]))
+      .toEqual(["vault", "create", "--generate-unlock-secret", "--email=[redacted]", "[redacted]"])
+  })
 })

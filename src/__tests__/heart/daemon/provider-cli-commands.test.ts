@@ -5789,6 +5789,42 @@ describe("provider CLI command execution", () => {
       expect(redactCliArgs(inline).join(" ")).not.toContain("misplaced")
       expect(redactCliArgs([...args, "misplaced"]).join(" ")).not.toContain("misplaced")
       expect(() => parseOuroCommand([...args, "misplaced"])).toThrow("Usage:")
+      expect(redactCliArgs(interactive)).toEqual(interactive)
+    })
+
+    it("never repeats a value typed on the command line, wherever it lands", () => {
+      const values = ["misplaced", "-----BEGIN misplaced KEY-----", "--misplaced", "a=misplaced"]
+      const flags = ["--secret-stdin", "--secret-stdn", "--secert-stdin", "--secrets", "--stdin", "-secret-stdin", "--secret-stdin-", "\u2014secret-stdin"]
+      const lines = flags.flatMap((flag) => values.flatMap((value) => [
+        ...[[flag, value], [`${flag}=${value}`], [`${flag}:${value}`], [`${flag}${value}`], [flag, "--note", "hi", value]].flatMap((tail) => [
+          [...interactive, ...tail],
+          [...tail, ...interactive],
+          ["vault", ...tail, "item", "set"],
+          ["valt", ...interactive.slice(1), ...tail],
+          ["vault", "itme", ...interactive.slice(2), ...tail],
+          ["valt", ...destination.slice(1), ...tail],
+        ]),
+        [...destination, "--secret-field", `key=${value}`, flag],
+      ]))
+      for (const line of lines) {
+        const answers = [redactCliArgs(line).join(" ")]
+        const gate = gateCommandArgs(line)
+        // The entry point parses only what the gate passes.
+        if (gate.kind === "refuse") answers.push(gate.message)
+        else try {
+          const parsed = parseOuroCommand(line)
+          // A note is stored as typed; nothing else may carry the value further.
+          answers.push(JSON.stringify({ ...parsed, note: undefined }))
+        } catch (error) {
+          answers.push(String(error))
+        }
+        expect(answers.join("\n"), line.join(" ")).not.toContain("misplaced")
+      }
+      for (const typed of ["--secret-stdin:misplaced", "--secret-stdinmisplaced", "--secret-stdn=misplaced"]) {
+        expect(redactCliArgs(["clone", typed]).join(" ")).not.toContain("misplaced")
+        expect(gateCommandArgs(["clone", typed])).toMatchObject({ kind: "refuse", message: expect.not.stringContaining("misplaced") })
+      }
+      expect(gateCommandArgs(["clone", "--brnch=main"])).toMatchObject({ kind: "refuse", message: expect.stringContaining("--brnch=\u2026") })
     })
 
     it("rejects a terminal, blank, invalid, oversized or broken input without prompting or writing", async () => {
