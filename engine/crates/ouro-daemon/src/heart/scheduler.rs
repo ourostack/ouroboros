@@ -1012,7 +1012,14 @@ impl BackgroundScheduler {
                 }),
                 None => Vec::new(),
             };
-            if given_up.contains(&run_key) || copies.is_some_and(|c| c.ran(&run_key)) {
+            if given_up.contains(&run_key)
+                || copies.is_some_and(|c| c.ran(&run_key))
+                || crate::senses::peers::already_heard(
+                    self.daemon.bundle().root(),
+                    &claimed.task.id,
+                    self.daemon.clock().now_ms(),
+                )
+            {
                 let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
                 report.errors.extend(done.err().map(|e| e.to_string()));
                 continue;

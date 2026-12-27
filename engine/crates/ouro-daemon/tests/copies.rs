@@ -16,6 +16,7 @@ use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Place, health, report,
     report_at,
 };
+use ouro_daemon::senses::peers;
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
     TurnRequest, build_sense_host, ensure_sense_token,
@@ -581,6 +582,144 @@ impl Copy {
 
 fn total(copies: &[&Copy], what: &str) -> usize {
     copies.iter().map(|c| c.asked(what)).sum()
+}
+
+fn check_peer(copy: &Copy, areas: &[&str]) {
+    let dir = copy.daemon.bundle().root().join("state/senses/a2a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let peer = json!({"name":"A Friendly Alias", "did":"did:example:other", "url":"http://box"});
+    std::fs::write(dir.join("peers.json"), json!([peer]).to_string()).unwrap();
+    let card = json!({"name":"other", "metadata":{"ouro":{"machine":"box"}}});
+    let lines = areas
+        .iter()
+        .map(|area| json!({"area":area, "ok":false, "says":"down for 3 h", "problem":"offline"}));
+    peers::check(
+        &copy.daemon,
+        &|_| Ok(card.clone()),
+        &|_| false,
+        &|_| false,
+        &|_, _| Ok(lines.clone().collect()),
+    )
+    .unwrap();
+}
+
+/// A fleet doctor writes before posting the turn. The journal, not the file, says how it ended.
+fn fleet_warning(copy: &Copy, at: u64) -> String {
+    let key = format!("doctor:{at}");
+    let said = json!({"other mail: offline": {
+        "says":"other mail: down for 12 min", "at_ms":at, "probe":true, "peer_turn":key
+    }});
+    std::fs::write(
+        peers::doctor_said(copy.daemon.bundle().root()),
+        said.to_string(),
+    )
+    .unwrap();
+    let event = ouro_arc::InboundEvent {
+        transport: "mcp",
+        idempotency_key: &key,
+        payload: &json!({"session":"mcp:local:doctor"}),
+    };
+    copy.store.record_inbound(&event, at).unwrap();
+    copy.store.begin_turn(&key, 3, at).unwrap();
+    key
+}
+
+#[test]
+fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
+    for (finished, readable, wakes) in [(true, true, 0), (false, true, 1), (true, false, 1)] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        let key = fleet_warning(&a, T0);
+        if finished {
+            a.store.complete_turn(&key).unwrap();
+        } else {
+            a.store.recover_incomplete(3).unwrap();
+        }
+        a.copies.beat();
+        w.clock.advance(MINUTE);
+        b.copies.beat();
+        if !readable {
+            // Lose the note after reading it once. A cached success must not mask that.
+            std::fs::write(
+                w.root("studio").join("state/copies.key"),
+                format!("{}A=", "B".repeat(42)),
+            )
+            .unwrap();
+            w.clock.advance(SECOND);
+            b.copies.beat();
+        }
+        check_peer(&b, &["mail"]);
+        let tasks = b.store.list_scheduled_tasks().unwrap();
+        assert_eq!(
+            tasks.len(),
+            wakes,
+            "finished={finished}, readable={readable}"
+        );
+    }
+}
+
+#[test]
+fn peer_warning_queued_while_the_fleet_turn_runs_is_checked_again_before_it_starts() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let key = fleet_warning(&a, T0);
+    a.copies.beat();
+    w.clock.advance(MINUTE);
+    b.copies.beat();
+    check_peer(&b, &["mail"]);
+    assert_eq!(b.store.list_scheduled_tasks().unwrap().len(), 1);
+    a.store.complete_turn(&key).unwrap();
+    w.pass(4 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "down for 3 h"), 0);
+    assert!(!b.store.list_scheduled_tasks().unwrap()[0].enabled);
+}
+
+#[test]
+fn peer_warnings_share_one_reminder_per_line_and_a_green_read_ends_the_streak() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    w.pass(2 * MINUTE, &[&a, &b]);
+    let start = w.clock.now_ms();
+    check_peer(&a, &["mail"]);
+    w.pass(MINUTE, &[&a, &b]);
+    b.copies.beat();
+    check_peer(&b, &["mail"]);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+    assert!(
+        !b.store
+            .list_scheduled_tasks()
+            .unwrap()
+            .iter()
+            .any(|t| t.machine_id.as_deref() == Some("studio"))
+    );
+
+    w.clock.advance(30 * MINUTE);
+    a.copies.beat();
+    b.copies.beat();
+    check_peer(&b, &["mail", "sync"]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "sync: down"), 1);
+    assert_eq!(total(&[&a, &b], "mail: down"), 1);
+
+    w.clock.advance(start + 360 * MINUTE - w.clock.now_ms());
+    a.copies.beat();
+    b.copies.beat();
+    check_peer(&b, &["mail", "sync"]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    check_peer(&a, &["mail", "sync"]);
+    w.pass(MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "mail: still red"), 1);
+    assert_eq!(total(&[&a, &b], "sync: still red"), 0);
+    assert_eq!(total(&[&a, &b], "sync: down"), 1);
+
+    w.clock.advance(30 * MINUTE);
+    check_peer(&a, &[]);
+    w.clock.advance(30 * MINUTE);
+    b.copies.beat();
+    a.copies.beat();
+    check_peer(&a, &["mail"]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    assert_eq!(total(&[&a, &b], "mail: down"), 2);
 }
 
 #[test]

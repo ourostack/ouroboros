@@ -17,6 +17,7 @@
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
 use crate::doctor_report::{HABITS, Line, PEER_DARK};
 use crate::{ControlClient, Reached};
+use ouro_core::{OsRng, random_hex};
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -105,6 +106,10 @@ fn actionable(line: &Line) -> bool {
     !peers::needs_person(line.actor.as_deref()) && !line.owner.as_ref().is_some_and(Owner::open)
 }
 
+fn reminder_due(line: &Line, at: u64, now: u64) -> bool {
+    line.area != HABITS && actionable(line) && peers::say_again(at, now)
+}
+
 /// What is new since `told`: each red line not yet told (with its key), and each told key whose
 /// line is no longer red. A line that wasn't read this time has not cleared.
 pub(crate) fn news<'a>(
@@ -152,10 +157,7 @@ fn to_say<'a>(
     now: u64,
 ) -> Vec<(String, &'a Member, &'a Line)> {
     let (mut red, _) = news(results, &BTreeMap::new());
-    red.retain(|(k, _, l)| {
-        at.get(k)
-            .is_none_or(|&at| l.area != HABITS && actionable(l) && peers::say_again(at, now))
-    });
+    red.retain(|(k, _, l)| at.get(k).is_none_or(|&at| reminder_due(l, at, now)));
     red
 }
 
@@ -237,7 +239,7 @@ pub(crate) fn tell(
     home: &Path,
     run: Run,
     again: &dyn Fn(&[Member]) -> Read,
-    send: &dyn Fn(&str) -> Result<(), String>,
+    send: &dyn Fn(&str, &str) -> Result<(), String>,
 ) -> Value {
     let own = match target_of(target, members) {
         Ok(m) => m.local_root(Some(home)),
@@ -318,6 +320,18 @@ pub(crate) fn tell(
         let mut seen = was_red.iter().filter(|(was, _)| was == *m);
         seen.any(|(_, area)| *area == l.area || no_report(m, area))
     });
+    // Only a peer's doctor is common to the copies. A local fault can need the same
+    // repair on each machine, and a failed ssh check says something about this machine.
+    let peer = |m: &Member, l: &Line| m.ssh.is_some() && m.agent != target && l.area != "doctor";
+    let heard = peers::heard_warnings(&own, now_ms());
+    fresh.retain(|(_, m, l)| {
+        if !peer(m, l) {
+            return true;
+        }
+        let problem = peers::problem(&l.area, l.problem.as_deref(), &l.says);
+        let id = peers::warning_id(&m.agent, &problem);
+        heard.get(&id).is_none_or(|&at| reminder_due(l, at, now))
+    });
     let restarted = run
         .booted_ms
         .filter(|&at| last_run.is_some_and(|last| at > ms(last)));
@@ -329,16 +343,22 @@ pub(crate) fn tell(
         .iter()
         .map(|(_, m, l)| format!("{} {}", m.agent, l.area))
         .collect();
+    let turn = format!("doctor:{now}-{}", random_hex(&OsRng, 6));
     let record = |told: &BTreeMap<String, String>,
                   at: &BTreeMap<String, u64>,
                   probed: &BTreeMap<String, bool>| {
         let kept: BTreeMap<&String, Value> = told
             .iter()
             .map(|(k, says)| {
-                (
-                    k,
-                    json!({"says": says, "at_ms": at.get(k), "probe": probed.get(k)}),
-                )
+                let mut entry = json!({"says": says, "at_ms": at.get(k), "probe": probed.get(k)});
+                if let Some((_, m, l)) = fresh.iter().find(|(key, _, _)| key == k) {
+                    if peer(m, l) {
+                        entry["peer_turn"] = json!(turn);
+                    }
+                } else if let Some(previous) = kept.get(k).and_then(|v| v.get("peer_turn")) {
+                    entry["peer_turn"] = previous.clone();
+                }
+                (k, entry)
             })
             .collect();
         std::fs::create_dir_all(path.parent().unwrap_or(&own))
@@ -388,7 +408,7 @@ pub(crate) fn tell(
     // Written before the agent's turn, which can take minutes, so a run that starts meanwhile
     // doesn't say it too.
     let recorded = record(&next, &at, &probed);
-    if let Err(error) = send(&text) {
+    if let Err(error) = send(&text, &turn) {
         // As it was, and as old: when it was written says when the agent last heard.
         let _ = match (before, recorded_at) {
             (Some(before), Some(at)) => std::fs::write(&path, before)
@@ -419,6 +439,7 @@ pub(crate) fn send(
     members: &[Member],
     home: &Path,
     text: &str,
+    key: &str,
 ) -> Result<(), String> {
     let root = target_of(target, members)?.local_root(Some(home));
     let client = match Reached::look(&root, ControlClient::DEFAULT_READ_TIMEOUT) {
@@ -431,7 +452,6 @@ pub(crate) fn send(
     if waits.as_array().is_some_and(|w| !w.is_empty()) {
         return Err(format!("{target} waits for a working credential itself"));
     }
-    let key = format!("doctor:{}", now_ms());
     client
         .post_message(
             "mcp:local:doctor",
@@ -443,7 +463,7 @@ pub(crate) fn send(
             }),
         )
         .map(drop)
-        .or_else(|error| arrived(&root, &key).then_some(()).ok_or(error))
+        .or_else(|error| arrived(&root, key).then_some(()).ok_or(error))
 }
 
 /// Whether the agent holds the message sent as `key` though no reply came back: a daemon that
@@ -759,7 +779,7 @@ mod tests {
         let tell = |target: &str, ok: bool| {
             let mut found = vec![(member("slugger"), vec![line("imessage", ok, "no reply")])];
             let read = found.clone();
-            let send = |text: &str| send(target, &members, home.path(), text);
+            let send = |text: &str, key: &str| send(target, &members, home.path(), text, key);
             super::tell(
                 target,
                 &members,
@@ -805,7 +825,7 @@ mod tests {
                 let asked = |m: &Member| doubted.contains(m);
                 then.iter().filter(|(m, _)| asked(m)).cloned().collect()
             };
-            let send = |text: &str| {
+            let send = |text: &str, _: &str| {
                 self.sent.borrow_mut().push(text.to_string());
                 Ok(())
             };
@@ -825,6 +845,62 @@ mod tests {
                 &send,
             )
         }
+    }
+
+    #[test]
+    fn fleet_shares_only_peer_turns_and_keeps_this_machines_own_diagnosis() {
+        let runs = Runs {
+            home: tempfile::tempdir().unwrap(),
+            sent: Default::default(),
+            probe: Default::default(),
+        };
+        let red = vec![
+            (member("slugger"), vec![line("mail", false, "down")]),
+            (
+                Member {
+                    ssh: Some("box".into()),
+                    ..member("other")
+                },
+                vec![line("lanes", true, "ok"), line("mail", false, "down")],
+            ),
+        ];
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 2);
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+        let kept: Value =
+            serde_json::from_slice(&std::fs::read(said(runs.home.path())).unwrap()).unwrap();
+        assert!(
+            kept["other mail: down"]["peer_turn"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("doctor:"))
+        );
+        assert!(kept["slugger mail: down"]["peer_turn"].is_null());
+
+        let second = Runs {
+            home: tempfile::tempdir().unwrap(),
+            sent: Default::default(),
+            probe: Default::default(),
+        };
+        let root = member("slugger").local_root(Some(second.home.path()));
+        let events = root.join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let now = now_ms();
+        let heard = json!({"read_ms":now, "warnings":{
+            (peers::warning_id("other", "mail: down")):now,
+            (peers::warning_id("slugger", "mail: down")):now
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        assert_eq!(second.run(None, &red, &red)["new_red"], 1);
+        let sent = second.sent.borrow();
+        assert!(sent[0].contains("slugger mail: down"));
+        assert!(!sent[0].contains("other mail"));
+        drop(sent);
+        let stale = now - ouro_daemon::heart::copies::SILENT;
+        let old = json!({"read_ms":stale, "warnings":{
+            (peers::warning_id("other", "mail: down")):stale
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), old.to_string()).unwrap();
+        assert_eq!(second.run(None, &red, &red)["new_red"], 1);
+        assert!(second.sent.borrow()[1].contains("other mail: down"));
     }
 
     #[test]
@@ -939,7 +1015,7 @@ mod tests {
             runs.home.path(),
             Run::default(),
             &|_| open.clone(),
-            &|_| Err("offline".into()),
+            &|_, _| Err("offline".into()),
         );
         assert_eq!(failed["error"], "offline");
         assert!(!said(runs.home.path()).exists());
@@ -1099,7 +1175,7 @@ mod tests {
             runs.home.path(),
             Run::default(),
             &|_| both.clone(),
-            &|_| {
+            &|_, _| {
                 // A run that starts during the turn finds it told.
                 assert!(state().0.contains("voice"));
                 Err("the turn failed".into())
