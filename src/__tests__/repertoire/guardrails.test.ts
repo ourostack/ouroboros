@@ -1353,7 +1353,8 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["a quoted sed pattern", `env | grep -iE 'radarr|sonarr' | sed -E 's/(KEY|TOKEN|PASS[A-Z]*)=.*/\\1=***/I'`],
       ["brackets in a quoted here-document", `python3 - <<'E' > /tmp/out.txt\nd = {}\nd["x"]\nE\necho done`],
       ["brackets in a comment", `node run.js # it's d[0]\nnode b.js`],
-      ["a pattern for other files", `rm *.tmp notes/*.md`],
+      ["a pattern for other files", `rm -f *.tmp my-*.md notes/*.md`],
+      ["a list of lists", `node a.js '/items[]'`],
     ])("runs %s, which can't match the store (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1364,7 +1365,14 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["beside quoted text", `python3 -c 'x' && rm fri*`],
       ["partly quoted", `rm "fri"*`],
       ["with a class", `rm -r f[qrs]iends`],
-      ["with a class that starts with its own bracket", `rm -r f[]r]iends`],
+      ["with a class cut in two by a separator", `rm -rf ??????[s";"]`],
+      ["with a quoted bracket in its class", `rm -rf f[r"]"x]iends`],
+      ["beside a substitution", `rm -rf $(echo f)?iends`],
+      ["quoted for a loop", `for g in 'r*'; do rm -rf f$g; done`],
+      ["in an extended glob", `rm -rf @(f)?iends`],
+      ["by a link to the store", `rm -rf bud*/p.json`],
+      ["by a link to the home", `rm -rf hom*/friends/p.json`],
+      ["that git would match in every folder", `git clean -fdxq '*.json'`],
       ["with a question mark", `rm friend?/p.json`],
       ["in braces", `rm -rf {fri*,x}`],
       ["that leaves through ..", `rm n[o]tes/../fri*/p.json`],
@@ -1377,6 +1385,8 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
     ])("still refuses a pattern %s (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
+      fs.symlinkSync("friends", path.join(root, "buddies"))
+      fs.symlinkSync(".", path.join(root, "home"))
       vi.mocked(fs.existsSync).mockReturnValue(true)
       expect(guardInvocation("shell", { command }, peer(root))).toMatchObject({ allowed: false })
     })
