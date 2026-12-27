@@ -146,10 +146,11 @@ it("renders phone-clear approval prompts without internal names or JSON", () => 
   expect(formatTelegramApprovalPrompt("house_restart", { container: "calibre-web" }, "Restart <container>?")).toBe("Restart calibre-web?")
   for (const container of [undefined, 7, "", "x".repeat(129), "calibre-web\nand everything else"]) {
     expect(formatTelegramApprovalPrompt("house_restart", { container }, "Restart <container>?"))
-      .toBe(`Approve house_restart with exact arguments ${JSON.stringify({ container })}?`)
+      .toBe(`Allow house_restart?\n\ncontainer: ${String(container).replaceAll("\n", "\n  ")}`)
   }
   expect(formatTelegramApprovalPrompt("move", { from: "<to>", to: "b" }, "Move <from> to <to>?")).toBe("Move <to> to b?")
-  expect(formatTelegramApprovalPrompt("other_tool", { value: 1 })).toContain('Approve other_tool with exact arguments {"value":1}?')
+  expect(formatTelegramApprovalPrompt("other_tool", { value: 1 })).toContain("Allow other_tool?\n\nvalue: 1")
+  expect(formatTelegramApprovalPrompt("other_tool", {})).toBe("Allow other_tool?")
 })
 
 const baseRecord = {

@@ -77,14 +77,6 @@ function isPrivateRuntimeWorkMessage(message: unknown): boolean {
     || type === "ouro.privateRuntimeDispatchCancel"
 }
 
-function safeDispatchError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error)
-  if (message.startsWith("[agent-runnable]")) return "[agent-runnable] Private-runtime work failed; inspect the agent's redacted runtime diagnostics and run the indicated repair."
-  if (message.startsWith("[human-required]")) return "[human-required] Private-runtime work needs human repair; inspect the agent's redacted runtime diagnostics."
-  if (message.startsWith("[human-choice]")) return "[human-choice] Private-runtime work needs an explicit human decision; inspect the agent's redacted runtime diagnostics."
-  return "private-runtime worker failed; inspect the worker's redacted runtime diagnostics"
-}
-
 function forwardOrBufferRuntimeMessage(message: unknown): void {
   if (isRuntimeCredentialBootstrapMessage(message)) {
     ipcState.bufferedRuntimeCredentialMessages.push(message)
@@ -188,55 +180,12 @@ import("./runtime-credentials")
       attachProcessListeners: false,
       bufferedMessages: [],
     })
-    const { productEventSource } = await import("./product/active")
-    const readinessPendingDispatchIds = new Set<string>()
-    const cancelledReadinessDispatchIds = new Set<string>()
-    const handleWorkerMessage = async (message: unknown): Promise<void> => {
-      /* v8 ignore next -- sole caller is gated by isPrivateRuntimeWorkMessage, which rejects falsy payloads @preserve */
-      const envelope = message && typeof message === "object" ? message as {
-        type?: unknown
-        dispatchId?: unknown
-        externalEvent?: { source?: unknown }
-      } : null
-      if (envelope?.type === "ouro.privateRuntimeDispatchCancel" && typeof envelope.dispatchId === "string") {
-        if (readinessPendingDispatchIds.has(envelope.dispatchId)) cancelledReadinessDispatchIds.add(envelope.dispatchId)
-        else worker.cancelMessage(envelope.dispatchId)
-        return
-      }
-      const dispatchId = typeof envelope?.dispatchId === "string" ? envelope.dispatchId : null
-      try {
-        if (typeof envelope?.externalEvent?.source === "string") {
-          if (dispatchId) readinessPendingDispatchIds.add(dispatchId)
-          await productEventSource(agentName, envelope.externalEvent.source)?.ready(agentName)
-          if (dispatchId) readinessPendingDispatchIds.delete(dispatchId)
-          if (dispatchId && cancelledReadinessDispatchIds.delete(dispatchId)) return
-        }
-        await worker.handleMessage(message)
-        if (dispatchId) process.send?.({ type: "ouro.privateRuntimeDispatchResult", dispatchId, ok: true })
-      } catch (error) {
-        if (dispatchId) {
-          process.send?.({
-            type: "ouro.privateRuntimeDispatchResult",
-            dispatchId,
-            ok: false,
-            error: safeDispatchError(error),
-          })
-          return
-        }
-        emitNervesEvent({
-          level: "error",
-          component: "senses",
-          event: "senses.private_runtime_dispatch_error",
-          message: "private-runtime work message failed",
-          meta: { agentName, error: error instanceof Error ? error.message : String(error) },
-        })
-      } finally {
-        if (dispatchId) {
-          readinessPendingDispatchIds.delete(dispatchId)
-          cancelledReadinessDispatchIds.delete(dispatchId)
-        }
-      }
-    }
+    const { createPrivateRuntimeMessageHandler } = await import("./private-runtime-host")
+    const handleWorkerMessage = createPrivateRuntimeMessageHandler({
+      agentName,
+      worker,
+      reply: (result) => { process.send?.(result) },
+    })
     ipcState.workerMessageHandler = (message: unknown) => {
       void handleWorkerMessage(message)
     }

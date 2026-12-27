@@ -2,6 +2,7 @@
 import { execSync } from "child_process"
 import * as fs from "fs"
 import * as path from "path"
+import { startPrivateRuntimeInProcess } from "../private-runtime-host"
 import { DaemonProcessManager, type RuntimeCredentialBootstrap } from "./process-manager"
 import { readServiceRecord, resolveDaemonWorkerLimits } from "./linux-service"
 import { OuroDaemon, type DaemonHealthResult, type DaemonResponse } from "./daemon"
@@ -25,7 +26,7 @@ import { DaemonSenseManager } from "./sense-manager"
 import { listBundleSyncRows, listHomeBundleAgents, readPrivateRuntimeConfig } from "./agent-discovery"
 import { checkAgentHomes } from "./agent-home"
 import { getRepoRoot, getAgentBundlesRoot, loadAgentConfig } from "../identity"
-import { loadImageProduct, productAgentAmong, productHabit } from "../product/active"
+import { loadImageProduct, productHabit, schedulerAgentAmong } from "../product/active"
 import { appSessionsRecord } from "./app-sessions-record"
 import { detectRuntimeMode } from "./runtime-mode"
 import { HabitScheduler } from "../habits/habit-scheduler"
@@ -133,7 +134,7 @@ const daemonMachineId = daemonMachine.machineId
 const managedAgents = listHomeBundleAgents({ machineId: daemonMachineId })
 // The agent whose name the container's one crontab carries: the product's, under whichever name its bundle has, or the first
 // one here. A container with no agent yet still needs a file to watch.
-const schedulerAgent = productAgentAmong(managedAgents) ?? managedAgents[0] ?? "ouro"
+const schedulerAgent = schedulerAgentAmong(managedAgents) ?? "ouro"
 // Its saved external events follow that name too: a folder left under the other name (by the rename or a rollback) moves over.
 // It must: records left under the other name can't be settled, so a failed move or merge stops the start.
 try {
@@ -305,6 +306,8 @@ const processManager = new DaemonProcessManager({
     entry: "heart/agent-entry.js",
     channel: "private-runtime",
     autoStart: config.autoStart,
+    // A daemon told to unload idle workers is on a machine too small to hold a second runtime beside it.
+    ...(workerLimits.workerIdleMs !== undefined ? { startInProcess: () => startPrivateRuntimeInProcess(agent) } : {}),
     getRuntimeCredentialBootstrap: () => privateRuntimeCredentialBootstrapFor(agent),
     /* v8 ignore next 4 -- wiring: the refreshes keep the cached config when the vault can't be read; both are unit-tested @preserve */
     refreshRuntimeCredentials: async () => {

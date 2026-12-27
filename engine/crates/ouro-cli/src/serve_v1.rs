@@ -5,6 +5,7 @@
 //! down. `--friend` binds the conversation to a friend record, as v1's did.
 
 use ouro_core::exec::effective_trust;
+use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{OsRng, Trust, random_hex};
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, TrustSource, read_descriptor};
 use ouro_mcp::{LinkError, ReadReply, TurnResult, V1Driver};
@@ -13,8 +14,8 @@ use ouro_mind::desk::{DeskKind, DeskRecord};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 /// How long a turn may run before the reply counts as lost (v1's limit).
@@ -180,6 +181,16 @@ struct Cursor {
     last: String,
 }
 
+/// A reply handed to MCP must not also be collected from the history. If the
+/// snapshot was unavailable, finish that handoff before the next conversation call.
+#[derive(Default)]
+enum Handoff {
+    #[default]
+    Saved,
+    Unsaved(Cursor),
+    AwaitingHistory,
+}
+
 fn message_digest(m: &(String, String)) -> String {
     let mut h = Sha256::new();
     h.update(m.0.as_bytes());
@@ -238,6 +249,7 @@ pub struct V1Link {
     reconnect: Vec<Duration>,
     key_nonce: String,
     key_seq: AtomicU64,
+    handoff: Mutex<Handoff>,
 }
 
 impl V1Link {
@@ -275,6 +287,7 @@ impl V1Link {
             reconnect: RECONNECT_DELAYS.to_vec(),
             key_nonce: random_hex(&OsRng, 8),
             key_seq: AtomicU64::new(0),
+            handoff: Mutex::default(),
         }
     }
 
@@ -375,8 +388,7 @@ impl V1Link {
         })
     }
 
-    fn mark_seen(&self, all: &[(String, String)]) -> Result<(), String> {
-        let cursor = cursor_of(all);
+    fn mark_seen(&self, cursor: &Cursor) -> Result<(), String> {
         let path = self.cursor_path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -386,6 +398,32 @@ impl V1Link {
             json!({"session": self.session, "seen": cursor.seen, "last": cursor.last}).to_string();
         std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn hand_off(&self, position: &mut Handoff) {
+        let (fallback, error) = match self.messages() {
+            Ok(all) => {
+                let cursor = cursor_of(&all);
+                match self.mark_seen(&cursor) {
+                    Ok(()) => {
+                        *position = Handoff::Saved;
+                        return;
+                    }
+                    Err(e) => (Handoff::Unsaved(cursor), e),
+                }
+            }
+            Err(e) => (Handoff::AwaitingHistory, e),
+        };
+        *position = fallback;
+        self.daemon.telemetry_sink().emit(
+            TelemetryEvent::new(
+                "mcp",
+                "cursor_unsaved",
+                Level::Warn,
+                self.daemon.clock().now_ms(),
+            )
+            .attr("error", self.daemon.redactor().redact(&error)),
+        );
     }
 
     /// This conversation's messages as `(role, text)`, redacted, read from the bundle.
@@ -482,7 +520,24 @@ impl V1Link {
 }
 
 impl V1Driver for V1Link {
+    fn http_session(&self) -> Box<dyn V1Driver> {
+        // Never use the bearer-like Mcp-Session-Id as a visible conversation name.
+        Box::new(Self::new(
+            Arc::clone(&self.daemon),
+            self.friend.clone(),
+            &random_hex(&OsRng, 8),
+            self.lane,
+            matches!(self.trust_source, TrustSource::Caller).then_some(self.trust),
+        ))
+    }
+
     fn converse(&self, message: &str) -> Result<TurnResult, LinkError> {
+        {
+            let mut position = self.handoff.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(*position, Handoff::AwaitingHistory) {
+                self.hand_off(&mut position);
+            }
+        }
         let seq = self.key_seq.fetch_add(1, Ordering::Relaxed);
         let mut body = json!({
             "message": message,
@@ -504,10 +559,9 @@ impl V1Driver for V1Link {
         let status = v["status"].as_str().unwrap_or("completed").to_string();
         settled(&status, v["text"].as_str().unwrap_or_default())?;
         if status != "in_progress" {
-            // The reply comes back here, so check_response does not return it again.
-            if let Ok(all) = self.messages() {
-                let _ = self.mark_seen(&all);
-            }
+            // Hand off this reply to MCP. Its connection retains it if the caller
+            // cancels or the write fails; don't also replay it from the history.
+            self.hand_off(&mut self.handoff.lock().unwrap_or_else(PoisonError::into_inner));
         }
         let mut text = v["text"].as_str().unwrap_or_default().to_string();
         if status == "refused"
@@ -525,10 +579,16 @@ impl V1Driver for V1Link {
     }
 
     fn pending(&self) -> Result<Vec<String>, String> {
+        let mut position = self.handoff.lock().unwrap_or_else(PoisonError::into_inner);
         let all = self.messages()?;
-        let start = pending_start(&all, self.cursor().as_ref());
+        let start = match &*position {
+            Handoff::Saved => pending_start(&all, self.cursor().as_ref()),
+            Handoff::Unsaved(cursor) => pending_start(&all, Some(cursor)),
+            Handoff::AwaitingHistory => all.len(),
+        };
         let mut fresh = fresh_replies(&all, start);
-        self.mark_seen(&all)?;
+        self.mark_seen(&cursor_of(&all))?;
+        *position = Handoff::Saved;
         if ouro_arc::bundle_db_path(&self.root).is_file() {
             let count = self.refusal_receipts(None)?;
             fresh.extend(std::iter::repeat_n(
@@ -645,7 +705,15 @@ impl V1Driver for V1Link {
     fn catchup(&self) -> Result<ReadReply, String> {
         let sessions =
             crate::memory_cli::saved_sessions(&self.daemon).map_err(|e| e.to_string())?;
-        let recent: Vec<Value> = sessions.into_iter().take(RECENT_SESSIONS).collect();
+        let recent: Vec<Value> = sessions
+            .into_iter()
+            .filter(|s| {
+                s["id"]
+                    .as_str()
+                    .is_none_or(|id| !id.starts_with("mcp:") || id == self.session)
+            })
+            .take(RECENT_SESSIONS)
+            .collect();
         let mut lines = Vec::new();
         if recent.is_empty() {
             lines.push("No recent sessions".to_string());
@@ -884,6 +952,194 @@ mod tests {
             Err(LinkError::Failed(d)) => assert!(d.contains("gave up after 3 attempts"), "{d}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_client_timeout_surfaces_the_late_reply_on_its_next_unrelated_call() {
+        use ouro_core::{ModelEvent, StopReason};
+        use ouro_daemon::{ControlConfig, ControlServer};
+        use ouro_mcp::{
+            Client, DefaultHandler, HttpTransport, HttpTransportOptions, McpError, Transport,
+        };
+        use ouro_mind::testing::ScriptedModel;
+        use std::sync::mpsc;
+
+        // The client sends cancellation asynchronously. Observe the completed POSTs so
+        // the test never races either the cancellation or the late turn's completion.
+        struct Observed(HttpTransport, mpsc::Sender<String>);
+        impl Transport for Observed {
+            fn send(&self, msg: &Value) -> ouro_mcp::error::Result<()> {
+                self.0.send(msg)?;
+                if msg["method"] == "notifications/cancelled"
+                    || msg["params"]["name"] == "send_message"
+                {
+                    self.1
+                        .send(msg["method"].as_str().unwrap().to_owned())
+                        .unwrap();
+                }
+                Ok(())
+            }
+            fn take_inbound(&self) -> Option<mpsc::Receiver<Value>> {
+                self.0.take_inbound()
+            }
+            fn set_protocol_version(&self, version: &str) {
+                self.0.set_protocol_version(version);
+            }
+            fn close(&self) {
+                self.0.close();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let (started, running) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let model = Arc::new(ScriptedModel::new(Box::new(move |_, step| {
+            let answer = if step == 0 {
+                started.send(()).unwrap();
+                wait.lock().unwrap().recv_timeout(READ_TIMEOUT).unwrap();
+                "The blue room is free."
+            } else {
+                "The green room is booked."
+            };
+            Ok(vec![
+                ModelEvent::TextDelta(answer.into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        })));
+        let control = ControlServer::start(
+            daemon.clone(),
+            model.clone(),
+            None,
+            ControlConfig::default(),
+        )
+        .unwrap();
+        let lane = LaneName::Outward;
+        let driver = crate::serve::make_live_mcp_driver(
+            daemon.clone(),
+            read_descriptor(&root).unwrap(),
+            control.client(),
+            lane,
+            Trust::Own,
+        );
+        let link = V1Link::new(daemon, None, "test", lane, None);
+        let http =
+            crate::serve::serve_mcp_http("127.0.0.1:0", driver, link, "keeper", None).unwrap();
+        let transport = || {
+            HttpTransport::new(
+                &http.url(),
+                HttpTransportOptions {
+                    listen: false,
+                    read_timeout: READ_TIMEOUT,
+                    ..Default::default()
+                },
+            )
+        };
+        let connect = |t: Box<dyn Transport>| {
+            Client::connect(t, Arc::new(DefaultHandler), Default::default()).unwrap()
+        };
+        let (tx, rx) = mpsc::channel();
+        let a = connect(Box::new(Observed(transport(), tx)));
+        let b = connect(Box::new(transport()));
+        let call = |client: &Client, name: &str| {
+            let result = client.call_tool(name, json!({})).unwrap();
+            assert!(!result.is_error);
+            result
+        };
+        let messages = |client: &Client| {
+            call(client, "check_response").structured_content.unwrap()["messages"].clone()
+        };
+        let err = a
+            .call_tool_keyed(
+                "send_message",
+                json!({"message":"Is the blue room free?"}),
+                None,
+                None,
+                Some(Duration::from_millis(500)),
+            )
+            .unwrap_err();
+        assert!(matches!(err, McpError::Timeout { .. }), "{err}");
+        running.recv_timeout(READ_TIMEOUT).unwrap();
+        assert_eq!(
+            rx.recv_timeout(READ_TIMEOUT).unwrap(),
+            "notifications/cancelled"
+        );
+        eprintln!("A send_message: {err}");
+        release.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(READ_TIMEOUT).unwrap(), "tools/call");
+
+        let clean = call(&b, "get_task");
+        eprintln!("B get_task: {clean:?}");
+        assert_eq!(clean.content.len(), 1);
+        let other = messages(&b);
+        eprintln!("B check_response: {other}");
+        assert_eq!(other, json!([]));
+        let recent = call(&b, "catchup");
+        eprintln!("B catchup: {}", recent.text());
+        assert!(!recent.text().contains("blue room"));
+        assert_eq!(
+            recent.structured_content.unwrap()["recentSessions"],
+            json!([])
+        );
+        let next = call(&a, "get_task");
+        eprintln!("A get_task: {next:?}");
+        assert_eq!(next.structured_content, clean.structured_content);
+        assert_eq!(next.content[0], clean.content[0]);
+        assert!(next.text().contains("check_response") && !next.text().contains("blue room"));
+        assert_eq!(call(&a, "get_task").content, clean.content);
+        let late = call(&a, "check_response");
+        eprintln!("A check_response: {late:?}");
+        assert_eq!(late.text(), "The blue room is free.");
+        assert_eq!(
+            late.structured_content.unwrap()["messages"],
+            json!(["The blue room is free."])
+        );
+        let again = messages(&a);
+        eprintln!("A check_response: {again}");
+        assert_eq!(again, json!([]));
+        let normal = a
+            .call_tool(
+                "send_message",
+                json!({"message":"What about the green room?"}),
+            )
+            .unwrap();
+        eprintln!("A send_message: {normal:?}");
+        assert_eq!(normal.text(), "The green room is booked.");
+        assert_eq!(call(&a, "get_task").content, clean.content);
+        assert_eq!(messages(&a), json!([]));
+        assert_eq!(model.call_count(), 2);
+        let session = |client: &Client| {
+            call(client, "status").structured_content.unwrap()["mcp"]["session"].clone()
+        };
+        assert_ne!(session(&a), session(&b));
+    }
+
+    #[test]
+    fn a_cursor_write_failure_does_not_replay_the_handed_off_turn() {
+        use ouro_daemon::{SyntheticModel, TurnRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let mut link = V1Link::new(daemon.clone(), None, "cursor", LaneName::Outward, None);
+        let run = |message| {
+            daemon
+                .run_turn(
+                    &TurnRequest::new("mcp:local:cursor", message),
+                    &SyntheticModel,
+                )
+                .unwrap()
+                .text
+        };
+        let handed_off = run("first");
+        link.root = root.join("agent.json"); // Not a directory: the cursor can't be written.
+        link.hand_off(&mut link.handoff.lock().unwrap());
+        link.root = root;
+        let later = run("second");
+        assert_ne!(handed_off, later);
+        assert_eq!(link.pending().unwrap(), [later]);
+        assert!(link.pending().unwrap().is_empty());
     }
 
     #[test]

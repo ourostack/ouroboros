@@ -74,3 +74,13 @@ export async function withTurnExecutionLease<T>(work: () => Promise<T>, signal?:
     }
   })
 }
+
+/**
+ * Run `work` outside the queue: the turns it starts neither wait for the process's other turns nor hold them up. It must
+ * carry its own agent name (`runAsAgent`), because the queue keeps one agent's turn from running under another's.
+ * The queue also keeps turns from sharing the file-read history (`fileStateCache`), which `pipeline.ts` clears whenever
+ * the session changes. Turns that overlap clear each other's, so an edit can miss its "changed since last read" warning.
+ */
+export function runBesideTurnQueue<T>(work: () => Promise<T>): Promise<T> {
+  return leaseContext.run(true, work)
+}

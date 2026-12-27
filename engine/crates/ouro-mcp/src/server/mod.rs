@@ -68,6 +68,26 @@ pub struct Connection {
     ready: AtomicBool,
     version: Mutex<String>,
     inflight: Mutex<HashMap<String, CancelToken>>,
+    conversation: v1::Session,
+}
+
+/// The backend finishes before the server checks cancellation and writes the response.
+/// Only suppression or a failed write establishes that the response didn't get out.
+#[derive(Default)]
+struct Delivery(Mutex<Option<Completion>>);
+
+type Completion = Box<dyn FnOnce(bool) + Send>;
+
+impl Delivery {
+    fn on_finish(&self, finish: impl FnOnce(bool) + Send + 'static) {
+        *lock(&self.0) = Some(Box::new(finish));
+    }
+
+    fn finish(&self, written: bool) {
+        if let Some(finish) = lock(&self.0).take() {
+            finish(written);
+        }
+    }
 }
 
 impl Connection {
@@ -90,8 +110,11 @@ impl Connection {
             .clone()
     }
 
-    fn end(&self, id: &Value) {
-        lock(&self.inflight).remove(&id.to_string());
+    /// Keep the request cancellable until the transport has its writer.
+    fn begin_write(&self, reply: &Value) -> bool {
+        lock(&self.inflight)
+            .remove(&reply["id"].to_string())
+            .is_none_or(|token| !token.is_cancelled())
     }
 
     fn cancel(&self, id: &Value) {
@@ -151,6 +174,19 @@ impl McpServer {
 
     /// Handles one inbound message; `Some` is the response to send back.
     pub fn handle(&self, conn: &Connection, message: Value) -> Option<Value> {
+        let delivery = Delivery::default();
+        let reply = self.handle_tracked(conn, message, &delivery)?;
+        let ready = conn.begin_write(&reply);
+        delivery.finish(ready);
+        ready.then_some(reply)
+    }
+
+    fn handle_tracked(
+        &self,
+        conn: &Connection,
+        message: Value,
+        delivery: &Delivery,
+    ) -> Option<Value> {
         match classify(message) {
             Err(_) => Some(response_err(
                 Value::Null,
@@ -162,12 +198,12 @@ impl McpServer {
             }
             Ok(Incoming::Response { .. }) => None,
             Ok(Incoming::Request { id, method, params }) => {
-                let token = conn.begin(&id);
-                let outcome = self.dispatch(conn, &method, &params, &token);
-                conn.end(&id);
-                if token.is_cancelled() {
-                    return None;
-                }
+                let ctx = CallContext {
+                    cancel: conn.begin(&id),
+                    session: &conn.conversation,
+                    delivery,
+                };
+                let outcome = self.dispatch(conn, &method, &params, &ctx);
                 Some(match outcome {
                     Ok(v) => response_ok(id, v),
                     Err(e) => response_err(id, &e),
@@ -193,7 +229,7 @@ impl McpServer {
         conn: &Connection,
         method: &str,
         params: &Value,
-        cancel: &CancelToken,
+        ctx: &CallContext,
     ) -> Result<Value, RpcError> {
         if method == "initialize" {
             return Ok(self.initialize(conn, params));
@@ -208,7 +244,7 @@ impl McpServer {
             "tools/list" => Ok(json!({
                 "tools": self.backend.tools().iter().map(ToolSpec::to_json).collect::<Vec<_>>()
             })),
-            "tools/call" => self.call_tool(params, cancel),
+            "tools/call" => self.call_tool(params, ctx),
             "resources/list" => {
                 let mut items: Vec<Value> = self
                     .backend
@@ -265,7 +301,7 @@ impl McpServer {
         result
     }
 
-    fn call_tool(&self, params: &Value, cancel: &CancelToken) -> Result<Value, RpcError> {
+    fn call_tool(&self, params: &Value, ctx: &CallContext) -> Result<Value, RpcError> {
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -286,10 +322,7 @@ impl McpServer {
                 ));
             }
         };
-        let ctx = CallContext {
-            cancel: cancel.clone(),
-        };
-        Ok(self.backend.call_tool(name, args, &ctx).to_json())
+        Ok(self.backend.call_tool(name, args, ctx).to_json())
     }
 
     fn read_resource(&self, params: &Value) -> Result<Value, RpcError> {

@@ -763,6 +763,10 @@ fn turn_sense(req: &TurnRequest) -> &str {
 fn account_idle_notes(cancel: &CancelToken, before: &[Message]) {
     for item in before.iter().rev() {
         if item.proactive_outbound {
+            // The opening drain may have appended a send also queued as live guidance.
+            if let Some(id) = item.id.as_deref() {
+                cancel.read_note(id);
+            }
             continue;
         }
         let Some(id) = item.id.as_deref().filter(|id| id.starts_with("note:")) else {
@@ -1902,7 +1906,8 @@ struct TrimmingExecutor<'a> {
     guard: TurnGuard,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
-    viewer: (Trust, Option<&'a ReplyTo>),
+    /// The sends come from the stored history: a request's messages don't hold their ids.
+    viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
     state: Mutex<TrimState>,
 }
 
@@ -1928,7 +1933,7 @@ impl<'a> TrimmingExecutor<'a> {
         sink: &'a dyn TelemetrySink,
         clock: &'a dyn Clock,
         guard: TurnGuard,
-        viewer: (Trust, Option<&'a ReplyTo>),
+        viewer: (Trust, Option<&'a ReplyTo>, outbound_record::TakenSends),
     ) -> Self {
         Self {
             inner,
@@ -2046,11 +2051,12 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // The loop's history with the sender's look-alike tags defused and what an earlier step
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
-        let (trust, room) = self.viewer;
-        let heard = match recent_exchange::heard_by(trust, room, &guarded, self.guard.start) {
-            Cow::Owned(heard) => Some(heard),
-            Cow::Borrowed(_) => None,
-        };
+        let (trust, room, sends) = &self.viewer;
+        let heard =
+            match recent_exchange::heard_by(*trust, *room, &guarded, self.guard.start, sends) {
+                Cow::Owned(heard) => Some(heard),
+                Cow::Borrowed(_) => None,
+            };
         state.partial = heard.is_some();
         let differs = heard.is_some() || matches!(guarded, Cow::Owned(_));
         // A refused item is looked up in the stored history, which holds it whole.
@@ -6536,7 +6542,11 @@ impl Daemon {
                 start: turn_start,
                 evidence_first: true,
             },
-            (req.trust, answers.as_ref()),
+            (
+                req.trust,
+                answers.as_ref(),
+                outbound_record::TakenSends::of(&history),
+            ),
         );
         let deps = self.deps(
             &looped,
@@ -7088,7 +7098,11 @@ impl Daemon {
                 start: turn_start,
                 evidence_first: false,
             },
-            (req.trust, answers.as_ref()),
+            (
+                req.trust,
+                answers.as_ref(),
+                outbound_record::TakenSends::of(&history),
+            ),
         );
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);

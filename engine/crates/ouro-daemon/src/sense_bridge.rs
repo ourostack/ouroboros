@@ -578,6 +578,7 @@ impl TurnRunner for DaemonTurnRunner {
             fingerprint: Some(note.fingerprint.clone()),
             evidence: Some(note.evidence.clone()),
             suggested_fix: None,
+            board: None,
         };
         let root = self.daemon.bundle().root();
         let now = self.daemon.clock.now_ms();

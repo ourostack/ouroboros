@@ -1032,10 +1032,10 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       read: () => readHostSelfUpdateConfig(getOuroCliHome()),
       write: (config) => writeHostSelfUpdateConfig(getOuroCliHome(), config),
     },
-    runSelfUpdate: async () => {
+    runSelfUpdate: async (installedVersion) => {
       const { runSelfUpdate } = await import("../versioning/self-update")
       const { createDefaultSelfUpdateDeps } = await import("../versioning/self-update-defaults")
-      return runSelfUpdate(createDefaultSelfUpdateDeps({ socketPath }))
+      return runSelfUpdate(createDefaultSelfUpdateDeps({ socketPath }), installedVersion)
     },
     ensureUpdaterAgent: () => ensureDefaultUpdaterAgent(),
     readMacUpdates: () => defaultMacUpdates(),

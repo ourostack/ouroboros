@@ -30,6 +30,9 @@ export interface DaemonManagedAgent {
   /** Rereads the agent's vault config into the daemon's cache. A restart calls it, so the new worker gets what
    *  `ouro vault config set` or `ouro connect` wrote since the daemon last read the vault. */
   refreshRuntimeCredentials?: () => Promise<void>
+  /** Runs the worker inside this process instead of spawning `entry`, or returns null to have it spawned after all.
+   *  Inside, it uses this process's credentials and is never unloaded when idle: stopping it would free nothing. */
+  startInProcess?: () => ChildProcess | null
 }
 
 export interface DaemonAgentSnapshot {
@@ -124,6 +127,8 @@ interface AgentRuntimeState {
   config: DaemonManagedAgent
   snapshot: DaemonAgentSnapshot
   process: ChildProcess | null
+  /** The worker runs in this process, not in one of its own. */
+  inProcess: boolean
   startInFlight: boolean
   startAttemptedAtMs: number | null
   startAttemptId: number
@@ -337,6 +342,7 @@ export class DaemonProcessManager {
         displacedReason: null,
         idleTimer: null,
         idleUnloading: false,
+        inProcess: false,
         idleUnloadPromise: null,
         snapshot: {
           name: agent.name,
@@ -486,12 +492,19 @@ export class DaemonProcessManager {
           ? [`--max-old-space-size=${this.workerMaxOldSpaceMb}`]
           : []
         const args = [...nodeArgs, entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
-        bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
-        child = this.spawnFn("node", args, {
-          cwd: runCwd,
-          env: childEnv,
-          stdio: ["ignore", "ignore", "ignore", "ipc"],
-        })
+        const inside = state.config.startInProcess?.() ?? null
+        state.inProcess = inside !== null
+        if (inside) {
+          bootstrap = null
+          child = inside
+        } else {
+          bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
+          child = this.spawnFn("node", args, {
+            cwd: runCwd,
+            env: childEnv,
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+          })
+        }
       } catch (error) {
         state.snapshot.status = "crashed"
         state.snapshot.errorReason = `agent process could not be spawned: ${error instanceof Error ? error.message : String(error)}`
@@ -605,6 +618,7 @@ export class DaemonProcessManager {
         meta: {
           agent,
           pid: child.pid ?? null,
+          ...(state.inProcess ? { inProcess: true } : {}),
           cwd: runCwd,
           ...(this.workerMaxOldSpaceMb !== null ? { maxOldSpaceMb: this.workerMaxOldSpaceMb } : {}),
         },
@@ -1219,6 +1233,7 @@ export class DaemonProcessManager {
 
   private canIdleUnload(state: AgentRuntimeState): boolean {
     return this.workerIdleMs !== null
+      && !state.inProcess
       && !this.shutdownRequested
       && !state.stopRequested
       && state.process !== null

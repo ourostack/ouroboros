@@ -28,6 +28,7 @@ mod launchd_check;
 mod mcp_cli;
 mod memory;
 mod memory_cli;
+mod minder;
 mod models_cli;
 mod ouro_update;
 mod peer_board_cli;
@@ -333,6 +334,27 @@ const COMMANDS: &[Command] = &[
         ],
         refusals: &["bundle_unreadable", "restart_failed"],
         example: "ouro-v2 restart --agent me --json",
+    },
+    Command {
+        name: "mind",
+        aliases: &[],
+        summary: "Look at the daemon from outside it, as the job `up` writes does every minute: one that runs and doesn't answer, or whose timers stopped, three looks running is stopped and started again, and a build that freezes twice in ten minutes is first put back. A daemon that isn't running is left alone",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::number(
+                "wait",
+                1,
+                120,
+                "Seconds the daemon has to answer each look, 1 to 120 (default: 30)",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "restart_failed", "unsupported_target"],
+        example: "ouro-v2 mind --agent me --json",
     },
     Command {
         name: "connect-messages",
@@ -1933,7 +1955,7 @@ impl Reached {
 
 /// Whether the daemon `desc` names is still there. One that is only slow doesn't refuse a
 /// connection; where one is refused, its process id may be another program's by now.
-fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
+pub(crate) fn still_runs(desc: &ouro_daemon::DaemonDescriptor) -> bool {
     ouro_core::turn::is_os_pid_alive(desc.pid) && !nobody_listens(&desc.addr)
 }
 
@@ -1993,7 +2015,7 @@ fn wait_for_daemon(
 }
 
 /// Whether `addr` refuses a connection. A daemon that is only slow doesn't.
-fn nobody_listens(addr: &str) -> bool {
+pub(crate) fn nobody_listens(addr: &str) -> bool {
     let Ok(addr) = addr.parse() else {
         return true;
     };
@@ -2312,6 +2334,19 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             outcome: Box::new(out),
         };
     }
+    let uses_synthetic = has(p, "synthetic")
+        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
+    // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    let minded = || {
+        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
+        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
+        let wanted = kept && !uses_synthetic && !has(p, "foreground");
+        if wanted {
+            minder::for_up(&root, &agent)
+        } else {
+            String::new()
+        }
+    };
     // Never a second daemon beside one that is only slow.
     let running = if previous_daemon_exited(&root) {
         None
@@ -2334,10 +2369,11 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     if let Some((desc, _)) = running {
+        let minder = minded();
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
-                "Daemon for `{agent}` is already running at http://{}.",
+                "Daemon for `{agent}` is already running at http://{}.{minder}",
                 desc.addr
             ),
         );
@@ -2370,13 +2406,15 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             ),
         ];
         return ExecResult::Outcome {
-            text: format!("daemon {agent} already running at http://{}", desc.addr),
+            text: format!(
+                "daemon {agent} already running at http://{}{}",
+                desc.addr,
+                after(minder.trim_end_matches('.'))
+            ),
             outcome: Box::new(out),
         };
     }
 
-    let uses_synthetic = has(p, "synthetic")
-        || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     if has(p, "foreground") {
         let starting = match Startup::begin(&root) {
             Ok(starting) => starting,
@@ -2670,6 +2708,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
+            let how = format!("{how}{}", minded());
             let mut out = OutcomeBuilder::done(
                 "up",
                 format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
@@ -3587,12 +3626,19 @@ fn suggested_install(p: &Parsed, current: &str, latest: &str) -> String {
 
 /// Restarts each agent here that would start from the build in `dir` but still runs another one,
 /// once per agent for its daemon and senses together, and says so in `out` and `text`.
-fn restart_onto(dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
+/// `but` is an agent the caller restarts itself.
+fn restart_onto(dir: &Path, but: Option<&Path>, out: &mut OutcomeBuilder, text: &mut String) {
     let home = env_agent_home().or_else(|| user_home_dir().map(|h| h.join("AgentBundles")));
-    restart_in(home, dir, out, text);
+    restart_in(home, dir, but, out, text);
 }
 
-fn restart_in(home: Option<PathBuf>, dir: &Path, out: &mut OutcomeBuilder, text: &mut String) {
+fn restart_in(
+    home: Option<PathBuf>,
+    dir: &Path,
+    but: Option<&Path>,
+    out: &mut OutcomeBuilder,
+    text: &mut String,
+) {
     let engine = dir.join(format!("{TOOL_NAME}{}", std::env::consts::EXE_SUFFIX));
     let build = ouro_daemon::installation::Record::read(&engine).map(|r| r.commit);
     let Some(commit) = build.filter(|c| !c.is_empty()) else {
@@ -3600,7 +3646,12 @@ fn restart_in(home: Option<PathBuf>, dir: &Path, out: &mut OutcomeBuilder, text:
     };
     let bundles = home.and_then(|h| std::fs::read_dir(h).ok());
     let mut receipts = Vec::new();
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let but = but.and_then(real);
     for root in bundles.into_iter().flatten().flatten().map(|e| e.path()) {
+        if but.is_some() && real(&root) == but {
+            continue;
+        }
         let answer = match Reached::look(&root, ControlClient::DEFAULT_READ_TIMEOUT) {
             Reached::Gone => continue,
             Reached::Silent(desc, why) => Err((desc.agent, why)),
@@ -3706,7 +3757,7 @@ fn install_main(p: &Parsed) -> Result<ExecResult, Usage> {
                 checked: true, holds: Some(true),
                 how: "verified each staged binary's SHA-256 and build record, rechecked the inputs, confirmed origin/main contains the commit, then installed the set".into(),
             };
-            restart_onto(Path::new(dir), &mut out, &mut text);
+            restart_onto(Path::new(dir), None, &mut out, &mut text);
             (out, text)
         }
         Err(problem) => {
@@ -4354,7 +4405,7 @@ fn execute(
                 out.data = Some(rep.to_json());
                 let dir = opts.install_dir.clone();
                 if let Some(dir) = dir.or_else(|| updater::default_install_dir().ok()) {
-                    restart_onto(&dir, &mut out, &mut text);
+                    restart_onto(&dir, None, &mut out, &mut text);
                 }
                 ExecResult::Outcome {
                     outcome: Box::new(out),
@@ -4398,7 +4449,7 @@ fn execute(
                     ),
                     "confirm the installed binary version",
                 )];
-                restart_onto(&ins.install_dir, &mut out, &mut text);
+                restart_onto(&ins.install_dir, None, &mut out, &mut text);
                 ExecResult::Outcome {
                     outcome: Box::new(out),
                     text,
@@ -4498,6 +4549,10 @@ fn execute(
         }
         Err(Err(usage)) => return Err(usage),
     };
+    // Before the bundle is opened: a frozen daemon may hold its database.
+    if p.command == "mind" {
+        return Ok(minder::command(&bundle_dir, flag(p, "wait")));
+    }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
         Err(e) => {
@@ -6348,6 +6403,7 @@ mod tests {
         restart_in(
             Some(dir.path().join("agents")),
             dir.path(),
+            None,
             &mut out,
             &mut text,
         );

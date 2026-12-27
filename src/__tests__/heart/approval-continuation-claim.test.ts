@@ -1,11 +1,12 @@
 import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
-import { spawn } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { openApprovalStore, type ApprovalStore } from "../../heart/approval-store"
+import { waitForApprovalWorker } from "../test-helpers/approval-worker"
 
 const APPROVAL_ID = "11111111-1111-4111-8111-111111111111"
 const roots: string[] = []
@@ -67,6 +68,7 @@ function makeSucceeded(store: ApprovalStore): void {
 
 function continuationWorkerScript(): string {
   return String.raw`
+process.send("loading modules")
 const ts = require("typescript")
 require.extensions[".ts"] = (module, filename) => {
   const source = require("fs").readFileSync(filename, "utf8")
@@ -77,17 +79,20 @@ require.extensions[".ts"] = (module, filename) => {
 }
 const fs = require("fs")
 const storeModule = require(process.argv[1])
+process.send("loading core")
 const core = require(process.argv[2])
 const databasePath = process.argv[3]
 const fixturePath = process.argv[4]
 const effectsPath = process.argv[5]
 const ownerId = process.argv[6]
+process.send("opening store")
 const store = storeModule.openApprovalStore({ databasePath })
 const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8"))
 let continuationClaim
-process.stdout.write("READY\n")
-process.stdin.once("data", async () => {
+process.send("READY")
+process.once("message", async () => {
   try {
+    process.send("claim race")
     await core.resumeApprovalContinuation({
       record: store.read(fixture.approvalId),
       checkpoint: fixture.checkpoint,
@@ -118,6 +123,7 @@ process.stdin.once("data", async () => {
       deliver: (text) => fs.appendFileSync(effectsPath, "deliver:" + text + "\n"),
     })
     process.stdout.write("DONE\n")
+    process.send("closing store")
   } catch (error) {
     process.stderr.write(String(error.stack || error))
     process.exitCode = 1
@@ -128,22 +134,38 @@ process.stdin.once("data", async () => {
 `
 }
 
-function waitFor(child: ReturnType<typeof spawn>, needle: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let output = ""
-    child.stdout!.on("data", (chunk) => {
-      output += String(chunk)
-      if (output.includes(needle)) resolve(output)
-    })
-    child.stderr!.on("data", (chunk) => reject(new Error(String(chunk))))
-    child.once("exit", (code) => {
-      if (!output.includes(needle)) reject(new Error(`child exited ${code}: ${output}`))
-    })
-  })
-}
-
-function cleanExit(child: ReturnType<typeof spawn>): Promise<void> {
-  return new Promise((resolve, reject) => child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`child exited ${code}`))))
+function createClaimRace(signal: AbortSignal) {
+  const cleanup = new AbortController()
+  const lifetime = AbortSignal.any([signal, cleanup.signal])
+  const workers: { child: ChildProcess, ready: Promise<void>, finished: Promise<void> }[] = []
+  let released = false
+  return {
+    start(owner: string, script: string, ...args: string[]) {
+      const child = spawn(process.execPath, ["-e", script, ...args, owner], { stdio: ["ignore", "pipe", "pipe", "ipc"] })
+      const ready = Promise.withResolvers<void>()
+      child.on("message", step => { if (step === "READY") ready.resolve() })
+      child.stderr?.once("data", chunk => cleanup.abort(new Error(`${owner}: ${chunk}`)))
+      const finished = waitForApprovalWorker(child, owner, lifetime).then(line => {
+        if (!released || line !== "DONE") throw new Error(`${owner} exited without completing the claim race: ${line}`)
+      })
+      workers.push({ child, ready: ready.promise, finished })
+      return child
+    },
+    async waitForReady() {
+      // A claimant can die after READY while its peer is still loading.
+      await Promise.race([Promise.all(workers.map(worker => worker.ready)), ...workers.map(worker => worker.finished)])
+    },
+    async run() {
+      released = true
+      for (const worker of workers) worker.child.send("GO")
+      await Promise.all(workers.map(worker => worker.finished))
+    },
+    async close() {
+      // Phase timings are appended to the error; the default DOMException is read-only.
+      cleanup.abort(new Error("Stopping remaining claimants"))
+      await Promise.allSettled(workers.map(worker => worker.finished))
+    },
+  }
 }
 
 afterEach(() => {
@@ -305,54 +327,90 @@ describe("durable continuation claim", () => {
     fixture.second.close()
   })
 
-  it("lets one of two real process claimants produce exactly one pair, provider run, persist, and delivery", async () => {
+  it.each(["loading modules", "claim race"])("identifies and reaps a claimant stuck in %s", async (phase) => {
+    const controller = new AbortController()
+    const timeout = new Error("Timed out")
+    const race = createClaimRace(controller.signal)
+    const child = race.start("stuck", `
+      process.on("message", () => process.send("claim race"))
+      process.send("loading modules")
+      if (process.argv[1] === "claim race") process.send("READY")
+    `, phase)
+    child.on("message", step => { if (step === phase) controller.abort(timeout) })
+    await expect(race.waitForReady().then(race.run)).rejects.toBe(timeout)
+    expect(timeout.message).toContain(`latest observed phase ${phase}`)
+    expect(child.signalCode).toBe("SIGKILL")
+  })
+
+  it("fails setup if a ready claimant exits while its peer is still loading", async ({ signal }) => {
+    const race = createClaimRace(signal)
+    const peer = race.start("loading", `process.on("message", () => {})`)
+    try {
+      race.start("early exit", `process.send("READY"); process.exitCode = 1`)
+      await expect(race.waitForReady()).rejects.toThrow(/worker exited 1/)
+    } finally {
+      await race.close()
+    }
+    expect(peer.signalCode).toBe("SIGKILL")
+  })
+})
+
+describe("durable continuation claim across processes", () => {
+  let effectsPath: string
+  let race: ReturnType<typeof createClaimRace>
+  const checkpoint = {
+    approvalId: APPROVAL_ID,
+    checkpointDigest: "e".repeat(64),
+    baseSessionRevision: "d".repeat(64),
+    suspendedSessionRevision: "f".repeat(64),
+    argumentDigest: "1".repeat(64),
+    schemaDigest: "a".repeat(64),
+    toolDigest: "b".repeat(64),
+    policyDigest: "c".repeat(64),
+    preCallDigest: "2".repeat(64),
+    preCallMessages: [{ role: "user", content: "restart calibre-web" }],
+    frozenAssistantMessage: {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "call_restart", type: "function", function: { name: "shell", arguments: "{\"command\":\"docker restart calibre-web\"}" } }],
+    },
+  }
+
+  // #3890, Copilot, Dec 2026: loading both TypeScript graphs took 13s under
+  // contention. Estimate 30s for setup alone; keep the original 15s for the race.
+  beforeEach(async ({ signal }) => {
+    race = createClaimRace(signal)
     const fixture = makeStorePair()
     makeSucceeded(fixture.first)
     fixture.first.close()
     fixture.second.close()
     const root = path.dirname(fixture.databasePath)
     const fixturePath = path.join(root, "continuation.json")
-    const effectsPath = path.join(root, "effects.ndjson")
-    const checkpoint = {
-      approvalId: APPROVAL_ID,
-      checkpointDigest: "e".repeat(64),
-      baseSessionRevision: "d".repeat(64),
-      suspendedSessionRevision: "f".repeat(64),
-      argumentDigest: "1".repeat(64),
-      schemaDigest: "a".repeat(64),
-      toolDigest: "b".repeat(64),
-      policyDigest: "c".repeat(64),
-      preCallDigest: "2".repeat(64),
-      preCallMessages: [{ role: "user", content: "restart calibre-web" }],
-      frozenAssistantMessage: {
-        role: "assistant",
-        content: null,
-        tool_calls: [{ id: "call_restart", type: "function", function: { name: "shell", arguments: "{\"command\":\"docker restart calibre-web\"}" } }],
-      },
-    }
+    effectsPath = path.join(root, "effects.ndjson")
     fs.writeFileSync(fixturePath, JSON.stringify({ approvalId: APPROVAL_ID, revision: "f".repeat(64), checkpoint }))
     const storePath = path.resolve(__dirname, "../../heart/approval-store.ts")
     const corePath = path.resolve(__dirname, "../../heart/core.ts")
-    const workers = ["continuation-a", "continuation-b"].map((owner) => spawn(process.execPath, [
-      "-e", continuationWorkerScript(), storePath, corePath, fixture.databasePath, fixturePath, effectsPath, owner,
-    ], { stdio: ["pipe", "pipe", "pipe"] }))
-    await Promise.all(workers.map((worker) => waitFor(worker, "READY")))
-    const done = workers.map((worker) => waitFor(worker, "DONE"))
-    const exits = workers.map(cleanExit)
-    for (const worker of workers) worker.stdin!.write("GO\n")
-    await Promise.all(done)
-    for (const worker of workers) worker.stdin!.end()
-    await Promise.all(exits)
+    for (const owner of ["continuation-a", "continuation-b"]) {
+      race.start(owner, continuationWorkerScript(), storePath, corePath, fixture.databasePath, fixturePath, effectsPath)
+    }
+    await race.waitForReady()
+  }, 30_000)
 
+  afterEach(() => race.close())
+
+  it("lets one of two real process claimants produce exactly one pair, provider run, persist, and delivery", async () => {
+    await race.run()
     const effects = fs.readFileSync(effectsPath, "utf8").trim().split("\n")
     expect(effects.filter((line) => line === "provider")).toHaveLength(1)
     expect(effects.filter((line) => line.startsWith("persist:"))).toHaveLength(2)
     expect(effects.filter((line) => line === "deliver:calibre-web is back up")).toHaveLength(1)
     const persistedLine = effects.filter((line) => line.startsWith("persist:")).at(-1)!
     const persisted = JSON.parse(persistedLine.slice("persist:".length))
-    expect(persisted.slice(1, 3)).toEqual([
+    expect(persisted).toEqual([
+      ...checkpoint.preCallMessages,
       checkpoint.frozenAssistantMessage,
       { role: "tool", tool_call_id: "call_restart", content: "restarted" },
+      { role: "assistant", content: "calibre-web is back up" },
     ])
   }, 15_000)
 })

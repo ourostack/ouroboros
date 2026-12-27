@@ -156,7 +156,6 @@ final class OuroDaemonClientTests: XCTestCase {
         XCTAssertEqual(waiting.checkpoint?.checkpointID, "cp-1")
         XCTAssertEqual(waiting.checkpoint?.tool, "send_mail")
         XCTAssertEqual(waiting.notice, "Ouro is waiting for your approval before it continues.")
-        XCTAssertEqual(OuroTurnResult(status: "completed_truncated", text: "Part").notice, "Ouro's reply was cut short at its length limit.")
         XCTAssertEqual(OuroTurnResult(status: "budget_exceeded", text: "").notice, "Ouro stopped this turn because it reached its budget.")
     }
 

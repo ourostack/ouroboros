@@ -249,9 +249,11 @@ impl ChangeKind {
     }
 }
 
-pub struct CallContext {
+pub struct CallContext<'a> {
     /// Set when the client cancels the request; long-running tools should poll it.
     pub cancel: CancelToken,
+    pub(super) session: &'a super::v1::Session,
+    pub(super) delivery: &'a super::Delivery,
 }
 
 #[cfg(test)]

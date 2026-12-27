@@ -1,0 +1,1 @@
+`report_friction` now tells you whether anyone has accepted a problem. In a top-level Family-only session it also offers the work on that machine's private now board, without posting the report text. A worker can check the offer and accept it there. Repeat reports keep the same offer and worker until the problem closes. A report without a trusted board is still recorded locally.

@@ -164,7 +164,7 @@ pub(crate) fn info(install_dir: &Path, now_ms: u64) -> (Value, Value) {
 /// `ouro-v2 rollback`.
 pub(crate) fn command() -> ExecResult {
     let (out, text) = match updater::default_install_dir() {
-        Ok(dir) => go_back(&dir, SystemClock.now_ms()),
+        Ok(dir) => go_back(&dir, SystemClock.now_ms(), None),
         Err(why) => refused("rollback_failed", why),
     };
     crate::backup_cli::reply(out, text)
@@ -189,7 +189,25 @@ fn undo(dir: &Path, replaced: Option<&Record>) -> String {
     }
 }
 
-fn go_back(dir: &Path, now_ms: u64) -> (OutcomeBuilder, String) {
+/// Whether going back from the build in `dir` reaches an older release, or why not. After one
+/// `rollback` the kept build is the newer one, and one with no release can't be compared.
+pub(crate) fn kept_is_older(dir: &Path) -> Result<(), String> {
+    let installed = Record::read(&dir.join(main_binary()));
+    let (Some(installed), Some(earlier)) = (installed, kept(dir)) else {
+        return Err(format!("no earlier build is kept in {}", dir.display()));
+    };
+    match (&earlier.tag, &installed.tag) {
+        (Some(old), Some(new)) if updater::is_newer(old, new) => Ok(()),
+        _ => Err(format!(
+            "{}, the build kept beside {}, isn't known to be older",
+            name(&earlier),
+            name(&installed)
+        )),
+    }
+}
+
+/// `but` is an agent the caller restarts itself.
+pub(crate) fn go_back(dir: &Path, now_ms: u64, but: Option<&Path>) -> (OutcomeBuilder, String) {
     let installed = Record::read(&dir.join(main_binary()));
     let Some(earlier) = kept(dir) else {
         let why = format!("no earlier build is kept in {}", dir.display());
@@ -241,7 +259,7 @@ fn go_back(dir: &Path, now_ms: u64) -> (OutcomeBuilder, String) {
         "install_dir": dir,
         "hold": info(dir, now_ms).1,
     }));
-    crate::restart_onto(dir, &mut out, &mut text);
+    crate::restart_onto(dir, but, &mut out, &mut text);
     (out, text)
 }
 
@@ -264,22 +282,31 @@ fn capitalized(text: &str) -> String {
     first.into_iter().chain(chars).collect()
 }
 
+/// Installs with real build records, for tests here and in [`crate::minder`].
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod fixture {
     use super::*;
 
-    const NOW: u64 = 1_700_000_000_000;
-
-    fn build(tag: &str) -> Vec<u8> {
+    pub(crate) fn commit(tag: &str) -> String {
         let sha: String = tag.bytes().map(|b| format!("{b:02x}")).collect();
-        let sha = format!("{sha:0<40}");
+        format!("{sha:0<40}")
+    }
+
+    /// Only the minder's tests ask, and they need Unix.
+    #[cfg(unix)]
+    pub(crate) fn tag(dir: &Path) -> String {
+        Record::read(&dir.join(main_binary())).unwrap().tag.unwrap()
+    }
+
+    pub(crate) fn build(tag: &str) -> Vec<u8> {
+        let sha = commit(tag);
         let record = format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e");
         [record.as_bytes(), WAITS].concat()
     }
 
     /// Installs a build as an update does: the engine and one sense.
-    fn install(dir: &Path, tag: &str) {
+    pub(crate) fn install(dir: &Path, tag: &str) {
         let staging = tempfile::tempdir_in(dir).unwrap();
         let sense = format!("sense-mail{}", std::env::consts::EXE_SUFFIX);
         let staged = [(main_binary(), build(tag)), (sense, tag.into())].map(|(name, bytes)| {
@@ -289,6 +316,15 @@ mod tests {
         });
         updater::install_binaries_atomically(dir, &staged, true).unwrap();
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::fixture::{build, install};
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
 
     fn installed(dir: &Path) -> (String, String) {
         let sense = format!("sense-mail{}", std::env::consts::EXE_SUFFIX);
@@ -305,7 +341,7 @@ mod tests {
         install(dir, "v2-alpha.47");
         install(dir, "v2-alpha.48");
 
-        let (out, text) = go_back(dir, NOW);
+        let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
         assert_eq!(out.postcondition.holds, Some(true));
         assert!(
@@ -325,7 +361,7 @@ mod tests {
         assert_eq!(info(dir, NOW).1["from"], "v2-alpha.48");
 
         // Back to the newer one: nothing is held.
-        let (out, text) = go_back(dir, NOW);
+        let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
         assert_eq!(installed(dir), ("v2-alpha.48".into(), "v2-alpha.48".into()));
         assert_eq!(hold(dir, NOW), None);
@@ -338,7 +374,7 @@ mod tests {
         let dir = dir.path();
         install(dir, "v2-alpha.47");
         install(dir, "v2-alpha.48");
-        go_back(dir, NOW);
+        go_back(dir, NOW, None);
         // The same build again changes nothing, and what is kept stays.
         install(dir, "v2-alpha.47");
         assert!(hold(dir, NOW).is_some());
@@ -354,7 +390,7 @@ mod tests {
         let dir = dir.path();
         install(dir, "v2-alpha.47");
         let refused = |says: &str| {
-            let (out, text) = go_back(dir, NOW);
+            let (out, text) = go_back(dir, NOW, None);
             let error = out.error.unwrap();
             assert_eq!(error.code, "no_previous_build");
             assert!(text.contains(says), "{text}");
@@ -381,7 +417,7 @@ mod tests {
         let old = build("v2-alpha.47");
         std::fs::write(dir.join(main_binary()), &old[..old.len() - WAITS.len()]).unwrap();
         install(dir, "v2-alpha.48");
-        let (out, text) = go_back(dir, NOW);
+        let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
         assert_eq!(hold(dir, NOW), None);
         // That build has no `rollback` either.
@@ -403,7 +439,7 @@ mod tests {
         install(dir, "v2-alpha.47");
         install(dir, "");
         assert_eq!(kept(dir).unwrap().tag.as_deref(), Some("v2-alpha.47"));
-        let (out, text) = go_back(dir, NOW);
+        let (out, text) = go_back(dir, NOW, None);
         assert!(out.error.is_none(), "{text}");
         assert!(hold(dir, NOW).is_some(), "{text}");
     }
