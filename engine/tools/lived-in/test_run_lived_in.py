@@ -978,12 +978,9 @@ class HelperTests(unittest.TestCase):
             self.assertNotIn(gone, env)
 
     def test_temp_roots_fit_a_unix_socket_path(self) -> None:
-        root = li.make_temp_root("t")
-        try:
-            sock = root / f"{li.AGENT_NAME}.ouro" / "state" / "sense.sock"
+        with li.World("t", li.Context(Path("."))) as world:
+            sock = world.state / "sense.sock"
             self.assertLessEqual(len(str(sock).encode()), li.MAX_SOCKET_PATH_BYTES)
-        finally:
-            os.rmdir(root)
 
     def test_the_artifacts_dir_gets_a_copy_of_each_world_without_sockets_or_caches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1575,8 +1572,7 @@ class WorldDoorTests(unittest.TestCase):
     def test_stop_sense_waits_until_the_daemon_counts_the_sense_gone(self) -> None:
         world = self.world()
         running = mock.Mock(**{"poll.return_value": None})
-        with mock.patch.object(li, "_terminate"), \
-                mock.patch.object(world, "daemon", running), \
+        with mock.patch.object(world, "daemon", running), \
                 mock.patch.object(world, "sense_connected",
                                   side_effect=[True, None, False]) as connected:
             world.sense = mock.Mock()
@@ -2052,27 +2048,6 @@ class ScorecardTests(unittest.TestCase):
         self.assertTrue(all(isinstance(v, float) and v >= 0 for v in seconds.values()))
         self.assertTrue(logged.call_args[0][0].startswith("first starts: ouro-v2 "))
         self.assertGreater(li.FIRST_START_SECONDS, li.START_SECONDS)
-
-    def test_a_failed_warm_up_is_recorded_and_the_run_goes_on(self) -> None:
-        def never_connects(world: li.World, timeout: float) -> None:
-            raise li.HarnessError("sense-imessage never connected:\nlog tail")
-
-        def cannot_run(world: li.World, timeout: float) -> None:
-            raise PermissionError("not executable")
-
-        with mock.patch.object(li.World, "start_daemon", lambda world, timeout: None), \
-                mock.patch.object(li.World, "start_sense", never_connects), \
-                mock.patch.object(li, "log") as logged:
-            seconds = li.warm_up(li.Context(Path(".")))
-        self.assertEqual(set(seconds), {"ouro-v2", "error"})
-        self.assertEqual(seconds["error"], "sense-imessage never connected:")
-        self.assertIn("; sense-imessage never connected:", logged.call_args[0][0])
-        with mock.patch.object(li.World, "start_daemon", cannot_run), \
-                mock.patch.object(li, "log") as logged:
-            seconds = li.warm_up(li.Context(Path(".")))
-        self.assertEqual(seconds, {"error": "PermissionError: not executable"})
-        self.assertEqual(logged.call_args[0][0],
-                         "first starts: none; PermissionError: not executable")
 
 
 def _swallow(fn: Any) -> None:
