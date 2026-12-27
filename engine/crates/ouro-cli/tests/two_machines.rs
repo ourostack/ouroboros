@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 struct Machine {
     home: PathBuf,
+    root: PathBuf,
     daemon: Option<Child>,
 }
 
@@ -42,8 +43,21 @@ fn git(dir: &Path, args: &[&str]) {
 impl Machine {
     /// A home folder with a machine id and the agent's bundle, its habit belonging to `habits_on`.
     fn new(world: &Path, name: &str, habits_on: &str) -> Self {
+        Self::with_key(world, name, habits_on, true)
+    }
+
+    fn with_key(world: &Path, name: &str, habits_on: &str, has_key: bool) -> Self {
         let home = world.join(name);
-        let machine = Self { home, daemon: None };
+        let root = if has_key {
+            home.join("twin.ouro")
+        } else {
+            home.join("AgentBundles/twin.ouro")
+        };
+        let machine = Self {
+            home,
+            root,
+            daemon: None,
+        };
         let root = machine.root();
         let write = |path: PathBuf, text: String| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -55,8 +69,18 @@ impl Machine {
                 .to_string(),
         );
         let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
-        let agent = json!({"name": "twin", "outward": lane, "inner": lane, "desk": false,
+        let mut agent = json!({"name": "twin", "outward": lane, "inner": lane, "desk": false,
             "sync": {"enabled": true}});
+        if has_key {
+            write(
+                root.join("state/copies.key"),
+                format!("{}=\n", "A".repeat(43)),
+            );
+        } else {
+            // No unlock in this home. Without a configured vault the daemon makes a key.
+            agent["vault"] =
+                json!({"serverUrl":"http://127.0.0.1:0","email":"fixture@example.invalid"});
+        }
         write(root.join("agent.json"), agent.to_string());
         write(root.join(".gitignore"), "state/\n".into());
         write(root.join("psyche/SOUL.md"), "Helpful.".into());
@@ -65,10 +89,6 @@ impl Machine {
             format!(
                 "---\ntitle: Heartbeat\ncadence: 7m\nmachine: {habits_on}\n---\nKeep the work moving.\n"
             ),
-        );
-        write(
-            root.join("state/copies.key"),
-            format!("{}=\n", "A".repeat(43)),
         );
         git(&root, &["init", "-q", "-b", "main"]);
         git(
@@ -84,7 +104,7 @@ impl Machine {
     }
 
     fn root(&self) -> PathBuf {
-        self.home.join("twin.ouro")
+        self.root.clone()
     }
 
     fn start(&mut self) {
@@ -99,6 +119,9 @@ impl Machine {
             .arg("--bundle")
             .arg(self.root())
             .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("OURO_VAULT_UNLOCK_STORE", "sealed-file")
+            .env_remove("OURO_AGENT_HOME")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -139,6 +162,211 @@ impl Machine {
     }
 }
 
+fn private_remote(world: &Path) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    let remote = world.join("remote.git");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&remote)
+        .unwrap();
+    git(world, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    remote
+}
+
+fn bare(remote: &Path, args: &[&str], input: Option<&Value>) -> String {
+    use std::io::Write;
+    let mut git = Command::new("git")
+        .arg("--git-dir")
+        .arg(remote)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(value) = input {
+        git.stdin
+            .take()
+            .unwrap()
+            .write_all(value.to_string().as_bytes())
+            .unwrap();
+    }
+    let out = git.wait_with_output().unwrap();
+    assert!(out.status.success(), "{args:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn a_different_home_sees_a_keyless_start_before_a_blocked_merge_and_its_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = private_remote(dir.path());
+    let a = Machine::new(dir.path(), "watcher", "watcher");
+    let mut b = Machine::with_key(dir.path(), "spare", "spare", false);
+    let root = b.root();
+    std::fs::write(root.join(".git/MERGE_HEAD"), "").unwrap();
+    let doctor = || run(&a.home, &a.root(), &["doctor"])["data"].clone();
+    b.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
+    let first = doctor();
+    let start = &first["copy_starts"][0];
+    assert_eq!(start["machine"], "machine_spare", "{first}");
+    assert_eq!(start["name"], "spare.local");
+    assert!(start["build"].as_str().unwrap().starts_with("ouro-v2 "));
+    assert!(start["started_ms"].is_u64() && start["last_seen_ms"].is_u64());
+    assert_eq!(start["stopped"], false);
+    assert_eq!(first["copies"], json!([]));
+    assert!(
+        first["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["area"] == "copies" && l["ok"] == false)
+    );
+    let local = wait_for(
+        "stuck merge and missing key",
+        Duration::from_secs(15),
+        || {
+            let data = run(&b.home, &root, &["doctor"])["data"].clone();
+            (data["sync"]["failed_since_ms"].is_u64()
+                && data["local_copies"][0]["note_problem"].is_string())
+            .then_some(data)
+        },
+    );
+    assert!(
+        local["sync"]["problem"]
+            .as_str()
+            .unwrap()
+            .contains("MERGE_HEAD")
+    );
+    assert!(
+        local["local_copies"][0]["note_problem"]
+            .as_str()
+            .unwrap()
+            .contains("no key")
+    );
+    assert!(start["started_ms"].as_u64() <= local["sync"]["failed_since_ms"].as_u64());
+    assert!(!root.join("state/copies.key").exists());
+    let observed = doctor()["copy_starts"][0].clone();
+    let oid = observed["observation"].as_str().unwrap();
+    let raw = bare(&remote, &["cat-file", "blob", oid], None);
+    let record: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(record.as_object().unwrap().len(), 6);
+    assert_eq!(record["machine"], "machine_spare");
+    for key in [
+        "machine",
+        "name",
+        "build",
+        "started_ms",
+        "last_seen_ms",
+        "stopped",
+    ] {
+        assert_eq!(record[key], observed[key]);
+    }
+    assert_eq!(
+        run(&a.home, &a.root(), &["down", "--confirm-gone", oid])["ok"],
+        false
+    );
+    assert_eq!(run(&b.home, &root, &["down"])["ok"], true);
+    assert!(b.daemon.take().unwrap().wait().unwrap().success());
+    let stopped = doctor();
+    assert_eq!(stopped["copy_starts"][0]["stopped"], true, "{stopped}");
+    assert!(
+        !stopped["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["area"] == "copy start")
+    );
+    b.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
+    let returned = doctor();
+    let starts = returned["copy_starts"].as_array().unwrap();
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["stopped"], false);
+    assert!(starts[0]["started_ms"].as_u64() > start["started_ms"].as_u64());
+    assert_eq!(run(&b.home, &root, &["down"])["ok"], true);
+    assert!(b.daemon.take().unwrap().wait().unwrap().success());
+}
+
+#[test]
+fn an_unpublished_start_warns_its_starter_but_keeps_answering() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = Machine::with_key(dir.path(), "isolated", "isolated", false);
+    // Its named local remote doesn't exist.
+    b.start_with(&["--synthetic", "--sense-socket", "state/test.sock"]);
+    let up = run(&b.home, &b.root(), &["up", "--synthetic"]);
+    assert_eq!(up["ok"], true);
+    let warning = up["data"]["start_warning"].as_str().unwrap();
+    assert!(up["summary"].as_str().unwrap().contains(warning));
+    assert!(!warning.contains(dir.path().to_str().unwrap()));
+    let client = ControlClient::from_descriptor(&read_descriptor(&b.root()).unwrap());
+    let answer = client
+        .post_message("desk", &json!({"message":"hello"}))
+        .unwrap();
+    assert_eq!(answer["text"], "synthetic reply: hello");
+    assert_eq!(run(&b.home, &b.root(), &["down"])["ok"], true);
+    assert!(b.daemon.take().unwrap().wait().unwrap().success());
+}
+
+#[test]
+fn a_gone_report_only_retires_the_exact_silent_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = private_remote(dir.path());
+    let a = Machine::new(dir.path(), "observer", "observer");
+    let doctor = || run(&a.home, &a.root(), &["doctor"])["data"].clone();
+    let reference = "refs/ouro/starts/machine_elsewhere/fade";
+    let mut value = json!({"machine":"machine_elsewhere","name":"elsewhere.local","build":"ouro-v2 0.1.0 (fixture)","started_ms":1000,"last_seen_ms":2000,"stopped":false});
+    let put = |reference: &str, value: &Value| {
+        let oid = bare(&remote, &["hash-object", "-w", "--stdin"], Some(value));
+        bare(&remote, &["update-ref", reference, &oid], None);
+        oid
+    };
+    let oid = put(reference, &value);
+    let first = doctor();
+    assert_eq!(first["copy_starts"][0]["silent"], true);
+    let away = dir.path().join("away.git");
+    std::fs::rename(&remote, &away).unwrap();
+    let offline = doctor();
+    assert_eq!(offline["copy_starts"], first["copy_starts"]);
+    assert!(offline["starts_error"].is_string());
+    std::fs::rename(&away, &remote).unwrap();
+    assert_eq!(
+        run(&a.home, &a.root(), &["down", "--confirm-gone", &oid])["ok"],
+        true
+    );
+    assert_eq!(bare(&remote, &["rev-parse", reference], None), oid);
+    let reported = doctor();
+    let gone = &reported["copy_starts"][0]["reported_gone"];
+    assert_eq!(gone["by"], "machine_observer");
+    assert!(gone["at_ms"].is_u64());
+    assert!(
+        !reported["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["area"] == "copy start")
+    );
+    value["last_seen_ms"] = json!(3000);
+    put(reference, &value);
+    let back = doctor();
+    assert!(back["copy_starts"][0]["reported_gone"].is_null());
+    assert!(
+        back["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["area"] == "copy start")
+    );
+    assert_eq!(
+        run(&a.home, &a.root(), &["down", "--confirm-gone", &oid])["ok"],
+        false
+    );
+    value["senses"] = json!(["imessage"]);
+    value["alive"] = json!(true);
+    put("refs/ouro/starts/machine_elsewhere/bad", &value);
+    let invalid = doctor();
+    assert!(invalid["starts_error"].is_string());
+    assert_eq!(invalid["copy_starts"].as_array().unwrap().len(), 1);
+    assert_eq!(invalid["copies"], json!([]));
+}
+
 fn run(home: &Path, bundle: &Path, args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(args)
@@ -147,6 +375,7 @@ fn run(home: &Path, bundle: &Path, args: &[&str]) -> Value {
         .arg("--json")
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env("OURO_VAULT_UNLOCK_STORE", "sealed-file")
         .env_remove("OURO_AGENT_HOME")
         .stdin(Stdio::null())
         .output()
@@ -245,10 +474,7 @@ fn doctor_finds_a_sibling_without_notes_until_down_confirms_its_stop() {
 #[test]
 fn test_copy_never_connects_senses_publishes_notes_or_runs_a_turn() {
     let dir = tempfile::tempdir().unwrap();
-    git(
-        dir.path(),
-        &["init", "-q", "--bare", "-b", "main", "remote.git"],
-    );
+    let remote = private_remote(dir.path());
     let mut copy = Machine::new(dir.path(), "test", "test");
     let root = copy.root();
     let config = root.join("agent.json");
@@ -282,6 +508,7 @@ fn test_copy_never_connects_senses_publishes_notes_or_runs_a_turn() {
     assert!(ask(&["doctor"])["data"]["local_copies"][0]["stopped_ms"].is_u64());
     assert_eq!(ask(&["up", "--synthetic"])["error"]["code"], "test_copy");
     assert_eq!(ask(&["chat", "--local"])["error"]["code"], "test_copy");
+    assert!(bare(&remote, &["for-each-ref", "refs/ouro/"], None).is_empty());
     for path in [
         "state/sense.sock",
         "state/copies.git",

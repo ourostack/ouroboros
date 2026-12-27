@@ -15,6 +15,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod shared;
+pub(crate) use shared::confirm_gone;
+
 const TEST: &str = "state/test-copy";
 
 pub(crate) fn is_test(root: &Path) -> io::Result<bool> {
@@ -52,6 +55,10 @@ pub(crate) struct Start {
     name: String,
     build: String,
     test_copy: bool,
+    #[serde(default)]
+    copy_id: String,
+    #[serde(default)]
+    start_warning: Option<String>,
     pid: u32,
     started_ms: u64,
     last_seen_ms: u64,
@@ -131,13 +138,15 @@ impl Start {
         desc: &DaemonDescriptor,
         client: &ControlClient,
         test_copy: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<String>> {
         let bundle = daemon.bundle().root().canonicalize()?;
-        let registered = previous(&bundle)?.is_some_and(|old| {
+        let registered = previous(&bundle)?.filter(|old| {
             old.pid == desc.pid && old.stopped_ms.is_none() && old.test_copy == test_copy
         });
-        if registered && !test_copy {
-            return Ok(());
+        if let Some(old) = &registered
+            && !test_copy
+        {
+            return Ok(old.start_warning.clone());
         }
         let health = client
             .clone()
@@ -152,8 +161,8 @@ impl Start {
                 "the answering daemon did not confirm the requested copy",
             ));
         }
-        if registered {
-            return Ok(());
+        if let Some(old) = registered {
+            return Ok(old.start_warning);
         }
         let engine = &health["engine"];
         let version = engine["version"].as_str().unwrap_or("unknown");
@@ -162,7 +171,12 @@ impl Start {
         record.pid = desc.pid;
         record.started_ms = desc.started_at_ms;
         record.build = format!("ouro-v2 {version} ({commit})");
-        record.save()
+        record.start_warning = Some(
+            "this daemon did not register a shared start; check its build with `ouro-v2 status`"
+                .into(),
+        );
+        record.save()?;
+        Ok(record.start_warning)
     }
 
     pub(crate) fn register(daemon: &Daemon, test_copy: bool) -> io::Result<Self> {
@@ -179,11 +193,23 @@ impl Start {
             ));
         }
         let mut record = Self::new(daemon, bundle, test_copy);
-        if let Some(old) = old.filter(|r| r.stopped_ms.is_none()) {
-            record.note_problem = old.note_problem;
-            record.failed_since_ms = old.failed_since_ms;
+        if let Some(old) = old {
+            if !old.copy_id.is_empty() {
+                record.copy_id = old.copy_id;
+            }
+            if old.stopped_ms.is_none() {
+                record.note_problem = old.note_problem;
+                record.failed_since_ms = old.failed_since_ms;
+            }
         }
         record.save()?;
+        if let Err(why) = shared::publish(&record, None) {
+            eprintln!("copy start: {why}. Check `ouro-v2 doctor`.");
+            record.start_warning = Some(why.into());
+            if let Err(e) = record.save() {
+                eprintln!("could not record the start warning: {e}");
+            }
+        }
         Ok(record)
     }
 
@@ -202,6 +228,10 @@ impl Start {
             machine,
             name: read_local_machine_name().unwrap_or_else(|| local_host_id().into()),
             build: ouro_core::build::describe("ouro-v2"),
+            // Opaque like the machine id, so sibling folders never overwrite one another
+            // and no part of a local path appears in a ref.
+            copy_id: ouro_core::random_hex(&ouro_core::OsRng, 16),
+            start_warning: None,
             test_copy,
             pid: std::process::id(),
             started_ms: now,
@@ -226,15 +256,17 @@ impl Start {
             && copies.is_some_and(|copies| !copies.has_published());
         // #3913, 2026-12-27: three chances to hear from the daemon in the copies' existing
         // silence window; a note failure shows up on the first pass, not after that window.
-        if now.saturating_sub(self.last_seen_ms) < SILENT / 3
-            && (pending || self.note_problem.as_deref() == problem.map(|(why, _)| why))
-        {
+        let due = now.saturating_sub(self.last_seen_ms) >= SILENT / 3;
+        if !due && (pending || self.note_problem.as_deref() == problem.map(|(why, _)| why)) {
             return;
         }
         if ouro_daemon::read_descriptor(&self.bundle).is_none_or(|d| d.pid != self.pid) {
             return;
         }
-        self.last_seen_ms = now;
+        if due {
+            self.last_seen_ms = now;
+            self.start_warning = shared::publish(self, None).err().map(String::from);
+        }
         if !pending {
             self.note_problem = problem.map(|(why, _)| why.into());
             self.failed_since_ms = problem.map(|(_, at)| self.failed_since_ms.unwrap_or(at));
@@ -265,6 +297,11 @@ pub(crate) fn stopped(root: &Path, pid: Option<u32>, now: u64) -> io::Result<boo
         file(root)?.with_extension("stopped"),
         &(record.pid, record.started_ms, now),
     )?;
+    if !record.copy_id.is_empty()
+        && let Err(why) = shared::publish(&record, Some(now))
+    {
+        eprintln!("copy stopped locally, but the shared stop could not be recorded: {why}");
+    }
     Ok(true)
 }
 
@@ -320,6 +357,9 @@ pub(crate) fn add(data: &mut Value, daemon: &Daemon, now: u64) {
         data["inventory_error"] = json!(e.to_string());
     }
     data["local_copies"] = Value::Array(local);
+    if data["test_copy"] != true {
+        shared::add(data, daemon.bundle().root(), now);
+    }
     if lines(data).iter().any(|line| !line.ok) {
         data["ok"] = json!(false);
     }
@@ -354,6 +394,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             let seen = format_iso8601_utc(copy["last_seen_ms"].as_u64().unwrap_or_default());
             let stop = copy["stop"].as_str().unwrap_or_default();
             line.says.push_str(&format!(", last heard from {seen}"));
+            if let Some(why) = copy["start_warning"].as_str() {
+                line.unread = true;
+                line.says.push_str(&format!("; {why}"));
+            }
             if copy["silent"] == true {
                 line.unread = true;
                 line.says.push_str("; not confirmed stopped");
@@ -389,5 +433,6 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
         lines.push(line);
     }
+    shared::lines(data, &mut lines);
     lines
 }
