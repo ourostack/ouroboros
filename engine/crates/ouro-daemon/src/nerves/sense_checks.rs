@@ -387,7 +387,7 @@ fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
             format!("connected; last message dated in the future, {reply}")
         }
         (None, _) if a.last_inbound_ms.is_some() => {
-            format!("connected; only relayed or handed-over messages so far, {reply}")
+            format!("connected; nothing has come in here on its own yet, {reply}")
         }
         (None, _) if a.last_reply_ms.is_some() => format!("connected; {reply}"),
         (None, _) => "connected; nothing in or out yet".into(),
@@ -742,7 +742,7 @@ mod tests {
         );
         let says = connected_says(&read_activity(&db_only, "imessage", NOW), NOW);
         assert!(
-            says.contains("only relayed or handed-over messages so far, no replies yet"),
+            says.contains("nothing has come in here on its own yet, no replies yet"),
             "{says}"
         );
         inbound_with_meta(&arc, "imessage", "imessage:imessage:new", "text", NOW, meta);
