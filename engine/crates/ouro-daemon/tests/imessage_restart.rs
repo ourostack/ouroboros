@@ -1004,7 +1004,7 @@ fn incomplete_or_ambiguous_imessage_evidence_can_be_settled_without_posting() {
             for expected in [
                 "unconfirmed",
                 "Accepted: file 1",
-                "map.txt",
+                "[you sent a file here]",
                 "Map attached.",
                 "Do not resend",
             ] {

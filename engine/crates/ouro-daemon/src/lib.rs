@@ -576,6 +576,14 @@ fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() ->
     kind != ouro_arc::MomentKind::Unconfirmed && old && on_record()
 }
 
+/// Which parts of a send arrived, from the `told` of an unconfirmed one: `Accepted: file 1.
+/// Unconfirmed: text 1.` What follows says why, and can name a file.
+fn parts_in(told: &str) -> Option<String> {
+    let line = told.lines().next()?;
+    let mut said = line.strip_prefix("Accepted: ")?.split(". ");
+    Some(format!("Accepted: {}. {}.\n", said.next()?, said.next()?))
+}
+
 /// What a send said, for a guest. A file is only mentioned: its name may be private.
 fn said_in(send: &Value) -> String {
     let text = send["text"].as_str().unwrap_or_default().trim();
@@ -6320,7 +6328,8 @@ impl Daemon {
                 let (from, said) = if req.trust.is_guest() {
                     let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
                     let said = stored.map(|s| said_in(&s.payload)).unwrap_or_default();
-                    (String::new(), said)
+                    let parts = (!settled).then(|| parts_in(&send.text)).flatten();
+                    (String::new(), parts.unwrap_or_default() + &said)
                 } else {
                     (format!(" from {from}"), send.text.clone())
                 };
@@ -9061,6 +9070,14 @@ mod imessage_verdict_tests {
         ] {
             assert_eq!(stale_news(kind, old, || on_record), stale, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_guest_hears_which_parts_arrived_and_not_the_files_name() {
+        let told = "Accepted: file 1. Unconfirmed: file 2. attachment `SECRET.png` failed\nHi";
+        let parts = parts_in(told).unwrap();
+        assert_eq!(parts, "Accepted: file 1. Unconfirmed: file 2.\n");
+        assert_eq!(parts_in("[SECRET.png]\nHi"), None);
     }
 }
 
