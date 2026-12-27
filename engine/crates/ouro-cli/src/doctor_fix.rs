@@ -298,8 +298,7 @@ impl Scan {
                 octal(from)
             ),
             RepairActor::AgentRunnable,
-            "Set the folder that state/ links to, to mode 0700, or restart the daemon, which does."
-                .into(),
+            "Set the folder that state/ links to, to mode 0700, or restart the daemon, which does.",
         );
         self.diagnostics.push(finding.clone());
         self.skipped.push(Skipped {
