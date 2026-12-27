@@ -1534,8 +1534,15 @@ impl Host {
                 return true;
             };
             if matches!(store.get_side_effect(handed.key), Ok(None)) {
-                // It certainly didn't go out (a pause, a sense that left), so it can go later.
-                let _ = store.fail_turn(&job.key, &error, self.inner.config.max_turn_attempts);
+                // It certainly didn't go out, so it can go later. A pause or a sense that left ends
+                // when it ends, however often the sense comes back meanwhile, so it isn't a try.
+                let held = self.check_unprompted(&job.sense_id).is_err();
+                let _ = if held || !self.is_connected(&job.sense_id) {
+                    store.defer_waiting_turn(&job.key, ctx.attempt)
+                } else {
+                    let max = self.inner.config.max_turn_attempts;
+                    store.fail_turn(&job.key, &error, max).map(|_| ())
+                };
                 self.book_replay(job, ctx.attempt);
                 return false;
             }

@@ -697,6 +697,8 @@ fn a_hand_off_inside_a_longer_sentence_is_not_said() {
         (on_time, "Still unconfirmed: the flight is on time."),
         (on_time, "Still unconfirmed:\n- The flight is on time."),
         (on_time, "The flight is on time: not confirmed."),
+        (on_time, "Still unconfirmed:\n\nThe flight is on time."),
+        (on_time, "The flight is on time:\n\nnot confirmed."),
         (two, "The flight is on time? Leave at six."),
     ];
     for ((line, reply), read) in cases.into_iter().flat_map(|c| [(c, true), (c, false)]) {
@@ -1002,6 +1004,39 @@ fn a_hand_off_held_by_a_pause_goes_out_after_it() {
     let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
     assert!(client.wait_connected(T));
     wait_for("the hand-off", || rec.texts() == [LINK]);
+    client.shutdown();
+}
+
+#[test]
+fn a_hand_off_outlasts_a_pause_however_often_the_sense_reconnects() {
+    let chat = Chat::running(false, Box::new(|_, _| TurnReply::Silent));
+    assert_eq!(relay(&chat.rig, LINK, "h16"), Relayed::Handed);
+    let store = chat.rig.store.clone();
+    store.set_flag("paused", true, 1).unwrap();
+    let rig = chat.rig.clone();
+    assert!(chat.end().is_empty());
+    let booked = || {
+        let names = rig.sink.names();
+        names
+            .iter()
+            .filter(|name| *name == "outage_replay_booked")
+            .count()
+    };
+    // More often than a turn may fail.
+    for _ in 0..5 {
+        let before = booked();
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+        assert!(client.wait_connected(T));
+        wait_for("the hand-off to be held again", || booked() > before);
+        client.shutdown();
+        assert!(rec.texts().is_empty());
+    }
+    store.set_flag("paused", false, 2).unwrap();
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("the hand-off", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [LINK]);
     client.shutdown();
 }
 
