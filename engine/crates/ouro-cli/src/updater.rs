@@ -1763,6 +1763,7 @@ mod tests {
     #[test]
     fn whatever_a_build_is_made_from_releases_itself() {
         let workflow = include_str!("../../../../.github/workflows/rust-v2-release.yml");
+        let (push, _) = workflow.split_once("workflow_dispatch:\n").unwrap();
         for input in source::INPUTS {
             let path = match input.strip_prefix("../") {
                 Some(at_root) => at_root.to_owned(),
@@ -1770,8 +1771,8 @@ mod tests {
             };
             let path = path.split("/config").next().unwrap();
             assert!(
-                workflow.contains(&format!("- \"{path}\"\n"))
-                    || workflow.contains(&format!("- \"{path}/**\"\n")),
+                push.contains(&format!("- \"{path}\"\n"))
+                    || push.contains(&format!("- \"{path}/**\"\n")),
                 "a merge that changes only {path} would never be released"
             );
         }

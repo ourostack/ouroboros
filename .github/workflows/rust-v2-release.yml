@@ -1,7 +1,7 @@
 name: rust-v2-release
 
 # Cross-platform release packaging for Ouroboros v2 (ouro-v2):
-# - A push to main that changes what the binaries are built from releases itself. Nobody types
+# - A push to main that changes what the binaries are built from, or this gate, releases itself. Nobody types
 #   a version or pushes a tag: `resolve-version` takes the number after the highest v2-X.Y.Z tag,
 #   and `release` creates that tag with the GitHub Release, once everything below has passed.
 #   One release runs at a time. Merges that land meanwhile share the next one, which GitHub keeps
@@ -30,6 +30,11 @@ on:
       - "engine/senses/**"
       - "engine/.cargo/**"
       - ".cargo/**"
+      # What can fail a release, so its fix lets out the change it held up.
+      - "engine/Dockerfile.v2"
+      - "engine/.dockerignore"
+      - "engine/tools/package-release.py"
+      - "engine/tools/lived-in/**"
       - ".github/workflows/rust-v2-release.yml"
   workflow_dispatch:
   pull_request:
