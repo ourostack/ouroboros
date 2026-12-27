@@ -1,4 +1,5 @@
 import { createServer } from "node:http"
+import sharp from "sharp"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const emitNervesEvent = vi.fn()
@@ -2416,6 +2417,7 @@ describe("BlueBubbles client", () => {
   })
 
   it("marks repaired non-balloon messages as no longer requiring repair without changing their text", async () => {
+    const jpeg = await sharp({ create: { width: 8, height: 8, channels: 3, background: "blue" } }).jpeg().toBuffer()
     global.fetch = vi
       .fn()
       .mockResolvedValueOnce(
@@ -2451,7 +2453,7 @@ describe("BlueBubbles client", () => {
         ),
       )
       .mockResolvedValueOnce(
-        new Response(Buffer.from("image-bytes"), {
+        new Response(jpeg, {
           status: 200,
           headers: { "content-type": "image/jpeg" },
         }),
@@ -2500,7 +2502,7 @@ describe("BlueBubbles client", () => {
           {
             type: "image_url",
             image_url: {
-              url: `data:image/jpeg;base64,${Buffer.from("image-bytes").toString("base64")}`,
+              url: `data:image/jpeg;base64,${jpeg.toString("base64")}`,
               detail: "auto",
             },
           },

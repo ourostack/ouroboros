@@ -285,6 +285,14 @@ describe("image-paste utilities", () => {
       const result = await resolveImageContent("[Image #1] describe this", images)
       expect(result).toEqual([{ type: "text", text: "[Image #1] describe this" }])
     })
+
+    it("explains an empty phone photo instead of losing it from the turn", async () => {
+      const fs = await import("fs/promises")
+      vi.mocked(fs.readFile).mockResolvedValue(Buffer.alloc(0))
+      const { resolveImageContent } = await import("../../../senses/cli/image-paste")
+      const result = await resolveImageContent("look", new Map([[1, "/tmp/photo.heic"]]))
+      expect(result).toEqual([{ type: "text", text: expect.stringMatching(/photo.heic.*empty.*JPEG or PNG/i) }])
+    })
   })
 
   // ─── Extended Edge Cases (Unit 6a) ───────────────────────────────

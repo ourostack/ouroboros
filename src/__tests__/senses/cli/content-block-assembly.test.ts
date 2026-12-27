@@ -63,6 +63,25 @@ describe("Content block assembly", () => {
   })
 
   describe("resolveImageContent integration", () => {
+    it.each(["darwin", "linux"] as const)("on %s shows conversion failure instead of sending the original iPhone photo or oversized JPEG", async (osName) => {
+      const { default: nodeOs } = await import("node:os")
+      const platform = vi.spyOn(nodeOs, "platform").mockReturnValue(osName)
+      try {
+        const fs = await import("fs/promises")
+        vi.mocked(fs.readFile).mockResolvedValueOnce(Buffer.from("broken")).mockResolvedValueOnce(Buffer.alloc(5 * 1024 * 1024 + 1))
+        vi.mocked(materializeAttachment).mockRejectedValueOnce(new Error("missing tiles")).mockRejectedValueOnce(new Error("damaged JPEG"))
+        const { processSubmitInput, resolveImageContent } = await import("../../../senses/cli/image-paste")
+        const { text, images } = processSubmitInput("/tmp/phone.HEIC /tmp/large.jpg compare")
+        const parts = await resolveImageContent(text, images)
+        expect(parts).toHaveLength(1)
+        const notice = parts[0].type === "text" && parts[0].text
+        expect(notice).toContain("missing tiles")
+        expect(notice).toContain("damaged JPEG")
+      } finally {
+        platform.mockRestore()
+      }
+    })
+
     it("produces image_url + text content parts for a single image", async () => {
       const fs = await import("fs/promises")
       vi.mocked(fs.readFile).mockResolvedValue(Buffer.from("fake-png-data"))
@@ -85,6 +104,9 @@ describe("Content block assembly", () => {
     it("produces multiple image_url parts for multiple images", async () => {
       const fs = await import("fs/promises")
       vi.mocked(fs.readFile).mockResolvedValue(Buffer.from("fake-data"))
+      vi.mocked(materializeAttachment).mockResolvedValue({
+        attachmentId: "attachment:cli-local-file:test", variant: "vision_safe", path: "/tmp/test.jpg", displayName: "test.jpg",
+      })
       const { resolveImageContent } = await import("../../../senses/cli/image-paste")
 
       const images = new Map([
