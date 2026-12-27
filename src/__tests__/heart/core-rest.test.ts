@@ -991,7 +991,7 @@ describe("rest tool in runAgent", () => {
     expect(execTool).toHaveBeenCalledWith("house_chore", expect.objectContaining({ key: "container:calibre", expectedVersion: 3 }), expect.anything())
     expect(JSON.stringify(generated)).not.toContain("call_wrong_policy")
     expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("call_wrong_policy")
-    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("do not match")
+    expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("has not succeeded since")
   })
 
   it("does a different change after one refusal when the repeated request really means something new", async () => {
@@ -1018,6 +1018,56 @@ describe("rest tool in runAgent", () => {
     // Every tool is offered again, so the turn can end.
     expect(mockCreate.mock.calls[2]?.[0]?.tools.map((tool: any) => tool.function.name)).toContain("settle")
     expect(result).toMatchObject({ outcome: "settled" })
+  })
+
+  describe("after a different call was refused while an earlier failed change is forced", () => {
+    const request = "yes"
+    const args = (key: string) => JSON.stringify({ action: "set_desired_state", key, value: "off".repeat(100), provenance: "stated", source: request })
+    const call = (name: string, raw: string, id: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name, arguments: raw } }])])
+    const tools = ["house_chore", "trip_ensure_ledger"].map((name) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: { action: { type: "string" }, key: { type: "string" }, value: { type: "string" }, provenance: { type: "string" }, source: { type: "string" }, container: { type: "string" } } } } }))
+    const turn = (execTool: any) => runAgent([
+      { role: "user", content: request },
+      { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: args("one") } }] },
+      { role: "tool", tool_call_id: "call_failed", content: "error: busy" },
+      { role: "assistant", content: "It failed." },
+      { role: "user", content: request },
+    ] as any[], makeCallbacks(), "telegram", undefined, { tools: tools as any, execTool })
+    const offered = (index: number) => mockCreate.mock.calls[index]?.[0]?.tools.map((tool: any) => tool.function.name)
+
+    it("still keeps the turn open when the exact retry fails again", async () => {
+      mockCreate.mockReturnValueOnce(call("house_chore", args("two"), "c1"))
+      mockCreate.mockReturnValueOnce(call("house_chore", args("one"), "c2"))
+      mockCreate.mockReturnValueOnce(call("house_chore", args("one"), "c3"))
+      mockCreate.mockReturnValueOnce(makeStream(settleChunks("done.")))
+      const execTool = vi.fn().mockResolvedValueOnce("error: busy").mockResolvedValueOnce(JSON.stringify({ version: 2 }))
+      const result = await turn(execTool)
+      expect(offered(2)).not.toContain("settle")
+      expect(offered(3)).toContain("settle")
+      expect(execTool).toHaveBeenCalledTimes(2)
+      expect(result).toMatchObject({ outcome: "settled" })
+    })
+
+    it("lets a change through another tool run", async () => {
+      const none = "{}"
+      mockCreate.mockReturnValueOnce(call("trip_ensure_ledger", none, "c1"))
+      mockCreate.mockReturnValueOnce(call("trip_ensure_ledger", none, "c2"))
+      mockCreate.mockReturnValueOnce(makeStream(settleChunks("restarted.")))
+      const execTool = vi.fn(async () => JSON.stringify({ ok: true }))
+      const result = await turn(execTool)
+      expect(JSON.stringify(mockCreate.mock.calls[1][0].messages)).toContain("has not succeeded since: house_chore")
+      expect(execTool).toHaveBeenCalledTimes(1)
+      expect(execTool).toHaveBeenCalledWith("trip_ensure_ledger", expect.anything(), expect.anything())
+      expect(result).toMatchObject({ outcome: "settled" })
+    })
+
+    it("ends a turn that only keeps calling settle", async () => {
+      mockCreate.mockImplementation(() => { if (mockCreate.mock.calls.length > 200) throw new Error("it never ended"); return makeStream(settleChunks("done.")) })
+      const execTool = vi.fn()
+      const result = await turn(execTool)
+      expect(mockCreate.mock.calls.length).toBeLessThan(200)
+      expect(execTool).not.toHaveBeenCalled()
+      expect(result.outcome).toBeDefined()
+    })
   })
 
   it("keeps forcing a matching effect after a non-throwing relationship denial", async () => {
