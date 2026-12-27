@@ -112,6 +112,28 @@ function applyPreference(tool: OpenAI.ChatCompletionFunctionTool, pref: string):
 
 type SelectionContext = Pick<ToolContext, "noSend" | "habitSession" | "autonomousTurnKind" | "delegatedCommand" | "voiceCall" | "allowedEngineTools"> & ProductToolSelectionContext
 
+/**
+ * A product can scope its agent's turns to relationships: every turn that reaches the agent from outside the host
+ * (Telegram, A2A, any future remote sense) then gets no tools at all without a known capability profile. Only its
+ * own local channels (the inner loop and the host-local CLI/MCP) keep the unscoped tool set.
+ */
+function turnScope(capabilities?: ChannelCapabilities, context?: SelectionContext): { scoped: boolean; knownProfile: boolean } {
+  const relationship = context?.relationshipAuthorization
+  const channel = capabilities?.channel
+  const remote = channel !== undefined && !HOST_LOCAL_CHANNELS.has(channel)
+  const knownProfile = isRelationshipProfile(relationship?.profileId)
+  return {
+    scoped: (productTools(context?.agentName)?.relationshipScoped === true && (relationship !== undefined || remote)) || knownProfile,
+    knownProfile,
+  }
+}
+
+/** Whether this turn would be offered a tool whose name passes `fits`, were the server that serves it up. */
+export function turnAdmitsTool(fits: (name: string) => boolean, capabilities?: ChannelCapabilities, context?: SelectionContext): boolean {
+  const relationship = context?.relationshipAuthorization
+  return relationship ? relationship.advertisedToolNames.some(fits) : !turnScope(capabilities, context).scoped
+}
+
 export function selectToolsForChannel(
   capabilities?: ChannelCapabilities,
   toolPreferences?: Record<string, string>,
@@ -122,16 +144,8 @@ export function selectToolsForChannel(
   context?: SelectionContext,
 ): ToolSelection {
   const relationship = context?.relationshipAuthorization
-  const profileId = relationship?.profileId
-  // A product can scope its agent's turns to relationships: every turn that reaches the agent from outside the host
-  // (Telegram, A2A, any future remote sense) then gets no tools at all without a known capability profile. Only its
-  // own local channels (the inner loop and the host-local CLI/MCP) keep the unscoped tool set.
   const channel = capabilities?.channel
-  const remote = channel !== undefined && !HOST_LOCAL_CHANNELS.has(channel)
-  const product = productTools(context?.agentName)
-  const scoped = (product?.relationshipScoped === true && (relationship !== undefined || remote))
-    || isRelationshipProfile(profileId)
-  const knownProfile = isRelationshipProfile(profileId)
+  const { scoped, knownProfile } = turnScope(capabilities, context)
   const mcp = mcpManager ? mcpToolsAsDefinitions(mcpManager) : []
   const native = [...baseToolDefinitions, ...additionalDefinitions]
   const productDefinitions = productToolDefinitions()

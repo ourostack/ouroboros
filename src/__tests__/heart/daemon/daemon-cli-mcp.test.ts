@@ -109,6 +109,16 @@ describe("ouro mcp CLI execution (daemon-routed)", () => {
     expect(result).toContain("send_mail")
   })
 
+  it("'mcp list' says which servers aren't up, and why", async () => {
+    sendCommand.mockResolvedValue({ ok: true, data: [
+      { server: "desk", tools: [], missing: { state: "starting", reason: "it took too long to start" } },
+      { server: "ado", tools: [], missing: { state: "failed", reason: "one of its secrets couldn't be read" } },
+    ] })
+    const result = await runOuroCli(["mcp", "list"], createMockDeps({ sendCommand }))
+    expect(result).toContain("[desk]\n  not up: it took too long to start; it's being started again")
+    expect(result).toMatch(/\[ado\]\n  not up: one of its secrets couldn't be read$/m)
+  })
+
   it("'mcp list --agent' carries the agent through the daemon socket", async () => {
     sendCommand.mockResolvedValue({ ok: true, data: [] })
     const deps = createMockDeps({ sendCommand })
