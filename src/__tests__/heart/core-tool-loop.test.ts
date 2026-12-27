@@ -1392,7 +1392,10 @@ describe("runAgent tool loop guard", () => {
     expect(system).toContain("current user speech:\n- stop the synthetic recurring report")
   })
 
-  it("delivers an accepted non-streamed settle through callbacks when no output buffer exists", async () => {
+  it.each([
+    ["cli", "(delivered)"],
+    ["a2a", "(reply prepared; delivery unconfirmed)"],
+  ] as const)("records only what %s knows when an accepted settle reaches the callback", async (channel, receipt) => {
     const appendToolOutput = vi.fn()
     vi.doMock("../../heart/providers/minimax", () => ({
       createMinimaxProviderRuntime: () => ({
@@ -1423,13 +1426,13 @@ describe("runAgent tool loop guard", () => {
       const result = await runAgent(
         [{ role: "user", content: "finish this turn" }],
         callbacks,
-        "cli",
+        channel,
         undefined,
         { toolChoiceRequired: true, skipKeptNotes: true },
       )
 
       expect(callbacks.onTextChunk).toHaveBeenCalledWith("delivered after validation")
-      expect(appendToolOutput).toHaveBeenCalledWith("call_non_streamed_settle", "(delivered)")
+      expect(appendToolOutput).toHaveBeenCalledWith("call_non_streamed_settle", receipt)
       expect(result).toMatchObject({
         outcome: "settled",
         completion: { answer: "delivered after validation", intent: "complete" },
