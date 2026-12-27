@@ -1,6 +1,6 @@
 #!/bin/bash
 # Published packages only, in a throwaway container: the older release's own half-hourly check must do the update.
-OLD=0.1.0-alpha.3159
+OLD=0.1.0-alpha.3159; HOLD=$1
 H=$HOME/.ouro-cli
 E=node_modules/@ouro.bot/cli/dist/heart/daemon/ouro-entry.js
 current() { basename "$(readlink $H/CurrentVersion)"; }
@@ -14,7 +14,7 @@ node $H/versions/$OLD/$E up </dev/null > /tmp/up.txt 2>&1; echo "up exit $?"; ta
 printf '{"schemaVersion":1,"mode":"latest","targetVersion":"%s"}\n' $OLD > $H/version-intent.json
 $H/bin/ouro self-update enable </dev/null 2>&1 | tail -8
 sleep 20
-A=$(shmem); B=$((A-410)); echo "usable $A MB, holding $B MB"
+A=$(shmem); B=$((A-HOLD)); echo "usable $A MB, holding $B MB"
 [ $B -gt 0 ] && { node -e "const b=Buffer.alloc($B*1048576,1);setInterval(()=>b[0],1e6)" & sleep 10; }
 echo "usable while idle: $(shmem) MB (the pass itself then uses some; old rule wanted 378)"
 echo "$(date -u +%H:%M:%S) waiting for the daemon's own check; nothing below starts an update"
