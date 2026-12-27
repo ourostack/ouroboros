@@ -1,0 +1,319 @@
+//! What a turn is told when its lane's own model is out and a backup answers it.
+
+use ouro_core::redact::SecretRedactor;
+use ouro_core::telemetry::NullSink;
+use ouro_core::{
+    CancelToken, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, Trust,
+};
+use ouro_daemon::credentials::{CredentialLookup, CredentialManager, MemoryKeychain};
+use ouro_daemon::providers::build_lane_executor;
+use ouro_daemon::{Daemon, TurnRequest};
+use ouro_mind::{Bundle, LaneName};
+use ouro_providers::{
+    FailoverChain, FailoverEntry, FakeResponse, FakeTransport, HttpRequest, HttpResponse,
+    HttpTransport, TransportError,
+};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const NOTE: &str = "[harness: backup model]";
+const MENTION: &str = "you can mention it once";
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Answers "Fine." or, while `out` is set, with that error, and keeps what it was sent.
+#[derive(Default)]
+struct Model {
+    out: Mutex<Option<ModelError>>,
+    sent: Mutex<Vec<ModelRequest>>,
+}
+
+impl Model {
+    fn set(&self, out: Option<ModelError>) {
+        *self.out.lock().unwrap() = out;
+    }
+
+    /// The text of the newest message it was sent.
+    fn heard(&self) -> String {
+        let sent = self.sent.lock().unwrap();
+        sent.last().unwrap().messages.last().unwrap().text()
+    }
+
+    /// How many notes its newest request holds, history included.
+    fn notes(&self) -> usize {
+        let sent = self.sent.lock().unwrap();
+        let all = &sent.last().unwrap().messages;
+        all.iter().map(|m| m.text().matches(NOTE).count()).sum()
+    }
+}
+
+impl ModelExecutor for Model {
+    fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        self.sent.lock().unwrap().push(request.clone());
+        if let Some(error) = self.out.lock().unwrap().clone() {
+            return Err(error);
+        }
+        let events = [
+            ModelEvent::TextDelta("Fine.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+fn bundle(dir: &Path, more: &Value) -> PathBuf {
+    let root = dir.join("kit.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let mut agent = json!({"name": "kit", "outward": lane, "inner": lane});
+    for (key, value) in more.as_object().unwrap() {
+        agent[key] = value.clone();
+    }
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Kind.").unwrap();
+    std::fs::write(root.join(".gitignore"), "state/\n").unwrap();
+    root
+}
+
+struct Kit {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    daemon: Daemon,
+    clock: Arc<ManualClock>,
+    main: Arc<Model>,
+    backup: Arc<Model>,
+    chain: FailoverChain,
+}
+
+fn kit() -> Kit {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), &json!({}));
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let (main, backup) = (Arc::new(Model::default()), Arc::new(Model::default()));
+    main.set(Some(ModelError::SignInRefused {
+        provider: None,
+        why: "HTTP 401: made-up provider text".into(),
+    }));
+    let entry = |provider: &str, model: &str, with: &Arc<Model>| {
+        FailoverEntry::new("outward", provider, model, with.clone())
+    };
+    let entries = vec![
+        entry("first", "big", &main),
+        entry("second", "small", &backup),
+    ];
+    let chain = FailoverChain::new("outward", entries, Arc::new(NullSink), clock.clone()).unwrap();
+    Kit {
+        _dir: dir,
+        root,
+        daemon,
+        clock,
+        main,
+        backup,
+        chain,
+    }
+}
+
+impl Kit {
+    fn hears(&self, session: &str, trust: Trust) {
+        let mut request = TurnRequest::new(session, "How are you?");
+        request.trust = trust;
+        request.friend_id = Some("frank".into());
+        // Each is a new message, though the clock may not have moved.
+        request.inbound_key = Some(format!("message-{}", self.main.sent.lock().unwrap().len()));
+        let report = self.daemon.run_turn(&request, &self.chain).unwrap();
+        assert_eq!(report.text, "Fine.");
+    }
+}
+
+#[test]
+fn the_agent_is_told_which_model_is_answering() {
+    let kit = kit();
+    kit.hears("frank", Trust::Family);
+    let heard = kit.backup.heard();
+    assert!(heard.contains(NOTE), "{heard}");
+    assert!(heard.contains("second/small is answering"), "{heard}");
+    assert!(
+        heard.contains("first/big (it refused the sign-in)"),
+        "{heard}"
+    );
+    assert!(!heard.contains("made-up provider text"), "{heard}");
+    assert!(!kit.main.heard().contains(NOTE), "it isn't the backup");
+
+    // The next turn has its own note and not the last one's, which was never saved.
+    kit.hears("frank", Trust::Family);
+    assert_eq!(kit.backup.notes(), 1);
+
+    kit.main.set(None);
+    kit.hears("frank", Trust::Family);
+    assert_eq!(kit.main.notes(), 0);
+}
+
+#[test]
+fn it_is_told_once_not_every_turn() {
+    let kit = kit();
+    // Someone who isn't family hears nothing of it, and doesn't use up the one mention.
+    kit.hears("nora", Trust::Friend);
+    assert!(kit.backup.heard().contains(NOTE));
+    assert!(!kit.backup.heard().contains(MENTION));
+
+    kit.hears("frank", Trust::Family);
+    assert!(kit.backup.heard().contains(MENTION));
+    kit.hears("frank", Trust::Family);
+    assert!(kit.backup.heard().contains(NOTE));
+    assert!(!kit.backup.heard().contains(MENTION));
+
+    // The same outage days later, and after a restart, which reads the same file.
+    kit.clock.advance(3 * DAY_MS);
+    let restarted = Kit {
+        daemon: Daemon::open(&kit.root)
+            .unwrap()
+            .with_clock(kit.clock.clone()),
+        ..kit
+    };
+    restarted.hears("frank", Trust::Family);
+    assert!(!restarted.backup.heard().contains(MENTION));
+
+    // The main model came back and went out again: a new outage, over a day after it was said.
+    restarted.main.set(None);
+    restarted.hears("frank", Trust::Family);
+    restarted
+        .main
+        .set(Some(ModelError::Unavailable("503".into())));
+    restarted.hears("frank", Trust::Family);
+    assert!(restarted.backup.heard().contains(MENTION));
+
+    // One that comes and goes within the day is not said again.
+    restarted.main.set(None);
+    restarted.hears("frank", Trust::Family);
+    restarted
+        .main
+        .set(Some(ModelError::Unavailable("503".into())));
+    restarted.hears("frank", Trust::Family);
+    assert!(!restarted.backup.heard().contains(MENTION));
+}
+
+/// A mention that can't be recorded is a warning in the log, never a failed turn.
+#[test]
+fn a_mention_that_cannot_be_saved_is_logged_and_the_turn_goes_on() {
+    let kit = kit();
+    std::fs::create_dir_all(kit.root.join("state/backup-model-told.json")).unwrap();
+    kit.hears("frank", Trust::Family);
+    let logged = kit.daemon.telemetry();
+    assert!(logged.iter().any(|e| e.name == "backup_model_told_unsaved"));
+}
+
+#[test]
+fn a_backup_that_shares_the_login_is_named() {
+    let lane = |provider: &str| json!({"provider": provider, "model": "m"});
+    let status = |main: &str, backups: Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let more = json!({"outward": lane(main), "providerFallback": {"outward": backups}});
+        let root = bundle(dir.path(), &more);
+        Daemon::open(&root).unwrap().status().unwrap()
+    };
+    let shared = status(
+        "github-copilot",
+        json!([lane("copilot"), lane("github-copilot")]),
+    );
+    assert_eq!(
+        shared["backups_share_sign_in"],
+        json!([{"lane": "outward", "provider": "github-copilot"}])
+    );
+    let says = shared["message"].as_str().unwrap();
+    assert!(
+        says.contains(
+            "Every backup model of the outward lane signs in to github-copilot, as its own"
+        ),
+        "{says}"
+    );
+
+    for (main, backups) in [
+        (
+            "github-copilot",
+            json!([lane("copilot"), lane("anthropic")]),
+        ),
+        ("github-copilot", json!([])),
+        ("synthetic", json!([lane("synthetic")])),
+    ] {
+        let status = status(main, backups);
+        assert_eq!(status["backups_share_sign_in"], Value::Null, "{main}");
+        assert!(!status["message"].as_str().unwrap().contains("backup"));
+    }
+}
+
+/// Copilot turning every sign-in away with one answer, and Anthropic answering.
+struct Turned(u16, &'static str);
+
+impl HttpTransport for Turned {
+    fn send(&self, req: HttpRequest) -> Result<HttpResponse, TransportError> {
+        let one = FakeTransport::new();
+        one.push(if req.url.contains("anthropic.com") {
+            let events = [
+                json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "From the backup."}}),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}}),
+                json!({"type": "message_stop"}),
+            ];
+            let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+            FakeResponse::sse(&body)
+        } else {
+            FakeResponse::new(self.0, self.1)
+        });
+        one.send(req)
+    }
+}
+
+#[test]
+fn with_every_sign_in_of_one_provider_refused_the_last_backup_answers() {
+    for turned in [
+        Turned(401, "Bad credentials"),
+        Turned(403, "unauthorized: not licensed to use Copilot\n"),
+    ] {
+        let what = turned.1;
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(
+            dir.path(),
+            &json!({
+                "outward": {"provider": "github-copilot", "model": "claude-opus-4.6"},
+                "providerFallback": {"outward": [
+                    {"provider": "github-copilot", "model": "claude-sonnet-4.6"},
+                    {"provider": "anthropic", "model": "claude-x"},
+                ]},
+            }),
+        );
+        let creds = CredentialManager::new("kit", Arc::new(SecretRedactor::new()))
+            .with_keychain(Arc::new(MemoryKeychain::new()));
+        creds
+            .store("github-copilot", "gho_made_up_0123456789")
+            .unwrap();
+        creds.store("anthropic", "sk-ant-made-up-key").unwrap();
+        let model = build_lane_executor(
+            &Bundle::load(&root).unwrap().agent,
+            LaneName::Outward,
+            &Arc::new(creds),
+            &CredentialLookup::default(),
+            Arc::new(turned),
+            Arc::new(ManualClock::new(1_000_000)),
+            Arc::new(NullSink),
+        )
+        .unwrap();
+        let request = ModelRequest::new(
+            "outward",
+            "claude-opus-4.6",
+            vec![Message::user_text("Hi?")],
+        );
+        let answer = model.complete(&request, &CancelToken::new());
+        let said: String = answer
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+            .filter_map(|event| match event.unwrap() {
+                ModelEvent::TextDelta(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, "From the backup.", "{what}");
+    }
+}

@@ -1,12 +1,14 @@
 //! Opt-in, lane-guarded failover across providers. It never runs unless explicitly constructed from
 //! configuration.
 
+use crate::copilot::is_sign_in_turned_away;
 use crate::retry::is_retryable;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
+    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StandIn,
+    StopReason,
 };
-use ouro_core::message::{ContentBlock, Message};
+use ouro_core::message::{ContentBlock, Message, Role};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +32,32 @@ impl FailoverEntry {
             model: model.into(),
             executor,
         }
+    }
+
+    fn name(&self) -> String {
+        format!("{}/{}", self.provider, self.model)
+    }
+}
+
+/// Whether to ask the next entry. An account that may not use Copilot any more says so with a 403,
+/// which isn't a refused sign-in to the caller.
+fn next_may_answer(why: &ModelError) -> bool {
+    why.fails_over() || is_sign_in_turned_away(why)
+}
+
+/// Adds what the turn wants its backup model told to the end of the message it answers.
+fn tell_backup(req: &mut ModelRequest, entry: &FailoverEntry, out: &[(String, ModelError)]) {
+    let stand_in = StandIn {
+        backup: &entry.name(),
+        out,
+    };
+    let teller = req.on_backup.as_ref();
+    let Some(line) = teller.and_then(|t| t.0.standing_in(&stand_in)) else {
+        return;
+    };
+    match req.messages.last_mut() {
+        Some(last) if last.role == Role::User => last.content.push(ContentBlock::text(line)),
+        _ => req.messages.push(Message::user_text(line)),
     }
 }
 
@@ -170,6 +198,8 @@ struct FailoverStream {
     index: usize,
     current: ModelStream,
     original_request: ModelRequest,
+    /// The entries that didn't answer this request, or stopped partway, each with why.
+    out: Vec<(String, ModelError)>,
     cancel: CancelToken,
     emitted_text: String,
     emitted_tool_use: bool,
@@ -199,11 +229,14 @@ impl FailoverStream {
             true,
             None,
         );
+        self.out.push((failed_entry.name(), initial_err.clone()));
         let mut last = initial_err;
         for next_idx in (self.index + 1)..self.state.entries.len() {
             let entry = &self.state.entries[next_idx];
-            let mut req = continuation_request(&self.original_request, &self.emitted_text);
-            req.model.clone_from(&entry.model);
+            let mut told = self.original_request.clone();
+            told.model.clone_from(&entry.model);
+            tell_backup(&mut told, entry, &self.out);
+            let req = continuation_request(&told, &self.emitted_text);
             let asked = Some(self.state.clock.now_ms());
             match entry
                 .executor
@@ -215,9 +248,10 @@ impl FailoverStream {
                     self.current = stream;
                     return Ok(());
                 }
-                Err(e) if e.fails_over() => {
+                Err(e) if next_may_answer(&e) => {
                     self.state
                         .record(entry, self.state.entries.get(next_idx + 1), &e, true, asked);
+                    self.out.push((entry.name(), e.clone()));
                     last = e;
                 }
                 Err(other) => return Err(other),
@@ -246,13 +280,20 @@ impl Iterator for FailoverStream {
                         ModelEvent::Block(ContentBlock::ToolUse { .. }) => {
                             self.emitted_tool_use = true;
                         }
-                        ModelEvent::Stop(_) => self.done = true,
+                        ModelEvent::Stop(reason) => {
+                            self.done = true;
+                            if let Some(teller) = &self.original_request.on_backup {
+                                let main = self.state.entries[0].name();
+                                let ends_turn = *reason == StopReason::EndTurn;
+                                teller.0.answered(&main, !self.out.is_empty(), ends_turn);
+                            }
+                        }
                         _ => {}
                     }
                     return Some(Ok(event));
                 }
                 Some(Err(e))
-                    if e.fails_over()
+                    if next_may_answer(&e)
                         && !self.cancel.is_cancelled()
                         && !self.emitted_tool_use
                         && self.index + 1 < self.state.entries.len() =>
@@ -292,9 +333,13 @@ impl ModelExecutor for FailoverChain {
             )));
         }
         let mut last: Option<ModelError> = None;
+        let mut out: Vec<(String, ModelError)> = Vec::new();
         for (i, entry) in self.state.entries.iter().enumerate() {
             let mut req = request.clone();
             req.model = entry.model.clone();
+            if !out.is_empty() {
+                tell_backup(&mut req, entry, &out);
+            }
             let asked = Some(self.state.clock.now_ms());
             match entry.executor.complete(&req, cancel).and_then(prime_stream) {
                 Ok(stream) => {
@@ -303,18 +348,20 @@ impl ModelExecutor for FailoverChain {
                         index: i,
                         current: stream,
                         original_request: request.clone(),
+                        out,
                         cancel: cancel.clone(),
                         emitted_text: String::new(),
                         emitted_tool_use: false,
                         done: false,
                     }));
                 }
-                Err(mut e) if e.fails_over() => {
+                Err(mut e) if next_may_answer(&e) => {
                     if let ModelError::SignInRefused { provider, .. } = &mut e {
                         provider.get_or_insert_with(|| entry.provider.clone());
                     }
                     self.state
                         .record(entry, self.state.entries.get(i + 1), &e, false, asked);
+                    out.push((entry.name(), e.clone()));
                     // A turn waits for a sign-in as long as it takes, asking the others meanwhile.
                     // Else the model that can be tried again soonest decides whether waiting helps.
                     let refused = |e: &ModelError| matches!(e, ModelError::SignInRefused { .. });
