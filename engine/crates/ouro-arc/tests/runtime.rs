@@ -462,6 +462,19 @@ fn copies_are_told_which_answers_arrived_and_which_were_another_copys() {
             ("beside", "done", Some(false)),
         ]
     );
+
+    // Its turn ended without a word, since the side turn had answered; or its answer was lost.
+    let beside = || {
+        let turns = s.recent_turns(0, 20).unwrap();
+        turns.iter().find(|t| t.key == "beside").unwrap().arrived
+    };
+    s.begin_turn("back:beside", 1, 106).unwrap();
+    s.complete_turn("back:beside").unwrap();
+    assert_eq!(beside(), None);
+    let part = attempt("out:back:beside:1", false, false);
+    s.begin_side_effect(&part, 107).unwrap();
+    s.quarantine_side_effect("out:back:beside:1", 108).unwrap();
+    assert_eq!(beside(), Some(false));
 }
 
 /// One part of an answer landed and a later one may not have: the message is still owed, and so
