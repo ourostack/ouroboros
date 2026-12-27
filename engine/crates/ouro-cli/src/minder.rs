@@ -544,6 +544,9 @@ pub(crate) fn keep(
         (format!("{name}.service"), service),
         (format!("{name}.timer"), timer),
     ];
+    for (file, _) in &files {
+        crate::startup::check_available(run, file, &units.join(file))?;
+    }
     let service = units.join(&files[0].0);
     let exists = service.try_exists().map_err(|e| io(&service, e))?;
     if exists {
@@ -577,6 +580,9 @@ pub(crate) fn keep(
         crate::startup::write_job(&path, text, None, exists && path == service)?;
     }
     run("systemctl", &["--user", "daemon-reload"])?;
+    for (file, _) in &files {
+        crate::startup::check_unit(run, file, &units.join(file))?;
+    }
     run("systemctl", &["--user", "enable", "--now", &timer])?;
     Ok(Some(format!("{said} ({timer})")))
 }
@@ -1145,7 +1151,8 @@ mod tests {
         let (real, copy) = (bundle("real"), bundle("copy"));
         let exe = Path::new("/opt/ouro/ouro-v2");
         let on_mac = mac(&home);
-        let on_linux = |_: &str, _: &[&str]| -> Result<String, String> { Ok(String::new()) };
+        let on_linux =
+            |_: &str, args: &[&str]| -> Result<String, String> { Ok(fragment(&home, args)) };
         let hosts: [(Runner<'_>, bool, &str); 2] = [
             (
                 &on_mac,
@@ -1207,6 +1214,37 @@ mod tests {
         plist.with_extension("loaded")
     }
 
+    fn fragment(home: &Path, args: &[&str]) -> String {
+        if let ["--user", "show", "--property=FragmentPath", "--value", name] = args {
+            let path = home.join(".config/systemd/user").join(name);
+            if path.exists() {
+                return path.display().to_string();
+            }
+        }
+        String::new()
+    }
+
+    #[test]
+    fn a_minder_never_shadows_a_service_from_another_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let bundle = home.join("me.ouro");
+        std::fs::create_dir_all(bundle.join("state")).unwrap();
+        for unit in ["ouro-v2-minder-me.service", "ouro-v2-minder-me.timer"] {
+            let run = |_: &str, args: &[&str]| {
+                Ok(if args.last() == Some(&unit) {
+                    format!("/etc/systemd/user/{unit}")
+                } else {
+                    String::new()
+                })
+            };
+            let why =
+                keep(&run, home, "me", &bundle, Path::new("/opt/ouro-v2"), false).unwrap_err();
+            assert!(why.contains(unit), "{why}");
+            assert!(!home.join(".config/systemd/user").exists());
+        }
+    }
+
     #[test]
     fn up_writes_the_minders_job_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1234,7 +1272,7 @@ mod tests {
             let enabled = systemd.borrow().iter().any(|c| c.contains("enable --now"));
             match args {
                 [_, "is-enabled", _] if !enabled => Err("disabled".into()),
-                _ => Ok(String::new()),
+                _ => Ok(fragment(&home, args)),
             }
         };
         let first = keep(&run, &home, "me", &bundle, exe, false).unwrap();
