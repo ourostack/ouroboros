@@ -190,8 +190,11 @@ impl IMessageSense {
             let webhook = Arc::clone(&webhook);
             let shutdown = Arc::clone(&shutdown);
             std::thread::spawn(move || {
-                while !shutdown.wait(Duration::from_secs(1)) {
-                    webhook.fetch_late(ouro_sense_sdk::now_ms());
+                // One file at a time, so a stop waits for one download at most.
+                let mut pause = Duration::from_secs(1);
+                while !shutdown.wait(pause) {
+                    let more = webhook.fetch_late(ouro_sense_sdk::now_ms());
+                    pause = Duration::from_secs(u64::from(!more));
                 }
             })
         };
