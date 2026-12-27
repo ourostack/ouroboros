@@ -481,7 +481,7 @@ const ownerChannelOutageWatcher = new OwnerChannelOutageWatcher({
   displayName: (agent) => { try { return loadAgentConfig({ agentName: agent, agentRoot: path.join(getAgentBundlesRoot(), `${agent}.ouro`) }).displayName ?? agent } catch { return agent } },
 })
 
-// Made once: each remembers for an hour that its bridge answered.
+// Made once, so each remembers its last answer from round to round.
 const mcpCanaryProbes = managedAgents.map((agent) => createMcpStatusCanaryProbe({
   agent,
   socketPath,
@@ -495,7 +495,10 @@ const mcpCanaryProbes = managedAgents.map((agent) => createMcpStatusCanaryProbe(
     socketPath,
   ],
   ignoreOverviewHealth: true,
-}))
+}, () => senseManager.listSenseRows()
+  .filter((row) => row.agent === agent)
+  .map((row) => `${row.sense}:${row.enabled ? row.status : "disabled"}`)
+  .join(",")))
 
 const healthMonitor = new HealthMonitor({
   afterChecks: (results) => ownerChannelOutageWatcher.check(results),

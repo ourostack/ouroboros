@@ -21,6 +21,7 @@ import type { DaemonSenseManagerLike, DaemonSenseRow } from "./sense-manager"
 import { getRuntimeMetadata } from "./runtime-metadata"
 import { detectRuntimeMode } from "./runtime-mode"
 import { applyPendingUpdates, registerUpdateHook } from "../versioning/update-hooks"
+import { refreshInstalledLauncher } from "../versioning/ouro-path-installer"
 import { bundleMetaHook } from "./hooks/bundle-meta"
 import { agentConfigV2Hook } from "./hooks/agent-config-v2"
 import { getPackageVersion } from "../../mind/bundle-manifest"
@@ -1135,6 +1136,7 @@ export class OuroDaemon {
       throw new Error(`another daemon already answers on ${this.socketPath}; stop it with ouro stop, or start this one with its own --socket`)
     }
     const containerPolicy = readContainerRuntimePolicy()
+    if (containerPolicy?.updates !== "disabled") refreshInstalledLauncher({ homeDir: os.homedir(), runningFrom: __dirname })
     // Register update hooks and apply pending updates before starting agents
     registerUpdateHook(bundleMetaHook)
     registerUpdateHook(agentConfigV2Hook)
