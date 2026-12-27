@@ -85,6 +85,10 @@ fn settings(root: &Path) -> Option<Settings> {
     })
 }
 
+pub(crate) fn remote(root: &Path) -> Option<String> {
+    settings(root).map(|s| s.remote)
+}
+
 /// A daemon's sync, to stop it with.
 pub(crate) struct Syncing {
     stopped: Arc<AtomicBool>,
@@ -1353,9 +1357,27 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// What git said, without the sign-in an address in it can hold.
+pub(crate) fn safe_problem(why: &str) -> String {
+    let mut said = String::new();
+    let mut rest = why;
+    while let Some((before, address)) = rest.split_once("://") {
+        said.push_str(before);
+        said.push_str("://");
+        // Up to the end of the address, not of its host: a sign-in can hold a `/`.
+        let ends = |c: char| c.is_whitespace() || "'\"".contains(c);
+        let end = address.find(ends).unwrap_or(address.len());
+        let from = address[..end].rfind('@').map_or(0, |at| at + 1);
+        said.push_str(&address[from..end]);
+        rest = &address[end..];
+    }
+    said.push_str(rest);
+    ouro_core::redact::SecretRedactor::new().redact(&said)
+}
+
 /// Runs one try and records it. Returns whether it worked.
 fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
-    let before = last(root);
+    let mut before = last(root);
     let unfinished =
         RefCell::new(serde_json::from_value(before["unfinished"].clone()).unwrap_or_default());
     let done = cycle(root, to, stopped, &unfinished, 3);
@@ -1363,22 +1385,32 @@ fn sync(root: &Path, to: &Settings, stopped: &AtomicBool) -> bool {
         // Cut short, not failed: the next daemon says how it stands.
         return false;
     }
+    // Also after a failure: a deletion waits from when it was first seen.
+    before["unfinished"] = json!(unfinished.into_inner());
+    record(root, before, done, SystemClock.now_ms())
+}
+
+fn record(root: &Path, before: Value, done: Result<Value, String>, at_ms: u64) -> bool {
     let ok = done.is_ok();
     let mut now = match done {
         Ok(now) => now,
         Err(why) => {
+            let why = safe_problem(&why);
             if before["problem"] != json!(why) {
                 eprintln!("bundle sync: {why}");
             }
-            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why})
+            let since = before["failed_since_ms"]
+                .as_u64()
+                .or_else(|| before["problem"].as_str().and(before["at_ms"].as_u64()))
+                .unwrap_or(at_ms);
+            json!({"pushed": null, "repo_bytes": before["repo_bytes"], "left_out": before["left_out"], "problem": why, "failed_since_ms": since})
         }
     };
     if now["pushed"].is_null() {
         now["pushed"] = before["pushed"].clone();
     }
-    // Also after a failure: a deletion waits from when it was first seen.
-    now["unfinished"] = json!(unfinished.into_inner());
-    now["at_ms"] = json!(SystemClock.now_ms());
+    now["unfinished"] = before["unfinished"].clone();
+    now["at_ms"] = json!(at_ms);
     let pending = record_path(root).with_extension("json.new");
     if let Err(e) = fs::write(&pending, format!("{now:#}\n"))
         .and_then(|()| fs::rename(&pending, record_path(root)))
@@ -1408,10 +1440,12 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     let mut last = last(root);
     let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
     if age.is_none_or(|age| age > SYNC_STALE_MS) {
-        last = json!({"pushed": last["pushed"], "problem": match age {
+        last = json!({"pushed": last["pushed"], "failed_since_ms": last["failed_since_ms"], "problem": match age {
             None => "it has not run yet: the daemon syncs when it starts and every 15 minutes".to_string(),
             Some(age) => format!("it last ran {} h ago", age / 3_600_000),
         }, "stopped": true});
+    } else if let Some(why) = last["problem"].as_str() {
+        last["problem"] = json!(safe_problem(why));
     }
     last["kept"] = json!(fs::read_dir(kept_path(root)).is_ok_and(|mut d| d.next().is_some()));
     Some(last)
@@ -1430,6 +1464,15 @@ fn size(bytes: &Value) -> String {
 /// left out is said, with a fix, but is not a failure.
 pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
     if let Some(why) = report["problem"].as_str() {
+        let since = report["failed_since_ms"]
+            .as_u64()
+            .map(|at| {
+                format!(
+                    " since {}; changes on other machines may be missing",
+                    ouro_arc::format_iso8601_utc(at)
+                )
+            })
+            .unwrap_or_default();
         let fix = if report["stopped"] == json!(true) {
             "check the daemon is up and on this build (`ouro-v2 status`)"
         } else {
@@ -1437,7 +1480,7 @@ pub(crate) fn says(report: &Value) -> (bool, String, Option<String>) {
         };
         return (
             false,
-            format!("the bundle is not reaching its git remote: {why}"),
+            format!("the bundle is not reaching its git remote{since}: {why}"),
             Some(fix.into()),
         );
     }
@@ -1564,6 +1607,66 @@ mod tests {
             assert_eq!(self.sh("git -C remote.git show main:b.md"), "remote");
             assert_eq!(self.sh("git -C twin.ouro status --porcelain"), "");
         }
+    }
+
+    #[test]
+    fn an_unfinished_merge_keeps_its_first_failure_until_sync_succeeds() {
+        let w = World {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let root = w.bundle();
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::write(root.join("agent.json"), r#"{"sync":{"enabled":true}}"#).unwrap();
+        w.sh("git init -q -b main twin.ouro && cd twin.ouro && touch .git/MERGE_HEAD");
+        assert!(!w.sync());
+        let first = last(&root);
+        let at = first["at_ms"].as_u64().unwrap();
+        let days_later = at + 5 * 86_400_000;
+        let again = cycle(
+            &root,
+            &settings(&root).unwrap(),
+            &AtomicBool::new(false),
+            &RefCell::default(),
+            0,
+        );
+        assert!(!record(&root, first, again, days_later));
+        for now in [days_later, days_later + SYNC_STALE_MS + 1] {
+            let report = report(&root, now).unwrap();
+            assert_eq!(report["failed_since_ms"], at);
+            let (_, said, _) = says(&report);
+            assert!(said.contains(&ouro_arc::format_iso8601_utc(at)), "{said}");
+            if now == days_later {
+                assert!(said.contains("MERGE_HEAD"), "{said}");
+            }
+        }
+        assert!(record(
+            &root,
+            last(&root),
+            Ok(json!({"pushed": null})),
+            days_later + 1
+        ));
+        assert!(last(&root).get("failed_since_ms").is_none());
+    }
+
+    #[test]
+    fn doctor_does_not_repeat_a_remote_login_from_a_sync_failure() {
+        let w = World {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        let root = w.bundle();
+        fs::create_dir_all(root.join("state")).unwrap();
+        fs::write(root.join("agent.json"), r#"{"sync":{"enabled":true}}"#).unwrap();
+        let why = "git: could not reach https://fixture-user@example.invalid/";
+        let old = json!({"problem": why, "at_ms": 1});
+        fs::write(record_path(&root), old.to_string()).unwrap();
+        assert!(
+            !report(&root, 2)
+                .unwrap()
+                .to_string()
+                .contains("fixture-user")
+        );
+        assert!(!record(&root, old, Err(why.into()), 3));
+        assert!(!last(&root).to_string().contains("fixture-user"));
     }
 
     // Another writer can commit even while checkout holds the bundle's index.
