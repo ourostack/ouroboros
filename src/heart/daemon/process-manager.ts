@@ -30,6 +30,9 @@ export interface DaemonManagedAgent {
   /** Rereads the agent's vault config into the daemon's cache. A restart calls it, so the new worker gets what
    *  `ouro vault config set` or `ouro connect` wrote since the daemon last read the vault. */
   refreshRuntimeCredentials?: () => Promise<void>
+  /** Runs the worker inside this process instead of spawning `entry`. It uses this process's credentials, and is never
+   *  unloaded when idle: stopping it would free nothing. */
+  startInProcess?: () => ChildProcess
 }
 
 export interface DaemonAgentSnapshot {
@@ -454,7 +457,7 @@ export class DaemonProcessManager {
       const runCwd = getRepoRoot()
       const entryScript = path.join(getRepoRoot(), "dist", state.config.entry)
 
-      if (this.existsSyncFn && !this.existsSyncFn(entryScript)) {
+      if (!state.config.startInProcess && this.existsSyncFn && !this.existsSyncFn(entryScript)) {
         state.snapshot.status = "crashed"
         emitNervesEvent({
           level: "error",
@@ -486,12 +489,17 @@ export class DaemonProcessManager {
           ? [`--max-old-space-size=${this.workerMaxOldSpaceMb}`]
           : []
         const args = [...nodeArgs, entryScript, "--agent", state.config.agentArg ?? agent, ...agentArgs]
-        bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
-        child = this.spawnFn("node", args, {
-          cwd: runCwd,
-          env: childEnv,
-          stdio: ["ignore", "ignore", "ignore", "ipc"],
-        })
+        if (state.config.startInProcess) {
+          bootstrap = null
+          child = state.config.startInProcess()
+        } else {
+          bootstrap = state.config.getRuntimeCredentialBootstrap?.() ?? null
+          child = this.spawnFn("node", args, {
+            cwd: runCwd,
+            env: childEnv,
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+          })
+        }
       } catch (error) {
         state.snapshot.status = "crashed"
         state.snapshot.errorReason = `agent process could not be spawned: ${error instanceof Error ? error.message : String(error)}`
@@ -605,6 +613,7 @@ export class DaemonProcessManager {
         meta: {
           agent,
           pid: child.pid ?? null,
+          ...(state.config.startInProcess ? { inProcess: true } : {}),
           cwd: runCwd,
           ...(this.workerMaxOldSpaceMb !== null ? { maxOldSpaceMb: this.workerMaxOldSpaceMb } : {}),
         },
@@ -1219,6 +1228,7 @@ export class DaemonProcessManager {
 
   private canIdleUnload(state: AgentRuntimeState): boolean {
     return this.workerIdleMs !== null
+      && !state.config.startInProcess
       && !this.shutdownRequested
       && !state.stopRequested
       && state.process !== null

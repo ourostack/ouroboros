@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
@@ -507,6 +508,7 @@ export function buildDefaultAgentTemplate(_agentName: string): AgentConfigTempla
 }
 
 let _cachedAgentName: string | null = null
+const _agentScope = new AsyncLocalStorage<{ name: string }>()
 let _agentConfigOverride: AgentConfig | null = null
 
 /**
@@ -515,6 +517,9 @@ let _agentConfigOverride: AgentConfig | null = null
  * Throws if --agent is missing or has no value.
  */
 export function getAgentName(): string {
+  const scoped = _agentScope.getStore()
+  if (scoped) return scoped.name
+
   if (_cachedAgentName) {
     return _cachedAgentName
   }
@@ -909,7 +914,17 @@ export function loadAgentConfig(owner?: Readonly<{ agentName: string; agentRoot:
  * will return this value until `resetIdentity()` is called.
  */
 export function setAgentName(name: string): void {
-  _cachedAgentName = name
+  const scoped = _agentScope.getStore()
+  if (scoped) scoped.name = name
+  else _cachedAgentName = name
+}
+
+/**
+ * Run `work` under its own agent name. Whatever name the rest of the process sets meanwhile doesn't reach it, and a
+ * name it sets doesn't reach them.
+ */
+export function runAsAgent<T>(name: string, work: () => T): T {
+  return _agentScope.run({ name }, work)
 }
 
 /**
