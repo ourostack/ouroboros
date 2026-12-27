@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 
+import { runOuroCli } from "../../../heart/daemon/daemon-cli"
 import { PIN_MAX_AGE_MS, runSelfUpdate, type SelfUpdateDeps } from "../../../heart/versioning/self-update"
 import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
 import { drainPending, getPrivateRuntimePendingDir } from "../../../mind/pending"
@@ -443,23 +444,33 @@ describe("runSelfUpdate", () => {
       setTimeout(() => done(Object.assign(new Error("Command failed"), { killed: true, code: null, signal: "SIGTERM" }), "", ""), timeout)
     }).mockImplementationOnce((_file, _args, _options, done) => done(null, latest, ""))
 
+    const output: string[] = []
+    const pass = () => runOuroCli(["self-update", "--unattended"], {
+      socketPath: "/fake/daemon.sock", sendCommand: vi.fn(), startDaemonProcess: vi.fn(),
+      checkSocketAlive: vi.fn(), cleanupStaleSocket: vi.fn(), fallbackPendingMessage: vi.fn(),
+      runSelfUpdate: () => runSelfUpdate(m.deps),
+      writeStdout: (line) => output.push(line),
+    })
     vi.useFakeTimers({ now: NOW })
     try {
       m.deps.now = () => Date.now()
-      const first = runSelfUpdate(m.deps)
+      const first = pass()
       await vi.advanceTimersByTimeAsync(60_000)
-      expect(await first).toMatchObject({ outcome: "check-timed-out", summary: expect.stringContaining("next pass") })
-      expect(m.state).toMatchObject({ currentVersion: "0.1.0-alpha.805", latestVersion: latest, waitingInstalled: true, failedVersions: [], consecutiveFailures: 1 })
+      await first
+      expect(output).toEqual([expect.stringMatching(/^self-update: check-timed-out: .*next pass/)])
+      expect(m.state).toMatchObject({ outcome: "check-timed-out", currentVersion: "0.1.0-alpha.805", latestVersion: latest, waitingInstalled: true, failedVersions: [], consecutiveFailures: 1 })
       expect(m.deps.activate).not.toHaveBeenCalled()
       expect(m.deps.restartDaemon).not.toHaveBeenCalled()
       expect(m.intent).toBeNull()
 
       vi.setSystemTime(NOW + 3_600_000)
-      expect((await runSelfUpdate(m.deps)).outcome).toBe("updated")
+      await pass()
+      expect(output[1]).toMatch(/^self-update: updated: /)
       expect(m.deps.install).toHaveBeenCalledTimes(1)
       expect(m.deps.validate).toHaveBeenCalledTimes(2)
       expect(m.deps.restartDaemon).toHaveBeenCalledWith(latest)
-      expect(m.state).toMatchObject({ currentVersion: latest, failedVersions: [], consecutiveFailures: 0 })
+      expect(m.state).toMatchObject({ outcome: "updated", currentVersion: latest, failedVersions: [], consecutiveFailures: 0 })
+      if (process.env.GITHUB_ACTIONS) process.stdout.write(`${output.join("\n")}\n`)
     } finally {
       vi.useRealTimers()
     }
