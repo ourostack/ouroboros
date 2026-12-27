@@ -14,7 +14,7 @@
 //! had failed to answer.
 
 use super::*;
-use ouro_arc::HEARD_BY_EVERY_COPY;
+use ouro_arc::{ANSWERED_WHERE_IT_LANDS, HEARD_BY_EVERY_COPY};
 
 /// How often held messages are judged again.
 const JUDGE_EVERY: Duration = Duration::from_secs(2);
@@ -62,12 +62,6 @@ pub trait Copies: Send + Sync {
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
 }
 
-/// Whether each message of this sense comes to one machine, whose copy answers it, though a retry
-/// can bring it to another.
-fn answers_where_it_lands(sense_id: &str) -> bool {
-    matches!(sense_id, "teams" | "a2a")
-}
-
 impl Host {
     /// Tells this host about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<dyn Copies>) {
@@ -78,7 +72,7 @@ impl Host {
     /// of owed messages has its own check in `judge`: it can answer a whole chat.
     pub(super) fn answered_retry(&self, job: &Job) -> bool {
         // A card and a pause belong to one machine: no other copy can answer them for it.
-        if !answers_where_it_lands(&job.sense_id)
+        if !ANSWERED_WHERE_IT_LANDS.contains(&job.sense_id.as_str())
             || owed::is_owed_replay(&job.key)
             || job.is_handed()
             || job.is_control()
@@ -195,7 +189,7 @@ impl Host {
                 if say == Say::Act {
                     self.start(job.clone());
                 } else {
-                    if answers_where_it_lands(&job.sense_id) {
+                    if ANSWERED_WHERE_IT_LANDS.contains(&job.sense_id.as_str()) {
                         self.mark_peer_answer(&job.key);
                     }
                     self.complete_elsewhere(&job.key);
@@ -220,7 +214,7 @@ impl Host {
             .owed_in_chat(&p.transport, &p.conversation_id, since);
         if let Ok(mut owed) = owed {
             owed.retain(|m| {
-                let done = match answers_where_it_lands(&job.sense_id) {
+                let done = match ANSWERED_WHERE_IT_LANDS.contains(&job.sense_id.as_str()) {
                     true => copies.answered(&m.inbound_key),
                     false => copies.done(&m.inbound_key),
                 };

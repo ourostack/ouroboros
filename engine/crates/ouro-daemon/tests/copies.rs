@@ -21,7 +21,7 @@ use ouro_daemon::{
     TurnRequest, build_sense_host, ensure_sense_token,
 };
 use ouro_mind::LaneName;
-use ouro_sense_host::host::{Copies as _, Host};
+use ouro_sense_host::host::{Copies as _, Host, Say};
 use ouro_sense_sdk::telemetry::NullSink;
 use ouro_sense_sdk::transport::{Connection, Connector, duplex};
 use ouro_sense_sdk::{
@@ -2661,6 +2661,34 @@ fn a_teams_answer_that_never_arrived_does_not_silence_the_copy_a_retry_reaches()
     assert_eq!(by(&reach.teams()), ["studio"]);
 }
 
+/// Neither copy's answer arrived, so neither leaves the message to the other when it tries again.
+#[test]
+fn a_teams_message_both_copies_failed_to_answer_is_still_each_ones_to_answer() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let reach = w.reach(&[&a, &b]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let message = reach.teams_message("one");
+    reach.bots.refuses.store(true, SeqCst);
+    let mut id = String::new();
+    for copy in [&a, &b] {
+        id = reach.teams_to(copy, &message, w.clock.now_ms());
+        assert!(copy.host.wait_idle(Duration::from_secs(30)));
+        w.clock.advance(1);
+        copy.copies.beat();
+    }
+    a.copies.beat();
+    let mut turns = a.store.recent_turns(T0, 50).unwrap().into_iter();
+    let turn = turns.find(|t| t.key.ends_with(&id)).unwrap();
+    for copy in [&a, &b] {
+        assert!(copy.copies.done(&turn.key) && !copy.copies.answered(&turn.key));
+        assert_ne!(copy.copies.given(&turn.key), Say::Done);
+        let again = format!("owed:build:{}", turn.key);
+        let say = copy.copies.say(&again, &turn.chat, "teams", None);
+        assert_ne!(say, Say::Done);
+    }
+}
+
 #[test]
 fn a_teams_answer_to_the_first_message_does_not_silence_the_rest_of_a_burst() {
     let w = World::new();
@@ -2994,7 +3022,6 @@ fn wait_for(what: &str, ready: impl Fn() -> bool) {
 
 mod reconnect {
     use super::*;
-    use ouro_sense_host::host::Say;
 
     fn without_imessage(w: &World) -> Copy {
         let mut studio = w.start("studio");
