@@ -337,6 +337,9 @@ pub trait TurnRunner: Send + Sync {
     /// `sense` is about to be handed a message to send; what goes with it can be readied here.
     fn sending(&self, _sense: &str) {}
 
+    /// The host obtained a receipt after the sending turn had already ended.
+    fn peer_delivered(&self, _host: &Host, _key: &str, _message_id: &str, _text: &str) {}
+
     /// Sends a message another session handed to a chat whose turn ended without saying it. A
     /// runner that keeps histories records it there too.
     fn send_handed(
