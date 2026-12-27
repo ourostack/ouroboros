@@ -298,17 +298,22 @@ fn a_quiet_watch_and_a_frozen_one_read_differently_without_changing_the_job() {
 
     let signal = |how: &str, target: String| {
         assert_eq!(w.job(&id), job);
+        let mut kill = std::process::Command::new("/bin/kill");
+        kill.args(["-s", how]);
+        // Linux kill can parse a negative group id as another signal.
+        if cfg!(target_os = "linux") {
+            kill.arg("--");
+        }
+        let sent = kill.arg(&target).output().unwrap();
         assert!(
-            std::process::Command::new("/bin/kill")
-                .args([how, &target])
-                .status()
-                .unwrap()
-                .success()
+            sent.status.success(),
+            "{how} {target}: {}",
+            String::from_utf8_lossy(&sent.stderr)
         );
     };
-    signal("-STOP", job.pid.to_string());
+    signal("STOP", job.pid.to_string());
     assert!(wait_for(|| w.listed(json!({}))["status"] == "unknown"));
-    signal("-STOP", format!("-{group}"));
+    signal("STOP", format!("-{group}"));
     assert!(wait_for(|| w.listed(json!({}))["status"] == "frozen"));
     let stopped = check();
     w.clock.advance(60_000);
@@ -336,7 +341,7 @@ fn a_quiet_watch_and_a_frozen_one_read_differently_without_changing_the_job() {
     assert_eq!(w.record(&id).wakes, 0);
     assert_eq!(w.job(&id), job);
 
-    signal("-CONT", format!("-{group}"));
+    signal("CONT", format!("-{group}"));
     assert!(wait_for(|| {
         check();
         w.listed(json!({}))["status"] == "watching"
