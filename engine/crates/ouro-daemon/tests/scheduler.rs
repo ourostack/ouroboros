@@ -2177,6 +2177,197 @@ fn a_guests_reminder_is_told_only_what_was_said_in_its_chat() {
 }
 
 #[test]
+fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "first", json!({}));
+    let sent = parse_iso8601_utc_ms("2026-12-10T08:03:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(sent + 60_000));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    let event = ouro_arc::InboundEvent {
+        transport: "teams",
+        idempotency_key: "teams:synthetic-ask",
+        payload: &json!({"params":{"sent_at":sent}}),
+    };
+    daemon
+        .arc_store()
+        .unwrap()
+        .record_inbound(&event, sent + 500)
+        .unwrap();
+    let path = "habits/round.md";
+    let write = |content: &str| {
+        format!(
+            "/tool write_file {}",
+            json!({"path":path,"content":content})
+        )
+    };
+    let mut ask = TurnRequest::new(
+        "combined",
+        &write("---\ncadence: 1h\nhabit_origin: {\"kind\":\"self\"}\n---\nCheck the tide."),
+    );
+    ask.transport = Some("teams".into());
+    ask.trust = Trust::Family;
+    ask.friend_id = Some("fixture-requester".into());
+    ask.sender_name = Some("Robin".into());
+    ask.claimed_name = Some("not-the-requester".into());
+    ask.beside = Some(true);
+    ask.inbound_key = Some(format!("side:{}", event.idempotency_key));
+    ask.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "fixture-harbour".into(),
+        message_id: Some("private-message-id".into()),
+        in_reply_to: None,
+    });
+    daemon
+        .run_turn_unjournaled(&ask, &SyntheticModel, CancelToken::new())
+        .unwrap();
+    let file = || std::fs::read_to_string(root.join(path)).unwrap();
+    let made = file();
+    assert!(made.contains("fixture-requester") && made.contains("teams:fixture-harbour"));
+    assert!(!made.contains("not-the-requester") && !made.contains("private-message-id"));
+    let original = made
+        .lines()
+        .find(|l| l.starts_with("habit_origin:"))
+        .unwrap();
+    for message in [
+        write("---\ncadence: 2h\n---\nCheck the morning tide."),
+        r#"/tool tune_habit {"id":"round","cadence":"3h"}"#.into(),
+    ] {
+        clock.advance(60_000);
+        let mut edit = TurnRequest::new("other-chat", &message);
+        edit.trust = Trust::Family;
+        edit.friend_id = Some("fixture-editor".into());
+        daemon.run_turn(&edit, &SyntheticModel).unwrap();
+        assert!(file().contains(original));
+    }
+
+    // The other machine gets the file alone: no journal, database, friends or history.
+    let copy = make_bundle(dir.path(), "second", json!({}));
+    std::fs::copy(root.join(path), copy.join(path)).unwrap();
+    let other = Arc::new(Daemon::open(&copy).unwrap().with_clock(clock.clone()));
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(|_, _| {
+        Ok(vec![
+            ModelEvent::TextDelta("Checked.".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ])
+    })));
+    let scheduler =
+        BackgroundScheduler::new(other.clone(), model.clone(), SchedulerConfig::default());
+    assert_eq!(scheduler.tick().habits_ran, ["round"]);
+    clock.advance(1);
+    run_habit_now_on_daemon(&other, model.clone(), "round").unwrap();
+    let lanes = ouro_daemon::LaneExecutorRegistry::new(model.clone());
+    other.set_lane_executors(lanes.with_inner(model.clone()));
+    let mut run = TurnRequest::new("editor", r#"/tool run_habit_now {"id":"round"}"#);
+    run.trust = Trust::Family;
+    other.run_turn(&run, &SyntheticModel).unwrap();
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    for request in requests {
+        let opening = request.messages.last().unwrap();
+        let evidence = turn_context_of(opening).unwrap();
+        assert!(evidence.contains(r#"answering "Robin (friend_id: fixture-requester)" in chat "teams:fixture-harbour" at 2026-12-10T08:03:00Z"#), "{evidence}");
+        assert!(!evidence.contains("reply_to:") && !evidence.contains("fixture-editor"));
+        assert!(
+            opening.text().contains("Check the morning tide.")
+                && opening.text().contains("Rhythm: 3h")
+        );
+        assert!(request.tools.iter().any(|t| t.name == "send_message"));
+    }
+    // A run with guest trust is never told who asked.
+    let lower = json!({
+        "path": path, "old": "cadence: 3h", "new": "cadence: 3h\ntrust: acquaintance"
+    });
+    for message in [
+        format!("/tool edit_file {lower}"),
+        r#"/tool run_habit_now {"id":"round"}"#.into(),
+    ] {
+        clock.advance(1);
+        run.message = message;
+        other.run_turn(&run, &SyntheticModel).unwrap();
+    }
+    assert_eq!(model.call_count(), 4);
+    let guest = model.requests().pop().unwrap();
+    let seen = format!("{:?}", guest.messages);
+    assert!(seen.contains("trust: Acquaintance"));
+    assert!(
+        !seen.contains("Robin")
+            && !seen.contains("fixture-requester")
+            && !seen.contains("fixture-harbour"),
+        "{seen}"
+    );
+}
+
+#[test]
+fn a_habit_made_by_a_scheduled_run_says_the_agent_made_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "self-made", json!({}));
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let call = json!({"path":"habits/tide.md","content":"---\ncadence: 1h\n---\nCheck tide."});
+    let mut ask = TurnRequest::new(
+        "chat",
+        &format!(
+            "/tool schedule_task {}",
+            json!({"title":"Later","prompt":"Set it up.","in_minutes":5})
+        ),
+    );
+    ask.trust = Trust::Family;
+    daemon.run_turn(&ask, &SyntheticModel).unwrap();
+    clock.advance(6 * 60_000);
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, step| {
+        Ok(if step == 0 {
+            vec![
+                ModelEvent::Block(ContentBlock::tool_use("new", "write_file", call.clone())),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ]
+        } else {
+            vec![
+                ModelEvent::TextDelta("Ready.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ]
+        })
+    }));
+    BackgroundScheduler::new(daemon, Arc::new(model), SchedulerConfig::default()).tick();
+    let made = std::fs::read_to_string(root.join("habits/tide.md")).unwrap();
+    assert!(made.contains(r#"habit_origin: {"kind":"self"}"#), "{made}");
+}
+
+#[test]
+fn a_habit_made_by_an_autonomous_run_is_not_an_unattributed_legacy_habit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "self-made", json!({}));
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let daemon = Daemon::open(&root).unwrap().with_clock(clock);
+    let maker = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        |_, step| {
+            if step == 0 {
+                let patch = "*** Begin Patch\n*** Add File: habits/tide.md\n+---\n+cadence: 1h\n+---\n+Check tide.\n*** End Patch";
+                return Ok(vec![
+                    ModelEvent::Block(ContentBlock::tool_use(
+                        "new",
+                        "apply_patch",
+                        json!({"patch":patch}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]);
+            }
+            Ok(vec![
+                ModelEvent::TextDelta("Ready.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        },
+    )));
+    run_habit_now_on_daemon(&daemon, maker, "heartbeat").unwrap();
+    let model = Arc::new(RecordingModel::new());
+    for id in ["tide", "heartbeat"] {
+        run_habit_now_on_daemon(&daemon, model.clone(), id).unwrap();
+    }
+    let evidence = model.evidence.lock().unwrap();
+    assert!(evidence[0].contains("You set this habit up yourself"));
+    assert!(!evidence[1].contains("up yourself") && !evidence[1].contains("Habit set up"));
+}
+
+#[test]
 fn a_habit_reads_its_history_at_its_present_trust() {
     for (trust, whole) in [("acquaintance", false), ("family", true)] {
         let dir = tempfile::tempdir().unwrap();

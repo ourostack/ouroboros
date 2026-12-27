@@ -8,8 +8,9 @@ use crate::error::{Result, io_err};
 use crate::store::{ArcStore, KIND_HABITS, Target};
 use crate::util::{sha256_hex, to_i64, validate_id};
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -23,6 +24,33 @@ pub struct HabitInput {
     pub status: Option<String>,
     pub frontmatter: BTreeMap<String, String>,
     pub body: String,
+}
+
+/// Historical context only, never a delivery target or a source of trust.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HabitOrigin {
+    Requested {
+        by: String,
+        chat: String,
+        at_ms: u64,
+    },
+    #[serde(rename = "self")]
+    SelfMade,
+}
+
+const ORIGIN: &str = "habit_origin";
+
+impl HabitOrigin {
+    pub fn from_record(body: &Value) -> Option<Self> {
+        let origin = serde_json::from_str(body["frontmatter"][ORIGIN].as_str()?).ok()?;
+        match &origin {
+            Self::Requested { by, chat, .. } if by.trim().is_empty() || chat.trim().is_empty() => {
+                None
+            }
+            _ => Some(origin),
+        }
+    }
 }
 
 /// Summary of syncing bundle habit markdown files into SQLite.
@@ -95,20 +123,87 @@ fn unquote(s: &str) -> String {
     s.to_string()
 }
 
-fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+fn frontmatter(text: &str) -> Option<(&str, &str, &str)> {
     let mut lines = text.split_inclusive('\n');
     let first = lines.next()?;
-    if first.trim_end() != "---" {
+    if first.strip_prefix('\u{feff}').unwrap_or(first).trim_end() != "---" {
         return None;
     }
-    let mut fm = BTreeMap::new();
     let mut consumed = first.len();
     for line in lines {
-        consumed += line.len();
         if line.trim_end() == "---" {
-            return Some((fm, text[consumed..].to_string()));
+            return Some((first, &text[first.len()..consumed], &text[consumed..]));
         }
+        consumed += line.len();
+    }
+    None
+}
+
+/// A new definition gets the creating turn's origin, never one copied from a template.
+/// Replacing the file keeps its original line, including its absence in older habits.
+pub fn with_habit_origin<'a>(
+    text: &'a str,
+    previous: Option<&str>,
+    origin: Option<&HabitOrigin>,
+) -> Cow<'a, str> {
+    let Some((opening, head, tail)) = frontmatter(text) else {
+        return Cow::Borrowed(text);
+    };
+    fn key(line: &str) -> Option<&str> {
+        line.split_once(':')
+            .map(|(k, _)| k.trim())
+            .filter(|k| !k.is_empty())
+    }
+    let is_origin = |line: &&str| key(line) == Some(ORIGIN);
+    let definition = |head: &str| head.lines().filter_map(key).any(|k| k != ORIGIN);
+    let old = previous
+        .and_then(frontmatter)
+        .filter(|(_, head, _)| definition(head));
+    let original = match old {
+        Some((_, head, _)) => head.lines().rfind(is_origin).map(str::to_owned),
+        None => origin.map(|o| format!("{ORIGIN}: {}", json!(o))),
+    };
+    if head.lines().filter(is_origin).eq(original.as_deref()) {
+        return Cow::Borrowed(text);
+    }
+    let mut kept = String::from(opening);
+    for line in head.split_inclusive('\n') {
+        if key(line) != Some(ORIGIN) {
+            kept.push_str(line);
+        }
+    }
+    if definition(head)
+        && let Some(line) = original
+    {
+        kept.push_str(&line);
+        kept.push_str(if opening.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        });
+    }
+
+    kept.push_str(tail);
+    if kept == text {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(kept)
+    }
+}
+
+/// Whether `text` would replace a habit with the start of one whose header isn't closed yet. The
+/// part that closes it couldn't tell whose habit it had been.
+pub fn cuts_habit_header(previous: &str, text: &str) -> bool {
+    let first = text.lines().next().unwrap_or_default();
+    frontmatter(previous).is_some()
+        && first.trim_start_matches('\u{feff}').trim_end() == "---"
+        && frontmatter(text).is_none()
+}
+
+fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {
+    let (_, head, tail) = frontmatter(text)?;
+    let mut fm = BTreeMap::new();
+    for line in head.lines() {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             if !key.is_empty() {
@@ -116,7 +211,12 @@ fn split_frontmatter(text: &str) -> Option<(BTreeMap<String, String>, String)> {
             }
         }
     }
-    None
+    Some((
+        fm,
+        tail.split_once('\n')
+            .map_or("", |(_, body)| body)
+            .to_string(),
+    ))
 }
 
 impl ArcStore {
