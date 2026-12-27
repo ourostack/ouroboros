@@ -586,6 +586,7 @@ function writePendingSync(
     firstFailedAt: previousFirst ?? failedAt,
     consecutiveFailures: (previous?.consecutiveFailures ?? 0) + 1,
     ...(push ? { push } : {}),
+    ...(Array.isArray(pending?.recoveredPushes) ? { recoveredPushes: pending.recoveredPushes } : {}),
     ...(repairRef === undefined ? {} : { repairRef }),
   }
   writeJsonAtomicSync(pendingSyncPath(agentRoot), keepRestore ? { ...pending, push } : record)
@@ -1884,7 +1885,8 @@ function notifyBundleSync(agentRoot: string, record: Record<string, unknown> | n
     }
   }
   // Finish any interrupted deliveries before considering a newer push failure.
-  if (restore && hasRemote && Array.isArray(record?.recoveredPushes)) {
+  if (restore && Array.isArray(record?.recoveredPushes)) {
+    if (!hasRemote) return
     for (const entry of record.recoveredPushes) {
       const ended = parsePushStreak(entry)
       const at = asRecord(entry)?.recoveredAt
