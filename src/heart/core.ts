@@ -1053,6 +1053,13 @@ function toolResultIndicatesFailure(content: string): boolean {
     || normalized.startsWith("rejected:")
 }
 
+const NEVER_RAN = "not run:"
+
+/** A held call's answer in history. Nothing was tried, so it neither settles an earlier failed change nor leaves a new one owed. */
+function neverRan(text: string): string {
+  return `${NEVER_RAN} ${text.replace(/^rejected: /, "")}`
+}
+
 function requiredToolResultSucceeded(name: string, content: string, args: Record<string, string>, validate?: (name: string, result: string, args: Record<string, string>) => boolean): boolean {
   if (toolResultIndicatesFailure(content)) return false
   return validate?.(name, content, args) ?? true
@@ -1105,7 +1112,10 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     if (message?.role !== "tool") continue
     const content = messageContentText(message.content)
     const effect = effectsByCallId.get(message.tool_call_id)
-    if (!effect) continue
+    if (!effect || content.startsWith(NEVER_RAN)) continue
+    // Older turns saved the guard's coded reason or the standing permission's JSON, sometimes with a budget note.
+    if (/ \(code: guardrail-blocked\)(?:$|\n\n\[step budget\])/.test(content)
+      || content.startsWith('{"ok":false,"error":{"code":"routine_action_denied",')) continue
     if (toolResultIndicatesFailure(content)) {
       if (index < current.index) failedEffects.set(effect.fingerprint, effect)
     } else {
@@ -2950,12 +2960,12 @@ async function runCountedTurn(
           if (entry.call.name === FIND_TOOLS_NAME) continue
           if (!relationship && !toolSelection.engine.some((tool) => tool.function.name === entry.call.name)) continue
           const prepared = await preflightToolCall(entry.call.name, validatedCallArguments.get(entry.call)!, augmentedToolContext)
-          if (prepared.kind !== "ready") preflightRejections.set(entry.call.id, prepared.text)
+          if (prepared.kind !== "ready") preflightRejections.set(entry.call.id, neverRan(prepared.text))
         }
         if (preflightRejections.size > 0) {
           streamCallbackBuffer?.discard()
           keepRefusedToolBatch(msg, result.toolCalls.map((call) => preflightRejections.get(call.id)
-            ?? "rejected: another call in this batch failed current authorization; no handler was executed."))
+            ?? neverRan("another call in this batch failed current authorization; no handler was executed.")))
           continue
         }
         const habitBlockReason = await habitToolBatchBlockReason(
@@ -3000,6 +3010,7 @@ async function runCountedTurn(
           callbacks.onToolStart(soleTerminalCall.name, terminalArgs)
           let terminalResult: string
           let terminalSucceeded = false
+          let terminalRefused = false
           try {
             if (options?.execTool && !relationship) {
               await callbacks.onToolDispatch?.(soleTerminalCall.name)
@@ -3011,6 +3022,7 @@ async function runCountedTurn(
                 ? `error: ${execution.error instanceof Error ? execution.error.message : String(execution.error)}`
                 : execution.text
               terminalSucceeded = execution.kind === "handler_succeeded"
+              terminalRefused = execution.kind === "rejected_before_handler"
             }
           } catch (error) {
             terminalResult = error instanceof Error ? `error: ${error.message}` : `error: ${String(error)}`
@@ -3022,8 +3034,9 @@ async function runCountedTurn(
           )
           pushGenerated(msg)
           const shieldedTerminalResult = shieldDelegatedBanner(terminalResult)
-          pushGenerated({ role: "tool", tool_call_id: soleTerminalCall.id, content: shieldedTerminalResult })
-          providerRuntime.appendToolOutput(soleTerminalCall.id, shieldedTerminalResult)
+          const receipt = terminalRefused ? neverRan(shieldedTerminalResult) : shieldedTerminalResult
+          pushGenerated({ role: "tool", tool_call_id: soleTerminalCall.id, content: receipt })
+          providerRuntime.appendToolOutput(soleTerminalCall.id, receipt)
           callbacks.onTextChunk(terminalResult)
           completion = { answer: terminalResult, intent: terminalSucceeded ? "complete" : "blocked" }
           outcome = terminalSucceeded ? "settled" : "blocked"
@@ -3755,7 +3768,8 @@ async function runCountedTurn(
           callbacks.onToolStart(tc.name, args);
           let toolResult: string;
           let success: boolean;
-          let invoked = false;
+          // Only an explicit pre-handler refusal proves nothing ran. An exception leaves dispatch unknown.
+          let invoked: boolean | undefined;
           const toolImages: ToolResultImage[] = [];
           const withToolImageSink = (context: ToolContext | undefined): ToolContext | undefined => context
             ? { ...context, attachToolImages: (images: ToolResultImage[]) => { toolImages.push(...images) } }
@@ -3798,7 +3812,7 @@ async function runCountedTurn(
           }
           if (success && !hasRecordedToolCall(toolLoopState, tc.name, args)) lastProgressIteration = providerIterations;
           const fittedResult = shieldDelegatedBanner(fitToolOutputForModel(tc.name, rewriteToolResultForModel(tc.name, toolResult, toolFrictionLedger)));
-          const modelResult = withBudgetNote(fittedResult, isLastCall(tc), candidateToolNames)
+          const modelResult = withBudgetNote(invoked === false ? neverRan(fittedResult) : fittedResult, isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });
           providerRuntime.appendToolOutput(tc.id, modelResult);
           if (!success) augmentedToolContext?.habitSession?.recordError?.(toolResult);
@@ -3829,7 +3843,7 @@ async function runCountedTurn(
             name: tc.name,
             reason: "dispatched",
             globallyResolvable: typeof dispatchedDefinition?.handler === "function",
-            invoked,
+            invoked: invoked === true,
             sideEffect: success && changesState,
           })
           recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success);

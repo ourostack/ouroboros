@@ -94,7 +94,7 @@ import * as identity from "../../heart/identity"
 import type { ChannelCallbacks, ProviderRuntime, RunAgentOptions } from "../../heart/core"
 import type { TurnResult } from "../../heart/streaming"
 import type { ToolDefinition } from "../../repertoire/tools-base"
-import { houseRestartTool, houseStatusTool, loadSampleProductNow, sampleToolsWithCeiling } from "../test-helpers/sample-product"
+import { houseRestartTool, houseStatusTool, loadSampleProductNow, ownerRestartTools, sampleToolsWithCeiling } from "../test-helpers/sample-product"
 
 async function setupMinimax() {
   vi.mocked(identity.loadAgentConfig).mockReturnValue({
@@ -313,6 +313,52 @@ describe("relationship-scoped canonical option boundaries", () => {
     })
     expect(authorize).toHaveBeenCalledWith("house_status", {})
     expect(custom).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: "write_file", args: { path: "/mock/repo/caretaker/agent.json", content: "fixture" }, reason: "guardrail-blocked", failed: true },
+    { name: "write_file", args: { path: "/mock/repo/caretaker/agent.json", content: "fixture" }, reason: "guardrail-blocked", failed: false },
+    { name: "house_restart", args: { container: "fixture" }, reason: "routine_action_denied", failed: true },
+    { name: "write_file", args: { path: "note.txt", content: "fixture" }, reason: "relationship revoked", failed: false, denyAt: 1 },
+    { name: "habit_cancel", args: { habit: "fixture", evidence: `capture:${"a".repeat(64)}` }, reason: "[delegated command] refused", failed: true, denyAt: 2 },
+  ])("a $reason refusal preserves the prior failure state ($failed) on repeat", async ({ name, args, reason, failed, denyAt }) => {
+    await loadSampleProductNow({ tools: ownerRestartTools })
+    const { resolveToolDefinition } = await import("../../repertoire/tools")
+    const { runAgent } = await import("../../heart/core")
+    const request = { role: "user" as const, content: "Apply the fixture change." }
+    const messages: ChatCompletionMessageParam[] = [request]
+    if (failed) messages.push(
+      { role: "assistant", tool_calls: [{ type: "function", id: "earlier", function: { name, arguments: JSON.stringify(args) } }] },
+      { role: "tool", tool_call_id: "earlier", content: "error: change failed" },
+    )
+    const live = context()
+    let checks = 0
+    const toolContext = {
+      ...live,
+      house: { standing: { kind: "denied", reason: "[delegated command] permission expired" } },
+      relationshipAuthorization: {
+        ...live.relationshipAuthorization, profileId: "sample-owner", advertisedToolNames: [name, "settle"],
+        authorizeTool: (tool: string) => tool === name && ++checks === denyAt
+          ? { allowed: false as const, reason }
+          : { allowed: true as const, receiptId: "fixture" },
+      },
+    }
+    const execTool = vi.fn()
+    const options = { tools: [resolveToolDefinition(name)!.tool], toolContext, execTool, toolChoiceRequired: false }
+    mockCreate.mockReturnValueOnce(call(name, args)).mockReturnValueOnce(call("settle", { answer: "I couldn't make the change.", intent: "blocked" }))
+    const first = await runAgent(messages, makeCallbacks(), "telegram", undefined, options)
+    expect(first.outcome).toBe("blocked")
+    expectRefusalKept(messages, `selection-${name}`, reason)
+    expectRefusalKept(messages, `selection-${name}`, "not run:")
+    if (name === "habit_cancel") expect(first.completion?.answer).toBe("relationship authorization required: [delegated command] refused (code: not-allowed)")
+
+    messages.push(request)
+    mockCreate.mockReset().mockImplementation(() => makeStream([makeChunk("Nothing changed.")]))
+    const result = await runAgent(messages, makeCallbacks(), "telegram", undefined, options)
+    const offered = mockCreate.mock.calls[0][0].tools.map((tool: { function: { name: string } }) => tool.function.name)
+    expect(offered).toEqual(failed ? [name] : expect.arrayContaining(["settle"]))
+    expect(result.outcome).toBe(failed ? "blocked" : "settled")
+    expect(execTool).not.toHaveBeenCalled()
   })
 
   it("refuses a turn whose own tool list has one its relationship was not granted, before the model is called", async () => {
