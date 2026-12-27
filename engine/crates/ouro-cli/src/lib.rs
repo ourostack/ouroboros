@@ -4674,8 +4674,8 @@ fn execute_for_bundle(
                         }
                     );
                     let mut lines = vec![headline.clone()];
-                    let update = Some(auto_update::read_state())
-                        .filter(|_| cfg!(target_os = "macos") && daemon.bundle().agent.auto_update)
+                    let update = (cfg!(target_os = "macos") && daemon.bundle().agent.auto_update)
+                        .then(auto_update::read_state)
                         .and_then(|state| auto_update::no_answer(&state));
                     if let Some(says) = update {
                         lines.push(format!("  update: {says}"));
