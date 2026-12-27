@@ -2118,9 +2118,10 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     let board = |at| view.board(at, None).render().unwrap();
     let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
     hear(note.clone());
+    // Its job doesn't exist, so the step has a watch that isn't looking.
     let seen = board(now);
     assert!(
-        seen.contains("nobody linked: #1 front; watch print on studio: #2 back"),
+        seen.contains("nobody linked: #1 front; watch print on studio (not looking): #2 back"),
         "{seen}"
     );
     assert!(board(now + 1).contains("nobody linked: #1 front; #2 back"));
