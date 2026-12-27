@@ -3332,6 +3332,10 @@ impl Daemon {
                 self.bundle().agent.name
             )
         };
+        let shared = providers::backups_on_the_same_sign_in(&self.bundle().agent);
+        let message = shared
+            .iter()
+            .fold(message, |m, s| format!("{m} {}.", s.says()));
         let mut status = json!({
             "status": status_label,
             "message": message,
@@ -3368,6 +3372,9 @@ impl Daemon {
                 &self.redactor,
             ),
         });
+        if !shared.is_empty() {
+            status["backups_share_sign_in"] = json!(shared);
+        }
         if let Some(copies) = self.copies() {
             status["waiting_for_home"] = json!(copies.waiting()?);
         }
@@ -6038,6 +6045,14 @@ impl Daemon {
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
         cfg.waiting = waiting(req, self.asked_at(req));
         cfg.rest_enabled = true;
+        cfg.on_backup = Some(ouro_core::BackupTeller(Arc::new(
+            heart::backup_model::Notice::new(
+                self.bundle().root(),
+                req.trust == Trust::Family && req.friend_id.is_some() && req.group.is_none(),
+                self.clock.clone(),
+                self.sink.clone(),
+            ),
+        )));
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
             "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
         })).or_else(|| {

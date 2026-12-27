@@ -2,6 +2,7 @@
 //! the tools the agent uses to set its own rhythm, the promise sweep, and the upkeep that keeps
 //! `state/` bounded.
 
+pub(crate) mod backup_model;
 mod cares;
 pub mod copies;
 pub mod git;

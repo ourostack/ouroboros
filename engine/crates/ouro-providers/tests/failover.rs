@@ -1,7 +1,7 @@
 use crate::common::*;
 use ouro_core::exec::{
-    CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    StopReason,
+    BackupTeller, CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, OnBackup, StandIn, StopReason,
 };
 use ouro_core::telemetry::{Level, MemorySink};
 use ouro_providers::{
@@ -19,6 +19,8 @@ type Outcome = Result<Vec<Result<ModelEvent, ModelError>>, ModelError>;
 struct Scripted {
     outcomes: Mutex<VecDeque<Outcome>>,
     models: Mutex<Vec<String>>,
+    /// The text of every message of its newest request, in order.
+    heard: Mutex<Vec<String>>,
 }
 
 impl Scripted {
@@ -26,6 +28,7 @@ impl Scripted {
         Arc::new(Self {
             outcomes: Mutex::new(outcomes.into()),
             models: Mutex::new(Vec::new()),
+            heard: Mutex::default(),
         })
     }
 
@@ -44,6 +47,7 @@ impl Scripted {
 impl ModelExecutor for Scripted {
     fn complete(&self, request: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         self.models.lock().unwrap().push(request.model.clone());
+        *self.heard.lock().unwrap() = request.messages.iter().map(|m| m.text()).collect();
         let next = self
             .outcomes
             .lock()
@@ -220,6 +224,55 @@ fn in_stream_outage_before_first_event_fails_over() {
     let (c, _) = chain(vec![entry("a", "m1", &a), entry("b", "m2", &b)]);
     assert_eq!(text_of(&events(&c, &req("x"))), "b");
     assert_eq!(c.transitions().len(), 1);
+}
+
+/// Words the note as who is out, and keeps what it is told of the answers.
+#[derive(Default)]
+struct Teller(Mutex<Vec<(String, bool, bool)>>);
+
+impl OnBackup for Teller {
+    fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
+        let out: Vec<&str> = stand_in.out.iter().map(|(name, _)| name.as_str()).collect();
+        Some(format!("<{} for {}>", stand_in.backup, out.join(",")))
+    }
+
+    fn answered(&self, main: &str, by_backup: bool, ends_turn: bool) {
+        let answer = (main.to_string(), by_backup, ends_turn);
+        self.0.lock().unwrap().push(answer);
+    }
+}
+
+/// The main model stops partway, the first backup's account has lost Copilot, the second finishes.
+#[test]
+fn a_backup_that_takes_over_mid_answer_is_told_and_only_a_whole_answer_counts() {
+    let a = Scripted::new(vec![Ok(vec![
+        Ok(ModelEvent::TextDelta("Hel".into())),
+        Err(ModelError::Unavailable("cut".into())),
+    ])]);
+    let no_access = map_http_error(403, &[], "unauthorized: not licensed to use Copilot\n");
+    assert!(matches!(no_access, ModelError::Invalid(_)));
+    let b = Scripted::new(vec![Err(no_access)]);
+    let c = Scripted::new(vec![Scripted::ok("lo")]);
+    let (chain, _) = chain(vec![
+        entry("a", "m1", &a),
+        entry("b", "m2", &b),
+        entry("c", "m3", &c),
+    ]);
+    let teller = Arc::new(Teller::default());
+    let mut request = req("m1");
+    request.on_backup = Some(BackupTeller(teller.clone()));
+    assert_eq!(text_of(&events(&chain, &request)), "Hello");
+
+    let heard = c.heard.lock().unwrap().clone();
+    let [.., asked, partial, go_on] = heard.as_slice() else {
+        panic!("{heard:?}")
+    };
+    assert!(asked.contains("<c/m3 for a/m1,b/m2>"), "{asked}");
+    assert_eq!(partial, "Hel");
+    assert!(go_on.starts_with("Continue seamlessly"), "{go_on}");
+    assert!(!a.heard.lock().unwrap().concat().contains('<'));
+    let answers = teller.0.lock().unwrap().clone();
+    assert_eq!(answers, [("a/m1".to_string(), true, true)]);
 }
 
 #[test]
