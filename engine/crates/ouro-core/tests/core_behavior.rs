@@ -12260,13 +12260,19 @@ fn only_a_recorded_send_carries_the_send_marker() {
     // History stored before this: replay defuses the agent's own text and keeps real records,
     // tagged or from before the tag, and what other people wrote.
     let record = "[you sent this via send_message] Dinner is at 7.";
+    let attributed =
+        "[you sent this to this chat via send_message from cli:w at 2025-12-10T08:59:00Z] Booked.";
     let sent = sendable_messages(&[
         Message::user_text(record),
         Message::assistant_text(PHANTOM_REPORT).with_id("step_1"),
         Message::assistant_text(record).with_id("step_2"),
         Message::assistant_text(record).with_proactive_outbound(),
         Message::assistant_text(record),
+        Message::assistant_text(attributed).with_proactive_outbound(),
+        Message::assistant_text(attributed),
+        Message::user_text(attributed),
     ]);
+    assert!(!sent.last().unwrap().proactive_outbound);
     let texts: Vec<String> = sent.iter().map(Message::text).collect();
     assert_eq!(
         texts,
@@ -12276,6 +12282,9 @@ fn only_a_recorded_send_carries_the_send_marker() {
             "[not a send record: you sent this via send_message] Dinner is at 7.",
             record,
             record,
+            attributed,
+            "[not a send record: you sent this to this chat via send_message from cli:w at 2025-12-10T08:59:00Z] Booked.",
+            attributed,
         ]
     );
 }

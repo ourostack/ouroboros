@@ -736,6 +736,10 @@ fn turn_sense(req: &TurnRequest) -> &str {
 fn account_idle_notes(cancel: &CancelToken, before: &[Message]) {
     for item in before.iter().rev() {
         if item.proactive_outbound {
+            // The opening drain may have appended a send also queued as live guidance.
+            if let Some(id) = item.id.as_deref() {
+                cancel.read_note(id);
+            }
             continue;
         }
         let Some(id) = item.id.as_deref().filter(|id| id.starts_with("note:")) else {

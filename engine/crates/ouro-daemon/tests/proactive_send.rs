@@ -693,14 +693,26 @@ struct World {
 
 impl World {
     fn new() -> Self {
-        Self::in_dir(tempfile::tempdir().unwrap())
+        Self::in_dir(
+            tempfile::tempdir().unwrap(),
+            Arc::new(ouro_core::SystemClock),
+        )
     }
 
-    fn in_dir(dir: tempfile::TempDir) -> Self {
+    fn at_send_time() -> (Self, Arc<ouro_core::ManualClock>) {
+        let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+        (
+            Self::in_dir(tempfile::tempdir().unwrap(), clock.clone()),
+            clock,
+        )
+    }
+
+    fn in_dir(dir: tempfile::TempDir, clock: Arc<dyn ouro_core::Clock>) -> Self {
         let root = bundle(dir.path());
         let daemon = Arc::new(
             Daemon::open(&root)
                 .unwrap()
+                .with_clock(clock)
                 .with_extra_tools(Arc::new(Book)),
         );
         let model = Arc::new(SeeingModel::default());
@@ -810,7 +822,7 @@ impl World {
     fn records(&self, session: &str) -> Vec<String> {
         self.history(session)
             .into_iter()
-            .filter(|(role, text)| role == "assistant" && text.starts_with("[you sent this via "))
+            .filter(|(role, text)| role == "assistant" && text.starts_with("[you sent this "))
             .map(|(_, text)| text)
             .collect()
     }
@@ -861,9 +873,94 @@ fn assert_seen_before(shown: &[(Role, String)], record: &str, prompt: &str) {
     assert!(recorded_at < asked_at, "{shown:?}");
 }
 
+fn sent_by(session: &str, text: &str) -> String {
+    format!(
+        "[you sent this to this chat via send_message from {session} at 2023-11-14T22:13:20Z] {text}"
+    )
+}
+
+#[test]
+fn a_fresh_turn_sees_who_sent_the_second_line_and_when() {
+    let mut seen = Vec::new();
+    let line = "The bridge is open.";
+    let question = "Did the second line go out?";
+    for _ in 0..3 {
+        let (world, clock) = World::at_send_time();
+        world.inbound(
+            "bridge",
+            "Give me the first line. Another session will send the second.",
+        );
+        let host = world.daemon.sense_host().unwrap();
+        assert!(host.wait_idle(WAIT));
+        let receipt = world.send_message("cli:dispatch", "bridge", line);
+        assert_eq!(receipt["delivered"], true, "{receipt}");
+        clock.advance(60_000);
+        world.inbound("bridge", question);
+        assert!(host.wait_idle(WAIT));
+
+        let sent = world.outbox.sent();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[1], ("bridge".into(), line.into()));
+        assert!(sent.iter().all(|(_, text)| !text.contains("cli:dispatch")));
+        let requests = world.model.requests.lock().unwrap();
+        let next = requests.last().unwrap();
+        assert!(next.messages.last().unwrap().text().contains(question));
+        let messages = ouro_core::message::sendable_messages(&next.messages);
+        let records: Vec<_> = messages.iter().filter(|m| m.proactive_outbound).collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].role, Role::Assistant);
+        seen.push(records[0].text());
+    }
+    assert_eq!(seen, vec![sent_by("cli:dispatch", line); 3]);
+}
+
+#[test]
+fn a_live_send_taken_by_the_turn_stays_in_its_history_once() {
+    let (world, clock) = World::at_send_time();
+    let host = world.daemon.sense_host().unwrap();
+    let ask = format!(r#"/tool sense_status {{"note":"{HOLD}"}}"#);
+    world.deliver_from(FAMILY_PHONE, "bridge", &ask);
+    world.model.wait_until_held();
+
+    let recorder = world.daemon.outbound_recorder("send_message");
+    let line = "The bridge is open.";
+    let send = || {
+        recorder
+            .send(&host, "imessage", "bridge", line, "bridge-1", Some("cli:w"))
+            .unwrap()
+    };
+    assert!(send().steered);
+    clock.advance(60_000);
+    assert!(send().replayed);
+    world.model.release();
+    assert!(host.wait_idle(WAIT));
+    let words = sent_by("cli:w", line);
+    let shown = |request: &ModelRequest| {
+        request
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text == &words))
+            .count()
+    };
+    assert_eq!(
+        shown(world.model.requests.lock().unwrap().last().unwrap()),
+        1
+    );
+    assert!(world.records("imessage:bridge").is_empty());
+    world.inbound("bridge", "Did it go out?");
+    assert_eq!(
+        shown(world.model.requests.lock().unwrap().last().unwrap()),
+        1
+    );
+    let sent = world.outbox.sent();
+    assert_eq!(sent.iter().filter(|(_, text)| text == line).count(), 1);
+    assert!(sent.iter().all(|(_, text)| !text.contains("cli:w")));
+}
+
 #[test]
 fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_message() {
-    let world = World::new();
+    let (world, _) = World::at_send_time();
     let text = "Your package arrived at the front desk.";
     let receipt = world.send_message("cli:owner", "chat-1", text);
     assert_eq!(receipt["delivered"], true);
@@ -872,7 +969,7 @@ fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_messa
     assert!(receipt.get("session_record").is_none(), "{receipt}");
     assert_eq!(world.outbox.sent(), vec![("chat-1".into(), text.into())]);
 
-    let record = format!("[you sent this via send_message] {text}");
+    let record = sent_by("cli:owner", text);
     let reply = world.inbound("chat-1", "Thanks! Which desk?");
     assert!(reply.contains("Which desk?"), "{reply}");
     assert_seen_before(
@@ -919,7 +1016,7 @@ fn a_delivered_send_message_whose_history_cannot_be_saved_says_so() {
 
 #[test]
 fn a_control_api_send_is_recorded_once_even_when_the_request_is_retried() {
-    let world = World::new();
+    let (world, _) = World::at_send_time();
     let server = ControlServer::start(
         Arc::clone(&world.daemon),
         world.model.clone(),
@@ -949,7 +1046,7 @@ fn a_control_api_send_is_recorded_once_even_when_the_request_is_retried() {
     assert!(retry.get("session_record").is_none(), "{retry}");
     assert_eq!(world.outbox.sent().len(), 1);
 
-    let record = "[you sent this via the Control API] Running ten minutes late.";
+    let record = "[you sent this to this chat via the Control API at 2023-11-14T22:13:20Z] Running ten minutes late.";
     world.inbound("chat-2", "No problem, see you soon.");
     assert_seen_before(
         &world.model.shown_with("No problem, see you soon."),
@@ -961,7 +1058,7 @@ fn a_control_api_send_is_recorded_once_even_when_the_request_is_retried() {
 
 #[test]
 fn a_send_into_a_conversation_whose_turn_is_running_lands_when_that_turn_ends() {
-    let world = World::new();
+    let (world, _) = World::at_send_time();
     world.deliver("chat-3", &format!("{HOLD} Are we still on for tonight?"));
     world.model.wait_until_held();
 
@@ -982,7 +1079,7 @@ fn a_send_into_a_conversation_whose_turn_is_running_lands_when_that_turn_ends() 
         history.last().unwrap(),
         &(
             "assistant".to_string(),
-            "[you sent this via send_message] Your table is booked for 7.".to_string()
+            sent_by("cli:owner", "Your table is booked for 7.")
         ),
         "{history:?}"
     );
@@ -990,24 +1087,25 @@ fn a_send_into_a_conversation_whose_turn_is_running_lands_when_that_turn_ends() 
     world.inbound("chat-3", "Perfect, thank you.");
     assert_eq!(
         world.records("imessage:chat-3"),
-        vec!["[you sent this via send_message] Your table is booked for 7."]
+        vec![sent_by("cli:owner", "Your table is booked for 7.")]
     );
 }
 
 #[test]
 fn a_send_that_waited_behind_a_held_conversation_lands_before_the_next_turn_there() {
-    let world = World::new();
+    let (world, clock) = World::at_send_time();
     let lock = world.daemon.session_lock("imessage:chat-4");
     let busy = lock.lock().unwrap();
     let receipt = world.send_message("cli:owner", "chat-4", "The plumber comes at noon.");
     assert!(receipt.get("session_record").is_none(), "{receipt}");
+    clock.advance(60_000);
     drop(busy);
 
-    let record = "[you sent this via send_message] The plumber comes at noon.";
+    let record = sent_by("cli:owner", "The plumber comes at noon.");
     world.inbound("chat-4", "Noon works.");
     assert_seen_before(
         &world.model.shown_with("Noon works."),
-        record,
+        &record,
         "Noon works.",
     );
     assert_eq!(world.records("imessage:chat-4"), vec![record]);
@@ -1359,7 +1457,7 @@ fn check_stopped_approval(case: StopCase) {
 
 #[test]
 fn a_retried_send_message_call_neither_sends_nor_records_twice() {
-    let world = World::new();
+    let (world, _) = World::at_send_time();
     let first = world.send_message("retry-session", "chat-6", "Dinner is at 7.");
     assert!(first.get("session_record").is_none(), "{first}");
 
@@ -1380,8 +1478,8 @@ fn a_retried_send_message_call_neither_sends_nor_records_twice() {
     assert_eq!(
         world.records("imessage:chat-6"),
         vec![
-            "[you sent this via send_message] Dinner is at 7.",
-            "[you sent this via send_message] Make that 7:30.",
+            sent_by("retry-session", "Dinner is at 7."),
+            sent_by("retry-session", "Make that 7:30."),
         ]
     );
 }
@@ -1437,7 +1535,7 @@ fn words_that_already_went_are_pointed_out_once_and_then_sent_again() {
 
 #[test]
 fn a_workers_message_to_a_quiet_chat_is_sent_and_starts_no_turn_there() {
-    let world = World::new();
+    let (world, _) = World::at_send_time();
     world.deliver_from(FAMILY_PHONE, "chat-9", "free for the npm sign-in?");
     world.outbox.wait_for(1);
 
@@ -1454,7 +1552,7 @@ fn a_workers_message_to_a_quiet_chat_is_sent_and_starts_no_turn_there() {
     assert_eq!(sent[1], ("chat-9".to_string(), text.to_string()));
     assert_eq!(
         world.records("imessage:chat-9"),
-        vec![format!("[you sent this via send_message] {text}")]
+        vec![sent_by(worker, text)]
     );
     let requests = world.model.requests.lock().unwrap();
     assert!(
@@ -1502,7 +1600,7 @@ fn another_sessions_message_joins_the_turn_running_in_the_chat() {
 
 #[test]
 fn a_message_the_running_turn_never_said_follows_it_once_as_written() {
-    let world = World::new();
+    let (world, _) = World::at_send_time();
     world.deliver_from(FAMILY_PHONE, "chat-13", &format!("{HOLD} yes"));
     world.model.wait_until_held();
 
@@ -1522,10 +1620,7 @@ fn a_message_the_running_turn_never_said_follows_it_once_as_written() {
     let sent = world.outbox.sent();
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!(sent[1], ("chat-13".to_string(), text.to_string()));
-    assert_eq!(
-        world.records("imessage:chat-13"),
-        [format!("[you sent this via send_message] {text}")]
-    );
+    assert_eq!(world.records("imessage:chat-13"), [sent_by(other, text)]);
     assert_eq!(world.model.requests.lock().unwrap().len(), asked);
 }
 
@@ -1551,7 +1646,10 @@ fn a_send_into_a_running_turns_conversation_reaches_that_turn_before_it_answers(
 #[ignore = "run in its own process by the running-turn tests"]
 fn running_turn_process() {
     step("starting the daemon and plugin");
-    let world = World::in_dir(tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap());
+    let world = World::in_dir(
+        tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap(),
+        Arc::new(ouro_core::ManualClock::new(1_700_000_000_000)),
+    );
     // The held turn sends itself an update first, so it takes one more model step after the
     // relayed send arrives.
     step("delivering the inbound message");
@@ -1606,11 +1704,11 @@ fn running_turn_process() {
     step("reading the chat histories");
     assert_eq!(
         world.records("imessage:chat-10"),
-        vec![format!("[you sent this via send_message] {link}")]
+        vec![sent_by("mcp-v1:worker", link)]
     );
     assert_eq!(
         world.records("imessage:chat-11"),
-        vec!["[you sent this via send_message] Elsewhere: lunch at 1."]
+        vec![sent_by("mcp-v1:worker", "Elsewhere: lunch at 1.")]
     );
     drop(world);
     step("running turn finished");

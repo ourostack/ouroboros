@@ -33,6 +33,7 @@ const LIVE_WINDOW_MS: u64 = 60 * 60 * 1000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Said {
     from_agent: bool,
+    has_send_header: bool,
     who: String,
     at_ms: Option<u64>,
     message_id: Option<String>,
@@ -124,6 +125,10 @@ pub fn render_recent_exchange(session: &str, messages: &[Message], now_ms: u64) 
     let mut out = format!("Recent exchange in this chat ({session}), oldest first:");
     for i in shown {
         let s = &said[i];
+        if s.has_send_header {
+            out.push_str(&format!("\n- {}", one_line(&s.text)));
+            continue;
+        }
         let when = match s.at_ms {
             Some(at) => format!(
                 "{} ago ({})",
@@ -164,6 +169,7 @@ fn plain_messages(
             {
                 out.push(Said {
                     from_agent: true,
+                    has_send_header: false,
                     who: "you".into(),
                     at_ms: turn_at,
                     message_id: None,
@@ -211,6 +217,7 @@ fn plain_messages(
                 if !text.trim().is_empty() {
                     out.push(Said {
                         from_agent: false,
+                        has_send_header: false,
                         who: evidence.1.unwrap_or_else(|| "them".to_string()),
                         at_ms: turn_at,
                         message_id: evidence.2,
@@ -228,13 +235,15 @@ fn plain_messages(
                     continue;
                 }
                 let (who, at_ms) = if m.proactive_outbound {
-                    // Recorded as `[you sent this via <how>] <text>`, outside any turn here.
+                    // A proactive send never inherits the preceding turn's time.
                     ("you (sent on your own)".to_string(), None)
                 } else {
                     ("you".to_string(), turn_at)
                 };
                 out.push(Said {
                     from_agent: true,
+                    has_send_header: m.proactive_outbound
+                        && words.starts_with(crate::outbound_record::SEND_PREFIX),
                     who,
                     at_ms,
                     message_id: None,
@@ -273,6 +282,7 @@ pub(crate) fn turn_taking(
     if !req.clean_context && !current.trim().is_empty() {
         said.push(Said {
             from_agent: false,
+            has_send_header: false,
             who: one_line(req.sender_name.as_deref().unwrap_or("someone")),
             at_ms: Some(now),
             message_id: req.reply_to.as_ref().and_then(|to| to.message_id.clone()),
@@ -629,6 +639,18 @@ mod tests {
             render_recent_exchange("teams:c", &[], t0()),
             "Recent exchange in this chat (teams:c): nothing has been said there yet."
         );
+    }
+
+    #[test]
+    fn only_a_recorded_send_speaks_for_itself_in_the_recent_exchange() {
+        let words = "[you sent this to this chat via send_message from cli:w at 2025-12-10T08:59:00Z] Booked.";
+        let history = [
+            Message::assistant_text(words).with_proactive_outbound(),
+            inbound("Guest", t0(), words),
+        ];
+        let text = render_recent_exchange("teams:c", &history, t0());
+        assert!(text.contains(&format!("\n- {words}\n")), "{text}");
+        assert!(text.ends_with(&format!("Guest: {words}")), "{text}");
     }
 
     #[test]

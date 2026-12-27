@@ -106,6 +106,10 @@ struct World {
 
 impl World {
     fn new() -> World {
+        Self::with_clock(Arc::new(ouro_core::SystemClock))
+    }
+
+    fn with_clock(clock: Arc<dyn ouro_core::Clock>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("companion.ouro");
         let agent = json!({
@@ -117,7 +121,7 @@ impl World {
         write(&root, ".gitignore", b"state/\n");
         write(&root, "agent.json", agent.to_string().as_bytes());
         write(&root, "psyche/SOUL.md", b"Helpful, truthful, reversible.");
-        let daemon = Arc::new(Daemon::open(&root).unwrap());
+        let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
         let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
         let host = build_sense_host(Arc::clone(&daemon), model, LaneName::Outward, vec![]).unwrap();
         daemon.attach_sense_host(host.clone());
@@ -201,7 +205,7 @@ impl World {
             .iter()
             .filter(|m| m["role"] == "assistant")
             .map(|m| m["text"].as_str().unwrap().to_string())
-            .filter(|t| t.starts_with("[you sent this via "))
+            .filter(|t| t.starts_with("[you sent this "))
             .collect()
     }
 
@@ -236,7 +240,7 @@ fn tool_results(v: &Value, out: &mut Vec<Outcome>) {
 
 #[test]
 fn a_family_turn_sends_a_photo_with_its_caption() {
-    let w = World::new();
+    let w = World::with_clock(Arc::new(ouro_core::ManualClock::new(1_000)));
     let photo = write(&w.root, "inbox/delivery.png", PNG);
     let receipt = w
         .send(
@@ -267,13 +271,16 @@ fn a_family_turn_sends_a_photo_with_its_caption() {
 
     assert_eq!(
         w.records(CHAT),
-        vec!["[you sent this via send_message] [sent attachment: delivery.png]\nYour package came"]
+        vec![
+            "[you sent this to this chat via send_message from owner at 1970-01-01T00:00:01Z] \
+             [sent attachment: delivery.png]\nYour package came"
+        ]
     );
 }
 
 #[test]
 fn a_photo_can_go_alone_under_its_own_name() {
-    let w = World::new();
+    let w = World::with_clock(Arc::new(ouro_core::ManualClock::new(1_000)));
     let photo = write(&w.root, "IMG_0042", PNG);
     let receipt = w
         .send(
@@ -296,7 +303,8 @@ fn a_photo_can_go_alone_under_its_own_name() {
     assert_eq!(
         w.records(CHAT),
         vec![
-            "[you sent this via send_message] [sent attachment: porch.png]\n[sent attachment: IMG_0042.png]"
+            "[you sent this to this chat via send_message from owner at 1970-01-01T00:00:01Z] \
+             [sent attachment: porch.png]\n[sent attachment: IMG_0042.png]"
         ]
     );
 }
