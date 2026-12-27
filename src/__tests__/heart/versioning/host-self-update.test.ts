@@ -95,7 +95,7 @@ describe("host self-update config", () => {
 
   it("starts a pass without the launcher waiting beside it, unless the recorded choice needs putting right", () => {
     const selected = { entry: "/v/2/entry.js", version: "2", recorded: "2", launcher: "/bin/launcher.js" }
-    const direct = ["--max-semi-space-size=1", "--optimize-for-size", "/v/2/entry.js", "self-update", "--unattended"]
+    const direct = ["/v/2/entry.js", "self-update", "--unattended"]
     const launched = ["/bin/launcher.js", "self-update", "--unattended"]
     expect(updaterPassArgs(selected, () => true)).toEqual(direct)
     expect(updaterPassArgs({ ...selected, recorded: null }, () => true)).toEqual(direct)
