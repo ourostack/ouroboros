@@ -229,6 +229,17 @@ impl ModelExecutor for SeeingModel {
                 .unwrap();
         }
         if let Some(reply_to) = update_call(request) {
+            if request
+                .messages
+                .last()
+                .is_some_and(|m| m.text().contains("[read joined]"))
+            {
+                let read = cancel.take_steering();
+                assert!(
+                    read.iter().any(|text| text.contains("also check Friday")),
+                    "{read:?}"
+                );
+            }
             let call = ouro_core::ContentBlock::tool_use(
                 "update-1",
                 "send_message",
@@ -1030,6 +1041,367 @@ fn a_delivered_send_message_whose_history_cannot_be_saved_says_so() {
         assert!(receipt.contains(part), "{receipt}");
     }
     assert_eq!(world.outbox.sent().len(), 1);
+}
+
+#[test]
+fn busy_peer_send_message_reports_waiting_and_only_records_a_real_receipt() {
+    use ouro_daemon::nerves::sense_checks::check_senses;
+    use ouro_sense_sdk::code;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct Peer {
+        ready: AtomicBool,
+        messages: Outbox,
+    }
+    impl SenseHandler for Peer {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if !self.ready.load(Ordering::SeqCst) {
+                return Err(RpcError {
+                    code: code::RETRYABLE,
+                    message: "peer is busy".into(),
+                    data: Some(
+                        json!({"verdict":"refused","peer_code":code::BACKPRESSURE,"whole_message":true}),
+                    ),
+                });
+            }
+            self.messages.outbound(p)
+        }
+    }
+
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Peer::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let call = json!({"sense":"a2a", "conversation_id": PEER, "text":"synthetic note"});
+    let mut req = TurnRequest::new("cli:owner", &format!("/tool send_message {call}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("synthetic-turn".into());
+    let report = world
+        .daemon
+        .run_turn_arc(&req, world.model.clone())
+        .unwrap();
+    let text = report
+        .text
+        .strip_prefix("synthetic: tool result: ")
+        .unwrap();
+    let answer: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{text}"));
+    assert_eq!(answer["delivered"], false);
+    assert_eq!(answer["queued"], true);
+    assert!(answer["retry_until"].is_string() && answer.get("message_id").is_none());
+    assert!(peer.messages.sent().is_empty());
+    let waits = host.store().peer_waits().unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].from_session.as_deref(), Some("cli:owner"));
+    let doctor = || {
+        let live = world.daemon.senses_snapshot(Some(&host));
+        check_senses(&world.daemon, Some(&live))
+            .into_iter()
+            .find(|v| v.sense == "a2a")
+            .unwrap()
+    };
+    let v = doctor();
+    assert!(
+        v.ok() && v.says.contains("busy") && v.says.contains("Biscuit"),
+        "{v:?}"
+    );
+    assert!(!v.says.contains("synthetic note"));
+    plugin.shutdown();
+    host.shutdown();
+    peer.ready.store(true, Ordering::SeqCst);
+    let host = build_sense_host(
+        world.daemon.clone(),
+        world.model.clone(),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    world.daemon.attach_sense_host(host.clone());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let delivered = peer.messages.wait_for(1);
+    assert_eq!(delivered.len(), 1);
+    assert!(!delivered[0].1.contains("cli:owner"));
+    host.shutdown();
+    let records = world.records(&format!("a2a:{PEER}"));
+    assert_eq!(records.len(), 1);
+    let (header, text) = records[0].split_once("] ").unwrap();
+    assert_eq!(text, "synthetic note");
+    if header != "[you sent this via send_message" {
+        let at = header
+            .strip_prefix("[you sent this to this chat via send_message from cli:owner at ")
+            .unwrap();
+        assert!(ouro_arc::parse_iso8601_utc_ms(at).is_ok());
+    }
+    assert!(host.busy_peers().unwrap().is_empty());
+    plugin.shutdown();
+}
+
+#[derive(Default)]
+struct Busy(Mutex<Vec<String>>);
+
+impl SenseHandler for Busy {
+    fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.0.lock().unwrap().push(p.idempotency_key.clone());
+        if p.idempotency_key.starts_with("out:") {
+            return Ok(DeliveryReceipt {
+                external_message_id: "second".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            });
+        }
+        Err(RpcError {
+            code: ouro_sense_sdk::code::RETRYABLE,
+            message: "busy".into(),
+            data: Some(json!({"verdict":"refused","peer_code":-32012,"whole_message":true})),
+        })
+    }
+}
+
+fn peer_inbound(key: &str, text: &str) -> InboundParams {
+    InboundParams {
+        idempotency_key: key.into(),
+        transport: "a2a".into(),
+        conversation_id: PEER.into(),
+        thread_id: None,
+        sender_external_id: PEER.into(),
+        sent_at: 0,
+        content_blocks: vec![ContentBlock::Text { text: text.into() }],
+        attachments: vec![],
+        transport_meta: json!({"peer":true}),
+    }
+}
+
+#[test]
+fn busy_review_queued_same_chat_tool_owns_the_answer_not_a_second_final() {
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Busy::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    plugin
+        .send_inbound(&peer_inbound("request", UPDATE))
+        .unwrap();
+    assert!(host.wait_idle(WAIT));
+    let keys = peer.0.lock().unwrap().clone();
+    assert_eq!(
+        host.store()
+            .peer_submission("a2a:a2a:request", Some("did:key:other"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        host.store()
+            .peer_submission("a2a:a2a:other", Some(PEER))
+            .unwrap(),
+        None
+    );
+    plugin.shutdown();
+    host.shutdown();
+    assert!(keys[0].starts_with("tool:send_message:"), "{keys:?}");
+    assert!(keys.iter().all(|k| k == &keys[0]), "{keys:?}");
+}
+
+#[test]
+fn busy_review_confirmed_tool_answer_covers_joined_rows_after_restart() {
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Outbox::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    // Interrupt settlement of a real, already read member, not one added after the send.
+    let member = "a2a:a2a:joined";
+    let db = rusqlite::Connection::open(host.store().path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_member BEFORE UPDATE OF status ON turn_attempts
+         WHEN NEW.inbound_key = 'a2a:a2a:joined' AND NEW.status = 'completed'
+           AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'synthetic:reopened')
+         BEGIN SELECT RAISE(ABORT, 'synthetic stop before member settlement'); END;",
+    )
+    .unwrap();
+    plugin
+        .send_inbound(&peer_inbound(
+            "request",
+            &format!("{HOLD} {UPDATE} [read joined]"),
+        ))
+        .unwrap();
+    world.model.wait_until_held();
+    plugin
+        .send_inbound(&peer_inbound("joined", "also check Friday"))
+        .unwrap();
+    world.model.release();
+    assert!(host.wait_idle(WAIT));
+    assert_eq!(peer.sent().len(), 1);
+    assert!(peer.sent()[0].1.starts_with(UPDATE_TEXT));
+    plugin.shutdown();
+    host.shutdown();
+    assert_eq!(
+        host.store().turn_attempt(member).unwrap().unwrap().status,
+        ouro_arc::TurnStatus::Pending
+    );
+    assert_eq!(
+        host.store().joined_turn(member).unwrap().as_deref(),
+        Some("a2a:a2a:request")
+    );
+    assert_eq!(
+        host.store().peer_submission(member, None).unwrap(),
+        Some(ouro_arc::SideEffectStatus::Receipt)
+    );
+    host.store()
+        .set_flag("synthetic:reopened", true, 1_000)
+        .unwrap();
+    let restarted = build_sense_host(
+        world.daemon.clone(),
+        world.model.clone(),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    world.daemon.attach_sense_host(restarted.clone());
+    let plugin = connect(&restarted, "a2a", &token, peer.clone());
+    assert!(restarted.wait_idle(WAIT));
+    plugin.shutdown();
+    restarted.shutdown();
+    assert_eq!(peer.sent().len(), 1, "the answered member ran again");
+    assert_eq!(
+        restarted
+            .store()
+            .turn_attempt(member)
+            .unwrap()
+            .unwrap()
+            .attempts,
+        0
+    );
+}
+
+#[test]
+fn busy_review_queued_reminder_does_not_book_a_second_send() {
+    use ouro_core::{ModelEvent, StopReason};
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Busy::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let mut task = host.store().wake_task(
+        "peer-reminder".into(),
+        "note".into(),
+        "send a note".into(),
+        "friend",
+        1_000,
+    );
+    task.target_sense = Some("a2a".into());
+    task.target_conversation_id = Some(PEER.into());
+    host.store().create_scheduled_task(&task).unwrap();
+    let model = Arc::new(ouro_mind::testing::ScriptedModel::new(Box::new(
+        |_, step| {
+            Ok(if step == 0 {
+                vec![
+                    ModelEvent::Block(ouro_core::ContentBlock::tool_use(
+                        "call",
+                        "send_message",
+                        json!({"sense":"a2a","conversation_id":PEER,"text":"a reminder"}),
+                    )),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![
+                    ModelEvent::TextDelta("waiting".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            })
+        },
+    )));
+    let scheduler =
+        BackgroundScheduler::new(world.daemon.clone(), model, SchedulerConfig::default());
+    let report = scheduler.tick();
+    let state = host
+        .store()
+        .get_scheduled_task(&task.id)
+        .unwrap()
+        .unwrap()
+        .body;
+    let receipts = host.store().list_habit_receipts(Some(&task.id)).unwrap();
+    plugin.shutdown();
+    host.shutdown();
+    assert!(!peer.0.lock().unwrap().is_empty(), "{report:?}");
+    assert!(!state.enabled && state.next_run_ms.is_none(), "{state:?}");
+    assert_eq!(receipts[0].outcome, "queued");
+}
+
+#[test]
+fn a_message_that_never_arrived_wakes_the_agent_once_with_its_text_and_a_way_to_act() {
+    use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Busy::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let key = "synthetic-downgrade";
+    host.send_peer_message(PEER, None, "private synthetic text", key, None)
+        .unwrap();
+    host.store()
+        .quarantine_side_effect(key, world.daemon.clock().now_ms())
+        .unwrap();
+    host.sweep_stuck_outbound();
+    let scheduler = BackgroundScheduler::new(
+        world.daemon.clone(),
+        world.model.clone(),
+        SchedulerConfig::default(),
+    );
+    let report = scheduler.tick();
+    assert_eq!(report.tasks_ran.len(), 1, "{report:?}");
+    assert!(scheduler.tick().tasks_ran.is_empty());
+    plugin.shutdown();
+    host.shutdown();
+    let requests = world.model.requests.lock().unwrap();
+    let notice = requests
+        .iter()
+        .find(|req| {
+            req.messages
+                .iter()
+                .any(|m| m.text().contains("private synthetic text"))
+        })
+        .unwrap();
+    assert!(
+        notice.tools.iter().any(|t| t.name == "send_message"),
+        "the agent must be able to act on it: {:?}",
+        notice.tools.iter().map(|t| &t.name).collect::<Vec<_>>()
+    );
+    assert_eq!(peer.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn busy_peer_control_api_returns_the_same_wait_not_a_delivery() {
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Busy::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let server = ControlServer::start(
+        world.daemon.clone(),
+        world.model.clone(),
+        Some(host.clone()),
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            write_descriptor: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = server.client();
+    let key = "tool:send_message:cli:other:call:digest";
+    let body = json!({"conversation_id":PEER, "text":"synthetic", "idempotency_key":key});
+    let (status, pending) = client.post("/v1/senses/a2a/send", &body).unwrap();
+    assert_eq!(status, 202);
+    assert_eq!(pending["delivered"], false);
+    assert_eq!(pending["queued"], true);
+    assert_eq!(pending["idempotency_key"], key);
+    assert_eq!(host.store().peer_waits().unwrap()[0].from_session, None);
+    assert_eq!(client.send_sense_message("a2a", &body).unwrap(), pending);
+    assert_eq!(peer.0.lock().unwrap().len(), 1);
+    plugin.shutdown();
+    host.shutdown();
 }
 
 #[test]

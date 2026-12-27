@@ -523,6 +523,8 @@ fn reminder_attempt(
 enum ReminderVerdict {
     /// Delivered to its target.
     Delivered,
+    /// The peer delivery journal now owns the retry and any private failure notice.
+    Queued,
     /// The turn chose to send nothing, for this reason: a decision, so it is not run again.
     Rested(String),
     /// Cancelled (or taken over) while it ran: an explicit skip, so it is not run again.
@@ -1228,6 +1230,18 @@ impl BackgroundScheduler {
             if delivered.iter().any(there) {
                 return ReminderVerdict::Delivered;
             }
+            if sense == "a2a" {
+                match arc.peer_submission(&key, Some(conv)) {
+                    Ok(Some(ouro_arc::SideEffectStatus::Receipt)) => return ReminderVerdict::Delivered,
+                    Ok(Some(ouro_arc::SideEffectStatus::Attempted)) => return ReminderVerdict::Queued,
+                    // Nothing went, or it failed: the reminder's own retries carry on.
+                    Ok(_) => {}
+                    Err(_) => return ReminderVerdict::Undelivered {
+                        why: "the peer send has no confirmed receipt".into(),
+                        diagnostic: "Check the peer delivery journal before sending again. The reminder won't start another send.".into(),
+                    },
+                }
+            }
             let current = arc
                 .get_scheduled_task(&claimed.task.id)
                 .ok()
@@ -1318,6 +1332,10 @@ impl BackgroundScheduler {
             let why = Some(reason.as_str()).filter(|why| !why.is_empty());
             summary = truncate_summary(&format!("Not sent: {}", why.unwrap_or("no reason given")));
         }
+        if matches!(verdict, Some(ReminderVerdict::Queued)) {
+            outcome_str = "queued".into();
+            summary = "Waiting for peer delivery. The sender owns retries and will report failure privately.".into();
+        }
 
         let out_wait_ms = no_model.then(|| wait_for_a_model(arc, &claimed.task.id));
         if no_model {
@@ -1344,6 +1362,14 @@ impl BackgroundScheduler {
         let mut retry_at_ms = None;
         let mut diagnostic = None;
         match &verdict {
+            Some(ReminderVerdict::Queued) => {
+                // The one-shot is finished, not the send. Its receipt above says queued.
+                if let Err(e) =
+                    arc.complete_scheduled_task(&claimed.task.id, &claimed.claim_token, "completed")
+                {
+                    report.errors.push(e.to_string());
+                }
+            }
             Some(ReminderVerdict::Skipped(status)) => {
                 self.emit(
                     TelemetryEvent::new("scheduler", "reminder_skipped", Level::Info, finished_ms)
