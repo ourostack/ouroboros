@@ -37,7 +37,6 @@ let root: string
 let events: LogEvent[]
 let unregister: () => void
 let notices: SyncOwnerNotice[]
-let savedGlobal: string | undefined
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", [...ID, ...args], { cwd, stdio: "pipe" }).toString().trim()
@@ -106,7 +105,8 @@ function emitted(event: string): LogEvent[] {
 
 beforeEach(() => {
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "sync-edges-")))
-  savedGlobal = process.env.GIT_CONFIG_GLOBAL
+  // A missing or broken fixture .git must not discover the enclosing checkout.
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", path.dirname(root))
   events = []
   unregister = registerGlobalLogSink((entry) => { events.push(entry) })
   notices = []
@@ -120,8 +120,7 @@ afterEach(() => {
   __testHooks.pushTimeoutMs = undefined
   __testHooks.preTurnLockWaitMs = undefined
   __testHooks.extraGitConfig = undefined
-  if (savedGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL
-  else process.env.GIT_CONFIG_GLOBAL = savedGlobal
+  vi.unstubAllEnvs()
   vi.doUnmock("../../senses/telegram")
   fs.chmodSync(root, 0o755)
   for (const dir of [path.join(root, `${AGENT}.ouro`, ".git")]) if (fs.existsSync(dir)) fs.chmodSync(dir, 0o755)
@@ -593,8 +592,17 @@ describe("owner notices", () => {
 })
 
 describe("fix round 1", () => {
+  let autoStashPull: Promise<SyncResult> | undefined
+
+  // A timeout aborts the fetch. Wait for Git to exit before the outer hook removes its repository.
+  afterEach(async () => {
+    const pull = autoStashPull
+    autoStashPull = undefined
+    await pull
+  })
+
   // #3660 (2026-12-25): allow twice the 7.45 s CI run for this two-pull case alone.
-  it("a global merge.autoStash=true has no effect", { timeout: 15_000 }, async ({ onTestFailed }) => {
+  it("a global merge.autoStash=true has no effect", { timeout: 15_000 }, async ({ onTestFailed, signal }) => {
     const started = Date.now()
     onTestFailed(() => {
       const timeline = events.filter(({ event }) => event.startsWith("heart.sync_"))
@@ -604,7 +612,8 @@ describe("fix round 1", () => {
 
     const { bundle, owner } = bundleWithRemote()
     ownerPush(owner, "big.jsonl", "{}\n")
-    expect(await preTurnPull(bundle, CONFIG)).toEqual({ ok: true })
+    autoStashPull = preTurnPull(bundle, CONFIG, { signal })
+    expect(await autoStashPull).toEqual({ ok: true })
     expect(git(bundle, ["show", "HEAD:big.jsonl"])).toBe("{}")
 
     ownerPush(owner, "big.jsonl", "{\"owner\":1}\n")
@@ -615,10 +624,11 @@ describe("fix round 1", () => {
     fs.chmodSync(file, 0o700)
     const global = path.join(root, "global.gitconfig")
     fs.writeFileSync(global, `[user]\n\tname = T\n\temail = t@example.invalid\n[merge]\n\tautoStash = true\n`)
-    process.env.GIT_CONFIG_GLOBAL = global
+    vi.stubEnv("GIT_CONFIG_GLOBAL", global)
     expect(git(bundle, ["config", "--bool", "merge.autoStash"])).toBe("true")
 
-    const result = await preTurnPull(bundle, CONFIG)
+    autoStashPull = preTurnPull(bundle, CONFIG, { signal })
+    const result = await autoStashPull
     expect(result.ok).toBe(false)
     expect(result.error).toContain("would be overwritten")
     expect(pending(bundle)).toMatchObject({ error: result.error })
