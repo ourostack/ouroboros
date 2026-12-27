@@ -7,6 +7,13 @@ use jiff::Timestamp;
 pub(super) fn probe(data: &mut Value) {
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
+    let Some(home) = crate::user_home_dir() else {
+        data["login_keychain"] = json!("unknown");
+        return;
+    };
+    if home.parent() != Some(std::path::Path::new("/Users")) {
+        return;
+    }
     // Doctor #3839, 2026-12-27: allow headroom over the reported 4 s read without
     // spending the fleet probe's whole budget on loginwindow. Estimate.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -22,9 +29,23 @@ pub(super) fn probe(data: &mut Value) {
         |program, args| {
             let mut cmd = std::process::Command::new(program);
             let out = ouro_core::ouro_cli::output_by(cmd.args(args), Some(deadline)).ok()?;
+            if program == "/usr/bin/defaults" && setting_absent(out.status.code(), &out.stderr) {
+                return Some(Vec::new());
+            }
+            if program == "/usr/bin/id"
+                && home.file_name()?.as_encoded_bytes() != out.stdout.trim_ascii()
+            {
+                return None;
+            }
             out.status.success().then_some(out.stdout)
         },
     );
+}
+
+fn setting_absent(code: Option<i32>, stderr: &[u8]) -> bool {
+    code == Some(1) && stderr.trim_ascii().ends_with(
+        b"The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUser) does not exist",
+    )
 }
 
 enum Outcome {
@@ -46,6 +67,7 @@ fn check(
             "autoLoginUser",
         ],
     ) else {
+        data["login_keychain"] = json!("unknown");
         return;
     };
     let auto = configured.trim_ascii();
@@ -128,11 +150,12 @@ impl LoginEvent {
             return None;
         }
         let message = &self.event_message;
+        let opened = flag(message, "returnUnlockSuccess")?;
+        let reset = flag(message, "_keychainPasswordReset")?;
         if flag(message, "_keychainMovedAside")? {
             return Some(Outcome::Replaced);
         }
-        (flag(message, "returnUnlockSuccess")? && !flag(message, "_keychainPasswordReset")?)
-            .then_some(Outcome::Retained)
+        (opened && !reset).then_some(Outcome::Retained)
     }
 }
 
@@ -262,6 +285,8 @@ mod tests {
         ];
         for message in [
             "returnUnlockSuccess:1",
+            "_keychainMovedAside: 1",
+            "returnUnlockSuccess:0, returnUnlockSuccess:1, _keychainPasswordReset:0, _keychainMovedAside: 1",
             "returnUnlockSuccess:1, _keychainMovedAside: 0",
             "returnUnlockSuccess:1, _keychainPasswordReset:1, _keychainMovedAside: 0",
             "returnUnlockSuccess:0, _keychainPasswordReset:0, _keychainMovedAside: 0",
@@ -294,6 +319,8 @@ mod tests {
 
     #[test]
     fn login_skips_unconfigured_accounts_and_never_reads_an_unbounded_window() {
+        assert!(setting_absent(Some(1), b"defaults[100:2] The domain/default pair of (/Library/Preferences/com.apple.loginwindow, autoLoginUser) does not exist\n"));
+        assert!(!setting_absent(Some(1), b"read refused"));
         for (auto, user, boot, uuid) in [
             (None, None, None, None),
             (Some(""), None, None, None),
@@ -321,7 +348,7 @@ mod tests {
                 },
             );
             let login = lines(&data).into_iter().find(|l| l.area == "custody");
-            if auto.is_none_or(str::is_empty) {
+            if auto == Some("") {
                 assert!(login.is_none());
             } else {
                 let line = login.unwrap();
@@ -376,7 +403,7 @@ mod tests {
         let told = std::collections::BTreeMap::from([
             (key.clone(), "replaced".to_string()),
             (
-                format!("one custody: {}", super::super::LOGIN_WARNING),
+                "one custody: macOS auto-login is configured, but this session does not prove that its password unlocks the login keychain".into(),
                 "old warning".to_string(),
             ),
             (
@@ -395,6 +422,15 @@ mod tests {
         let (fresh, cleared) = news(&unknown, &told);
         assert!(fresh.is_empty());
         assert_eq!(cleared, ["one custody: another finding"]);
+        let old = json!({"lanes": {}, "diagnostics": [{
+            "severity": "error", "code": "custody_login_password_unverified",
+            "message": "obsolete", "repair": "obsolete advice"
+        }]});
+        let legacy = vec![(replaced[0].0.clone(), lines(&old))];
+        assert!(!render("one", &legacy[0].1).join("\n").contains("obsolete"));
+        assert_eq!(news(&legacy, &told).1, cleared);
+        let absent = vec![(replaced[0].0.clone(), lines(&json!({"lanes": {}})))];
+        assert_eq!(news(&absent, &told).1, cleared);
         assert_eq!(
             news(&result(Some(json!([record(OPENED)]))), &told).1.len(),
             told.len()
