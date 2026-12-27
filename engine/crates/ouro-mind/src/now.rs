@@ -166,6 +166,61 @@ pub struct Waiting {
     pub oldest: String,
 }
 
+/// Only the label meant for the board and an opaque offer id, never the report itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Problems {
+    pub unclaimed: Vec<Named>,
+    pub mine: Vec<Named>,
+    pub local_only: usize,
+    pub elsewhere: usize,
+    pub partial: bool,
+}
+
+// #3623 reported four idle cards. This lane chose four extra cards on 2026-12-25
+// to fit that case on one line; tentative, and never at the expense of an ask.
+// Use the same brief preview for reported problems (#3712).
+const SHOWN: usize = 4;
+
+impl Problems {
+    fn lines(&self, out: &mut Vec<String>) {
+        for (jobs, heading) in [
+            (&self.unclaimed, "Nobody has accepted"),
+            (&self.mine, "Accepted by this board's session, still open"),
+        ] {
+            if jobs.is_empty() {
+                continue;
+            }
+            let mut preview: Vec<_> = jobs
+                .iter()
+                .take(SHOWN)
+                .map(|job| format!("{} [{}]", gist(job.label()), clean(&job.id)))
+                .collect();
+            if jobs.len() > SHOWN {
+                preview.push(format!("{} more", jobs.len() - SHOWN));
+            }
+            out.push(format!("- {heading}: {}", preview.join("; ")));
+        }
+        if let Some(job) = self.unclaimed.first().or(self.mine.first()) {
+            out.push(format!("- Top-level sessions can check a problem with report_friction {{\"check\":\"{}\"}}. Checking does not accept it.", clean(&job.id)));
+        }
+        if self.local_only > 0 {
+            out.push(format!(
+                "- Open reports without a worker offer: {} in desk/_friction/.",
+                self.local_only
+            ));
+        }
+        if self.elsewhere > 0 {
+            out.push(format!(
+                "- Open reports offered on another machine: {}. Check ownership there.",
+                self.elsewhere
+            ));
+        }
+        if self.partial {
+            out.push("- Some problem reports could not be read. Check desk/_friction/ before taking work.".into());
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NowBoard {
     pub working: Vec<Working>,
@@ -175,6 +230,7 @@ pub struct NowBoard {
     pub untold: Vec<Untold>,
     /// Where only Family reads: work keeping asks, and other open cards with nothing live.
     pub work: Vec<Work>,
+    pub problems: Problems,
     pub cards_unknown: bool,
     pub work_unknown: bool,
     pub remote_unknown: bool,
@@ -209,7 +265,10 @@ impl NowBoard {
             && self.asked.is_empty()
             && self.untold.is_empty()
             && (!self.all_family
-                || (self.work.is_empty() && !self.cards_unknown && !self.work_unknown))
+                || (self.work.is_empty()
+                    && !self.cards_unknown
+                    && !self.work_unknown
+                    && self.problems == Problems::default()))
             && self.due.is_empty()
             && self.waiting.is_empty()
     }
@@ -287,6 +346,7 @@ impl NowBoard {
             ));
         }
         if self.all_family {
+            self.problems.lines(&mut out);
             self.show_work(&mut out);
         }
         let mut has_unkept = false;
@@ -352,9 +412,6 @@ impl NowBoard {
                     .into(),
             );
         }
-        // #3623 reported four idle cards. This lane chose four extra cards on 2026-12-25
-        // to fit that case on one line; tentative, and never at the expense of an ask.
-        const SHOWN: usize = 4;
         let asked: std::collections::HashSet<_> = self
             .asked
             .iter()
@@ -594,6 +651,28 @@ fn clean(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problem_offers_stay_brief_and_do_not_reach_a_restricted_board_or_news() {
+        let mut board = NowBoard {
+            all_family: true,
+            problems: Problems {
+                unclaimed: (0..7)
+                    .map(|n| named(&format!("job-{n}"), Some("Printer")))
+                    .collect(),
+                partial: true,
+                ..Problems::default()
+            },
+            ..NowBoard::default()
+        };
+        let text = board.render().unwrap();
+        assert!(text.contains("Printer [job-0]") && text.contains("3 more"));
+        assert!(!text.contains("job-4"));
+        assert!(text.contains("could not be read"));
+        assert_eq!(board.render_news(), None);
+        board.all_family = false;
+        assert_eq!(board.render(), None);
+    }
 
     fn named(id: &str, name: Option<&str>) -> Named {
         Named {
