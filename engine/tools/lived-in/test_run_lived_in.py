@@ -1020,7 +1020,7 @@ class HelperTests(unittest.TestCase):
             self.assertFalse((kept / "synthetic-slugger.ouro" / "state" / "s.sock").exists())
             self.assertFalse((kept / "home" / ".cache").exists())
             recorded = json.loads((kept / "artifacts.json").read_text())
-            self.assertEqual(set(recorded), {"bluebubbles", "teams", "model_requests"})
+            self.assertEqual(set(recorded), {"bluebubbles", "teams", "model_requests", "quick_questions"})
 
     def test_a_file_removed_while_a_world_is_copied_is_left_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
