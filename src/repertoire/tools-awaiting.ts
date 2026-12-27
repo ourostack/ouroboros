@@ -75,17 +75,18 @@ export function tickedReplayFriend(agentRoot: string, name: string | undefined):
 
 /**
  * A guest's alert is kept in the chat they asked in before anything is sent, so neither a refusal nor a restart loses it.
- * The kept copy goes once the message is with them or queued for that same chat.
+ * The kept copy goes once the message is with them or saved for their next one.
  */
 function keepForGuest(agentName: string, message: PendingMessage): void {
   // A request-bound await stays open and sends again on its next check, so a copy here would reach them twice.
   if (message.requestId) return
   const { friendId, channel, key } = message as Required<PendingMessage>
-  const kept = queuePendingMessageOnce(getPendingDir(agentName, friendId, channel, key), { ...message, packetId: `guest-alert:${friendId}:${channel}:${key}:${message.timestamp}` })
+  const kept = queuePendingMessageOnce(getPendingDir(agentName, friendId, channel, key), { ...message, packetId: `guest-alert:${friendId}:${channel}:${key}:${message.timestamp}:${message.content}` })
   void import("./tools-surface")
-    // An iMessage return waits for their next message when it names its chat, and goes out now when it names only the person.
-    .then(({ routeSurfaceToFriend }) => routeSurfaceToFriend(agentName, friendId, message.content, channel === "bluebubbles" ? undefined : { channel, key } as AttentionItem))
-    .then((sent) => { if (sent.status !== "failed" && sent.status !== "deferred") fs.rmSync(kept, { force: true }) })
+    // An iMessage return waits for their next message when it names its chat, and a call that ended can't take one, so for
+    // those only the person is named and it goes out now.
+    .then(({ routeSurfaceToFriend }) => routeSurfaceToFriend(agentName, friendId, message.content, channel === "bluebubbles" || channel === "voice" ? undefined : { channel, key } as AttentionItem))
+    .then((sent) => { if (sent.status !== "failed") fs.rmSync(kept, { force: true }) })
     .catch((error: unknown) => {
       emitNervesEvent({ level: "error", component: "repertoire", event: "repertoire.guest_alert_kept", message: "a guest's alert could not be sent and waits in their chat", meta: { agent: agentName, channel, error: String(error) } })
     })

@@ -267,6 +267,15 @@ describe("deliverAwaitAlert", () => {
     expect(result.skipped).toBe("no session key")
   })
 
+  it("still delivers for someone who asked on a phone call that kept no session", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "await-deliver-"))
+    cleanup.push(tmp)
+    mockDeliver.mockResolvedValueOnce({ status: "queued_for_later", detail: "queued" })
+    const awaitFile = makeAwaitFile({ alert: "voice", filed_from_key: null })
+    await deliverAwaitAlert({ awaitFile, reason: "resolved", observation: "ok", agentRoot: tmp, agentName: "slugger", deliveryDeps: { agentName: "slugger", queuePending: () => {} } })
+    expect(mockDeliver).toHaveBeenCalledWith(expect.objectContaining({ channel: "voice", key: "call" }), expect.anything())
+  })
+
   it("never guesses a session key for a request-bound return", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "await-deliver-"))
     cleanup.push(tmp)

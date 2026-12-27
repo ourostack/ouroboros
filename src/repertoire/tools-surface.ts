@@ -10,6 +10,7 @@ import { listSessionActivity } from "../heart/session-activity";
 import { containsInternalMetaMarkers } from "../senses/bluebubbles-meta-guard";
 import { getProactiveInternalContentBlockReason, isHeldForReturnReason, isReturnToSenderReason, proactiveContentBlockGuidance } from "../senses/proactive-content-guard";
 import { emitNervesEvent } from "../nerves/runtime";
+import { isGuest } from "./guest-tools";
 import * as path from "path";
 import type { AttentionItem } from "../arc/attention-types";
 import type { CrossChatDirectDeliveryResult } from "../heart/cross-chat-delivery";
@@ -530,7 +531,8 @@ export const surfaceToolDefinition: ToolDefinition = {
     const surfaced = await handleSurface({
       content: args.content ?? "",
       delegationId: args.delegationId,
-      friendId: args.friendId,
+      // In a guest's turn the only person to reach is the guest, so nobody has to name them.
+      friendId: isGuest(ctx?.context?.friend) ? ctx!.context!.friend.id : args.friendId,
       deliveryHint: deliveryHint.channel !== "auto" || deliveryHint.phoneNumber || deliveryHint.imagePath ? deliveryHint : undefined,
       queue,
       routeToFriend,
