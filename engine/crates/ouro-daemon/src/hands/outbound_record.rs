@@ -36,7 +36,7 @@ use crate::{
     session_history_path, write_session_history_raw,
 };
 use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
-use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, random_hex};
+use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -126,6 +126,23 @@ struct PendingRecord {
 /// How a note from another of the agent's sessions starts.
 pub(crate) const NOTE_PREFIX: &str = "[from your own session ";
 
+/// How the guidance about a send starts, in the turn running in the chat it went to.
+pub(crate) const SENT_PREFIX: &str = "[you sent this to this chat via ";
+
+/// How the note for a turn whose history could not be saved starts.
+pub(crate) const UNSAVED_PREFIX: &str = "[an earlier turn here ended at ";
+
+/// Whose words the note `id` holds, `None` when `id` is no note's. A note another session left was
+/// written for this chat, so any turn here may read it. One about an unsaved turn is that turn's
+/// (`unsaved:<trust>:…`), and `Some(None)` when its trust isn't on record.
+pub(crate) fn note_trust(id: &str) -> Option<Option<Trust>> {
+    if id.starts_with("note:") {
+        return Some(Some(Trust::Stranger));
+    }
+    let of = id.strip_prefix("unsaved:")?.split(':').next();
+    Some(Trust::ALL.into_iter().find(|t| of == Some(t.as_str())))
+}
+
 /// The agent's message a recorded send leaves in its conversation.
 pub fn recorded_text(via: &str, text: &str) -> String {
     format!("[you sent this via {via}] {text}")
@@ -175,7 +192,7 @@ pub(crate) fn note_read(
 fn live_guidance(via: &str, from: Option<&str>, sent_at_ms: u64, text: &str) -> String {
     let from = from.map(|s| format!(" from {s}")).unwrap_or_default();
     let at = crate::format_utc_iso8601(sent_at_ms);
-    let guidance = format!("[you sent this to this chat via {via}{from} at {at}] {text}");
+    let guidance = format!("{SENT_PREFIX}{via}{from} at {at}] {text}");
     neutralize_turn_context_tags(&guidance).into_owned()
 }
 
@@ -476,6 +493,7 @@ pub(crate) fn keep_unsaved(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
+    trust: Trust,
     turn: &[Message],
     now_ms: u64,
 ) -> Result<(), String> {
@@ -503,7 +521,7 @@ pub(crate) fn keep_unsaved(
     }
     let at = crate::format_utc_iso8601(now_ms);
     let text = neutralize_turn_context_tags(&format!(
-        "[an earlier turn here ended at {at}, but its history could not be saved. People may \
+        "{UNSAVED_PREFIX}{at}, but its history could not be saved. People may \
          have seen what it wrote, and its calls may have taken effect: check before you repeat \
          any of it]\n{}",
         lines.join("\n")
@@ -513,7 +531,7 @@ pub(crate) fn keep_unsaved(
         bundle_root,
         &PendingRecord {
             session: session.to_string(),
-            delivery_id: format!("unsaved:{}", random_hex(&OsRng, 8)),
+            delivery_id: format!("unsaved:{}:{}", trust.as_str(), random_hex(&OsRng, 8)),
             via: String::new(),
             guidance: Some(text.clone()),
             text,
@@ -580,6 +598,7 @@ pub(crate) fn waiting_guidance(
     bundle_root: &Path,
     arc: &ArcStore,
     session: &str,
+    viewer: Trust,
     cancel: &CancelToken,
 ) -> impl FnMut(&[Message]) -> Result<Vec<String>, String> {
     let mut waiting = Some(bundle_root);
@@ -591,6 +610,13 @@ pub(crate) fn waiting_guidance(
         let mut ready = Vec::new();
         for (_, record) in pending {
             if record.already_in(history) {
+                continue;
+            }
+            // Left in the queue: the history keeps it once the turn is over.
+            if viewer.is_guest()
+                && note_trust(&record.delivery_id)
+                    .is_some_and(|of| of.is_none_or(|trust| trust > viewer))
+            {
                 continue;
             }
             if record.note
@@ -770,7 +796,7 @@ mod tests {
             .unwrap()
             .messages;
         let cancel = CancelToken::new();
-        let mut waiting = waiting_guidance(root, &arc, session, &cancel);
+        let mut waiting = waiting_guidance(root, &arc, session, Trust::Own, &cancel);
         assert_eq!(waiting(&history).unwrap(), [words]);
         assert_eq!(cancel.steer_notes().read, [id.as_str()]);
 
@@ -780,7 +806,7 @@ mod tests {
         resumed[0].content.push(ContentBlock::text(words));
         let next = CancelToken::new();
         assert!(
-            waiting_guidance(root, &arc, session, &next)(&resumed)
+            waiting_guidance(root, &arc, session, Trust::Own, &next)(&resumed)
                 .unwrap()
                 .is_empty()
         );
@@ -825,9 +851,32 @@ mod tests {
             .unwrap();
         let steer = arc.steers().unwrap().pop().unwrap();
         assert!(!note_read(dir.path(), &arc, "helper", &steer).unwrap());
-        let mut waiting = waiting_guidance(dir.path(), &arc, "s", &cancel);
+        let mut waiting = waiting_guidance(dir.path(), &arc, "s", Trust::Own, &cancel);
         assert_eq!(waiting(&history).unwrap(), [words]);
         assert_eq!(cancel.steer_notes().read, ["note:helper:new"]);
+    }
+
+    #[test]
+    fn an_unsaved_turns_note_keeps_its_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (trust, said) in [(Trust::Family, "PLUMS"), (Trust::Friend, "PEARS")] {
+            let turn = [Message::assistant_text(said)];
+            keep_unsaved(dir.path(), &arc, "s", trust, &turn, 1).unwrap();
+        }
+        let handed = |viewer| {
+            let cancel = CancelToken::new();
+            waiting_guidance(dir.path(), &arc, "s", viewer, &cancel)(&[])
+                .unwrap()
+                .join("\n")
+        };
+        let guest = handed(Trust::Friend);
+        assert!(
+            guest.contains("PEARS") && !guest.contains("PLUMS"),
+            "{guest}"
+        );
+        assert!(handed(Trust::Own).contains("PEARS"));
+        assert!(handed(Trust::Family).contains("PLUMS"));
     }
 
     #[test]
@@ -835,7 +884,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let arc = ArcStore::open_bundle(dir.path()).unwrap();
         let cancel = CancelToken::new();
-        let mut waiting = waiting_guidance(dir.path(), &arc, "s", &cancel);
+        let mut waiting = waiting_guidance(dir.path(), &arc, "s", Trust::Own, &cancel);
         for (id, text) in [("a", "taken"), ("b", "still waiting")] {
             let mut pending = record("s", id, text, 1);
             pending.guidance = Some(text.into());

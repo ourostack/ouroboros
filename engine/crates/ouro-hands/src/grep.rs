@@ -37,7 +37,7 @@ impl Mode {
         match input.get("output_mode") {
             None | Some(Value::Null) => Ok(Self::Content),
             Some(Value::String(s)) => match s.trim() {
-                "content" => Ok(Self::Content),
+                "" | "content" => Ok(Self::Content),
                 "files_with_matches" => Ok(Self::Files),
                 "count" => Ok(Self::Count),
                 other => Err(format!(
@@ -277,8 +277,7 @@ pub(crate) fn grep(place: &Place, input: &Value, ctx: &ToolContext) -> Result<St
     let after = uint_arg(input, "after_lines")?
         .unwrap_or(context)
         .min(MAX_CONTEXT);
-    let root = &place.root;
-    let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+    let canonical = place.root(ctx.trust)?;
     let requested = input.get("path").and_then(Value::as_str);
     let base = match requested {
         Some(p) => reach(place, p, ctx, Access::Read)?,

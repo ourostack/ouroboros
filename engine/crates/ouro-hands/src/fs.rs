@@ -4,6 +4,7 @@
 
 use crate::{diagnose, grep, text};
 use ouro_arc::{ArcStore, not_live_db};
+use ouro_core::waiting::BESIDE;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -73,23 +74,47 @@ const SHARED: &str = "skills";
 /// which files were sent in which chat; without one, a guest opens none of them.
 #[derive(Clone)]
 pub struct Place {
-    pub root: PathBuf,
-    pub bundle: PathBuf,
-    pub store: Option<Arc<ArcStore>>,
+    pub(crate) root: PathBuf,
+    /// The real folder `root` was at the start.
+    real: PathBuf,
+    bundle: PathBuf,
+    store: Option<Arc<ArcStore>>,
 }
 
 impl<P: Into<PathBuf>> From<P> for Place {
     fn from(root: P) -> Self {
         let root = root.into();
-        Self {
-            bundle: root.clone(),
-            root,
-            store: None,
-        }
+        Self::new(root.clone(), root, None)
     }
 }
 
 impl Place {
+    pub fn new(
+        root: impl Into<PathBuf>,
+        bundle: impl Into<PathBuf>,
+        store: Option<Arc<ArcStore>>,
+    ) -> Self {
+        let root = root.into();
+        Self {
+            real: root.canonicalize().unwrap_or(root.clone()),
+            root,
+            bundle: bundle.into(),
+            store,
+        }
+    }
+
+    /// The workspace's real path. Below Family it must still be the folder it was at the start.
+    pub(crate) fn root(&self, trust: Trust) -> Result<PathBuf, String> {
+        match self.root.canonicalize() {
+            Ok(real) if trust == Trust::Family || real == self.real => Ok(real),
+            Ok(_) => Err(format!(
+                "a link now leads `{}`, the workspace, to another folder than at the start, so nothing was opened. Fix: have the owner put the folder back, or start again if the change was theirs",
+                self.root.display()
+            )),
+            Err(e) => Err(format!("workspace root is unavailable: {e}")),
+        }
+    }
+
     fn bundle(&self) -> PathBuf {
         self.bundle.canonicalize().unwrap_or(self.bundle.clone())
     }
@@ -120,7 +145,8 @@ impl Place {
     /// Where `ctx`'s turn keeps temporary files. Each chat with a guest has its own, since what one
     /// person's work leaves there is theirs.
     pub(crate) fn temp(&self, ctx: &ToolContext) -> PathBuf {
-        let temp = self.bundle().join("state/tmp");
+        let state = self.bundle().join("state");
+        let temp = state.canonicalize().unwrap_or(state).join("tmp");
         if !ctx.trust.is_guest() {
             return temp;
         }
@@ -151,7 +177,7 @@ impl Place {
     /// less the bundle's private files, and the files sent in its chat.
     pub(crate) fn readable(&self, ctx: &ToolContext) -> Vec<PathBuf> {
         if !ctx.trust.is_guest() {
-            return vec![self.root.clone()];
+            return vec![self.real.clone()];
         }
         let mut found = self.less(|p| self.is_private(p));
         found.extend(self.sent_here(ctx));
@@ -169,7 +195,7 @@ impl Place {
     fn less(&self, held: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
         let bundle = self.bundle();
         let mut found = Vec::new();
-        let mut open = vec![self.root.canonicalize().unwrap_or(self.root.clone())];
+        let mut open = vec![self.real.clone()];
         while let Some(path) = open.pop() {
             if bundle.starts_with(&path) {
                 let entries = std::fs::read_dir(&path).into_iter().flatten().flatten();
@@ -190,6 +216,7 @@ pub fn chat_of(store: Option<&ArcStore>, ctx: &ToolContext) -> String {
         .session_id
         .rsplitn(ctx.subagent_depth as usize + 1, "/sub-");
     let started = started.last().unwrap_or_default();
+    let started = started.strip_suffix(BESIDE).unwrap_or(started);
     let task = started.strip_prefix("scheduled:").zip(store);
     let task = task.and_then(|(id, store)| store.get_scheduled_task(id).ok()?);
     let made_in = task.and_then(|task| task.body.created_by_session);
@@ -215,6 +242,9 @@ pub(crate) fn reach(
 ) -> Result<PathBuf, String> {
     let trust = ctx.trust;
     let root = &place.root;
+    if trust < Trust::Family {
+        place.root(trust)?;
+    }
     let named = match (requested.strip_prefix('~'), std::env::home_dir()) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
             home.join(rest.trim_start_matches(['/', '\\']))
@@ -453,7 +483,7 @@ pub(crate) fn same_name_hint(place: &Place, trust: Trust, requested: &str) -> St
     let name = Path::new(requested.trim())
         .file_name()
         .map(|n| n.to_string_lossy().into_owned());
-    let (Some(name), Ok(canonical)) = (name, place.root.canonicalize()) else {
+    let (Some(name), Ok(canonical)) = (name, place.root(trust)) else {
         return ".".into();
     };
     let (files, _) = files_under(place, trust, &canonical);
@@ -588,10 +618,6 @@ impl FsTools {
         }
     }
 
-    fn root(&self) -> Result<PathBuf, String> {
-        self.place.root.canonicalize().map_err(|e| e.to_string())
-    }
-
     fn read_file(&self, a: &Value, ctx: &ToolContext) -> Result<String, String> {
         let requested = str_arg(a, "path")?;
         let path = reach(&self.place, requested, ctx, Access::Read)?;
@@ -686,7 +712,7 @@ impl FsTools {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
-        let (bytes, shown) = (content.len(), rel(&self.root()?, &path));
+        let (bytes, shown) = (content.len(), rel(&self.place.root(ctx.trust)?, &path));
         let said = if append {
             let mut file = std::fs::OpenOptions::new();
             let file = file.create(true).read(true).append(true).open(&path);
@@ -730,7 +756,7 @@ impl FsTools {
             return Err("`old` must not be empty".into());
         }
         let text = text_of(&self.place, ctx.trust, requested, &path)?;
-        let display = rel(&self.root()?, &path);
+        let display = rel(&self.place.root(ctx.trust)?, &path);
 
         // `read_file` shows lines without their `\r`, so a multi-line `old` copied from it
         // carries plain newlines; in a CRLF file the same text is there with `\r\n`.
@@ -789,7 +815,7 @@ impl FsTools {
 
     fn glob(&self, a: &Value, trust: Trust) -> Result<String, String> {
         let re = glob_regex(str_arg(a, "pattern")?)?;
-        let root = self.root()?;
+        let root = self.place.root(trust)?;
         let found: Vec<String> = files_under(&self.place, trust, &root)
             .0
             .iter()
@@ -1006,6 +1032,7 @@ mod tests {
         assert_eq!(opens("mail:robin", 0), ["state/r/plan.pdf"]);
         assert_eq!(opens("mail:sam#7", 0), ["state/t/plan.pdf"]);
         assert_eq!(opens("mail:sam/sub-1/sub-2", 2), ["state/s/plan.pdf"]);
+        assert_eq!(opens("mail:sam#side", 0), ["state/s/plan.pdf"]);
         // A chat that only looks like a child of another opens nothing.
         assert!(opens("mail:sam/sub-1", 0).is_empty());
         // A reminder opens what the chat that asked for it does.

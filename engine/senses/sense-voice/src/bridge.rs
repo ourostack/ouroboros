@@ -13,7 +13,7 @@ use crate::dial::{PlacedCall, RING_SECONDS};
 use crate::echo::EchoGuard;
 use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
-use crate::realtime::{append_audio_frame, session_update, speak_frame};
+use crate::realtime::{Readback, append_audio_frame, session_update, speak_frame};
 use crate::twilio::{CUT_SHORT, escape_xml};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -216,12 +216,21 @@ fn twilio_basic_auth(cfg: &BridgeConfig) -> String {
 /// model's response ids.
 #[derive(Default)]
 struct Replies {
-    /// Model response id -> the sense's reply id.
-    by_model_id: HashMap<String, String>,
-    /// Replies asked for that the model has not created yet.
-    requested: HashSet<String>,
+    /// Model response id -> the sense's reply.
+    by_model_id: HashMap<String, Readback>,
+    /// Sense reply id -> speech requested but not yet created by the model.
+    requested: HashMap<String, String>,
     /// Replies stopped before they finished; their audio no longer goes to the caller.
     cancelled: HashSet<String>,
+}
+
+impl Replies {
+    fn ids(&self) -> impl Iterator<Item = &String> {
+        self.by_model_id
+            .values()
+            .map(|reply| &reply.id)
+            .chain(self.requested.keys())
+    }
 }
 
 struct Leg {
@@ -277,7 +286,7 @@ impl Leg {
     /// Ends every reply in flight where its audio does: the model will send no more of them.
     fn cut_replies_short(&self) {
         let lost = std::mem::take(&mut *lock(&self.replies));
-        for ours in lost.by_model_id.values().chain(&lost.requested) {
+        for ours in lost.ids() {
             if !lost.cancelled.contains(ours) {
                 self.mark(&format!("{CUT_SHORT}{ours}"));
             }
@@ -364,9 +373,12 @@ impl CallControlSink for TwilioRealtimeBridge {
         {
             let mut replies = lock(&leg.replies);
             replies.cancelled.remove(response_id);
-            replies.requested.insert(response_id.into());
+            replies.requested.insert(response_id.into(), text.into());
         }
         leg.send_model(speak_frame(response_id, text))
+            .inspect_err(|_| {
+                lock(&leg.replies).requested.remove(response_id);
+            })
     }
 
     fn forward_caller_audio(&self, call_id: &str, chunk: &AudioChunk) -> Result<(), RpcError> {
@@ -402,18 +414,13 @@ impl CallControlSink for TwilioRealtimeBridge {
             let mut replies = lock(&leg.replies);
             let ours: Vec<String> = match target {
                 Some(t) => vec![t.to_string()],
-                None => replies
-                    .by_model_id
-                    .values()
-                    .chain(replies.requested.iter())
-                    .cloned()
-                    .collect(),
+                None => replies.ids().cloned().collect(),
             };
             replies.cancelled.extend(ours.iter().cloned());
             replies
                 .by_model_id
                 .iter()
-                .filter(|(_, o)| ours.contains(o))
+                .filter(|(_, reply)| ours.contains(&reply.id))
                 .map(|(m, _)| m.clone())
                 .collect()
         };
@@ -790,7 +797,7 @@ fn pump(
                     // The last socket's drop already ended this reply: it is not said now.
                     if frame["type"] == "response.create"
                         && let Some(ours) = frame["event_id"].as_str()
-                        && !lock(&leg.replies).requested.contains(ours)
+                        && !lock(&leg.replies).requested.contains_key(ours)
                     {
                         continue;
                     }
@@ -837,8 +844,15 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
             };
             let cancelled = {
                 let mut replies = lock(&leg.replies);
-                replies.requested.remove(ours);
-                replies.by_model_id.insert(model_id.into(), ours.into());
+                if replies.by_model_id.contains_key(model_id) {
+                    return;
+                }
+                let Some((id, text)) = replies.requested.remove_entry(ours) else {
+                    return;
+                };
+                replies
+                    .by_model_id
+                    .insert(model_id.into(), Readback::new(id, text));
                 replies.cancelled.contains(ours)
             };
             if cancelled {
@@ -860,15 +874,22 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                 replies
                     .by_model_id
                     .get(model_id)
-                    .is_some_and(|ours| !replies.cancelled.contains(ours))
+                    .is_some_and(|reply| !replies.cancelled.contains(&reply.id))
             };
             if audible {
                 let _ = leg.play(&delta);
             }
         }
+        "response.output_audio_transcript.done" | "response.audio_transcript.done" => {
+            if let Some(id) = event["response_id"].as_str()
+                && let Some(reply) = lock(&leg.replies).by_model_id.get_mut(id)
+            {
+                reply.transcript_done(event);
+            }
+        }
         "response.done" => {
-            let response = event.get("response");
-            let Some(model_id) = response.and_then(|r| r.get("id")).and_then(Value::as_str) else {
+            let response = &event["response"];
+            let Some(model_id) = response["id"].as_str() else {
                 return;
             };
             let finished = {
@@ -876,22 +897,20 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                 replies
                     .by_model_id
                     .remove(model_id)
-                    .filter(|ours| !replies.cancelled.remove(ours))
+                    .filter(|reply| !replies.cancelled.remove(&reply.id))
             };
-            let status = response
-                .and_then(|r| r.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let status = response["status"].as_str().unwrap_or("");
             if status == "failed" || status == "incomplete" {
                 emit(inner, leg, "reply_not_completed", Level::Warn, Some(status));
             }
             // The mark comes back from Twilio once the caller has heard everything before it,
             // and that releases the floor for the next reply.
-            if let Some(ours) = finished {
+            if let Some(reply) = finished {
                 if status == "completed" {
-                    leg.mark(&ours);
+                    leg.mark(&reply.id);
+                    inner.telemetry.emit(reply.report(&leg.call_id, response));
                 } else {
-                    leg.mark(&format!("{CUT_SHORT}{ours}"));
+                    leg.mark(&format!("{CUT_SHORT}{}", reply.id));
                 }
             }
         }
@@ -907,7 +926,7 @@ fn on_model_event(inner: &Inner, leg: &Leg, event: &Value, events: &dyn ModelEve
                 .get("error")
                 .and_then(|e| e.get("event_id"))
                 .and_then(Value::as_str)
-                .filter(|id| lock(&leg.replies).requested.remove(*id));
+                .filter(|id| lock(&leg.replies).requested.remove(*id).is_some());
             if let Some(ours) = refused {
                 leg.mark(&format!("{CUT_SHORT}{ours}"));
             }

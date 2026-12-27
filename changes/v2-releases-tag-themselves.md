@@ -1,0 +1,1 @@
+- **`ouro-v2` releases itself, and is no longer called alpha.** Each change to the engine that merges is released once its checks pass, as `v2-2.0.0`, then `v2-2.0.1` and so on, with nobody tagging it. A Mac on `v2-alpha.N` updates to it by itself.

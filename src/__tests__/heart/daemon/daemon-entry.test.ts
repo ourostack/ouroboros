@@ -959,7 +959,7 @@ describe("daemon entrypoint", () => {
 
     await expect(processManagerOptions.configCheck("slugger")).resolves.toEqual({ ok: true })
     expect(checkAgentConfig).toHaveBeenCalledWith("slugger", expect.any(String))
-    expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function) })
+    expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function), tryBackups: true })
     const supervisorOptions = supercronicMocks.options.mock.calls[0]?.[0] as { onFatal: (error: Error) => void }
     // This daemon runs no product agent, so the container's one crontab carries the name of the agent it does run.
     expect(supervisorOptions).toMatchObject({ crontabPath: expect.stringMatching(/scheduler\/slugger\.crontab$/u) })
@@ -1076,7 +1076,7 @@ describe("daemon entrypoint", () => {
 
     await importDaemonEntry()
 
-    await vi.waitFor(() => expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function) }))
+    await vi.waitFor(() => expect(checkAgentConfigWithProviderHealth).toHaveBeenCalledWith("slugger", expect.any(String), { pingProvider: expect.any(Function), tryBackups: true }))
     expect(productMocks.prepare).not.toHaveBeenCalled()
     expect(start).not.toHaveBeenCalled()
     expect(refreshContextLossSentinel).not.toHaveBeenCalled()

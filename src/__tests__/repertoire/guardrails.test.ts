@@ -1347,6 +1347,59 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
         expect(guardInvocation("shell", { command }, peer(root)), command).toMatchObject({ allowed: false })
       }
     })
+    it.each([
+      ["brackets in quoted code", `python3 -c 'd={}; print(d["sonarr"])'`],
+      ["brackets in code fed by a pipe", `curl -s http://localhost:8888/x | python3 -c "import json,sys; print(json.load(sys.stdin)['results'])"`],
+      ["a quoted sed pattern", `env | grep -iE 'radarr|sonarr' | sed -E 's/(KEY|TOKEN|PASS[A-Z]*)=.*/\\1=***/I'`],
+      ["brackets in a quoted here-document", `python3 - <<'E' > /tmp/out.txt\nd = {}\nd["x"]\nE\necho done`],
+      ["brackets in a comment", `node run.js # it's d[0]\nnode b.js`],
+      ["a pattern for other files", `rm -f *.tmp my-*.md notes/*.md`],
+      ["a list of lists", `node a.js '/items[]'`],
+    ])("runs %s, which can't match the store (#3792)", async (_label, command) => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      expect(guardInvocation("shell", { command }, peer(root))).toEqual({ allowed: true })
+    })
+    it.each([
+      ["beside quoted text", `python3 -c 'x' && rm fri*`],
+      ["partly quoted", `rm "fri"*`],
+      ["with a class", `rm -r f[qrs]iends`],
+      ["with a class cut in two by a separator", `rm -rf ??????[s";"]`],
+      ["with a quoted bracket in its class", `rm -rf f[r"]"x]iends`],
+      ["beside a substitution", `rm -rf $(echo f)?iends`],
+      ["quoted for a loop", `for g in 'r*'; do rm -rf f$g; done`],
+      ["in an extended glob", `rm -rf @(f)?iends`],
+      ["by a link to the store", `rm -rf bud*/p.json`],
+      ["by a link to the home", `rm -rf hom*/friends/p.json`],
+      ["that git would match in every folder", `git clean -fdxq '*.json'`],
+      ["with a question mark", `rm friend?/p.json`],
+      ["in braces", `rm -rf {fri*,x}`],
+      ["that leaves through ..", `rm n[o]tes/../fri*/p.json`],
+      ["in another letter case, where the disk ignores it", `rm FRI*`],
+      ["after a carriage return and a hash", `true \r#; rm -rf fri*`],
+      ["after a here-document", `cat <<E\na\\\nE\n'\nE\nrm -rf fri* #'`],
+      ["quoted for a function", `f() { rm -rf $1; }; f 'fri*'`],
+      ["quoted for git", `git rm -rfq 'fri*'`],
+      ["quoted for a sourced script", `. /dev/stdin <<'E'\nrm -rf fri*\nE`],
+    ])("still refuses a pattern %s (#3792)", async (_label, command) => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      fs.symlinkSync("friends", path.join(root, "buddies"))
+      fs.symlinkSync(".", path.join(root, "home"))
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      expect(guardInvocation("shell", { command }, peer(root))).toMatchObject({ allowed: false })
+    })
+    it("names the word it stopped on and what that word reaches, and nothing beside it (#3792)", async () => {
+      const { guardInvocation } = await import("../../repertoire/guardrails")
+      const root = bundle()
+      vi.mocked(fs.existsSync).mockReturnValue(true)
+      const reason = (command: string) => (guardInvocation("shell", { command }, peer(root)) as { reason: string }).reason
+      expect(reason("rm fri*")).toBe(`that command wasn't run: \`fri*\` is a pattern that could match it, and my friends store (${root}/friends) is protected — i can read it but not modify it.`)
+      expect(reason("find . -delete")).toContain("`.` is a folder that holds it")
+      expect(reason("sed -i s/a/b/ friends/p.json")).toContain("`friends/p.json` leads into it")
+      expect(reason(`python3 -c "open('friends/p.json','made-up-secret')"`)).toMatch(/: `friends\/p\.json` leads into it/)
+    })
     it("refuses the owner's own turn too, since the harness writes the store", async () => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1361,7 +1414,7 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       fs.symlinkSync(path.join(root, "friends", "loop"), path.join(root, "friends", "loop2"))
       fs.symlinkSync(path.join(root, "friends", "loop2"), path.join(root, "friends", "loop"))
       vi.mocked(fs.existsSync).mockReturnValue(true)
-      expect(guardInvocation("shell", { command: `cp a friends/loop/x` }, peer(root))).toMatchObject({ allowed: false })
+      expect(guardInvocation("shell", { command: `cp a friends/loop/x` }, peer(root))).toMatchObject({ allowed: false, reason: expect.stringContaining("leads somewhere I can't check") })
     })
     it.each(["cat R/friends/p.json", "ls -la R/friends", "grep -rn family R/friends", "cd R/friends && cat p.json | head -3", "git -C R log -- friends"])("allows the read %s", async (command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")

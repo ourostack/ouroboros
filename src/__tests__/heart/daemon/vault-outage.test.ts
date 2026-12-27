@@ -22,16 +22,18 @@ function harness(check: (agent: string) => Promise<ConfigCheckResult>) {
   const onDegraded = vi.fn()
   const onRecovered = vi.fn()
   const onProviderFailed = vi.fn()
+  const onBackup = vi.fn()
   const deps = {
     check: vi.fn(check),
     onDegraded,
     onRecovered,
     onProviderFailed,
+    onBackup,
     schedule: (run: () => void, delayMs: number) => { timers.push({ run, delayMs }); return { unref: vi.fn() } },
     initialDelayMs: 10,
     maxDelayMs: 25,
   }
-  return { deps, timers, onDegraded, onRecovered, onProviderFailed }
+  return { deps, timers, onDegraded, onRecovered, onProviderFailed, onBackup }
 }
 
 async function boot(agents: string[], deps: ReturnType<typeof harness>["deps"]) {
@@ -167,5 +169,46 @@ describe("daemon startup during a vault outage", () => {
     const { deps, onDegraded } = harness(async () => ({ ok: false, vaultUnreachable: true }))
     await prepareProviderRuntimeTolerantOfVaultOutage(["slugger"], deps)
     expect(onDegraded).toHaveBeenCalledWith("slugger", "vault unreachable")
+  })
+})
+
+describe("daemon startup while a main provider fails its check", () => {
+  const spent = { ok: false, error: "anthropic failed live check: 400 credit balance is too low", fix: "add credit", providerFailure: true } as const
+  const backup = { provider: "minimax", model: "MiniMax-M3" } as const
+
+  it("starts on the backup, asks the main provider again in an hour, and clears the report when it answers", async () => {
+    const answers: ConfigCheckResult[] = [{ ...spent, backup }, { ...spent, backup }, { ok: true }]
+    const { deps, timers, onBackup, onRecovered, onProviderFailed } = harness(async () => answers.shift()!)
+    const { started, exit } = await boot(["butler"], deps)
+    expect(started).toBe(true)
+    expect(exit).not.toHaveBeenCalled()
+    expect(onBackup).toHaveBeenCalledWith("butler", spent.error, spent.fix, backup)
+    timers[0]!.run(); await flush()
+    expect(onBackup).toHaveBeenCalledTimes(2)
+    expect(timers.map((timer) => timer.delayMs)).toEqual([3_600_000, 3_600_000])
+    timers[1]!.run(); await flush()
+    expect(onRecovered).toHaveBeenCalledWith("butler")
+    expect(onProviderFailed).not.toHaveBeenCalled()
+    expect(timers).toHaveLength(2)
+  })
+
+  it("stays up and keeps asking when the backups fail too, then moves to a backup that comes back", async () => {
+    const answers: ConfigCheckResult[] = [{ ...spent, backupsFailed: true }, { ...spent, backup }]
+    const { deps, timers, onProviderFailed, onBackup } = harness(async () => answers.shift()!)
+    const { started, exit } = await boot(["butler"], deps)
+    expect(started).toBe(true)
+    expect(exit).not.toHaveBeenCalled()
+    expect(onProviderFailed).toHaveBeenCalledWith("butler", spent.error, spent.fix)
+    timers[0]!.run(); await flush()
+    expect(onBackup).toHaveBeenCalledTimes(1)
+    expect(timers.map((timer) => timer.delayMs)).toEqual([10, 3_600_000])
+  })
+
+  it("still refuses to start an agent with no fallback", async () => {
+    const { deps, timers } = harness(async () => spent)
+    const { started, exit } = await boot(["butler"], deps)
+    expect(started).toBe(false)
+    expect(exit).toHaveBeenCalledWith(1)
+    expect(timers).toHaveLength(0)
   })
 })

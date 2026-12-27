@@ -91,10 +91,12 @@ import {
   fallsBackOn,
   firstReadyChainIndex,
   nextReadyChainIndex,
+  noteProviderChainFailed,
   noteProviderServed,
   providerFallbackChain,
   type ProviderChainEntry,
 } from "./provider-fallback";
+import { printedCallCorrection } from "./printed-tool-calls";
 import { resolveHabitReturnRoute } from "./habits/habit-session";
 import {
   ProviderAttemptAbortError,
@@ -2644,6 +2646,17 @@ async function runCountedTurn(
       if (thinkingItems.length > 0) {
         (msg as unknown as Record<string, unknown>)._thinking_blocks = thinkingItems;
       }
+      const printedCall = printedCallCorrection(result, providerRuntime.id, activeTools.length > 0)
+      if (printedCall) {
+        streamCallbackBuffer?.discard();
+        callbacks.onClearText?.();
+        if (noToolCallRetries >= NO_TOOL_CALL_MAX_RETRIES) throw new Error("the model kept writing its tool calls out as text instead of making them")
+        noToolCallRetries++;
+        // A provider refuses an assistant message with nothing in it.
+        if (!msg.content && !msg.tool_calls) msg.content = "(nothing was sent)";
+        queueRequiredCorrection(msg, printedCall, "after a tool call written as text");
+        continue;
+      }
       if (result.settleFinalization && !result.settleFinalization.ok) {
         // An unparseable settle is the agent's own output: nothing reached anyone, so the agent reads why and settles again.
         // Retractable callbacks have already cleared; core-owned callback buffers are discarded with the attempt.
@@ -3870,6 +3883,8 @@ async function runCountedTurn(
     } catch {
       // The answer stands; attribution is best effort.
     }
+  } else if (terminalErrorClassification && fallbackChain.length > 0 && fallsBackOn(terminalErrorClassification)) {
+    noteProviderChainFailed({ agentName: owner?.agentName ?? getAgentName(), agentRoot: owner?.agentRoot ?? getAgentRoot(), chain: fallbackChain });
   }
   emitNervesEvent({
     event: "engine.turn_end",

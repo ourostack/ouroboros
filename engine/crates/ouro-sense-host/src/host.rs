@@ -80,6 +80,7 @@ pub use owed::{
 
 #[path = "side.rs"]
 mod side;
+pub use side::{BRIEF, HANDED_BACK};
 
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
@@ -1325,7 +1326,7 @@ impl Host {
         let job = Job {
             sense_id: sense_id.to_string(),
             key: key.clone(),
-            steer: self.steer_guidance(&params),
+            steer: self.steer_guidance(sense_id, &params),
             waited: None,
             saved: false,
             told: false,
@@ -2154,7 +2155,7 @@ impl Host {
         let InboundOutcome::Fresh { seq } = outcome else {
             return Ok(None);
         };
-        let steer = self.steer_guidance(&p);
+        let steer = self.steer_guidance(sense_id, &p);
         self.enqueue(Job {
             sense_id: sense_id.to_string(),
             key,
@@ -2276,8 +2277,18 @@ impl Host {
                 Err(left) => std::thread::sleep(left),
             }
         };
+        // Written in one place, they are all answered where the turn's own `reply_to` says.
+        let target = reply_target(&job.params);
+        let apart = burst
+            .iter()
+            .any(|next| reply_target(&next.params) != target);
+        let sense = job.sense_id.clone();
+        let heading = |p: &InboundParams| match apart {
+            true => self.heading_with_address(&sense, p),
+            false => self.heading(p, true),
+        };
         if !burst.is_empty()
-            && let Some(text) = self.heading(&job.params, true)
+            && let Some(text) = heading(&job.params)
         {
             let heading = ContentBlock::Text { text };
             job.params.content_blocks.insert(0, heading);
@@ -2286,9 +2297,7 @@ impl Host {
             // A replay gathers them again, for the turn's saved steps may already hold them all.
             let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
             let (into, from) = (&mut job.params, next.params);
-            let apart = reply_target(into) != reply_target(&from);
-            let heading = self.heading(&from, true);
-            let heading = heading.map(|text| ContentBlock::Text { text });
+            let heading = heading(&from).map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(heading);
             let waited = next.waited.map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(waited);
@@ -2924,7 +2933,11 @@ impl Host {
 
     /// Where `send_message` reaches the session `job`'s turn runs in, if it does.
     fn reply_to(&self, job: &Job, session_id: &str) -> Option<ReplyTo> {
-        let (sense, p) = (&job.sense_id, &job.params);
+        self.address(&job.sense_id, &job.params, session_id)
+    }
+
+    /// The same for the message `p` that came in through `sense`.
+    fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
         let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
         let message_id = [NEWEST_META, "message_id"]
             .iter()
@@ -2935,7 +2948,7 @@ impl Host {
         let brought = p.transport_meta.get("brought_by").and(reply_target(p));
         let under = message_id.clone().or(brought);
         (session_id == sent_to).then(|| ReplyTo {
-            sense: sense.clone(),
+            sense: sense.into(),
             conversation_id: p.conversation_id.clone(),
             in_reply_to: under.filter(|_| threaded),
             message_id,
@@ -4361,7 +4374,7 @@ impl Host {
     /// The words an inbound message steers with (see [`steer::guidance`]), framed like a turn's
     /// text. `None` when it does not ask to steer, cannot, or answers a pending approval card,
     /// which its own turn reads.
-    fn steer_guidance(&self, p: &InboundParams) -> Option<String> {
+    fn steer_guidance(&self, sense: &str, p: &InboundParams) -> Option<String> {
         let words = steer::guidance(p)?;
         if relay::is_relay(&p.transport_meta) {
             return Some(words);
@@ -4374,7 +4387,7 @@ impl Host {
         if answers_card {
             return None;
         }
-        Some(match self.heading(p, true) {
+        Some(match self.heading_with_address(sense, p) {
             Some(heading) if words.is_empty() => heading,
             Some(heading) if !words.contains(&heading) => format!("{heading}\n{words}"),
             _ => words,
@@ -4541,6 +4554,19 @@ impl Host {
             .flatten()
             .collect();
         (!said.is_empty()).then(|| format!("[{}]", said.join(", ")))
+    }
+
+    /// [`Self::heading`] for a message that isn't answered where the turn it joins opened, or may
+    /// not be: with the `send_message` arguments that answer it, since the turn's own `reply_to`
+    /// leads to where the turn opened.
+    fn heading_with_address(&self, sense: &str, p: &InboundParams) -> Option<String> {
+        let heading = self.heading(p, true)?;
+        let ck = conv_key(&p.transport, &p.conversation_id);
+        let Some(to) = self.address(sense, p, &session_of(&ck, p)) else {
+            return Some(heading);
+        };
+        let open = heading.strip_suffix(']').unwrap_or(&heading);
+        Some(format!("{open}, reply_to: {}]", to.arguments()))
     }
 
     /// Finds a replied-to message among what this host handled in the same conversation:
@@ -6096,7 +6122,9 @@ impl Host {
             (Some(back), Some(waited)) => Some(format!("{back}\n{waited}")),
             (back, waited) => back.or(waited),
         };
-        let steer = joins.then(|| self.steer_guidance(&params)).flatten();
+        let steer = joins
+            .then(|| self.steer_guidance(sense_id, &params))
+            .flatten();
         let steer = steer.map(|words| match &waited {
             Some(waited) => format!("{waited}\n{words}"),
             None => words,
@@ -6853,6 +6881,13 @@ fn approval_card(p: &ApprovalPrompt, arguments: &str) -> ComposedUi {
     }
 }
 
+/// How every [`carry_on_note`] starts.
+pub const CARRY_ON: [&str; 3] = [
+    "[approved earlier: ",
+    "[denied earlier: ",
+    "[approval expired earlier: ",
+];
+
 /// The turn text that carries a session on after its approval was spent: what was decided,
 /// its truthful execution disposition, and that the reply to it was cut off.
 fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> String {
@@ -6866,37 +6901,37 @@ fn carry_on_note(a: &Approved, disposition: Option<ResumedDisposition>) -> Strin
     });
     match effective {
         ResumedDisposition::Executed => format!(
-            "[approved earlier: {}. It ran, as above, but you were cut off before you finished \
+            "{}{}. It ran, as above, but you were cut off before you finished \
              replying: finish now, without running it again.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::Denied => format!(
-            "[denied earlier: {}. It did not run, and you were cut off before you finished \
+            "{}{}. It did not run, and you were cut off before you finished \
              replying: finish now.]",
-            a.summary
+            CARRY_ON[1], a.summary
         ),
         ResumedDisposition::Cancelled => format!(
-            "[approved earlier: {}. It was cancelled before running, so it did not execute, and \
+            "{}{}. It was cancelled before running, so it did not execute, and \
              you were cut off before you finished replying: inform the user or ask before \
              trying again, and finish now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::InterruptedUnknown => format!(
-            "[approved earlier: {}. Execution was interrupted mid-flight or could not be \
+            "{}{}. Execution was interrupted mid-flight or could not be \
              confirmed, so its real-world outcome is unknown (see any interrupted tool result \
              above). Do not assume it succeeded and do not blindly re-run it without checking \
              state or confirming with the user; finish replying now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
         ResumedDisposition::Expired => format!(
-            "[approval expired earlier: {}. It timed out before running, and you were cut off \
+            "{}{}. It timed out before running, and you were cut off \
              before you finished replying: inform the user and finish now.]",
-            a.summary
+            CARRY_ON[2], a.summary
         ),
         ResumedDisposition::Failed => format!(
-            "[approved earlier: {}. It ran and failed (see the error tool result above). Do not \
+            "{}{}. It ran and failed (see the error tool result above). Do not \
              assume it succeeded; explain the failure and finish replying now.]",
-            a.summary
+            CARRY_ON[0], a.summary
         ),
     }
 }

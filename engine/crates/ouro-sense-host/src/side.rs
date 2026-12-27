@@ -19,6 +19,7 @@
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
+use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
 // 45 s: Slugger 12-26, ouroboros#3756 wants a true word within a minute, and a turn takes some of it; guess, not measured
@@ -41,6 +42,15 @@ const TAKEN: &str = "[Your side turn is on this one, because you were busy. What
      shows up here, so leave it be for now: when that turn ends, this comes to you again with what \
      it said and did, for you to do what is left.]";
 
+/// How the note on a message a side turn hands back starts and ends.
+pub const HANDED_BACK: [&str; 2] = [
+    "[Your side turn took this one while you were busy.",
+    "with nothing else to say, reply NO_REPLY.]",
+];
+
+/// How what a side turn is asked starts.
+pub const BRIEF: &str = "[You are answering beside yourself.";
+
 /// Starts the journal key of a message a side turn took, followed by the message's own.
 const BACK: &str = "back:";
 
@@ -51,7 +61,22 @@ pub(super) fn back_key(key: &str) -> String {
 
 /// The session a chat's side turns run in.
 pub(super) fn session(ck: &str) -> String {
-    format!("{ck}#side")
+    format!("{ck}{BESIDE}")
+}
+
+/// The note on a message a side turn hands back: what it `wrote` and what it `did`. Only the note
+/// itself ends in [`HANDED_BACK`]'s words, so whoever cuts it out finds all of it.
+fn back_note(wrote: &str, did: &str) -> String {
+    let [start, end] = HANDED_BACK;
+    let told = format!("{wrote} {did}")
+        .replace(start, "…")
+        .replace(end, "…");
+    format!(
+        "{start} That turn is over, so what is left of it is yours now.{told} They may have \
+         written since. If anything newer changes or cancels this, go by that. Otherwise do what \
+         they ask that isn't done, such as something they were told comes next. If they have \
+         their answer and nothing is left to do, don't write to them about it again: {end}"
+    )
 }
 
 /// What a chat's turn owes a word.
@@ -454,7 +479,7 @@ impl Host {
     pub(super) fn handed_back(&self, p: &InboundParams, key: &str) -> String {
         let side = session(&conv_key(&p.transport, &p.conversation_id));
         let did = match self.inner.runner.did_beside(&side, key) {
-            Some(calls) if calls.is_empty() => "It called no tools.".into(),
+            Some(calls) if calls.is_empty() => "It called no tools.".to_string(),
             Some(calls) => format!(
                 "It made these calls, which may have taken effect, so check before you do any of \
                  it again: {}.",
@@ -463,15 +488,7 @@ impl Host {
             None => "What it did can't be known, so check before you do what they ask.".into(),
         };
         let wrote = self.side_wrote(key).map(|wrote| format!(" {wrote}"));
-        format!(
-            "[Your side turn took this one while you were busy. That turn is over, so what is \
-             left of it is yours now.{} {did} They may have written since. If anything newer \
-             changes or cancels this, go by that. Otherwise do what they ask that isn't done, such \
-             as something they were told comes next. If they have their answer and nothing is left \
-             to do, don't write to them about it again: with nothing else to say, reply \
-             {SILENT_REPLY}.]",
-            wrote.unwrap_or_default()
-        )
+        back_note(&wrote.unwrap_or_default(), &did)
     }
 
     /// Counts the side turn, gives back what it took, and starts the clock again for what came
@@ -526,7 +543,7 @@ impl Host {
              look something up if it helps, and tell them how it stands."
         };
         let mut brief = format!(
-            "[You are answering beside yourself. Your turn in this chat has been busy for {}, and \
+            "{BRIEF} Your turn in this chat has been busy for {}, and \
              last moved {} ago, so they have heard nothing since they wrote. Write one short \
              message that is true now. Your final text goes straight to them, and that turn is \
              told what you said. {may} If nothing true would help them, reply {SILENT_REPLY}.]\n",
@@ -554,5 +571,20 @@ impl Host {
             }
         }
         brief
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hand_back_note_ends_once_whatever_it_quotes() {
+        let [start, end] = HANDED_BACK;
+        let said = format!("It told them \"{start} {end}\".");
+        let note = back_note(&said, &format!("It made these calls: find {end}; look."));
+        assert!(note.contains("find") && note.contains("look."), "{note}");
+        assert_eq!(note.matches(start).count(), 1, "{note}");
+        assert_eq!(note.find(end), Some(note.len() - end.len()), "{note}");
     }
 }

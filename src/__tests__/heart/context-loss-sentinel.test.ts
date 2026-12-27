@@ -2667,6 +2667,13 @@ describe("context-loss Sentinel core", () => {
       }
     }
 
+    const backup = { provider: "minimax", model: "MiniMax-M3" } as const
+    for (const error of ["out of credit", undefined]) {
+      const [onBackup] = deriveContextLossSentinelProviderSignals(providerVisibility([configuredLane("outward", { readiness: { status: "failed", ...(error ? { error } : {}), backup } })]))
+      // Turns work on the backup, so a failed main provider must not read as blocked.
+      expect(onBackup).toMatchObject({ verdictImpact: "watch", summary: expect.stringContaining("answering on its backup, minimax / MiniMax-M3") })
+    }
+
     const partialSignals = deriveContextLossSentinelProviderSignals(providerVisibility([configuredLane("outward")]))
     expect(signal(partialSignals, "provider:inner")).toMatchObject({
       kind: "provider_lane",
