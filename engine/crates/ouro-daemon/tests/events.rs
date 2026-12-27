@@ -423,11 +423,16 @@ fn watch(w: &World, pattern: &str) -> Value {
     reply
 }
 
-fn source_report(configured: Value) -> (u16, Value) {
-    (
-        200,
-        json!({"configured": configured, "events": [], "cursor": 9_007_199_254_740_991_u64}),
-    )
+/// What the relay answers an unsigned webhook when it has a secret for `source`, and when not
+/// (apps/event-relay/src/event-log.ts, `accept`, in ouro-work-substrate).
+fn wired(source: &str) -> (u16, Value) {
+    let error = format!("the {source} signature does not match this agent's secret");
+    (401, json!({"ok": false, "error": error}))
+}
+
+fn unwired(source: &str) -> (u16, Value) {
+    let error = format!("this agent takes no {source} webhooks");
+    (404, json!({"ok": false, "error": error}))
 }
 
 #[test]
@@ -442,7 +447,7 @@ fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
                     "action": "closed", "pull_request": {"merged": true, "title": "Ship"}}
     });
     let (url, seen) = relay_server(vec![
-        source_report(json!(["github"])),
+        wired("github"),
         (200, json!({"events": [closed], "cursor": 1})),
     ]);
     let w = world(Some(
@@ -477,8 +482,8 @@ fn a_quiet_configured_source_can_deliver_a_pr_closure_after_setup() {
     );
     let requests = seen.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
-    assert!(requests[0].starts_with("GET /v1/events/watcher?after=9007199254740991&wait=0 "));
-    assert!(requests[0].ends_with("Bearer test"));
+    // The check carries neither a signature nor the pull token.
+    assert_eq!(requests[0], "POST /v1/hooks/watcher/github HTTP/1.1 | ");
     assert!(requests[1].starts_with("GET /v1/events/watcher?after=0&wait=0 "));
     assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
     assert_eq!(
@@ -507,10 +512,7 @@ fn an_unverified_watch_still_hears_an_edit_to_an_existing_comment() {
                     "action": "edited", "sender": {"login": "reviewer"}}
     });
     let (url, _) = relay_server(vec![
-        (
-            200,
-            json!({"events": [], "cursor": 9_007_199_254_740_991_u64}),
-        ),
+        (500, json!({"ok": false, "error": "private diagnostic"})),
         (200, json!({"events": [edited], "cursor": 1})),
     ]);
     let w = world(Some(
@@ -537,14 +539,13 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let token = dir.path().join("events-token");
     std::fs::write(&token, "test").unwrap();
-    let (status, mut another_agent) = source_report(json!([]));
-    another_agent["agent"] = json!("somebody-else");
     let (url, seen) = relay_server(vec![
-        source_report(json!(["appstore"])),
-        source_report(json!([])),
-        (status, another_agent),
-        source_report(json!(["desk", null])),
+        unwired("github"),
+        unwired("desk"),
+        // None of these is the relay saying which sources it takes.
         (401, json!({"error": "private diagnostic"})),
+        (404, json!("private diagnostic")),
+        (202, json!({"accepted": true})),
     ]);
     let w = world(Some(
         json!({"enabled": true, "relay": url, "tokenFile": token}),
@@ -692,8 +693,8 @@ fn a_late_event_wakes_only_monitors_set_before_the_relay_got_it() {
         event
     };
     let (url, _) = relay_server(vec![
-        source_report(json!(["github"])),
-        source_report(json!(["github"])),
+        wired("github"),
+        wired("github"),
         (200, json!({"events": [at(1, 10), at(2, 119)], "cursor": 2})),
     ]);
     let w = world(Some(
