@@ -28,9 +28,9 @@
 
 You need Node.js 22.12 or newer.
 
-On Linux and in WSL2 you also need an unlocked keyring, where the agent keeps its API key: `sudo apt install gnome-keyring libsecret-tools` on Ubuntu. A desktop unlocks it when you sign in. Without one, a new agent is made but [doesn't start](https://github.com/ourostack/ouroboros/issues/4150).
+On Linux and in WSL2 you also need an unlocked keyring, where the agent keeps its API key: `sudo apt install gnome-keyring libsecret-tools` on Ubuntu. A desktop unlocks it when you sign in; a server or WSL2 without one needs you to unlock it. Without an unlocked keyring, a new agent is made but [doesn't start](https://github.com/ourostack/ouroboros/issues/4150).
 
-1. Download the file for your machine from the [newest v2 release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) and unpack it.
+1. Download the file for your machine from the [newest v2 release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) and unpack it. A Mac with Apple silicon is `aarch64-apple-darwin` and an Intel Mac is `x86_64-apple-darwin`. Linux and WSL2 are `x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu` on Arm.
 2. In the unpacked folder, put `ouro-v2` where `ouro` looks for it. This fetches the newest release and checks it:
 
    ```sh
@@ -43,6 +43,8 @@ On Linux and in WSL2 you also need an unlocked keyring, where the agent keeps it
    ```sh
    npx ouro.bot@latest
    ```
+
+If an update breaks something, `ouro-v2 rollback` puts back the release you had before it.
 
 ## Try v2 from source
 
@@ -63,7 +65,7 @@ Add `--synthetic` to `up`, `run-turn`, `mcp-serve` or `acp-serve` to try it offl
 - **Hearing people where they are.** Seven out-of-process senses (the GitHub Copilot app over AHP 1.0, Teams, iMessage, Telegram, mail, voice and signed agent-to-agent) share one turn pipeline, and the host decides how far to trust each sender. iMessage replies arrive once and whole, Teams and mail find their threads again after a restart, and voice answers phone calls through Twilio and OpenAI Realtime, or refuses them and names the missing credential.
 - **Taking a hint mid-thought.** Read-only tools run in parallel, a running turn picks up new guidance before its next step, and a sub-agent keeps working after the turn that started it ends.
 - **Remembering who it owes what.** Every conversation turn opens with what the agent owes the person it is talking to and the most relevant moments they have shared. `recall_memory` searches the rest, and long tool loops compact without losing track of the work.
-- **Minding the house.** For the owner and their family, the shell is the owner's own terminal. Everyone else's commands run in the OS sandbox (Seatbelt, Landlock with seccomp, AppContainer), and actions that need confirmation wait for a digest-bound approval.
+- **Minding the house.** For the owner and their family, the shell is the owner's own terminal. Everyone else's commands run in the OS sandbox (Seatbelt on macOS, Landlock with seccomp on Linux) and are refused on native Windows, which has none yet, and actions that need confirmation wait for a digest-bound approval.
 - **Checking its own work.** `ouro-v2 doctor` reports stuck turns, unconfirmed sends and failing habits. `ouro-eval` (11 benchmarks, 102 assertions) and `ouro-sim` (9 seeded fault scenarios) run on every pull request that touches the engine, and every release must pass the [lived-in gate](engine/tools/lived-in/README.md): a synthetic week in an agent's life, lived by the real binaries.
 
 How each piece works, and how v2 compares with OpenClaw, GitHub Copilot and Pi: [`docs/architecture/rust-v2-architecture.md`](docs/architecture/rust-v2-architecture.md).
