@@ -55,7 +55,7 @@ import { OWNER_ROUTE_WATCH_FAILURES, OWNER_ROUTE_WATCH_INTERVAL_MS, ownerRouteBa
 import { foldHeldNotices, handoffWordsForMessage, isCriticalNoticeKey, ownerChatHandedOff, readHeldNotices, readReleasedHeldKeys, recordReleasedHeldKeys, writeHeldNotices } from "./telegram-handoff"
 import type { ToolContext } from "../repertoire/tools-base"
 import { ExternalEventScanCache, getExternalEventRoot, type PrivilegedProtectiveAction } from "../heart/external-events/router"
-import { withSessionTurnLease } from "../mind/session-transaction"
+import { SessionTurnBusyError, withSessionTurnLease } from "../mind/session-transaction"
 import { FileApprovalCheckpointStore, FileApprovalTokenStore } from "../heart/approval-files"
 import { openApprovalStore } from "../heart/approval-store"
 import { cancelRelationshipFollowUps, hasActiveRelationshipFollowUp, resetAwaitToolDeps, setAwaitToolDeps } from "../repertoire/tools-awaiting"
@@ -1241,7 +1241,35 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     emitNervesEvent({ level: "error", component: "senses", event: "senses.telegram_held_notice_release_error", message: "a held house notice failed to send; the effect journal has it", meta: { agentName: options.agentName, subject, error: transportError(error) } })
   })
 
-  recordAcceptedEffects = async (sessionPath: string, artifacts: TelegramEffectArtifact[], bootstrapInbound?: { text: string; reference: string; attachmentIds?: readonly string[] }, causalEventIds?: Readonly<Record<string, string>>): Promise<void> => {
+  // Messages Telegram has accepted whose chat was mid-turn, by artifact id, with the chat's session. They join its history when
+  // that turn records its own messages, or on the next reconcile tick; after a restart the effect journal still has them.
+  const waitingForTheirChat = new Map<string, string>()
+  const recordWaitingEffects = async (chat?: string): Promise<void> => {
+    for (const [artifactId, sessionPath] of [...waitingForTheirChat]) {
+      if (chat !== undefined && sessionPath !== chat) continue
+      waitingForTheirChat.delete(artifactId)
+      await recordSentEffect(sessionPath, getEffectJournal().read(artifactId))
+    }
+  }
+  /** Adds one accepted message to its chat's history, now or once the chat's turn ends. The message is out either way, so this never throws. */
+  const recordSentEffect = async (sessionPath: string, artifact: TelegramEffectArtifact): Promise<"recorded" | "waiting" | "failed"> => {
+    try {
+      await recordEffectsNow(sessionPath, [artifact])
+      return "recorded"
+    } catch (error) {
+      if (error instanceof SessionTurnBusyError) {
+        waitingForTheirChat.set(artifact.id, sessionPath)
+        return "waiting"
+      }
+      emitNervesEvent({ level: "error", component: "senses", event: "senses.telegram_sent_record_error", message: "a message reached Telegram but could not be added to its chat's history; the effect journal has it", meta: { agentName: options.agentName, subject, artifactId: artifact.id, error: transportError(error) } })
+      return "failed"
+    }
+  }
+  recordAcceptedEffects = async (sessionPath, artifacts, bootstrapInbound, causalEventIds) => {
+    await recordEffectsNow(sessionPath, artifacts, bootstrapInbound, causalEventIds)
+    await recordWaitingEffects(sessionPath)
+  }
+  const recordEffectsNow = async (sessionPath: string, artifacts: TelegramEffectArtifact[], bootstrapInbound?: { text: string; reference: string; attachmentIds?: readonly string[] }, causalEventIds?: Readonly<Record<string, string>>): Promise<void> => {
     await recordTelegramEffectsInSession({ store: getEffectJournal(), sessionPath, artifacts, ...(bootstrapInbound ? { inbound: bootstrapInbound } : {}), ...(causalEventIds ? { causalEventIds } : {}) })
     for (const artifact of artifacts) {
       if (artifact.target.kind !== "approved_relationship" || !artifact.target.requestId || artifact.effect.kind !== "text") continue
@@ -1273,9 +1301,10 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         effect: { kind: "text", text: request.content },
         ...(obligation ? { obligationReturnId: obligation.id } : {}),
       })
-      await recordAcceptedEffects(getSenseSessionPath(options.agentName, request.friendId, "telegram", sessionKey, agentRoot), [artifact])
+      // Telegram has it from here on. Only a send that failed may read as blocked, or the agent words it again and the person gets it twice.
+      const recorded = await recordSentEffect(getSenseSessionPath(options.agentName, request.friendId, "telegram", sessionKey, agentRoot), artifact)
       if (alreadySentAt) return { status: "delivered_now", notSent: "repeated", detail: `these exact words already went to this chat (${alreadySentAt}), so nothing was sent this time; word it differently to send it` }
-      return { status: "delivered_now", detail: "sent to the exact request-bound Telegram chat" }
+      return { status: "delivered_now", detail: `sent to the exact request-bound Telegram chat${recorded === "waiting" ? "; that chat is mid-turn, so its history shows this once the turn ends" : ""}` }
     } catch (error) {
       return { status: "blocked", detail: error instanceof Error ? error.message : String(error) }
     }
@@ -1292,6 +1321,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   const failsafeScanCache = new ExternalEventScanCache()
   const heldNoticeRetry = ownerRouteRetry()
   reconcileSystemFailsafes = async (): Promise<void> => {
+    await recordWaitingEffects()
     // With a route, held notices the peer couldn't take wait out a backoff, so a peer that is down isn't tried every tick.
     if (!options.ownerRoute) await releaseHeldNoticesQuietly()
     else if (heldNoticeRetry.due()) {
