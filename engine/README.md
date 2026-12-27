@@ -99,7 +99,7 @@ Every `ouro-v2 update`, including one that finds nothing new to install, ends by
 
 While the daemon opens the store, `ouro-v2 status --json` reports `data.status: "starting"` and `data.ready: false`. Check again for live counts. A database lock alone means the store is busy. Retry `status` when the lock clears.
 
-After an unexpected stop, `ouro-v2 status` shows the last interruption (`data.last_interruption` in JSON) and, on restart, the agent gets one private notice. Reading the status doesn't dismiss it. A fatal panic records its time and source line; its message goes only to the daemon's log. A kill or a power cut leaves no reason, and the notice says so, with when the daemon was last seen running (noted every 10 seconds) and the longest it can have been down. A clean stop, restart or update sends no notice and leaves the previous interruption in place.
+`ouro-v2 status` shows the last unexpected stop (`data.last_interruption` in JSON). On restart the agent gets one private notice of each. Reading the status doesn't dismiss it. A fatal panic records its time and source line; its message goes only to the daemon's log. A kill or a power cut leaves no reason, and the notice says so, with when the daemon was last seen running (noted every 10 seconds) and the longest it can have been down. A clean stop, restart or update sends no notice and leaves the previous interruption in place.
 
 `doctor` flags off-main builds and older running code, naming commits it can prove are missing. A missing launch file or a daemon too old to identify its replacement shows as unverified. If neither release tags nor the last 64 first-parent commits establish which build is newer, compare them before restarting.
 
