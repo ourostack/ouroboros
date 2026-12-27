@@ -26,6 +26,10 @@ const LOOK_BACK: u64 = 50;
 // Messages to finish linking parts. #3791, 2026-12-27: provisional, to leave room in the minute.
 const POST_WINDOW_MS: u64 = 30_000;
 const CONFIRM_AFTER: Duration = Duration::from_secs(1);
+// #3791, 2026-12-27: for just the first minute of observed retries, leave room
+// for a second sighting if the connection recovers at 54 s. Provisional.
+const RETRY_POLL: Duration = Duration::from_secs(2);
+const QUICK_POLL_MS: u64 = 60_000;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Place {
@@ -46,6 +50,7 @@ pub struct CatchUp {
     noted: HashSet<u64>,
     handled: HashSet<u64>,
     failing: bool,
+    retry_since: Option<u64>,
 }
 
 impl CatchUp {
@@ -58,30 +63,43 @@ impl CatchUp {
             noted: HashSet::new(),
             handled: HashSet::new(),
             failing: false,
+            retry_since: None,
         }
     }
 
     pub fn pass(&mut self) {
-        self.pass_and_next_delay(Duration::ZERO);
+        self.poll(now_ms(), Duration::ZERO, false);
     }
 
-    /// The normal poll period, except for the second sighting of a delayed arrival.
-    pub fn pass_and_next_delay(&mut self, interval: Duration) -> Duration {
-        let outcome = self.try_pass();
+    /// Return how long to wait before checking for a row again. No extra requests
+    /// on a quiet connection or when BlueBubbles itself isn't answering.
+    pub fn poll(&mut self, now: u64, interval: Duration, push_retrying: bool) -> Duration {
+        if push_retrying {
+            self.retry_since.get_or_insert(now);
+        } else {
+            self.retry_since = None;
+        }
+        let outcome = self.try_pass(now);
         if let Err(error) = &outcome
             && !self.failing
         {
             self.log("catch_up_failed", Level::Warn, "error", json!(error));
         }
         self.failing = outcome.is_err();
-        if matches!(outcome, Ok(true)) {
-            interval.min(CONFIRM_AFTER)
-        } else {
-            interval
+        match outcome {
+            Ok(true) => interval.min(CONFIRM_AFTER),
+            Ok(false)
+                if self
+                    .retry_since
+                    .is_some_and(|at| now.saturating_sub(at) < QUICK_POLL_MS) =>
+            {
+                interval.min(RETRY_POLL)
+            }
+            _ => interval,
         }
     }
 
-    fn try_pass(&mut self) -> Result<bool, String> {
+    fn try_pass(&mut self, now: u64) -> Result<bool, String> {
         let place = match self.place.clone() {
             Some(place) => place,
             None => self.start()?,
@@ -104,7 +122,6 @@ impl CatchUp {
         self.handled.retain(|id| *id >= from);
         let mut refused = false;
         let mut confirm_soon = false;
-        let now = now_ms();
         for (id, message) in &rows {
             if self.handled.contains(id) {
                 continue;

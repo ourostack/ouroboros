@@ -93,6 +93,7 @@ pub struct WebhookRejection {
 pub enum ApplePush {
     Receiving,
     Quiet,
+    Connecting,
     Retrying,
     #[serde(other)]
     Unavailable,
@@ -409,7 +410,7 @@ fn diagnostics_from_imessage_health(snap: &IMessageHealthSnapshot) -> Vec<Diagno
         diagnostics.push(Diagnostic::new(
             Severity::Warning,
             codes::IMESSAGE_PUSH_RETRYING,
-            "This Mac keeps resending data on an Apple push connection without receiving any. Texts may be waiting even though BlueBubbles answers",
+            "This Mac keeps retrying an Apple push connection without receiving data. Texts may be waiting",
             RepairActor::AgentRunnable,
             "Ouro cannot reconnect Apple's push service. Check this Mac's connection to Apple and run `ouro-v2 doctor` again",
         ));
@@ -922,9 +923,12 @@ fn failed_turns_sql(cutoff_ms: u64) -> String {
     )
 }
 
-/// The rows of `inbound_journal` that are an iMessage somebody wrote. An edit carries its first
-/// text's sent time, and a tapback is no text, so neither is one.
+/// Only original arrivals. Internal relays, side turns and owed replies can journal
+/// the same text again under a new key, long after the person sent it.
 const A_TEXT: &str = "transport = 'imessage' \
+    AND idempotency_key NOT GLOB 'owed:*' \
+    AND json_type(payload, '$.side_turn') IS NULL \
+    AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
     AND json_extract(payload, '$.params.transport_meta.edited') IS NOT 1 \
     AND json_extract(payload, '$.params.transport_meta.reaction') IS NULL";
 
@@ -1780,7 +1784,13 @@ mod tests {
 
     #[test]
     fn a_responsive_bluebubbles_does_not_hide_a_retrying_push_connection() {
-        for state in ["quiet", "unavailable", "retrying", "receiving"] {
+        for state in [
+            "quiet",
+            "connecting",
+            "unavailable",
+            "retrying",
+            "receiving",
+        ] {
             let body = json!({
                 "ok": true, "consecutive_send_failures": 0, "rejected_webhooks": 0,
                 "last_inbound_ms": 2_000, "apple_push": state
@@ -2289,6 +2299,7 @@ mod tests {
             ),
             ("edit", NOW, 2 * MIN, json!({"edited":true})),
             ("tapback", NOW, 2 * MIN, json!({"reaction":{"name":"love"}})),
+            ("relay", NOW, 2 * MIN, json!({"relay":{"from":"cli"}})),
         ] {
             let event = ouro_arc::InboundEvent {
                 transport: "imessage",
@@ -2297,6 +2308,23 @@ mod tests {
             };
             arc.record_inbound(&event, at).unwrap();
             arc.record_inbound(&event, at).unwrap();
+            if key == "caught up" {
+                let mut payload = event.payload.clone();
+                for replay in ["owed:build:caught up", "back:caught up"] {
+                    if replay.starts_with("back:") {
+                        payload["side_turn"] = json!("side:original");
+                    }
+                    arc.record_inbound(
+                        &ouro_arc::InboundEvent {
+                            transport: "imessage",
+                            idempotency_key: replay,
+                            payload: &payload,
+                        },
+                        NOW,
+                    )
+                    .unwrap();
+                }
+            }
         }
         let mut doctor = daemon.doctor();
         extend_doctor(&daemon, None, &mut doctor);

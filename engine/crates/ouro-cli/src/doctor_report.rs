@@ -2055,24 +2055,34 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             });
         }
     }
+    let mut week = imessage_week(data);
     if let Some(line) = out
         .iter_mut()
-        .find(|l| matches!(l.area.as_str(), "imessage" | "bluebubbles"))
+        .find(|l| l.ok && matches!(l.area.as_str(), "imessage" | "bluebubbles"))
     {
         let push = data["self_healing"]["imessage_probe"]["apple_push"].as_str();
         if let Some(reason) = match push {
             Some("quiet") => Some("Apple push is quiet; delivery is unproven"),
+            Some("connecting") => Some("Apple push is still connecting"),
             Some("unavailable") => Some("this Mac's Apple push counters are unavailable"),
             _ => None,
         } {
-            if line.ok && !line.unread {
+            if !line.unread {
                 line.problem = Some(imessage_health::codes::IMESSAGE_PUSH_RETRYING.into());
             }
             line.unread = true;
             line.says += &format!("; {reason}");
         }
-        if let Some(week) = imessage_week(data) {
+        if let Some(week) = week.take() {
             line.says += &format!(". {week}");
+        }
+    }
+    // Keep a red line's words identical to its finding so doctor --fix matches it.
+    if let Some(week) = week {
+        if let Some(line) = out.iter_mut().find(|l| l.area == "imessage arrivals") {
+            line.says += &format!(". {week}");
+        } else {
+            out.push(Line::green("imessage arrivals", week));
         }
     }
 
@@ -3355,7 +3365,7 @@ mod tests {
             "imessage_probe":{"reachable":true,"ok":true},
             "imessage_week":{"count":0,"of":17,"handed_over":0,"late_after_ms":60_000}
         });
-        for state in ["quiet", "unavailable", "receiving"] {
+        for state in ["quiet", "connecting", "unavailable", "receiving"] {
             d["self_healing"]["imessage_probe"]["apple_push"] = json!(state);
             let found = lines(&d);
             let line = found.iter().find(|l| l.area == "imessage").unwrap();
@@ -3364,6 +3374,15 @@ mod tests {
             assert!(line.says.contains("0 of 17"), "{}", line.says);
             assert!(line.says.contains("7 days"), "{}", line.says);
         }
+        d["diagnostics"] = json!([{"code":"imessage_push_retrying","severity":"warning",
+            "message":"Apple push keeps retrying", "repair":"check the connection"}]);
+        d["self_healing"]["imessage_probe"]["apple_push"] = json!("retrying");
+        let found = lines(&d);
+        let imessage: Vec<_> = found.iter().filter(|l| l.area == "imessage").collect();
+        assert_eq!(imessage.len(), 1);
+        assert!(!imessage[0].ok);
+        assert_eq!(imessage[0].says, "Apple push keeps retrying");
+        assert!(found.iter().any(|l| l.says.contains("0 of 17")));
     }
 
     #[test]

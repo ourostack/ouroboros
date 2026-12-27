@@ -22,6 +22,7 @@ pub mod find_my;
 pub mod format;
 pub mod health;
 pub mod outbound;
+#[cfg(unix)]
 mod push;
 pub mod server;
 pub mod webhook;
@@ -114,6 +115,7 @@ pub struct IMessageSense {
     shutdown: Arc<ShutdownSignal>,
     upkeep: Option<std::thread::JoinHandle<()>>,
     catch_up: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
     local_push: bool,
 }
 
@@ -187,10 +189,15 @@ impl IMessageSense {
         let catch_up = {
             let mut catch_up = CatchUp::new(webhook);
             let shutdown = Arc::clone(&shutdown);
+            let health = Arc::clone(&send_health);
             std::thread::spawn(move || {
                 let mut delay = cfg.catch_up_every;
                 while !shutdown.wait(delay) {
-                    delay = catch_up.pass_and_next_delay(cfg.catch_up_every);
+                    delay = catch_up.poll(
+                        ouro_sense_sdk::now_ms(),
+                        cfg.catch_up_every,
+                        health.apple_push() == Some("retrying"),
+                    );
                 }
             })
         };
@@ -220,6 +227,7 @@ impl IMessageSense {
             shutdown,
             upkeep: Some(upkeep),
             catch_up: Some(catch_up),
+            #[cfg(unix)]
             local_push: cfg!(target_os = "macos") && is_loopback_http_url(&cfg.server_url),
         })
     }
@@ -241,6 +249,7 @@ impl IMessageSense {
     }
 
     pub fn wait_for_shutdown(&self) {
+        #[cfg(unix)]
         if self.local_push {
             push::monitor(&self.shutdown, &self.send_health);
             return;

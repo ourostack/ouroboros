@@ -3,8 +3,10 @@
 
 use crate::{SendHealth, ShutdownSignal};
 use ouro_sense_sdk::now_ms;
-use std::collections::HashMap;
-use std::io::Read;
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -23,6 +25,7 @@ pub(crate) fn fresh(at: u64, now: u64) -> bool {
 struct Flow {
     received: u64,
     retransmitted: u64,
+    connecting: bool,
     last_retry: Option<u64>,
     retrying: bool,
 }
@@ -31,12 +34,16 @@ struct Flow {
 struct Watch {
     flows: HashMap<String, Flow>,
     checked: Option<u64>,
+    // Traffic on connections that were already working alongside a stalled one
+    // cannot establish its recovery, even when the stalled connection disappears.
+    unrelated: HashSet<String>,
 }
 
 impl Watch {
     fn observe(&mut self, csv: Option<&str>, now: u64) -> &'static str {
         let Some(mut flows) = csv.and_then(push_flows) else {
-            *self = Self::default();
+            self.flows.clear();
+            self.checked = None;
             return "unavailable";
         };
         let mut receiving = false;
@@ -50,11 +57,14 @@ impl Watch {
                     continue;
                 }
                 if flow.received > prev.received {
-                    receiving = true;
+                    receiving |= !self.unrelated.contains(key);
+                    continue;
+                }
+                if flow.connecting != prev.connecting {
                     continue;
                 }
                 let recent = prev.last_retry.filter(|at| now - at <= RETRY_WINDOW_MS);
-                if flow.retransmitted > prev.retransmitted {
+                if flow.retransmitted > prev.retransmitted || flow.connecting {
                     flow.retrying = recent.is_some();
                     flow.last_retry = Some(now);
                 } else {
@@ -67,9 +77,18 @@ impl Watch {
         self.flows = flows;
         self.checked = Some(now);
         if self.flows.values().any(|flow| flow.retrying) {
+            self.unrelated = self
+                .flows
+                .iter()
+                .filter(|(_, f)| !f.retrying)
+                .map(|(key, _)| key.clone())
+                .collect();
             "retrying"
         } else if receiving {
+            self.unrelated.clear();
             "receiving"
+        } else if self.flows.values().all(|f| f.connecting) {
+            "connecting"
         } else {
             "quiet"
         }
@@ -96,14 +115,18 @@ fn push_flows(csv: &str) -> Option<HashMap<String, Flow>> {
         };
         let (_, remote) = key.split_once("<->")?;
         // APNs normally uses 5223 and can fall back to 443.
-        if !(remote.ends_with(":5223") || remote.ends_with(":443"))
-            || !fields.get(state)?.eq_ignore_ascii_case("established")
-        {
+        if !(remote.ends_with(":5223") || remote.ends_with(":443")) {
             continue;
         }
+        let connecting = match fields.get(state)?.to_ascii_lowercase().as_str() {
+            "established" => false,
+            "synsent" | "syn_sent" | "syn-sent" => true,
+            _ => continue,
+        };
         let flow = Flow {
             received: fields.get(received)?.parse().ok()?,
             retransmitted: fields.get(retries)?.parse().ok()?,
+            connecting,
             ..Flow::default()
         };
         flows.insert((*key).to_owned(), flow);
@@ -145,34 +168,42 @@ fn sample(shutdown: &ShutdownSignal) -> Option<String> {
 }
 
 fn capture(cmd: &mut Command, shutdown: &ShutdownSignal, budget: Duration) -> Option<String> {
-    const MAX_BYTES: u64 = 64 * 1024;
+    const MAX_BYTES: usize = 64 * 1024;
     let deadline = Instant::now() + budget;
+    // Keep both reading and waiting under the same deadline, even if the
+    // command exits with its output still open.
+    let (mut reader, writer) = UnixStream::pair().ok()?;
+    reader.set_nonblocking(true).ok()?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
         .spawn()
         .ok()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return None,
-            Ok(None) if Instant::now() < deadline && !shutdown.wait(Duration::from_millis(25)) => {}
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+    cmd.stdout(Stdio::null());
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 4096];
+    while Instant::now() < deadline {
+        match reader.read(&mut chunk) {
+            Ok(0) => match child.try_wait() {
+                Ok(Some(status)) if status.success() => return String::from_utf8(bytes).ok(),
+                Ok(None) => {}
+                _ => break,
+            },
+            Ok(n) if bytes.len() + n <= MAX_BYTES => {
+                bytes.extend_from_slice(&chunk[..n]);
+                continue;
             }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            _ => break,
+        }
+        if shutdown.wait(Duration::from_millis(25)) {
+            break;
         }
     }
-    let mut csv = String::new();
-    let n = child
-        .stdout
-        .take()?
-        .take(MAX_BYTES + 1)
-        .read_to_string(&mut csv)
-        .ok()?;
-    (n as u64 <= MAX_BYTES).then_some(csv)
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 #[cfg(test)]
@@ -208,10 +239,31 @@ mod tests {
         assert_eq!(observe(200, 1001, 110, 2), "quiet");
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn health_reports_only_the_current_result_and_expires_stale_evidence() {
+        let health = SendHealth::new();
+        let mut watch = Watch::default();
+        let now = now_ms();
+        for n in 0..3 {
+            let at = now - 20_000 + n * 10_000;
+            health.record_push(at, watch.observe(Some(&sample(1000, 1, n)), at));
+        }
+        let body = serde_json::to_value(health.snapshot()).unwrap();
+        assert_eq!(body["apple_push"], "retrying");
+        assert!(!body.to_string().contains("192.0.2."));
+        health.record_push(now - 30_000, "retrying");
+        assert_eq!(health.snapshot().apple_push.as_deref(), Some("unavailable"));
+    }
+
     #[test]
     fn an_absent_or_slow_observer_cannot_block_shutdown() {
         let stop = ShutdownSignal::default();
+        let mut output = Command::new("/bin/echo");
+        output.arg("sample");
+        assert_eq!(
+            capture(&mut output, &stop, PERIOD).as_deref(),
+            Some("sample\n")
+        );
         let mut missing = Command::new("/nonexistent/ouro-nettop");
         assert!(capture(&mut missing, &stop, PERIOD).is_none());
         let mut slow = Command::new("/bin/sleep");
@@ -245,5 +297,37 @@ mod tests {
             assert_eq!(watch.observe(input, 30_000), "unavailable");
         }
         assert_eq!(watch.observe(Some(&sample(1001, 0, 10)), 40_000), "quiet");
+    }
+
+    #[test]
+    fn a_second_connection_does_not_clear_a_stalled_one_even_after_it_disappears() {
+        let mut watch = Watch::default();
+        for n in 0..11 {
+            let mut csv = sample(1001, n, 0);
+            if n < 10 {
+                csv.push_str(&sample(1000, 50, n.min(2))[HEADER.len()..]);
+            }
+            let state = watch.observe(Some(&csv), n * 10_000);
+            match n {
+                2..=8 => assert_eq!(state, "retrying"),
+                9 | 10 => assert_eq!(state, "quiet"),
+                _ => {}
+            }
+        }
+        assert_eq!(watch.observe(Some(&sample(1002, 10, 0)), 110_000), "quiet");
+        assert_eq!(
+            watch.observe(Some(&sample(1002, 20, 0)), 120_000),
+            "receiving"
+        );
+    }
+
+    #[test]
+    fn a_connection_that_cannot_open_is_different_from_an_unreadable_sample() {
+        let mut watch = Watch::default();
+        let csv = sample(1000, 0, 0).replace("Established", "SynSent");
+        assert_eq!(watch.observe(Some(&csv), 0), "connecting");
+        assert_eq!(watch.observe(Some(&csv), 10_000), "connecting");
+        assert_eq!(watch.observe(Some(&csv), 20_000), "retrying");
+        assert_eq!(watch.observe(None, 30_000), "unavailable");
     }
 }

@@ -61,6 +61,7 @@ struct SendHealthState {
     last_inbound_ms: Option<u64>,
     started_ms: u64,
     proven_ms: Option<u64>,
+    #[cfg(unix)]
     apple_push: Option<(u64, &'static str)>,
     rejected_webhooks: u64,
     last_webhook_rejection: Option<WebhookRejection>,
@@ -290,12 +291,29 @@ impl SendHealth {
         lock(&self.state).consecutive_send_failures < UNHEALTHY_CONSECUTIVE_FAILURES
     }
 
+    #[cfg(unix)]
     pub(crate) fn record_push(&self, at_ms: u64, state: &'static str) {
         lock(&self.state).apple_push = Some((at_ms, state));
     }
 
+    pub(crate) fn apple_push(&self) -> Option<&'static str> {
+        #[cfg(unix)]
+        {
+            lock(&self.state).apple_push.map(|(at, state)| {
+                if crate::push::fresh(at, now_ms()) {
+                    state
+                } else {
+                    "unavailable"
+                }
+            })
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
     /// Captures a point-in-time health snapshot suitable for JSON serialization on `GET /health`.
     pub fn snapshot(&self) -> SendHealthSnapshot {
+        let apple_push = self.apple_push().map(str::to_owned);
         let s = lock(&self.state);
         let since = s.started_ms.max(s.last_failure_ms.unwrap_or(0));
         SendHealthSnapshot {
@@ -306,13 +324,7 @@ impl SendHealth {
             last_success_ms: s.last_success_ms,
             last_inbound_ms: s.last_inbound_ms,
             unproven_since_ms: (s.proven_ms <= Some(since)).then_some(since),
-            apple_push: s.apple_push.map(|(at, state)| {
-                if crate::push::fresh(at, now_ms()) {
-                    state.to_owned()
-                } else {
-                    "unavailable".into()
-                }
-            }),
+            apple_push,
             rejected_webhooks: s.rejected_webhooks,
             last_webhook_rejection: s.last_webhook_rejection.clone(),
         }

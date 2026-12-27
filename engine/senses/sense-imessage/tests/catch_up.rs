@@ -521,35 +521,59 @@ impl Rig {
 }
 
 #[test]
-fn a_text_visible_after_45_seconds_gets_a_second_look_before_the_minute_is_up() {
+fn a_single_mac_catches_a_text_when_the_stalled_path_recovers_at_54_seconds() {
     let rows: Rows = Arc::default();
     let bb = QueryServer::new(&rows, true);
     let host = Arc::new(Host::default());
     let dir = tempfile::tempdir().unwrap();
-    let now = ouro_sense_sdk::now_ms();
+    let sent = ouro_sense_sdk::now_ms() - 120_000;
     std::fs::write(
         dir.path().join("catch-up.json"),
-        json!({"next_row":0, "since_ms":now-120_000}).to_string(),
+        json!({"next_row":0, "since_ms":sent-1}).to_string(),
     )
     .unwrap();
     let mut rig = sense(bb.addr, &host, dir.path());
     let interval = Duration::from_secs(10);
-    for _ in 0..4 {
-        assert_eq!(rig.catch_up.pass_and_next_delay(interval), interval);
-        assert!(host.texts().is_empty());
+    let mut late = row(1, 0, "still there?");
+    late["dateCreated"] = json!(sent);
+    let mut elapsed = 0;
+    let mut released = false;
+    // The local server answers throughout. A healthy, quiet connection and the
+    // first retry give no evidence of a stall. No row is visible until recovery.
+    while host.texts().is_empty() && elapsed < 60_000 {
+        if elapsed >= 54_000 && !released {
+            rows.lock().unwrap().push(late.clone());
+            released = true;
+        }
+        let delay = rig.catch_up.poll(
+            sent + elapsed,
+            interval,
+            (20_000..54_000).contains(&elapsed),
+        );
+        if elapsed < 20_000 {
+            assert_eq!(delay, interval);
+        }
+        if !released || elapsed == 54_000 {
+            assert!(host.texts().is_empty(), "wait for a second sighting");
+        }
+        if !host.texts().is_empty() {
+            assert_eq!(delay, interval);
+            break;
+        }
+        assert!(!delay.is_zero());
+        elapsed += delay.as_millis() as u64;
     }
-    // Sent just after a poll. Messages first has it at 45s; the next poll sees it at 50s.
-    let late = row(1, -50_000, "still there?");
-    rows.lock().unwrap().push(late.clone());
-    let wait = rig.catch_up.pass_and_next_delay(interval);
-    assert!(host.texts().is_empty(), "wait for a second sighting");
-    assert!(wait > Duration::ZERO && Duration::from_secs(50) + wait < Duration::from_secs(60));
-    assert_eq!(rig.catch_up.pass_and_next_delay(interval), interval);
+    assert!((54_000..60_000).contains(&elapsed));
     assert_eq!(host.texts(), ["still there?"]);
     assert_eq!(rig.post(&late), 200);
     rig.catch_up.pass();
     assert_eq!(host.texts(), ["still there?"]);
     assert_eq!(rig.logged("inbound_caught_up"), 1);
+    assert!(rig.catch_up.poll(sent + 70_000, interval, true) < interval);
+    assert_eq!(rig.catch_up.poll(sent + 130_000, interval, true), interval);
+    bb.refuse.store(true, Ordering::SeqCst);
+    rig.catch_up.poll(sent + 140_000, interval, false);
+    assert_eq!(rig.catch_up.poll(sent + 150_000, interval, true), interval);
 }
 
 #[test]
