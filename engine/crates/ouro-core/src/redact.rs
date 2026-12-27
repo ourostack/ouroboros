@@ -392,7 +392,9 @@ fn looks_random(run: &str) -> bool {
         // Hyphens this often join words.
         return changes * 10 >= pairs * 3 && few_words;
     }
-    changes * 5 >= pairs.max(1) || few_words || with_digit >= 3
+    // Words run together (`GettingStartedWithSwiftUI6`) change kind often too.
+    let run_together = with_digit < 2 && in_words * 3 >= known * 2;
+    (changes * 5 >= pairs.max(1) && !run_together) || few_words || with_digit >= 3
 }
 
 /// Whether `c` is invisible, a blank other than a space, or reorders the text around it.
