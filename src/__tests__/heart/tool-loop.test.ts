@@ -142,92 +142,103 @@ describe("tool loop guard", () => {
     expect(detectToolLoop(state, "read_file", { path: "/tmp/status.txt" })).toEqual({ stuck: false })
   })
 
-  it("detects a global circuit breaker once the turn is thrashing", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("never refuses a new call for how many came before it", async () => {
+    const { createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
+    for (let count = 0; count < 100; count++) {
+      expect(detectToolLoop(state, "look_up", { step: String(count) })).toEqual({ stuck: false })
+      recordToolOutcome(state, "look_up", { step: String(count) }, `result ${count}`, true)
     }
-
-    const result = detectToolLoop(state, "another_tool", { step: "overflow" })
-    expect(result).toMatchObject({
-      stuck: true,
-      detector: "global_circuit_breaker",
-      count: GLOBAL_CIRCUIT_BREAKER_LIMIT,
-    })
-    expect(result.message).toContain("already made")
+    for (const name of ["report_failure", "send_message", "settle"]) expect(detectToolLoop(state, name, { text: "found it" })).toEqual({ stuck: false })
   })
 
-  it("global circuit breaker exempts settle (agent must always be able to end its turn)", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("knows a repeat of a call from long ago, so going round in a wide circle is not progress", async () => {
+    const { TOOL_LOOP_HISTORY_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    const result = detectToolLoop(state, "settle", { answer: "here's what I found" })
-    expect(result).toEqual({ stuck: false })
+    for (let count = 0; count < TOOL_LOOP_HISTORY_LIMIT + 5; count++) expect(recordToolOutcome(state, "look_up", { step: String(count) }, `result ${count}`, true)).toBe(true)
+    expect(recordToolOutcome(state, "look_up", { step: "0" }, "result 0", true)).toBe(false)
+    expect(recordToolOutcome(state, "look_up", { step: "new" }, "new", false)).toBe(false)
   })
 
-  it("global circuit breaker exempts surface (agent must always be able to deliver results)", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("counts new lookups that find the same thing as progress, until a long run of them", async () => {
+    const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    const result = detectToolLoop(state, "surface", { content: "my reflection", delegationId: "abc" })
-    expect(result).toEqual({ stuck: false })
+    const lookUp = (n: number, answer = "nothing found") => recordToolOutcome(state, "look_up", { step: String(n) }, answer, true, false)
+    for (let n = 0; n <= NOTHING_NEW_LIMIT; n++) expect(lookUp(n)).toBe(true)
+    expect(lookUp(NOTHING_NEW_LIMIT + 1)).toBe(false)
+    // Anything new starts the count again.
+    expect(lookUp(NOTHING_NEW_LIMIT + 2, "found it")).toBe(true)
+    expect(lookUp(NOTHING_NEW_LIMIT + 3)).toBe(true)
   })
 
-  it("global circuit breaker exempts the mandatory external-event disposition boundary", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("counts one call that answers something new each time as progress, for as long as it does", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `investigate_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    expect(detectToolLoop(state, "external_event_disposition", { batch: "32 exact leases" })).toEqual({ stuck: false })
-    expect(detectToolLoop(state, "read_file", { path: "/tmp/overflow" })).toMatchObject({
-      stuck: true,
-      detector: "global_circuit_breaker",
-      count: GLOBAL_CIRCUIT_BREAKER_LIMIT,
-    })
+    for (let page = 0; page < 200; page++) expect(recordToolOutcome(state, "next_page", { list: "guests" }, `page ${page}`, true, false)).toBe(true)
+    expect(recordToolOutcome(state, "next_page", { list: "guests" }, "page 199", true, false)).toBe(false)
   })
 
-  it("global circuit breaker still blocks non-exit tools after limit", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("counts a change that answers the same each time as progress, however many there are", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    const result = detectToolLoop(state, "read_file", { path: "/tmp/foo" })
-    expect(result).toMatchObject({ stuck: true, detector: "global_circuit_breaker" })
+    for (let count = 0; count < 200; count++) expect(recordToolOutcome(state, "mark_done", { item: String(count) }, "ok", true, true)).toBe(true)
   })
 
-  it("global circuit breaker DOES trip on speak (Unit 8: speak is intentionally NOT exempt)", async () => {
-    // Rationale: speak silence IS the fallback — agent can still work and settle
-    // without speaking. Exempting speak would risk infinite narration. The 24-call
-    // breaker provides healthy backpressure against narration-spam misuse.
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("counts a retry that works after a failed try as progress", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
+    for (let item = 0; item < 20; item++) {
+      expect(recordToolOutcome(state, "mark_done", { item: String(item) }, "busy", false)).toBe(false)
+      expect(recordToolOutcome(state, "mark_done", { item: String(item) }, "done", true)).toBe(true)
     }
+  })
 
-    const result = detectToolLoop(state, "speak", { message: "still working..." })
-    expect(result).toMatchObject({
-      stuck: true,
-      detector: "global_circuit_breaker",
-      count: GLOBAL_CIRCUIT_BREAKER_LIMIT,
-    })
+  it("never takes an answer that says the call failed for something new, but counts the retry that works", async () => {
+    const { NOTHING_NEW_LIMIT, createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    const call = (n: number, answer: string, failed: boolean) => recordToolOutcome(state, "mark_done", { item: String(n) }, answer, true, true, failed)
+    for (let n = 0; n < 200; n++) {
+      expect(call(n, `error: ${n} is busy`, true)).toBe(true)
+      expect(call(n, "done", false)).toBe(true)
+    }
+    for (let n = 200; n < 200 + NOTHING_NEW_LIMIT; n++) expect(call(n, `error: no item ${n}`, true)).toBe(true)
+    expect(call(999, "error: no item 999", true)).toBe(false)
+  })
+
+  it("sees one shell command behind different waits, and different photos to one friend", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+
+    const state = createToolLoopState()
+    const wait = (command: string) => recordToolOutcome(state, "shell", { command }, "queued", true)
+    expect([wait("sleep 5; gh run view 1"), wait("sleep 10s && gh run view 1"), wait("gh run view 1"), wait("gh run view 2")]).toEqual([true, false, false, true])
+    for (let photo = 0; photo < 20; photo++) expect(recordToolOutcome(state, "surface", { friendId: "sam", imagePath: `/photos/${photo}.jpg` }, "sent", true)).toBe(true)
+  })
+
+  it("sees the same command in another folder as another command", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+    const state = createToolLoopState()
+    const edit = (cwd?: string) => recordToolOutcome(state, "shell", { command: "git tag -f done", ...(cwd ? { cwd } : {}) }, "", true)
+    expect([edit(), edit("/a"), edit("/b"), edit("/a")]).toEqual([true, true, true, false])
+  })
+
+  it("counts a message as progress once for each person it goes to, whatever it says", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+
+    const state = createToolLoopState()
+    const send = (friendId: string, content: string) => recordToolOutcome(state, "send_message", { friendId, channel: "teams", content }, `sent ${content}`, true)
+    expect([send("sam", "hi"), send("alex", "hi"), send("sam", "still waiting"), send("alex", "still waiting 2")]).toEqual([true, true, false, false])
+    for (const [name, to, words] of [["surface", "friendId", "content"], ["teams_send_message", "user_id", "message"]] as const) {
+      const tell = (who: string, what: string) => recordToolOutcome(state, name, { [to]: who, [words]: what }, `told ${who} ${what}`, true)
+      for (let guest = 0; guest < 20; guest++) expect(tell(`guest-${guest}`, "dinner at 7")).toBe(true)
+      expect(tell("guest-3", "still at 7")).toBe(false)
+    }
+    expect(["first", "second"].map((summary) => recordToolOutcome(state, "report_failure", { summary }, `filed ${summary}`, true))).toEqual([true, false])
   })
 
   it("does not flag known polls when the observed result changes", async () => {
