@@ -1973,15 +1973,16 @@ export class OuroDaemon {
     if (habit.cadence === null) {
       return { kind: "skipped", habit, skipReason: "habit has no cadence" }
     }
-    if (habit.lastRun === null) {
-      return { kind: "ready", habit, occurrenceId: `${options.trigger}:first-run:${habit.cadence}` }
-    }
     const nowMs = Date.now()
     // The idempotency key carries the trigger, so a launchd fire minutes after the overdue sweep ran the habit
-    // would get a fresh key and run it twice in one interval. Only a due habit runs from a timer.
-    const dueState = evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs)
+    // would get a fresh key and run it twice in one interval. Only a due habit runs from a timer. launchd can also wake
+    // a habit on days its cron leaves out, such as a weekday range.
+    const dueState = evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs, habit.created)
     if (dueState !== null && !dueState.due) {
-      return { kind: "skipped", habit, skipReason: `habit not due yet: last ran ${habit.lastRun}, cadence ${habit.cadence}` }
+      return { kind: "skipped", habit, skipReason: `habit not due yet: last ran ${habit.lastRun ?? "never"}, cadence ${habit.cadence}` }
+    }
+    if (habit.lastRun === null) {
+      return { kind: "ready", habit, occurrenceId: `${options.trigger}:first-run:${habit.cadence}` }
     }
     return {
       kind: "ready",
@@ -2102,7 +2103,7 @@ export class OuroDaemon {
   private onlyRunWasLost(agent: string, habit: HabitFile, receiptId: string): boolean {
     if (this.habitRuns.get(receiptId)?.ended) return false
     const nowMs = Date.now()
-    if (!evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs)?.due) return false
+    if (!evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs, habit.created)?.due) return false
     const sinceMs = cadenceDueSinceMs(habit.cadence, habit.lastRun, nowMs)
     const ledgerPath = privateTurnLedgerPath(agent, { bundlesRoot: this.bundlesRoot, ...this.privateRuntimePolicyDeps })
     const tried = readPrivateTurnLedger(ledgerPath).filter((row) => row.executable

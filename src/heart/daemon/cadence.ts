@@ -8,26 +8,66 @@ export interface CadenceDueState {
   occurrenceId: string | null
 }
 
-interface FixedDailyCron {
-  minute: number
-  hour: number
+interface CronTimes {
+  minutes: number[]
+  hours: number[]
+  days: number[]
+  months: number[]
+  weekdays: number[]
+  /** With both a day and a weekday set, cron runs on either. */
+  eitherDay: boolean
+  /** One time every day, such as `0 9 * * *`. */
+  fixedDaily: boolean
 }
 
-function parseFixedDailyCron(raw: unknown): FixedDailyCron | null {
+const MONTH_NAMES = ["", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+const WEEKDAY_NAMES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+/** Eight years of days: the longest wait between two leap days (2096 to 2104). A cron with no time in it never comes. */
+const CRON_SEARCH_DAYS = 8 * 366
+
+/** The values a cron field allows, in order, or null when it isn't valid. */
+function parseCronField(field: string, min: number, max: number, names: string[] = []): number[] | null {
+  const valueOf = (token: string): number => {
+    const named = token === "" ? -1 : names.indexOf(token.toLowerCase())
+    if (named >= 0) return named
+    return /^\d+$/.test(token) ? Number.parseInt(token, 10) : Number.NaN
+  }
+  const values = new Set<number>()
+  for (const part of field.split(",")) {
+    const match = /^(\*|[^-/]+)(?:-([^-/]+))?(?:\/(\d+))?$/.exec(part)
+    if (!match) return null
+    const [, from, to, stepRaw] = match
+    if (from === "*" && to !== undefined) return null
+    const step = stepRaw === undefined ? 1 : Number.parseInt(stepRaw, 10)
+    const start = from === "*" ? min : valueOf(from!)
+    const end = to !== undefined ? valueOf(to) : from === "*" || stepRaw !== undefined ? max : start
+    if (!(step >= 1 && start >= min && end <= max && start <= end)) return null
+    for (let value = start; value <= end; value += step) values.add(value)
+  }
+  return [...values].sort((x, y) => x - y)
+}
+
+function parseCron(raw: unknown): CronTimes | null {
   if (typeof raw !== "string") return null
   const parts = raw.trim().split(/\s+/)
   if (parts.length !== 5) return null
-  const minuteRaw = parts[0]!
-  const hourRaw = parts[1]!
-  const day = parts[2]
-  const month = parts[3]
-  const weekday = parts[4]
-  if (day !== "*" || month !== "*" || weekday !== "*") return null
-  if (!/^\d+$/.test(minuteRaw) || !/^\d+$/.test(hourRaw)) return null
-  const minute = Number.parseInt(minuteRaw!, 10)
-  const hour = Number.parseInt(hourRaw!, 10)
-  if (minute < 0 || minute > 59 || hour < 0 || hour > 23) return null
-  return { minute, hour }
+  const [minute, hour, day, month, weekday] = parts as [string, string, string, string, string]
+  const minutes = parseCronField(minute, 0, 59)
+  const hours = parseCronField(hour, 0, 23)
+  const days = parseCronField(day, 1, 31)
+  const months = parseCronField(month, 1, 12, MONTH_NAMES)
+  const weekdays = parseCronField(weekday, 0, 7, WEEKDAY_NAMES)
+  if (!minutes || !hours || !days || !months || !weekdays) return null
+  return {
+    minutes,
+    hours,
+    days,
+    months,
+    weekdays: weekdays.map((value) => value % 7),
+    eitherDay: day !== "*" && weekday !== "*",
+    fixedDaily: day === "*" && month === "*" && weekday === "*" && /^\d+$/.test(minute) && /^\d+$/.test(hour),
+  }
 }
 
 function coerceTimeMs(value: number | string | Date): number | null {
@@ -35,26 +75,28 @@ function coerceTimeMs(value: number | string | Date): number | null {
   return Number.isFinite(time) ? time : null
 }
 
-function localOccurrenceForDay(referenceMs: number, fixed: FixedDailyCron): Date {
-  const occurrence = new Date(referenceMs)
-  occurrence.setHours(fixed.hour, fixed.minute, 0, 0)
-  return occurrence
+function cronRunsOn(cron: CronTimes, day: Date): boolean {
+  if (!cron.months.includes(day.getMonth() + 1)) return false
+  const onDay = cron.days.includes(day.getDate())
+  const onWeekday = cron.weekdays.includes(day.getDay())
+  return cron.eitherDay ? onDay || onWeekday : onDay && onWeekday
 }
 
-function previousFixedDailyOccurrence(fixed: FixedDailyCron, nowMs: number): Date {
-  const occurrence = localOccurrenceForDay(nowMs, fixed)
-  if (occurrence.getTime() > nowMs) {
-    occurrence.setDate(occurrence.getDate() - 1)
+/** The cron's last local time at or before `fromMs` (`-1`), or its first after it (`1`), or null when it never comes. */
+function cronTime(cron: CronTimes, fromMs: number, direction: -1 | 1): Date | null {
+  const from = new Date(fromMs)
+  const inOrder = (values: number[]): number[] => direction === 1 ? values : [...values].reverse()
+  for (let offset = 0; offset <= CRON_SEARCH_DAYS; offset += 1) {
+    const day = new Date(from.getFullYear(), from.getMonth(), from.getDate() + offset * direction)
+    if (!cronRunsOn(cron, day)) continue
+    for (const hour of inOrder(cron.hours)) {
+      for (const minute of inOrder(cron.minutes)) {
+        const time = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute)
+        if (direction === 1 ? time.getTime() > fromMs : time.getTime() <= fromMs) return time
+      }
+    }
   }
-  return occurrence
-}
-
-function nextFixedDailyOccurrence(fixed: FixedDailyCron, fromMs: number): Date {
-  const occurrence = localOccurrenceForDay(fromMs, fixed)
-  if (occurrence.getTime() <= fromMs) {
-    occurrence.setDate(occurrence.getDate() + 1)
-  }
-  return occurrence
+  return null
 }
 
 /**
@@ -128,13 +170,13 @@ export function nextCadenceRunAt(raw: unknown, from: number | string | Date): st
     return new Date(fromMs + intervalMs).toISOString()
   }
 
-  const fixed = parseFixedDailyCron(raw)
-  if (!fixed) return null
-  const next = nextFixedDailyOccurrence(fixed, fromMs)
+  const cron = parseCron(raw)
+  const next = cron && cronTime(cron, fromMs, 1)
+  if (!next) return null
   emitNervesEvent({
     event: "daemon.fixed_cadence_next_run_computed",
     component: "daemon",
-    message: "computed fixed daily cadence next run",
+    message: "computed cron cadence next run",
     meta: { raw, nextRunAt: next.toISOString() },
   })
   return next.toISOString()
@@ -166,14 +208,25 @@ export function cadenceRetrySuffix(raw: unknown, lastRun: string | null, nowMs: 
   return missedIntervals >= 1 ? `:retry:${missedIntervals}` : ""
 }
 
-/** When the occurrence that `evaluateCadenceDue` calls due began: today's fixed time, or the last completed run. */
+/** When the occurrence that `evaluateCadenceDue` calls due began: the cron's last time, or the last completed run. */
 export function cadenceDueSinceMs(raw: unknown, lastRun: string | null, nowMs: number): number {
-  const fixed = parseFixedDailyCron(raw)
-  if (fixed) return previousFixedDailyOccurrence(fixed, nowMs).getTime()
+  const cron = parseCron(raw)
+  const last = cron && cronTime(cron, nowMs, -1)
+  if (last) return last.getTime()
   return lastRun === null ? 0 : Date.parse(lastRun)
 }
 
-export function evaluateCadenceDue(raw: unknown, lastRun: string | null, nowMs: number): CadenceDueState | null {
+/** A habit that has never run owes the times since it was made (`created`, a day or a time), and any earlier today. */
+function firstRunOwedSinceMs(created: string | null, nowMs: number): number {
+  const today = new Date(nowMs).setHours(0, 0, 0, 0)
+  if (created === null) return today
+  // Date.parse reads a bare day as UTC, which is the day before in the Americas.
+  const createdMs = Date.parse(/^\d{4}-\d{2}-\d{2}$/.test(created) ? `${created}T00:00` : created)
+  return Number.isFinite(createdMs) ? Math.min(today, createdMs) : today
+}
+
+/** Whether a habit is due, or null when its cadence can't be read. */
+export function evaluateCadenceDue(raw: unknown, lastRun: string | null, nowMs: number, created: string | null = null): CadenceDueState | null {
   const intervalMs = parseCadenceToMs(raw)
   if (intervalMs !== null) {
     if (lastRun === null) {
@@ -191,19 +244,15 @@ export function evaluateCadenceDue(raw: unknown, lastRun: string | null, nowMs: 
     }
   }
 
-  const fixed = parseFixedDailyCron(raw)
-  if (!fixed) return null
-  const occurrence = previousFixedDailyOccurrence(fixed, nowMs)
-  const elapsedMs = lastRun === null ? Infinity : nowMs - occurrence.getTime()
-  const todayOccurrence = localOccurrenceForDay(nowMs, fixed)
-  const hasReachedTodayOccurrence = todayOccurrence.getTime() <= nowMs
-  const lastRunMs = lastRun === null ? null : Date.parse(lastRun)
-  const due = lastRunMs === null
-    ? hasReachedTodayOccurrence
-    : Number.isFinite(lastRunMs) && lastRunMs < occurrence.getTime()
+  const cron = parseCron(raw)
+  const last = cron && cronTime(cron, nowMs, -1)
+  if (!last) return null
+  const lastMs = last.getTime()
+  // An unreadable lastRun compares false, so it is never due.
+  const due = lastRun === null ? lastMs >= firstRunOwedSinceMs(created, nowMs) : Date.parse(lastRun) < lastMs
   return {
     due,
-    elapsedMs,
-    occurrenceId: due ? `fixed-daily:${occurrence.toISOString()}:cadence:${String(raw).trim()}` : null,
+    elapsedMs: lastRun === null ? Infinity : nowMs - lastMs,
+    occurrenceId: due ? `${cron.fixedDaily ? "fixed-daily" : "cron"}:${last.toISOString()}:cadence:${String(raw).trim()}` : null,
   }
 }

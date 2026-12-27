@@ -232,7 +232,7 @@ describe("cron cadences that aren't daily", () => {
 
   it.each([
     "0 10 0 * *", "0 10 32 * *", "0 10 * 13 *", "0 10 * * 8", "0 10 * * noday", "0 10 5-1 * *", "0 10 1- * *", "0 10 1-2-3 * *",
-    "*/0 10 * * *", "*/ 10 * * *", "1/2/3 10 * * *", "1, 10 * * *", "0 10 30 2 *",
+    "*/0 10 * * *", "*/ 10 * * *", "1/2/3 10 * * *", "1, 10 * * *", "*-5 10 * * *", "0 10 30 2 *",
   ])("has no time for a cron that is invalid or never comes: %s", (raw) => {
     expect(nextCadenceRunAt(raw, now)).toBeNull()
     expect(evaluateCadenceDue(raw, null, now)).toBeNull()

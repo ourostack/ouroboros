@@ -70,6 +70,8 @@ interface TimerFallback {
 
 const WATCH_DEBOUNCE_MS = 200
 const MAX_CRON_VERIFICATION_ATTEMPTS = 3
+// 24.8 days: slugger-mini-ouroboros-4153 2026-12-27, above it setTimeout fires at once; documented by Node (TIMEOUT_MAX)
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
 
 export class HabitScheduler {
   private readonly agent: string
@@ -155,7 +157,7 @@ export class HabitScheduler {
       if (!currentJob || !this.jobEqual(expectedJob, currentJob)) continue
 
       const nowMs = this.deps.now()
-      const dueState = evaluateCadenceDue(habit.cadence!, habit.lastRun, nowMs)
+      const dueState = evaluateCadenceDue(habit.cadence!, habit.lastRun, nowMs, habit.created)
       if (dueState === null) continue
 
       if (dueState.due) {
@@ -209,7 +211,7 @@ export class HabitScheduler {
       if (this.rejectInvalidRsvpHabit(habit)) continue
       if (this.rejectReservedCronNamespaceHabit(habit)) continue
 
-      const dueState = evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs)
+      const dueState = evaluateCadenceDue(habit.cadence, habit.lastRun, nowMs, habit.created)
       if (dueState?.due) overdue.push({ name: habit.name, elapsedMs: dueState.elapsedMs })
     }
 
@@ -444,11 +446,14 @@ export class HabitScheduler {
     if (this.timerFallbacks.has(habitName)) this.clearTimerFallback(habitName)
     const generation = this.nextTimerFallbackGeneration(habitName)
 
-    const schedule = (): void => {
-      const delayMs = cadenceFallbackDelayMs(cadence, this.deps.now()) ?? firstDelayMs
+    const schedule = (delayMs = cadenceFallbackDelayMs(cadence, this.deps.now()) ?? firstDelayMs): void => {
       const timer = setTimeout(() => {
         const owner = this.timerFallbacks.get(habitName)
         if (!owner || owner.handle !== timer || owner.generation !== generation) return
+        if (delayMs > MAX_TIMER_DELAY_MS) {
+          schedule(delayMs - MAX_TIMER_DELAY_MS)
+          return
+        }
         const currentHabit = this.revalidateHabit(habitName)
         const currentJob = currentHabit === null
           ? undefined
@@ -464,7 +469,7 @@ export class HabitScheduler {
         const currentOwner = this.timerFallbacks.get(habitName)
         if (!currentOwner || currentOwner.handle !== timer || currentOwner.generation !== generation) return
         schedule()
-      }, delayMs)
+      }, Math.min(delayMs, MAX_TIMER_DELAY_MS))
       this.timerFallbacks.set(habitName, { handle: timer, cadence, generation })
     }
     schedule()
