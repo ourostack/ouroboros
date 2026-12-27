@@ -842,8 +842,7 @@ fn guidance_steered_mid_turn_arrives_before_the_next_step_and_preempts_the_booki
             ("s1".to_string(), SLOTS.to_string(), false),
             (
                 "s2".to_string(),
-                "skipped: new guidance from the user arrived before this ran; re-plan with it"
-                    .to_string(),
+                "skipped: new guidance arrived before this ran; re-plan with it".to_string(),
                 true
             ),
         ]

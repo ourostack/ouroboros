@@ -560,18 +560,22 @@ fn a_steer_reaches_a_sense_turn_before_its_next_step() {
     );
 }
 
-/// Steers Sam's turn, which is about to book, with `note` from a background session. Returns what
-/// its tools ran, what it read next and what the tool answered.
-fn booking_while_tapped(note: Value) -> (Vec<String>, String, String) {
+/// Steers Sam's turn, which is about to book, with `note` from a background session.
+fn booking_while_tapped(mut note: Value) -> (Vec<String>, String, String) {
+    note["session"] = json!(SAM_SESSION);
+    booking_while("steer_session", note)
+}
+
+/// Has a background session call `tool` while Sam's turn is about to book. Returns what that
+/// turn's tools ran, what it read next and what the background session's tool answered.
+fn booking_while(tool: &'static str, input: Value) -> (Vec<String>, String, String) {
     let w = SenseWorld::new();
     w.sam_writes("k1", "find a table for tonight and book it");
     w.gate.wait_reached(1);
-    let mut input = note;
-    input["session"] = json!(SAM_SESSION);
     let background = ScriptedModel::new(Box::new(move |_, step| {
         let say = |text: &str| ModelEvent::TextDelta(text.into());
         Ok(if step == 0 {
-            let tap = ouro_core::ContentBlock::tool_use("tap", "steer_session", input.clone());
+            let tap = ouro_core::ContentBlock::tool_use("tap", tool, input.clone());
             vec![
                 ModelEvent::Block(tap),
                 ModelEvent::Stop(StopReason::ToolUse),
@@ -603,11 +607,23 @@ fn news_from_a_background_session_lets_a_chats_turn_finish_what_it_decided() {
 }
 
 #[test]
+fn a_message_another_session_sent_the_chat_lets_its_turn_finish_what_it_decided() {
+    let text = "The build finished.";
+    let sent = json!({"sense": "imessage", "conversation_id": SAM_CHAT, "text": text});
+    let (ran, read, _) = booking_while("send_message", sent);
+    assert_eq!(ran, ["lookup", "book"]);
+    assert!(read.contains(text), "{read}");
+}
+
+#[test]
 fn a_persons_words_passed_on_by_another_session_count_as_theirs() {
     let words = json!({"guidance": "\"not tonight after all\"", "said_by": "Sam"});
     let (ran, read, told) = booking_while_tapped(words);
     assert_eq!(ran, ["lookup"]);
-    assert!(read.contains("not tonight after all"), "{read}");
+    assert!(
+        read.contains("Sam said: \"not tonight after all\""),
+        "{read}"
+    );
     assert!(told.contains("instead of any call to act"), "{told}");
 }
 
