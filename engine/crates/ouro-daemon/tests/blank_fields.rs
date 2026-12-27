@@ -67,8 +67,9 @@ fn calls() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// It goes to the web, so nothing here calls it.
-const NOT_CALLED: [&str; 1] = ["web_search"];
+/// `web_search` goes to the web, and on a Mac `read_chat` reads its person's real Messages, so
+/// nothing here calls them. `read_chat` has this test beside it, on a made-up Mac.
+const NOT_CALLED: [&str; 2] = ["read_chat", "web_search"];
 
 fn bundle(dir: &Path) -> std::path::PathBuf {
     let root = dir.join("companion.ouro");
