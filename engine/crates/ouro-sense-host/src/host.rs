@@ -3217,12 +3217,8 @@ impl Host {
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
         let sent = reply == TurnReply::Sent;
-        if ctx.job.sense_id == "a2a"
-            && matches!(
-                reply,
-                TurnReply::Text(_) | TurnReply::Silent | TurnReply::Failed { .. }
-            )
-        {
+        // A failed turn still runs again, whatever it sent on the way.
+        if ctx.job.sense_id == "a2a" && matches!(reply, TurnReply::Text(_) | TurnReply::Silent) {
             match self.peer_owns_reply(&ctx.job.key) {
                 Ok(true) => return true,
                 Ok(false) => {}
@@ -4988,23 +4984,9 @@ impl Host {
             .and_then(|l| l.as_deref().ok())
             .unwrap_or(link);
         let key = params.idempotency_key.as_str();
-        let _peer_claim = if link.sense_id == "a2a" {
-            let Some(claim) = self.claim_send(key) else {
-                return false;
-            };
-            Some(claim)
-        } else {
-            None
-        };
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let supports = self.idempotent(link);
-        let peer = link.sense_id == "a2a"
-            && params.transport == "a2a"
-            && params.kind == OutboundKind::Message
-            && params.stream_id.is_none()
-            && params.attachments.is_empty()
-            && key.starts_with("out:");
         let store = &self.inner.store;
         // Atomically persist the write-once `side_effect_payloads` row AND begin its initial
         // `side_effect_journal` row in ONE SQLite `IMMEDIATE` transaction. Any payload
@@ -5015,8 +4997,8 @@ impl Host {
                 idempotency_key: key,
                 action: method::OUTBOUND,
                 digest: &digest,
-                supports_idempotency: supports && !peer,
-                can_reconcile: peer,
+                supports_idempotency: supports,
+                can_reconcile: false,
             },
             &payload,
             approval
@@ -5168,7 +5150,7 @@ impl Host {
     ) -> bool {
         let key = params.idempotency_key.as_str();
         // An approval card keeps recovery's own budget: the sweep and reconnects resend it.
-        let waits = if !self.idempotent(link) || approval.is_some() || link.sense_id == "a2a" {
+        let waits = if !self.idempotent(link) || approval.is_some() {
             &[]
         } else if link.sense_id == "voice" {
             CALL_RETRY_MS.as_slice()
@@ -5196,41 +5178,7 @@ impl Host {
                 LinkError::Rejected(e) => Some(e),
                 LinkError::Disconnected | LinkError::Timeout => None,
             };
-            if link.sense_id == "a2a"
-                && refused.is_some_and(RpcError::is_whole_peer_busy)
-                && let Ok(Some(rec)) = self.inner.store.get_side_effect(key)
-                && rec.is_peer_send()
-                && rec.status == SideEffectStatus::Attempted
-            {
-                let mut until = self
-                    .now()
-                    .saturating_add(self.inner.config.outbound_resend_window_ms);
-                if let Some(identity) = &approval {
-                    let Some(expires) = self.pending_peer_card(params, identity) else {
-                        self.alert(
-                            "peer_card_not_current",
-                            key,
-                            "approval changed before retry",
-                        );
-                        return false;
-                    };
-                    until = until.min(expires);
-                }
-                if let Err(why) =
-                    self.defer_peer(params, rec.digest, rec.attempts, until, true, None)
-                {
-                    self.alert("peer_retry_failed", key, &why);
-                }
-                // A queued card is not delivered. Its receipt callback alone enables replies.
-                return false;
-            }
-            let retryable = refused.is_some_and(|e| {
-                if link.sense_id == "a2a" {
-                    e.is_whole_peer_busy()
-                } else {
-                    e.is_retryable()
-                }
-            });
+            let retryable = refused.is_some_and(RpcError::is_retryable);
             if retryable && let Some(&wait_ms) = waits.next() {
                 self.emit(
                     "outbound_retry",
@@ -5339,37 +5287,34 @@ impl Host {
             let _ = self.inner.store.mark_unsent(key, self.now());
             return Err(LinkError::Disconnected);
         }
-        if link.sense_id == "a2a"
-            && let Err(e) = self.peer_dispatch(false)
-        {
-            return Err(LinkError::Rejected(RpcError::new(
-                code::UNCONFIRMED,
-                format!("could not record peer traffic: {e}"),
-            )));
+        if link.sense_id == "a2a" {
+            // Only a count, to pace retries by. The reply goes either way.
+            let _ = self.peer_dispatch(false);
         }
-        self.request_journaled(link, key, params, approval, retry)
+        let recovery = retry.filter(|_| link.sense_id == "imessage");
+        self.request_journaled(link, key, params, approval, recovery)
     }
 
+    /// `only`: the one attempt whose receipt counts, when an earlier one's must not.
     fn request_journaled(
         &self,
         link: &SenseLink,
         key: &str,
         params: &OutboundParams,
         approval: Option<ApprovalIdentity>,
-        retry: Option<u32>,
+        only: Option<u32>,
     ) -> Result<(), LinkError> {
         let host = self.clone();
         let out_key = key.to_string();
         let payload_digest = approval_digest_in_params(params);
-        let recovery = retry.filter(|_| link.sense_id == "imessage");
-        let guarded = retry.filter(|_| matches!(link.sense_id.as_str(), "imessage" | "a2a"));
+        let recovery = only.filter(|_| link.sense_id == "imessage");
         let method = if recovery.is_some() {
             method::RECOVER_OUTBOUND
         } else {
             method::OUTBOUND
         };
         link.request_with_on_ok(method, params, receipt_timeout(params.attachments.len()), move |v| {
-            if let Some(attempt) = guarded {
+            if let Some(attempt) = only {
                 if let Err(error) = host.inner.store.record_attempt_receipt(&out_key, attempt, v, host.now()) {
                     host.alert("outbound_receipt_not_saved", &out_key, &error.to_string());
                     host.inner.replays.request_sweep();
@@ -5412,6 +5357,10 @@ impl Host {
         let _ = self.inner.store.quarantine_side_effect(key, self.now());
         let says_something = !params.text.trim().is_empty() || params.composed_ui.is_some();
         let may_be_whole = refusal.code == code::UNCONFIRMED;
+        if refusal.is_whole_peer_busy() {
+            // Doctor reads it: the peer turned this away, so our own sense needs no fixing.
+            let _ = (self.inner.store).set_flag(&format!("peer-busy:{key}"), true, self.now());
+        }
         if params.kind == OutboundKind::StreamFinal && says_something && !may_be_whole {
             self.emit("outbound_sent_whole", Level::Warn, &[("key", json!(key))]);
             let whole = OutboundParams {
@@ -5913,7 +5862,9 @@ impl Host {
             }
             SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
         };
-        if let Some(turn) = sender.as_ref().and_then(|s| s.turn) {
+        let turn = sender.as_ref().and_then(|s| s.turn);
+        let mut read = None;
+        if let Some(turn) = turn {
             let covered = self
                 .on_turn(turn, |reader| {
                     if reader.sense_id != "a2a" || reader.conversation_id != params.conversation_id
@@ -5927,14 +5878,22 @@ impl Host {
                         .filter(|job| !job.is_handed())
                         .map(|job| job.key.clone())
                         .collect();
-                    reader.peer_through = Some(count);
+                    read = Some(count);
                     covered
                 })
                 .unwrap_or_default();
-            store
-                .bind_peer_send(turn, idempotency_key, &covered)
-                .map_err(|e| format!("could not bind peer send to its turn; not sent: {e}"))?;
+            // The binding only stops a second answer. Without it the message still goes.
+            if let Err(e) = store.bind_peer_send(turn, idempotency_key, &covered) {
+                self.alert("peer_send_unbound", idempotency_key, &e.to_string());
+                read = None;
+            }
         }
+        // Once it arrived or is queued, it answers what the turn had read, and nothing later.
+        let answers_what_it_read = || {
+            if let (Some(turn), Some(count)) = (turn, read) {
+                self.on_turn(turn, |reader| reader.peer_through = Some(count));
+            }
+        };
         self.emit(
             "outbound_attempted",
             Level::Info,
@@ -5947,8 +5906,8 @@ impl Host {
         );
         self.inner.runner.sending(sense_id);
         if sense_id == "a2a" {
-            self.peer_dispatch(false)
-                .map_err(|e| format!("could not record peer traffic: {e}"))?;
+            // Only a count, to pace retries by. The message goes either way.
+            let _ = self.peer_dispatch(false);
         }
         let patience = receipt_timeout(params.attachments.len());
         match link.request(method::OUTBOUND, params, patience) {
@@ -5971,6 +5930,7 @@ impl Host {
                 );
                 let ck = conv_key(&params.transport, conversation_id);
                 self.on_conv(&ck, |conv| conv.already_went(params));
+                answers_what_it_read();
                 Ok(PeerDelivery::Delivered {
                     message_id: msg_id,
                     replayed: false,
@@ -5980,14 +5940,15 @@ impl Host {
                 let until = self
                     .now()
                     .saturating_add(self.inner.config.outbound_resend_window_ms);
-                self.defer_peer(
+                let queued = self.defer_peer(
                     params,
                     digest,
                     attempt,
                     until,
-                    false,
-                    sender.map(|s| s.session.to_owned()),
-                )
+                    sender.as_ref().map(|s| s.session.to_owned()),
+                )?;
+                answers_what_it_read();
+                Ok(queued)
             }
             Err(e) => {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
@@ -6210,11 +6171,6 @@ impl Host {
                 waiting = true;
                 continue;
             }
-            if params.transport == "a2a" || link.sense_id == "a2a" {
-                self.fence_interrupted_peer(rec, &params);
-                handled += 1;
-                continue;
-            }
             if link.sense_id == "imessage" {
                 handled += 1;
                 waiting |= !self.recover_imessage(link, key, rec.attempts, &rec.digest);
@@ -6305,14 +6261,6 @@ impl Host {
                     );
                     continue;
                 };
-                if params.transport == "a2a"
-                    || (sense_id == "a2a" && self.owns_transport(sense_id, &params.transport))
-                {
-                    if let Some(rec) = journal.as_ref() {
-                        self.fence_interrupted_peer(rec, &params);
-                    }
-                    continue;
-                }
                 if params.transport == "imessage"
                     && !self.owns_transport(sense_id, &params.transport)
                 {
@@ -6591,18 +6539,20 @@ impl Host {
         }
         let mut answered = self.answered(&job.key) || self.answered(&turn);
         let mut legacy = turn != job.key;
-        if job.sense_id == "a2a" {
-            let Ok(owned) = self.peer_owns_reply(&job.key) else {
+        let mut apart = false;
+        // A peer send settles the messages it covered. The turn that made it goes on from its
+        // saved steps: a note such as "on it" is not the end of the job.
+        if job.sense_id == "a2a" && legacy && !answered {
+            let owned = self.peer_owns_reply(&job.key);
+            let Ok((owned, reader_sent)) =
+                owned.and_then(|o| Ok((o, self.peer_owns_reply(&turn)?)))
+            else {
                 return false;
             };
-            answered |= owned;
-            if legacy && !answered {
-                let Ok(reader_sent) = self.peer_owns_reply(&turn) else {
-                    return false;
-                };
-                // An earlier write by the reader does not cover later steering.
-                legacy = !reader_sent;
-            }
+            answered = owned;
+            // An earlier write by the reader does not cover later steering, which runs by itself.
+            apart = reader_sent && !owned;
+            legacy = !reader_sent;
         }
         if !answered && legacy {
             // Older tool sends have no peer binding. Only a saved receipt from the
@@ -6628,7 +6578,7 @@ impl Host {
             );
             return false;
         }
-        job.burst = Some(turn);
+        job.burst = (!apart).then_some(turn);
         self.enqueue(job);
         true
     }
@@ -6638,8 +6588,7 @@ impl Host {
     /// conclusively settled as a non-approval payload (including an orphan `Approval` or
     /// `LegacyUnknown` payload row with no journal row, an approval payload whose receipt
     /// digest does not match the stored payload, an unsettled journal row lacking a payload
-    /// row, or any store read failure). A legacy peer key aged from unknown to cleared
-    /// also blocks replay: the model must not mint another key around that fence.
+    /// row, or any store read failure).
     fn has_unresolved_approval_outbound(&self, turn_key: &str) -> bool {
         let store = &self.inner.store;
         for n in 1u32.. {
@@ -6662,14 +6611,6 @@ impl Host {
                 }
                 (Some(rec), Some(stored)) => {
                     if rec.status == SideEffectStatus::Cleared {
-                        if rec.is_peer_send() || stored.payload["transport"] == "a2a" {
-                            self.alert(
-                                "outbound_unknown",
-                                &key,
-                                "cleared peer send has no refusal proof; not replaying the turn",
-                            );
-                            return true;
-                        }
                         continue;
                     }
                     if rec.receipt.is_some() {
@@ -6688,11 +6629,7 @@ impl Host {
                     }
                 }
                 (Some(rec), None) => {
-                    if rec.receipt.is_some()
-                        || (rec.status == SideEffectStatus::Cleared
-                            && !rec.is_peer_send()
-                            && !ouro_arc::answers(turn_key).starts_with("a2a:"))
-                    {
+                    if rec.receipt.is_some() || rec.status == SideEffectStatus::Cleared {
                         continue;
                     }
                     return true;
@@ -6825,7 +6762,6 @@ impl Host {
                 .get_side_effect(&format!("rest:{}", t.inbound_key))
                 .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
             && !self.answered(&t.inbound_key)
-            && !self.peer_owns_reply(&t.inbound_key).unwrap_or(true)
             && !self.has_unresolved_approval_outbound(&t.inbound_key)
     }
 

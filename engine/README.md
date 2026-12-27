@@ -212,13 +212,13 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 #### When another agent is busy
 
-For a direct text message, `send_message` and the Control API return `queued: true`, `delivered: false` and `retry_until` (UTC) when the peer confirms it refused the entire message as busy. The API returns HTTP 202, not a delivery receipt. End the turn without resending. `ouro-v2 doctor` names the busy peer. The daemon uses the same key after a restart and keeps the original deadline (10 minutes by default). It leaves a private one-shot notice with the text if it runs out of time or a retry goes unconfirmed. A timeout, a broken connection or a generic retry hint never permits another automatic attempt. Messages handed to a running turn or sent through another machine keep their own recovery rules.
+When another agent says it is too busy to take a text message, `send_message` and the Control API answer `queued: true`, `delivered: false` and `retry_until` (UTC; the API's status is 202). End the turn: the daemon keeps sending it under the same key, across restarts, for 10 minutes by default. If it never gets there, the agent is woken once with the text and the session it came from. `ouro-v2 doctor` names the busy peer.
 
-The sender spaces retries to leave room for new messages. A queued answer suppresses a second final reply in that chat, and a reminder reports `queued` instead of starting another delivery. Only the peer's receipt counts as delivery. Interrupted sends from older builds without a confirmed refusal are not replayed.
+Only a refusal of the whole message is retried. A timeout or a dropped connection may have delivered it, so it is reported and never sent again automatically. Files, and messages sent through another machine, keep their own rules.
 
-A progress message covers only the questions the turn had read when it sent that message. A later question still gets an answer after a restart. A busy refusal of an approval card keeps the same card and key waiting; a typed answer cannot approve it before delivery, or after the card is replaced or expires.
+A queued message counts as the turn's answer in that chat, as a delivered one does, so its final text is not sent as well. It answers only what the turn had read by then: a later question runs by itself. A reminder that queued a message is done, and its record says `queued`. A turn's own replies and approval cards are resent as before.
 
-The sender books the private deadline check with the retry and cancels it when a receipt arrives. An older daemon on the same database can run the check even if it cannot retry the message. If it marked the send `unknown` or `cleared`, returning to a current daemon preserves that uncertainty and does not resend. The check has no outbound tools.
+An older daemon on the same database can't retry a queued message, but at the deadline it still wakes the agent with the text.
 
 #### Sending through another machine
 

@@ -479,6 +479,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), missed AS ( \
            SELECT status, attempted_at_ms AS at FROM side_effect_journal \
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
+             AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'peer-busy:' || idempotency_key AND value = 1) \
          ) \
          SELECT (SELECT at FROM latest) AS last_inbound_ms, \
                 (SELECT MAX(at) FROM (SELECT at FROM reply UNION ALL SELECT at FROM told)) \

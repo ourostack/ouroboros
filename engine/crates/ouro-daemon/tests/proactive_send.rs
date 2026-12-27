@@ -1348,7 +1348,7 @@ fn busy_review_queued_reminder_does_not_book_a_second_send() {
 }
 
 #[test]
-fn downgrade_notice_is_private_and_cannot_send_the_message_it_quotes() {
+fn a_message_that_never_arrived_wakes_the_agent_once_with_its_text_and_a_way_to_act() {
     use ouro_daemon::{BackgroundScheduler, SchedulerConfig};
     let world = World::new();
     let host = world.daemon.sense_host().unwrap();
@@ -1382,8 +1382,9 @@ fn downgrade_notice_is_private_and_cannot_send_the_message_it_quotes() {
         })
         .unwrap();
     assert!(
-        notice.tools.iter().all(|t| t.name == "rest"),
-        "a notice must have no outbound tools"
+        notice.tools.iter().any(|t| t.name == "send_message"),
+        "the agent must be able to act on it: {:?}",
+        notice.tools.iter().map(|t| &t.name).collect::<Vec<_>>()
     );
     assert_eq!(peer.0.lock().unwrap().len(), 1);
 }
