@@ -1096,17 +1096,12 @@ impl ArcStore {
         }
     }
 
-    /// Creates a new [`ScheduledTask`] record in `scheduled_tasks` at generation 1.
+    /// Creates a new [`ScheduledTask`] record in `scheduled_tasks` at generation 1. Where it came
+    /// from stays unknown.
     pub fn create_scheduled_task(&self, task: &ScheduledTask) -> Result<u64> {
-        let source = match task.created_by_session.as_deref() {
-            Some(session) => self.source_for_session(session, task.created_at_ms)?,
-            None => crate::Source {
-                place: crate::Place::Outside,
-                at_ms: task.created_at_ms,
-                ..Default::default()
-            },
-        };
-        self.create_scheduled_task_from(task, &source)
+        validate_id("scheduled task id", &task.id)?;
+        let body = serde_json::to_value(task)?;
+        self.put_record(KIND_SCHEDULED_TASKS, &task.id, &body)
     }
 
     /// `created_by_session` still controls the scheduler. The original place travels separately.

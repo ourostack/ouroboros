@@ -1,0 +1,1 @@
+Promises, reminders and watches now keep a private note of the chat they came from, and it stays with a reminder when another copy of the agent takes it over. Those saved before this say that their place is unknown. Nothing the agent shows or decides uses it yet.

@@ -515,16 +515,26 @@ impl MemoryTools {
                 if !plain(&text.join(" ")).contains(&quoted) {
                     return None;
                 }
-                // A second match doesn't invalidate the quote. It does make its origin uncertain.
-                if source.is_some() {
-                    return Some(ouro_arc::Source::default());
+                let here = ouro_arc::Source::inbound(payload, at, confirmed);
+                // The same words somewhere else don't invalidate the quote. They do make its
+                // origin uncertain.
+                match &source {
+                    Some(newest) if !here.agrees_with(newest) => Some(ouro_arc::Source::default()),
+                    Some(_) => None,
+                    None => {
+                        source = Some(here);
+                        None
+                    }
                 }
-                source = Some(ouro_arc::Source::inbound(payload, at, confirmed));
-                None
             },
         );
         match wrote.map_err(|e| e.to_string())?.or(source) {
-            Some(source) if !quoted.trim().is_empty() => Ok(source),
+            Some(mut source) if !quoted.trim().is_empty() => {
+                if source.place != ouro_arc::Place::Unknown {
+                    source.machine = self.store.machine();
+                }
+                Ok(source)
+            }
             _ => Err(format!(
                 "no message from {name} says `{words}`; quote one of theirs exactly, or leave \
                  `words` out and track my own `promise`"

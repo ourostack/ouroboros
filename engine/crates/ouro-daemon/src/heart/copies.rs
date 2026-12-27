@@ -123,8 +123,10 @@ struct Note {
     receipts: Vec<HabitReceipt>,
     #[serde(default)]
     tasks: Vec<ScheduledTask>,
+    /// Where those came from, as it is kept there: a source this build can't read must not cost
+    /// the whole note. A task that isn't here has none there, or its build doesn't say.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    task_sources: BTreeMap<String, ouro_arc::Source>,
+    task_sources: BTreeMap<String, Value>,
     /// Chats where it asked for an approval that is still open.
     #[serde(default)]
     asking: Vec<String>,
@@ -1348,11 +1350,14 @@ impl Copies {
             theirs
         };
         for (task, source) in theirs {
+            let learn = |task: &ScheduledTask| match &source {
+                Some(source) => self.store.learn_task_source(task, source),
+                None => Ok(()),
+            };
             match self.store.get_scheduled_task(&task.id)? {
                 Some(known) => {
-                    if let Some(source) = source {
-                        self.store.learn_task_source(&task, &source)?;
-                    }
+                    // It may have come first from a copy whose build drops the source.
+                    learn(&task)?;
                     let ended = |t: &ScheduledTask| !t.enabled || t.status != "active";
                     let further = how_far(&task) > how_far(&known.body)
                         && (!paused_here(&known.body) || ended(&task));
@@ -1369,14 +1374,8 @@ impl Copies {
                     }
                 }
                 None => {
-                    match source {
-                        Some(source) => self.store.create_scheduled_task_from(&task, &source)?,
-                        None => self.store.put_record(
-                            KIND_SCHEDULED_TASKS,
-                            &task.id,
-                            &serde_json::to_value(&task)?,
-                        )?,
-                    };
+                    self.store.create_scheduled_task(&task)?;
+                    learn(&task)?;
                 }
             }
         }
