@@ -315,12 +315,19 @@ impl LedgerSink {
         }
     }
 
-    /// Writes the diagnostics that wait. Those that come while the store's connection is in use,
-    /// perhaps by this very thread, wait for the next event or the daemon's next beat.
+    /// Writes the diagnostics that wait. Those that come while the store is in use, perhaps
+    /// by this very thread, wait for the next event or the daemon's next beat.
     pub(crate) fn flush(&self) {
         let Some(ledger) = self.ledger.get() else {
             return;
         };
+        let waiting = {
+            let capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+            !capture.pending.is_empty()
+        };
+        if !waiting {
+            return;
+        }
         let take = || {
             let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut capture.pending).into()

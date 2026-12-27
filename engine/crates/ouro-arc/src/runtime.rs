@@ -1,13 +1,13 @@
 //! Digest-bound approval ledger, outbound notice dedup/rate limit state, and counts-only counters.
 
 use crate::error::{ArcError, Result};
-use crate::store::ArcStore;
+use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT};
 use crate::util::{from_i64, to_i64};
 use ouro_core::policy::{
     ApprovalCheckpoint, ApprovalDisposition, ApprovalError, ApprovalStore, StoredApproval,
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::sync::Arc;
 
 /// Only the handle for this direct resume has this binding. Sense approvals instead
@@ -1330,17 +1330,19 @@ impl ArcStore {
 
     /// Records the events `take` gives, in order: only their diagnostic metadata, never their
     /// attribute maps. An event can come from inside a transaction of this store, so while the
-    /// connection is in use this neither waits nor calls `take`.
+    /// connection is in use, or another process is writing, this neither waits nor calls `take`.
     pub fn record_daemon_events(&self, take: impl FnOnce() -> Vec<TelemetryEvent>) -> Result<()> {
-        let Some(mut conn) = self.try_lock_conn() else {
+        let Some(conn) = self.try_lock_conn() else {
             return Ok(());
         };
-        let events = take();
-        if events.is_empty() {
-            return Ok(());
-        }
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for event in events {
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        let begun = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate);
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        let tx = match begun.map_err(ArcError::from) {
+            Err(e) if e.is_busy() => return Ok(()),
+            begun => begun?,
+        };
+        for event in take() {
             let level = match event.level {
                 Level::Debug => "debug",
                 Level::Info => "info",
