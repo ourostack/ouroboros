@@ -170,7 +170,7 @@ describe("a tool call MiniMax wrote out as text", () => {
   }
 
   it("never reaches the person, in one piece or many, and the model is asked again", async () => {
-    for (const reply of [[makeChunk(PRINTED)], pieces(PRINTED), pieces(`<think>look it up</think>${PRINTED}`, 3), pieces('<minimax:tool_call>\n<invoke name="look"></invoke>\n</minimax:tool_call>')]) {
+    for (const reply of [[makeChunk(PRINTED)], pieces(PRINTED), [makeChunk(`<think>look it up</think>${PRINTED}`)], pieces(`<think>look it up</think>${PRINTED}`, 3), pieces('<minimax:tool_call>\n<invoke name="look"></invoke>\n</minimax:tool_call>')]) {
       mockCreate.mockReset()
       shown = visible = ""
       const { result, messages } = await turn([reply, [settle(ANSWER)]])
