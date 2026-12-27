@@ -232,7 +232,7 @@ impl Here {
 /// Where a copy stands in doing something once for all of them ([`Copies::turn`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Turn {
-    /// No other copy was heard this week.
+    /// No other copy was heard this week, or the bundle isn't synced.
     Alone,
     /// No live copy stands before this one.
     First,
@@ -240,6 +240,16 @@ pub enum Turn {
     Later,
     /// It hasn't yet read who else is up.
     Unsure,
+}
+
+/// [`Copies::turn`] of the agent in `bundle`. A synced bundle whose copies can't be followed may
+/// have others all the same, so this one doesn't count as alone.
+pub fn turn_of(copies: Option<&Copies>, bundle: &Path, what: &str) -> Turn {
+    match (copies, Place::find(bundle)) {
+        (Some(copies), _) => copies.turn(what),
+        (None, Err(SYNC_OFF | NO_REMOTE)) => Turn::Alone,
+        (None, _) => Turn::First,
+    }
 }
 
 /// Another copy as this one last heard it.
@@ -1333,7 +1343,7 @@ impl Copies {
         let mut up = state.peers.values().filter(|p| p.alive(now));
         if state.unsure(now) {
             Turn::Unsure
-        } else if !state.heard_within(now, FORGOTTEN) {
+        } else if state.unread.is_empty() && !state.heard_within(now, FORGOTTEN) {
             Turn::Alone
         } else if up.all(|p| own < place_in_line(&p.note.machine, what)) {
             Turn::First
