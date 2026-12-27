@@ -18,16 +18,25 @@ mod contract;
 
 use contract::live;
 use ouro_core::exec::SystemClock;
-use ouro_core::telemetry::NullSink;
+use ouro_core::telemetry::NullSink as NoTelemetry;
 use ouro_core::{
-    CancelToken, ContentBlock, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
-    ModelRequest, ModelStream, StopReason, Trust,
+    CancelToken, ManualClock, Message, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, Trust,
 };
-use ouro_daemon::{Daemon, LaneExecutorRegistry, TurnRequest, format_utc_iso8601};
+use ouro_daemon::{
+    Daemon, LaneExecutorRegistry, TurnRequest, build_sense_host, ensure_sense_token,
+    format_utc_iso8601,
+};
+use ouro_mind::LaneName;
 use ouro_mind::prompt::{attach_turn_context, turn_context_of};
 use ouro_providers::{BuildContext, TransportConfig, UreqTransport, build_executor};
 use ouro_sense_host::identity::{GroupChat, Participant};
 use ouro_sense_host::runner::ReplyTo;
+use ouro_sense_sdk::transport::{Connection, duplex};
+use ouro_sense_sdk::{
+    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
+    SenseHandler,
+};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -41,6 +50,9 @@ const FEW: usize = 25;
 const WARM: usize = 40;
 // 15 one-minute waits for a rate limit: slugger-mini-ouroboros-4120 12-27, a third of the job; guess
 const MAX_WAITS: u32 = 15;
+
+const CHAT: &str = "room";
+const SESSION: &str = "room";
 
 struct Chat {
     /// Who else is in the group; one person for a chat of two.
@@ -72,12 +84,28 @@ fn chats(text: &str) -> Vec<Chat> {
     blocks.map(read).collect()
 }
 
-/// Passes requests on, and keeps what it was told, what was written with `send_message`, and how
-/// the last one went.
+/// The iMessage side: keeps what was sent to the chat.
+#[derive(Default)]
+struct Phone(Mutex<Vec<String>>);
+
+impl SenseHandler for Phone {
+    fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        let mut sent = self.0.lock().unwrap();
+        if params.conversation_id == CHAT {
+            sent.push(params.text);
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: format!("sent-{}", sent.len()),
+            delivered_at: NOW,
+            other_message_ids: vec![],
+        })
+    }
+}
+
+/// Passes requests on, and keeps what it was told and how the last one went.
 struct Watched {
     then: Box<dyn ModelExecutor>,
     told: Mutex<String>,
-    sent: Mutex<Vec<String>>,
     took: Mutex<Option<Duration>>,
     failed: Mutex<Option<String>>,
 }
@@ -87,7 +115,6 @@ impl Watched {
         Arc::new(Self {
             then,
             told: Mutex::default(),
-            sent: Mutex::default(),
             took: Mutex::default(),
             failed: Mutex::default(),
         })
@@ -108,17 +135,8 @@ impl ModelExecutor for Watched {
             }
         };
         *self.took.lock().unwrap() = Some(began.elapsed());
-        for event in &events {
-            match event {
-                Ok(ModelEvent::Block(ContentBlock::ToolUse { name, input, .. }))
-                    if name == "send_message" =>
-                {
-                    let text = input["text"].as_str().unwrap_or_default();
-                    self.sent.lock().unwrap().push(text.into());
-                }
-                Err(e) => *self.failed.lock().unwrap() = Some(e.to_string()),
-                _ => {}
-            }
+        if let Some(Err(e)) = events.iter().find(|event| event.is_err()) {
+            *self.failed.lock().unwrap() = Some(e.to_string());
         }
         Ok(Box::new(events.into_iter()))
     }
@@ -152,7 +170,8 @@ fn play(chat: &Chat, provider: &str, model: &str, build: Build) -> Result<Played
         std::fs::write(path, text).unwrap();
     };
     let lane = json!({"provider": provider, "model": model});
-    let agent = json!({"name": "Pip", "outward": lane, "inner": lane});
+    let agent = json!({"name": "Pip", "outward": lane, "inner": lane,
+        "senses": {"imessage": {"enabled": true}}});
     write("agent.json", &agent.to_string());
     let soul =
         "I'm Pip. I help Nora, Kit, Sam and Frank with everyday things, and I'm a friend to them.";
@@ -164,7 +183,18 @@ fn play(chat: &Chat, provider: &str, model: &str, build: Build) -> Result<Played
         write(&format!("friends/{id}.json"), &friend.to_string());
     }
     let (newest, before) = chat.said.split_last().unwrap();
-    let history: Vec<Message> = (before.iter())
+    // In a group it has spoken before, so nothing here is its first message.
+    let earlier = chat.group.then(|| {
+        let asked = "Pip, which day do the bins go out?";
+        [
+            (&*chat.people[0], 1_441, asked),
+            ("Pip", 1_440, "Tuesday, before 7."),
+        ]
+    });
+    let before = before
+        .iter()
+        .map(|(who, ago, words)| (&**who, *ago, &**words));
+    let history: Vec<Message> = (earlier.into_iter().flatten().chain(before))
         .map(|(who, ago, words)| {
             if who == "Pip" {
                 return Message::assistant_text(words);
@@ -180,20 +210,46 @@ fn play(chat: &Chat, provider: &str, model: &str, build: Build) -> Result<Played
     write("state/sessions/room.history.json", &history);
 
     let daemon = Daemon::open(&root).map_err(|e| e.to_string())?;
-    let daemon = daemon.with_clock(Arc::new(ManualClock::new(NOW)));
+    let daemon = Arc::new(daemon.with_clock(Arc::new(ManualClock::new(NOW))));
     let (outward, inner) = (Watched::new(build()), Watched::new(build()));
     let lanes = LaneExecutorRegistry::new(Arc::clone(&outward) as Arc<dyn ModelExecutor>);
     daemon.set_lane_executors(lanes.with_inner(Arc::clone(&inner) as Arc<dyn ModelExecutor>));
+    let executor = Arc::clone(&outward) as Arc<dyn ModelExecutor>;
+    let host = build_sense_host(
+        Arc::clone(&daemon),
+        Arc::clone(&executor),
+        LaneName::Outward,
+        vec![],
+    )
+    .map_err(|e| e.to_string())?;
+    daemon.attach_sense_host(host.clone());
+    let (_, token) = ensure_sense_token(&root, "imessage").map_err(|e| e.to_string())?;
+    let phone = Arc::new(Phone::default());
+    let connector = move || -> std::io::Result<Connection> {
+        let (plugin_end, host_end) = duplex();
+        let host = host.clone();
+        std::thread::spawn(move || host.serve_connection(host_end));
+        Ok(plugin_end)
+    };
+    let plugin = SenseClient::start(
+        ClientConfig::new("imessage", &token, Capabilities::default()),
+        Arc::new(connector),
+        Arc::clone(&phone) as _,
+        Arc::new(NullSink),
+    );
+    if !plugin.wait_connected(Duration::from_secs(20)) {
+        return Err("the stand-in phone never connected".into());
+    }
     // From here it serves its chats.
     daemon.interrupted_turns().map_err(|e| e.to_string())?;
-    let mut req = TurnRequest::new("room", &newest.2);
+    let mut req = TurnRequest::new(SESSION, &newest.2);
     req.trust = Trust::Family;
     req.transport = Some("imessage".into());
     req.sender_name = Some(newest.0.clone());
     req.friend_id = Some(newest.0.to_lowercase());
     req.reply_to = Some(ReplyTo {
         sense: "imessage".into(),
-        conversation_id: "room".into(),
+        conversation_id: CHAT.into(),
         message_id: None,
         in_reply_to: None,
     });
@@ -205,16 +261,19 @@ fn play(chat: &Chat, provider: &str, model: &str, build: Build) -> Result<Played
         name: None,
         participants: chat.people.iter().map(person).collect(),
     });
-    let report = daemon
-        .run_turn(&req, &*outward)
-        .map_err(|e| e.to_string())?;
+    req.inbound_key = Some("moment".into());
+    let report = daemon.run_turn_arc(&req, executor);
+    plugin.shutdown();
+    let report = report.map_err(|e| e.to_string())?;
     if report.status != "completed" {
         return Err(format!("the turn ended {}", report.status));
     }
-    let mut reply = outward.sent.lock().unwrap().join(" ");
-    if reply.is_empty() && !ouro_core::is_silent_reply(&report.text) {
-        reply = report.text;
+    // All of what the person would read.
+    let mut said = phone.0.lock().unwrap().clone();
+    if !ouro_core::is_silent_reply(&report.text) && !said.contains(&report.text) {
+        said.push(report.text);
     }
+    let reply = said.join(" ").trim().to_string();
     let told = outward.told.lock().unwrap();
     let read = told.lines().find_map(|line| {
         line.strip_prefix("a quick read of what this message wants (a guess; you choose): ")
@@ -250,7 +309,20 @@ fn right(wants: char, reply: &str) -> bool {
     }
 }
 
+/// Plays the 67 group chats, then those with one person, and counts them apart.
 fn play_all(chats: &[Chat], provider: &str, model: &str, build: Build) -> usize {
+    let (groups, alone): (Vec<_>, Vec<_>) = chats.iter().partition(|chat| chat.group);
+    let of = |kind: &str| format!("{model}, {kind}");
+    play_each(
+        &groups,
+        &of("in a group (#4120 asks for 55 of 67)"),
+        provider,
+        model,
+        build,
+    ) + play_each(&alone, &of("with one person"), provider, model, build)
+}
+
+fn play_each(chats: &[&Chat], title: &str, provider: &str, model: &str, build: Build) -> usize {
     println!("| chat | wants | quick read | in ms | right | reply |");
     println!("|---|---|---|---|---|---|");
     let (mut good, mut read_right, mut missing, mut waits) = (0, 0, 0, 0);
@@ -285,7 +357,7 @@ fn play_all(chats: &[Chat], provider: &str, model: &str, build: Build) -> usize 
         );
     }
     println!(
-        "\n**{model}: right {good} of {}; the quick read alone {read_right}; {words} words in all; {missing} not counted**\n",
+        "\n**{title}: right {good} of {}; the quick read alone {read_right}; {words} words in all; {missing} not counted**\n",
         chats.len()
     );
     missing
@@ -312,7 +384,7 @@ fn main() -> ExitCode {
     let ctx = BuildContext {
         transport: Arc::new(UreqTransport::new(&TransportConfig::default())),
         clock: Arc::new(SystemClock),
-        sink: Arc::new(NullSink),
+        sink: Arc::new(NoTelemetry),
     };
     let mut missing = 0;
     for target in &targets {

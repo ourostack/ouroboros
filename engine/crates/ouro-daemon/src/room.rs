@@ -41,8 +41,10 @@ fn quote(text: &str) -> String {
 
 /// Who the message `text` answers in its thread, by its heading: `you`, or a name.
 fn answers(text: &str) -> Option<&str> {
-    let heading = text.lines().next()?.strip_suffix(']')?;
-    let (_, to) = heading.split_once("replying to ")?;
+    let mut headings = text
+        .lines()
+        .map_while(|line| line.strip_prefix('[')?.strip_suffix(']'));
+    let (_, to) = headings.find_map(|heading| heading.split_once("replying to "))?;
     to.split_once(": \"").map(|(who, _)| who)
 }
 
@@ -56,30 +58,16 @@ fn names(text: &str, name: &str) -> bool {
         })
 }
 
-/// Whether `line` calls on `name`, or on its first name where that can't be another word.
-fn calls(line: &str, name: &str) -> bool {
-    if recent_exchange::addressed(line, name) {
-        return true;
-    }
-    let Some(first) = name.split_whitespace().next() else {
-        return false;
-    };
-    let (line, first) = (line.to_lowercase(), first.to_lowercase());
-    [",", ":"]
-        .iter()
-        .any(|end| line.starts_with(&format!("{first}{end}")))
-        || names(&line, &format!("@{first}"))
-        || line.ends_with(&format!(", {first}?"))
-}
-
 /// Who `text` is for, as far as its words and its thread show.
-fn meant_for<'a>(text: &'a str, group: &'a GroupChat, agent: &str) -> Option<&'a str> {
+fn meant_for<'a>(text: &'a str, who: &str, group: &'a GroupChat, agent: &str) -> Option<&'a str> {
     let words = split_headings(text).1;
-    let asks = |name: &str| words.lines().any(|line| calls(&one_line(line), name));
+    let asks =
+        |name: &str| (words.lines()).any(|line| recent_exchange::addressed(&one_line(line), name));
     if asks(agent) {
         return Some("you");
     }
-    let people = || group.participants.iter().map(name_of);
+    let others = group.participants.iter().map(name_of);
+    let people = || others.clone().filter(|name| one_line(name) != who);
     let threaded = answers(text);
     threaded
         .filter(|who| *who == "you")
@@ -97,14 +85,17 @@ pub(crate) fn facts(
     last_sent: Option<u64>,
 ) -> Option<String> {
     let group = req.group.as_ref()?;
-    let text = spoken(&req.message);
+    let text = &recent_exchange::without_notes(spoken(&req.message));
     let room = recent_exchange::room_of(req);
     let said = recent_exchange::said_in(history, room.as_ref());
     let who = one_line(req.sender_name.as_deref().unwrap_or("someone"));
     let mut lines = Vec::new();
     if !text.trim().is_empty() {
-        let to = match meant_for(text, group, agent) {
+        let named = names(&split_headings(text).1, agent);
+        let to = match meant_for(text, &who, group, agent) {
             Some("you") => "you".to_string(),
+            // "Kit, ask Pip …" is Kit's, and may still want something from Pip.
+            Some(name) if named => one_line(name),
             Some(name) => format!("{}, not you", one_line(name)),
             None => match said.last() {
                 Some(before) if before.from_agent => {
@@ -116,11 +107,7 @@ pub(crate) fn facts(
                 _ => "nobody by name".into(),
             },
         };
-        let named = if names(&split_headings(text).1, agent) {
-            "is"
-        } else {
-            "isn't"
-        };
+        let named = if named { "is" } else { "isn't" };
         lines.push(format!(
             "this message (estimate): from {who}, for {to}. Your name {named} in it"
         ));
@@ -249,7 +236,7 @@ fn question(history: &[Message], req: &TurnRequest, agent: &str, model: &str) ->
     if said.is_empty() {
         asked += "\n(none)";
     }
-    let text = spoken(&req.message);
+    let text = &recent_exchange::without_notes(spoken(&req.message));
     let thread = match answers(text) {
         Some("you") => format!(" (replying to {agent})"),
         Some(name) => format!(" (replying to {})", one_line(name)),
@@ -317,7 +304,10 @@ impl Daemon {
             || !CHATS.contains(&to.sense.as_str())
             || req.beside.is_some()
             || req.clean_context
-            || split_headings(spoken(&req.message)).1.trim().is_empty()
+            || split_headings(&recent_exchange::without_notes(spoken(&req.message)))
+                .1
+                .trim()
+                .is_empty()
         {
             return None;
         }
@@ -397,7 +387,27 @@ mod tests {
         let replies = |who: &str| format!("[message m2, replying to {who}: \"Rain\" (message m1)]");
         for (text, to, named) in [
             ("Nora, what time?", "Nora Field, not you", "isn't"),
-            ("nora: Pip told me", "Nora Field, not you", "is"),
+            ("nora: Pip told me", "Nora Field", "is"),
+            ("Nora, ask Pip the total", "Nora Field", "is"),
+            ("Nora thinks it was 340. Pip?", "you", "is"),
+            ("so Pip, what's the count?", "you", "is"),
+            ("Pip can you check?", "you", "is"),
+            ("thanks Pip", "you", "is"),
+            (
+                "Pip told me he comes at 10",
+                "nobody by name, right after Nora Field's message",
+                "is",
+            ),
+            (
+                "Kit, that's me",
+                "nobody by name, right after Nora Field's message",
+                "isn't",
+            ),
+            (
+                &format!("[Sent 5m ago]\n{}\nperfect", replies("Nora Field")),
+                "Nora Field, not you",
+                "isn't",
+            ),
             ("thanks @nora", "Nora Field, not you", "isn't"),
             (
                 &format!("{}\nperfect", replies("Nora Field")),

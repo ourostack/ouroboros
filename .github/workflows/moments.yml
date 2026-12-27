@@ -122,6 +122,8 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
+      # One at a time, so neither version meets a rate limit the other one caused.
+      max-parallel: 1
       matrix:
         include:
           - { version: before, ref: fdbc0e79b77767cac2db62e2b5519de874658b62 } # before #4120

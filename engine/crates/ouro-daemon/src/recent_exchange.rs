@@ -144,7 +144,13 @@ fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec
 pub(crate) fn said_in(messages: &[Message], room: Option<&ReplyTo>) -> Vec<Said> {
     let sends = TakenSends::of(messages);
     let heard = heard_by(Trust::Stranger, room, messages, messages.len(), &sends);
-    plain_messages(&heard, None)
+    let mut said = plain_messages(&heard, None);
+    for s in said.iter_mut().filter(|s| s.has_send_header) {
+        if let Some((_, words)) = s.text.split_once("] ") {
+            s.text = words.into();
+        }
+    }
+    said
 }
 
 /// The last [`RECENT_INBOUND`] messages from others and [`RECENT_OUTBOUND`] from the agent in
@@ -460,7 +466,7 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
 }
 
 /// `text` without what a side turn's hand-back says of it ([`HANDED_BACK`]).
-fn without_notes(text: &str) -> String {
+pub(crate) fn without_notes(text: &str) -> String {
     let (mut kept, mut rest) = (String::new(), text);
     while let Some((before, note)) = rest.split_once(HANDED_BACK[0]) {
         kept += before;
@@ -529,20 +535,72 @@ pub(crate) fn at_opening(
     questions_in(&said, group, agent, now).1
 }
 
-/// Whether `text`, on one line, opens with `name`, tags it or ends by asking it.
+/// Words that lead up to calling on somebody: "hey Pip", "so Pip, …".
+const LEADS: [&str; 12] = [
+    "hey",
+    "hi",
+    "hello",
+    "ok",
+    "okay",
+    "so",
+    "thanks",
+    "thank you",
+    "cheers",
+    "ta",
+    "morning",
+    "please",
+];
+
+/// Whether `text`, on one line, calls on `name`, or on its first name: tags it, sets it apart at
+/// the start or end, or asks it something. A name that is only talked about is no call.
 pub(crate) fn addressed(text: &str, name: &str) -> bool {
-    let name = name.trim().to_lowercase();
-    let text = text.to_lowercase();
-    !name.is_empty()
-        && text.match_indices(&name).any(|(i, _)| {
-            let before = text[..i].trim();
-            let after = &text[i + name.len()..];
-            (before.is_empty()
-                || before.ends_with('@')
-                || before == "hey"
-                || (after == "?" && before.ends_with(',')))
-                && !after.starts_with(char::is_alphanumeric)
-        })
+    let (text, name) = (text.to_lowercase(), name.trim().to_lowercase());
+    let first = name.split_whitespace().next().unwrap_or_default();
+    [name.as_str(), first].iter().any(|name| {
+        !name.is_empty()
+            && text.match_indices(name).any(|(i, _)| {
+                let (before, after) = (&text[..i], &text[i + name.len()..]);
+                !before.ends_with(char::is_alphanumeric)
+                    && !after.starts_with(char::is_alphanumeric)
+                    && called(before.trim_end(), after)
+            })
+    })
+}
+
+/// Whether a name between `before` and `after`, both in lower case, is called on.
+fn called(before: &str, after: &str) -> bool {
+    if before.ends_with('@') {
+        return true;
+    }
+    let led = LEADS.iter().any(|lead| {
+        (before.strip_suffix(lead)).is_some_and(|rest| !rest.ends_with(char::is_alphanumeric))
+    });
+    let apart = before.is_empty() || before.ends_with([',', '.', '!', '?', ':', '…']);
+    if !led && !apart {
+        return false;
+    }
+    // "Hey Pip", "thanks Pip": nothing more is needed.
+    if (led && !before.ends_with("so")) || !after.contains(char::is_alphanumeric) {
+        return true;
+    }
+    if after.starts_with([',', ':', '!', '?']) || after.starts_with(" -") || after.starts_with(" —")
+    {
+        return true;
+    }
+    let mut words = after.split_whitespace();
+    match words.next().unwrap_or_default() {
+        "what" | "what's" | "when" | "when's" | "where" | "where's" | "which" | "who" | "who's"
+        | "why" | "how" | "how's" | "please" => true,
+        "can" | "could" | "would" | "will" | "should" | "do" | "does" | "did" | "is" | "are"
+        | "have" | "has" => {
+            after.contains(['?', '？'])
+                && [
+                    "you", "we", "i", "it", "they", "he", "she", "there", "that", "this", "the",
+                ]
+                .contains(&words.next().unwrap_or_default())
+        }
+        _ => false,
+    }
 }
 
 fn questions_in(

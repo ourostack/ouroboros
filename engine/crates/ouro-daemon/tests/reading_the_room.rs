@@ -143,7 +143,7 @@ fn a_slow_answer_to_the_question_holds_nothing_up() {
         .run_turn(&in_group("Nora", "Pip, what time?"), &*outward)
         .unwrap();
     assert_eq!(report.text, "Noon.");
-    assert!(began.elapsed() < Duration::from_secs(30), "it waited");
+    assert!(began.elapsed() < Duration::from_secs(10), "it waited");
     let told = outward.told();
     assert!(told.contains("from Nora, for you"), "{told}");
     assert!(!told.contains(READ), "{told}");
