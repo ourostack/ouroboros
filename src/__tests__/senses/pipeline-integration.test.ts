@@ -13,6 +13,7 @@ import type { Channel, ChannelCapabilities, FriendRecord, ResolvedContext, Frien
 import type { UsageData } from "../../mind/context"
 import { claimPending, getPrivateRuntimePendingDir, hasPendingMessages, queuePendingMessage, type PendingMessage } from "../../mind/pending"
 import { checkBundleSyncHealth } from "../../heart/sync-health"
+import { queueBundleSyncNotices } from "../../heart/sync-notices"
 import { refreshContextLossSentinel } from "../../heart/context-loss-sentinel"
 import { listBundleSyncRows } from "../../heart/daemon/agent-discovery"
 import * as bundleState from "../../heart/bundle-state"
@@ -212,7 +213,11 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     }
     const detect = bundleState.detectBundleState
     const state = vi.spyOn(bundleState, "detectBundleState").mockImplementation((root) => detect(root, git))
-    const check = () => checkBundleSyncHealth(listBundleSyncRows({ bundlesRoot, machineId: null, ...git }), bundlesRoot)
+    const check = () => {
+      const rows = listBundleSyncRows({ bundlesRoot, machineId: null, ...git })
+      queueBundleSyncNotices(rows, bundlesRoot)
+      return checkBundleSyncHealth(rows)
+    }
     const pull = vi.spyOn(sync, "preTurnPull").mockResolvedValue({ ok: false, error: "git fetch failed: disconnected" })
     const push = vi.spyOn(sync, "postTurnPush").mockReturnValue({ ok: true })
     const turn = async (outcome: "aborted" | "rested" | "settled", scoped = false, throwBeforeModel = false) => {
