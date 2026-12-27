@@ -243,8 +243,7 @@ impl ScheduleTools {
     fn is_shown(&self, task: &ScheduledTask, ctx: &ToolContext) -> bool {
         let own = !ctx.trust.is_guest()
             || task.created_by_session == Some(ouro_hands::chat_of(Some(&self.store), ctx));
-        own && (resolve_task_trust(task) <= ctx.trust
-            || !hand_off::is_of_one(&self.store, &task.id))
+        own && (resolve_task_trust(task) <= ctx.trust || !hand_off::is_of_one(&task.id))
     }
 
     /// The machines the agent runs on, by id and name.
@@ -809,6 +808,23 @@ impl ScheduleTools {
             let done = copies.cancel_unknown(id, &ctx.session_id, ctx.trust, cancel)?;
             return Ok(self.scrub(&done));
         };
+        // This machine's copy of another's job is only a copy: the job stops where it runs.
+        if hand_off::of(&self.store, id).is_some()
+            && self.store.elsewhere()(task.body.machine_id.as_deref())
+        {
+            let there = format!(
+                "Not cancelled. Job `{id}` runs on another of your machines; cancel it there."
+            );
+            let done = copies
+                .ok_or_else(|| there.clone())?
+                .cancel_unknown(id, &ctx.session_id, ctx.trust, cancel)
+                .map_err(|e| format!("{there}\n{e}"))?;
+            let _scanning = monitors::scanning();
+            self.store
+                .cancel_scheduled_task(id)
+                .map_err(|e| e.to_string())?;
+            return Ok(self.scrub(&done));
+        }
         let mut job = None;
         if let Some(monitor) = monitor {
             // One that ended by itself may still have its wake to run.
@@ -1072,7 +1088,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "hand_off",
-                "Move a long job out of this chat so you can keep answering here. It runs on its own, with your tools and the trust of this turn, and survives a restart. You are woken in a turn of your own once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead. Three ways to call it: `job` with `done_when` hands a job off; `id` with `say` answers one, tells it something or has one that ended go on; `ask` is for inside a job, when it can't go on without an answer. `list_scheduled_tasks` shows your jobs and `cancel_scheduled_task` stops one.",
+                "Move a long job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
                 json!({
                     "type": "object",
                     "properties": {
