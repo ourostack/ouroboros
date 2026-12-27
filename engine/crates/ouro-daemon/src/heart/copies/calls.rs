@@ -19,7 +19,7 @@ use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
 use ouro_core::{CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Calls for a machine are at `<CALLS><machine>/<id>`, answers for it at `<ANSWERS><machine>/<id>`.
 const CALLS: &str = "refs/ouro/calls/";
@@ -167,6 +167,15 @@ pub struct Watch {
     /// Whether it is still kept there, including a paused watch.
     pub runs: Option<bool>,
     pub paused: bool,
+    /// It was cancelled while its machine couldn't be heard, and nothing says it has stopped.
+    pub cancelled: bool,
+    pub expires_at_ms: Option<u64>,
+    /// Its machine can be heard, and has or may have a wake that it works on past the expiry.
+    pub waking: bool,
+    /// Its machine's id, whether or not it can be asked.
+    home: String,
+    /// That machine's build is known to read a cancel left in the notes.
+    reads_cancels: bool,
     /// Whether the watch is known to be that machine's.
     known: bool,
     /// It is up, but its build takes no call to end a watch.
@@ -175,13 +184,30 @@ pub struct Watch {
     machine: Option<String>,
 }
 
+/// Why a watch wasn't cancelled on its machine.
+pub struct NotCancelled {
+    pub why: String,
+    /// That machine couldn't be heard, so the cancel can still be left for it. One that is up
+    /// must be known to read it.
+    pub unheard: bool,
+}
+
 impl Watch {
-    fn on(peer: &Peer, id: &str, now: u64) -> Self {
+    fn on(peer: &Peer, id: &str, now: u64, cancelled: &BTreeSet<String>) -> Self {
         let (up, takes) = (peer.alive(now), peer.note.watches.is_some());
+        let watched = peer.note.watching.iter().find(|w| w.id == id);
+        let runs = (up && takes).then(|| peer.keeps(id));
+        // One that runs on under a build that reads no cancels isn't said to be cancelled.
+        let goes_on = runs == Some(true) && !peer.note.takes_cancels;
         Self {
             on: peer.note.name.clone(),
-            runs: (up && takes).then(|| peer.keeps(id)),
-            paused: up && peer.note.watching.iter().any(|w| w.id == id && w.paused),
+            runs,
+            paused: up && watched.is_some_and(|w| w.paused),
+            cancelled: cancelled.contains(id) && !goes_on && runs != Some(false),
+            expires_at_ms: watched.and_then(|w| w.ends_at_ms.or(w.expires_at_ms)),
+            waking: up && watched.is_none_or(|w| w.expires_at_ms.is_none()),
+            home: peer.note.machine.clone(),
+            reads_cancels: peer.note.takes_cancels,
             known: true,
             too_old: up && !takes,
             machine: (up && takes).then(|| peer.note.machine.clone()),
@@ -189,9 +215,19 @@ impl Watch {
     }
 }
 
+impl Watch {
+    /// What is known of the job of one cancelled while its machine couldn't be heard.
+    pub fn unconfirmed(&self) -> String {
+        format!(
+            "not confirmed stopped: {} hasn't said that it stopped it.",
+            self.on
+        )
+    }
+}
+
 impl Peer {
     /// Whether its note lists watch `id`.
-    fn keeps(&self, id: &str) -> bool {
+    pub(super) fn keeps(&self, id: &str) -> bool {
         self.note.watches.iter().flatten().any(|w| w == id)
     }
 }
@@ -620,6 +656,7 @@ impl Copies {
     /// still runs. A watch may have been copied before it said whose it is, so the machine that
     /// lists it is the one, or else the only other there is.
     pub fn watch(&self, machine: &str, id: &str, made_ms: Option<u64>) -> Watch {
+        let cancelled = self.cancelled_unheard();
         let (state, now) = (lock(&self.state), self.clock.now_ms());
         let up = |p: &&Peer| p.alive(now);
         let running = state.peers.values().filter(up).find(|p| p.keeps(id));
@@ -632,12 +669,21 @@ impl Copies {
                 on: machine.into(),
                 runs: None,
                 paused: false,
+                cancelled: cancelled.contains(id),
+                expires_at_ms: None,
+                waking: false,
+                home: machine.into(),
+                reads_cancels: false,
                 known: true,
                 too_old: false,
                 machine: None,
             };
         };
-        let mut watch = Watch::on(peer, id, now);
+        let mut watch = Watch::on(peer, id, now, &cancelled);
+        if machine == ANOTHER_MACHINE && !peer.keeps(id) {
+            // It is only a guess, so its silence about the watch settles nothing.
+            watch.home = machine.into();
+        }
         // A note from before the watch was made can't say that it ended.
         let told = made_ms.is_none_or(|made| peer.note.at_ms > made.saturating_add(BEAT));
         watch.runs = watch.runs.filter(|runs| *runs || told);
@@ -651,6 +697,7 @@ impl Copies {
 
     /// Every watch the other machines last listed, each with its id and what it is for.
     pub fn watches_elsewhere(&self) -> Vec<(String, String, Watch)> {
+        let cancelled = &self.cancelled_unheard();
         let (state, now) = (lock(&self.state), self.clock.now_ms());
         let heard = |p: &&Peer| now.saturating_sub(p.moved_ms) < FORGOTTEN;
         let peers = state.peers.values().filter(heard);
@@ -659,7 +706,7 @@ impl Copies {
                 p.note.watches.iter().flatten().map(move |id| {
                     let watched = p.note.watching.iter().find(|w| w.id == *id);
                     let what = watched.map_or(id, |w| &w.what);
-                    (id.clone(), what.clone(), Watch::on(p, id, now))
+                    (id.clone(), what.clone(), Watch::on(p, id, now, cancelled))
                 })
             })
             .collect()
@@ -674,6 +721,7 @@ impl Copies {
         trust: Trust,
         cancel: &CancelToken,
     ) -> Result<Value, String> {
+        let cancelled = self.cancelled_unheard();
         let mut asked: Vec<Watch> = {
             let (state, now) = (lock(&self.state), self.clock.now_ms());
             let heard = |p: &&Peer| now.saturating_sub(p.moved_ms) < FORGOTTEN;
@@ -681,7 +729,7 @@ impl Copies {
             peers
                 .map(|p| Watch {
                     known: p.keeps(id),
-                    ..Watch::on(p, id, now)
+                    ..Watch::on(p, id, now, &cancelled)
                 })
                 .collect()
         };
@@ -695,7 +743,11 @@ impl Copies {
             }
             match self.cancel_watch(watch, id, session, trust, cancel) {
                 Ok(done) => return Ok(done),
-                Err(e) => why.push(e),
+                Err(e) if e.unheard && watch.known => {
+                    let job = self.cancel_unheard(watch, id)?;
+                    return Ok(json!({"cancelled": true, "id": id, "job": job}));
+                }
+                Err(e) => why.push(e.why),
             }
         }
         if !lock(&self.state).unread.is_empty() {
@@ -710,6 +762,21 @@ impl Copies {
         Err(why.join("\n"))
     }
 
+    /// Leaves the cancel of `watch` for its machine to read once it can, and returns what is known
+    /// of its job.
+    pub fn cancel_unheard(&self, watch: &Watch, id: &str) -> Result<String, String> {
+        self.cancel_later(id, &watch.home)?;
+        let once = if watch.reads_cancels {
+            "once it hears of it"
+        } else {
+            "once it hears of it on this version of Ouro or a newer one"
+        };
+        Ok(format!(
+            "{} The cancel is saved, and that machine stops the watch and its job {once}.",
+            watch.unconfirmed()
+        ))
+    }
+
     /// Has the machine that keeps `watch` cancel it, which ends its job too, and returns its
     /// answer, whose `job` says how the job ended and where. Asking again is safe.
     pub fn cancel_watch(
@@ -719,7 +786,8 @@ impl Copies {
         session: &str,
         trust: Trust,
         cancel: &CancelToken,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, NotCancelled> {
+        let not = |why: String, unheard| Err(NotCancelled { why, unheard });
         let on = &watch.on;
         let whose = if watch.known {
             format!("This watch belongs to {on}, and that machine")
@@ -733,24 +801,30 @@ impl Copies {
         };
         let again = "To try again, cancel it again.";
         if watch.too_old {
-            return Err(format!(
-                "Not cancelled. {whose} has an Ouro too old to end it for another machine, {maybe}. \
-                 Update Ouro there."
-            ));
+            return not(
+                format!(
+                    "Not cancelled. {whose} has an Ouro too old to end it for another machine, \
+                     {maybe}. Update Ouro there."
+                ),
+                false,
+            );
         }
         let Some(to) = &watch.machine else {
-            return Err(format!(
-                "Not cancelled. {whose} can't be reached now, {maybe}. {again}"
-            ));
+            return not(
+                format!("Not cancelled. {whose} can't be reached now, {maybe}. {again}"),
+                true,
+            );
         };
         let (tool, input) = (For::CancelScheduledTask, json!({"id": id}));
         match self.ask_once(tool, (to, on), session, trust, &input, cancel) {
             End::Said(Ok(said)) => {
                 // Its next note says so too.
                 let mut state = lock(&self.state);
-                let peer = state.peers.get_mut(to);
-                if let Some(watches) = peer.and_then(|p| p.note.watches.as_mut()) {
-                    watches.retain(|w| w != id);
+                if let Some(peer) = state.peers.get_mut(to) {
+                    peer.note.watching.retain(|w| w.id != id);
+                    if let Some(watches) = &mut peer.note.watches {
+                        watches.retain(|w| w != id);
+                    }
                 }
                 let mut said: Value = serde_json::from_str(&said).unwrap_or_else(|_| json!({}));
                 // An older build doesn't say how a watch's job ended.
@@ -762,13 +836,15 @@ impl Copies {
                 }
                 Ok(said)
             }
-            End::Said(Err(e)) => Err(format!("Not cancelled. {whose} said: {}", e.why)),
-            End::Never(why) => Err(format!(
-                "Not cancelled. {whose} couldn't be told ({why}), {maybe}. {again}"
-            )),
-            End::Paused | End::Silent => Err(format!(
-                "Not known to be cancelled. {whose} hasn't answered, {maybe}. {again}"
-            )),
+            End::Said(Err(e)) => not(format!("Not cancelled. {whose} said: {}", e.why), false),
+            End::Never(why) => not(
+                format!("Not cancelled. {whose} couldn't be told ({why}), {maybe}. {again}"),
+                watch.reads_cancels,
+            ),
+            End::Paused | End::Silent => not(
+                format!("Not known to be cancelled. {whose} hasn't answered, {maybe}. {again}"),
+                watch.reads_cancels,
+            ),
         }
     }
 

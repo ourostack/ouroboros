@@ -1,0 +1,116 @@
+//! A watch cancelled while the machine that keeps it couldn't be heard. The decision is saved
+//! here at once and goes out in this copy's notes, which wait on the Git remote, so that machine
+//! stops the watch and its job whenever it reads them again.
+
+use super::{BEAT, Copies, Note, Peer, lock, monitors};
+use ouro_arc::{ArcError, ArcStore};
+use ouro_core::telemetry::{Level, TelemetryEvent};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+const KIND: &str = "watch_cancels";
+
+/// One such decision, kept until its machine's note no longer lists the watch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Cancel {
+    id: String,
+    machine: String,
+    at_ms: u64,
+}
+
+fn kept(store: &ArcStore) -> ouro_arc::Result<Vec<Cancel>> {
+    let rows = store.list(KIND)?.into_iter();
+    Ok(rows
+        .filter_map(|r| serde_json::from_value(r.body).ok())
+        .collect())
+}
+
+/// The ids of the watches cancelled here that nothing says have stopped yet.
+pub(super) fn ids(store: &ArcStore) -> ouro_arc::Result<BTreeSet<String>> {
+    Ok(kept(store)?.into_iter().map(|c| c.id).collect())
+}
+
+/// Saves that watch `id`, which `machine` keeps, is cancelled. Saving it again changes nothing.
+pub(crate) fn save(store: &ArcStore, id: &str, machine: &str, at_ms: u64) -> Result<(), String> {
+    let cancel = Cancel {
+        id: id.into(),
+        machine: machine.into(),
+        at_ms,
+    };
+    let body = serde_json::to_value(cancel).map_err(|e| e.to_string())?;
+    match store.put_record(KIND, id, &body) {
+        Ok(_) | Err(ArcError::AlreadyExists { .. }) => Ok(()),
+        Err(e) => Err(format!("Not cancelled: it couldn't be saved ({e}).")),
+    }
+}
+
+impl Copies {
+    /// Saves the cancel of watch `id` for `machine` to read, and sends the note now.
+    pub(super) fn cancel_later(&self, id: &str, machine: &str) -> Result<(), String> {
+        save(&self.store, id, machine, self.clock.now_ms())?;
+        // A copy that hears no other writes a note only now and then.
+        if self.publish(false).is_err() {
+            self.kick();
+        }
+        Ok(())
+    }
+
+    /// Every watch some copy cancelled while its machine couldn't be heard.
+    pub(super) fn cancelled_unheard(&self) -> BTreeSet<String> {
+        let mut all = ids(&self.store).unwrap_or_default();
+        let state = lock(&self.state);
+        all.extend(state.peers.values().flat_map(|p| p.note.cancels.clone()));
+        all
+    }
+
+    /// Cancels here each watch that the other copies' `notes` say was cancelled. The next scan
+    /// stops the job of one this machine keeps.
+    pub(super) fn learn_cancels(&self, notes: &[Note]) -> ouro_arc::Result<()> {
+        let others = notes.iter().filter(|n| n.machine != self.place.machine);
+        let ids: BTreeSet<&String> = others.flat_map(|n| &n.cancels).collect();
+        for id in ids {
+            let _scan = monitors::scanning();
+            let open = monitors::of(&self.store, id).is_some_and(|m| {
+                let task = self.store.get_scheduled_task(id).ok().flatten();
+                task.is_some_and(|t| {
+                    t.body.status != "cancelled"
+                        && (!m.done || monitors::kept_by(&self.store, &t.body, &m).is_some())
+                })
+            });
+            if !open {
+                continue;
+            }
+            self.store.cancel_scheduled_task(id)?;
+            self.log.emit(
+                TelemetryEvent::new(
+                    "copies",
+                    "watch_cancelled_elsewhere",
+                    Level::Info,
+                    self.clock.now_ms(),
+                )
+                .attr("task_id", id.as_str()),
+            );
+        }
+        Ok(())
+    }
+
+    /// Drops each cancel that its machine has carried out: a note it wrote since doesn't list
+    /// the watch.
+    pub(super) fn settle_cancels<'a>(
+        &self,
+        peers: impl Iterator<Item = &'a Peer> + Clone,
+    ) -> ouro_arc::Result<()> {
+        for cancel in kept(&self.store)? {
+            let over = peers.clone().any(|p| {
+                p.note.machine == cancel.machine
+                    && p.note.watches.is_some()
+                    && p.note.at_ms > cancel.at_ms.saturating_add(BEAT)
+                    && !p.keeps(&cancel.id)
+            });
+            if over && let Some(row) = self.store.get_record(KIND, &cancel.id)? {
+                self.store.delete_record(KIND, &cancel.id, row.generation)?;
+            }
+        }
+        Ok(())
+    }
+}
