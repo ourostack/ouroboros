@@ -169,8 +169,8 @@ fn private_remote(world: &Path) -> PathBuf {
 }
 
 /// Has `machine` reach the remote over git's SSH transport, with an `ssh` that runs the far end
-/// here. A file beside it named `ssh.down` makes the host unreachable, and `ssh.readonly` has it
-/// refuse writes the way GitHub does.
+/// here. A file beside it named `ssh.down` makes the host unreachable, `ssh.slow` has it take the
+/// connection and never answer, and `ssh.readonly` has it refuse writes the way GitHub does.
 fn over_ssh(world: &Path, machine: &Machine) {
     use std::os::unix::fs::PermissionsExt;
     let ssh = world.join("ssh");
@@ -181,6 +181,9 @@ for wanted; do :; done
 if [ -e "$0.down" ]; then
   echo "ssh: connect to host bundles.invalid port 22: Connection refused" >&2
   exit 255
+fi
+if [ -e "$0.slow" ]; then
+  exec sleep 60
 fi
 case "$wanted" in
   git-receive-pack*) if [ -e "$0.readonly" ]; then
@@ -498,13 +501,56 @@ fn a_signal_is_a_stop_too_and_a_moved_bundle_s_daemon_can_be_stopped() {
     assert_eq!(stopped(), true);
 
     b.start_with(&flags);
+    let copied = b.home.join("AgentBundles/copied/twin.ouro");
+    for file in ["agent.json", "psyche/SOUL.md", "state/daemon.json"] {
+        std::fs::create_dir_all(copied.join(file).parent().unwrap()).unwrap();
+        std::fs::copy(root.join(file), copied.join(file)).unwrap();
+    }
     let moved = b.home.join("AgentBundles/moved");
     std::fs::create_dir(&moved).unwrap();
     let moved = moved.join("twin.ouro");
     std::fs::rename(&root, &moved).unwrap();
+    let other = run(&b.home, &copied, &["down"]);
+    assert_eq!(other["error"]["code"], "stop_failed", "{other}");
     let down = run(&b.home, &moved, &["down"]);
     assert_eq!(down["ok"], true, "{down}");
     b.daemon.take().unwrap().wait().unwrap();
+}
+
+#[test]
+fn an_up_waits_for_a_signalled_daemon_to_end_and_starts_a_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = private_remote(dir.path());
+    let mut b = Machine::with_key(dir.path(), "leaving", "leaving", false);
+    let root = b.root();
+    over_ssh(dir.path(), &b);
+    let flags = ["--synthetic", "--sense-socket", "state/test.sock"];
+    b.start_with(&flags);
+    let up = run(&b.home, &root, &["up", "--synthetic"]);
+    assert_eq!(up["data"]["start_warning"], Value::Null, "{up}");
+    let old = read_descriptor(&root).unwrap();
+
+    let slow = dir.path().join("ssh.slow");
+    std::fs::write(&slow, "").unwrap();
+    let mut leaving = b.daemon.take().unwrap();
+    let told = Command::new("kill").arg(old.pid.to_string()).status();
+    assert!(told.unwrap().success());
+    wait_for("it says it is stopping", Duration::from_secs(10), || {
+        let health = ControlClient::from_descriptor(&old).health().ok()?;
+        (health["stopping"] == true).then_some(())
+    });
+    std::fs::remove_file(&slow).unwrap();
+    b.start_with(&flags);
+    assert!(leaving.try_wait().unwrap().is_some(), "both ran at once");
+
+    let up = run(&b.home, &root, &["up", "--synthetic"]);
+    assert_eq!(up["data"]["start_warning"], Value::Null, "{up}");
+    let format = "--format=%(contents)";
+    let there = bare(&remote, &["for-each-ref", format, "refs/ouro/starts/"], "");
+    let there: Value = serde_json::from_str(&there).unwrap();
+    assert_eq!(there["stopped"], false, "{there}");
+    assert!(there["started_ms"].as_u64().unwrap() > old.started_at_ms);
+    assert_ne!(read_descriptor(&root).unwrap().pid, old.pid);
 }
 
 fn run(home: &Path, bundle: &Path, args: &[&str]) -> Value {

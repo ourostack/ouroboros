@@ -107,8 +107,13 @@ pub(crate) fn belongs_to(root: &Path, desc: &DaemonDescriptor, health: &Value) -
     match health["bundle"].as_str() {
         Some(path) => match Path::new(path).canonicalize() {
             Ok(there) => root.canonicalize().is_ok_and(|here| here == there),
-            // The folder was moved while the daemon ran, so no other folder has a claim to it.
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
+            // The folder may have been moved while the daemon ran. A copy of it has another id.
+            Err(e) => {
+                e.kind() == io::ErrorKind::NotFound
+                    && health["bundle_id"].as_str().is_some_and(|id| {
+                        ouro_daemon::folder_id(root).is_some_and(|here| here == id)
+                    })
+            }
         },
         // Windows has no `ps` to ask, so there the descriptor's word is all there is.
         None => {
