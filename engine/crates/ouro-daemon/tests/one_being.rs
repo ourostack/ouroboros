@@ -3990,17 +3990,16 @@ fn updating_a_lesson_in_place_is_not_writing_it_again() {
             &format!("# Lessons\n\n{elsewhere}\n"),
         );
         let d = Daemon::open(&root).unwrap();
-        let path = if path.starts_with('/') {
-            root.join(&path[1..]).to_string_lossy().into_owned()
-        } else {
-            path.to_string()
+        let path = match path.strip_prefix('/') {
+            Some(inside) => root.join(inside).to_string_lossy().into_owned(),
+            None => path.to_string(),
         };
         let edit = json!({"path": path, "old": old, "new": new});
         let model = CallsFirst(Mutex::new(Vec::new()), format!("/tool edit_file {edit}"));
         let mut req = TurnRequest::new(OWNER_CHAT, "go on");
         req.trust = Trust::Family;
         d.run_turn(&req, &model).unwrap();
-        let file = std::fs::read_to_string(root.join(path.trim_start_matches('/'))).unwrap();
+        let file = std::fs::read_to_string(root.join(&path)).unwrap();
         assert!(file.contains(new), "the edit didn't land: {file}");
         let seen = model.0.into_inner().unwrap();
         let news = seen[1].messages.last().unwrap().text();
