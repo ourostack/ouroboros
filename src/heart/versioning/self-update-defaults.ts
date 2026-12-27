@@ -26,7 +26,7 @@ import { acquireSelfUpdateLock, isSelfUpdateLockHeld } from "./self-update-lock"
 import { DEFERRED_NOTICE_MS, readUpdateState, writeUpdateState } from "./update-state"
 import { chooseUpdaterNodePath, ensureUpdaterAgent, isHostUserHome, restoreUpdaterAgentIfMissing, UPDATER_PLIST_LABEL, type UpdaterAgentRestoreResult, type UpdaterAgentResult } from "./updater-launchd"
 import { readVersionIntent, versionIntentPath, writeVersionIntent } from "./version-intent"
-import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvailableBytes, ownMemoryStat, readHostSelfUpdateConfig, usableMemoryBytes } from "./host-self-update"
+import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvailableBytes, ownMemoryStat, readHostSelfUpdateConfig, updaterPassArgs, usableMemoryBytes } from "./host-self-update"
 
 const DAEMON_UP_TIMEOUT_MS = 10 * 60_000
 const DAEMON_HEALTH_WAIT_MS = 90_000
@@ -352,7 +352,16 @@ export function launchUnattendedSelfUpdate(options: { homeDir?: string } = {}): 
   if (isSelfUpdateLockHeld(cliHome)) return "busy"
   const launcher = path.join(cliHome, "bin", "ouro-launcher.js")
   if (!fs.existsSync(launcher)) return "no-launcher"
-  const command = gentleUpdaterCommand(process.execPath, [launcher, "self-update", "--unattended"], whichCommand)
+  const version = getCurrentVersion(options)
+  let recorded: string | null = null
+  try {
+    recorded = readVersionIntent(options)?.targetVersion ?? null
+  } catch {
+    // An unreadable record is the launcher's to report, as it always has.
+    recorded = "unreadable"
+  }
+  const args = updaterPassArgs({ entry: versionEntry(cliHome, version ?? ""), version, recorded, launcher }, fs.existsSync)
+  const command = gentleUpdaterCommand(process.execPath, args, whichCommand)
   const child = spawn(command.file, command.args, {
     detached: true,
     stdio: "ignore",

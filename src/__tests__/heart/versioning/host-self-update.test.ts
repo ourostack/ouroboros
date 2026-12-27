@@ -11,6 +11,7 @@ import {
   hostSelfUpdatePath,
   memAvailableBytes,
   ownMemoryStat,
+  updaterPassArgs,
   usableMemoryBytes,
   readHostSelfUpdateConfig,
   renderHostSelfUpdateConfig,
@@ -90,6 +91,17 @@ describe("host self-update config", () => {
     files["/proc/self/cgroup"] = "5:memory:/docker/x\n"
     expect(ownMemoryStat(read)).toBeNull()
     expect(ownMemoryStat(() => { throw new Error("ENOENT") })).toBeNull()
+  })
+
+  it("starts a pass without the launcher waiting beside it, unless the recorded choice needs putting right", () => {
+    const selected = { entry: "/v/2/entry.js", version: "2", recorded: "2", launcher: "/bin/launcher.js" }
+    const direct = ["--max-semi-space-size=1", "--optimize-for-size", "/v/2/entry.js", "self-update", "--unattended"]
+    const launched = ["/bin/launcher.js", "self-update", "--unattended"]
+    expect(updaterPassArgs(selected, () => true)).toEqual(direct)
+    expect(updaterPassArgs({ ...selected, recorded: null }, () => true)).toEqual(direct)
+    expect(updaterPassArgs({ ...selected, recorded: "1" }, () => true)).toEqual(launched)
+    expect(updaterPassArgs({ ...selected, version: null, recorded: null }, () => true)).toEqual(launched)
+    expect(updaterPassArgs(selected, () => false)).toEqual(launched)
   })
 
   it("runs the updater under ionice and nice when the host has them", () => {
