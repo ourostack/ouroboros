@@ -3,6 +3,7 @@ use ouro_sense_sdk::gate::{ActionGate, Admission, ReplayGuard};
 use ouro_sense_sdk::testing::{MockConnector, MockHost, frame_method};
 use ouro_sense_sdk::*;
 use serde_json::json;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -187,6 +188,107 @@ fn backpressure_fails_fast_when_credit_is_exhausted() {
     assert_eq!(first.join().unwrap(), Err(ClientError::Timeout));
     assert!(sink.events().iter().any(|e| e.name == "backpressure"));
     assert_eq!(client.counters().get("backpressure"), Some(&1));
+}
+
+/// Its `outbound` says it started, then waits to be let go.
+struct Busy {
+    started: Mutex<Sender<()>>,
+    go: Mutex<Receiver<()>>,
+    shut_down: Mutex<Option<String>>,
+}
+
+impl SenseHandler for Busy {
+    fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+        self.started.lock().unwrap().send(()).unwrap();
+        self.go.lock().unwrap().recv().unwrap();
+        Err(RpcError::new(code::RETRYABLE, "too late"))
+    }
+    fn shutdown(&self, reason: &str) {
+        *self.shut_down.lock().unwrap() = Some(reason.into());
+    }
+}
+
+/// A client whose handler is busy in `outbound` until the sender lets it go.
+fn start_busy(host: &MockHost, connector: &MockConnector) -> (SenseClient, Sender<()>, Arc<Busy>) {
+    let (started, has_started) = mpsc::channel();
+    let (go, wait_go) = mpsc::channel();
+    let handler = Arc::new(Busy {
+        started: Mutex::new(started),
+        go: Mutex::new(wait_go),
+        shut_down: Mutex::default(),
+    });
+    let mut cfg = ClientConfig::new("voice", "secret", caps());
+    cfg.reconnect.base = Duration::from_millis(10);
+    let client = SenseClient::start(
+        cfg,
+        Arc::new(connector_clone(connector)),
+        handler.clone(),
+        Arc::new(MemorySink::default()),
+    );
+    // Dropped before the client if this fails, so stopping never waits on a held handler.
+    let go = go;
+    assert!(client.wait_connected(T));
+    let send = OutboundParams {
+        meta: host.meta(),
+        idempotency_key: "o1".into(),
+        transport: "voice".into(),
+        conversation_id: "c1".into(),
+        thread_id: None,
+        in_reply_to: None,
+        kind: OutboundKind::Message,
+        stream_id: None,
+        text: "hello".into(),
+        composed_ui: None,
+        attachments: vec![],
+    };
+    assert!(host.push(method::OUTBOUND, &send, Some(1)));
+    has_started.recv_timeout(T).unwrap();
+    (client, go, handler)
+}
+
+#[test]
+fn a_dropped_connection_fails_what_waits_while_a_handler_is_busy() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), false);
+    let (client, go, _handler) = start_busy(&host, &connector);
+    std::thread::scope(|s| {
+        // The default request timeout is far longer than `T`.
+        let (tell, told) = mpsc::channel();
+        let sender = &client;
+        s.spawn(move || tell.send(sender.send_inbound(&inbound("k1"))));
+        let sent = host.recv_method(method::INBOUND, T).is_some();
+        host.drop_connection();
+        let waited = told.recv_timeout(T);
+        go.send(()).unwrap();
+        assert!(sent);
+        assert_eq!(waited, Ok(Err(ClientError::Disconnected)));
+    });
+    // It comes back once the handler is done.
+    let deadline = std::time::Instant::now() + T;
+    while !client.counters().contains_key("reconnects") {
+        assert!(std::time::Instant::now() < deadline, "never reconnected");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(client.wait_connected(T));
+}
+
+#[test]
+fn a_busy_handler_holds_up_no_answer_and_loses_nothing_said_meanwhile() {
+    let (host, connector) = MockHost::new("secret", Limits::default(), true);
+    let (client, go, handler) = start_busy(&host, &connector);
+    std::thread::scope(|s| {
+        let (tell, told) = mpsc::channel();
+        let sender = &client;
+        s.spawn(move || tell.send(sender.send_inbound(&inbound("k1")).is_ok()));
+        let answered = told.recv_timeout(T);
+        host.push(method::SHUTDOWN, &json!({"reason": "restart"}), None);
+        go.send(()).unwrap();
+        assert_eq!(answered, Ok(true));
+    });
+    let deadline = std::time::Instant::now() + T;
+    while handler.shut_down.lock().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "shutdown was lost");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]

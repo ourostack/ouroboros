@@ -309,7 +309,7 @@ impl VoiceHandler {
         let _ = self.served.set(listen);
     }
 
-    /// Asks the public address who answers there. This runs on the thread that hears the daemon,
+    /// Asks the public address who answers there. This holds up whatever else the daemon asks,
     /// so it waits [`OWN_ADDRESS_WAIT`] at most, slow name lookups included.
     fn who_answers(&self) -> Result<(), String> {
         let (tell, told) = std::sync::mpsc::channel();
