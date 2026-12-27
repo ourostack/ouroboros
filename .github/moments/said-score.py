@@ -29,11 +29,12 @@ for row in rows:
         ("all", row["arm"], kind),
         ("model", row["model"], row["arm"], kind),
         ("way", row["way"], row["arm"], kind),
+        ("words", "short answer" if row["id"].endswith("-short") else "says what it's about", row["arm"], kind),
         ("case", row["id"], kind, row["arm"]),
     ):
         count[key][0] += wrong
         count[key][1] += 1
-for level in ("error", "all", "model", "way", "case"):
+for level in ("error", "all", "words", "model", "way", "case"):
     print(f"\n### {level}\n\n| | wrong | of |\n|---|---|---|")
     for key in sorted(k for k in count if k[0] == level):
         print(f"| {', '.join(key[1:])} | {count[key][0]} | {count[key][1]} |")
