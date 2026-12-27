@@ -700,7 +700,10 @@ impl ScheduleTools {
         }
         if resolve_task_trust(&task) > ctx.trust {
             return Err(format!(
-                "Watch `{id}` runs with more trust than this turn. Ask the owner to change it."
+                "watch `{id}` runs with {} trust, more than this {}-trust turn has, so it can't be \
+                 changed from here; a turn with that trust can change it",
+                crate::format_trust(resolve_task_trust(&task)),
+                crate::format_trust(ctx.trust)
             ));
         }
         let paused = task.status == TASK_PAUSED;
