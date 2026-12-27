@@ -15,7 +15,7 @@
 //! last written, which every run that told what it had does.
 
 use crate::doctor_fleet::{INFRA, Member, Owner, REPAIRED};
-use crate::doctor_report::{HABITS, Line, PEER_DARK};
+use crate::doctor_report::{HABITS, LOGIN_REPLACED, LOGIN_WARNING, Line, PEER_DARK};
 use crate::{ControlClient, Reached};
 use ouro_daemon::senses::peers;
 use serde_json::{Value, json};
@@ -64,6 +64,10 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
         };
         let reported = m.agent == INFRA || lines.iter().any(|l| l.area == "lanes");
         !reported
+            // An older doctor's login warning isn't "now green" on replacement
+            // or missing evidence. A confirmed replacement still gets its own alert.
+            || (line == format!("custody: {LOGIN_WARNING}")
+                && lines.iter().any(|l| l.problem.as_deref() == Some(LOGIN_REPLACED)))
             || lines.iter().filter(|l| l.unread).any(|l| match &l.problem {
                 Some(p) if l.ok => line == peers::problem(&l.area, Some(p), ""),
                 _ => line.starts_with(&format!("{}:", l.area)),
