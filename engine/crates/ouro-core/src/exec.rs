@@ -975,6 +975,9 @@ pub enum ModelError {
         provider: Option<String>,
         why: String,
     },
+    /// The lane's provider has no stored credential, so it was never asked.
+    #[error("{why}")]
+    SignInMissing { provider: String, why: String },
     #[error("invalid request or response: {0}")]
     Invalid(String),
     #[error("cancelled")]
@@ -1048,6 +1051,17 @@ pub trait ModelExecutor: Send + Sync {
     /// Whether the turn this model serves has been stopped, so it has nothing to wait for.
     fn stopped(&self) -> bool {
         false
+    }
+
+    /// `other`, seen to by whatever sees to this model's calls for its turn. A turn that moves to
+    /// another model takes this one, so it can still be counted and stopped.
+    fn hand_over(&self, other: Arc<dyn ModelExecutor>) -> Arc<dyn ModelExecutor> {
+        other
+    }
+
+    /// Tells one model from another. One that only sees to another's calls gives that one's.
+    fn identity(&self) -> *const () {
+        std::ptr::from_ref(self).cast()
     }
 
     /// The provider's reported expiry for a cached token. Never sign in, open a vault or

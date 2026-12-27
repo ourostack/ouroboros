@@ -137,6 +137,27 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 
 `data.on_main` in `--version --json` reports ancestry at build time. It is `null` when Git history cannot answer. Use `ouro-v2 doctor --probe` to compare with main today.
 
+### Check whether the agent can answer
+
+`data.ready` covers mistakes in the bundle. **To learn whether the agent can answer a new message now, read `data.can_answer`:**
+
+| `can_answer` | Meaning |
+| --- | --- |
+| `true` | A model answered the last call that says anything about the next one, the lane's own or a `providerFallback` one. |
+| `false` | It can't, and `data.cannot_answer.reason` says why. |
+| `null` | Not known: nothing was asked since the daemon started or the lane or its credential changed, the last call failed for another reason such as an outage, or the daemon is starting or isn't answering. |
+
+| `cannot_answer.reason` | Meaning |
+| --- | --- |
+| `sign_in` | The provider refuses the sign-in, or none it can use is stored, and no fallback answered. It stands until a model answers or the lane or its credential changes, and `last_ms_ago` says how old the last refusal is. |
+| `credential_store` | The sign-in can't be read yet, as while the vault is locked after a restart. |
+| `bundle` | The bundle has a mistake that stops every turn. |
+| `not_running` | No daemon runs here. |
+
+The first two also give `provider`, `why`, `for_ms` and `last_ms_ago`. Reading the status asks no model. A pause doesn't change it, since a paused agent still replies.
+
+`data.detached_turns` lists the turns whose client has gone. Each has a `state`: `running`, `queued` behind the turn that has its session (`waits_for_session`), or `waiting` to start. The last two give `waiting_ms` in place of `running_ms`. `since_progress_ms` is there only once a turn has made a model step.
+
 ### Updates at a lull
 
 `ouro update` updates `ouro` and then runs `ouro-v2 update`, so both are current without waiting for a lull; `ouro update --check` changes nothing.

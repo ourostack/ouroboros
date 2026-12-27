@@ -25,6 +25,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+mod can_answer;
+use can_answer::CanAnswer;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FallbackTarget {
     pub provider: String,
@@ -236,6 +239,7 @@ pub(crate) struct LiveLanes {
     pub(crate) agent: AgentConfig,
     outward: Option<Arc<dyn ModelExecutor>>,
     inner: Option<Arc<dyn ModelExecutor>>,
+    can_answer: Arc<CanAnswer>,
 }
 
 impl LiveLanes {
@@ -244,6 +248,64 @@ impl LiveLanes {
             agent,
             outward: None,
             inner: None,
+            can_answer: Arc::default(),
+        }
+    }
+
+    /// The lanes as they are now.
+    pub(crate) fn current(lanes: &Mutex<Arc<Self>>) -> Arc<Self> {
+        Arc::clone(&lanes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// What is known of whether a new outward reply gets an answer.
+    pub(crate) fn can_answer(&self) -> &CanAnswer {
+        &self.can_answer
+    }
+
+    /// Where a call on `lane` notes how it went. `None` when that says nothing about a new outward
+    /// reply, because the inner lane asks others than the outward one does.
+    pub(crate) fn notes_of(&self, lane: LaneName) -> Option<&CanAnswer> {
+        let (outward, inner) = (
+            self.agent.lane(LaneName::Outward),
+            self.agent.lane(LaneName::Inner),
+        );
+        let same_chain = (&outward.provider, &outward.model) == (&inner.provider, &inner.model)
+            && parse_lane_fallbacks(&self.agent, LaneName::Outward)
+                == parse_lane_fallbacks(&self.agent, LaneName::Inner);
+        let speaks = lane == LaneName::Outward || !inner.is_complete() || same_chain;
+        speaks.then_some(&*self.can_answer)
+    }
+
+    /// Notes whether `lane`'s credential can be read yet. Each lane reads its own, so only the
+    /// outward one's counts.
+    pub(crate) fn looked(&self, lane: LaneName, unread: Option<&NotYet>, now_ms: u64) {
+        if lane == LaneName::Outward {
+            self.can_answer.looked(unread, now_ms);
+        }
+    }
+
+    /// These lanes with the outward one on `executor`.
+    #[cfg(test)]
+    pub(crate) fn on_outward(&self, executor: Arc<dyn ModelExecutor>) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            outward: Some(executor),
+            inner: self.inner.clone(),
+            can_answer: Arc::default(),
+        }
+    }
+
+    /// What was known, for as long as the outward lane stays on `now`.
+    fn known_on(&self, now: &Option<Arc<dyn ModelExecutor>>) -> Arc<CanAnswer> {
+        let same = match (&self.outward, now) {
+            (None, None) => true,
+            (Some(was), Some(now)) => Arc::ptr_eq(was, now),
+            _ => false,
+        };
+        if same {
+            Arc::clone(&self.can_answer)
+        } else {
+            Arc::default()
         }
     }
 
@@ -279,10 +341,17 @@ impl LiveLanes {
                 None
             }
         };
+        let outward = next(LaneName::Outward, &self.outward);
+        let can_answer = if self.agent.outward == configured.outward {
+            self.known_on(&outward)
+        } else {
+            Arc::default()
+        };
         Self {
             agent: configured.clone(),
-            outward: next(LaneName::Outward, &self.outward),
+            outward,
             inner: next(LaneName::Inner, &self.inner),
+            can_answer,
         }
     }
 
@@ -311,9 +380,11 @@ impl LiveLanes {
             let new = self.uses(lane, provider).then(|| build(lane)).flatten();
             new.or_else(|| kept.clone())
         };
+        let outward = next(LaneName::Outward, &self.outward);
         Self {
             agent: self.agent.clone(),
-            outward: next(LaneName::Outward, &self.outward),
+            can_answer: self.known_on(&outward),
+            outward,
             inner: next(LaneName::Inner, &self.inner),
         }
     }
@@ -466,7 +537,14 @@ impl ModelExecutor for DeferredLaneExecutor {
             if !matches!(error, DaemonError::CredentialUnreadable { .. }) {
                 self.unavailable(&error);
             }
-            ModelError::Invalid(format!("lane `{}` cannot run: {error}", self.lane.as_str()))
+            let why = format!("lane `{}` cannot run: {error}", self.lane.as_str());
+            match error {
+                DaemonError::CredentialRequired { provider }
+                | DaemonError::InvalidCredential { provider, .. } => {
+                    ModelError::SignInMissing { provider, why }
+                }
+                _ => ModelError::Invalid(why),
+            }
         })?;
         executor.complete(request, cancel)
     }

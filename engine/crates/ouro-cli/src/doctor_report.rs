@@ -1076,17 +1076,35 @@ fn detached_line(turn: &Value) -> Line {
     let tool = turn["last_tool"]
         .as_str()
         .map_or_else(String::new, |t| format!(", last calling `{t}`"));
-    let waits = ms("model_steps") == 0;
-    let runs = if waits {
+    // An older daemon tells no `state`.
+    let waits = match turn["state"].as_str() {
+        Some(state) => state != "running",
+        None => ms("model_steps") == 0,
+    };
+    let waited = if turn["waiting_ms"].is_null() {
+        "running_ms"
+    } else {
+        "waiting_ms"
+    };
+    let runs = if turn["state"] == "queued" {
         format!(
-            "a turn has waited {} for `{session}`, with nobody waiting for its reply",
-            age("running_ms")
+            "a turn has been queued {} behind the one running in `{}`, with nobody waiting for its reply",
+            age(waited),
+            text(&turn["waits_for_session"])
+        )
+    } else if waits {
+        format!(
+            "a turn for `{session}` has waited {} to start, with nobody waiting for its reply",
+            age(waited)
         )
     } else {
+        let progress = match turn["since_progress_ms"].as_u64() {
+            Some(ms) => format!("last progress {} ago", imessage_health::age_text(ms)),
+            None => "no model step yet".into(),
+        };
         format!(
-            "`{session}` has run {} with nobody waiting for its reply; last progress {} ago{tool}",
-            age("running_ms"),
-            age("since_progress_ms")
+            "`{session}` has run {} with nobody waiting for its reply; {progress}{tool}",
+            age("running_ms")
         )
     };
     let stuck = !waits && ms("stopping_ms") >= SLOW_STOP_MS;
@@ -4002,7 +4020,8 @@ for line in sys.stdin:
     #[test]
     fn a_turn_nobody_waits_on_is_listed_and_red_only_when_it_will_not_stop() {
         let mut d = json!({"detached_turns": [{
-            "agent": "slugger", "session": "cli", "transport": "cli", "running_ms": 2_520_000,
+            "agent": "slugger", "session": "cli", "transport": "cli", "state": "running",
+            "running_ms": 2_520_000,
             "since_progress_ms": 10_000, "model_steps": 12, "last_tool": "shell",
             "stopping_ms": null,
         }]});
@@ -4018,13 +4037,44 @@ for line in sys.stdin:
             stuck.starts_with("turns  red    `cli` has run 42 min with nobody waiting for its reply; last progress 10 s ago; it was told to stop 4 min ago and has not. Fix (agent-runnable): run `ouro-v2 restart --agent slugger`"),
             "{stuck}"
         );
-        d["detached_turns"][0]["model_steps"] = json!(0);
-        let waiting = line(&d);
-        assert!(waiting.ok, "it ends when its place comes");
+        let mut waits = json!({
+            "agent": "slugger", "session": "cli", "transport": "cli", "state": "queued",
+            "waiting_ms": 2_520_000, "waits_for_session": "cli", "model_steps": 0,
+            "last_tool": null, "stopping_ms": 240_000,
+        });
+        let queued = line(&json!({"detached_turns": [waits]}));
+        assert!(queued.ok, "it ends when its place comes");
+        assert!(
+            queued
+                .says
+                .starts_with("a turn has been queued 42 min behind the one running in `cli`"),
+            "{}",
+            queued.says
+        );
+        waits["state"] = json!("waiting");
+        let waiting = line(&json!({"detached_turns": [waits]}));
+        assert!(waiting.ok);
         assert!(
             waiting
                 .says
-                .starts_with("a turn has waited 42 min for `cli`")
+                .starts_with("a turn for `cli` has waited 42 min to start"),
+            "{}",
+            waiting.says
+        );
+        let older = json!({
+            "agent": "slugger", "session": "cli", "running_ms": 2_520_000,
+            "since_progress_ms": 2_520_000, "model_steps": 0,
+        });
+        let older = line(&json!({"detached_turns": [older]})).says;
+        assert!(older.contains("has waited 42 min to start"), "{older}");
+        let begun = json!({
+            "agent": "slugger", "session": "cli", "transport": "cli", "state": "running",
+            "running_ms": 5_000, "model_steps": 0, "last_tool": null, "stopping_ms": null,
+        });
+        let begun = line(&json!({"detached_turns": [begun]})).says;
+        assert!(
+            begun.contains("its reply; no model step yet. Stop"),
+            "{begun}"
         );
     }
 
