@@ -116,6 +116,13 @@ describe("claimPending", () => {
       releaseHeldPendingClaimsOnExit(0)
       expect(readStored(dir)).toMatchObject({ failedTries })
     }
+    // The stop already put this one back: a tool starting now marks nothing.
+    const late = pendingDir()
+    queuePendingMessage(late, message("late", 1))
+    const claim = claimPending(late)
+    releaseHeldPendingClaimsOnExit(0)
+    claim.acting()
+    expect(readStored(late)).not.toHaveProperty("acted")
     expect(claimPending(dir).messages).toEqual([expect.objectContaining({ from: "ouro", content: expect.stringContaining("restart the service") })])
   })
 
