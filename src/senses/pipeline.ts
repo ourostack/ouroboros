@@ -1617,6 +1617,10 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     ...(result.errorClassification ? { errorCode: result.errorClassification } : {}),
   }))
 
+  // Stopped for its own stray error: end as if the process had died. Saving the turn would put the message that caused it
+  // into the agent's history, and every later turn would read it again.
+  if (result.outcome === "aborted" && input.signal?.reason instanceof JobCrashedError) throw input.signal.reason
+
   // The turn reached its end: once postTurn has run, its pending messages are handled. A turn that errored, was
   // aborted or was superseded (a provider outage, a shutdown, a newer message) never got to them unless it acted.
   const turnFinished = result.outcome !== "errored" && result.outcome !== "aborted" && result.outcome !== "superseded"
@@ -1818,10 +1822,9 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     throw error
   } finally {
     // Pending messages a turn did not handle go back for the next turn. Only a throw counts against them: a provider
-    // error fails the whole turn, whatever the batch holds, and must not use up every message in it. A turn stopped for
-    // its own stray error counts too, or the message that causes one would be read again for ever.
+    // error fails the whole turn, whatever the batch holds, and must not use up every message in it.
     // After the first tool start the claim holds nothing, so this is a no-op.
-    pendingClaim?.release({ failed: turnThrew || input.signal?.reason instanceof JobCrashedError })
+    pendingClaim?.release({ failed: turnThrew })
     if (!(handedOffHeldNotices && !turnThrew)) heldNoticeClaim?.release()
     // Step 6b: Post-turn sync (opt-in). The commit is synchronous, so the
     // turn's edits are recorded before the reply goes out; the push runs on
