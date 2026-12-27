@@ -111,6 +111,8 @@ jobs:
         env:
           OURO_V2_VERSION: v2-dryrun
         run: |
+          export OURO_V2_CHANGES="$RUNNER_TEMP/changes.json"
+          python3 tools/release_changes.py "$OURO_V2_VERSION" "$OURO_V2_CHANGES"
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BUILD_ARGS=()
           for b in "${BINS[@]}"; do
@@ -367,9 +369,11 @@ jobs:
         run: |
           read -ra BINS < crates/ouro-core/release-binaries.txt
           BIN="target/$TARGET/release/ouro-v2${{ matrix.ext }}"
+          if [ "$PUBLISH" = true ]; then
+            grep -aqF "\"version\": \"$VERSION\"" "$BIN" || { echo "::error::$BIN carries no change notes"; exit 1; }
+          fi
           # Only the Intel Mac binary built on Apple Silicon is non-native.
           if [[ "$PUBLISH" == true && "$TARGET:$RUNNER_ARCH" != x86_64-apple-darwin:ARM64 ]]; then
-            grep -aqF "\"version\": \"$VERSION\"" "$BIN" || { echo "::error::$BIN carries no change notes"; exit 1; }
             "./$BIN" --version --json | jq -e \
               --arg tag "$VERSION" --arg commit "$(git rev-parse HEAD)" \
               --arg main "$(git rev-parse --verify refs/remotes/origin/main)" \

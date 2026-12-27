@@ -6,7 +6,7 @@
 The output is {"versions": [{"version": "v2-2.0.4", "changes": ["..."]}, ...]}, newest first:
 `version` is HEAD, and every v2-X.Y.Z tag HEAD contains has its own entry. The lines are the
 change notes (changes/*.md) added since the release before, without the notes of pull requests
-that left the engine alone. It reads names from history and text from the checkout, so a
+that left the engine's own code alone. It reads names from history and text from the checkout, so a
 checkout without file history (`filter: blob:none`) is enough.
 """
 
@@ -16,12 +16,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+# What an agent runs. Tests, tools and docs change nothing for it.
+ENGINE = re.compile(r"engine/(crates|senses)/(?!.*\btests?(/|\.rs$))")
 RELEASE = re.compile(r"v2-(\d+)\.(\d+)\.(\d+)")
 
 
 def git(root, *args):
     return subprocess.run(
-        ["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8", check=True
+        ["git", "-C", str(root), "-c", "core.quotePath=false", *args], capture_output=True, text=True, encoding="utf-8", check=True
     ).stdout
 
 
@@ -52,7 +54,7 @@ def landed(root, since, until):
         notes, engine = pulls.setdefault(second, ([], []))
         for file in filter(None, files):
             status, path = file.split("\t", 1)
-            if path.startswith("engine/"):
+            if ENGINE.match(path):
                 engine.append(path)
             elif status == "A" and re.fullmatch(r"changes/[^/]+\.md", path) and path != "changes/README.md":
                 notes.append(path)
@@ -67,7 +69,7 @@ def changes(root, version):
     for (_, since), (name, until) in zip(ends, ends[1:]):
         paths = (Path(root, note) for note in landed(root, since, until))
         # A note removed since then has no say any more.
-        text = [line for path in paths if path.is_file() for line in lines(path.read_text(encoding="utf-8"))]
+        text = [line for path in paths if path.is_file() for line in lines(path.read_text(encoding="utf-8", errors="replace"))]
         versions.append({"version": name, "changes": text})
     return {"versions": versions[::-1]}
 
