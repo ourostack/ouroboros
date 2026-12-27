@@ -751,6 +751,7 @@ impl BackgroundScheduler {
     /// the due scheduled tasks and habits.
     pub fn tick(&self) -> TickReport {
         let mut report = self.tick_tasks(None);
+        self.tick_pauses(&mut report);
         self.tick_habits(&mut report);
         report
     }
@@ -1074,17 +1075,9 @@ impl BackgroundScheduler {
     ) -> bool {
         if claimed.task.id.starts_with(habit_pause::PREFIX) {
             self.daemon.refresh_bundle();
-            match habit_pause::stale(arc, &claimed.task.id) {
+            match habit_pause::retire_if_stale(arc, &claimed) {
                 Ok(false) => {}
-                Ok(true) => {
-                    let done = arc.complete_scheduled_task(
-                        &claimed.task.id,
-                        &claimed.claim_token,
-                        "rested",
-                    );
-                    report.errors.extend(done.err().map(|e| e.to_string()));
-                    return false;
-                }
+                Ok(true) => return false,
                 Err(e) => {
                     report.errors.push(e.to_string());
                     let released = arc.release_scheduled_task_claim(&claimed);
@@ -1488,7 +1481,7 @@ impl BackgroundScheduler {
             }
         };
 
-        for rec in &habit_records {
+        for rec in habit_records {
             if runs >= max_runs {
                 break;
             }
@@ -1496,7 +1489,7 @@ impl BackgroundScheduler {
                 report.skipped_paused = true;
                 return None;
             }
-            let due = arc.habit_due(rec, now_ms);
+            let due = arc.habit_due(&rec, now_ms);
             if due.invalid_cadence {
                 self.emit(
                     TelemetryEvent::new("scheduler", "habit_schedule_invalid", Level::Warn, now_ms)
@@ -1542,7 +1535,7 @@ impl BackgroundScheduler {
             // A run earlier in this tick can take minutes, and the habit may have been paused,
             // edited or removed on disk meanwhile: run it only as it still stands, and leave a
             // changed one for the next tick to judge afresh.
-            if runs > 0 && !self.habit_unchanged_since_listed(arc, rec) {
+            if runs > 0 && !self.habit_unchanged_since_listed(arc, &rec) {
                 self.emit(
                     TelemetryEvent::new(
                         "scheduler",
@@ -1563,7 +1556,7 @@ impl BackgroundScheduler {
                     continue;
                 }
                 // Asking may have brought word that another copy just ran it.
-                let due = arc.habit_due(rec, now_ms).next_ms;
+                let due = arc.habit_due(&rec, now_ms).next_ms;
                 if due.is_none_or(|at| at > now_ms) {
                     copies.habit_ended(&rec.id);
                     continue;
@@ -1605,7 +1598,7 @@ impl BackgroundScheduler {
                     && completed
                     && trust == Trust::Family
                     && runs < max_runs
-                    && self.habit_unchanged_since_listed(arc, rec)
+                    && self.habit_unchanged_since_listed(arc, &rec)
                     && !self.daemon.is_paused()
                     && scheduler_lane(&self.daemon) == LaneName::Inner
                 {
@@ -1628,22 +1621,26 @@ impl BackgroundScheduler {
                 }
             }
         }
-        if !self.daemon.is_paused() {
-            self.check_pauses(arc, &habit_records, report);
-        }
         waiting
     }
 
-    fn check_pauses(&self, arc: &ArcStore, habits: &[Record], report: &mut TickReport) {
+    fn tick_pauses(&self, report: &mut TickReport) -> bool {
+        self.daemon.refresh_bundle();
         let now = self.daemon.clock().now_ms();
+        let Some(arc) = self.ready(now, report) else {
+            return false;
+        };
         let last = self.checked_pauses_ms.load(Ordering::Relaxed);
         let github = last == 0 || now.saturating_sub(last) >= PAUSE_GITHUB_INTERVAL_MS;
         let mut errors = Vec::new();
         let lookup: &(dyn Fn(&str) -> notes::Ended + Sync) = &notes::on_github;
-        match habit_pause::check(arc, habits, now, github.then_some(lookup), &mut errors) {
-            Ok(true) => self.daemon.mark_snapshots_dirty(),
-            Ok(false) => {}
-            Err(e) => errors.push(e.to_string()),
+        let made = habit_pause::check(&arc, now, github.then_some(lookup), &mut errors)
+            .unwrap_or_else(|e| {
+                errors.push(e.to_string());
+                false
+            });
+        if made {
+            self.daemon.mark_snapshots_dirty();
         }
         if github {
             self.checked_pauses_ms.store(now.max(1), Ordering::Relaxed);
@@ -1656,6 +1653,7 @@ impl BackgroundScheduler {
             );
             report.errors.push(error);
         }
+        made
     }
 
     /// Runs one habit turn in `habit:<habit_id>` and records its receipt. `None` when the
@@ -1758,6 +1756,11 @@ impl BackgroundScheduler {
                     !*stopped
                 };
                 let (kicked, never) = (AtomicBool::new(run_on_start), AtomicBool::new(false));
+                let wake_tasks = || {
+                    let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    kicked.store(true, Ordering::SeqCst);
+                    cvar.notify_all();
+                };
                 let this = &self;
                 std::thread::scope(|threads| {
                     // Job monitors are read every second on a thread of their own, so a slow pass
@@ -1769,9 +1772,16 @@ impl BackgroundScheduler {
                                 .fired
                                 .is_empty()
                             {
-                                let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                                kicked.store(true, Ordering::SeqCst);
-                                cvar.notify_all();
+                                wake_tasks();
+                            }
+                        }
+                    });
+                    // Neither a long habit nor a slow GitHub check should hold up other wakes.
+                    threads.spawn(|| {
+                        let start = AtomicBool::new(run_on_start);
+                        while wait(interval, &start) {
+                            if self.tick_pauses(&mut TickReport::default()) {
+                                wake_tasks();
                             }
                         }
                     });
