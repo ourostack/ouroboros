@@ -444,17 +444,21 @@ impl Daemon {
         if req.transport.as_deref() == Some("habit") {
             return Some(HabitOrigin::SelfMade);
         }
-        let by = [req.friend_id.as_deref(), req.sender_name.as_deref()]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .find(|s| !s.is_empty())?;
+        let known = |s: &Option<String>| {
+            let s = s.as_deref()?.trim();
+            (!s.is_empty()).then(|| s.to_owned())
+        };
+        // As the turn's `sender:` line has it: an id alone is often only letters and digits.
+        let by = match (known(&req.sender_name), known(&req.friend_id)) {
+            (Some(name), Some(id)) => format!("{name} (friend_id: {id})"),
+            (name, id) => id.or(name)?,
+        };
         let chat = match &req.reply_to {
             Some(to) => format!("{}:{}", to.sense, to.conversation_id),
             None => req.session.clone(),
         };
         Some(HabitOrigin::Requested {
-            by: self.redactor.redact(by),
+            by: self.redactor.redact(&by),
             chat: self.redactor.redact(&chat),
             at_ms: at_ms.unwrap_or_else(|| self.asked_at(req)),
         })

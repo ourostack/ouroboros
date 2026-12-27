@@ -2150,6 +2150,7 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
     ask.transport = Some("teams".into());
     ask.trust = Trust::Family;
     ask.friend_id = Some("fixture-requester".into());
+    ask.sender_name = Some("Robin".into());
     ask.claimed_name = Some("not-the-requester".into());
     ask.beside = Some(true);
     ask.inbound_key = Some(format!("side:{}", event.idempotency_key));
@@ -2207,7 +2208,7 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
     for request in requests {
         let opening = request.messages.last().unwrap();
         let evidence = turn_context_of(opening).unwrap();
-        assert!(evidence.contains(r#"answering "fixture-requester" in chat "teams:fixture-harbour" at 2026-12-10T08:03:00Z"#), "{evidence}");
+        assert!(evidence.contains(r#"answering "Robin (friend_id: fixture-requester)" in chat "teams:fixture-harbour" at 2026-12-10T08:03:00Z"#), "{evidence}");
         assert!(!evidence.contains("reply_to:") && !evidence.contains("fixture-editor"));
         assert!(
             opening.text().contains("Check the morning tide.")
@@ -2246,7 +2247,9 @@ fn a_habit_carries_the_original_request_to_another_copy_but_not_to_guests() {
     let seen = format!("{:?}", guest.messages);
     assert!(seen.contains("trust: Acquaintance"));
     assert!(
-        !seen.contains("fixture-requester") && !seen.contains("fixture-harbour"),
+        !seen.contains("Robin")
+            && !seen.contains("fixture-requester")
+            && !seen.contains("fixture-harbour"),
         "{seen}"
     );
 }
