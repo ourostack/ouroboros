@@ -5,7 +5,8 @@
   engine/tools/mark-release v2-2.0.7 --clear
 
 First try the same case on the release before. Going back only helps if it works there; if it
-fails there too, ship a fix instead. The mark is the first line of the release's notes on GitHub,
+fails there too, ship a fix instead. When a newer release is out, machines go to the newest one, so
+try the case there too: if it works, add --fixed-in with its tag. The mark is the first line of the release's notes on GitHub,
 and engine/crates/ouro-cli/src/bad_release.rs reads it.
 """
 
@@ -37,8 +38,8 @@ def gh(*args):
     return done.stdout
 
 
-def unmarked_between(low, high, repo):
-    """The published releases between two tags that machines would go back to."""
+def unmarked(repo):
+    """The published releases without a mark, oldest first: those machines may install."""
     done = subprocess.run(
         ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100"],
         capture_output=True,
@@ -52,7 +53,6 @@ def unmarked_between(low, high, repo):
         for one in page
         if not one["draft"]
         and re.fullmatch(r"v2-\d+\.\d+\.\d+", one["tag_name"])
-        and order(low) < order(one["tag_name"]) < order(high)
         and not (one["body"] or "").lstrip().startswith(STARTS)
     ]
     return sorted(found, key=order)
@@ -68,6 +68,7 @@ def main():
     )
     parser.add_argument("tag", type=version, help="the bad release")
     parser.add_argument("--works-on", type=version, metavar="TAG", help="the earlier release where the same case works")
+    parser.add_argument("--fixed-in", type=version, metavar="TAG", help="the newest release, when it is newer than the bad one and the case works there")
     parser.add_argument("--case", help="what goes wrong, in one public line")
     parser.add_argument("--clear", action="store_true", help="take the mark off")
     parser.add_argument("--repo", default="ourostack/ouroboros")
@@ -91,7 +92,18 @@ def main():
         if order(args.works_on) >= order(args.tag):
             parser.error(f"--works-on must be earlier than {args.tag}, not {args.works_on}")
         gh("view", args.works_on, "--repo", args.repo, "--json", "tagName")
-        between = unmarked_between(args.works_on, args.tag, args.repo)
+        good = unmarked(args.repo)
+        if args.works_on not in good:
+            sys.exit(f"nothing was changed: {args.works_on} is marked bad or isn't published, so no machine would go back to it")
+        newer = [tag for tag in good if order(tag) > order(args.tag)]
+        if args.fixed_in != (newer[-1] if newer else None):
+            sys.exit(
+                f"nothing was changed: machines on {args.tag} would go to the newest release without a mark, {newer[-1]}. "
+                f"Try the case there: if it works, add --fixed-in {newer[-1]}; if it fails, mark {newer[-1]} first"
+                if newer
+                else f"nothing was changed: no release after {args.tag} is without a mark, so leave out --fixed-in"
+            )
+        between = [tag for tag in good if order(args.works_on) < order(tag) < order(args.tag)]
         if between:
             sys.exit(
                 f"nothing was changed: machines go back to the newest release without a mark, which is {between[-1]}, "

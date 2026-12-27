@@ -125,13 +125,13 @@ Try the case that fails on the release before it too. If it works there, mark th
 engine/tools/mark-release v2-2.0.7 --works-on v2-2.0.6 --case "a message sent during a restart is lost"
 ```
 
-If it fails there too, going back doesn't help, so ship a fix instead. Machines go back to the newest release without a mark, so the tool refuses while an unmarked one lies between the two you name. The mark is the first line of that release's notes on GitHub, so anyone reading the release sees it; `mark-release <tag> --clear` takes it off.
+If it fails there too, going back doesn't help, so ship a fix instead. Machines go back to the newest release without a mark, so the tool refuses while an unmarked one lies between the two you name. When a newer release is already out they go there instead, so try the case on the newest one too and name it with `--fixed-in`. The mark is the first line of that release's notes on GitHub, so anyone reading the release sees it; `mark-release <tag> --clear` takes it off.
 
 - **Machines not on it yet** skip it. `ouro-v2 update` and the hourly job take the newest release without a mark, and `ouro-v2 update` says what it skipped and why.
 - **Macs already on it** go back at their next hourly check, to the newest release without a mark, which is a newer one when the fix is already out. They don't wait for a lull, and turns that were running go on from their last saved step. Doctor's `update` line turns red, so the agent hears what happened, and turns green when a newer release installs or the mark comes off.
 - **Linux and Windows** have no hourly job. `ouro-v2 update` goes back there too, when someone runs it.
 
-`ouro-v2 update --version <tag>` installs a marked release anyway, and automatic updates then leave it for 7 days. Any other wait, such as the 7 days after `rollback`, doesn't keep a Mac on a marked release: it moves to a good one before it and goes on waiting. A mark that can't be read changes nothing on any machine; the update fails and says what the line should look like. Builds from before marks existed don't know them.
+`ouro-v2 update --version <tag>` installs a marked release anyway, and automatic updates then leave it for 7 days. Any other wait, such as the 7 days after `rollback`, doesn't keep a Mac on a marked release: it moves to a good one before it and goes on waiting, or to a newer one when none before it works here. Each release gets one try on a Mac: one that failed there isn't tried again. A mark that can't be read changes nothing on any machine; the update fails and says what the line should look like. Builds from before marks existed don't know them.
 
 ### Going back to an earlier build
 

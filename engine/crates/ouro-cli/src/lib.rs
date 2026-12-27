@@ -4310,6 +4310,7 @@ fn execute(
             requested_version,
             check_only: has(p, "check"),
             older: false,
+            failed: Vec::new(),
             install_dir: flag(p, "install-dir").map(PathBuf::from),
             target,
         };
@@ -4448,7 +4449,7 @@ fn execute(
                     text,
                 }
             }
-            Err(problem) => {
+            Err(problem) | Ok(updater::UpdateResult::NoneGood { why: problem, .. }) => {
                 let code = if problem.contains("SHA-256") {
                     "checksum_mismatch"
                 } else {
@@ -4459,6 +4460,9 @@ fn execute(
                     format!(
                         "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
                     )
+                } else if problem.contains("release is marked bad") {
+                    "wait for the next release, or name one to install it anyway with `--version <tag>`"
+                        .into()
                 } else if problem.contains("unverified") {
                     format!("run `{check} --check --json` and review the explicit install command")
                 } else {
@@ -4670,6 +4674,13 @@ fn execute_for_bundle(
                         }
                     );
                     let mut lines = vec![headline.clone()];
+                    let update = Some(auto_update::read_state())
+                        .filter(|_| cfg!(target_os = "macos") && daemon.bundle().agent.auto_update)
+                        .and_then(|state| auto_update::no_answer(&state));
+                    if let Some(says) = update {
+                        lines.push(format!("  update: {says}"));
+                        data["update_check_failed"] = json!(says);
+                    }
                     if daemon_running {
                         let build = doctor_build::report(Some(&data), None);
                         lines.push(format!(

@@ -44,7 +44,10 @@ pub(crate) fn read(tag: &str, notes: &Value) -> Result<Option<BadRelease>, Strin
         .and_then(|rest| rest.trim().strip_prefix("Works on "))
         .and_then(|rest| rest.split_once(". Case: "))
         .map(|(works_on, case)| (works_on.trim(), case.trim()))
-        .filter(|(works_on, case)| updater::is_newer(works_on, tag) && !case.is_empty());
+        .filter(|(works_on, case)| {
+            let order = updater::compare_versions(works_on, tag);
+            order == Some(std::cmp::Ordering::Less) && !case.is_empty()
+        });
     let (works_on, case) = parts.ok_or_else(|| {
         format!(
             "the bad-release mark on {tag} can't be read, so nothing was changed: its notes should start with `{STARTS} Works on <earlier tag>. Case: <what goes wrong>`"
@@ -132,11 +135,13 @@ mod tests {
         std::fs::write(&gh, script).unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(&notes, "## What's Changed\n* A fix\n").unwrap();
-        let list = |six: &str| {
+        let list = |six: &str, newer: &[&str]| {
             let one =
                 |tag: &str, body: &str| json!({"tag_name": tag, "draft": false, "body": body});
-            let all = json!([[one(TAG, ""), one("v2-2.0.6", six), one("v2-2.0.5", "")]]);
-            std::fs::write(dir.path().join("releases"), all.to_string()).unwrap();
+            let mut all = vec![one(TAG, ""), one("v2-2.0.6", six), one("v2-2.0.5", "")];
+            all.extend(newer.iter().map(|tag| one(tag, "")));
+            let all = json!([all]).to_string();
+            std::fs::write(dir.path().join("releases"), all).unwrap();
         };
         let path = std::env::var("PATH").unwrap();
         let mark = |args: &[&str]| {
@@ -153,12 +158,35 @@ mod tests {
         };
         let case = "a message sent\nduring a restart is lost";
         // Machines would go to the one between, where nobody tried the case.
-        list("");
+        list("", &[]);
         let (ok, bad, _) = mark(&["--works-on", "v2-2.0.5", "--case", case]);
         assert!(!ok && bad == Ok(None));
-        list("> **Bad release.** Works on v2-2.0.5. Case: x");
+        // One that is marked itself is no release to go back to.
+        list("> **Bad release.** Works on v2-2.0.5. Case: x", &[]);
+        let (ok, bad, _) = mark(&["--works-on", "v2-2.0.6", "--case", case]);
+        assert!(!ok && bad == Ok(None));
+        // Machines would go to a newer one, where the case must be tried too.
+        list("", &["v2-2.0.8", "v2-2.0.10"]);
+        for fixed in [&[][..], &["--fixed-in", "v2-2.0.8"]] {
+            let args = [&["--works-on", "v2-2.0.6", "--case", case][..], fixed].concat();
+            let (ok, bad, _) = mark(&args);
+            assert!(!ok && bad == Ok(None), "{fixed:?}");
+        }
+        let fixed = [
+            "--works-on",
+            "v2-2.0.6",
+            "--case",
+            case,
+            "--fixed-in",
+            "v2-2.0.10",
+        ];
+        assert!(mark(&fixed).0);
         // Marking it again replaces the mark.
-        for works_on in ["v2-2.0.5", "v2-2.0.6"] {
+        for (works_on, six) in [
+            ("v2-2.0.5", "> **Bad release.** Works on v2-2.0.5. Case: x"),
+            ("v2-2.0.6", ""),
+        ] {
+            list(six, &[]);
             let (ok, bad, kept) = mark(&["--works-on", works_on, "--case", case]);
             assert!(ok, "{kept}");
             let bad = bad.unwrap().unwrap();
