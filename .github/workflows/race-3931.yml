@@ -30,9 +30,9 @@ jobs:
       - run: git diff --stat
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo test --locked -p sense-ahp -p ouro-daemon --no-run
-      - run: cargo test --locked -p sense-ahp --test main race -- --ignored --nocapture
+      - run: cargo test --locked -p sense-ahp --test sense-ahp race -- --ignored --nocapture
         if: always()
-      - run: cargo test --locked -p ouro-daemon --test main race::race -- --ignored --nocapture
+      - run: cargo test --locked -p ouro-daemon --test ouro-daemon race::race -- --ignored --nocapture
         if: always()
       - run: cargo test --locked -p ouro-daemon --lib race_detached -- --ignored --nocapture
         if: always()
