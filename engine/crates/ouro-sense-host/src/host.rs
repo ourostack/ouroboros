@@ -331,11 +331,19 @@ struct Conversations {
     waiting: HashMap<String, Conv>,
     order: VecDeque<String>,
     beside: usize,
+    full_since_ms: Option<u64>,
+    refused: u64,
 }
 
 impl Conversations {
     fn full(&self, limit: usize) -> bool {
         self.running.len() + self.beside >= limit
+    }
+
+    fn occupied(&mut self, limit: usize, now: u64) {
+        if self.full(limit) {
+            self.full_since_ms.get_or_insert(now);
+        }
     }
 
     fn wait(&mut self, ck: String, conv: Conv) {
@@ -344,8 +352,12 @@ impl Conversations {
     }
 
     fn next(&mut self, now: u64) -> Option<(String, Job)> {
-        let ck = self.order.pop_front()?;
-        let mut conv = self.waiting.remove(&ck).expect("conversation in line");
+        let Some(ck) = self.order.pop_front() else {
+            self.full_since_ms = None;
+            self.refused = 0;
+            return None;
+        };
+        let mut conv = self.waiting.remove(&ck)?;
         conv.turn.started_ms = now;
         let first = conv.turn.opening.clone();
         self.running.insert(ck.clone(), conv);
@@ -1079,6 +1091,27 @@ impl Host {
 
     pub fn health(&self, sense_id: &str) -> Option<HealthReport> {
         lock(&self.inner.health).get(sense_id).cloned()
+    }
+
+    /// Live capacity and the work holding it, without any message text. A join is not a
+    /// waiting turn, even while its journal row is pending.
+    pub fn intake_snapshot(&self) -> Value {
+        let convs = lock(&self.inner.convs);
+        let turns: Vec<_> = convs
+            .running
+            .values()
+            .map(|conv| {
+                let t = &conv.turn;
+                let joined = t.absorbed.len()
+                    + t.mailbox
+                        .as_ref()
+                        .map_or(0, |m| m.steers.iter().flatten().count());
+                json!({"sense": t.sense_id, "session": t.session_id, "started_ms": t.started_ms,
+                "joined": joined, "queued": conv.queue.len()})
+            })
+            .collect();
+        json!({"since_ms": convs.full_since_ms, "refused": convs.refused,
+            "running": turns.len() + convs.beside, "waiting": convs.waiting.len(), "turns": turns})
     }
 
     pub fn is_connected(&self, sense_id: &str) -> bool {
@@ -2296,10 +2329,13 @@ impl Host {
         let may_vouch = || self.offers(sense_id, ActionName::PersonVouch);
         let sender = identity::bind_inbound(binding, self.inner.friends.as_ref(), &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
-        if sender.friend_trust == Trust::Stranger
-            && lock(&self.inner.convs).full(self.inner.config.max_queued_turns)
-        {
-            return Err(RpcError::new(code::BACKPRESSURE, "all turns busy"));
+        if sender.friend_trust == Trust::Stranger {
+            let mut convs = lock(&self.inner.convs);
+            if convs.full(self.inner.config.max_queued_turns) {
+                convs.full_since_ms.get_or_insert_with(|| self.now());
+                convs.refused = convs.refused.saturating_add(1);
+                return Err(RpcError::new(code::BACKPRESSURE, "all turns busy"));
+            }
         }
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
@@ -2407,6 +2443,7 @@ impl Host {
                     (None, 0, false)
                 } else {
                     convs.running.insert(ck.clone(), conv);
+                    convs.occupied(self.inner.config.max_queued_turns, now);
                     (Some(job), 0, false)
                 }
             }

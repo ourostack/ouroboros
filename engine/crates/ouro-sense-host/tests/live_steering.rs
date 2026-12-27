@@ -108,6 +108,7 @@ fn busy_chat_takes_a_hundred_joins_and_the_owner_gets_another_sense_at_once() {
         let ack = other.send_inbound(&message(word, word)).unwrap();
         assert!(ack.accepted && ack.seq.is_some() && !ack.duplicate);
     }
+    assert_eq!(rig.host.intake_snapshot()["turns"][0]["joined"], 100);
     assert!(
         other
             .send_inbound(&message(&words[0], &words[0]))
@@ -157,9 +158,21 @@ fn busy_chat_yields_its_slot_to_the_next_chat_without_refusing_waiting_messages(
     assert!(client.send_inbound(&next).unwrap().accepted);
     assert_eq!(snapshot(&rig).len(), 1);
     assert_eq!(status(&rig, "chat:chat-dm:c"), Some(TurnStatus::Pending));
+    let stranger = inbound("chat-dm", "elsewhere", "unknown", "d", "let me in");
+    assert_eq!(
+        client.send_inbound(&stranger),
+        Err(ClientError::Backpressure)
+    );
+    let load = rig.host.intake_snapshot();
+    assert!(load["since_ms"].is_u64());
+    assert_eq!(load["waiting"], 1);
+    assert_eq!(load["refused"], 1);
     gate.release();
     assert!(rig.host.wait_idle(T));
     assert_eq!(rec.texts(), ["first", "another chat", "second"]);
+    let load = rig.host.intake_snapshot();
+    assert!(load["since_ms"].is_null());
+    assert_eq!(load["refused"], 0);
     client.shutdown();
 }
 
