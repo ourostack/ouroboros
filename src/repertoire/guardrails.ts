@@ -298,47 +298,124 @@ const SHELL_GLOB = /[*?[{]/
 /** Programs that change files in every folder they're given, so naming the agent's home with one reaches the store too. */
 const SHELL_RECURSIVE_WRITERS = new Set(["find", "xargs", "rm", "mv", "cp", "rsync", "chmod", "chown", "sed", "perl", "tar", "install", "ln", "truncate", "touch"])
 
+/** One word of a command. `bare` is whether part of a pattern in it stands outside quotes, where the shell expands it. */
+interface ShellWord { text: string; bare: boolean }
+
+/** Words that hand quoted text back to a shell (`bash -c 'rm fri*'`) or to a variable it may expand later (`set -- 'fri*'`). */
+const REREADS_QUOTED_TEXT = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "busybox", "eval", "ssh", "su", "trap", "watch", "parallel", "set", "for", "select", "read", "mapfile", "readarray"])
+
+/**
+ * The command's simple commands and their words, read as the shell reads them: quotes, escapes, comments and here-documents.
+ * Null when it holds anything this reader doesn't follow, or hands its quoted text to something that expands it. The caller then
+ * takes every pattern for one the shell expands, so a gap here refuses a command and never lets one through.
+ */
+function shellWordsAsRead(command: string): ShellWord[][] | null {
+  // Substitutions inside double quotes, $'…', arithmetic and here-strings have quoting rules of their own.
+  if (/`|\$'|\$\(|\(\(|<<<|\$\{\w*[^\w}]/u.test(command)) return null
+  const commands: ShellWord[][] = [[]]
+  let word: ShellWord | null = null
+  const add = (text: string, bare: boolean) => { word = { text: (word?.text ?? "") + text, bare: bare || (word?.bare ?? false) } }
+  const end = () => {
+    if (word) commands.at(-1)!.push(word)
+    word = null
+  }
+  let heredoc: string | null = null
+  for (let i = 0; i < command.length; i += 1) {
+    const char = command[i]!
+    if (char === "\\") {
+      i += 1
+      if (command[i] !== "\n") add(command[i] ?? "", false)
+    } else if (char === "'" || char === "\"") {
+      let text = ""
+      for (i += 1; i < command.length && command[i] !== char; i += 1) {
+        if (char === "\"" && command[i] === "\\") i += 1
+        text += command[i] ?? ""
+      }
+      if (i >= command.length) return null
+      add(text, false)
+    } else if (char === "#" && !word) {
+      while (i + 1 < command.length && command[i + 1] !== "\n") i += 1
+    } else if (command.startsWith("<<", i)) {
+      const opening = /^<<\s*(['"]?)(\w+)\1(?=[\s;|&>])/u.exec(command.slice(i))
+      if (!opening || heredoc) return null
+      end()
+      heredoc = opening[2]!
+      i += opening[0].length - 1
+    } else if (/[\s;&|<>()]/u.test(char)) {
+      end()
+      if (/[;&|\n]/u.test(char)) commands.push([])
+      if (char === "\n" && heredoc) {
+        const lines = command.slice(i + 1).split("\n")
+        const last = lines.indexOf(heredoc)
+        if (last < 0) return null
+        i += lines.slice(0, last + 1).join("\n").length
+        heredoc = null
+      }
+    } else {
+      add(char, SHELL_GLOB.test(char))
+    }
+  }
+  end()
+  if (heredoc || commands.flat().some(({ text }) => REREADS_QUOTED_TEXT.has(text.split("/").pop()!))) return null
+  return commands
+}
+
 /** Whether the absolute `dir` is the agent's home or a folder above it, from which a glob or a recursive program reaches `folder`. */
 function holdsAgentFolder(dir: string, agentRoot: string): boolean {
   const roots = [path.resolve(agentRoot), canonicalize(path.resolve(agentRoot))]
   return [dir, canonicalize(dir)].some((target) => roots.some((root) => root === target || root.startsWith(`${target === path.sep ? "" : target}${path.sep}`)))
 }
 
+/** What in a command reaches the friends store: the path or pattern alone, never the text around it, which can hold a secret. */
+interface StoreReach { word: string | null; how: string }
+
+/** The first word that `reaches` says something about, given the folder it is relative to: the agent's home, then wherever a cd moved it. */
+function firstReach<W>(commands: readonly W[][], text: (word: W) => string, agentRoot: string, reaches: (word: W, base: string, words: readonly string[], index: number) => StoreReach | null): StoreReach | null {
+  let base = agentRoot
+  for (const command of commands) {
+    const words = command.map(text)
+    for (const [index, word] of command.entries()) {
+      try {
+        const reach = reaches(word, base, words, index)
+        if (reach) return reach
+      } catch {
+        return { word: null, how: "a path in it leads somewhere I can't check" }
+      }
+    }
+    if (programOf(words) === "cd" && words[1] !== undefined) base = path.resolve(base, shellHomeExpanded(words[1]))
+  }
+  return null
+}
+
 /**
- * Whether the command names the agent's own friends store: as a path through it, as a glob that could land in it, or as the home
- * that holds it given to a program that changes whole folders (`find . -delete`, `xargs sed -i`). A path whose landing place
- * can't be read counts as naming it. The bare word is also an English one ("my friends are kind"), so echo and printf's words
- * and a git message name it only as a path.
+ * How the command names the agent's own friends store, or null: as a pattern the shell could expand into it, as a path through it,
+ * or as the home that holds it given to a program that changes whole folders (`find . -delete`, `xargs sed -i`). A path whose
+ * landing place can't be read counts as naming it. The bare word is also an English one ("my friends are kind"), so echo and
+ * printf's words and a git message name it only as a path.
  */
-function shellNamesFriendsStore(command: string, agentRoot: string): boolean {
+function shellReachesFriendsStore(command: string, agentRoot: string): StoreReach | null {
   const folder = "friends"
+  const isProse = (program: string) => program === "echo" || program === "printf"
+  const isGitMessage = (words: readonly string[], index: number) => programOf(words) === "git" && /^(?:-m|--message|-F|--file)$/.test(words[index - 1] ?? "")
+  // Paths are looked for inside quotes too, since code handed to an interpreter can open them.
   const segments = command.split(PSYCHE_SHELL_SEPARATORS).map(shellWordsLoosely)
   const piped = segments.some((words) => programOf(words) === "xargs")
-  // Relative words start where the command is: the agent's home, then wherever a cd moved it.
-  let base = agentRoot
-  return segments.some((words) => {
+  const patterns = shellWordsAsRead(command) ?? segments.map((words) => words.map((text) => ({ text, bare: true })))
+  return firstReach(patterns, ({ text }) => text, agentRoot, ({ text, bare }, base, words, index) => {
+    const word = shellHomeExpanded(text)
+    if (!bare || !isShellGlob(word) || isProse(programOf(words)) || isGitMessage(words, index)) return null
+    // The folder the pattern starts in, before its first wildcard segment.
+    const parts = word.split("/")
+    const literal = parts.slice(0, parts.findIndex((part) => SHELL_GLOB.test(part))).join("/")
+    const start = path.resolve(base, word.startsWith("/") && literal === "" ? "/" : literal || ".")
+    return holdsAgentFolder(start, agentRoot) || insideAgentFolder(start, agentRoot, folder) ? { word, how: "is a pattern the shell could match to it" } : null
+  }) ?? firstReach(segments, (word) => word, agentRoot, (raw, base, words, index) => {
+    if (isGitMessage(words, index)) return null
+    const word = shellHomeExpanded(raw)
     const program = programOf(words)
-    const prose = program === "echo" || program === "printf"
-    const wholeFolders = piped || SHELL_RECURSIVE_WRITERS.has(program)
-    const named = words.some((raw, index) => {
-      if (program === "git" && /^(?:-m|--message|-F|--file)$/.test(words[index - 1] ?? "")) return false
-      const word = shellHomeExpanded(raw)
-      try {
-        if (!prose && isShellGlob(word)) {
-          // The folder the glob starts in, before its first wildcard segment.
-          const parts = word.split("/")
-          const literal = parts.slice(0, parts.findIndex((part) => SHELL_GLOB.test(part))).join("/")
-          const start = path.resolve(base, word.startsWith("/") && literal === "" ? "/" : literal || ".")
-          if (holdsAgentFolder(start, agentRoot) || insideAgentFolder(start, agentRoot, folder)) return true
-        }
-        if (wholeFolders && index > 0 && !raw.startsWith("-") && holdsAgentFolder(path.resolve(base, word), agentRoot)) return true
-        return [...shellFolderCandidates(word, folder)].some((candidate) => (!prose || candidate.includes("/")) && insideAgentFolder(path.resolve(base, candidate), agentRoot, folder))
-      } catch {
-        return true
-      }
-    })
-    if (program === "cd" && words[1] !== undefined) base = path.resolve(base, shellHomeExpanded(words[1]))
-    return named
+    if ((piped || SHELL_RECURSIVE_WRITERS.has(program)) && index > 0 && !raw.startsWith("-") && holdsAgentFolder(path.resolve(base, word), agentRoot)) return { word, how: "is a folder that holds it" }
+    const inside = [...shellFolderCandidates(word, folder)].find((candidate) => (!isProse(program) || candidate.includes("/")) && insideAgentFolder(path.resolve(base, candidate), agentRoot, folder))
+    return inside === undefined ? null : { word: inside, how: "leads into it" }
   })
 }
 
@@ -351,9 +428,11 @@ function programOf(words: readonly string[]): string {
 function shellStoreRefusal(command: string, context: GuardContext): string | null {
   const agentRoot = context.agentRoot
   if (!agentRoot) return null
-  if (!fs.existsSync(path.join(agentRoot, "friends")) || !shellNamesFriendsStore(command, agentRoot) || shellCommandOnlyReads(command)) return null
+  if (!fs.existsSync(path.join(agentRoot, "friends")) || shellCommandOnlyReads(command)) return null
+  const reach = shellReachesFriendsStore(command, agentRoot)
+  if (!reach) return null
   emitNervesEvent({ component: "repertoire", event: "repertoire.store_shell_refused", message: "refused a shell command that could write the friends store", meta: { channel: context.channel ?? null } })
-  return REASONS.protectedPath
+  return `that command wasn't run: ${reach.word === null ? "" : `\`${reach.word}\` `}${reach.how}, and my friends store (${path.join(agentRoot, "friends")}) is protected — i can read it but not modify it.`
 }
 
 /** A turn that carries a person who is not family: TACIT is read-only to it. */
