@@ -381,7 +381,6 @@ const COMMANDS: &[Command] = &[
             "no_home",
             "answers_wrong",
             "other_computer",
-            "computer_cant",
             "model_not_ready",
             "bundle_exists",
             "bundle_not_made",
