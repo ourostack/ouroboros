@@ -147,14 +147,46 @@ case "$*" in
     esac
     cat "${base}/log" ;;
   *runs/7/jobs*) record jobs; echo "gh upgrade available" >&2; echo 9 ;;
-  *runs/7*) record status; next=$(head -1 "${base}/answers"); sed -i.bak 1d "${base}/answers"; echo "\${next:-completed}" ;;
+  *runs/7*)
+    record status
+    read -r status attempt < "${base}/answers"
+    if [ -n "$status" ]; then sed -i.bak 1d "${base}/answers"; fi
+    if [[ "$status" == gh:* ]]; then
+      echo "$status $attempt" >&2
+      exit 1
+    fi
+    status=\${status:-completed} attempt=\${attempt:-1}
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        repos/*) endpoint=$1 ;;
+        --jq) shift; filter=$1 ;;
+        -i) include=1 ;;
+        -H) shift; header=$1 ;;
+      esac
+      shift
+    done
+    tag="W/\\"$status-$attempt\\""
+    used=$(<"${base}/used")
+    if [[ "$endpoint" == */attempts/* && "$header" == "If-None-Match: $tag" ]]; then
+      code="304 Not Modified"
+    else
+      code="200 OK"
+      echo $((++used)) > "${base}/used"
+    fi
+    echo "$(<"${base}/clock") $endpoint $used\${header:+ $header}" >> "${base}/polls"
+    if [ -n "$include" ]; then
+      printf 'HTTP/2.0 %s\\r\\nEtag: %s\\r\\nX-Ratelimit-Used: %s\\r\\n\\r\\n' "$code" "$tag" "$used"
+    fi
+    [[ "$code" == 200* ]] || exit 1
+    printf '{"status":"%s","run_attempt":%s}\\n' "$status" "$attempt" | jq -r "$filter" ;;
   *runs/*) echo "unknown run (HTTP 401)" ;;
 esac
 `,
     { mode: 0o755 },
   )
-  // What GitHub says of the run, one answer a look, until it says it is completed.
+  // One status and optional attempt number per look, then completed.
   fs.writeFileSync(path.join(base, "answers"), answers.map((answer) => `${answer}\n`).join(""))
+  fs.writeFileSync(path.join(base, "used"), "0")
   // Signal the launcher itself, not the shell running gh inside a command substitution.
   const cargo = (args: string[], cwd = path.join(repo, "engine"), extra: NodeJS.ProcessEnv = {}) =>
     childProcess.spawnSync("/bin/bash", ["-c", 'export LAUNCHER_PID=$$; exec "$@"', "bash", shim, ...args], {
@@ -581,6 +613,40 @@ setTimeout(() => process.exit(1), ${watchdogMs})
     const { base, cargo } = setUp({ workflowOnMain: false })
     expect(cargo(["test"]).stdout).toBe("on this Mac: test\n")
     expect(cargo(["test"], base).stdout).toBe("on this Mac: test\n")
+  })
+
+  it("checks every ten seconds but spends quota only on changes and confirmation of the latest attempt", () => {
+    const { base, cargo, trace, repo } = setUp({
+      answers: ["queued", "queued", "queued", "in_progress", ...Array(6).fill("in_progress"), "completed", "queued 2", "queued 2", "queued 2", "completed 2", "completed 2"],
+      code: 101,
+    })
+    const run = cargo(["test"])
+    expect(run.status, run.stderr).toBe(101)
+    expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
+    const url = "repos/acme/widgets/actions/runs/7"
+    const polls = fs.readFileSync(path.join(base, "polls"), "utf8").trim().split("\n")
+    expect(polls).toEqual([
+      `0 ${url} 1`,
+      `10 ${url}/attempts/1 2`,
+      `20 ${url}/attempts/1 2 If-None-Match: W/"queued-1"`,
+      `30 ${url}/attempts/1 3 If-None-Match: W/"queued-1"`,
+      ...[40, 50, 60, 70, 80, 90].map((time) => `${time} ${url}/attempts/1 3 If-None-Match: W/"in_progress-1"`),
+      `100 ${url}/attempts/1 4 If-None-Match: W/"in_progress-1"`,
+      `100 ${url} 5`,
+      `110 ${url}/attempts/2 6`,
+      `120 ${url}/attempts/2 6 If-None-Match: W/"queued-2"`,
+      `130 ${url}/attempts/2 7 If-None-Match: W/"queued-2"`,
+      `130 ${url} 8`,
+    ])
+    expect(trace().slice(-2)).toEqual(["jobs 130 unbounded", "log 130 unbounded"])
+  })
+
+  it("retries the run itself if GitHub drops the completion check", () => {
+    const { base, cargo, trace } = setUp({ answers: ["in_progress 3", "in_progress 3", "completed 3", "gh: Bad Gateway (HTTP 502)", "completed 3"] })
+    const run = cargo(["check"])
+    expect(run.status, run.stderr).toBe(0)
+    expect(fs.readFileSync(path.join(base, "polls"), "utf8").trim().split("\n").at(-1)).toBe("30 repos/acme/widgets/actions/runs/7 4")
+    expect(trace().slice(-2)).toEqual(["jobs 30 unbounded", "log 30 unbounded"])
   })
 
   it("waits for a run GitHub doesn't show yet, and gives up on one that is gone", () => {

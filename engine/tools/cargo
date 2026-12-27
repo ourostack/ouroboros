@@ -221,7 +221,37 @@ read_api() {
   return "$status"
 }
 
-SECONDS=0 seen=
+# Only an attempt answers "unchanged" without spending GitHub quota. A rerun
+# gets a new attempt, so confirm completion at the run itself before reading logs.
+read_status() {
+  local path="repos/$repo/actions/runs/$run" code=0 raw
+  if [ -n "$remote_only" ]; then read_api "$path" --jq .status; return; fi
+  if [ -n "$attempt" ]; then
+    set -- "$path/attempts/$attempt" -i --jq .status
+    if [ -n "$etag" ]; then set -- "$@" -H "If-None-Match: $etag"; fi
+    read_api "$@" || code=$?
+    # gh can exit nonzero on a 304 because there is no body for --jq.
+    case "${answer%%$'\n'*}" in
+      HTTP/*" 304 "*) answer=unchanged; return 0 ;;
+      HTTP/*" 401 "*) answer="HTTP 401"; return 1 ;;
+      HTTP/*" 404 "*) answer="HTTP 404"; return 1 ;;
+    esac
+    [ "$code" = 0 ] || return 1
+    raw=${answer//$'\r'/}
+    answer=${raw#*$'\n\n'}
+    if [ "$answer" != completed ]; then
+      [[ "$answer" =~ ^[a-z_]+$ ]] || return 1
+      etag=$(awk '/^$/ { exit } tolower($1) == "etag:" { print $2; exit }' <<< "$raw")
+      return
+    fi
+    attempt='' etag=''
+  fi
+  read_api "$path" --jq '[.status, .run_attempt] | @tsv' || return 1
+  IFS=$'\t' read -r answer attempt <<< "$answer"
+  [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || stop "couldn't identify the current attempt of $url."
+}
+
+SECONDS=0 seen='' attempt='' etag=''
 # 300s: tooling drain 2026-12-24, protect shared quota; documented in #3644.
 # Four checks: launcher author 2026-12-24, allow 15 minutes of queueing; guess.
 # Even a stalled API gets at most four calls and three sleeps (17 minutes total).
@@ -230,7 +260,7 @@ checks=4 interval=300
 # A dropped connection is worth waiting out; a run or sign-in that is gone is not. GitHub can also
 # answer 404 for a run it has just made: three did on 2026-12-23. The minute it gets to show up is
 # this script's author's guess.
-until read_api "repos/$repo/actions/runs/$run" --jq .status && [ "$answer" = completed ]; do
+until read_status && [ "$answer" = completed ]; do
   case "$answer" in
     *"HTTP 401"*) stop "can't follow $url: $answer" ;;
     *"HTTP 404"*) [ -z "$seen" ] && [ "$SECONDS" -lt 60 ] || stop "can't follow $url: $answer" ;;
