@@ -51,7 +51,8 @@ impl Attempt<'_> {
 
     fn run(&self, mut cmd: Command) -> Result<String, String> {
         // Use gh's signed-in account, never a token inherited from a build or agent turn.
-        cmd.env_remove("GH_TOKEN")
+        cmd.env("PATH", ouro_core::exec::tool_path())
+            .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_ENTERPRISE_TOKEN")
             .env_remove("GITHUB_ENTERPRISE_TOKEN")
@@ -130,7 +131,7 @@ impl Attempt<'_> {
             copy.owner = Some(user);
             self.save(copy)?;
         }
-        if copy.repo_id.is_none() {
+        if copy.repo_id.is_none() && copy.revision.is_none() {
             // Creation may already have succeeded before the last `up` ended. The same
             // random name and account let the read below reconcile a lost reply.
             let created = self.github(&[
@@ -162,6 +163,7 @@ impl Attempt<'_> {
                 if cfg!(windows) { "NUL" } else { "/dev/null" },
             )
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_TEMPLATE_DIR")
             .arg("--git-dir")
             .arg(scratch.path().join(".git"))
             .arg("--work-tree")
@@ -175,6 +177,8 @@ impl Attempt<'_> {
                 "credential.helper=!gh auth git-credential",
                 "-c",
                 "http.followRedirects=false",
+                "-c",
+                "commit.gpgsign=false",
             ])
             .args(args);
             self.run(cmd).map_err(
@@ -185,13 +189,16 @@ impl Attempt<'_> {
         let url = format!("https://github.com/{full}.git");
         let remote = || git(&["ls-remote", &url, "refs/heads/main"]);
         if remote()?.is_empty() {
+            if !copy.files.iter().any(|file| file == "agent.json") {
+                return Err("the backup list has no agent.json".into());
+            }
             let mut add = vec!["--literal-pathspecs", "add", "--"];
             for file in &copy.files {
                 if file != ".gitignore"
                     && file.split('/').any(|part| {
                         part.is_empty()
                             || part.starts_with('.')
-                            || part == "state"
+                            || part.eq_ignore_ascii_case("state")
                             || part.contains(['\\', ':'])
                     })
                 {

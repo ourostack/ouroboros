@@ -144,6 +144,11 @@ fn linux_job(
     let enabled = || run("systemctl", &["--user", "is-enabled", &name]).is_ok();
     let new = !file.try_exists().map_err(|e| e.to_string())?;
     if new {
+        // A machine with no user manager can still run detached, and `down` must work there.
+        run(
+            "systemctl",
+            &["--user", "show", "--property=Version", "--value"],
+        )?;
         if run(
             "systemctl",
             &[
@@ -202,8 +207,7 @@ pub(crate) fn stop(agent: &str, bundle: &Path) -> Result<Option<String>, String>
         return Ok(None);
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let bundle = std::path::absolute(bundle).map_err(|e| e.to_string())?;
-    if fs::read_to_string(&file).map_err(|e| e.to_string())? != definition(&bundle, &exe)? {
+    if fs::read_to_string(&file).map_err(|e| e.to_string())? != definition(bundle, &exe)? {
         return Ok(None);
     }
     let run = &launchd::system;
@@ -218,18 +222,17 @@ pub(crate) fn prepare(agent: &str, bundle: &Path, running: bool) -> (Option<Stri
     let keep = || {
         let home = crate::user_home_dir().ok_or("no home directory")?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let bundle = std::path::absolute(bundle).map_err(|e| e.to_string())?;
         if cfg!(target_os = "macos") {
             mac_job(
                 &launchd::system,
                 &launchd::agents_dir(),
                 agent,
-                &bundle,
+                bundle,
                 &exe,
             )?;
             Ok((None, " launchd starts it at login.".to_string()))
         } else if cfg!(target_os = "linux") {
-            linux_job(&launchd::system, &home, agent, &bundle, &exe, running)
+            linux_job(&launchd::system, &home, agent, bundle, &exe, running)
         } else {
             Ok((None, String::new()))
         }
