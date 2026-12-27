@@ -352,6 +352,38 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     }
   })
 
+  it.each([
+    { prompt: "ordinary", scoped: false },
+    { prompt: "scoped", scoped: true },
+  ])("acknowledges an advisory only if the $prompt request carried it", async ({ scoped }) => {
+    const notice = "synthetic bundle notice"
+    const prompts: string[] = []
+    const delivered = vi.fn()
+    const runtime: ProviderRuntime = {
+      id: "minimax", model: "offline", client: {}, capabilities: new Set(),
+      resetTurnState: vi.fn(), appendToolOutput: vi.fn(), ping: vi.fn(), classifyError: () => "unknown",
+      async streamTurn({ messages }) {
+        prompts.push(String(messages.find((message) => message.role === "system")?.content))
+        return { content: "", toolCalls: [{ id: "pause", name: "rest", arguments: "{}" }], outputItems: [], usage: usageData }
+      },
+    }
+    const result = await runAgent([{ role: "user", content: "check in" }], makeCallbacks(), "inner", undefined, {
+      providerRuntimeOverride: runtime, skipKeptNotes: true, tools: [restTool],
+      pendingMessages: [{ from: "bundle sync", content: notice, advisory: true }],
+      onAdvisoriesDelivered: delivered,
+      toolContext: {
+        agentRoot, agentName: getAgentName(), signin: async () => undefined,
+        relationshipAuthorization: scoped ? {
+          authorizedContextScopes: [], advertisedToolNames: ["rest"], authorizeTool: () => ({ allowed: true, receiptId: "test" }),
+        } : undefined,
+      },
+    })
+    expect(result.outcome).toBe("rested")
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0].includes(notice)).toBe(!scoped)
+    expect(delivered).toHaveBeenCalledTimes(scoped ? 0 : 1)
+  })
+
   describe("approval suspension ownership", () => {
     it("returns the durable suspension and skips ordinary duplicate post-turn persistence", async () => {
       const suspension = {
