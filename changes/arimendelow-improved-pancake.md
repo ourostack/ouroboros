@@ -1,0 +1,1 @@
+When a provider refuses a sign-in, ouro-v2 now notices a replacement stored outside `ouro-v2 auth` on the next minute's retry. The same turn continues without a restart, including when the second Copilot sign-in was repaired.

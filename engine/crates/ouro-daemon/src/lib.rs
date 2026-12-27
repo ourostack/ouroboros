@@ -936,7 +936,7 @@ pub struct Daemon {
     /// newest.
     versions: Arc<BundleVersion>,
     /// Notices edits to the bundle's files between turns ([`Daemon::refresh_bundle`]).
-    watcher: Mutex<BundleWatcher>,
+    watcher: Arc<Mutex<BundleWatcher>>,
     workspace_root: PathBuf,
     /// The home folder whose copy of Desk this daemon uses ([`Self::with_desk`]).
     desk_home: Option<PathBuf>,
@@ -2240,7 +2240,7 @@ impl Daemon {
         let live_lanes = Arc::new(Mutex::new(Arc::new(live_lanes)));
         Ok(Self {
             live_lanes,
-            watcher: Mutex::new(BundleWatcher::new(bundle.clone())),
+            watcher: Arc::new(Mutex::new(BundleWatcher::new(bundle.clone()))),
             versions: Arc::new(BundleVersion::new(bundle, extensions)),
             workspace_root,
             desk_home: None,
@@ -3047,25 +3047,8 @@ impl Daemon {
         lane: LaneName,
         lookup: &CredentialLookup,
     ) -> Arc<dyn ModelExecutor> {
-        self.deferred_executor_for(lane, &self.live_lanes().agent, lookup)
-    }
-
-    fn deferred_executor_for(
-        &self,
-        lane: LaneName,
-        agent: &ouro_mind::AgentConfig,
-        lookup: &CredentialLookup,
-    ) -> Arc<dyn ModelExecutor> {
-        Arc::new(
-            DeferredLaneExecutor::new(
-                lane,
-                agent.clone(),
-                Arc::clone(&self.credentials),
-                Arc::clone(&self.clock),
-                self.log_sink(),
-            )
-            .with_lookup(lookup),
-        )
+        self.lane_sign_ins()
+            .deferred_executor_for(lane, &self.live_lanes().agent, lookup)
     }
 
     fn open_arc_readonly(&self) -> Result<Option<ArcStore>> {
@@ -5221,9 +5204,10 @@ impl Daemon {
         configured: &ouro_mind::AgentConfig,
         now: u64,
     ) {
-        let lookup = self.stored_lookup().unwrap_or_default();
-        self.install_lanes(live.edited(configured, |lane| {
-            self.deferred_executor_for(lane, configured, &lookup)
+        let sign_ins = self.lane_sign_ins();
+        let lookup = sign_ins.lookup.clone().unwrap_or_default();
+        sign_ins.install_lanes(live.edited(configured, |lane| {
+            sign_ins.deferred_executor_for(lane, configured, &lookup)
         }));
         let named = |lane: LaneName| {
             let l = configured.lane(lane);
@@ -5247,20 +5231,60 @@ impl Daemon {
         // `refresh_bundle` holds this while it replaces the lanes.
         let _watcher = self.watcher.lock().unwrap_or_else(PoisonError::into_inner);
         self.credentials.forget(provider);
-        let live = self.live_lanes();
-        let lookup = self.stored_lookup();
+        self.lane_sign_ins().rebuild(provider)
+    }
+
+    fn lane_sign_ins(&self) -> SignIns {
+        SignIns {
+            lanes: Arc::clone(&self.live_lanes),
+            registry: Arc::clone(&self.lanes),
+            watcher: Arc::clone(&self.watcher),
+            lookup: self.stored_lookup(),
+            handed_lanes: self.handed_lanes.get().cloned(),
+            credentials: Arc::clone(&self.credentials),
+            clock: Arc::clone(&self.clock),
+            sink: self.log_sink(),
+            stopping: self.stopping.clone(),
+        }
+    }
+}
+
+impl SignIns {
+    fn deferred_executor_for(
+        &self,
+        lane: LaneName,
+        agent: &ouro_mind::AgentConfig,
+        lookup: &CredentialLookup,
+    ) -> Arc<dyn ModelExecutor> {
+        Arc::new(
+            DeferredLaneExecutor::new(
+                lane,
+                agent.clone(),
+                Arc::clone(&self.credentials),
+                Arc::clone(&self.clock),
+                Arc::clone(&self.sink),
+            )
+            .with_lookup(lookup),
+        )
+    }
+
+    fn reads_stored(&self, live: &providers::LiveLanes, lane: LaneName) -> bool {
         // A lane still on a model that reads no stored credential, as with `--synthetic`, keeps it.
-        let reads_stored = |lane: LaneName| {
-            lookup.is_some()
-                || live.executor(lane).is_some()
-                || self
-                    .handed_lanes
-                    .get()
-                    .is_some_and(|handed| !handed.contains(&lane))
-        };
+        self.lookup.is_some()
+            || live.executor(lane).is_some()
+            || self
+                .handed_lanes
+                .as_ref()
+                .is_some_and(|handed| !handed.contains(&lane))
+    }
+
+    /// Called under the bundle watcher's lock for both explicit and observed replacements.
+    fn rebuild(&self, provider: &str) -> Vec<&'static str> {
+        let live = Arc::clone(&self.lanes.lock().unwrap_or_else(PoisonError::into_inner));
+        let reads_stored = |lane| self.reads_stored(&live, lane);
         self.install_lanes(live.rebuilt_for(provider, |lane| {
             reads_stored(lane).then(|| {
-                let lookup = lookup.clone().unwrap_or_default();
+                let lookup = self.lookup.clone().unwrap_or_default();
                 self.deferred_executor_for(lane, &live.agent, &lookup)
             })
         }));
@@ -5285,12 +5309,9 @@ impl Daemon {
     /// Makes `next` the lanes of the turns that start from now on.
     fn install_lanes(&self, next: providers::LiveLanes) {
         let next = Arc::new(next);
-        *self
-            .live_lanes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
+        *self.lanes.lock().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&next);
         if let Some(lanes) = self
-            .lanes
+            .registry
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
@@ -5308,7 +5329,9 @@ impl Daemon {
             *lanes = updated;
         }
     }
+}
 
+impl Daemon {
     /// The lanes a turn starts on now.
     fn live_lanes(&self) -> Arc<providers::LiveLanes> {
         Arc::clone(
@@ -5333,13 +5356,9 @@ impl Daemon {
 
     /// What a turn that waits for a sign-in looks at. `None` for a command, which waits for nothing.
     fn sign_ins(&self) -> Option<SignIns> {
-        self.serves.load(Ordering::SeqCst).then(|| SignIns {
-            lanes: Arc::clone(&self.live_lanes),
-            credentials: Arc::clone(&self.credentials),
-            clock: Arc::clone(&self.clock),
-            sink: self.log_sink(),
-            stopping: self.stopping.clone(),
-        })
+        self.serves
+            .load(Ordering::SeqCst)
+            .then(|| self.lane_sign_ins())
     }
 
     /// A sub-agent's model, waited for as its parent's is.
