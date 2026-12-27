@@ -1,0 +1,1 @@
+When you let a mail sender in with `mail_sender`, everything they wrote while they waited now reaches the agent, back to 23 December 2026, not only what was among the mailbox's newest 25 messages. The answer says how many messages start turns. Doing it again starts nothing twice.

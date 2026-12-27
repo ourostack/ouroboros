@@ -15,9 +15,9 @@
 use crate::adapters::{MailAdapter, MailOutboundRequest, MailPoll, MailPollItem};
 use crate::contract::{
     InboundMailInput, InboundMailOutcome, MailAutonomyPolicy, MailConfigError,
-    MailSenderPolicyAction, MailSenderPolicyRecord, ResolvedMailAddress,
-    classify_resolved_mail_placement, evaluate_autonomy_policy, evaluate_inbound_mail,
-    normalize_mail_address, reject_embedded_smtp,
+    MailSenderPolicyAction, MailSenderPolicyMatch, MailSenderPolicyRecord, ResolvedMailAddress,
+    SenderPolicyMatchKind, classify_resolved_mail_placement, evaluate_autonomy_policy,
+    evaluate_inbound_mail, normalize_mail_address, reject_embedded_smtp,
 };
 use crate::health::{HealthServer, MailHealth, MailHealthReport};
 use crate::threads::{ReplyContext, ThreadBook, thread_root};
@@ -30,11 +30,11 @@ use ouro_sense_sdk::{
     SenseHandler, code, now_ms,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 /// Conversations that belong to the mailbox owner, never to a mail correspondent. Nothing
@@ -117,6 +117,8 @@ pub struct MailHandler {
     receipts: Mutex<HashMap<String, DeliveryReceipt>>,
     recent_sends: Mutex<VecDeque<u64>>,
     health: Arc<MailHealth>,
+    /// Where mail goes to the host from, once the sense has started.
+    intake: OnceLock<(Weak<SenseClient>, Arc<Intake>)>,
 }
 
 impl MailHandler {
@@ -139,6 +141,7 @@ impl MailHandler {
             receipts: Mutex::new(HashMap::new()),
             recent_sends: Mutex::new(VecDeque::new()),
             health: Arc::new(MailHealth::new()),
+            intake: OnceLock::new(),
         }
     }
 
@@ -153,6 +156,31 @@ impl MailHandler {
     pub fn health(&self) -> &Arc<MailHealth> {
         &self.health
     }
+
+    /// Saves a decision on a sender. Letting one in also starts turns on what they wrote while
+    /// they waited, and says on how many messages.
+    fn decide(&self, d: &Decision) -> Result<Value, RpcError> {
+        if d.action != MailSenderPolicyAction::Allow {
+            let changed = self.adapter.decide_sender(&d.sender, d.action, &d.reason)?;
+            return Ok(json!({"changed": changed}));
+        }
+        let started = self.intake.get().and_then(|(c, i)| Some((c.upgrade()?, i)));
+        let Some((client, intake)) = started else {
+            return Err(RpcError::new(
+                code::RETRYABLE,
+                "the mail sense is still starting, so nothing was decided; it's safe to repeat",
+            ));
+        };
+        let (changed, started) = intake.let_in(&client, &d.sender, &d.reason)?;
+        Ok(json!({"changed": changed, "started": started}))
+    }
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    sender: String,
+    action: MailSenderPolicyAction,
+    reason: String,
 }
 
 impl SenseHandler for MailHandler {
@@ -262,16 +290,10 @@ impl SenseHandler for MailHandler {
     }
 
     fn execute_action(&self, request: &ActionRequest) -> ActionResult {
-        #[derive(Deserialize)]
-        struct Decision {
-            sender: String,
-            action: MailSenderPolicyAction,
-            reason: String,
-        }
         let decided = if request.action == ActionName::MailDecideSender {
             serde_json::from_value::<Decision>(request.args.clone())
                 .map_err(|e| RpcError::new(code::TERMINAL, e.to_string()))
-                .and_then(|d| self.adapter.decide_sender(&d.sender, d.action, &d.reason))
+                .and_then(|d| self.decide(&d))
         } else {
             Err(RpcError::new(
                 code::UNSUPPORTED,
@@ -279,7 +301,7 @@ impl SenseHandler for MailHandler {
             ))
         };
         match decided {
-            Ok(changed) => ActionResult::ok(&request.request_id, json!({"changed": changed})),
+            Ok(done) => ActionResult::ok(&request.request_id, done),
             Err(e) => ActionResult::error(&request.request_id, e),
         }
     }
@@ -326,12 +348,8 @@ impl SeenRing {
 
 pub struct MailSense {
     client: Arc<SenseClient>,
-    adapter: Arc<dyn MailAdapter>,
-    cfg: MailSenseConfig,
-    telemetry: Arc<dyn TelemetrySink>,
+    intake: Arc<Intake>,
     shutdown: Arc<ShutdownSignal>,
-    seen: Arc<Mutex<SeenRing>>,
-    threads: Arc<ThreadBook>,
     health: Arc<MailHealth>,
     poller: Option<std::thread::JoinHandle<()>>,
 }
@@ -386,44 +404,35 @@ impl MailSense {
         let client = Arc::new(SenseClient::start(
             ClientConfig::new(SENSE_ID, sense_token, capabilities()),
             host,
-            handler,
+            Arc::clone(&handler) as Arc<dyn SenseHandler>,
             Arc::clone(&telemetry),
         ));
         health.publish_to(&client);
-        let seen = Arc::new(Mutex::new(SeenRing::new(8192)));
-        let poller = if !cfg.poll_interval.is_zero() {
-            let client_p = Arc::clone(&client);
-            let adapter_p = Arc::clone(&adapter);
-            let cfg_p = cfg.clone();
-            let tele_p = Arc::clone(&telemetry);
-            let shut_p = Arc::clone(&shutdown);
-            let seen_p = Arc::clone(&seen);
-            let threads_p = Arc::clone(&threads);
-            let health_p = Arc::clone(&health);
-            Some(std::thread::spawn(move || {
-                while !shut_p.wait(cfg_p.poll_interval) {
-                    let _ = poll_once(
-                        &client_p,
-                        adapter_p.as_ref(),
-                        &cfg_p,
-                        tele_p.as_ref(),
-                        &seen_p,
-                        &threads_p,
-                        &health_p,
-                    );
-                }
-            }))
-        } else {
-            None
-        };
-        Ok(Self {
-            client,
+        let poll_interval = cfg.poll_interval;
+        let intake = Arc::new(Intake {
             adapter,
             cfg,
             telemetry,
-            shutdown,
-            seen,
+            seen: Mutex::new(SeenRing::new(8192)),
             threads,
+            health: Arc::clone(&health),
+            reading: Mutex::new(()),
+        });
+        let _ = (handler.intake).set((Arc::downgrade(&client), Arc::clone(&intake)));
+        let poller = (!poll_interval.is_zero()).then(|| {
+            let client = Arc::clone(&client);
+            let intake = Arc::clone(&intake);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                while !shutdown.wait(poll_interval) {
+                    let _ = intake.poll(&client);
+                }
+            })
+        });
+        Ok(Self {
+            client,
+            intake,
+            shutdown,
             health,
             poller,
         })
@@ -431,15 +440,7 @@ impl MailSense {
 
     /// Runs one synchronous poll cycle (useful for deterministic tests and on-demand sync).
     pub fn poll_now(&self) -> Result<usize, RpcError> {
-        poll_once(
-            &self.client,
-            self.adapter.as_ref(),
-            &self.cfg,
-            self.telemetry.as_ref(),
-            &self.seen,
-            &self.threads,
-            &self.health,
-        )
+        self.intake.poll(&self.client)
     }
 
     pub fn client(&self) -> &SenseClient {
@@ -484,77 +485,162 @@ impl MailSense {
 }
 
 enum ItemDisposition {
-    Delivered,
+    /// The host has it: `fresh` when it got it just now and a turn answers it.
+    Delivered {
+        fresh: bool,
+    },
     SettledWithoutDelivery,
     RetryLater,
 }
 
-fn poll_once(
-    client: &SenseClient,
-    adapter: &dyn MailAdapter,
-    cfg: &MailSenseConfig,
-    telemetry: &dyn TelemetrySink,
-    seen: &Mutex<SeenRing>,
-    threads: &ThreadBook,
-    health: &MailHealth,
-) -> Result<usize, RpcError> {
-    let MailPoll {
-        mut messages,
-        sender_policies,
-    } = match adapter.poll_inbound() {
-        Ok(poll) => {
-            health.record_poll_ok(now_ms());
-            poll
+fn hand_to_host(client: &SenseClient, params: &InboundParams) -> ItemDisposition {
+    match client.send_inbound(params) {
+        Ok(ack) => ItemDisposition::Delivered {
+            fresh: ack.accepted && !ack.duplicate,
+        },
+        Err(_) => ItemDisposition::RetryLater,
+    }
+}
+
+/// Mail on its way from the mailbox to the host.
+struct Intake {
+    adapter: Arc<dyn MailAdapter>,
+    cfg: MailSenseConfig,
+    telemetry: Arc<dyn TelemetrySink>,
+    seen: Mutex<SeenRing>,
+    threads: Arc<ThreadBook>,
+    health: Arc<MailHealth>,
+    /// Held while mail is read and handed over, so letting someone in counts all it starts.
+    reading: Mutex<()>,
+}
+
+impl Intake {
+    /// Reads the mailbox's newest mail, and says how much of it went to the host.
+    fn poll(&self, client: &SenseClient) -> Result<usize, RpcError> {
+        let _reading = lock(&self.reading);
+        let MailPoll {
+            mut messages,
+            sender_policies,
+        } = match self.adapter.poll_inbound() {
+            Ok(poll) => {
+                self.health.record_poll_ok(now_ms());
+                poll
+            }
+            Err(e) => {
+                self.health.record_poll_failure();
+                self.telemetry.emit(
+                    event("poll_failed", Level::Warn)
+                        .attr("adapter", self.adapter.name())
+                        .attr("error", e.message.as_str()),
+                );
+                return Err(e);
+            }
+        };
+        // Oldest first, so what someone wrote while they waited is read in the order they wrote it.
+        messages.sort_by_key(|m| m.received_at_ms);
+        let mut delivered = 0;
+        for item in &messages {
+            if let Some(ItemDisposition::Delivered { .. }) =
+                self.take_in(client, item, &sender_policies)
+            {
+                delivered += 1;
+            }
         }
-        Err(e) => {
-            health.record_poll_failure();
-            telemetry.emit(
-                TelemetryEvent::new("sense_mail", "poll_failed", Level::Warn, now_ms())
-                    .attr("adapter", adapter.name())
-                    .attr("error", e.message.as_str()),
-            );
-            return Err(e);
+        Ok(delivered)
+    }
+
+    /// Lets `sender` in and hands the host what they wrote while they waited, however old. Says
+    /// whether the decision changed anything, and how many messages start a turn: none that did
+    /// before, since the host knows each message it has had, even after a restart.
+    fn let_in(
+        &self,
+        client: &SenseClient,
+        sender: &str,
+        reason: &str,
+    ) -> Result<(bool, usize), RpcError> {
+        let _reading = lock(&self.reading);
+        let allow = MailSenderPolicyAction::Allow;
+        let changed = self.adapter.decide_sender(sender, allow, reason)?;
+        let decided = [MailSenderPolicyRecord {
+            schema_version: 1,
+            policy_id: "just-let-in".into(),
+            agent_id: self.cfg.resolved_mailbox.agent_id.clone(),
+            scope: "native".into(),
+            matcher: MailSenderPolicyMatch {
+                kind: SenderPolicyMatchKind::Email,
+                value: sender.into(),
+            },
+            action: allow,
+            reason: reason.into(),
+            created_at: String::new(),
+        }];
+        let unfinished = |started: usize, why: &str| {
+            RpcError::new(
+                code::RETRYABLE,
+                format!(
+                    "They are let in, and {started} of their waiting messages started turns, but \
+                     not all of them could be brought: {why}. Repeat this to bring the rest; \
+                     nothing starts twice."
+                ),
+            )
+        };
+        let mut started = 0;
+        let mut after = None;
+        loop {
+            let page = (self.adapter.waiting_from(sender, after.as_deref()))
+                .map_err(|e| unfinished(started, &e.message))?;
+            for item in &page.messages {
+                match self.take_in(client, item, &decided) {
+                    Some(ItemDisposition::Delivered { fresh: true }) => started += 1,
+                    Some(ItemDisposition::RetryLater) => {
+                        return Err(unfinished(started, "the daemon didn't take one"));
+                    }
+                    _ => {}
+                }
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok((changed, started)),
+            }
         }
-    };
-    // Oldest first, so what someone wrote while they waited is read in the order they wrote it.
-    messages.sort_by_key(|m| m.received_at_ms);
-    let mut delivered = 0usize;
-    for item in messages {
-        // Done once for each place a message lands, so mail that waited starts its turn when
-        // its sender is let in.
+    }
+
+    /// Hands one message to the host, once for each place it lands, so mail that waited starts its
+    /// turn when its sender is let in. `None`: that was done before.
+    fn take_in(
+        &self,
+        client: &SenseClient,
+        item: &MailPollItem,
+        sender_policies: &[MailSenderPolicyRecord],
+    ) -> Option<ItemDisposition> {
         let placement = classify_resolved_mail_placement(
-            &sender_policies,
-            &cfg.resolved_mailbox,
+            sender_policies,
+            &self.cfg.resolved_mailbox,
             &item.sender,
             item.authentication.as_ref(),
         )
         .placement;
         let key = format!("{placement:?}:{}", item.message_id);
-        if lock(seen).contains(&key) {
-            continue;
+        if lock(&self.seen).contains(&key) {
+            return None;
         }
         let done = process_item(
             client,
-            &item,
-            &sender_policies,
-            cfg,
-            adapter.name(),
-            telemetry,
-            threads,
+            item,
+            sender_policies,
+            &self.cfg,
+            self.adapter.name(),
+            self.telemetry.as_ref(),
+            &self.threads,
         );
-        match done {
-            ItemDisposition::Delivered => {
-                health.record_inbound(now_ms());
-                lock(seen).insert(key);
-                delivered += 1;
-            }
-            ItemDisposition::SettledWithoutDelivery => {
-                lock(seen).insert(key);
-            }
-            ItemDisposition::RetryLater => {}
+        if let ItemDisposition::Delivered { .. } = done {
+            self.health.record_inbound(now_ms());
         }
+        if !matches!(done, ItemDisposition::RetryLater) {
+            lock(&self.seen).insert(key);
+        }
+        Some(done)
     }
-    Ok(delivered)
 }
 
 fn process_item(
@@ -638,11 +724,7 @@ fn process_item(
                     "untrusted_external_evidence": true,
                 }),
             };
-            if client.send_inbound(&params).is_ok() {
-                ItemDisposition::Delivered
-            } else {
-                ItemDisposition::RetryLater
-            }
+            hand_to_host(client, &params)
         }
         InboundMailOutcome::DeliveredToImbox { envelope, .. } => {
             let sender =
@@ -678,11 +760,7 @@ fn process_item(
                     "untrusted_external_evidence": true,
                 }),
             };
-            if client.send_inbound(&params).is_ok() {
-                ItemDisposition::Delivered
-            } else {
-                ItemDisposition::RetryLater
-            }
+            hand_to_host(client, &params)
         }
     }
 }

@@ -2,12 +2,12 @@
 //! and reply threads survive a restart.
 
 use ouro_sense_sdk::telemetry::Level;
-use ouro_sense_sdk::testing::MockHost;
+use ouro_sense_sdk::testing::{MockConnector, MockHost};
 use ouro_sense_sdk::{
     ActionName, ActionRequest, ActionResult, ActionStatus, Frame, Limits, MemorySink, OutboundKind,
     OutboundParams, RpcError, code, method, now_ms,
 };
-use sense_mail::adapters::{MailAdapter, MailOutboundRequest, MailPoll, MailPollItem};
+use sense_mail::adapters::{MailAdapter, MailOutboundRequest, MailPoll, MailPollItem, WaitingMail};
 use sense_mail::contract::{
     MailAuthenticationState, MailAuthenticationSummary, MailAutonomyPolicy, MailAutonomyRateLimit,
     MailCompartmentKind, MailConfigError, MailPlacement, MailSenderPolicyAction,
@@ -23,7 +23,7 @@ use sense_mail::{
     threads_file_in,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ struct FakeMail {
     inbox: Mutex<Vec<MailPollItem>>,
     policies: Mutex<Vec<MailSenderPolicyRecord>>,
     sent: Mutex<Vec<MailOutboundRequest>>,
+    /// How many more parts of a sender's waiting mail it hands over before it fails.
+    parts_left: Mutex<usize>,
 }
 
 impl Default for FakeMail {
@@ -47,6 +49,7 @@ impl Default for FakeMail {
                 MailSenderPolicyAction::Allow,
             )]),
             sent: Mutex::default(),
+            parts_left: Mutex::new(usize::MAX),
         }
     }
 }
@@ -83,8 +86,12 @@ impl MailAdapter for FakeMail {
     }
 
     fn poll_inbound(&self) -> Result<MailPoll, RpcError> {
+        // The mail service hands over the newest 25.
+        let mut messages = self.inbox.lock().unwrap().clone();
+        messages.sort_by_key(|m| std::cmp::Reverse(m.received_at_ms));
+        messages.truncate(25);
         Ok(MailPoll {
-            messages: self.inbox.lock().unwrap().clone(),
+            messages,
             sender_policies: self.policies.lock().unwrap().clone(),
         })
     }
@@ -104,8 +111,24 @@ impl MailAdapter for FakeMail {
             return Err(RpcError::new(code::TERMINAL, "the mail service said no"));
         }
         let mut policies = self.policies.lock().unwrap();
-        *policies = vec![decision(sender, action)];
-        Ok(true)
+        let before = std::mem::replace(&mut *policies, vec![decision(sender, action)]);
+        Ok(before != *policies)
+    }
+
+    /// Two at a time, oldest first.
+    fn waiting_from(&self, sender: &str, after: Option<&str>) -> Result<WaitingMail, RpcError> {
+        let mut parts = self.parts_left.lock().unwrap();
+        if *parts == 0 {
+            return Err(RpcError::new(code::RETRYABLE, "the mail service is away"));
+        }
+        *parts -= 1;
+        let mut theirs = self.inbox.lock().unwrap().clone();
+        theirs.retain(|m| m.sender == sender);
+        theirs.sort_by_key(|m| m.received_at_ms);
+        let from = after.map_or(0, |a| a.parse::<usize>().unwrap());
+        let next = (from + 2 < theirs.len()).then(|| (from + 2).to_string());
+        let messages = theirs.into_iter().skip(from).take(2).collect();
+        Ok(WaitingMail { messages, next })
     }
 }
 
@@ -194,17 +217,40 @@ struct Rig {
     sense: MailSense,
     mail: Arc<FakeMail>,
     telemetry: Arc<MemorySink>,
+    /// Turns the host got while an action's answer was awaited.
+    turns: Mutex<VecDeque<Value>>,
+    connector: MockConnector,
 }
 
 impl Rig {
     fn start(cfg: MailSenseConfig) -> Rig {
         let (host, connector) = MockHost::new("tok-mail", Limits::default(), true);
-        let mail = Arc::new(FakeMail::default());
+        Self::on(cfg, host, connector, Arc::new(FakeMail::default()))
+    }
+
+    /// The same mailbox and host, with the sense restarted.
+    fn restart(self) -> Rig {
+        self.sense.stop();
+        // The host lets go of the old connection a moment after the sense does.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.host.is_connected() {
+            assert!(Instant::now() < deadline, "the sense never hung up");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self::on(config(None), self.host, self.connector, self.mail)
+    }
+
+    fn on(
+        cfg: MailSenseConfig,
+        host: MockHost,
+        connector: MockConnector,
+        mail: Arc<FakeMail>,
+    ) -> Rig {
         let telemetry = Arc::new(MemorySink::default());
         let sense = MailSense::start(
             cfg,
             "tok-mail",
-            Arc::new(connector),
+            Arc::new(connector.share()),
             mail.clone(),
             telemetry.clone(),
         )
@@ -215,6 +261,8 @@ impl Rig {
             sense,
             mail,
             telemetry,
+            turns: Mutex::default(),
+            connector,
         }
     }
 
@@ -227,6 +275,9 @@ impl Rig {
 
     /// The next inbound turn the host got.
     fn inbound(&self) -> Value {
+        if let Some(turn) = self.turns.lock().unwrap().pop_front() {
+            return turn;
+        }
         let Some(Frame::Request { params, .. }) = self
             .host
             .recv_method(method::INBOUND, Duration::from_secs(3))
@@ -246,13 +297,21 @@ impl Rig {
             deadline: now_ms() + 3_000,
         };
         assert!(self.host.push(method::ACTION_REQUEST, &request, None));
-        let wait = Duration::from_secs(3);
-        let answer = self.host.recv_method(method::ACTION_RESULT, wait);
-        match answer.expect("the sense gave no result") {
-            Frame::Request { params, .. } | Frame::Notification { params, .. } => {
-                serde_json::from_value(params).unwrap()
+        loop {
+            match self.host.recv(Duration::from_secs(3)) {
+                Some(
+                    Frame::Request { method, params, .. } | Frame::Notification { method, params },
+                ) => {
+                    if method == method::ACTION_RESULT {
+                        return serde_json::from_value(params).unwrap();
+                    }
+                    if method == method::INBOUND {
+                        self.turns.lock().unwrap().push_back(params);
+                    }
+                }
+                Some(_) => {}
+                None => panic!("the sense gave no result"),
             }
-            other => panic!("not an action result: {other:?}"),
         }
     }
 
@@ -425,8 +484,7 @@ fn waiting_mail_starts_a_turn_once_its_sender_is_let_in_and_not_after_they_are_t
     let mail_decides = ActionName::MailDecideSender;
     let done = rig.act("a1", mail_decides, args("allow", "Ari asked"));
     assert_eq!(done.status, ActionStatus::Ok);
-    assert_eq!(done.result.unwrap(), json!({"changed": true}));
-    assert_eq!(rig.sense.poll_now().unwrap(), 1);
+    assert_eq!(done.result.unwrap(), json!({"changed": true, "started": 1}));
     let turn = rig.inbound();
     assert_eq!(turn["conversation_id"], "new@example.org");
     assert_eq!(turn["thread_id"], "<n1@example.org>");
@@ -434,14 +492,16 @@ fn waiting_mail_starts_a_turn_once_its_sender_is_let_in_and_not_after_they_are_t
     assert_eq!(rig.sense.poll_now().unwrap(), 0);
 
     // Turned away, their next mail starts nothing; let in again, it does, oldest first.
-    rig.act("a2", mail_decides, args("discard", "Ari asked"));
+    let away = rig.act("a2", mail_decides, args("discard", "Ari asked"));
+    assert_eq!(away.result.unwrap(), json!({"changed": true}));
     let mut newest = from_new("n3");
     newest.received_at_ms += 1;
     rig.mail.deliver(newest);
     rig.mail.deliver(from_new("n2"));
     assert_eq!(rig.sense.poll_now().unwrap(), 0);
-    rig.act("a3", mail_decides, args("allow", "Ari asked"));
-    assert_eq!(rig.sense.poll_now().unwrap(), 2);
+    let back = rig.act("a3", mail_decides, args("allow", "Ari asked"));
+    assert_eq!(back.result.unwrap(), json!({"changed": true, "started": 2}));
+    assert_eq!(rig.sense.poll_now().unwrap(), 0);
     assert_eq!(rig.inbound()["thread_id"], "<n2@example.org>");
     assert_eq!(rig.inbound()["thread_id"], "<n3@example.org>");
 
@@ -452,6 +512,66 @@ fn waiting_mail_starts_a_turn_once_its_sender_is_let_in_and_not_after_they_are_t
     assert!(unread.error.unwrap().message.contains("missing field"));
     let wrong = rig.act("a6", ActionName::PersonLocate, json!({}));
     assert_eq!(wrong.error.unwrap().code, code::UNSUPPORTED);
+    rig.sense.stop();
+}
+
+/// Delivers `count` made-up messages from `sender`, the first `age` minutes old and each next one
+/// a minute newer.
+fn write(rig: &Rig, sender: &str, count: u64, age: u64) {
+    for n in 0..count {
+        let id = format!("{sender}-{age}-{n}");
+        let mut item = mail(&id, sender, envelope(None, None, None, "Hello"));
+        item.received_at_ms += (1_000 - age + n) * 60_000;
+        rig.mail.deliver(item);
+    }
+}
+
+fn let_in(rig: &Rig, id: &str) -> ActionResult {
+    let args = json!({"sender": "bo@example.org", "action": "allow", "reason": "Ari asked"});
+    rig.act(id, ActionName::MailDecideSender, args)
+}
+
+#[test]
+fn mail_older_than_the_newest_25_starts_a_turn_when_its_sender_is_let_in() {
+    let rig = Rig::start(config(None));
+    write(&rig, "bo@example.org", 1, 900);
+    write(&rig, "cy@example.org", 25, 500);
+    assert_eq!(rig.sense.poll_now().unwrap(), 25);
+
+    let done = let_in(&rig, "a1").result.unwrap();
+    assert_eq!(done, json!({"changed": true, "started": 1}));
+    let turns = rig.turns.lock().unwrap().split_off(0);
+    let theirs: Vec<_> = (turns.iter())
+        .filter(|t| t["conversation_id"] == "bo@example.org")
+        .collect();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(
+        theirs[0]["transport_meta"]["message_id"],
+        "bo@example.org-900-0"
+    );
+
+    // Again, and again once the sense has forgotten: nothing starts twice.
+    let nothing = json!({"changed": false, "started": 0});
+    assert_eq!(let_in(&rig, "a2").result.unwrap(), nothing);
+    assert!(rig.turns.lock().unwrap().is_empty());
+    let rig = rig.restart();
+    assert_eq!(let_in(&rig, "a3").result.unwrap(), nothing);
+    rig.sense.stop();
+}
+
+#[test]
+fn a_sender_let_in_while_the_mail_service_fails_gets_the_rest_on_a_repeat() {
+    let rig = Rig::start(config(None));
+    write(&rig, "bo@example.org", 5, 900);
+    *rig.mail.parts_left.lock().unwrap() = 1;
+    let error = let_in(&rig, "a1").error.unwrap();
+    assert_eq!(error.code, code::RETRYABLE);
+    for says in ["let in", "2 of their", "the mail service is away", "Repeat"] {
+        assert!(error.message.contains(says), "{error:?}");
+    }
+    *rig.mail.parts_left.lock().unwrap() = usize::MAX;
+    let done = let_in(&rig, "a2").result.unwrap();
+    assert_eq!(done, json!({"changed": false, "started": 3}));
     rig.sense.stop();
 }
 

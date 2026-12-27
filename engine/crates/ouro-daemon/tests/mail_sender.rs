@@ -29,7 +29,14 @@ impl SenseHandler for Mail {
             let why = RpcError::new(code::RETRYABLE, "the mail service didn't answer");
             return ActionResult::error(&req.request_id, why);
         }
-        ActionResult::ok(&req.request_id, json!({"changed": true}))
+        ActionResult::ok(
+            &req.request_id,
+            match req.args["sender"].as_str().unwrap() {
+                "old@example.com" => json!({"changed": true}),
+                "again@example.com" => json!({"changed": false, "started": 0}),
+                _ => json!({"changed": true, "started": 2}),
+            },
+        )
     }
 }
 
@@ -130,6 +137,27 @@ fn family_lets_a_sender_in_or_turns_them_away_with_one_call() {
             w.mail.0.lock().unwrap().pop().unwrap(),
             json!({"sender": "bo@example.com", "action": action, "reason": "Ari asked"})
         );
+    }
+
+    // Letting someone in says how much of what they wrote starts turns.
+    for (sender, started, says) in [
+        (
+            "bo@example.com",
+            json!(2),
+            "The 2 messages they had waiting",
+        ),
+        (
+            "again@example.com",
+            json!(0),
+            "No message of theirs was left",
+        ),
+        ("old@example.com", Value::Null, "older version"),
+    ] {
+        let (error, text) = w.call(Trust::Family, sender, "let_in");
+        assert!(!error, "{text}");
+        let done: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(done["waiting_messages_started"], started);
+        assert!(done["next"].as_str().unwrap().contains(says), "{text}");
     }
 
     // A decision needs no reason, and what's kept says there was none.

@@ -7,7 +7,7 @@ use crate::protocol::{
 use crate::transport::{Connection, Connector, FrameReader, FrameWriter, duplex, lock};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -49,6 +49,8 @@ struct MockHostInner {
     refuse: Mutex<u32>,
     auto_ack: bool,
     accepts: Arc<AtomicBool>,
+    /// The messages it has had, across connections, so an ack says when one came before.
+    keys: Mutex<HashSet<String>>,
 }
 
 impl Connector for MockConnector {
@@ -105,11 +107,17 @@ fn serve(inner: &MockHostInner, conn: Connection) {
     }
     while let Ok(Some(frame)) = frames.next_frame() {
         if inner.auto_ack
-            && let Frame::Request { id, method: m, .. } = &frame
+            && let Frame::Request {
+                id,
+                method: m,
+                params,
+            } = &frame
             && m == method::INBOUND
             && let Some(w) = lock(&inner.to_plugin).as_mut()
         {
-            let ack = serde_json::json!({"accepted": inner.accepts.load(Ordering::SeqCst), "duplicate": false, "seq": 1});
+            let key = params["idempotency_key"].as_str().unwrap_or_default();
+            let fresh = lock(&inner.keys).insert(key.to_string());
+            let ack = serde_json::json!({"accepted": inner.accepts.load(Ordering::SeqCst), "duplicate": !fresh, "seq": 1});
             let _ = w.send(&Frame::ok(*id, &ack));
         }
         let _ = inner.frames.send(frame);
@@ -133,6 +141,7 @@ impl MockHost {
             refuse: Mutex::new(0),
             auto_ack,
             accepts: Arc::clone(&accepts),
+            keys: Mutex::default(),
         });
         let host = MockHost {
             to_plugin,
