@@ -6680,6 +6680,7 @@ fn process_calls(
         predecessor_disposition,
         ownership_fence,
     } = batch;
+    deps.cancel.next_reply();
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
     let is_read = |name: &str| {

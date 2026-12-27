@@ -24,6 +24,8 @@ const LOSES: &str = "loses";
 const HANGS: &str = "hangs";
 /// Takes its first order, then says it lost touch with the till.
 const LOST_TOUCH: &str = "lost_touch";
+/// Takes its first order and exits before answering, then is too busy for the second try.
+const BUSY: &str = "busy";
 /// Turns every order down.
 const DECLINES: &str = "declines";
 
@@ -63,8 +65,9 @@ fn mock_shop() {
                 }
                 "list_orders" => text(format!("{} orders", orders(&dir).len()), false),
                 _ => {
-                    let first = !dir.join("asked").exists();
-                    writeln!(open_to_add(&dir.join("asked")), "{}", message["params"]).unwrap();
+                    let before = asked(&dir).len();
+                    let first = before == 0;
+                    add(&dir.join("asked"), &message["params"]);
                     if first && mode == LOSES {
                         std::process::exit(1);
                     }
@@ -73,15 +76,16 @@ fn mock_shop() {
                         orders.iter().position(|o| o["idempotency_key"] == number)
                     });
                     if mode != DECLINES && known.is_none() {
-                        writeln!(open_to_add(&dir.join("orders")), "{args}").unwrap();
+                        add(&dir.join("orders"), args);
                     }
                     match mode.as_str() {
-                        DROPS if first => std::process::exit(1),
+                        DROPS | BUSY if first => std::process::exit(1),
                         HANGS if first => {
                             std::thread::sleep(Duration::from_secs(60));
                             return;
                         }
                         LOST_TOUCH if first => text("till: connection reset by peer".into(), true),
+                        BUSY if before == 1 => text("too many requests".into(), true),
                         DECLINES => text("card declined".into(), true),
                         _ => {
                             let nth = known.map_or(orders(&dir).len(), |at| at + 1);
@@ -122,6 +126,10 @@ fn shop_tools(which: &str) -> Value {
             {"name": "find", "annotations": read, "inputSchema": {
                 "type": "object", "properties": {"day": {"type": "string"}}, "required": ["day"]}},
         ]),
+        "optional" => json!([
+            {"name": "place_order", "inputSchema": {"type": "object", "properties": {
+                "item": {"type": "string"}, "idempotency_key": {"type": "string"}}}},
+        ]),
         "lists" => json!([
             {"name": "place_order", "inputSchema": plain},
             {"name": "list_orders", "annotations": read, "inputSchema": {"type": "object"}},
@@ -133,9 +141,11 @@ fn shop_tools(which: &str) -> Value {
     }
 }
 
-fn open_to_add(path: &Path) -> std::fs::File {
+/// Adds a line in one write, so nobody reads half of it.
+fn add(path: &Path, line: &Value) {
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true).open(path).unwrap()
+    let mut file = options.create(true).append(true).open(path).unwrap();
+    file.write_all(format!("{line}\n").as_bytes()).unwrap();
 }
 
 fn lines(path: &Path) -> Vec<Value> {
@@ -194,7 +204,8 @@ fn agent(dir: &Path, mode: &str, tools: &str) -> McpClientTools {
         })
 }
 
-/// Makes a call under `key`, which another turn's call never has.
+/// Makes a call under `key`, which another turn's call never has. "kit-1" is one of Kit's, in a
+/// conversation of its own.
 fn call(mcp: &McpClientTools, key: &str, tool: &str, input: Value) -> ToolOutcome {
     call_until(mcp, key, tool, input, &CancelToken::new())
 }
@@ -211,9 +222,14 @@ fn call_until(
         name: format!("mcp__shop__{tool}"),
         input,
     };
+    let session = if key.starts_with("kit") {
+        "cli:kit"
+    } else {
+        "cli:shop"
+    };
     let ctx = ToolContext {
         bundle_id: "mock".into(),
-        session_id: "cli:shop".into(),
+        session_id: session.into(),
         trust: Trust::Own,
         approved: false,
         subagent_depth: 0,
@@ -252,6 +268,55 @@ fn an_unknown_payment_is_looked_up_before_it_is_tried_again() {
     assert_eq!(orders(dir.path()).len(), 1);
     // Answered, so the next one is a new order.
     assert_eq!(order(&mcp, "m3-1", "lamp").content, "ordered #2");
+}
+
+#[test]
+fn a_try_that_is_turned_down_leaves_the_first_one_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), BUSY, "looks");
+    order(&mcp, "m1-1", "lamp");
+    says(&order(&mcp, "m1-2", "lamp"), true, &["order #1"]);
+    assert_eq!(order(&mcp, "m1-3", "lamp").content, "too many requests");
+    says(&order(&mcp, "m1-4", "lamp"), false, &["ordered #1"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn the_same_order_still_on_its_way_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let waiting = agent(dir.path(), HANGS, "looks").with_call_timeout(Duration::from_secs(30));
+    let other = agent(dir.path(), HANGS, "looks");
+    let stop = CancelToken::new();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let lamp = json!({"item": "lamp"});
+            call_until(&waiting, "m1-1", "place_order", lamp, &stop)
+        });
+        wait_for_an_order(dir.path());
+        let shown = order(&other, "m2-1", "lamp");
+        let again = order(&other, "m2-2", "lamp");
+        stop.cancel();
+        says(&shown, true, &["still waiting for its answer", "order #1"]);
+        says(&again, false, &["ordered #1"]);
+    });
+    assert_eq!(orders(dir.path()).len(), 1);
+}
+
+#[test]
+fn an_order_answered_after_another_conversation_saw_it_open_is_told_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), DROPS, "looks");
+    order(&mcp, "m1-1", "lamp");
+    says(&order(&mcp, "kit-1", "lamp"), true, &["never answered"]);
+    says(&order(&mcp, "m1-2", "lamp"), true, &["never answered"]);
+    says(&order(&mcp, "m1-3", "lamp"), false, &["ordered #1"]);
+
+    let told = order(&mcp, "kit-2", "lamp");
+    let news = "was answered since you were shown it";
+    says(&told, true, &[news, "order #1", "goes out as a new one"]);
+    assert_eq!(orders(dir.path()).len(), 1);
+    assert_eq!(order(&mcp, "kit-3", "lamp").content, "ordered #2");
+    assert_eq!(order(&mcp, "kit-4", "lamp").content, "ordered #3");
 }
 
 #[test]
@@ -299,6 +364,24 @@ fn a_number_the_agent_gives_is_kept_and_another_one_is_another_order() {
     says(&order("m1-2", "frank-2"), true, &["order #1", "`frank-1`"]);
     says(&order("m1-3", "frank-2"), false, &["ordered #2"]);
     assert_eq!(numbers(dir.path()), ["frank-1", "frank-2"]);
+}
+
+#[test]
+fn a_number_the_agent_gives_again_is_the_try_it_belongs_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp = agent(dir.path(), HANGS, "optional").with_call_timeout(Duration::from_secs(1));
+    let order = |mcp: &McpClientTools, key, number| {
+        let input = json!({"item": "lamp", "idempotency_key": number});
+        call(mcp, key, "place_order", input)
+    };
+    order(&mcp, "m1-1", "frank-1");
+    says(&order(&mcp, "m1-2", "frank-2"), true, &["`frank-1`"]);
+    order(&mcp, "m1-3", "frank-2");
+    let after = agent(dir.path(), HANGS, "optional");
+    says(&order(&after, "m1-4", "frank-1"), true, &["not sent yet"]);
+    let again = order(&after, "m1-5", "frank-1");
+    says(&again, false, &["may be that first one"]);
+    assert_eq!(asked(dir.path()).pop().unwrap()["_meta"][KEY], "m1-1");
 }
 
 #[test]
@@ -381,6 +464,14 @@ fn a_call_that_was_answered_or_does_no_harm_twice_is_not_held_back() {
     says(&note("m1-2"), false, &["ordered #2"]);
 }
 
+fn wait_for_an_order(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while orders(dir).is_empty() {
+        assert!(Instant::now() < deadline, "the shop never got the order");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Places an order and waits for its answer, until it is killed.
 #[test]
 #[ignore = "child-process helper; run by the test below"]
@@ -402,11 +493,7 @@ fn an_order_cut_off_by_a_restart_is_looked_up_too() {
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while orders(dir.path()).is_empty() {
-        assert!(Instant::now() < deadline, "the shop never got the order");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_an_order(dir.path());
     before.kill().unwrap();
     before.wait().unwrap();
 
@@ -428,4 +515,7 @@ fn a_tool_that_buys_says_to_show_the_order_first() {
     assert!(order.description.contains("Leave `idempotency_key` out"));
     assert_eq!(order.input_schema["required"], json!(["item"]));
     assert!(!about("find_order").description.contains(first));
+
+    let tools = agent(dir.path(), DROPS, "optional").descriptors();
+    assert_eq!(tools[0].input_schema.get("required"), None);
 }

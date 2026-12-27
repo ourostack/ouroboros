@@ -35,7 +35,7 @@
 //! - Namespaces discovered tools as `mcp__<server>__<tool>` with `Trust::Own` minimum policy
 //!   gating, `SecretRedactor` output scrubbing, and clean child-process teardown on `Drop`.
 
-use super::unanswered::{self, Book, Unanswered};
+use super::unanswered::{self, Book, New, Overtaken, Unanswered};
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
 use ouro_core::redact::SecretRedactor;
@@ -930,7 +930,7 @@ fn normalize_input_schema(schema: &Value) -> Value {
 fn offered_schema(tool: &Tool) -> Value {
     let mut schema = normalize_input_schema(&tool.input_schema);
     if let Some(field) = ToolContract::of(tool, false).number_field
-        && let Some(required) = schema["required"].as_array_mut()
+        && let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut)
     {
         required.retain(|name| *name != field.as_str());
     }
@@ -2004,6 +2004,16 @@ fn lost_connection(client: &Client, error: &McpError) -> Option<String> {
     .then(|| client.gone().unwrap_or_else(|| error.to_string()))
 }
 
+/// Whether a call that failed with `error` may have taken effect all the same: nobody could read
+/// the answer, the turn was stopped first, or the server or a gateway before it broke on the way.
+fn leaves_call_open(error: &McpError) -> bool {
+    match error {
+        McpError::Protocol(_) | McpError::Cancelled => true,
+        McpError::Http { status, .. } => *status >= 500,
+        _ => false,
+    }
+}
+
 /// The last line a server wrote to stderr, shortened for a one-line diagnostic.
 fn last_stderr_line(stderr: &str) -> Option<String> {
     const MAX: usize = 300;
@@ -2099,8 +2109,11 @@ struct Sending<'a> {
 #[derive(Default)]
 struct Earlier {
     thing: String,
-    /// The last try of the same thing that never answered.
+    /// The same thing, never answered, that this call tries again: under the number it gives, or
+    /// else the last one.
     same: Option<Unanswered>,
+    /// Every earlier call for the same thing this conversation should know of.
+    alike: Vec<Unanswered>,
     /// Calls of the same tool for other things that never answered.
     others: Vec<Unanswered>,
     /// This call names a number of its own, not that of `same`.
@@ -2111,7 +2124,7 @@ struct Earlier {
 
 /// A time as the agent reads it.
 fn when(ms: u64) -> String {
-    let t = ouro_arc::schedule::utc_from_ms(ms);
+    let t = ouro_arc::utc_from_ms(ms);
     format!(
         "{:02}:{:02} UTC on {}-{:02}-{:02}",
         t.hour, t.minute, t.year, t.month, t.day
@@ -3133,12 +3146,18 @@ impl McpClientTools {
         if once {
             let field = route.contract.number_field.as_deref();
             earlier.thing = unanswered::thing(&args, field);
-            let (same, others) = self
-                .unanswered
-                .of(&server, &route.contract.name, &earlier.thing);
-            earlier.same = same.into_iter().next_back();
-            earlier.others = others;
+            let (same, others) = self.unanswered.of(
+                &server,
+                &route.contract.name,
+                &earlier.thing,
+                &ctx.session_id,
+            );
             let given = route.contract.number_in(&args);
+            let open = || same.iter().rev().filter(|u| !u.answered());
+            let named = open().find(|u| given.as_ref() == Some(&u.number));
+            earlier.same = named.or_else(|| open().next()).cloned();
+            earlier.alike = same;
+            earlier.others = others;
             let same = earlier.same.as_ref();
             // Another number is another order, once the agent has seen the first.
             earlier.anew = same.is_some_and(|s| given.as_ref().is_some_and(|n| *n != s.number));
@@ -3170,7 +3189,7 @@ impl McpClientTools {
         }
         let planned = route.contract;
 
-        let first = match self.live_client(route.server_idx, &planned.name, None) {
+        let mut first = match self.live_client(route.server_idx, &planned.name, None) {
             Ok(live) => live,
             Err(not) => {
                 return self.failure(&format!(
@@ -3181,7 +3200,7 @@ impl McpClientTools {
         };
         // A server that came back since the call was planned may list the tool differently,
         // or not at all: the call is sent only under what this connection lists.
-        let contract = match recheck(&planned, first.contract, &args, ctx.approved) {
+        let contract = match recheck(&planned, first.contract.take(), &args, ctx.approved) {
             Ok(contract) => contract,
             Err(breach) => {
                 return self.failure(&not_sent(
@@ -3215,37 +3234,43 @@ impl McpClientTools {
         }
         let same = earlier.same.as_ref().filter(|_| !earlier.anew);
         let kept = match same {
-            Some(same) => self.unanswered.again(same),
-            None => self.unanswered.first(
-                &server,
-                &contract.name,
-                &earlier.thing,
-                self.redactor.redact(&call.input.to_string()),
-                &earlier.number,
-                sending.key.as_deref().unwrap_or_default(),
-                SystemClock.now_ms(),
-            ),
+            Some(same) => self.unanswered.again(same, &ctx.session_id),
+            None => {
+                let written = self.unanswered.first(New {
+                    server: &server,
+                    tool: &contract.name,
+                    thing: &earlier.thing,
+                    asked: self.redactor.redact_value(&call.input).to_string(),
+                    number: &earlier.number,
+                    key: sending.key.as_deref().unwrap_or_default(),
+                    now_ms: SystemClock.now_ms(),
+                    session: &ctx.session_id,
+                    known: &earlier.alike,
+                });
+                match written {
+                    Ok(kept) => kept,
+                    // Decided on again, now that there is more to know.
+                    Err(Overtaken) => return self.run(call, ctx, cancel, limit),
+                }
+            }
         };
-        let (mut out, mut unknown) = self.send(&sending, first, contract.clone());
-        let trades = contract.buys || contract.number_field.is_some() || contract.look_up.is_some();
-        if !unknown && out.is_error && trades && unanswered::leaves_open(&out.content) {
-            unknown = true;
-            out.content
-                .push_str("\n\n[Whether it took effect is unknown.]");
-        }
+        let (mut out, unknown) = self.send(&sending, first, contract.clone());
         if unknown {
             let how = self.how_to_look(&sending, &contract, &earlier.number);
             out.content.push(' ');
             out.content.push_str(&self.redactor.redact(&how));
-            return out;
         }
         if let Some(kept) = kept {
-            kept.settle();
+            match (unknown, out.is_error) {
+                (true, _) => self.unanswered.leave_open(&kept),
+                (false, true) => self.unanswered.turned_down(&kept),
+                (false, false) => self.unanswered.settle(&kept),
+            }
         }
-        if let Some(same) = same.filter(|_| !out.is_error) {
+        if let Some(same) = same.filter(|_| !unknown && !out.is_error) {
             let number = self.redactor.redact(&same.number);
             out.content.push_str(&format!(
-                "\n\n[This went out under the same number as the call of {} that never answered, `{number}`. If the service keeps these numbers, this may be that first one and not a new one. The next call gets a new number.]",
+                "\n\n[This went out under the same number as the call of {} that hadn't answered, `{number}`. If the service keeps these numbers, this may be that first one and not a new one. The next call gets a new number.]",
                 when(same.first_sent_ms)
             ));
         }
@@ -3261,40 +3286,51 @@ impl McpClientTools {
         contract: &ToolContract,
         earlier: &Earlier,
     ) -> Option<ToolOutcome> {
-        // An order for something else may be the same one, asked for in other words.
-        let others = earlier.others.iter().filter(|_| contract.buys);
-        let unseen: Vec<_> = earlier.same.iter().chain(others).collect();
-        let unseen: Vec<_> = unseen
-            .into_iter()
-            .filter(|u| !u.shown && !contract.repeatable)
+        // An order for something else may be the same one, asked for in other words. One still
+        // running is just another order.
+        let others = earlier.others.iter();
+        let others = others.filter(|u| contract.buys && !u.under_way);
+        let session = &sending.ctx.session_id;
+        let reply = sending.cancel.reply();
+        let unseen: Vec<_> = earlier
+            .alike
+            .iter()
+            .chain(others)
+            .filter(|u| !contract.repeatable && !self.unanswered.was_shown(u, session, reply))
             .collect();
-        let mut parts = Vec::new();
-        for call in unseen {
-            let same = earlier.same.as_ref() == Some(call);
-            let found = self.look(sending, client, contract, call);
-            if sending.cancel.is_cancelled() {
-                let name = &sending.call.name;
-                return Some(self.failure(&format!(
-                    "`{name}` was not sent: this turn was stopped first."
-                )));
-            }
-            // Shown only if it was saved, so nothing can hold a call back twice.
-            if !self.unanswered.show(call) {
-                continue;
-            }
+        if unseen.is_empty() {
+            return None;
+        }
+        let looked = unseen.iter().map(|earlier_call| {
+            let same = earlier.alike.contains(earlier_call);
             let what = if same {
                 "The same call"
             } else {
                 "Another call"
             };
-            parts.push(format!(
-                "{what}, {}, was sent at {} and never answered, so it may have gone through. {found}",
-                call.asked,
-                when(call.first_sent_ms)
-            ));
+            let left = if earlier_call.answered() {
+                "was answered since you were shown it, in another conversation, so it most likely went through"
+            } else if earlier_call.under_way {
+                "is still waiting for its answer, so it may be going through now"
+            } else {
+                "never answered, so it may have gone through"
+            };
+            format!(
+                "{what}, {}, was sent at {} and {left}. {}",
+                earlier_call.asked,
+                when(earlier_call.first_sent_ms),
+                self.look(sending, client, contract, earlier_call, same)
+            )
+        });
+        let parts: Vec<_> = looked.collect();
+        if sending.cancel.is_cancelled() {
+            let name = &sending.call.name;
+            return Some(self.failure(&format!(
+                "`{name}` was not sent: this turn was stopped first."
+            )));
         }
-        if parts.is_empty() {
-            return None;
+        for call in unseen {
+            self.unanswered.show(call, session, reply);
         }
         let number = match (&earlier.same, &contract.number_field) {
             (None, _) => "it goes out as a new one".to_string(),
@@ -3356,13 +3392,19 @@ impl McpClientTools {
         client: &Client,
         contract: &ToolContract,
         earlier: &Unanswered,
+        same: bool,
     ) -> String {
         let how = || self.how_to_look(sending, contract, &earlier.number);
         let Some(tool) = self.lookers(sending.server_idx, contract).0 else {
             return how();
         };
         let looks = ToolContract::of(&tool, false);
-        let asked: Value = serde_json::from_str(&earlier.asked).unwrap_or_default();
+        // What was written down has secrets left out, and the same call has them.
+        let asked = if same {
+            sending.call.input.clone()
+        } else {
+            serde_json::from_str(&earlier.asked).unwrap_or_default()
+        };
         let mut args = json!({});
         let takes = looks.input_schema["properties"].as_object();
         for field in takes.into_iter().flat_map(|p| p.keys()) {
@@ -3396,6 +3438,12 @@ impl McpClientTools {
         }
     }
 
+    /// Whether a tool that trades answered, in its own words, that it lost touch.
+    fn left_open(&self, contract: &ToolContract, result: &ToolResult) -> bool {
+        let trades = contract.buys || contract.number_field.is_some() || contract.look_up.is_some();
+        trades && result.is_error && unanswered::leaves_open(&result.text())
+    }
+
     /// Sends a checked call. True when nobody knows whether it took effect.
     fn send(
         &self,
@@ -3425,13 +3473,19 @@ impl McpClientTools {
             limit,
         ) {
             Ok(result) => {
+                let open = self.left_open(&contract, &result);
                 let note = first.restarted_because.map(|why| {
                     format!(
                         "[Ouro {} the `{server}` MCP server for this call because it was down: {why}. {}]",
                         revival.done, revival.lost
                     )
                 });
-                return known(self.outcome(&result, note));
+                let mut out = self.outcome(&result, note);
+                if open {
+                    out.content
+                        .push_str("\n\n[Whether it took effect is unknown.]");
+                }
+                return (out, open);
             }
             Err(e) => match lost_connection(&first.client, &e) {
                 Some(reason) => reason,
@@ -3455,9 +3509,11 @@ impl McpClientTools {
                     ));
                 }
                 None => {
-                    // An answer nobody could read, or none by the time the turn was stopped.
-                    let open = matches!(e, McpError::Protocol(_) | McpError::Cancelled);
-                    return (self.failure(&format!("MCP call failed: {e}")), open);
+                    let failed = format!("MCP call failed: {e}");
+                    if leaves_call_open(&e) {
+                        return unknown(&format!("{failed}. Whether it took effect is unknown."));
+                    }
+                    return known(self.failure(&failed));
                 }
             },
         };
@@ -3529,6 +3585,17 @@ impl McpClientTools {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_a_broken_server_or_gateway_gave_leaves_a_call_open() {
+        let http = |status| McpError::Http {
+            status,
+            body: String::new(),
+        };
+        assert!([500, 502, 503, 504].map(http).iter().all(leaves_call_open));
+        assert!(![400, 402, 409, 429].map(http).iter().any(leaves_call_open));
+        assert!(leaves_call_open(&McpError::Cancelled));
+    }
 
     #[test]
     fn a_server_may_opt_in_to_sampling_and_is_off_by_default() {

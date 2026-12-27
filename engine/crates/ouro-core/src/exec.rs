@@ -238,6 +238,8 @@ struct TurnSignals {
     /// The limit of each tool call under way that can say nothing for long, by its number.
     limits: Mutex<Vec<(u64, Duration)>>,
     waiting: AtomicU64,
+    /// The model reply whose calls are running, zero before the first.
+    reply: AtomicU64,
     parent: Option<Arc<TurnSignals>>,
 }
 
@@ -393,6 +395,28 @@ impl CancelToken {
     /// How many times the turn has beaten. A count that stands still is a turn that does too.
     pub fn beats(&self) -> u64 {
         self.0.root().beats.load(Ordering::SeqCst)
+    }
+
+    /// The turn loop is about to run the calls of another model reply.
+    pub(crate) fn next_reply(&self) {
+        static REPLIES: AtomicU64 = AtomicU64::new(0);
+        let reply = REPLIES.fetch_add(1, Ordering::SeqCst) + 1;
+        self.0.reply.store(reply, Ordering::SeqCst);
+    }
+
+    /// Which model reply the call now running is from: no other reply in this process has the
+    /// same number. The model wrote all of a reply's calls before it read any of their results.
+    /// `None` outside a turn.
+    pub fn reply(&self) -> Option<u64> {
+        let mut turn = Some(&*self.0);
+        while let Some(signals) = turn {
+            let reply = signals.reply.load(Ordering::SeqCst);
+            if reply != 0 {
+                return Some(reply);
+            }
+            turn = signals.parent.as_deref();
+        }
+        None
     }
 
     /// Says that the tool call now starting may be silent for up to `limit`. In force until the

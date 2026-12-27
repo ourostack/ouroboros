@@ -3,14 +3,15 @@
 //!
 //! Each is written down before it is sent and struck off once it is answered. So one that was cut
 //! off is still there for the next try, in another turn or after a restart, with the number it
-//! went out under. Its file stays locked while the call runs, and the lock ends with the process:
-//! a file nobody holds is a call nobody is waiting on any more.
+//! went out under. A `.lock` file beside it is held while the call runs, and that ends with the
+//! process: a call whose lock nobody holds is one nobody is waiting on any more. One that is
+//! answered after another conversation was shown it stays until that conversation knows.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -77,13 +78,24 @@ pub(super) fn leaves_open(error: &str) -> bool {
     let error = error.to_lowercase();
     let lost = [
         "timed out",
+        "deadline exceeded",
         "timeout",
         "time-out",
+        "etimedout",
+        "esockettimedout",
         "connection reset",
         "connection closed",
         "connection was closed",
         "connection lost",
         "connection aborted",
+        "connection error",
+        "network error",
+        "disconnected",
+        "fetch failed",
+        "failed to fetch",
+        "operation was aborted",
+        "other side closed",
+        "unexpected eof",
         "closed the connection",
         "dropped the connection",
         "socket hang up",
@@ -91,11 +103,27 @@ pub(super) fn leaves_open(error: &str) -> bool {
         "broken pipe",
         "epipe",
         "bad gateway",
+        "service unavailable",
+        "internal server error",
+        "without response",
+        "without sending a response",
         "no response",
         "outcome unknown",
         "outcome is unknown",
     ];
-    lost.iter().any(|words| error.contains(words))
+    lost.iter().any(|words| error.contains(words)) || names_a_server_error(&error)
+}
+
+/// Whether `error` gives an HTTP status of 500 or more, as in "status code 503".
+fn names_a_server_error(error: &str) -> bool {
+    let words = error.split(|c: char| !c.is_ascii_alphanumeric());
+    let words: Vec<_> = words.filter(|w| !w.is_empty()).collect();
+    words.windows(2).any(|pair| {
+        let status = pair[1].len() == 3 && pair[1].starts_with('5');
+        status
+            && pair[1].bytes().all(|b| b.is_ascii_digit())
+            && ["status", "code", "http", "error"].contains(&pair[0])
+    })
 }
 
 /// A call sent once or more that nobody has an answer to.
@@ -112,11 +140,32 @@ pub(super) struct Unanswered {
     /// The key sent in `_meta`.
     pub key: String,
     pub first_sent_ms: u64,
-    /// The agent was shown it since it was last sent.
+    /// Its tries that weren't turned down. None are left once it was answered, and then it is
+    /// kept only for the conversations in `saw`.
     #[serde(default)]
-    pub shown: bool,
+    open: u32,
+    /// The conversations that were shown it since it was last sent.
+    #[serde(default)]
+    shown: Vec<String>,
+    /// The conversations that were ever shown it unanswered, and don't know it was answered.
+    #[serde(default)]
+    saw: Vec<String>,
+    /// Somebody is still waiting for its answer.
+    #[serde(skip)]
+    pub under_way: bool,
     #[serde(skip)]
     path: PathBuf,
+}
+
+impl Unanswered {
+    /// It was answered in another conversation after this one was shown it.
+    pub fn answered(&self) -> bool {
+        self.open == 0
+    }
+
+    fn concerns(&self, session: &str) -> bool {
+        !self.answered() || self.saw.iter().any(|s| s == session)
+    }
 }
 
 /// The arguments without the number, so two tries of one thing are the same.
@@ -172,139 +221,319 @@ pub(super) fn fresh_key() -> String {
 
 /// A call on its way. Left alone, it stays written down as unanswered.
 pub(super) struct Sent {
-    path: PathBuf,
-    _locked: File,
+    call: Unanswered,
+    session: String,
+    /// Who had been shown the earlier try this one repeats.
+    had_shown: Vec<String>,
+    _under_way: File,
 }
 
-impl Sent {
-    /// It was answered, or never went.
-    pub fn settle(self) {
-        // Still there, it only shows the agent one call too many.
-        let _ = std::fs::remove_file(&self.path);
-    }
+/// A first try of something, about to be sent.
+pub(super) struct New<'a> {
+    pub server: &'a str,
+    pub tool: &'a str,
+    pub thing: &'a str,
+    pub asked: String,
+    pub number: &'a str,
+    pub key: &'a str,
+    pub now_ms: u64,
+    pub session: &'a str,
+    /// The calls of the same thing this one was decided on.
+    pub known: &'a [Unanswered],
+}
+
+/// Somebody sent the same thing, or had it answered, after this call was decided on.
+#[derive(Debug)]
+pub(super) struct Overtaken;
+
+/// What a conversation was shown that the files alone don't say.
+struct Told {
+    path: PathBuf,
+    session: String,
+    /// The model reply whose call it was shown to: the reply's other calls were written before.
+    reply: Option<u64>,
+    /// The file says it too.
+    saved: bool,
 }
 
 /// The bundle's `state/mcp/unanswered/`, a file for each call.
 pub(super) struct Book {
     dir: PathBuf,
-    /// Reading a file takes its lock for a moment, which must not look like a call under way.
-    reading: Mutex<()>,
+    told: Mutex<Vec<Told>>,
 }
 
 impl Book {
     pub fn new(bundle_root: &Path) -> Self {
         Self {
             dir: bundle_root.join("state").join("mcp").join("unanswered"),
-            reading: Mutex::default(),
+            told: Mutex::default(),
         }
     }
 
-    /// The unanswered calls of `tool`, oldest first: of the same `thing`, and of others.
-    pub fn of(&self, server: &str, tool: &str, thing: &str) -> (Vec<Unanswered>, Vec<Unanswered>) {
-        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        let mut found: Vec<_> = files
-            .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
-            .filter_map(|f| Some(open(&f.path())?.1))
-            .filter(|u| u.server == server && u.tool == tool)
-            .collect();
-        found.sort_by_key(|u| u.first_sent_ms);
-        found.into_iter().partition(|u| u.thing == thing)
+    /// Held while the files are read or written, by every `Book` of this bundle in any process.
+    fn turn(&self) -> Option<File> {
+        let file = open_lock(&self.dir.join("book.lock"))?;
+        file.lock().ok()?;
+        Some(file)
     }
 
-    /// Notes that the agent has been shown `call`. False when that couldn't be saved.
-    pub fn show(&self, call: &Unanswered) -> bool {
-        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        let shown = Unanswered {
-            shown: true,
-            ..call.clone()
-        };
-        open(&call.path).is_some_and(|(mut file, _)| write(&mut file, &shown).is_ok())
+    fn told(&self) -> std::sync::MutexGuard<'_, Vec<Told>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Writes down another try of `call`, before it is sent. `None` when it can't be.
-    pub fn again(&self, call: &Unanswered) -> Option<Sent> {
-        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut file, _) = open(&call.path)?;
-        let sent = Unanswered {
-            shown: false,
-            ..call.clone()
-        };
-        write(&mut file, &sent).ok()?;
-        Some(Sent {
-            path: call.path.clone(),
-            _locked: file,
-        })
-    }
-
-    /// Writes down a first try, before it is sent. `None` when it can't be: the call goes anyway.
-    #[allow(clippy::too_many_arguments)]
-    pub fn first(
+    /// The unanswered calls of `tool`, oldest first: of the same `thing`, and of others. Among
+    /// the same are those `session` was shown and doesn't know were answered since.
+    pub fn of(
         &self,
         server: &str,
         tool: &str,
         thing: &str,
-        asked: String,
-        number: &str,
-        key: &str,
-        now_ms: u64,
-    ) -> Option<Sent> {
-        std::fs::create_dir_all(&self.dir).ok()?;
-        let name = hex(&format!("{server}\0{tool}\0{key}"));
-        let path = self.dir.join(format!("{name}.json"));
-        // Locked and written under a name nobody reads, so it is never seen half made.
-        let making = self.dir.join(format!("{name}.{}", fresh_key()));
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&making).ok()?;
-        let call = Unanswered {
-            server: server.into(),
-            tool: tool.into(),
-            thing: thing.into(),
-            asked,
-            number: number.into(),
-            key: key.into(),
-            first_sent_ms: now_ms,
-            shown: false,
-            path: path.clone(),
-        };
-        let made = file.try_lock().is_ok()
-            && write(&mut file, &call).is_ok()
-            && std::fs::rename(&making, &path).is_ok();
-        if !made {
-            let _ = std::fs::remove_file(&making);
-            return None;
+        session: &str,
+    ) -> (Vec<Unanswered>, Vec<Unanswered>) {
+        let _turn = self.turn();
+        let (same, mut others): (Vec<_>, Vec<_>) = self
+            .all(server, tool)
+            .into_iter()
+            .filter(|u| u.concerns(session))
+            .partition(|u| u.thing == thing);
+        others.retain(|u| !u.answered());
+        (same, others)
+    }
+
+    fn all(&self, server: &str, tool: &str) -> Vec<Unanswered> {
+        let files = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let mut found: Vec<_> = files
+            .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
+            .filter_map(|f| read(&f.path()))
+            .filter(|u| u.server == server && u.tool == tool)
+            .map(|u| Unanswered {
+                under_way: under_way(&u.path),
+                ..u
+            })
+            .collect();
+        found.sort_by_key(|u| u.first_sent_ms);
+        found
+    }
+
+    /// Whether `session` was shown `call` since it was last sent, in time for `reply` to know.
+    pub fn was_shown(&self, call: &Unanswered, session: &str, reply: Option<u64>) -> bool {
+        let told = self.told();
+        let told = told
+            .iter()
+            .find(|t| t.path == call.path && t.session == session);
+        if told.is_some_and(|t| reply.is_some() && t.reply == reply) {
+            return false;
         }
-        Some(Sent {
-            path,
-            _locked: file,
-        })
+        told.is_some_and(|t| !t.saved) || call.shown.iter().any(|s| s == session)
+    }
+
+    /// Notes that `session` is being shown `call`, in answer to a call of `reply`.
+    pub fn show(&self, call: &Unanswered, session: &str, reply: Option<u64>) {
+        let _turn = self.turn();
+        let mut now = read(&call.path).unwrap_or_else(|| Unanswered {
+            open: 0,
+            shown: Vec::new(),
+            saw: Vec::new(),
+            ..call.clone()
+        });
+        if now.answered() && !call.answered() {
+            // Answered while it was being looked up, which this conversation has yet to learn.
+            add(&mut now.saw, session);
+        } else {
+            add(&mut now.shown, session);
+            if !now.answered() {
+                add(&mut now.saw, session);
+            }
+        }
+        let saved = write(&now).is_ok();
+        let mut told = self.told();
+        told.retain(|t| t.path != call.path || t.session != session);
+        told.push(Told {
+            path: call.path.clone(),
+            session: session.into(),
+            reply,
+            saved,
+        });
+    }
+
+    fn forget_told(&self, path: &Path) {
+        self.told().retain(|t| t.path != path);
+    }
+
+    /// Writes down another try of `call`, before it is sent. `None` when it can't be.
+    pub fn again(&self, call: &Unanswered, session: &str) -> Option<Sent> {
+        let _turn = self.turn();
+        self.forget_told(&call.path);
+        let mut now = read(&call.path).unwrap_or_else(|| Unanswered {
+            open: 0,
+            ..call.clone()
+        });
+        now.open += 1;
+        let had_shown = std::mem::take(&mut now.shown);
+        sending(now, session, had_shown)
+    }
+
+    /// Writes down a first try, before it is sent. `None` when it can't be: the call goes anyway.
+    pub fn first(&self, new: New<'_>) -> Result<Option<Sent>, Overtaken> {
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return Ok(None);
+        }
+        let _turn = self.turn();
+        let mut all = self.all(new.server, new.tool);
+        all.retain(|u| u.thing == new.thing && u.concerns(new.session));
+        let known = |u: &Unanswered| {
+            let mut known = new.known.iter();
+            known.any(|k| k.path == u.path && k.answered() == u.answered())
+        };
+        if !all.iter().all(known) {
+            return Err(Overtaken);
+        }
+        // This conversation knows of these now.
+        for mut answered in all.into_iter().filter(Unanswered::answered) {
+            answered.saw.retain(|s| s != new.session);
+            self.keep_answered(&answered);
+        }
+        let name = hex(&format!("{}\0{}\0{}", new.server, new.tool, new.key));
+        let call = Unanswered {
+            server: new.server.into(),
+            tool: new.tool.into(),
+            thing: new.thing.into(),
+            asked: new.asked,
+            number: new.number.into(),
+            key: new.key.into(),
+            first_sent_ms: new.now_ms,
+            open: 1,
+            shown: Vec::new(),
+            saw: Vec::new(),
+            under_way: false,
+            path: self.dir.join(format!("{name}.json")),
+        };
+        Ok(sending(call, new.session, Vec::new()))
+    }
+
+    /// Keeps an answered call for the conversations that still think it wasn't, if any.
+    fn keep_answered(&self, call: &Unanswered) {
+        if call.saw.is_empty() || write(call).is_err() {
+            // Still there, it only shows the agent one call too many.
+            let _ = std::fs::remove_file(&call.path);
+            let _ = std::fs::remove_file(lock_path(&call.path));
+        }
+    }
+
+    /// It was done: nothing is left open.
+    pub fn settle(&self, sent: &Sent) {
+        let _turn = self.turn();
+        self.forget_told(&sent.call.path);
+        let Some(mut now) = read(&sent.call.path) else {
+            return;
+        };
+        now.open = 0;
+        now.shown.clear();
+        now.saw.retain(|s| *s != sent.session);
+        self.keep_answered(&now);
+    }
+
+    /// Nobody knows whether it took effect. Another try of it may have been answered, and struck
+    /// it off, while this one was on its way.
+    pub fn leave_open(&self, sent: &Sent) {
+        let _turn = self.turn();
+        let mut now = read(&sent.call.path).unwrap_or_else(|| Unanswered {
+            open: 0,
+            ..sent.call.clone()
+        });
+        if now.answered() {
+            now.open = 1;
+            now.shown.clear();
+            let _ = write(&now);
+        }
+    }
+
+    /// This try was turned down, which says nothing about the others: with one of those left it
+    /// stays open, and whoever had seen it needn't see it again.
+    pub fn turned_down(&self, sent: &Sent) {
+        let _turn = self.turn();
+        let Some(mut now) = read(&sent.call.path) else {
+            return;
+        };
+        if now.answered() {
+            return;
+        }
+        now.open -= 1;
+        if now.answered() {
+            // Every try was turned down, so there is nothing to tell anyone.
+            now.saw.clear();
+            self.keep_answered(&now);
+            return;
+        }
+        for session in &sent.had_shown {
+            add(&mut now.shown, session);
+        }
+        let _ = write(&now);
     }
 }
 
-/// The call in the file at `path`, locked. `None` while it is still under way.
-fn open(path: &Path) -> Option<(File, Unanswered)> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock | TryLockError::Error(_)) => return None,
+fn add(sessions: &mut Vec<String>, session: &str) {
+    if !sessions.iter().any(|s| s == session) {
+        sessions.push(session.into());
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
-    // The first value alone: a rewrite cut off halfway can leave old bytes after it.
-    let mut values = serde_json::Deserializer::from_str(&text).into_iter();
-    let mut call: Unanswered = values.next()?.ok()?;
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    path.with_extension("lock")
+}
+
+fn open_lock(path: &Path) -> Option<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.open(path).ok()
+}
+
+/// Two tries of one call can be on their way at once, so each holds a share of the lock.
+fn sending(call: Unanswered, session: &str, had_shown: Vec<String>) -> Option<Sent> {
+    let lock = open_lock(&lock_path(&call.path))?;
+    lock.try_lock_shared().ok()?;
+    if write(&call).is_err() {
+        if !call.path.exists() {
+            let _ = std::fs::remove_file(lock_path(&call.path));
+        }
+        return None;
+    }
+    Some(Sent {
+        call,
+        session: session.into(),
+        had_shown,
+        _under_way: lock,
+    })
+}
+
+fn under_way(path: &Path) -> bool {
+    let lock = File::open(lock_path(path));
+    lock.is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+fn read(path: &Path) -> Option<Unanswered> {
+    let mut call: Unanswered = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     call.path = path.into();
-    Some((file, call))
+    Some(call)
 }
 
-fn write(file: &mut File, call: &Unanswered) -> std::io::Result<()> {
-    let text = serde_json::to_vec(call)?;
-    file.rewind()?;
-    file.write_all(&text)?;
-    file.set_len(text.len() as u64)?;
+/// Under a name nobody reads first, so it is never seen half made.
+fn write(call: &Unanswered) -> std::io::Result<()> {
+    let making = call.path.with_extension(fresh_key());
+    let made = make(&making, call).and_then(|()| std::fs::rename(&making, &call.path));
+    if made.is_err() {
+        let _ = std::fs::remove_file(&making);
+    }
+    made
+}
+
+fn make(path: &Path, call: &Unanswered) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(&serde_json::to_vec(call)?)?;
     // It has to outlast the machine going down, too.
     file.sync_data()
 }
@@ -376,44 +605,185 @@ mod tests {
         assert_ne!(fresh_key(), fresh_key());
     }
 
+    fn try_it(
+        book: &Book,
+        key: &str,
+        session: &str,
+        known: &[Unanswered],
+    ) -> Result<Option<Sent>, Overtaken> {
+        book.first(New {
+            server: "shop",
+            tool: "buy",
+            thing: "t",
+            asked: "{}".into(),
+            number: key,
+            key,
+            now_ms: 1,
+            session,
+            known,
+        })
+    }
+
+    fn shop(book: &Book, key: &str) -> Option<Sent> {
+        try_it(book, key, "a", &[]).unwrap()
+    }
+
+    fn left_to(book: &Book, session: &str) -> Vec<Unanswered> {
+        book.of("shop", "buy", "t", session).0
+    }
+
+    fn left(book: &Book) -> Vec<Unanswered> {
+        left_to(book, "a")
+    }
+
     #[test]
-    fn a_call_under_way_is_not_unanswered_and_one_left_is() {
+    fn an_error_that_lost_touch_is_told_from_one_that_says_no() {
+        for lost in [
+            "Server disconnected without sending a response.",
+            "Remote end closed connection without response",
+            "TypeError: fetch failed",
+            "Request failed with status code 503",
+            "HTTP 500",
+        ] {
+            assert!(leaves_open(lost), "{lost}");
+        }
+        for no in ["card declined", "status code 402", "over the limit of 500"] {
+            assert!(!leaves_open(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_call_is_under_way_until_nobody_waits_for_it_and_gone_once_settled() {
         let root = tempfile::tempdir().unwrap();
         let book = Book::new(root.path());
-        let first = |key| book.first("shop", "buy", "t", "{}".into(), key, key, 1);
-        let unanswered = || book.of("shop", "buy", "t").0;
-        let sent = first("k").unwrap();
-        assert_eq!(unanswered(), []);
+        assert_eq!(left(&book), []);
+        let sent = shop(&book, "k").unwrap();
+        // Another `Book` of the same bundle sees it too.
+        assert!(left(&Book::new(root.path()))[0].under_way);
         drop(sent);
-        let left = unanswered();
-        assert_eq!((left.len(), left[0].shown), (1, false));
-        assert!(book.of("shop", "sell", "t").0.is_empty());
-        assert_eq!(book.of("shop", "buy", "other").1, left);
+        let open = left(&book);
+        assert!(open.len() == 1 && !open[0].under_way);
+        assert!(book.of("shop", "sell", "t", "a").0.is_empty());
+        assert_eq!(book.of("shop", "buy", "other", "a").1, open);
 
-        assert!(book.show(&left[0]));
-        assert!(unanswered()[0].shown);
-        let again = book.again(&left[0]).unwrap();
-        assert!(book.again(&left[0]).is_none() && !book.show(&left[0]));
-        drop(again);
-        let left = unanswered();
-        assert_eq!((left[0].shown, left[0].number.as_str()), (false, "k"));
-        book.again(&left[0]).unwrap().settle();
-        assert_eq!(unanswered(), []);
+        // Two tries of it at once, under its number: one is answered, the other never.
+        let one = book.again(&open[0], "a").unwrap();
+        let two = book.again(&open[0], "a").unwrap();
+        book.settle(&one);
+        assert_eq!(left(&book), []);
+        book.leave_open(&two);
+        drop((one, two));
+        assert_eq!(left(&book), open);
+        book.settle(&book.again(&open[0], "a").unwrap());
+        assert_eq!(left(&book), []);
+    }
 
-        // One that can't be written down is still sent, and leaves nothing half made.
+    #[test]
+    fn each_conversation_is_shown_a_call_once_for_every_time_it_is_sent() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        drop(shop(&book, "k"));
+        let shown_to = |who: &str, reply| book.was_shown(&left(&book)[0], who, Some(reply));
+        book.show(&left(&book)[0], "a", Some(1));
+        // The reply it was shown to had already written its other calls.
+        assert!(!shown_to("a", 1));
+        assert!(shown_to("a", 2) && !shown_to("b", 2));
+
+        let again = book.again(&left(&book)[0], "a").unwrap();
+        assert!(!shown_to("a", 2));
+        book.turned_down(&again);
+        assert!(shown_to("a", 2) && !shown_to("b", 2));
+    }
+
+    #[test]
+    fn a_conversation_that_saw_it_unanswered_is_told_it_was_answered() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        let sent = shop(&book, "k").unwrap();
+        let open = left(&book).remove(0);
+        book.show(&open, "b", None);
+        book.settle(&sent);
+        // Answered while "c" was having it looked up.
+        book.show(&open, "c", None);
+        assert_eq!(left(&book), []);
+        for who in ["b", "c"] {
+            let news = left_to(&book, who);
+            assert!(news[0].answered() && !book.was_shown(&news[0], who, None));
+            book.show(&news[0], who, None);
+            let news = left_to(&book, who);
+            assert!(book.was_shown(&news[0], who, None));
+            // Its next one is a new call, and nothing of the first is left for it.
+            book.settle(&try_it(&book, who, who, &news).unwrap().unwrap());
+            assert_eq!(left_to(&book, who), []);
+        }
+        let mut files = std::fs::read_dir(&book.dir).unwrap().flatten();
+        assert!(!files.any(|f| f.path().extension().is_some_and(|e| e == "json")));
+    }
+
+    #[test]
+    fn a_call_stays_open_until_every_try_of_it_is_turned_down() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        let first = shop(&book, "k").unwrap();
+        let second = book.again(&left(&book)[0], "b").unwrap();
+        book.turned_down(&first);
+        assert_eq!(left(&book).len(), 1);
+        book.turned_down(&second);
+        assert_eq!(left(&book), []);
+    }
+
+    #[test]
+    fn a_first_try_is_not_sent_past_one_it_did_not_know_of() {
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        drop(shop(&book, "k"));
+        assert!(try_it(&book, "other", "a", &[]).is_err());
+        assert!(try_it(&book, "other", "a", &left(&book)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_book_that_cannot_be_written_holds_nothing_back() {
+        let root = tempfile::tempdir().unwrap();
         let taken = root.path().join("file");
         std::fs::write(&taken, "").unwrap();
-        let nowhere = Book::new(&taken);
-        assert!(
-            nowhere
-                .first("s", "t", "t", String::new(), "k", "k", 1)
-                .is_none()
-        );
+        assert!(shop(&Book::new(&taken), "k").is_none());
+
+        let book = Book::new(root.path());
+        drop(shop(&book, "k"));
         std::fs::write(book.dir.join("bad.json"), "{").unwrap();
         let name = hex("shop\0buy\0blocked");
         std::fs::create_dir_all(book.dir.join(format!("{name}.json/in-the-way"))).unwrap();
-        assert!(first("blocked").is_none());
-        assert_eq!(unanswered(), []);
-        assert_eq!(std::fs::read_dir(&book.dir).unwrap().count(), 2);
+        assert!(
+            try_it(&book, "blocked", "a", &left(&book))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(left(&book).len(), 1);
+        let names = std::fs::read_dir(&book.dir).unwrap().flatten();
+        let half_made = |name: String| ![".json", ".lock"].iter().any(|end| name.ends_with(end));
+        let names: Vec<_> = names
+            .map(|f| f.file_name().into_string().unwrap())
+            .collect();
+        assert!(!names.into_iter().any(half_made));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_shown_when_that_cannot_be_saved_is_still_shown_only_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let book = Book::new(root.path());
+        drop(shop(&book, "k"));
+        let allow = |mode| {
+            std::fs::set_permissions(&book.dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        let call = left(&book).remove(0);
+        book.show(&call, "a", None);
+        let shown = book.was_shown(&left(&book)[0], "a", None);
+        allow(0o700);
+        assert!(shown);
+        book.again(&call, "a").unwrap();
+        assert!(!book.was_shown(&left(&book)[0], "a", None));
     }
 }
