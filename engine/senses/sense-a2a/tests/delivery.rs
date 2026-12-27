@@ -476,6 +476,12 @@ fn busy_requires_a_correlated_whole_refusal_and_does_not_break_local_health() {
             429,
             r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012,"message":"busy","data":{"partial":true}}}"#,
         ),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012,"message":"busy","partial":true}}"#,
+        ),
+        (429, r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012}}"#),
+        (200, busy),
     ]);
     let rig = Rig::new(Some(&url), None);
     for key in ["one", "two"] {
@@ -486,7 +492,14 @@ fn busy_requires_a_correlated_whole_refusal_and_does_not_break_local_health() {
         rig.handler.health().report(true).consecutive_send_failures,
         0
     );
-    for key in ["no-id", "both", "partial"] {
+    for key in [
+        "no-id",
+        "both",
+        "partial",
+        "extra",
+        "incomplete",
+        "wrong-status",
+    ] {
         let err = rig.send(key).unwrap_err();
         assert_ne!(err.data.unwrap()["whole_message"], true);
     }

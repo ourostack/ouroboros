@@ -112,11 +112,11 @@ fn json_rpc_answer(status: u16, body: &str, id: &str) -> Option<Direct> {
             .and_then(Value::as_str)
             .unwrap_or("no reason given");
         let handoffs = error["data"][KEY_HANDOFFS_FIELD].clone();
-        let whole_busy = ours
-            && status == 429
+        // Only the complete reply our intake sends is a refusal of the entire message.
+        // Extra fields can describe partial acceptance; leave those to reconciliation.
+        let whole_busy = status == 429
             && code == code::BACKPRESSURE
-            && answer.get("result").is_none()
-            && error["data"].is_null();
+            && answer == json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":reason}});
         return Some(Direct::Refused {
             code,
             reason: reason.to_string(),
