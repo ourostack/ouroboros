@@ -2795,6 +2795,29 @@ pub fn build_base_tools_with_credentials(
     spec: BaseToolsSpec<'_>,
     credentials: Option<Arc<CredentialManager>>,
 ) -> (Arc<dyn ToolExecutor>, Arc<JobManager>) {
+    let mcp = Arc::clone(&spec.mcp_tools);
+    let (tools, jobs) = build_tool_set(spec, credentials);
+    (tools.with_mcp(mcp), jobs)
+}
+
+/// Share the built-ins, but let each turn bind its own listing of the configured servers.
+pub(crate) struct ToolSet {
+    members: Vec<Arc<dyn ToolExecutor>>,
+    mcp_position: usize,
+}
+
+impl ToolSet {
+    pub(crate) fn with_mcp(&self, mcp: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
+        let mut tools = self.members.clone();
+        tools.insert(self.mcp_position, mcp);
+        Arc::new(CompositeTools::new(tools))
+    }
+}
+
+pub(crate) fn build_tool_set(
+    spec: BaseToolsSpec<'_>,
+    credentials: Option<Arc<CredentialManager>>,
+) -> (ToolSet, Arc<JobManager>) {
     let jobs_dir = spec.bundle_root.join("state").join("jobs");
     let overflow_dir = spec.bundle_root.join("state").join("overflow");
     let jobs = Arc::new(JobManager::new(
@@ -2869,8 +2892,8 @@ pub fn build_base_tools_with_credentials(
         Arc::new(shell),
         Arc::new(web),
         Arc::new(web_search),
-        spec.mcp_tools,
     ];
+    let mcp_position = members.len();
     if let Some(home) = spec.messages_home {
         members.push(Arc::new(MessagesTools {
             home,
@@ -2881,7 +2904,13 @@ pub fn build_base_tools_with_credentials(
         }));
     }
     members.extend(spec.extra);
-    (Arc::new(CompositeTools::new(members)), jobs)
+    (
+        ToolSet {
+            members,
+            mcp_position,
+        },
+        jobs,
+    )
 }
 
 /// What one turn's sub-agents run with: its model, tools, policy and config. Each turn builds

@@ -2,8 +2,8 @@
 //! version in agent.json is the last one that worked, including for the next daemon start.
 
 use super::{
-    Client, Connection, McpClientTools, McpEntryTransport, McpServerEntry, ServerSlot, ServerState,
-    Startup, Status, parse_entries,
+    Client, Connection, McpClientTools, McpEntryTransport, McpServerEntry, Server, ServerSlot,
+    ServerState, Startup, Status, parse_entries,
 };
 use crate::agent_json::{McpEdit, edit_mcp};
 use crate::heart::copies::Turn;
@@ -135,7 +135,7 @@ impl Package {
         let behind = now
             .zip(self.published.as_ref())
             .map(|(now, new)| new.cmp_precedence(now).is_gt());
-        let choice = config.map(|root| mode(root, &slot.entry.name));
+        let choice = config.map(|root| mode(root, &slot.server.entry.name));
         json!({
             "name": FRIENDS,
             "mode": choice,
@@ -163,7 +163,7 @@ fn running(client: &Client, launch: &Version) -> Option<Version> {
 }
 
 pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
-    if !slots.iter().any(|slot| version(&slot.entry).is_some()) {
+    if !slots.iter().any(|slot| version(&slot.server.entry).is_some()) {
         return;
     }
     let Ok((_, config)) = read_config(root) else {
@@ -171,8 +171,8 @@ pub(super) fn identify(root: &Path, slots: &mut [ServerSlot]) {
     };
     let entries = parse_entries(&config).0;
     for slot in slots {
-        if let Some(launch) = version(&slot.entry)
-            && entries.contains(&slot.entry)
+        if let Some(launch) = version(&slot.server.entry)
+            && entries.contains(&slot.server.entry)
         {
             slot.package = Some(Package {
                 launch,
@@ -247,7 +247,7 @@ impl ServerSlot {
             package.check_error = Some("cannot read agent.json; updates held".into());
             return None;
         };
-        if mode(&config, &self.entry.name) != "auto" {
+        if mode(&config, &self.server.entry.name) != "auto" {
             package.rollback = None;
             return None;
         }
@@ -273,7 +273,7 @@ impl ServerSlot {
             return None;
         }
         let entries = parse_entries(&config).0;
-        let ours = entries.iter().find(|e| same_launch(&self.entry, e));
+        let ours = entries.iter().find(|e| same_launch(&self.server.entry, e));
         let Some(saved) = ours.and_then(version) else {
             package.held = Some("server settings changed; run `ouro-v2 restart`".into());
             return None;
@@ -321,7 +321,7 @@ impl ServerSlot {
             ServerState::Down if self.previous_start.strong_count() == 0 => None,
             _ => return None,
         };
-        let mut entry = self.entry.clone();
+        let mut entry = self.server.entry.clone();
         let McpEntryTransport::Stdio { args, .. } = &mut entry.transport else {
             return None;
         };
@@ -399,20 +399,19 @@ impl McpClientTools {
             return;
         };
         let latest = url.map(published);
-        let indices: Vec<_> = self
+        let servers: Vec<_> = self
             .lock_inner()
             .slots
             .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
+            .filter(|s| {
                 s.package
                     .as_ref()
-                    .filter(|p| latest.is_some() || p.pending)
-                    .map(|_| i)
+                    .is_some_and(|p| latest.is_some() || p.pending)
             })
+            .map(|s| Arc::clone(&s.server))
             .collect();
-        for idx in indices {
-            let Ok(restarting) = self.restart_locks[idx].try_lock() else {
+        for server in servers {
+            let Ok(restarting) = server.restart.try_lock() else {
                 continue;
             };
             let config = read_config(&self.bundle_root);
@@ -421,7 +420,10 @@ impl McpClientTools {
                 if inner.closed {
                     return;
                 }
-                inner.slots[idx].candidate(latest.as_ref(), config, turn)
+                // An edit may remove or replace the server at any point before the swap.
+                inner
+                    .slot(&server)
+                    .and_then(|slot| slot.candidate(latest.as_ref(), config, turn))
             };
             let Some(candidate) = candidate else { continue };
             // A call to a server that is down waits for the new release's answer. One to a server
@@ -437,7 +439,10 @@ impl McpClientTools {
             if inner.closed {
                 return;
             }
-            let slot = &mut inner.slots[idx];
+            let Some(slot) = inner.slot(&server) else {
+                drop(inner);
+                continue;
+            };
             // A restart or a call may have won the race during discovery. Never take a
             // live call's connection away or replace a different generation.
             let in_use = match (&slot.state, &candidate.previous) {
@@ -495,11 +500,15 @@ impl McpClientTools {
             }
             package.rollback = None;
             package.launch = next;
-            slot.entry = candidate.entry;
+            slot.server = Arc::new(Server {
+                entry: candidate.entry,
+                binding: server.binding.clone(),
+                restart: Arc::clone(&server.restart),
+            });
             slot.tools = conn.tools;
             slot.boot_failures = 0;
             slot.boot_retry_at = None;
-            slot.stderr_file = self.keep_stderr(&slot.entry.name, None);
+            slot.stderr_file = self.keep_stderr(&slot.server.entry.name, None);
             let retired = std::mem::replace(
                 &mut slot.state,
                 ServerState::Connected {
