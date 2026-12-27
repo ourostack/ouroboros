@@ -9,6 +9,7 @@ import { execFileSync, spawn, execSync } from "child_process"
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { Duplex } from "node:stream"
 import { getAgentBundlesRoot, getAgentRoot, getRepoRoot, PROVIDER_CREDENTIALS, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { installOuroCommand as defaultInstallOuroCommand } from "../versioning/ouro-path-installer"
@@ -160,6 +161,20 @@ export async function defaultStartDaemonForFrontend(
 
 function defaultWriteStdout(text: string): void {
   process.stdout.write(text.endsWith("\n") ? text : `${text}\n`)
+}
+
+export function stdoutPipeWriter(stdout: NodeJS.WritableStream & { isTTY?: boolean }): OuroCliDeps["writePipe"] {
+  // Node makes stdout a two-way stream for a pipe and a write-only one for a file.
+  if (stdout.isTTY || !(stdout instanceof Duplex)) return undefined
+  return text => new Promise((resolve, reject) => {
+    stdout.once("error", reject)
+    stdout.write(text, error => {
+      // A failed write also emits 'error' after this callback.
+      if (error) return reject(error)
+      stdout.off("error", reject)
+      resolve()
+    })
+  })
 }
 
 /* v8 ignore start -- thin terminal adapter around process stdout @preserve */
@@ -940,6 +955,7 @@ export function createDefaultOuroCliDeps(socketPath = DEFAULT_DAEMON_SOCKET_PATH
       process.exitCode = Math.max(current, code)
     },
     writeRaw: defaultWriteRaw,
+    writePipe: stdoutPipeWriter(process.stdout),
     isTTY: process.stdout.isTTY === true,
     checkSocketAlive: checkDaemonSocketAlive,
     cleanupStaleSocket: defaultCleanupStaleSocket,
