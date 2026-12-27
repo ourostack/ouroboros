@@ -1,0 +1,39 @@
+name: one-test
+on:
+  push:
+    branches: ["scratch/burst-once"]
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: |
+          set -o pipefail
+          cargo fmt --all --check
+          cargo clippy --locked -p ouro-sense-host --all-targets -- -D warnings 2>&1 | tail -40
+          cargo test --locked -p ouro-sense-host 2>&1 | grep -E 'FAILED|panicked|test result|error' | tail -40
+          echo "=== without the fix, expected to fail the new assertion"
+          git fetch -q --depth 1 origin 53659d56f365362d77ccbeaacb77f79f658e6acc
+          git checkout -q FETCH_HEAD -- crates/ouro-sense-host/src
+          cargo test --locked -p ouro-sense-host -- a_turn_is_addressed_to_the_thread 2>&1 | grep -E '^test |left:|right:|panicked' > /tmp/old.txt || true
+          cat /tmp/old.txt
+          test "$(grep -c '^test .*FAILED' /tmp/old.txt)" = 1
+
