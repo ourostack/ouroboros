@@ -112,12 +112,39 @@ fn result(name: &str, input: &Value) -> &'static str {
     }
 }
 
+/// A day of till records, so a long chat has the bulk that a working one does.
+fn till_rows(seed: usize) -> String {
+    let goods = ["sourdough", "rye", "croissant", "mince pies", "tea", "flat white", "tart"];
+    let row = |i: usize| {
+        let n = seed * 31 + i * 17;
+        format!(
+            "\n{:02}:{:02} {}x {} {}.{}0 {}",
+            7 + i / 24,
+            i % 24 * 2,
+            1 + n % 3,
+            goods[n % 7],
+            1 + n % 9,
+            n % 10,
+            if n % 4 == 0 { "cash" } else { "card" }
+        )
+    };
+    (0..216).map(row).collect()
+}
+
 fn play(case: &Value, arm: &str, model: &str, exec: &dyn ModelExecutor) -> Result<Value, String> {
     let list = |key: &str| case[key].as_array().unwrap().clone();
     let mut messages: Vec<Message> = list("history")
         .iter()
         .map(|m| match m[0].as_str() {
-            Some("user") => Message::user_text(m[1].as_str().unwrap()),
+            Some("user") => {
+                let text = m[1].as_str().unwrap();
+                let rows = if arm.ends_with("-long") && text.starts_with("[close of day") {
+                    till_rows(text.len())
+                } else {
+                    String::new()
+                };
+                Message::user_text(format!("{text}{rows}"))
+            }
             _ => Message::assistant_text(m[1].as_str().unwrap()),
         })
         .collect();
@@ -225,6 +252,10 @@ fn main() {
     for round in 0..rounds.parse::<usize>().unwrap() {
         for case in &cases {
             for arm in arms.split(',') {
+                // The long chat only asks how often the words are missed.
+                if arm.ends_with("-long") && case["want"] == "go" {
+                    continue;
+                }
                 work.push((round, case, arm));
             }
         }
