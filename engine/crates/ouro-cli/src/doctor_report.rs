@@ -25,6 +25,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         probe,
         Daemon::model_offer_diagnostics,
         |d| d.probe_lane_models(&|_, _| true),
+        &daemon.sign_in_context(),
         &crate::doctor_build::gh_api,
     )
 }
@@ -35,6 +36,7 @@ pub(super) fn report_with(
     probe: bool,
     offers: impl FnOnce(&Daemon) -> Vec<Diagnostic>,
     ask_models: impl FnOnce(&Daemon) -> Vec<ouro_daemon::providers::LaneProbe>,
+    sign_ins: &ouro_providers::BuildContext,
     github: crate::doctor_build::Github<'_>,
 ) -> Value {
     let database = database_lock(daemon.bundle().root());
@@ -111,9 +113,8 @@ pub(super) fn report_with(
     let lane = |l: &ouro_mind::Lane| json!({"provider": l.provider, "model": l.model, "complete": l.is_complete()});
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
-    let (custody, readable) = if probe {
-        let (mut found, readable, sign_ins) = crate::doctor_custody::probe(daemon);
-        data["tool_sign_ins"] = sign_ins;
+    if probe {
+        let mut found = crate::doctor_custody::probe(daemon, sign_ins, &mut data);
         // After the probe opened the vault, which makes the second copy.
         if let Some(kept) = UnlockKept::find(
             &agent_cfg.vault,
@@ -126,18 +127,12 @@ pub(super) fn report_with(
         }
         #[cfg(target_os = "macos")]
         found.extend(login_custody());
-        (found, readable)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    if !readable.is_empty() {
-        data["vault_provider_copies"] = json!(readable);
+        if !found.is_empty() {
+            data["ok"] = json!(false);
+            crate::doctor_fix::add_findings(&mut data, &found);
+        }
     }
     use ouro_daemon::senses::peers::this_kvm;
-    if !custody.is_empty() {
-        data["ok"] = json!(false);
-        crate::doctor_fix::add_findings(&mut data, &custody);
-    }
     if probe {
         let probes = ask_models(daemon);
         // A model never asked for want of a credential already has that credential's finding.
@@ -292,7 +287,7 @@ pub(super) fn report_with(
         data["credential_waits"] = json!(waits);
     }
     // After the models were asked, since this process then knows how each sign-in was taken too.
-    let checked = daemon.check_sign_ins();
+    let checked = ouro_daemon::providers::check_sign_ins(daemon.credentials(), sign_ins);
     let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
     let running = status.as_ref().map(|s| &s["sign_ins"]);
     if let Some(sign_ins) = copilot_sign_ins(checked.both.as_deref(), &here, running, &folder) {
@@ -2104,22 +2099,53 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             .filter(finding)
             .filter(|d| custody(d))
             .map(|d| Line {
-                problem: (d["code"] == LOGIN_UNVERIFIED).then(|| LOGIN_WARNING.into()),
+                problem: (d["code"] == LOGIN_UNVERIFIED)
+                    .then(|| LOGIN_WARNING.into())
+                    .or_else(|| crate::doctor_custody::backup_problem(d)),
                 ..Line::red("custody", d)
             }),
     );
     if let Some(providers) = data["vault_provider_copies"].as_array() {
-        out.push(Line::green(
-            "custody",
-            format!(
-                "read from the agent's vault: {}",
-                providers
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ));
+        for provider in providers.iter().filter_map(Value::as_str) {
+            let copy = &data["vault_provider_health"][provider];
+            let drift = if copy["token_differs"] == true {
+                "; its token differs from the one here"
+            } else {
+                ""
+            };
+            let backup = format!("`{provider}` vault backup");
+            match copy["status"].as_str() {
+                Some("refused") => continue, // Already red, with its repair, above.
+                Some("verified") => out.push(Line::green(
+                    "custody",
+                    format!("{backup} verified: Copilot listed models with it{drift}"),
+                )),
+                status => {
+                    let check = if status == Some("inconclusive") {
+                        "the /models check was inconclusive"
+                    } else {
+                        "provider not tested"
+                    };
+                    out.push(Line {
+                        unread: true,
+                        problem: Some(backup.clone()),
+                        fix: (status == Some("inconclusive"))
+                            .then(|| "retry `ouro-v2 doctor --probe`".into()),
+                        ..Line::green("custody", format!("{backup} present; {check}{drift}"))
+                    });
+                }
+            }
+        }
+    }
+    if data["second_backup_unread"] == true {
+        out.push(Line {
+            unread: true,
+            problem: Some(format!("`{SECOND_COPILOT}` vault backup")),
+            ..Line::green(
+                "custody",
+                "couldn't tell whether the vault holds a second Copilot sign-in",
+            )
+        });
     }
     if let Some(places) = data["vault_unlock_kept"].as_str() {
         let says = format!("the vault's unlock is in: {places}");
@@ -2882,8 +2908,8 @@ mod tests {
             .into_iter()
             .find(|line| line.area == "custody")
             .unwrap();
-        assert!(custody.ok);
-        assert_eq!(custody.says, "read from the agent's vault: github-copilot");
+        assert!(custody.ok && custody.unread);
+        assert!(custody.says.contains("present; provider not tested"));
     }
 
     #[test]

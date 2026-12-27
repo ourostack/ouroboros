@@ -433,7 +433,7 @@ const COMMANDS: &[Command] = &[
             AGENT,
             Flag::bool_opt(
                 "probe",
-                "Also call each model in each lane's chain (its own and each providerFallback) once, live, with a one-line request",
+                "Also call each model in each lane's chain (its own and each providerFallback) once, live, with a one-line request, and check Copilot vault backups against /models",
             ),
             Flag::str_opt(
                 "sense",
@@ -475,7 +475,7 @@ const COMMANDS: &[Command] = &[
             ),
             Flag::bool_opt(
                 "check",
-                "Check whether a credential is configured without exposing it",
+                "Look up a credential and its source without showing it or testing the provider",
             ),
             Flag::bool_opt("delete", "Remove the stored credential for this provider"),
             Flag::bool_opt(
@@ -3504,36 +3504,42 @@ fn run_auth(
 
     // Default or --check: inspect status without revealing any secret value.
     let status = creds.status(provider, allow_env);
-    let mut out = OutcomeBuilder::done(
-        "auth",
-        if status.configured {
-            format!(
-                "Credential for `{provider}` is configured (source: {}).",
-                status.source.map_or("unknown", CredentialSource::as_str)
-            )
-        } else {
-            format!("No credential configured for `{provider}`.")
-        },
-    );
+    let lookup = match status.source {
+        Some(source) => format!("credential found (source: {})", source.as_str()),
+        // An absent credential and an unreadable store both give no source.
+        None => "credential lookup inconclusive".into(),
+    };
+    let how = format!("{lookup}; provider not tested");
+    let text = format!("auth {provider}: {how}");
+    let mut out = OutcomeBuilder::done("auth", &text);
+    out.postcondition = Postcondition {
+        checked: status.configured,
+        holds: status.configured.then_some(true),
+        how,
+    };
     out.target = Some(AxRef {
         kind: "provider".into(),
         id: provider.into(),
         name: None,
     });
-    out.data = Some(serde_json::to_value(&status).unwrap_or_else(|_| json!({})));
-    out.next = vec![next_step(
-        format!("{TOOL_NAME} auth --provider {named} --credential-stdin --json"),
-        "store a credential for this provider",
-    )];
+    let mut data = json!(status);
+    data["provider_tested"] = json!(false);
+    out.data = Some(data);
+    let bundle = ouro_core::ouro_cli::shell_word(&root.to_string_lossy());
+    out.next = vec![if status.configured {
+        next_step(
+            format!("{TOOL_NAME} doctor --bundle {bundle} --probe --json"),
+            "test the configured lanes and their Copilot backups",
+        )
+    } else {
+        let scope = if allow_env { " --allow-env" } else { "" };
+        next_step(
+            format!("{TOOL_NAME} auth --bundle {bundle} --provider {named} --check{scope} --json"),
+            "retry the credential lookup",
+        )
+    }];
     ExecResult::Outcome {
-        text: format!(
-            "auth {provider}: {}",
-            if status.configured {
-                "configured"
-            } else {
-                "missing"
-            }
-        ),
+        text,
         outcome: Box::new(out),
     }
 }
@@ -6373,6 +6379,57 @@ mod tests {
             .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()))
     }
 
+    #[test]
+    fn auth_check_reports_a_lookup_not_a_provider_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        for present in [true, false] {
+            let creds = keychain_only().with_provider_vault(Arc::new(move |_: &str| {
+                Ok(present.then(|| COPILOT.to_string().into()))
+            }));
+            let args = [
+                "auth",
+                "--provider",
+                "github-copilot",
+                "--second",
+                "--check",
+            ];
+            let Ok(parsed) = parse(&args.map(str::to_string)) else {
+                panic!("auth check must parse")
+            };
+            let ExecResult::Outcome { outcome, text } =
+                run_auth(&parsed, &creds, dir.path(), "ada", &mut Cursor::new([]))
+            else {
+                panic!("auth check must report its lookup")
+            };
+            let plain = render_outcome(&outcome, text.clone(), false);
+            let result = render_outcome(&outcome, text, true);
+            let answer: Value = serde_json::from_str(&result.stdout).unwrap();
+            assert!(ax::validate_outcome(&answer).is_empty());
+            assert_eq!(answer["data"]["configured"], present);
+            assert_eq!(answer["data"]["provider_tested"], false);
+            assert_eq!(answer["data"]["vault_configured"], true);
+            assert_eq!(answer["data"]["source"], json!(present.then_some("vault")));
+            for said in [
+                plain.stdout.as_str(),
+                answer["summary"].as_str().unwrap(),
+                answer["postcondition"]["how"].as_str().unwrap(),
+            ] {
+                assert!(!said.contains("verified") && said.contains("provider not tested"));
+                assert!(said.contains(if present { "vault" } else { "inconclusive" }));
+            }
+            assert_eq!(answer["postcondition"]["checked"], present);
+            assert_eq!(
+                answer["postcondition"]["holds"],
+                json!(present.then_some(true))
+            );
+            assert!(!result.stdout.contains("gho_"));
+            if !present {
+                let retry = answer["next"][0]["command"].as_str().unwrap();
+                assert!(retry.contains("--provider github-copilot --second --check"));
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     mod missing_default_keychain {
         use super::*;
@@ -6387,6 +6444,10 @@ mod tests {
             let clock = Arc::new(ManualClock::new(1_000));
             let transport = Arc::new(FakeTransport::new());
             transport.route(
+                "refused.invalid/models",
+                FakeResponse::new(401, "fixture-only"),
+            );
+            transport.route(
                 "/models",
                 FakeResponse::json(
                     200,
@@ -6399,7 +6460,7 @@ mod tests {
                     "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
                 ),
             );
-            doctor_report::report_with(
+            let data = doctor_report::report_with(
                 daemon,
                 agent,
                 probe,
@@ -6423,8 +6484,22 @@ mod tests {
                         &d.redactor(),
                     )
                 },
+                &ouro_providers::BuildContext {
+                    transport: transport.clone(),
+                    clock: clock.clone(),
+                    sink: Arc::new(ouro_core::telemetry::NullSink),
+                },
                 &|_, _| Err(doctor_build::NoAnswer::NotNow("offline fixture".into())),
-            )
+            );
+            for request in transport.requests() {
+                let expected = if request.url == "https://refused.invalid/models" {
+                    "Bearer backup-only"
+                } else {
+                    "Bearer fixture-only"
+                };
+                assert!(request.header("authorization") == Some(expected));
+            }
+            data
         }
 
         fn check(args: &[&str], input: &str, verify: impl Fn(&str, Output)) {
@@ -6439,18 +6514,30 @@ mod tests {
         }
 
         fn handler(args: &[&str], input: &str, fake: Arc<Security>) -> Output {
+            with_fixture(args, input, |daemon| {
+                // Only the provider-vault reader runs *after* the local miss, exercising backfill.
+                CredentialManager::new("fixture", daemon.redactor())
+                    .with_keychain(fake)
+                    .with_provider_vault(Arc::new(|name: &str| {
+                        Ok((name == "github-copilot").then(|| Zeroizing::new(VALUE.into())))
+                    }))
+            })
+        }
+
+        fn with_fixture(
+            args: &[&str],
+            input: &str,
+            credentials: impl FnOnce(&Daemon) -> CredentialManager,
+        ) -> Output {
             let root = std::env::current_dir().unwrap().join("fixture.ouro");
             std::fs::create_dir(&root).unwrap();
             let lane = json!({"provider":"github-copilot","model":"m1"});
             let agent = json!({"name":"fixture","desk":false,"outward":lane,"inner":lane});
             std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
-            let daemon = Daemon::open(&root).unwrap();
-            // Only the provider-vault reader runs *after* the local miss, exercising backfill.
-            let creds = CredentialManager::new("fixture", daemon.redactor())
-                .with_keychain(fake)
-                .with_provider_vault(Arc::new(|name: &str| {
-                    Ok((name == "github-copilot").then(|| Zeroizing::new(VALUE.into())))
-                }));
+            let daemon = Daemon::open(&root)
+                .unwrap()
+                .with_clock(Arc::new(ManualClock::new(1_000)));
+            let creds = credentials(&daemon);
             let sandbox = Sandbox::with_capabilities(Capabilities {
                 os: HostOs::Linux,
                 native: None,
@@ -6498,9 +6585,80 @@ mod tests {
                 let answer: Value = serde_json::from_str(&out.stdout).unwrap();
                 let data = &answer["data"];
                 assert_eq!(data["vault_provider_copies"], json!(["github-copilot"]));
+                assert_eq!(
+                    data["vault_provider_health"]["github-copilot"]["status"],
+                    "verified"
+                );
                 let lanes = data["probe"]["lanes"].as_array().unwrap();
                 assert_eq!(lanes.len(), 2);
                 assert!(lanes.iter().all(|lane| lane["answered_ms"].is_number()));
+            });
+        }
+
+        #[test]
+        fn doctor_flags_a_refused_vault_copy_even_when_both_lanes_answer() {
+            Security::case("missing", |_| {
+                let out = with_fixture(&["doctor", "--probe", "--json"], "", |daemon| {
+                    let creds = CredentialManager::new("fixture", daemon.redactor())
+                        .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()))
+                        .with_provider_vault(Arc::new(|name: &str| {
+                            Ok((name == "github-copilot").then(|| {
+                                r#"{"githubToken":"backup-only","baseUrl":"https://refused.invalid"}"#
+                                    .to_string().into()
+                            }))
+                        }))
+                        .with_provider_vault_save(Arc::new(|_, _| panic!("must not replace a backup")));
+                    creds.store("github-copilot", VALUE).unwrap();
+                    creds.forget("github-copilot");
+                    let lookup = auth(
+                        &creds,
+                        daemon.bundle().root(),
+                        &["github-copilot", "--check"],
+                        "",
+                    );
+                    assert_eq!(lookup["data"]["source"], "keychain");
+                    assert_eq!(lookup["data"]["provider_tested"], false);
+                    creds.forget("github-copilot");
+                    creds
+                });
+                assert!(!out.stdout.contains("backup-only") && !out.stderr.contains("backup-only"));
+                let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+                let data = &answer["data"];
+                let lanes = data["probe"]["lanes"].as_array().unwrap();
+                assert_eq!(lanes.len(), 2);
+                assert!(lanes.iter().all(|lane| lane["answered_ms"].is_number()));
+                let lines = data["lines"].as_array().unwrap();
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l["area"] == "lanes" && l["ok"] == true)
+                );
+                let backups: Vec<_> = lines
+                    .iter()
+                    .filter(|l| {
+                        l["area"] == "custody"
+                            && l["says"].as_str().unwrap().contains("github-copilot")
+                    })
+                    .collect();
+                assert_eq!(backups.len(), 1);
+                assert_eq!(
+                    backups[0]["ok"], false,
+                    "a refused backup must not be green"
+                );
+                assert!(backups[0]["says"].as_str().unwrap().contains("refused"));
+                assert!(
+                    backups[0]["fix"]
+                        .as_str()
+                        .unwrap()
+                        .contains("--provider github-copilot")
+                );
+                assert_eq!(out.exit, EXIT_FINDINGS);
+                assert_eq!(data["ok"], false);
+                assert!(answer["summary"].as_str().unwrap().contains("red"));
+                assert_eq!(data["vault_provider_copies"], json!(["github-copilot"]));
+                let backup = &data["vault_provider_health"]["github-copilot"];
+                assert_eq!(backup["status"], "refused");
+                assert_eq!(backup["token_differs"], true);
             });
         }
 

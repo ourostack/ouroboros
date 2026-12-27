@@ -1,0 +1,1 @@
+`ouro-v2 doctor --probe` now reports when Copilot refuses a vault backup even though the local sign-in works. It checks each backup separately, says when the result is inconclusive, and never replaces a backup. `ouro-v2 auth --check` says where it found a credential without claiming the provider accepted it.
