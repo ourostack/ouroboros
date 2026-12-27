@@ -118,6 +118,7 @@ describe("prompt note/friend contracts", () => {
       friend: {
         id: "uuid-1",
         name: "Test",
+        trustLevel: "family",
         externalIds: [],
         tenantMemberships: [],
         toolPreferences: {},

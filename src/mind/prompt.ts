@@ -18,6 +18,7 @@ import { isTrustedLevel, describeTrustContext, getChannelCapabilities, isRemoteC
 import { emitNervesEvent } from "../nerves/runtime";
 import { agentNameFromRoot, tellOwner } from "../heart/sync";
 import { renderRelationshipPreferences } from "../repertoire/relationship-authorization";
+import { isGuestTurn } from "../repertoire/guest-tools";
 import { backfillBundleMeta, getPackageVersion, getChangelogPath } from "./bundle-manifest";
 import type { BundleMeta } from "./bundle-manifest";
 import { getFirstImpressions } from "./first-impressions";
@@ -699,28 +700,13 @@ function toolsSection(options?: BuildSystemOptions): string {
 }
 
 export function toolRestrictionSection(context?: ResolvedContext): string {
-  const lines: string[] = []
-
-  // Trust-level guardrails only relevant for untrusted on remote channels
-  if (context?.friend && isRemoteChannel(context.channel) && !isTrustedLevel(context.friend.trustLevel)) {
-    lines.push(`## tool guardrails`)
-    lines.push(`some operations are guardrailed based on how well i know someone.`)
-    lines.push(`if something i try is blocked, i get a clear reason — i relay it warmly, not as a policy error.`)
-    lines.push(``)
-    lines.push(`what's open in every turn:`)
-    lines.push(`- read-only operations (reading files, searching, exploring)`)
-    lines.push(`- ouro self-introspection (whoami, changelog, session list)`)
-    lines.push(``)
-    lines.push(`what needs a closer relationship:`)
-    lines.push(`- writing or editing files outside my home`)
-    lines.push(`- shell commands that modify things or access the network`)
-    lines.push(`- ouro commands that touch personal data (friend list, desk)`)
-    lines.push(`- compound shell commands (&&, ;, |)`)
-    lines.push(``)
-    lines.push(`i adjust naturally based on trust — no need to explain the system unless asked.`)
-  }
-
-  return lines.join("\n")
+  if (!isGuestTurn({ friend: context?.friend })) return ""
+  return [
+    "## what this turn can do",
+    "this person isn't family, so this turn has a smaller set of tools, and only what they may know is in front of me.",
+    "i don't have my files, my notes, my work or my other chats here, so i never guess at what they hold.",
+    "when they ask for something i can't do here, i say so warmly and offer what i can do.",
+  ].join("\n")
 }
 
 function trustContextSection(context?: ResolvedContext): string {
@@ -1382,6 +1368,9 @@ export function contextSection(context?: ResolvedContext, options?: BuildSystemO
     }
   }
 
+  // A guest's turn has none of the notes, psyche files or desk these lines speak of.
+  if (isGuestTurn({ friend })) return lines.join("\n")
+
   // Note-awareness lines (locked content)
   lines.push("")
   lines.push("My active friend's notes are auto-loaded -- `get_friend_note` isn't needed for the person I'm talking to.")
@@ -1569,6 +1558,8 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
   // Backfill bundle-meta.json for existing agents that don't have one
   backfillBundleMeta(getAgentRoot());
 
+  // Someone below family is never shown what I keep about my work, my home, other people or other chats.
+  const guest = isGuestTurn({ friend: context?.friend })
   const relationshipScoped = options?.relationshipContextScopes !== undefined
   if (relationshipScoped) {
     const authorizedPsyche = (isRelationshipProfile(options.relationshipProfileId) || isRelationshipProfile(context?.friend?.capabilityProfileId))
@@ -1581,9 +1572,9 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         soulSection(),
         identitySection(),
         authorizedPsyche ? loreSection() : "",
-        authorizedPsyche ? tacitKnowledgeSection() : "",
+        authorizedPsyche && !guest ? tacitKnowledgeSection() : "",
         authorizedPsyche ? aspirationsSection() : "",
-        authorizedPsyche ? houseSection() : "",
+        authorizedPsyche && !guest ? houseSection() : "",
         relationshipFriendContextSection(context),
         trustContextSection(context),
         feedbackSignalSection(context),
@@ -1597,6 +1588,24 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
         delegatedAuthoritySection(),
       ].filter(Boolean).join("\n\n"),
       volatile: [dateSection(), delegatedCommandSection(options), currentTriggerSection(channel, options)].filter(Boolean).join("\n\n"),
+    }
+    emitNervesEvent({ event: "mind.step_end", component: "mind", message: "buildSystem completed", meta: { channel } })
+    return result
+  }
+
+  if (guest) {
+    const result: SystemPrompt = {
+      stable: [
+        "# who i am", soulSection(), identitySection(), loreSection(), aspirationsSection(),
+        channelNatureSection(getChannelCapabilities(channel)),
+        "# my tools", toolsSection(options), toolRestrictionSection(context), delegatedAuthoritySection(),
+        "# how i work", SPEECH_TRANSCRIPT_GUIDANCE, SENT_FROM_ELSEWHERE_GUIDANCE, TALKING_WITH_PEOPLE_GUIDANCE, speakSopsSection(channel),
+        "# social context", trustContextSection(context), mixedTrustGroupSection(context), groupChatParticipationSection(context), feedbackSignalSection(context),
+      ].filter(Boolean).join("\n\n"),
+      volatile: [
+        dateSection(), "# dynamic state for this turn", delegatedCommandSection(options), currentTriggerSection(channel, options), pendingMessagesSection(options),
+        "# friend context", contextSection(context, options),
+      ].filter(Boolean).join("\n\n"),
     }
     emitNervesEvent({ event: "mind.step_end", component: "mind", message: "buildSystem completed", meta: { channel } })
     return result

@@ -1,0 +1,1 @@
+Someone below family no longer gets the agent's own working notes in front of it when they talk to it: a guest's turn carries who the agent is, how it knows that person and their own notes, and leaves out its tacit knowledge, desk, promises, trips, house and other chats.
