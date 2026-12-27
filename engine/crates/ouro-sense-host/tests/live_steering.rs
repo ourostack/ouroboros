@@ -91,7 +91,9 @@ fn busy_chat_takes_a_hundred_joins_and_the_owner_gets_another_sense_at_once() {
         Scripted::new(move |req, _| {
             if req.text == "stay here" {
                 g.pass();
-                return TurnReply::Text(req.cancel.take_steering().join(","));
+                let heard = req.cancel.take_steering();
+                g.pass();
+                return TurnReply::Text(heard.join(","));
             }
             TurnReply::Text(req.text.clone())
         }),
@@ -108,6 +110,10 @@ fn busy_chat_takes_a_hundred_joins_and_the_owner_gets_another_sense_at_once() {
         let ack = other.send_inbound(&message(word, word)).unwrap();
         assert!(ack.accepted && ack.seq.is_some() && !ack.duplicate);
     }
+    gate.release();
+    gate.wait_reached(2);
+    rig.host.turn_saved("voice:phone:start");
+    assert_eq!(rig.store.joined_to("voice:phone:start").unwrap().len(), 100);
     assert_eq!(rig.host.intake_snapshot()["turns"][0]["joined"], 100);
     assert!(
         other
