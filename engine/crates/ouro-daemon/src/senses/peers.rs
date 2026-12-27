@@ -877,7 +877,9 @@ mod tests {
         assert_eq!(conflict.len(), 2);
         for (notice, name) in conflict.iter().zip(["fake-1", "fake-2"]) {
             assert!(
-                notice.contains(name) && notice.contains("duplicate skill"),
+                notice.contains(&format!(
+                    "plugin `{name}` has a skill whose name is already taken"
+                )) && notice.contains("Plugin(\"fake-1\") and Plugin(\"fake-2\")"),
                 "{notice}"
             );
         }
