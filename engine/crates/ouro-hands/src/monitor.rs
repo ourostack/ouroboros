@@ -9,14 +9,18 @@
 //! `schedule_task` with `on_event` makes the same monitor with no job: it reads the events log
 //! ([`ouro_arc::events_log_path`]) from the end, and wakes when an event's line matches.
 
+use crate::alarms::Names;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, ScheduledTask, TASK_WATCHING,
     WakeOn, format_iso8601_utc,
 };
-use ouro_core::{OsRng, ToolContext, random_hex, redact::SecretRedactor};
+use ouro_core::{OsRng, ToolContext, random_hex};
 use serde_json::{Value, json};
 
 const DEFAULT_EXPIRES_MINUTES: u64 = 24 * 60;
+
+/// What a job's watch set without a prompt tells the agent.
+pub(crate) const JOB_WOKE: &str = "Your background job woke you. Act on what it found.";
 
 /// What `shell`'s `wake_on`, or `schedule_task`'s `on_event`, asks for.
 pub struct Request {
@@ -70,13 +74,7 @@ impl Request {
             }
             _ => {}
         }
-        Self::finish(
-            input,
-            wake_on,
-            pattern,
-            "Your background job woke you. Act on what it found.",
-        )
-        .map(Some)
+        Self::finish(input, wake_on, pattern, JOB_WOKE).map(Some)
     }
 
     /// The event monitor `schedule_task`'s `input` asks for, or `None` without `on_event`.
@@ -131,13 +129,13 @@ impl Request {
         self,
         store: &ArcStore,
         ctx: &ToolContext,
-        redactor: &SecretRedactor,
+        names: &Names<'_>,
         now_ms: u64,
         job_id: &str,
         command: &str,
         cwd: &str,
     ) -> Result<Value, String> {
-        self.keep(store, ctx, redactor, now_ms, job_id, command, cwd, 0)
+        self.keep(store, ctx, names, now_ms, job_id, command, cwd, 0)
     }
 
     /// Keeps an event monitor that reads the events log on from `offset`, its end now.
@@ -145,11 +143,11 @@ impl Request {
         self,
         store: &ArcStore,
         ctx: &ToolContext,
-        redactor: &SecretRedactor,
+        names: &Names<'_>,
         now_ms: u64,
         offset: u64,
     ) -> Result<Value, String> {
-        self.keep(store, ctx, redactor, now_ms, "", "", "", offset)
+        self.keep(store, ctx, names, now_ms, "", "", "", offset)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -157,7 +155,7 @@ impl Request {
         self,
         store: &ArcStore,
         ctx: &ToolContext,
-        redactor: &SecretRedactor,
+        names: &Names<'_>,
         now_ms: u64,
         job_id: &str,
         command: &str,
@@ -250,15 +248,7 @@ impl Request {
                 ),
             })
         };
-        crate::alarms::add_related(
-            store,
-            ctx,
-            redactor,
-            now_ms,
-            &task,
-            Some(&monitor),
-            &mut reply,
-        );
+        crate::alarms::add_related(store, ctx, names, now_ms, &task, Some(&monitor), &mut reply);
         Ok(reply)
     }
 }

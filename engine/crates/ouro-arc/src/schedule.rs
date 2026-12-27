@@ -1159,11 +1159,18 @@ impl ArcStore {
             let mut rows = stmt.query(rusqlite::params![KIND_JOB_MONITORS, except, chat])?;
             let mut alarms = Vec::new();
             while let Some(row) = rows.next()? {
-                let task: ScheduledTask = serde_json::from_str(&row.get::<_, String>(0)?)?;
-                let monitor: Option<JobMonitor> = row
-                    .get::<_, Option<String>>(1)?
-                    .map(|s| serde_json::from_str(&s))
-                    .transpose()?;
+                // One that can't be read is left out, as `list_scheduled_tasks` leaves it out.
+                let Ok(task) = serde_json::from_str::<ScheduledTask>(&row.get::<_, String>(0)?)
+                else {
+                    continue;
+                };
+                let monitor = row.get::<_, Option<String>>(1)?;
+                let Ok(monitor) = monitor
+                    .map(|s| serde_json::from_str::<JobMonitor>(&s))
+                    .transpose()
+                else {
+                    continue;
+                };
                 if let Some(m) = &monitor
                     && (m.done || elsewhere(task.machine_id.as_deref())
                         || elsewhere(row.get::<_, Option<String>>(2)?.as_deref()))

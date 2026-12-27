@@ -6,6 +6,7 @@
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
+use crate::heart::obligations::is_card;
 use crate::heart::scheduler::{resolve_habit_trust, will_run_as_guest};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
@@ -85,6 +86,15 @@ pub struct ScheduleTools {
     runner: HabitRunnerSlot,
     bundle_root: Option<std::path::PathBuf>,
     copies: CopiesSlot,
+    is_card: IsCard,
+}
+
+/// Says whether a `track/slug` is a card on one of the agent's desks.
+pub type IsCard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Looks cards up on the desks of the agent in `root`.
+pub fn cards_of(store: Arc<ArcStore>, root: std::path::PathBuf) -> IsCard {
+    Arc::new(move |id| is_card(&store, &root, id))
 }
 
 /// `fields` without those that say nothing.
@@ -114,6 +124,7 @@ impl ScheduleTools {
             runner: HabitRunnerSlot::new(),
             bundle_root: None,
             copies: CopiesSlot::default(),
+            is_card: Arc::new(|_| false),
         }
     }
 
@@ -123,8 +134,9 @@ impl ScheduleTools {
         self
     }
 
-    /// The bundle whose `habits/*.md` files `tune_habit` edits.
+    /// The bundle whose `habits/*.md` files `tune_habit` edits, and whose desks hold the cards.
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
+        self.is_card = cards_of(Arc::clone(&self.store), root.clone());
         self.bundle_root = Some(root);
         self
     }
@@ -153,6 +165,14 @@ impl ScheduleTools {
     fn scrub(&self, payload: &Value) -> String {
         let scrubbed = self.redactor.redact_value(payload);
         self.redactor.redact(&scrubbed.to_string())
+    }
+
+    /// Reads which cards and GitHub items an alarm is for.
+    fn names(&self) -> alarms::Names<'_> {
+        alarms::Names {
+            redactor: &self.redactor,
+            is_card: &*self.is_card,
+        }
     }
 
     fn brief(&self, text: &str) -> String {
@@ -211,13 +231,8 @@ impl ScheduleTools {
             .as_deref()
             .and_then(|root| std::fs::metadata(ouro_arc::events_log_path(root)).ok())
             .map_or(0, |m| m.len());
-        let payload = watch.register_event(
-            &self.store,
-            ctx,
-            &self.redactor,
-            self.clock.now_ms(),
-            offset,
-        )?;
+        let now_ms = self.clock.now_ms();
+        let payload = watch.register_event(&self.store, ctx, &self.names(), now_ms, offset)?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -383,7 +398,7 @@ impl ScheduleTools {
         alarms::add_related(
             &self.store,
             ctx,
-            &self.redactor,
+            &self.names(),
             now_ms,
             &task,
             None,
