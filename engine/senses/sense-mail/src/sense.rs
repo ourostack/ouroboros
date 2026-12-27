@@ -514,8 +514,8 @@ fn hand_to_host(client: &SenseClient, params: &InboundParams) -> ItemDisposition
 }
 
 /// How many waiting messages one decision starts turns on, at most. The daemon queues 64 for all
-/// senses together, and turns away everyone's messages beyond that. Chosen by the agent fixing
-/// #4079 on 2026-12-27: as many as one read of the mailbox could always hand over.
+/// senses together, and turns away everyone's messages beyond that.
+// 25: Claude 2026-12-27, for #4079, as many as one mailbox read already hands over; derived
 const MAX_STARTED: usize = 25;
 /// How long before an action's deadline to stop, so its answer still gets there: one request to
 /// the mail service may take 15 seconds. Same author and date.
