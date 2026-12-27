@@ -304,6 +304,8 @@ mod related_alarms {
         assert_eq!(other.as_array().unwrap().len(), 1);
         assert_eq!(other[0]["id"], id);
         assert_eq!(other[0]["shared"], "ship/blue-boat");
+        assert_eq!(other[0]["purpose"], "Check the build");
+        assert_eq!(other[0]["prompt"], "Check ship/blue-boat for changes");
         assert_eq!(other[0]["schedule"], "5m");
         assert_eq!(other[0]["fired_24h"], 3);
         assert_eq!(other[0]["rested_24h"], 1);

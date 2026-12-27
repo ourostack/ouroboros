@@ -183,6 +183,11 @@ pub fn add_related(
                 "purpose": brief(redactor, purpose),
                 "schedule": brief(redactor, &other.schedule),
             });
+            // Without what it does, agents left a duplicate alone: they couldn't tell it was one.
+            let prompt = brief(redactor, &other.prompt);
+            if other.prompt != JOB_WOKE && entry["purpose"] != json!(prompt) {
+                entry["prompt"] = json!(prompt);
+            }
             // The turns another machine ran are recorded there, so a count here would say 0.
             let cost = if elsewhere(other.machine_id.as_deref()) {
                 entry["counts"] = json!("not known here: another of your machines runs it");
@@ -208,7 +213,7 @@ pub fn add_related(
         Ok(others) => {
             reply["related_alarms"] = Value::Array(others);
             reply["related_alarms_note"] = json!(
-                "Each of these other alarms is still set here and shares the named card or GitHub item with the new alarm. Counts are turns started in the last 24 hours and how many ended in rest. To stop one, pass its id to cancel_scheduled_task."
+                "You set these other alarms yourself in earlier turns, for the same card or GitHub item as the new one, and they are still set. Counts are turns started in the last 24 hours and how many ended in rest. If the new alarm does the job of one of them, cancel that one now: pass its id to cancel_scheduled_task. Keep any that does something the new one doesn't."
             );
         }
         Err(_) => {
