@@ -283,7 +283,12 @@ impl MemoryTools {
         Ok(Value::Object(obj))
     }
 
-    fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<Value, String> {
+    fn recall_memory(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        exclude: Option<(&str, &str)>,
+    ) -> Result<Value, String> {
         ctx.needs_own("recall_memory")?;
         let query = optional_str(input, "query")?;
         let kinds = parse_kinds(input)?;
@@ -313,7 +318,8 @@ impl MemoryTools {
             .sync_memory_index(Some(&self.bundle_root), now_ms)
             .map_err(|e| e.to_string())?;
         let keep = |hit: &MemoryHit| {
-            status.as_ref().is_none_or(|s| s.accepts(hit))
+            exclude != Some((hit.kind.as_str(), hit.id.as_str()))
+                && status.as_ref().is_none_or(|s| s.accepts(hit))
                 && friend.as_ref().is_none_or(|f| roster.links(f, hit))
                 && since.is_none_or(|from| hit.updated_at_ms >= from)
                 && until.is_none_or(|to| hit.updated_at_ms > 0 && hit.updated_at_ms <= to)
@@ -427,7 +433,10 @@ impl MemoryTools {
         let ask = words
             .map(|_| self.new_ask(input, ctx, &friend.id, &steps))
             .transpose()?;
-        let source = ask.as_ref().and_then(ask::Ask::request);
+        let source = ask
+            .as_ref()
+            .and_then(ask::Ask::request)
+            .and_then(|d| d.source.as_ref());
         let now_ms = self.clock.now_ms();
         let now = format_iso8601_utc(now_ms);
         let due = match optional_str(input, "due")? {
@@ -823,7 +832,9 @@ impl MemoryTools {
         let name = &person.name;
         let read = "read the two together: if it doesn't tell them, tell them now, then `close` \
                     this again with that message as `told`";
-        let words = body["words"].as_str().or_else(|| title(body));
+        let words = body["words"]
+            .as_str()
+            .or_else(|| if ask.is_none() { title(body) } else { None });
         let mut said = json!({"they_asked": words, "steps_left": steps_left(body)});
         if let Some(m) = named {
             said["you_sent"] = json!(m.text);
@@ -975,7 +986,7 @@ impl ToolExecutor for MemoryTools {
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let result = match call.name.as_str() {
             "recall_memory" => self
-                .recall_memory(&call.input, ctx)
+                .recall_memory(&call.input, ctx, None)
                 .map(|reply| self.redacted_json(&reply)),
             "track_promise" => self.track_promise(&call.input, ctx),
             other => Err(format!("unknown tool `{other}`")),

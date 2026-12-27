@@ -327,15 +327,16 @@ impl View<'_> {
         closed.retain(|r| r.body["status"] == "kept" && r.body["told"] == false);
         let untold = closed.iter().filter_map(|r| {
             let friend = r.body["origin"]["friendId"].as_str()?;
+            let words = match r.body["words"].as_str() {
+                Some(words) => words,
+                None if r.body.get("ask").is_some() => return None,
+                None => title(&r.body).unwrap_or_default(),
+            };
             (self.whole || self.friend_id == Some(friend)).then(|| ouro_mind::now::Untold {
                 friend_id: friend.to_string(),
                 id: r.id.clone(),
                 who: labels.friend(friend).unwrap_or_else(|| friend.to_string()),
-                words: r.body["words"]
-                    .as_str()
-                    .or_else(|| title(&r.body))
-                    .unwrap_or_default()
-                    .to_string(),
+                words: words.to_string(),
                 left: crate::heart::obligations::steps_left(&r.body),
             })
         });

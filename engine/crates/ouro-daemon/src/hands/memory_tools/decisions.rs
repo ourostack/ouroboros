@@ -146,9 +146,11 @@ impl MemoryTools {
             reversible: flag(input, "reversible")?,
             needs: needs(input)?,
             why: optional_str(input, "why")?.map(bounded_text),
+            ready_since_ms: None,
             decisions: Vec::new(),
         };
         self.record_decision(&mut ask, input, ctx, friend, steps)?;
+        ask.update_readiness(steps, self.clock.now_ms());
         Ok(ask)
     }
 
@@ -182,7 +184,7 @@ impl MemoryTools {
             }
             None => friend.to_string(),
         };
-        if opening && who != friend {
+        if ask.request().is_none() && who != friend {
             return Err(
                 "open with the requester's words, then `decide` with the other person's".into(),
             );
@@ -199,6 +201,9 @@ impl MemoryTools {
             .ok_or("give `words`: the person's whole message, including any limits")?;
         let message = optional_str(input, "message")?;
         let standing = flag(input, "standing")?;
+        if !opening && ask.request().is_none() && standing {
+            return Err("give the requester's own message before citing a standing go".into());
+        }
         let mut covers = names(input, "covers")?;
         if standing && (state != State::Go || message.is_none()) {
             return Err("a standing go needs the original `message`, `words` and `covers`".into());
@@ -320,11 +325,31 @@ impl MemoryTools {
             let friend = body["origin"]["friendId"]
                 .as_str()
                 .ok_or("missing requester")?;
-            let plan = body["steps"].as_array().ok_or("missing plan")?;
-            self.record_decision(&mut ask, input, ctx, friend, plan)?;
+            self.record_decision(
+                &mut ask,
+                input,
+                ctx,
+                friend,
+                body["steps"].as_array().ok_or("missing plan")?,
+            )?;
+            if body["words"].is_null()
+                && let Some(request) = ask.request()
+                && let Some(source) = &request.source
+            {
+                body["words"] = json!(request.words);
+                body["origin"]["key"] = json!(source.session);
+                body["origin"]["channel"] = json!(
+                    source
+                        .session
+                        .split_once(':')
+                        .map_or("session", |(channel, _)| channel)
+                );
+            }
         }
+        let now_ms = self.clock.now_ms();
+        ask.update_readiness(body["steps"].as_array().ok_or("missing plan")?, now_ms);
         body["ask"] = json!(ask);
-        body["updatedAt"] = json!(format_iso8601_utc(self.clock.now_ms()));
+        body["updatedAt"] = json!(format_iso8601_utc(now_ms));
         self.store
             .cas_update(kind, &record.id, record.generation, &body)
             .map_err(|e| e.to_string())?;
@@ -335,11 +360,11 @@ impl MemoryTools {
     }
 
     pub(super) fn ask(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
-        let (_, record) = self.find_promise(input)?;
+        let (kind, record) = self.find_promise(input)?;
         let query = optional_str(input, "query")?
             .or_else(|| title(&record.body))
             .ok_or("give `query` to look up what was tried before asking")?;
-        let matches = self.recall_memory(&json!({"query":query}), ctx)?;
+        let matches = self.recall_memory(&json!({"query":query}), ctx, Some((kind, &record.id)))?;
         let mut reply = ask::view(&record.body, true);
         reply["id"] = json!(record.id);
         reply["needs"] = record.body["ask"]["needs"].clone();

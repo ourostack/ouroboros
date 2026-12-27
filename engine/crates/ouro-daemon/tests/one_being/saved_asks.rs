@@ -175,7 +175,19 @@ fn a_yes_covers_only_what_it_names() {
     let id = &opened["id"];
     let step = |name| c.track(json!({"action":"step","id":id,"step":name,"note":"built"}));
     assert!(step("delivery").is_err());
-    assert_eq!(step("basket").unwrap()["status"], "asked");
+    let progress = step("basket").unwrap();
+    assert_eq!(progress["status"], "asked");
+    assert_eq!(progress["covers"], json!([]));
+    let board = c.next_turn();
+    assert!(
+        board.contains("agreed work done: basket")
+            && board.contains("no go for the remaining steps"),
+        "{board}"
+    );
+    assert!(
+        !board.contains("covers: basket") && !board.contains("left: delivery"),
+        "{board}"
+    );
     assert!(
         c.track(json!({"action":"close","outcome":"kept","id":id}))
             .is_err()
@@ -339,6 +351,67 @@ fn a_named_message_must_be_the_owners_own_and_unambiguous() {
 }
 
 #[test]
+fn the_first_verified_request_supplies_the_return_chat_and_the_only_quote() {
+    let c = Chat::new();
+    let opened = c
+        .track(
+            json!({"action":"open","friend":"Nora","words":"private inference",
+        "steps":["basket"],"owners":["Nora","Sam"],"reversible":true}),
+        )
+        .unwrap();
+    let id = &opened["id"];
+    c.clock.advance(MIN);
+    inbound(&c.daemon, "sam", "sam-chat", SAM, None, "Yes.");
+    assert!(
+        c.track(
+            json!({"action":"decide","id":id,"who":"Sam","state":"go","words":"Yes.",
+        "message":"imessage:imessage:bb:msg:sam","covers":["basket"]})
+        )
+        .is_err()
+    );
+    c.clock.advance(MIN);
+    inbound(
+        &c.daemon,
+        "real",
+        "return-here",
+        "+15550100300",
+        None,
+        "Build the basket.",
+    );
+    c.track(
+        json!({"action":"decide","id":id,"state":"go","words":"Build the basket.",
+        "message":"imessage:imessage:bb:msg:real","covers":["basket"]}),
+    )
+    .unwrap();
+    let detail = c.tools.promise(id.as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(detail["record"]["origin"]["key"], "imessage:return-here");
+    assert_eq!(detail["record"]["words"], "Build the basket.");
+    assert!(detail["record"]["ask"]["decisions"][0]["source"].is_null());
+    c.clock.advance(MIN);
+    delivered(&c.daemon, "wrong", "shop", "wrong chat");
+    let step = c
+        .track(json!({"action":"step","id":id,"step":"basket","note":"built","told":"wrong"}))
+        .unwrap();
+    assert!(step["told"]["you_sent"].is_null());
+    let mut req = TurnRequest::new("imessage:return-here", "hi");
+    req.friend_id = Some("friend-nora".into());
+    req.trust = Trust::Acquaintance;
+    let model = Recording(Mutex::new(Vec::new()));
+    c.daemon.run_turn(&req, &model).unwrap();
+    let board = turn_context(&model.0.lock().unwrap()[0]);
+    assert!(
+        board.contains("Build the basket.") && !board.contains("private inference"),
+        "{board}"
+    );
+    c.clock.advance(MIN);
+    delivered(&c.daemon, "right", "return-here", "built it");
+    let closed = c
+        .track(json!({"action":"close","id":id,"outcome":"kept","told":"right"}))
+        .unwrap();
+    assert_eq!(closed["told"]["you_sent"], "built it");
+}
+
+#[test]
 fn questions_wait_for_answers_and_lookup_does_not_send_or_grant_anything() {
     let c = Chat::new();
     let arc = c.daemon.arc_store().unwrap();
@@ -346,7 +419,7 @@ fn questions_wait_for_answers_and_lookup_does_not_send_or_grant_anything() {
         ouro_arc::KIND_OBLIGATIONS,
         "try",
         &json!({
-            "content":"The catalogue import failed on empty rows", "status":"not_kept"
+            "content":"Catalogue failed on empty rows", "status":"not_kept"
         }),
     )
     .unwrap();
@@ -365,10 +438,15 @@ fn questions_wait_for_answers_and_lookup_does_not_send_or_grant_anything() {
         )
     };
     let before = arc.timeline(&ouro_arc::Span::default()).unwrap();
-    let reply = c
-        .track(json!({"action":"ask","id":id,"query":"catalogue"}))
-        .unwrap();
+    let reply = c.track(json!({"action":"ask","id":id})).unwrap();
     assert_eq!(reply["needs"][0]["question"], "Which file?");
+    assert!(
+        reply["related"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| &h["id"] != id)
+    );
     assert!(
         reply["related"]
             .as_array()
@@ -406,6 +484,7 @@ fn shared_irreversible_work_needs_each_owners_words_for_the_same_step() {
 fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
     let c = Chat::new();
     let arc = c.daemon.arc_store().unwrap();
+    c.nora("old", "Always build the shop.");
     let id = c.idea();
     let task = json!({"id":"result","title":"result","prompt":"report","schedule":"once",
         "enabled":true,"one_shot":true,"status":"active","target_sense":"imessage",
@@ -438,10 +517,25 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
     };
     done("shop");
     assert!(sweep().is_empty());
-    c.nora("go", "Do it.");
-    c.track(json!({"action":"decide","id":id,"state":"go","words":"Do it.","covers":STEPS}))
+    c.clock.advance(MIN);
+    c.track(
+        json!({"action":"decide","id":id,"state":"go","words":"Always build the shop.",
+        "message":"imessage:imessage:bb:msg:old","standing":true,"covers":STEPS}),
+    )
+    .unwrap();
+    assert!(sweep().is_empty());
+    c.track(json!({"action":"decide","id":id,
+        "needs":[{"question":"Which colour?","of":"Nora","by":"Friday","if_no_answer":"wait"}]}))
+        .unwrap();
+    done("shop");
+    c.clock.advance(MIN);
+    c.track(json!({"action":"decide","id":id,"needs":[]}))
         .unwrap();
     assert!(sweep().is_empty());
+    assert!(
+        c.track(json!({"action":"link","id":id,"kept_by":"result"}))
+            .is_err()
+    );
     done("elsewhere");
     assert!(sweep().is_empty());
     done("shop");

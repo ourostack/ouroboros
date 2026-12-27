@@ -46,7 +46,9 @@ pub(crate) struct Ask {
     pub reversible: bool,
     pub why: Option<String>,
     pub needs: Vec<Need>,
-    /// The first entry is the request, even when the same message also said go.
+    /// When the whole remaining plan became actionable, not the time of a standing yes.
+    pub ready_since_ms: Option<u64>,
+    /// An initial reading can precede the requester's first verified message.
     pub decisions: Vec<Decision>,
 }
 
@@ -60,12 +62,26 @@ impl Ask {
         })
     }
 
-    pub fn request(&self) -> Option<&Source> {
-        self.decisions.first()?.source.as_ref()
+    pub fn request(&self) -> Option<&Decision> {
+        self.decisions.iter().find(|d| d.source.is_some())
+    }
+
+    pub fn update_readiness(&mut self, plan: &[Value], now_ms: u64) {
+        let ready = self.needs.is_empty()
+            && self.decisions.last().is_some_and(|d| d.state == State::Go)
+            && plan
+                .iter()
+                .filter(|s| s["done"].is_null())
+                .all(|s| s["step"].as_str().is_some_and(|name| self.covers(name)));
+        self.ready_since_ms = ready.then_some(self.ready_since_ms.unwrap_or(now_ms));
     }
 
     pub fn told_in(&self, session: &str, at: u64) -> bool {
-        self.request().is_some_and(|s| s.session == session)
+        self.ready_since_ms.is_some_and(|since| at > since)
+            && self
+                .request()
+                .and_then(|d| d.source.as_ref())
+                .is_some_and(|s| s.session == session)
             && self
                 .decisions
                 .iter()
@@ -104,13 +120,17 @@ impl Ask {
     /// A private handoff includes the evidence. A requester's own limited view must
     /// never bring along another person's words, message ids or private questions.
     pub fn view(&self, body: &Value, whole: bool) -> Value {
-        let covers: Vec<_> = body["steps"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["step"].as_str())
-            .filter(|s| self.covers(s))
-            .collect();
+        let mut covers = Vec::new();
+        let mut finished = Vec::new();
+        for step in body["steps"].as_array().into_iter().flatten() {
+            if let Some(name) = step["step"].as_str().filter(|name| self.covers(name)) {
+                if step["done"].is_null() {
+                    covers.push(name);
+                } else {
+                    finished.push(name);
+                }
+            }
+        }
         let mut state = self.decisions.last().map_or(State::Talking, |d| d.state);
         let mut line = match state {
             State::Talking
@@ -126,6 +146,13 @@ impl Ask {
             State::Talking => "still talking: nothing's been started".to_string(),
             State::Later => "later: wait for a new go".to_string(),
             State::Stopped => "stopped: don't resume on a result".to_string(),
+            State::Go if covers.is_empty() && !finished.is_empty() => {
+                let mut line = format!("agreed work done: {}", finished.join("; "));
+                if !steps_left(body).is_empty() {
+                    line.push_str("; no go for the remaining steps");
+                }
+                line
+            }
             State::Go if covers.is_empty() => {
                 state = State::Talking;
                 "still talking: waiting for the other owners".to_string()
@@ -166,12 +193,15 @@ impl Ask {
             if let Some(why) = &self.why {
                 line.push_str(&format!("; why: {why}"));
             }
-            if let Some(s) = self.request() {
+            if let Some(s) = self.request().and_then(|d| d.source.as_ref()) {
                 line.push_str(&format!("; report to {} in {}", s.who, s.session));
             }
         }
         if !covers.is_empty() {
             line.push_str(&format!("; covers: {}", covers.join("; ")));
+            if !finished.is_empty() {
+                line.push_str(&format!("; agreed work done: {}", finished.join("; ")));
+            }
         }
         if !self.needs.is_empty() {
             line.push_str("; wait for answers before starting");
@@ -216,10 +246,7 @@ pub(crate) fn has_work(body: &Value) -> bool {
 pub(crate) fn can_keep(body: &Value) -> bool {
     match Ask::read(body) {
         Ok(Some(ask)) => {
-            let left = steps_left(body);
-            ask.needs.is_empty()
-                && ask.decisions.last().is_some_and(|d| d.state == State::Go)
-                && left.iter().all(|s| ask.covers(s))
+            ask.ready_since_ms.is_some() && steps_left(body).iter().all(|s| ask.ready(s))
         }
         Ok(None) => true,
         Err(_) => false,
