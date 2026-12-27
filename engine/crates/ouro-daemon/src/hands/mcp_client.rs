@@ -2876,6 +2876,31 @@ impl McpClientTools {
             .any(|slot| slot.entry.name == server)
     }
 
+    /// The version of npm's `package` that `server` runs, starting it if it hasn't started: what it
+    /// says itself, or the one its `npx -y <package>@<version>` names when it says the `0.1.0`
+    /// that every friends alpha does. `None` while it isn't connected, or when nothing says.
+    pub fn running_version(&self, server: &str, package: &str) -> Option<semver::Version> {
+        self.ensure_connected();
+        let guard = self.lock_inner();
+        let slot = guard.slots.iter().find(|slot| slot.entry.name == server)?;
+        let ServerState::Connected { client, .. } = &slot.state else {
+            return None;
+        };
+        let says = client.server_info()["version"].as_str()?.to_string();
+        if says != "0.1.0" {
+            return semver::Version::parse(&says).ok();
+        }
+        let McpEntryTransport::Stdio { command, args, .. } = &slot.entry.transport else {
+            return None;
+        };
+        let [yes, spec, ..] = args.as_slice() else {
+            return None;
+        };
+        let version = spec.strip_prefix(package)?.strip_prefix('@')?;
+        (command == "npx" && ["-y", "--yes"].contains(&yes.as_str()))
+            .then(|| semver::Version::parse(version).ok())?
+    }
+
     /// Every tool the servers offer, starting those that haven't started.
     pub fn listed_tools(&self) -> Vec<ListedTool> {
         self.ensure_connected();
