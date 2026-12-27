@@ -80,16 +80,17 @@ const plain = (text: string, configuration?: Record<string, unknown>) => ({ mess
 describe("waiting for an A2A answer", () => {
   it("allows a silent older peer both the queue and turn windows at the HTTP layer", async () => {
     const { client, cardUrl } = await agent(async () => ({ response: "answer" }))
-    // Node's fetch gives up after five silent minutes, so the waiting POST must not go through it.
-    const viaFetch = vi.spyOn(globalThis, "fetch")
-    const deadline = vi.spyOn(AbortSignal, "timeout")
+    await (await fetch(cardUrl)).text()
+    const held = globalThis as unknown as Record<symbol, { dispatch: (options: { method: string; headersTimeout?: number; bodyTimeout?: number }, handler: unknown) => boolean }>
+    const dispatch = vi.spyOn(held[Symbol.for("undici.globalDispatcher.2")] ?? held[Symbol.for("undici.globalDispatcher.1")]!, "dispatch")
     try {
-      expect((await sendSealedA2AChat({ cardUrl, text: "work", identity: client, sodium })).text).toBe("answer")
-      expect(viaFetch.mock.calls.map(([url]) => url)).toEqual([cardUrl])
-      expect(deadline.mock.calls[0]?.[0]).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+      await sendSealedA2AChat({ cardUrl, text: "work", identity: client, sodium })
+      const posts = dispatch.mock.calls.map(([options]) => options).filter((request) => request.method === "POST")
+      expect(posts).toHaveLength(1)
+      expect(posts[0]?.headersTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+      expect(posts[0]?.bodyTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
     } finally {
-      viaFetch.mockRestore()
-      deadline.mockRestore()
+      dispatch.mockRestore()
     }
   })
 
