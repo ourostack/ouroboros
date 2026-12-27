@@ -36,6 +36,7 @@ pub(crate) struct Rest {
     clock: Arc<dyn Clock>,
     host: Option<Host>,
     reply: Option<ReplyTo>,
+    beside: bool,
     /// The phone call this turn is on. Whoever is on the line, the agent may leave it.
     call: Option<ReplyTo>,
     owed: Mutex<Vec<Owed>>,
@@ -150,6 +151,20 @@ impl ToolExecutor for WatchSends {
         ctx: &ToolContext,
         cancel: &CancelToken,
     ) -> ToolOutcome {
+        // A same-chat send replaces the final text. A different thread cannot take its place.
+        if self.rest.beside
+            && call.name == "send_message"
+            && let Some(chat) = &self.rest.reply
+            && let Ok(to) = tools::destination(&call.input)
+            && to.sense == chat.sense
+            && to.conversation_id == chat.conversation_id
+            && to.in_reply_to != chat.in_reply_to.as_deref()
+        {
+            return ToolOutcome::error(format!(
+                "Not sent: this side turn answers elsewhere in the chat. Reply with final text or use {}.",
+                chat.arguments()
+            ));
+        }
         let outcome = self.tools.execute_cancellable(call, ctx, cancel);
         if call.name == "send_message" {
             self.rest.note_send(
@@ -166,11 +181,12 @@ impl ToolExecutor for WatchSends {
 impl Rest {
     pub(crate) fn watch(self: &Arc<Self>, tools: Arc<dyn ToolExecutor>) -> Arc<dyn ToolExecutor> {
         if self.reply.is_none()
-            || self
-                .owed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty()
+            || (!self.beside
+                && self
+                    .owed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_empty())
         {
             return tools;
         }
@@ -271,6 +287,7 @@ impl Rest {
             key,
             host: None,
             reply: None,
+            beside: false,
             call: None,
             owed: Mutex::default(),
             has_copies: false,
@@ -380,6 +397,7 @@ impl Rest {
             call: req.reply_to.clone().filter(on_call),
             host,
             reply: req.reply_to.clone().filter(|_| req.trust >= Trust::Friend),
+            beside: req.beside.is_some(),
             owed: Mutex::new(owed),
             has_copies: daemon.copies().is_some(),
             ..Self::local(
