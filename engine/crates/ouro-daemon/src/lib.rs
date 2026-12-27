@@ -55,7 +55,7 @@ use ouro_arc::{
     import_v1_arc, update_bundle_runtime_version,
 };
 use ouro_core::hooks::Hooks;
-use ouro_core::message::media_note;
+use ouro_core::message::{PendingTrim, media_note};
 use ouro_core::policy::{ApprovalAnswer, ApprovalStore, PolicyEngine};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::subagent::NarrowedTools;
@@ -73,7 +73,10 @@ use ouro_core::{
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
 use ouro_mind::bundle::{BundleReload, BundleWatcher};
-use ouro_mind::prompt::{attach_turn_context, neutralize_turn_context_tags, turn_context_of};
+use ouro_mind::prompt::{
+    TURN_CONTEXT_CLOSE, attach_turn_context, neutralize_turn_context_tags, render_turn_context,
+    turn_context_of,
+};
 use ouro_mind::{
     Bundle, BundleError, ContextBudget, Diagnostic, LaneName, RepairActor, Severity, trim_messages,
 };
@@ -1947,6 +1950,8 @@ struct TrimState {
     /// Messages dropped from the front of the loop's history.
     dropped: usize,
     overflow_retries: u32,
+    /// What this turn tells of cuts, including any made before the loop started.
+    notice: Option<TrimNotice>,
     /// The prompt tokens the provider measured for the latest request (0 until one reports).
     last_prompt_tokens: Arc<AtomicU64>,
     /// Whether the latest request left out some of the history, so that measures only a part.
@@ -1954,6 +1959,85 @@ struct TrimState {
     /// The message the latest request's refusal pointed at, and where it is in the loop's
     /// history.
     refused: Option<(Message, usize)>,
+}
+
+#[derive(Default)]
+struct TrimNotice {
+    times: Option<(u64, u64)>,
+    /// The last message of the first request that told it, in the loop's history.
+    told_at: Option<usize>,
+}
+
+impl TrimState {
+    fn note_cut(&mut self, dropped: &[Message]) {
+        let notice = self.notice.get_or_insert_default();
+        notice.told_at = None;
+        // Only the harness's opening clock dates a turn, never a timestamp in someone's words.
+        for at in dropped
+            .iter()
+            .filter(|m| m.removed.is_none())
+            .filter_map(turn_context_of)
+            .filter_map(|block| block.lines().nth(1)?.strip_prefix("time_utc:"))
+            .filter(|time| time.is_ascii())
+            .filter_map(|time| ouro_arc::parse_iso8601_utc_ms(time).ok())
+        {
+            notice.widen((at, at));
+        }
+    }
+}
+
+impl TrimNotice {
+    /// Takes the cuts `history` holds that no model has seen, whichever turn they were saved
+    /// with: its sender may write again instead of retrying it. A guest gets no dates from a
+    /// turn with more trust.
+    fn unseen(history: &mut [Message], viewer: Trust) -> Option<Self> {
+        let mut unseen: Option<Self> = None;
+        for pending in history.iter_mut().filter_map(|m| m.pending_trim.take()) {
+            let notice = unseen.get_or_insert_default();
+            let may_know = !viewer.is_guest() || viewer >= pending.trust;
+            if let Some(times) = pending.times.filter(|_| may_know) {
+                notice.widen(times);
+            }
+        }
+        unseen
+    }
+
+    fn widen(&mut self, (from, to): (u64, u64)) {
+        let (first, last) = self.times.get_or_insert((from, to));
+        *first = (*first).min(from);
+        *last = (*last).max(to);
+    }
+
+    fn attach(&self, messages: &mut Vec<Message>, can_peek: bool) {
+        let times = match self.times {
+            Some((first, last)) if first != last => format!(
+                "Known turn times: {} to {}.",
+                format_utc_iso8601(first),
+                format_utc_iso8601(last)
+            ),
+            Some((at, _)) => format!("Known turn time: {}.", format_utc_iso8601(at)),
+            None => "Turn times unknown.".into(),
+        };
+        let mut line = format!("Older messages left this chat's context. {times}");
+        if can_peek {
+            line.push_str(" Check this chat's timeline with peek_session if needed.");
+        }
+        // Only the request's volatile tail changes, never a cached opening or saved history.
+        if let Some(tail) = messages.last_mut()
+            && turn_context_of(tail).is_some()
+            && let ContentBlock::Text { text, .. } = &mut tail.content[0]
+        {
+            text.insert_str(text.len() - TURN_CONTEXT_CLOSE.len(), &format!("{line}\n"));
+        } else if let Some(block) = render_turn_context(&line) {
+            // A later step (including approval resume) can start with tool results or guidance.
+            match messages.last_mut() {
+                Some(tail) if tail.role == Role::User => {
+                    tail.content.push(ContentBlock::text(block))
+                }
+                _ => messages.push(Message::user_text(block)),
+            }
+        }
+    }
 }
 
 impl<'a> TrimmingExecutor<'a> {
@@ -1991,6 +2075,23 @@ impl<'a> TrimmingExecutor<'a> {
                 h.drain(..dropped.min(h.len()));
                 Cow::Owned(h)
             }
+        }
+    }
+
+    /// Marks the opening of turn `key` in `saved` with a cut that no model has answered since,
+    /// for the next turn to tell. `history` is the loop's own.
+    fn keep_untold(&self, history: &[Message], saved: &mut [Message], key: &str) {
+        let state = self.state();
+        let Some(notice) = &state.notice else { return };
+        let since = notice.told_at.and_then(|at| history.get(at..));
+        if since.is_some_and(|since| since.iter().any(|m| m.role == Role::Assistant)) {
+            return;
+        }
+        if let Some(opening) = saved.iter_mut().rfind(|m| resume::turn_key(m) == Some(key)) {
+            opening.pending_trim = Some(PendingTrim {
+                times: notice.times,
+                trust: self.viewer.0,
+            });
         }
     }
 
@@ -2042,12 +2143,19 @@ impl<'a> TrimmingExecutor<'a> {
         request: &ModelRequest,
         messages: Option<&[Message]>,
         cancel: &CancelToken,
-        measured: &Arc<AtomicU64>,
+        state: &mut TrimState,
     ) -> std::result::Result<ModelStream, ModelError> {
-        let stream = match messages {
-            None => self.inner.complete(request, cancel)?,
-            Some(messages) => {
-                let mut messages = messages.to_vec();
+        let stream = match (messages, &mut state.notice) {
+            (None, None) => self.inner.complete(request, cancel)?,
+            (messages, notice) => {
+                let mut messages = messages.unwrap_or(&request.messages).to_vec();
+                if let Some(notice) = notice {
+                    let last = state.dropped + messages.len().saturating_sub(1);
+                    notice.told_at.get_or_insert(last);
+                    let can_peek = self.viewer.0 == Trust::Family
+                        && request.tools.iter().any(|tool| tool.name == "peek_session");
+                    notice.attach(&mut messages, can_peek);
+                }
                 apply_conversation_cache_checkpoint(&mut messages, 1);
                 let mut sent = ModelRequest::new(&request.lane, &request.model, messages);
                 sent.system = request.system.clone();
@@ -2060,7 +2168,7 @@ impl<'a> TrimmingExecutor<'a> {
         };
         // A request's whole prompt is its uncached input plus what it read from and wrote to
         // the cache: every provider wire reports it that way.
-        let measured = Arc::clone(measured);
+        let measured = Arc::clone(&state.last_prompt_tokens);
         measured.store(0, Ordering::SeqCst);
         let stream: ModelStream = Box::new(stream.inspect(move |event| {
             if let Ok(ModelEvent::Usage(u)) = event {
@@ -2096,8 +2204,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let session = (state.dropped > 0 || differs).then(|| {
             without_cache_marks(history.get(state.dropped..).unwrap_or_default().to_vec())
         });
-        let measured = Arc::clone(&state.last_prompt_tokens);
-        let overflow = match self.send(request, session.as_deref(), cancel, &measured) {
+        let overflow = match self.send(request, session.as_deref(), cancel, &mut state) {
             Err(error) if is_context_overflow(&error) => error,
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
@@ -2118,6 +2225,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         if !trim.trimmed() {
             return Err(overflow);
         }
+        state.note_cut(&working[..trim.messages_dropped]);
         working.drain(..trim.messages_dropped);
         state.dropped += trim.messages_dropped;
         state.overflow_retries += 1;
@@ -2133,7 +2241,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             .attr("messages_before", trim.messages_before)
             .attr("messages_dropped", trim.messages_dropped),
         );
-        let sent = self.send(request, Some(&working), cancel, &measured);
+        let sent = self.send(request, Some(&working), cancel, &mut state);
         let first = state.dropped;
         Self::note_refusal(&mut state, &working, stored, first, sent)
     }
@@ -6576,6 +6684,8 @@ impl Daemon {
                 "estimate",
             ),
         };
+        // Before the trim, which may drop the message that carries it.
+        let unseen = TrimNotice::unseen(&mut history, req.trust);
         let trim = trim_messages(&mut history, &budget, measured, own);
         if trim.trimmed() {
             log.emit(
@@ -6621,6 +6731,12 @@ impl Daemon {
         );
         // Trimming only drops messages from before the turn's own.
         let mine = own - trim.messages_dropped;
+        looped.state().notice = unseen;
+        if trim.trimmed() {
+            looped
+                .state()
+                .note_cut(&chat_history.shown()[..trim.messages_dropped]);
+        }
         let note_ran = |history: &[Message]| {
             let tools = receipts::ran(history.get(mine..).unwrap_or_default());
             self.steering.note_ran(&req.session, tools);
@@ -6628,7 +6744,9 @@ impl Daemon {
         note_ran(&history);
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
-            if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
+            let mut saved = stored(looped.saved(history));
+            looped.keep_untold(history, &mut saved, key);
+            if self.checkpoint_history(&req.session, &saved, &history_gen) {
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -6707,7 +6825,8 @@ impl Daemon {
         let before = kept.len() + trim.messages_dropped;
         let outcome =
             outcome.map_err(|e| self.name_refused_item(&req.session, e, &looped, before))?;
-        let saved = stored(looped.saved(&history));
+        let mut saved = stored(looped.saved(&history));
+        looped.keep_untold(&history, &mut saved, key);
         let new_gen = self
             .save_history_cas(&req.session, &saved, history_gen.get())
             .inspect_err(|_| {
@@ -7210,7 +7329,10 @@ impl Daemon {
         // persisting fails, and never let a stalled writer overwrite history after another
         // process took over ownership or advanced history generation.
         let mut commit_history = |history: &[Message], fence: Option<&HistoryOwnershipFence>| {
-            let saved = looped.saved(history);
+            let mut saved = looped.saved(history).into_owned();
+            if let Some(key) = &original_key {
+                looped.keep_untold(history, &mut saved, key);
+            }
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);

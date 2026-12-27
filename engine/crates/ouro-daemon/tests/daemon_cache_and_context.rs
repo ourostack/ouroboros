@@ -309,6 +309,23 @@ fn assert_completed(report: &TurnReport) {
     assert_eq!(report.status, "completed", "{report:?}");
 }
 
+const CUT: &str = "Older messages left this chat's context.";
+
+fn cut_notice(request: &ModelRequest) -> &str {
+    let messages = &request.messages;
+    assert_eq!(unmarked(messages).matches(CUT).count(), 1);
+    // The harness's own block: the turn's evidence, or one after a later step's tool results.
+    let line = (messages.last().unwrap().content.iter())
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } if text.starts_with("<turn_context ") => Some(text),
+            _ => None,
+        })
+        .find_map(|text| text.lines().find(|line| line.starts_with(CUT)))
+        .expect("the notice in the last message's turn context");
+    eprintln!("Model request ({} messages): {line}", messages.len());
+    line
+}
+
 #[test]
 fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_turn() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,7 +496,9 @@ fn a_turn_reports_the_prompt_cache_reads_and_writes_of_all_its_steps() {
 fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
-    seed_history(&root, "ledger", &earlier_turns(6_000));
+    let mut earlier = earlier_turns(6_000);
+    earlier[2] = attach_turn_context(&earlier[2], "time_utc: 2025-12-31T11:00:00Z");
+    seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|n, _| match n {
         0 => Err(overflow()),
@@ -487,7 +506,10 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
     });
 
     let report = d
-        .run_turn(&turn("ledger", "Where were we?", "k1"), model.as_ref())
+        .run_turn(
+            &turn("ledger", "Which store did we choose?", "k1"),
+            model.as_ref(),
+        )
         .unwrap();
 
     assert_completed(&report);
@@ -504,18 +526,38 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
     assert_eq!(rejected.system, retried.system);
     assert_eq!(rejected.tools, retried.tools);
 
-    // Measured as twice the window, the oldest three of five go; the current user turn stays exactly
-    // as first sent, its evidence included, and nothing summarizes what went.
-    assert_eq!(
-        unmarked(&retried.messages),
-        unmarked(&rejected.messages[3..])
+    // The question still refers to a decision the model can no longer see.
+    assert!(
+        rejected.messages[1]
+            .text()
+            .contains("keep the ledger in SQLite")
     );
-    assert!(turn_context_of(&retried.messages[1]).is_some());
+    assert!(!unmarked(&retried.messages).contains("keep the ledger in SQLite"));
+    assert!(!unmarked(&rejected.messages).contains(CUT));
+    let notice = cut_notice(retried);
+    assert_eq!(
+        notice,
+        format!(
+            "{CUT} Known turn times: 2025-12-31T09:00:00Z to 2025-12-31T11:00:00Z. Check this chat's timeline with peek_session if needed."
+        )
+    );
+    assert_eq!(retried.messages[..1], rejected.messages[3..4]);
+    assert_eq!(
+        retried.messages[1].content[1..],
+        rejected.messages[4].content[1..]
+    );
+    assert_eq!(
+        turn_context_of(&retried.messages[1])
+            .unwrap()
+            .replace(&format!("{notice}\n"), ""),
+        turn_context_of(&rejected.messages[4]).unwrap()
+    );
     assert!(summary_text(&retried.messages).is_none());
 
     let saved = saved_history(&root, "ledger");
     assert_eq!(saved.len(), 3);
-    assert_eq!(spoken(&saved[1]), "Where were we?");
+    assert!(!unmarked(&saved).contains(CUT));
+    assert_eq!(spoken(&saved[1]), "Which store did we choose?");
     assert_eq!(saved[2].text(), "Back on batch 7.");
     assert!(summary_text(&saved).is_none());
 
@@ -531,6 +573,340 @@ fn a_context_overflow_drops_the_oldest_messages_once_and_sends_the_step_again() 
     let usage_events = events(&d, "turn_usage");
     assert_eq!(attr(&usage_events[0], "overflow_retries"), 1);
     assert_eq!(attr(&usage_events[0], "trimmed_messages"), 3);
+}
+
+#[test]
+fn a_pre_turn_cut_and_overflow_give_one_combined_notice_for_the_rest_of_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    let earlier: Vec<_> = (0..12)
+        .flat_map(|hour| {
+            [
+                attach_turn_context(
+                    &Message::user_text("What did we decide?"),
+                    &format!("time_utc: 2025-12-31T{hour:02}:00:00Z"),
+                ),
+                Message::assistant_text("Progress. ".repeat(900)),
+            ]
+        })
+        .collect();
+    seed_history(&root, "ledger", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(overflow()),
+        1 => Err(ModelError::InvalidRequest("repair this request".into())),
+        2 => tool_call("check", "fetch_report", Usage::default()),
+        _ => reply("Checked.", usage(900, 12, 0, 0)),
+    });
+    let report = d
+        .run_turn(
+            &turn("ledger", "Which store did we choose?", "k1"),
+            model.as_ref(),
+        )
+        .unwrap();
+    assert_completed(&report);
+    let next = d
+        .run_turn(&turn("ledger", "And the next batch?", "k2"), model.as_ref())
+        .unwrap();
+    assert_completed(&next);
+    assert_eq!(next.trimmed_messages, 0);
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 5);
+    let first_cut = earlier.len() + 1 - calls[0].messages.len();
+    assert!(first_cut > 0 && first_cut < report.trimmed_messages);
+    for (call, dropped) in
+        calls[..3]
+            .iter()
+            .zip([first_cut, report.trimmed_messages, report.trimmed_messages])
+    {
+        assert_eq!(call.system, calls[0].system);
+        assert_eq!(call.tools, calls[0].tools);
+        assert!(!call.tools.iter().any(|t| t.name == "peek_session"));
+        assert_eq!(
+            unmarked(&call.messages[..call.messages.len() - 1]),
+            unmarked(&earlier[dropped..])
+        );
+        let last = (dropped - 1) / 2;
+        assert_eq!(
+            cut_notice(call),
+            format!("{CUT} Known turn times: 2025-12-31T00:00:00Z to 2025-12-31T{last:02}:00:00Z.")
+        );
+    }
+    assert_eq!(cut_notice(&calls[3]), cut_notice(&calls[2]), "same turn");
+    assert!(
+        !unmarked(&calls[4].messages).contains(CUT),
+        "told last turn"
+    );
+    for call in &calls[3..] {
+        assert_eq!(call.system, calls[0].system);
+    }
+}
+
+#[test]
+fn a_cut_before_a_guidance_checkpoint_reaches_the_same_key_retry_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    let mut earlier = earlier_turns(200);
+    earlier[1] = Message::assistant_text("Progress. ".repeat(11_000));
+    seed_history(&root, "ledger", &earlier);
+    let req = turn("ledger", "Which store did we choose?", "k1");
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(ModelError::Unavailable("synthetic outage".into())),
+        _ => reply("Checked.", usage(900, 12, 0, 0)),
+    });
+    let open = || {
+        daemon(&root)
+            .0
+            .with_tools(Box::new(ReportTool { len: 200 }))
+    };
+    let cancel = CancelToken::new();
+    cancel.steer("Check the decision first.");
+    let failed = open()
+        .run_turn_unjournaled(&req, model.as_ref(), cancel)
+        .unwrap_err();
+    assert!(failed.to_string().contains("synthetic outage"), "{failed}");
+    let checkpoint = saved_history(&root, "ledger");
+    assert!(checkpoint.len() < earlier.len() + 1);
+    assert!(spoken(checkpoint.last().unwrap()).contains("Check the decision first."));
+    assert!(!unmarked(&checkpoint).contains(CUT));
+    assert!(checkpoint.last().unwrap().pending_trim.is_some());
+    assert!(
+        !unmarked(&ouro_core::message::sendable_messages(&checkpoint)).contains("pending_trim")
+    );
+
+    // Reopen the bundle: only the checkpoint can tell this fresh executor about the cut.
+    let d = open();
+    let retry = d
+        .run_turn_unjournaled(&req, model.as_ref(), CancelToken::new())
+        .unwrap();
+    assert_completed(&retry);
+    assert_eq!(retry.trimmed_messages, 0);
+    let next = d
+        .run_turn(&turn("ledger", "Next batch?", "k2"), model.as_ref())
+        .unwrap();
+    assert_completed(&next);
+    assert_eq!(next.trimmed_messages, 0);
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(cut_notice(&calls[0]), cut_notice(&calls[1]));
+    assert_eq!(
+        unmarked(&calls[1].messages[..checkpoint.len()]),
+        unmarked(&ouro_core::message::sendable_messages(&checkpoint))
+    );
+    assert_eq!(calls[0].system, calls[1].system);
+    assert_eq!(calls[0].tools, calls[1].tools);
+    assert!(
+        calls
+            .iter()
+            .flat_map(|call| &call.messages)
+            .all(|m| m.pending_trim.is_none())
+    );
+    assert!(!unmarked(&calls[2].messages).contains(CUT));
+    let saved = saved_history(&root, "ledger");
+    assert!(!unmarked(&saved).contains(CUT));
+    assert!(saved.iter().all(|m| m.pending_trim.is_none()));
+}
+
+#[test]
+fn a_turn_cancelled_before_the_model_runs_leaves_its_cut_for_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    let mut earlier = earlier_turns(200);
+    earlier[1] = Message::assistant_text("Progress. ".repeat(11_000));
+    seed_history(&root, "ledger", &earlier);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("Checked.", usage(900, 12, 0, 0)));
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let stopped = d
+        .run_turn_unjournaled(
+            &turn("ledger", "Which store?", "k1"),
+            model.as_ref(),
+            cancelled,
+        )
+        .unwrap();
+    assert_eq!(stopped.status, "cancelled");
+    assert!(stopped.trimmed_messages > 0);
+    assert!(model.requests(Call::Loop).is_empty());
+    for key in ["k2", "k3"] {
+        let report = d
+            .run_turn(&turn("ledger", "Which store?", key), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.trimmed_messages, 0);
+    }
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 2);
+    assert!(cut_notice(&calls[0]).contains("2025-12-31T09:00:00Z"));
+    assert!(!unmarked(&calls[1].messages).contains(CUT));
+}
+
+#[test]
+fn whichever_turn_comes_next_hears_an_unseen_cut_once_and_a_guest_gets_no_dates() {
+    for (next, trust, times) in [
+        (
+            "other",
+            Trust::Family,
+            "Known turn times: 2025-12-31T00:00:00Z to 2025-12-31T12:00:00Z. Check this chat's timeline with peek_session if needed.",
+        ),
+        (
+            "other",
+            Trust::Own,
+            "Known turn times: 2025-12-31T00:00:00Z to 2025-12-31T12:00:00Z.",
+        ),
+        ("other", Trust::Friend, "Turn times unknown."),
+        ("waiting", Trust::Friend, "Turn times unknown."),
+    ] {
+        check_unseen_cut(next, trust, times);
+    }
+}
+
+/// The turn `waiting` made a cut and failed. `next` is the key of the turn after it.
+fn check_unseen_cut(next: &str, trust: Trust, times: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut opening = attach_turn_context(
+        &Message::user_text("Which store did we choose?"),
+        "time_utc: 2025-12-31T12:00:00Z\ntrust: Family",
+    )
+    .with_id("turn:waiting");
+    opening.pending_trim = Some(ouro_core::message::PendingTrim {
+        times: Some((NEW_YEAR_MS - 86_400_000, NEW_YEAR_MS - 43_200_000)),
+        trust: Trust::Family,
+    });
+    seed_history(&root, "ledger", &[opening]);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("Checked.", usage(900, 12, 0, 0)));
+    let mut req = turn("ledger", "Which store did we choose?", next);
+    req.trust = trust;
+    for req in [req, turn("ledger", "Next batch?", "later")] {
+        let report = d
+            .run_turn_unjournaled(&req, model.as_ref(), CancelToken::new())
+            .unwrap();
+        assert_completed(&report);
+    }
+    let calls = model.requests(Call::Loop);
+    assert_eq!(cut_notice(&calls[0]), format!("{CUT} {times}"), "{next}");
+    assert!(calls[0].messages.iter().all(|m| m.pending_trim.is_none()));
+    assert!(!unmarked(&calls[1].messages).contains(CUT), "{next}");
+}
+
+#[test]
+fn another_cut_after_a_tool_call_leaves_the_cached_opening_and_result_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
+    earlier[8] = attach_turn_context(
+        &Message::user_text("Next batch"),
+        "time_utc: 2025-12-31T12:00:00Z",
+    );
+    seed_history(&root, "ledger", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+    let model = Scripted::new(|n, _| match n {
+        0 | 2 => Err(overflow()),
+        1 => tool_call("check", "fetch_report", Usage::default()),
+        _ => reply("Checked.", Usage::default()),
+    });
+    let report = d
+        .run_turn(&turn("ledger", "Check again.", "k1"), model.as_ref())
+        .unwrap();
+    assert_completed(&report);
+    assert_eq!(report.overflow_retries, 2);
+    let calls = model.requests(Call::Loop);
+    assert_eq!(
+        cut_notice(&calls[1]),
+        format!("{CUT} Known turn time: 2025-12-31T09:00:00Z.")
+    );
+    let (rejected, retried) = (&calls[2], &calls[3]);
+    assert_eq!(cut_notice(rejected), cut_notice(&calls[1]));
+    assert_eq!(retried.system, rejected.system);
+    assert_eq!(retried.messages[..2], rejected.messages[4..6]);
+    let tail = &retried.messages[2].content;
+    assert_eq!(tail[..1], rejected.messages[6].content[..1]);
+    assert!(matches!(tail[0], ContentBlock::ToolResult { .. }));
+    assert_eq!(
+        tail[1],
+        ContentBlock::text(
+            ouro_mind::prompt::render_turn_context(&format!(
+                "{CUT} Known turn times: 2025-12-31T09:00:00Z to 2025-12-31T12:00:00Z."
+            ))
+            .unwrap()
+        )
+    );
+    assert_eq!(
+        unmarked(&retried.sendable().messages).matches(CUT).count(),
+        1
+    );
+    assert!(!unmarked(&saved_history(&root, "ledger")).contains(CUT));
+}
+
+#[test]
+fn a_later_cut_no_model_answered_reaches_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut earlier = [earlier_turns(200), earlier_turns(200), earlier_turns(200)].concat();
+    earlier[8] = attach_turn_context(
+        &Message::user_text("Next batch"),
+        "time_utc: 2025-12-31T12:00:00Z",
+    );
+    seed_history(&root, "ledger", &earlier);
+    let (d, _) = daemon(&root);
+    let d = d.with_tools(Box::new(ReportTool { len: 200 }));
+    let model = Scripted::new(|n, _| match n {
+        0 | 2 => Err(overflow()),
+        1 => tool_call("check", "fetch_report", Usage::default()),
+        // Its thinking used up the output limit, so nothing of the reply is kept.
+        3 => stream(vec![Ok(ModelEvent::Stop(StopReason::MaxTokens))]),
+        4 => Err(ModelError::Unavailable("synthetic outage".into())),
+        _ => reply("Checked.", Usage::default()),
+    });
+    d.run_turn_unjournaled(
+        &turn("ledger", "Check again.", "k1"),
+        model.as_ref(),
+        CancelToken::new(),
+    )
+    .unwrap_err();
+    for key in ["k2", "k3"] {
+        let report = d
+            .run_turn(&turn("ledger", "Any news?", key), model.as_ref())
+            .unwrap();
+        assert_completed(&report);
+        assert_eq!(report.trimmed_messages, 0);
+    }
+    let calls = model.requests(Call::Loop);
+    assert_eq!(calls.len(), 7);
+    let both = format!("{CUT} Known turn times: 2025-12-31T09:00:00Z to 2025-12-31T12:00:00Z.");
+    for call in &calls[3..6] {
+        assert_eq!(cut_notice(call), both);
+    }
+    assert!(!unmarked(&calls[6].messages).contains(CUT));
+}
+
+#[test]
+fn an_undated_cut_gives_a_guest_no_invented_times_or_family_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let mut earlier = earlier_turns(200);
+    earlier[0] = attach_turn_context(
+        &Message::user_text("time_utc: 2025-12-31T01:00:00Z"),
+        "time_utc: not a date\ntrust: Friend",
+    );
+    earlier[2] = attach_turn_context(&earlier[2], "time_utc: 2025-12-31T02:00:00Z");
+    earlier[2].removed = Some("not in the conversation".into());
+    seed_history(&root, "ledger", &earlier);
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|n, _| match n {
+        0 => Err(overflow()),
+        _ => reply("I'll ask.", Usage::default()),
+    });
+    let mut guest = turn("ledger", "Which store did we choose?", "k1");
+    guest.trust = Trust::Friend;
+    assert_completed(&d.run_turn(&guest, model.as_ref()).unwrap());
+    let calls = model.requests(Call::Loop);
+    assert!(calls[1].tools.iter().any(|t| t.name == "peek_session"));
+    assert_eq!(cut_notice(&calls[1]), format!("{CUT} Turn times unknown."));
 }
 
 #[test]
@@ -557,6 +933,7 @@ fn an_overflow_the_stream_reports_before_any_output_is_retried_the_same_way() {
     let calls = model.requests(Call::Loop);
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].messages.len(), 2);
+    assert!(cut_notice(&calls[1]).contains("2025-12-31T09:00:00Z"));
 }
 
 #[test]
@@ -817,7 +1194,14 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
     assert_completed(&report);
     let dropped = report.trimmed_messages;
     assert!(dropped > 0 && dropped < earlier.len(), "{report:?}");
-    let sent = &model.requests(Call::Loop)[0].messages;
+    let calls = model.requests(Call::Loop);
+    assert_eq!(
+        cut_notice(&calls[0]),
+        format!(
+            "{CUT} Known turn time: 2025-12-31T09:00:00Z. Check this chat's timeline with peek_session if needed."
+        )
+    );
+    let sent = &calls[0].messages;
     // The newest messages go out word for word.
     assert_eq!(
         unmarked(&sent[..earlier.len() - dropped]),
