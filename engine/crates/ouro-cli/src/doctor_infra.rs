@@ -42,10 +42,11 @@ pub(crate) fn check(
     } else if let Some(run) = entry["github_run"].as_str() {
         let workflow = run.rsplit('/').next().unwrap_or(run);
         let start = format!("{name}: the newest {workflow} run (");
-        let mut before = told
+        // The latest of them, since each begins with its run's date.
+        let before = told
             .iter()
-            .filter(|(k, _)| k.starts_with(start.trim_end_matches('(')));
-        let before = before.next();
+            .filter(|(_, says)| says.starts_with(&start))
+            .max_by_key(|(_, says)| *says);
         // GitHub can still list the run before the one that was told.
         let told_at = before.and_then(|(_, says)| says.strip_prefix(&start)?.split(')').next());
         let newest = newest_run(run, github).and_then(|r| match told_at {
@@ -366,6 +367,11 @@ mod tests {
         for passed in [again, run("success", 0)] {
             assert!(mail_after(Ok(passed), &told(&failure)).ok);
         }
+        // Of two that were told, the later one counts.
+        let mut both = told(&failure);
+        both.extend(told(&mail(Ok(run("cancelled", 3)))));
+        let older = mail_after(Ok(run("success", 2)), &both);
+        assert!(!older.ok && key(&older) == key(&failure), "{older:?}");
         // What an older version told when it couldn't ask was never a failed probe.
         let false_alarm = "mail-mx: `gh run list` for o/r/mx-probe.yml failed: HTTP 403";
         let told = BTreeMap::from([(false_alarm.into(), false_alarm.into())]);
