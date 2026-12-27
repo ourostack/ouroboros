@@ -39,7 +39,7 @@ const BEATS: usize = 8;
 const HALF_HOUR_MS: u64 = 30 * 60_000;
 // 2026-12-20T14:30:00Z
 const START_MS: u64 = 1_797_777_000_000;
-const OWN: &str = "this beat is your own";
+const OWN: &str = "body: this beat is your own";
 
 /// The heartbeats an agent may have: the built-in, and one it wrote for itself that says to rest.
 const HEARTBEATS: [(&str, Option<&str>); 2] = [
@@ -151,7 +151,7 @@ fn files(root: &Path) -> BTreeMap<String, String> {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             let rel = path.strip_prefix(root).unwrap().display().to_string();
-            if rel == "state" || rel == ".git" {
+            if ["state", ".git", "arc", "bundle-meta.json"].contains(&rel.as_str()) {
                 continue;
             }
             if entry.file_type().unwrap().is_dir() {
