@@ -206,7 +206,7 @@ pub struct ActiveCallState {
     /// Held while this call's caller audio is taken from the link and handed to the actuator,
     /// so live frames and a reconnect replay reach the model in order.
     audio_turn: Arc<Mutex<()>>,
-    /// Order speech dispatch and hangup without blocking audio or other calls.
+    /// Order speech dispatch, stopping it and hangup without blocking audio or other calls.
     speech_turn: Arc<Mutex<()>>,
     /// Whether the actuator is currently refusing this call's caller audio.
     caller_audio_failing: bool,
@@ -490,10 +490,15 @@ impl VoiceHandler {
                 .attr("item_id", item_id)
                 .attr("audio_start_ms", audio_start_ms),
         );
-        let cancel = lock(&self.calls)
-            .get_mut(call_id)?
-            .floor
-            .on_caller_speech_started(item_id)?;
+        let (cancel, turn) = {
+            let mut calls = lock(&self.calls);
+            let call = calls.get_mut(call_id)?;
+            let cancel = call.floor.on_caller_speech_started(item_id)?;
+            (cancel, Arc::clone(&call.speech_turn))
+        };
+        // The floor is theirs already, so no new reply starts. One may still be on its way to
+        // the model: stop it after it gets there, or it plays over them.
+        let _dispatch = lock(&turn);
         let _ = self.stop_speech(
             call_id,
             "caller_speech",
@@ -621,6 +626,11 @@ impl VoiceHandler {
         last_words: Option<&str>,
         why: &str,
     ) -> Result<Value, RpcError> {
+        let interruptions = || {
+            let calls = lock(&self.calls);
+            calls.get(call_id).map(|c| c.floor.barge_in_count())
+        };
+        let before = interruptions();
         self.until_heard(call_id)?;
         if let Some(words) = last_words {
             let id = format!("last:{call_id}:{}", now_ms());
@@ -635,7 +645,20 @@ impl VoiceHandler {
             }
         }
         let turn = self.speech_turn(call_id)?;
-        let _dispatch = lock(&turn);
+        // A reply that got in first is heard out too, so nothing the caller might talk over is
+        // playing while Twilio hangs up.
+        let _dispatch = loop {
+            let dispatch = lock(&turn);
+            if before.is_some() && interruptions().is_some_and(|now| Some(now) != before) {
+                return Err(still_open("they were talking"));
+            }
+            let quiet = |c: &ActiveCallState| c.floor.active_response_id().is_none();
+            if lock(&self.calls).get(call_id).is_none_or(quiet) {
+                break dispatch;
+            }
+            drop(dispatch);
+            self.until_heard(call_id)?;
+        };
         // Hang up first: if the line does not drop, the call and its floor stay as they were.
         self.control.hangup(call_id, why).map_err(|mut e| {
             e.message = format!("The line may still be open: {}", e.message);
@@ -698,6 +721,9 @@ impl VoiceHandler {
                 call_id,
                 response_id,
             } => {
+                // In turn with replies, so this also stops one still on its way to the model.
+                let turn = self.speech_turn(&call_id)?;
+                let _dispatch = lock(&turn);
                 let (frame, clear) = {
                     let mut calls = lock(&self.calls);
                     let call = calls.get_mut(&call_id).ok_or_else(|| self.gone(&call_id))?;

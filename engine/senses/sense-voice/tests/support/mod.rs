@@ -9,6 +9,7 @@ use ouro_voice_sense::reconnect::AudioChunk;
 use sense_voice::CallControlSink;
 use serde_json::{Value, json};
 use std::f64::consts::TAU;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,7 @@ pub struct RecordingCallControl {
     events: Mutex<Vec<String>>,
     fail_next_speech: Mutex<Option<RpcError>>,
     fail_next_hangup: Mutex<Option<RpcError>>,
+    hold_next_speech: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl RecordingCallControl {
@@ -80,6 +82,15 @@ impl RecordingCallControl {
         *lock(&self.fail_next_hangup) = Some(err);
     }
 
+    /// Holds the next `speak` before it reaches the model: `.0` hears that it got there, and
+    /// sending on `.1` lets it go.
+    pub fn hold_next_speech(&self) -> (Receiver<()>, Sender<()>) {
+        let (there, reached) = channel();
+        let (go, wait) = channel();
+        *lock(&self.hold_next_speech) = Some((there, wait));
+        (reached, go)
+    }
+
     fn push(&self, entry: String) {
         lock(&self.events).push(entry);
     }
@@ -102,6 +113,11 @@ impl CallControlSink for RecordingCallControl {
         if let Some(err) = lock(&self.fail_next_speech).take() {
             self.push(format!("speak_failed:{call_id}:{response_id}"));
             return Err(err);
+        }
+        let held = lock(&self.hold_next_speech).take();
+        if let Some((there, wait)) = held {
+            there.send(()).unwrap();
+            wait.recv().unwrap();
         }
         lock(&self.playback).push(Playback {
             call_id: call_id.into(),
