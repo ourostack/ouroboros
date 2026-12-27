@@ -1799,9 +1799,10 @@ async function runCountedTurn(
   let providerRuntime: ProviderRuntime = options?.providerRuntimeOverride ?? await getProviderRuntime(facing, owner);
   turnTally.route(providerRuntime.id, providerRuntime.model);
   const fallbackChain = options?.providerRuntimeOverride ? [] : resolveTurnFallbackChain(facing, owner);
+  const fallbackRoot = () => owner?.agentRoot ?? getAgentRoot();
   let chainIndex = 0;
   const switchToChainEntry = async (from: number, firstCandidate: number | null, reason: { classification: ProviderErrorClassification; error: Error } | null): Promise<boolean> => {
-    for (let candidate = firstCandidate; candidate !== null; candidate = nextReadyChainIndex(fallbackChain, candidate)) {
+    for (let candidate = firstCandidate; candidate !== null; candidate = nextReadyChainIndex(fallbackRoot(), fallbackChain, candidate)) {
       try {
         providerRuntime = await getChainEntryRuntime(fallbackChain[candidate], owner);
         turnTally.route(providerRuntime.id, providerRuntime.model);
@@ -1823,7 +1824,7 @@ async function runCountedTurn(
         });
         return true;
       } catch (error) {
-        coolDownProviderEntry(fallbackChain[candidate], "auth-failure", error instanceof Error ? error : /* v8 ignore next @preserve */ new Error(String(error)));
+        coolDownProviderEntry(fallbackRoot(), fallbackChain[candidate], "auth-failure", error instanceof Error ? error : /* v8 ignore next @preserve */ new Error(String(error)));
         emitNervesEvent({
           level: "warn",
           component: "engine",
@@ -1836,7 +1837,7 @@ async function runCountedTurn(
     return false;
   };
   if (fallbackChain.length > 0) {
-    const startIndex = firstReadyChainIndex(fallbackChain);
+    const startIndex = firstReadyChainIndex(fallbackRoot(), fallbackChain);
     if (startIndex > 0) await switchToChainEntry(0, startIndex, null);
   }
   const rebuildCurrentRuntime = (): Promise<ProviderRuntime> => chainIndex === 0
@@ -1844,13 +1845,13 @@ async function runCountedTurn(
     : getChainEntryRuntime(fallbackChain[chainIndex], owner);
   const fallBackAfterTerminalError = async (error: Error, classification: ProviderErrorClassification): Promise<boolean> => {
     if (fallbackChain.length === 0 || !fallsBackOn(classification)) return false;
-    coolDownProviderEntry(fallbackChain[chainIndex], classification, error);
+    coolDownProviderEntry(fallbackRoot(), fallbackChain[chainIndex], classification, error);
     const from = chainIndex;
-    if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackChain, from), { classification, error })) return false;
+    if (!await switchToChainEntry(from, nextReadyChainIndex(fallbackRoot(), fallbackChain, from), { classification, error })) return false;
     providerRuntime.resetTurnState(messages);
     return true;
   };
-  let servedByProvider = false;
+  let servedAt: number | undefined;
   const provider = providerRuntime.id;
   const toolChoiceRequired = options?.hardDisableTools ? false : options?.toolChoiceRequired ?? true;
   const traceId = options?.traceId;
@@ -2533,7 +2534,7 @@ async function runCountedTurn(
         run: callProviderTurnWithOverflowRecovery,
         classifyError: (error) => providerRuntime.classifyError(error),
         // Spent credit will not come back in seconds: move straight to the next provider when one is ready.
-        shouldRetry: (classification) => classification !== "usage-limit" || nextReadyChainIndex(fallbackChain, chainIndex) === null,
+        shouldRetry: (classification) => classification !== "usage-limit" || fallbackChain.length === 0 || nextReadyChainIndex(fallbackRoot(), fallbackChain, chainIndex) === null,
         onRetry: async (record, maxAttempts) => {
           const delayMs = record.delayMs as number
           const seconds = delayMs / 1000
@@ -2577,7 +2578,7 @@ async function runCountedTurn(
       }
 
       const result = attempt.value;
-      servedByProvider = true;
+      servedAt = Date.now();
       nextAttemptControls = [];
       providerIterations += 1
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
@@ -3869,22 +3870,23 @@ async function runCountedTurn(
     providerRuntime.resetTurnState(messages)
   }
   options?.captureGeneratedMessages?.(structuredClone(generatedMessages));
-  if (servedByProvider && !terminalError) {
+  if (servedAt !== undefined && !terminalError) {
     const chain = fallbackChain.length > 0 ? fallbackChain : [{ provider: providerRuntime.id, model: providerRuntime.model }];
     try {
-      noteProviderServed({
+      await noteProviderServed({
         agentName: owner?.agentName ?? getAgentName(),
-        agentRoot: owner?.agentRoot ?? getAgentRoot(),
+        agentRoot: fallbackRoot(),
         lane: providerLaneForFacing(facing),
         chain,
         index: fallbackChain.length > 0 ? chainIndex : 0,
+        now: servedAt,
       });
     /* v8 ignore next 3 -- defensive: attribution must never fail a turn that already answered @preserve */
     } catch {
       // The answer stands; attribution is best effort.
     }
   } else if (terminalErrorClassification && fallbackChain.length > 0 && fallsBackOn(terminalErrorClassification)) {
-    noteProviderChainFailed({ agentName: owner?.agentName ?? getAgentName(), agentRoot: owner?.agentRoot ?? getAgentRoot(), chain: fallbackChain });
+    await noteProviderChainFailed({ agentName: owner?.agentName ?? getAgentName(), agentRoot: fallbackRoot(), chain: fallbackChain });
   }
   emitNervesEvent({
     event: "engine.turn_end",

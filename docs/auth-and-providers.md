@@ -123,6 +123,8 @@ This is not silent. Every switch is an `engine.provider_fallback` nerves event, 
 
 The daemon's start-up check follows the same chain. When a main provider fails it with an error turns fall back on, the daemon asks the rest of the chain and starts if one answers; its health names the provider that failed, why, and the backup, and the main provider is asked again every hour. When nothing answers, the daemon still stays up, because turns that can't be answered are what tell the owner; the container's healthcheck fails meanwhile and the daemon keeps asking.
 
+All processes using the same agent bundle share benches and notice history in `state/provider-fallback.sqlite`. A one-off run or a restart doesn't retry a benched primary when a backup is ready, or repeat an alert. The two notices have separate rolling 24-hour limits. The backup notice also needs a new outage: only a successful response from the affected primary ends the previous one, not the expiry of its bench.
+
 Without `providerFallback`, nothing falls back automatically, and a main provider that fails its start-up check stops the daemon from starting.
 
 ### Reply gate in group chats
