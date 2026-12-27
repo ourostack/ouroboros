@@ -1261,6 +1261,14 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false)
             .in_chat(),
             ToolDescriptor::new(
+                "declare_machine_lost",
+                "Family turn only. Explicitly declare one machine permanently lost, never because it is quiet. Ends only its earlier watches and stranded turns, and lists how to start watches again. A disconnected copy can still act until it reconnects.",
+                json!({"type":"object", "required":["machine"], "properties":{
+                    "machine":{"type":"string","description":"Machine id or name from doctor, or `machine unknown` for a backup with no origin."}
+                }}),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "tune_habit",
                 "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
@@ -1307,6 +1315,27 @@ impl ToolExecutor for ScheduleTools {
             "list_scheduled_tasks" => self.list_scheduled_tasks(call, ctx, cancel),
             "tune_watch" => self.tune_watch(&call.input, ctx),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
+            "declare_machine_lost" => match (ctx.trust, text(&call.input, "machine")) {
+                (Trust::Family, Some(machine)) => super::copies::loss::declare(
+                    &self.store,
+                    self.copies.get().map(Arc::as_ref),
+                    machine,
+                    self.clock.now_ms(),
+                )
+                .map(|answer| {
+                    if let Some(hook) = &self.on_arc_write {
+                        hook();
+                    }
+                    self.scrub(&answer)
+                }),
+                (Trust::Family, None) => {
+                    Err("Name the permanently lost `machine` shown by doctor.".into())
+                }
+                _ => Err(
+                    "Nothing declared: only a Family turn can declare a machine permanently lost."
+                        .into(),
+                ),
+            },
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
             "hand_off" => self.hand_off(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),
