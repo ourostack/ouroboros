@@ -35,5 +35,5 @@ jobs:
           git checkout -q FETCH_HEAD -- crates/ouro-sense-host/src
           cargo test --locked -p ouro-sense-host -- a_turn_is_addressed_to_the_thread 2>&1 | grep -E '^test |left:|right:|panicked' > /tmp/old.txt || true
           cat /tmp/old.txt
-          test "$(grep -c '^test .*FAILED' /tmp/old.txt)" = 1
+          test "$(grep -c '^test .*::.*FAILED' /tmp/old.txt)" = 1
 
