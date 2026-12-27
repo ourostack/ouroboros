@@ -299,23 +299,17 @@ impl Drop for StopsAt {
     }
 }
 
-#[test]
-fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behind() {
-    let dir = tempfile::tempdir().unwrap();
-    let world = dir.path();
+/// An agent whose old computer ran it with a tool server and is now gone: its remote.
+fn left_a_computer(world: &Path, vault: Option<&str>) -> String {
     git(world, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
-    let remote = world.join("remote.git");
-    let remote = remote.to_str().unwrap();
-    let vault = ouro_vault::stand_in::StandIn::start("twin@example.com", "correct horse");
-    let key = format!("{}=", "A".repeat(43));
-    vault.put("runtime/copies-key", "twin", &key);
     let program = world.join("notes-server");
     std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &program).unwrap();
-
     let mut first = Machine::new(world, "old-mac", "old-mac");
     let path = first.root().join("agent.json");
     let mut agent: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    agent["vault"] = json!({"email": "twin@example.com", "serverUrl": vault.url});
+    if let Some(url) = vault {
+        agent["vault"] = json!({"email": "twin@example.com", "serverUrl": url});
+    }
     agent["mcpServers"] = json!({"notes": {
         "command": program,
         "args": ["--ignored", "--exact", "mcp_cli::mock_mcp_server", "--nocapture"],
@@ -349,6 +343,18 @@ fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behi
     assert!(down.unwrap().success());
     first.daemon.take().unwrap().wait().unwrap();
     std::fs::remove_file(&program).unwrap();
+    world.join("remote.git").to_str().unwrap().to_string()
+}
+
+#[test]
+fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    let vault = ouro_vault::stand_in::StandIn::start("twin@example.com", "correct horse");
+    let key = format!("{}=", "A".repeat(43));
+    vault.put("runtime/copies-key", "twin", &key);
+    let remote = left_a_computer(world, Some(&vault.url));
+    let remote = remote.as_str();
 
     let home = world.join("new-mac");
     let bundle = home.join("AgentBundles/twin.ouro");
@@ -357,7 +363,7 @@ fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behi
     let (code, said) = clone_to(&home, &[remote, "--agent", "twin"]);
     assert_eq!(code, Some(1), "{said}");
     assert_eq!(said["error"]["code"], "vault_locked", "{said}");
-    assert_eq!(said["error"]["actor"], "human-required", "{said}");
+    assert_eq!(said["error"]["repair"]["actor"], "human-required", "{said}");
     let fix = said["error"]["fix"].as_str().unwrap();
     assert!(fix.contains("`ouro vault unlock --agent twin`"), "{fix}");
     assert!(
@@ -386,6 +392,49 @@ fn a_clone_stops_at_a_locked_vault_goes_on_from_there_and_names_what_stayed_behi
             .unwrap()
             .starts_with("`twin` is here and running.")
     );
+}
+
+#[test]
+fn a_clone_says_when_it_compared_nothing_and_a_running_daemon_takes_up_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    let remote = left_a_computer(world, None);
+    let home = world.join("new-mac");
+    let bundle = home.join("AgentBundles/twin.ouro");
+    std::fs::create_dir_all(&home).unwrap();
+    let _stops = StopsAt(home.clone(), bundle.clone());
+    let v2 = |words: &[&str]| {
+        let ran = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(words)
+            .arg("--bundle")
+            .arg(&bundle)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{words:?}: {ran:?}");
+    };
+
+    // Without a vault, this computer makes a key of its own.
+    let (_, said) = clone_to(&home, &[&remote, "--agent", "twin"]);
+    assert_eq!(said["data"]["fetched"], true, "{said}");
+    assert_eq!(said["data"]["compared"], false, "{said}");
+    let next = said["next"][0].to_string();
+    assert!(
+        next.contains("restart") && next.contains("copies key"),
+        "{said}"
+    );
+
+    v2(&["down"]);
+    let key = world.join("old-mac/twin.ouro/state/copies.key");
+    std::fs::copy(key, bundle.join("state/copies.key")).unwrap();
+    let path = bundle.join("agent.json");
+    let mut agent: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    agent["sync"]["enabled"] = json!(false);
+    std::fs::write(&path, agent.to_string()).unwrap();
+    v2(&["up"]);
+    let (code, said) = clone_to(&home, &[&remote, "--agent", "twin"]);
+    assert_eq!(said["data"]["compared"], true, "{said}");
+    assert_eq!(code, Some(3), "{said}");
 }
 
 #[test]

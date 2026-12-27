@@ -76,11 +76,13 @@ describe("ouro clone for an agent on ouro-v2", () => {
   })
 
   it("knows an agent on ouro-v2 by its notes on the remote when git doesn't carry the file that says so", async () => {
-    publish({ version: 2, enabled: true }, {})
+    publish({ version: 2, enabled: true }, { runtimeVersion: "1" })
     git(home, `--git-dir=${remote}`, "update-ref", "refs/ouro/copies/machine_old", "main")
     const { done, runV2Command } = run(["clone", remote])
     await done
     expect(runV2Command).toHaveBeenCalledWith("clone", ["clone", remote, "--agent", "ada"])
+    // Until ouro-v2 has run it here, only this keeps v1 from taking it for its own.
+    expect(JSON.parse(fs.readFileSync(path.join(bundle(), "bundle-meta.json"), "utf-8"))).toEqual({ runtimeVersion: "1", engine: "rust-v2" })
   })
 
   it("has the person at the terminal unlock a locked vault first, and goes on when run again after a stop", async () => {
@@ -138,6 +140,13 @@ describe("an agent that syncs a branch other than the remote's default", () => {
 })
 
 describe("a clone that fails", () => {
+  it("never shows the token in the remote's address", async () => {
+    const { done } = run(["clone", "http://me:s3cret@127.0.0.1:1/ada.git"])
+    const said = await done
+    expect(said).toContain("http://127.0.0.1:1/ada.git")
+    expect(said).not.toContain("s3cret")
+  })
+
   it.each([
     ["the folder is taken", () => { fs.mkdirSync(path.join(home, "AgentBundles", "ada.ouro"), { recursive: true }) }, "already exists"],
     ["the remote isn't there", () => {}, "could not reach remote"],

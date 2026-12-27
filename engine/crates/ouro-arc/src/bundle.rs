@@ -43,6 +43,14 @@ pub(crate) fn write_meta(path: &Path, meta: Map<String, Value>) -> Result<()> {
     write_atomic(path, text.as_bytes())
 }
 
+/// Says in `bundle-meta.json` that the bundle is an ouro-v2 agent's, and keeps the rest of it.
+pub fn mark_engine_v2(bundle_dir: &Path) -> Result<()> {
+    let path = meta_path(bundle_dir);
+    let mut meta = read_meta(&path)?;
+    meta.insert("engine".into(), ENGINE_V2.into());
+    write_meta(&path, meta)
+}
+
 /// Updates `bundle-meta.json`'s `runtimeVersion` to `version` while preserving every existing
 /// field. Returns `Ok(true)` when the file was written and `Ok(false)` when already up to date.
 pub fn update_bundle_runtime_version(bundle_dir: &Path, version: &str) -> Result<bool> {
