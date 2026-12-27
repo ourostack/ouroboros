@@ -1834,7 +1834,8 @@ impl ModelExecutor for SessionMediaExecutor<'_> {
                     if answer.is_ok() && sent > 0 {
                         self.image_bytes.store(limit, Ordering::SeqCst);
                     }
-                    return answer;
+                    // Only here is it known which images the refused request still had.
+                    return answer.map_err(|e| request.explain_overflow(&request.messages, e));
                 }
             }
         }
@@ -2158,6 +2159,22 @@ pub(crate) fn log_sink(
         EchoSink::stderr(sink, Level::Warn),
         Arc::clone(redactor),
     ))
+}
+
+/// What a turn's engine reports to. Of its events only a prompt refused as too long also goes to
+/// `log`: others, such as a failed hook's, can quote what the turn was about.
+pub(crate) struct TurnSink {
+    pub(crate) sink: Arc<surface_usage::LedgerSink>,
+    pub(crate) log: Arc<dyn TelemetrySink>,
+}
+
+impl TelemetrySink for TurnSink {
+    fn emit(&self, event: TelemetryEvent) {
+        match event.name.as_str() {
+            "context_overflow" => self.log.emit(event),
+            _ => self.sink.emit(event),
+        }
+    }
 }
 
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
@@ -2593,15 +2610,22 @@ impl Daemon {
         Arc::clone(&self.sink) as Arc<dyn TelemetrySink>
     }
 
-    /// Writes every trim, the engine's warnings, and the waits, fallbacks and refusals of the
-    /// lanes built from here on, to stderr too, scrubbed. For a daemon, whose stderr is its log;
-    /// in a chat it is the person's terminal.
+    /// Writes every trim, every prompt refused as too long, and the waits, fallbacks and refusals
+    /// of the lanes built from here on, to stderr too, scrubbed. For a daemon, whose stderr is its
+    /// log; in a chat it is the person's terminal.
     pub fn log_provider_events(&self) {
         self.logs_providers.store(true, Ordering::SeqCst);
     }
 
     fn log_sink(&self) -> Arc<dyn TelemetrySink> {
         log_sink(&self.sink, &self.logs_providers, &self.redactor)
+    }
+
+    fn turn_sink(&self) -> TurnSink {
+        TurnSink {
+            sink: Arc::clone(&self.sink),
+            log: self.log_sink(),
+        }
     }
 
     pub fn telemetry(&self) -> Vec<TelemetryEvent> {
@@ -4530,8 +4554,12 @@ impl Daemon {
                     })?,
                 };
                 let data = self.delegate_subagent(session, task, lane, trust, m)?;
+                let status = data["result"]["status"].as_str().unwrap_or("failed");
+                let completed = status == "completed";
+                let why = data["result"]["summary"].as_str().unwrap_or_default();
+                let why = why.lines().next().filter(|l| !l.trim().is_empty());
                 Ok(json!({
-                    "ok": true,
+                    "ok": completed,
                     "action": "delegate",
                     "data": data,
                     "outcome": {
@@ -4540,9 +4568,10 @@ impl Daemon {
                         "effect": "private",
                         "audience": {"only": true, "who": "only you"},
                         "target": {"kind": "agent", "id": agent},
-                        "state": "done",
-                        "summary": "Delegated sub-agent task completed.",
-                        "postcondition": {"checked": true, "holds": true, "how": "ran isolated sub-agent and persisted record in arc"},
+                        "state": if completed { "done" } else { "failed" },
+                        "summary": format!("Delegated sub-agent task {}.", status.replace('_', " ")),
+                        "error": (!completed).then(|| json!({"code": status, "message": why.unwrap_or(status)})),
+                        "postcondition": {"checked": true, "holds": completed, "how": "ran isolated sub-agent and persisted record in arc"},
                         "receipt": null,
                         "next": [],
                     },
@@ -4662,7 +4691,7 @@ impl Daemon {
             redactor: Arc::clone(&self.redactor),
             clock: Arc::clone(&self.clock),
             rng: Arc::new(OsRng),
-            telemetry: self.log_sink(),
+            telemetry: Arc::new(self.turn_sink()),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg,
@@ -6509,6 +6538,7 @@ impl Daemon {
             }
         }
         let log = self.log_sink();
+        let turn_sink = self.turn_sink();
         let model = SessionMediaExecutor::new(
             model,
             self.bundle().root(),
@@ -6628,7 +6658,7 @@ impl Daemon {
             ),
         );
         let deps = TurnDeps {
-            telemetry: log.as_ref(),
+            telemetry: &turn_sink,
             ..self.deps(
                 &looped,
                 active_tools.as_ref(),
@@ -6927,7 +6957,7 @@ impl Daemon {
             redactor: Arc::clone(&self.redactor),
             clock: Arc::clone(&self.clock),
             rng: Arc::new(OsRng),
-            telemetry: self.log_sink(),
+            telemetry: Arc::new(self.turn_sink()),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg_preview,
@@ -7162,6 +7192,7 @@ impl Daemon {
         let mut cfg = self.conversation_turn_config(req, &model_name);
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
+        let turn_sink = self.turn_sink();
         let model = SessionMediaExecutor::new(
             model,
             self.bundle().root(),
@@ -7213,7 +7244,7 @@ impl Daemon {
             None
         };
         let deps = TurnDeps {
-            telemetry: log.as_ref(),
+            telemetry: &turn_sink,
             ..self.deps(
                 &looped,
                 active_tools.as_ref(),

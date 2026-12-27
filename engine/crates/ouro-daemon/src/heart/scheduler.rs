@@ -1993,6 +1993,10 @@ impl HabitRunner for LiveHabitRunner {
         let rng = OsRng;
         let cancel = CancelToken::new();
         let log = crate::log_sink(&self.sink, &self.logs, &self.redactor);
+        let turn_sink = crate::TurnSink {
+            sink: Arc::clone(&self.sink),
+            log: Arc::clone(&log),
+        };
         let model = SessionMediaExecutor::new(
             model.as_ref(),
             bundle.root(),
@@ -2022,7 +2026,7 @@ impl HabitRunner for LiveHabitRunner {
             hooks: &hooks,
             policy: &self.policy,
             approvals: self.store.as_ref(),
-            telemetry: log.as_ref(),
+            telemetry: &turn_sink,
             redactor: self.redactor.as_ref(),
             clock: self.clock.as_ref(),
             rng: &rng,

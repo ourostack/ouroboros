@@ -522,6 +522,22 @@ fn a_child_that_says_nothing_is_failed_with_its_reason() {
     assert_eq!(waited["status"], "failed", "{waited}");
     let why = waited["summary"].as_str().unwrap();
     assert!(why.contains("it stopped with EndTurn"), "{why}");
+
+    // Handed over from outside a turn, it isn't called completed either.
+    let answer = daemon
+        .execute_action_arc(
+            "delegate",
+            &json!({"task": "BLANK"}),
+            None,
+            model,
+            LaneName::Inner,
+        )
+        .unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    let outcome = &answer["outcome"];
+    assert_eq!(outcome["state"], "failed", "{answer}");
+    let why = outcome["error"]["message"].as_str().unwrap();
+    assert!(why.contains("it stopped with EndTurn"), "{why}");
 }
 
 #[test]

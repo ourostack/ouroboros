@@ -890,8 +890,14 @@ impl ModelRequest {
                 } => {
                     let tool = called.get(tool_use_id.as_str()).unwrap_or(&"a tool");
                     add(format!("{tool} results"), content.len());
-                    let media = media.len() * ESTIMATED_MEDIA_BYTES;
-                    add(format!("{tool} images and files"), media);
+                    for block in media {
+                        // A note may stand where an image was.
+                        let part = match block {
+                            ContentBlock::Media { .. } => "images and files",
+                            _ => "results",
+                        };
+                        add(format!("{tool} {part}"), estimate_block_bytes(block));
+                    }
                 }
                 ContentBlock::ToolUse { name, .. } => add(format!("{name} calls"), bytes),
                 ContentBlock::Media { .. } => {

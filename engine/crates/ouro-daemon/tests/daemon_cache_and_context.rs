@@ -830,6 +830,30 @@ fn a_provider_that_takes_less_costs_a_turn_images_and_never_messages() {
 }
 
 #[test]
+fn an_overflow_is_not_blamed_on_images_that_had_already_been_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let (d, _) = daemon(&bundle(dir.path(), json!({})));
+    let d = d.with_tools(screenshots(SCREENSHOT_BYTES));
+    let looks = looks_at_screenshots(usize::MAX);
+    let model = Scripted::new(move |_, request| {
+        if request.messages.iter().any(Message::has_tool_use) {
+            return Err(overflow());
+        }
+        looks.complete(request, &CancelToken::new())
+    });
+
+    let error = d
+        .run_turn(&turn("screens", "Is it clear?", "k1"), model.as_ref())
+        .unwrap_err()
+        .to_string();
+
+    let calls = model.requests(Call::Loop);
+    assert_eq!(image_bytes(&calls.last().unwrap().messages), 0);
+    assert!(error.contains("largest: "), "{error}");
+    assert!(!error.contains("images and files"), "{error}");
+}
+
+#[test]
 fn a_sub_agents_screenshots_fit_its_requests_too() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
