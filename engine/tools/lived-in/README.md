@@ -17,9 +17,26 @@ python3 engine/tools/lived-in/run_lived_in.py --scenario A,C --keep-artifacts
 | `--bin-dir` | Where `ouro-v2`, `sense-imessage`, `sense-ahp`, `sense-a2a` and `sense-teams` live (default `engine/target/debug`, then `engine/target/release`). |
 | `--output` | Also write the scorecard JSON to a file. stdout carries only the scorecard; progress goes to stderr. |
 | `--summary` | Also append the scorecard as Markdown (verdict, one row per scenario, each failed check) to a file, such as a CI job's `$GITHUB_STEP_SUMMARY`. |
-| `--keep-artifacts` | Keep each scenario's temp bundle, process logs and recorded traffic (`artifacts.json`); the path is printed to stderr. |
-| `--artifacts-dir` | Copy each scenario's bundle, logs and recorded traffic to `DIR/<scenario>/` (sockets left out), for a CI job to upload. |
+| `--keep-artifacts` | Keep successful scenarios too. The runner prints each retained directory on stderr. |
+| `--artifacts-dir` | Copy each scenario's bundle, logs and recorded traffic to `DIR/<scenario>/` (sockets left out), for a CI job to upload. If that name is taken, the runner prints a fresh location and leaves the earlier copy alone. |
 | `--edit-stall-seconds` | How long scenario A holds each edit before answering 504 (default 20, past the sense's 15-second client timeout; `0` answers 504 at once). |
+
+## Start a throwaway agent from a test
+
+Use `World` rather than making a bundle and launching `ouro-v2 up` yourself. From `engine/tools/lived-in` (Linux or macOS):
+
+```python
+from run_lived_in import Context, ENGINE_DIR, World
+
+with World("smoke", Context(ENGINE_DIR / "target/debug")) as world:
+    world.start_daemon()
+    code, status, _ = world.run_cli("status", "--json")
+    assert code == 0, status
+```
+
+The runner stops the processes even when it keeps the files. On success it removes the temporary directory. If the script is killed, a separate process notices the caller is gone and stops the foreground processes and their process groups, even if a worker inherited the caller's pipe. It never searches for previous runs. If a directory the runner made has been replaced, it reports the mismatch and leaves the files alone. Killing the owner as well, or losing power, can still leave files behind.
+
+A failed check (even in audit mode), a startup error or an exception keeps the directory and prints its path on stderr. Look there for the bundle, `logs/` and, when teardown completed, `artifacts.json`. To keep a successful script's files, pass `keep_artifacts=True` to `Context`.
 
 ## What runs
 

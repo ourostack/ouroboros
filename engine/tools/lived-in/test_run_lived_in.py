@@ -979,12 +979,9 @@ class HelperTests(unittest.TestCase):
             self.assertNotIn(gone, env)
 
     def test_temp_roots_fit_a_unix_socket_path(self) -> None:
-        root = li.make_temp_root("t")
-        try:
-            sock = root / f"{li.AGENT_NAME}.ouro" / "state" / "sense.sock"
+        with li.World("t", li.Context(Path("."))) as world:
+            sock = world.state / "sense.sock"
             self.assertLessEqual(len(str(sock).encode()), li.MAX_SOCKET_PATH_BYTES)
-        finally:
-            os.rmdir(root)
 
     def test_the_artifacts_dir_gets_a_copy_of_each_world_without_sockets_or_caches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1576,8 +1573,7 @@ class WorldDoorTests(unittest.TestCase):
     def test_stop_sense_waits_until_the_daemon_counts_the_sense_gone(self) -> None:
         world = self.world()
         running = mock.Mock(**{"poll.return_value": None})
-        with mock.patch.object(li, "_terminate"), \
-                mock.patch.object(world, "daemon", running), \
+        with mock.patch.object(world, "daemon", running), \
                 mock.patch.object(world, "sense_connected",
                                   side_effect=[True, None, False]) as connected:
             world.sense = mock.Mock()
@@ -1803,7 +1799,7 @@ class A2aWorldTests(unittest.TestCase):
     def test_the_seed_is_read_from_the_worlds_store(self) -> None:
         world = self.world()
         self.assertIsNone(world.a2a_seed())
-        world.a2a_key_dir.mkdir()
+        world._run.mkdir(world.a2a_key_dir)
         key = world.a2a_key_dir / f"{li.AGENT_NAME}.json"
         key.write_text(json.dumps({"version": 1, "did": "did:key:z6Mk", "seed": "c2VlZA"}))
         self.assertEqual(world.a2a_seed(), "c2VlZA")
