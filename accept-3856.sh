@@ -9,6 +9,9 @@ check() { if [ "$2" = "$3" ]; then echo "PASS $1: $2"; else echo "FAIL $1: got '
 current() { basename "$(readlink $H/CurrentVersion)"; }
 intent() { node -p "JSON.parse(require('fs').readFileSync('$H/version-intent.json')).targetVersion"; }
 mem() { node -e "const {memAvailableBytes,ownMemoryStat,usableMemoryBytes}=require('$H/versions/$NEW/node_modules/@ouro.bot/cli/dist/heart/versioning/host-self-update.js');const fs=require('fs');const r=f=>fs.readFileSync(f,'utf8');console.log(Math.round(usableMemoryBytes(memAvailableBytes(r('/proc/meminfo')),process.availableMemory(),ownMemoryStat(r))/1048576))"; }
+# In plain shell, so watching doesn't use the memory being watched.
+shmem() { local i; i=$(awk '$1=="inactive_file"{print $2}' /sys/fs/cgroup/memory.stat); echo $(( ($(cat /sys/fs/cgroup/memory.max) - $(cat /sys/fs/cgroup/memory.current) + i) / 1048576 )); }
+running() { new status --json 2>/dev/null | grep -o '"version": *"[^"]*"' | head -1 | cut -d'"' -f4; }
 mkdir -p $H/versions $HOME/AgentBundles
 for v in $OLD $NEW; do npm install --prefix $H/versions/$v --omit=dev --ignore-scripts --no-audit --no-fund --silent @ouro.bot/cli@$v || exit 1; done
 echo "limit $(cat /sys/fs/cgroup/memory.max)"
@@ -16,8 +19,9 @@ new() { node $H/versions/$NEW/$E "$@"; }
 
 echo "== start the older release's daemon"
 ln -s $H/versions/$OLD $H/CurrentVersion
-printf '{"schemaVersion":1,"mode":"latest","targetVersion":"%s"}\n' $OLD > $H/version-intent.json
-node $H/versions/$OLD/$E up --no-update </dev/null 2>&1 | tail -15 || true
+# Pinned only while it starts, so `up` doesn't fetch the newest release itself.
+printf '{"schemaVersion":1,"mode":"pinned","targetVersion":"%s","pinnedAt":"%s"}\n' $OLD "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > $H/version-intent.json
+node $H/versions/$OLD/$E up </dev/null > /tmp/up.txt 2>&1; echo "up exit $?"; tail -15 /tmp/up.txt
 node $H/versions/$OLD/$E status </dev/null 2>&1 | head -20
 ls -la $H $H/bin 2>/dev/null
 
@@ -32,16 +36,17 @@ check "status names all three versions" "$?" 0
 
 echo "== switch with less memory than the old limit"
 ln -sfn $H/versions/$OLD $H/CurrentVersion
-A=$(mem); B=$((A-355)); echo "usable $A MB, holding $B MB"
+A=$(mem); B=$((A-373)); echo "usable $A MB, holding $B MB"
 if [ $B -gt 0 ]; then node -e "const b=Buffer.alloc($B*1048576,1);setInterval(()=>b[0],1e6)" & HOLD=$!; sleep 5; fi
 M=$(mem); echo "usable before the switch: $M MB (old rule wanted 378, new wants 330)"
 [ "$M" -ge 330 ] && [ "$M" -lt 378 ]; check "memory is under the old limit" "$?" 0
-( while :; do mem; sleep 1; done ) > /tmp/mem.txt & W=$!
+( while :; do shmem; sleep 1; done ) > /tmp/mem.txt & W=$!
 new update $NEW </dev/null 2>&1 | tail -20
 kill $W
 echo "lowest usable during the switch: $(sort -n /tmp/mem.txt | head -1) MB"
 check "CurrentVersion" "$(current)" $NEW
 check "record" "$(intent)" $NEW
+check "running daemon" "$(running)" $NEW
 new status 2>&1 | tee /tmp/after.txt | head -25
 grep -q "Version mismatch" /tmp/after.txt; check "no mismatch left" "$?" 1
 cat $H/update-state.json
