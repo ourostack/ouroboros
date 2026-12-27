@@ -346,12 +346,14 @@ const COMMANDS: &[Command] = &[
         flags: &[
             BUNDLE,
             AGENT,
-            Flag::str_opt(
+            Flag::number(
                 "wait",
-                "Seconds the daemon has to answer each look (default: 30)",
+                1,
+                120,
+                "Seconds the daemon has to answer each look, 1 to 120 (default: 30)",
             ),
         ],
-        refusals: &["bundle_unreadable"],
+        refusals: &["bundle_unreadable", "restart_failed"],
         example: "ouro-v2 mind --agent me --json",
     },
     Command {

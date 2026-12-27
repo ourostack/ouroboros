@@ -2,11 +2,13 @@
 //! runs every minute. launchd and systemd only start a daemon again once it exits, so one that
 //! runs and doesn't answer, or answers while its timers stand still, stays that way. Three
 //! minutes of that and the minder stops it and starts it again; when one build freezes twice in
-//! ten minutes it goes back to the build before ([`previous`]) first. A daemon that isn't running
-//! is left alone: someone stopped it, or what runs it starts it again.
+//! ten minutes it goes back to the older build before ([`previous`]) first. A daemon that isn't
+//! running is left alone: someone stopped it, or what runs it starts it again. So is one that
+//! nothing would start again, and one whose process can't be shown to be this agent's.
 
 use crate::ax::{OutcomeBuilder, Postcondition};
-use crate::{ExecResult, TOOL_NAME, previous, read_descriptor, restart_cli};
+use crate::backup_cli::reply;
+use crate::{ExecResult, TOOL_NAME, failure, previous, read_descriptor, restart_cli};
 use ouro_core::{Clock, SystemClock};
 use ouro_daemon::ControlClient;
 use ouro_daemon::heart::launchd::{self, Runner, Service};
@@ -21,6 +23,9 @@ const LOOKS: u32 = 3;
 // 3 min: this lane for #3802 12-26, so looks more than two missed minutes apart (a Mac asleep)
 // start the count again; a guess.
 const GAP_MS: u64 = 3 * 60_000;
+// 45 s: ourostack/ouroboros#3802 (the review of 12-27), so looks typed one after another count
+// once, and the job's, a minute apart, all count.
+const SPACED_MS: u64 = 45_000;
 // 5 min: this lane for #3802 12-26, ten of the scheduler's 30-second rounds
 // (DEFAULT_SCHEDULER_TICK), so a slow round is never a stop; a guess, not measured.
 const STUCK_MS: u64 = 5 * 60_000;
@@ -41,7 +46,7 @@ pub(crate) struct State {
     pub looked_ms: u64,
     /// The build the daemon last said it runs.
     pub commit: String,
-    /// When it was found frozen, and on which build, for ten minutes.
+    /// When it was frozen and restarted, and on which build, for ten minutes.
     pub froze: Vec<(u64, String)>,
 }
 
@@ -55,27 +60,70 @@ pub(crate) struct Look {
     pub silent: Option<String>,
 }
 
+/// What starts a daemon again once it is stopped.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Starter {
+    Launchd,
+    /// A plain `up`, which this program runs.
+    Up,
+    /// The systemd unit it runs in.
+    Unit(String),
+}
+
+/// The process to stop, known to be this agent's daemon, and what starts it again.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Frozen {
+    pub pid: u32,
+    pub starter: Starter,
+}
+
+/// What one look did.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Did {
+    pub said: String,
+    /// It is frozen, and stays so or is down.
+    pub failed: bool,
+}
+
 pub(crate) trait Host {
     fn now_ms(&self) -> u64;
     fn look(&self) -> Look;
     fn state(&self) -> State;
     fn save(&self, state: &State);
-    /// Puts back the build before `commit`, when `commit` is the one installed.
+    /// The process of the daemon that started at `started`, or why it must not be stopped.
+    fn frozen(&self, started: u64) -> Result<Frozen, String>;
+    /// Puts back the older build before `commit`, when `commit` is the one installed.
     fn go_back(&self, commit: &str) -> Result<String, String>;
     /// Stops the daemon that started at `started` and starts it again.
-    fn restart(&self, started: u64) -> Result<String, String>;
+    fn restart(&self, started: u64, frozen: &Frozen) -> Result<String, String>;
 }
 
 /// One look: what the minder did, or `None` when the daemon is well or not running.
-pub(crate) fn pass(host: &dyn Host) -> Option<String> {
+pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
     let (now, mut state, look) = (host.now_ms(), host.state(), host.look());
     state.commit = look.commit.unwrap_or(state.commit);
     let stuck = look.ticked_ago.filter(|ago| *ago > STUCK_MS);
     let stuck = stuck.map(|ago| format!("its timers last moved {} s ago", ago / 1000));
     let why = look.silent.or(stuck).filter(|_| look.started > 0);
     let started = why.as_ref().map_or(0, |_| look.started);
-    if started != state.daemon || now.saturating_sub(state.looked_ms) > GAP_MS {
+    let well = |said| {
+        Some(Did {
+            said,
+            failed: false,
+        })
+    };
+    // `None` when the clock was set back since.
+    let since = now.checked_sub(state.looked_ms);
+    if started != state.daemon || since.is_none_or(|ms| ms > GAP_MS) {
         state.silent = 0;
+    } else if let (Some(why), Some(ms)) = (&why, since.filter(|ms| *ms < SPACED_MS))
+        && state.silent > 0
+    {
+        return well(format!(
+            "frozen, and not counted {} s after look {} of {LOOKS}: {why}",
+            ms / 1000,
+            state.silent
+        ));
     }
     (state.daemon, state.looked_ms) = (started, now);
     let Some(why) = why else {
@@ -85,87 +133,143 @@ pub(crate) fn pass(host: &dyn Host) -> Option<String> {
     state.silent += 1;
     if state.silent < LOOKS {
         host.save(&state);
-        return Some(format!("frozen at look {} of {LOOKS}: {why}", state.silent));
+        return well(format!("frozen at look {} of {LOOKS}: {why}", state.silent));
     }
     state.silent = 0;
+    let mut said = format!("frozen for {LOOKS} looks ({why})");
+    // Before anything changes: every agent on this install shares the build that would go back.
+    let frozen = match host.frozen(started) {
+        Ok(frozen) => frozen,
+        Err(why) => {
+            host.save(&state);
+            said += &format!("; nothing was stopped: {why}");
+            return Some(Did { said, failed: true });
+        }
+    };
     state
         .froze
         .retain(|(at, _)| now.saturating_sub(*at) < AGAIN_MS);
     let commit = state.commit.clone();
-    let again = !commit.is_empty() && state.froze.iter().any(|(_, c)| *c == commit);
-    state.froze.push((now, commit.clone()));
-    host.save(&state);
-    let mut said = format!("frozen for {LOOKS} looks ({why})");
-    if again {
+    if !commit.is_empty() && state.froze.iter().any(|(_, c)| *c == commit) {
         said += &match host.go_back(&commit) {
             Ok(done) => format!("; it froze twice in ten minutes on this build, so {done}"),
             Err(why) => format!("; it froze twice in ten minutes, and stays on it: {why}"),
         };
     }
-    said += &match host.restart(started) {
+    let restarted = host.restart(started, &frozen);
+    let failed = restarted.is_err();
+    if !failed {
+        state.froze.push((now, commit));
+    }
+    host.save(&state);
+    said += &match restarted {
         Ok(done) => format!("; {done}"),
         Err(why) => format!("; it could not be restarted: {why}"),
     };
-    Some(said)
+    Some(Did { said, failed })
 }
 
 /// `ouro-v2 mind --bundle <b>`. The job's log gets a line only when there is something to say.
 pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
     let here = Here {
-        bundle: bundle.to_path_buf(),
+        bundle,
         exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from(TOOL_NAME)),
         wait: wait
             .and_then(|w| w.parse().ok())
             .map_or(WAIT, Duration::from_secs),
+        now: &|| SystemClock.now_ms(),
+        run: &launchd::system,
+        agents: launchd::agents_dir(),
+        pause: Duration::from_millis(250),
+        comes_back: restart_cli::COMES_BACK,
     };
-    let did = pass(&here);
-    let mut out = OutcomeBuilder::done("mind", did.as_deref().unwrap_or("Nothing to do."));
-    out.postcondition = Postcondition {
-        checked: true,
-        holds: Some(true),
-        how: "looked at GET /v1/health and the daemon's process".into(),
-    };
-    out.data = Some(json!({"did": did}));
     let when = ouro_arc::format_iso8601_utc(here.now_ms());
-    let text = did.map_or(String::new(), |did| format!("{when} {did}\n"));
-    ExecResult::Exact {
-        outcome: Box::new(out),
-        text,
+    match pass(&here) {
+        Some(Did { said, failed: true }) => {
+            let fix = format!(
+                "`{TOOL_NAME} status --bundle {0}` says whether it runs; stop it with what started it, then `{TOOL_NAME} up --bundle {0}`",
+                bundle.display()
+            );
+            let out = failure("mind", "restart_failed", format!("{when} {said}"), fix);
+            reply(out, String::new())
+        }
+        did => {
+            let did = did.map(|did| did.said);
+            let mut out = OutcomeBuilder::done("mind", did.as_deref().unwrap_or("Nothing to do."));
+            out.postcondition = Postcondition {
+                checked: true,
+                holds: Some(true),
+                how: "looked at GET /v1/health and the daemon's process".into(),
+            };
+            out.data = Some(json!({"did": did}));
+            let text = did.map_or(String::new(), |did| format!("{when} {did}\n"));
+            ExecResult::Exact {
+                outcome: Box::new(out),
+                text,
+            }
+        }
     }
 }
 
-struct Here {
-    bundle: PathBuf,
+struct Here<'a> {
+    bundle: &'a Path,
     exe: PathBuf,
     wait: Duration,
+    now: &'a dyn Fn() -> u64,
+    run: Runner<'a>,
+    agents: PathBuf,
+    pause: Duration,
+    comes_back: Duration,
 }
 
-impl Host for Here {
+impl Here<'_> {
+    /// The systemd unit process `pid` runs in, when systemd starts it again after a kill.
+    fn unit(&self, pid: &str) -> Option<String> {
+        let groups = (self.run)("cat", &[&format!("/proc/{pid}/cgroup")]).ok()?;
+        let group = groups.lines().find_map(|l| l.strip_prefix("0::"))?;
+        let unit = group
+            .rsplit('/')
+            .next()
+            .filter(|u| u.ends_with(".service"))?;
+        let mut args = vec!["show", "-p", "Restart", "--value", unit];
+        if group.contains("/user@") {
+            args.insert(0, "--user");
+        }
+        let restart = (self.run)("systemctl", &args).ok()?;
+        ["always", "on-failure", "on-abnormal", "on-abort"]
+            .contains(&restart.trim())
+            .then(|| unit.to_owned())
+    }
+}
+
+impl Host for Here<'_> {
     fn now_ms(&self) -> u64 {
-        SystemClock.now_ms()
+        (self.now)()
     }
 
     fn look(&self) -> Look {
-        let Some(desc) = read_descriptor(&self.bundle) else {
+        let Some(desc) = read_descriptor(self.bundle) else {
             return Look::default();
         };
         let started = desc.started_at_ms;
-        match ControlClient::from_descriptor(&desc)
-            .with_read_timeout(self.wait)
-            .health()
-        {
-            Ok(health) => Look {
+        let client = ControlClient::from_descriptor(&desc).with_read_timeout(self.wait);
+        match client.get("/v1/health") {
+            // The port is another daemon's by now.
+            Ok((401, _)) => Look::default(),
+            // Any answer is a daemon that runs: one with too many callers says 503.
+            Ok((_, health)) => Look {
                 started,
                 commit: health["engine"]["commit"].as_str().map(str::to_string),
                 ticked_ago: health["scheduler_tick_ms_ago"].as_u64(),
                 silent: None,
             },
-            Err(_) if !crate::still_runs(&desc) => Look::default(),
-            Err(why) => Look {
+            // So is a connection it closed. A frozen one says nothing until the time is up.
+            Err(why) if why.contains("timed out") && crate::still_runs(&desc) => Look {
                 started,
                 silent: Some(why),
                 ..Look::default()
             },
+            Err(_) => Look::default(),
         }
     }
 
@@ -181,47 +285,77 @@ impl Host for Here {
         );
     }
 
+    fn frozen(&self, started: u64) -> Result<Frozen, String> {
+        let desc = read_descriptor(self.bundle).filter(|d| d.started_at_ms == started);
+        let desc = desc.ok_or("another daemon has taken its place")?;
+        let pid = desc.pid.to_string();
+        let ours = launchd::daemons(self.run, self.bundle, Some(desc.pid));
+        let Some((_, command)) = ours.into_iter().find(|(p, _)| *p == pid) else {
+            return Err(format!("process {pid} isn't its `{TOOL_NAME} up`"));
+        };
+        let by_launchd = launchd::starts(self.run, &self.agents, &desc.agent, self.bundle);
+        let starter = if by_launchd == Ok(true) {
+            Starter::Launchd
+        } else if restart_cli::plain_up(&command) {
+            Starter::Up
+        } else if let Some(unit) = self.unit(&pid) {
+            Starter::Unit(unit)
+        } else {
+            let why = by_launchd
+                .err()
+                .map_or(String::new(), |e| format!(" ({e})"));
+            return Err(format!(
+                "nothing would start `{command}` again{why}, so restart it with what started it"
+            ));
+        };
+        Ok(Frozen {
+            pid: desc.pid,
+            starter,
+        })
+    }
+
     fn go_back(&self, commit: &str) -> Result<String, String> {
         if Record::read(&self.exe).is_none_or(|build| build.commit != commit) {
             return Err(format!("it isn't the build at {}", self.exe.display()));
         }
         let dir = self.exe.parent().unwrap_or(Path::new("."));
+        // Going back swaps the two builds, so without this the next time would return to this one.
+        previous::kept_is_older(dir)?;
         let (out, text) = previous::go_back(dir, self.now_ms());
         out.error.map_or(Ok(text.clone()), |_| Err(text))
     }
 
-    fn restart(&self, started: u64) -> Result<String, String> {
-        let (run, pause): (Runner<'_>, _) = (&launchd::system, Duration::from_millis(250));
-        let desc = read_descriptor(&self.bundle).filter(|d| d.started_at_ms == started);
-        let Some(desc) = desc else {
-            return Ok("another daemon has taken its place".into());
-        };
-        let pid = desc.pid.to_string();
-        let ours = launchd::daemons(run, &self.bundle, Some(desc.pid));
-        let Some((_, command)) = ours.into_iter().find(|(p, _)| *p == pid) else {
-            return Err(format!(
-                "process {pid} isn't its `{TOOL_NAME} up`; nothing was stopped"
-            ));
-        };
+    fn restart(&self, started: u64, frozen: &Frozen) -> Result<String, String> {
+        let (run, pid) = (self.run, frozen.pid.to_string());
+        let desc = read_descriptor(self.bundle).filter(|d| d.started_at_ms == started);
+        let desc = desc.ok_or("another daemon has taken its place")?;
         // Frozen, it can't stop itself; turns go on from their last saved step.
         run("kill", &["-KILL", &pid])?;
         let gone = || crate::nobody_listens(&desc.addr);
-        restart_cli::wait(Duration::from_secs(10), pause, gone);
-        let back = || restart_cli::answering_since(&self.bundle) > started;
-        let agents = launchd::agents_dir();
-        let by_launchd = launchd::start(run, &agents, &desc.agent, &self.bundle, pause);
-        if !matches!(by_launchd, Ok(Some(_))) && restart_cli::plain_up(&command) {
-            let bundle = self.bundle.to_string_lossy();
-            run(&self.exe.to_string_lossy(), &["up", "--bundle", &bundle])?;
-        }
-        // Otherwise launchd, or a service manager such as systemd, starts it again.
-        if restart_cli::wait(restart_cli::COMES_BACK, pause, back) {
+        restart_cli::wait(Duration::from_secs(10), self.pause, gone);
+        let stopped = |why: String| format!("process {pid} was stopped, and {why}");
+        let who = match &frozen.starter {
+            Starter::Launchd => {
+                launchd::start(run, &self.agents, &desc.agent, self.bundle, self.pause)
+                    .map_err(|e| stopped(format!("launchd didn't start it again: {e}")))?;
+                "launchd".to_owned()
+            }
+            Starter::Up => {
+                let bundle = self.bundle.to_string_lossy();
+                run(&self.exe.to_string_lossy(), &["up", "--bundle", &bundle])
+                    .map_err(|e| stopped(format!("the new one didn't start: {e}")))?;
+                format!("`{TOOL_NAME} up`")
+            }
+            Starter::Unit(unit) => format!("systemd ({unit})"),
+        };
+        let back = || restart_cli::answering_since(self.bundle) > started;
+        if restart_cli::wait(self.comes_back, self.pause, back) {
             return Ok(format!("stopped process {pid} and a new daemon answers"));
         }
-        let up = format!("`{TOOL_NAME} up --bundle {}`", self.bundle.display());
-        Err(format!(
-            "stopped process {pid}; nothing started `{command}` again, and {up} does"
-        ))
+        Err(stopped(format!(
+            "the one {who} starts hasn't answered in {} s",
+            self.comes_back.as_secs()
+        )))
     }
 }
 
@@ -238,6 +372,21 @@ pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
         Some(Ok(Some(said))) => format!(" {said}."),
         Some(Err(why)) => format!(" Nothing will restart it if it freezes: {why}."),
         _ => String::new(),
+    }
+}
+
+/// Refuses to take a job from another agent of the same name, such as the real one a test copied.
+/// One whose bundle is gone has no use for it.
+fn not_anothers(job: &str, theirs: Option<PathBuf>, bundle: &Path) -> Result<(), String> {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    match theirs {
+        Some(theirs) if theirs.join("agent.json").exists() && real(&theirs) != real(bundle) => {
+            Err(format!(
+                "{job} minds another agent of this name, at {}",
+                theirs.display()
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -261,6 +410,11 @@ pub(crate) fn keep(
         let service = Service::new(run, &label, plist.clone())?;
         let now = run("plutil", &["-convert", "json", "-o", "-", &path]).ok();
         let same = now.and_then(|text| launchd::plist_arguments(&text));
+        let theirs = same.as_ref().and_then(|args| {
+            let at = args.iter().position(|a| a == "--bundle")?;
+            args.get(at + 1).map(PathBuf::from)
+        });
+        not_anothers(&label, theirs, bundle)?;
         if same.is_some_and(|same| json!(same) == args) && service.loaded(run) {
             return Ok(None);
         }
@@ -280,8 +434,9 @@ pub(crate) fn keep(
     }
     let name = format!("ouro-v2-minder-{agent}");
     let units = home.join(".config/systemd/user");
+    // systemd stops all a job started when the job ends, and `mind` may have started the daemon.
     let service = format!(
-        "[Unit]\nDescription=Restarts {agent}'s ouro-v2 daemon when it freezes\n\n[Service]\nType=oneshot\nExecStart=\"{}\" mind --bundle \"{}\"\n",
+        "[Unit]\nDescription=Restarts {agent}'s ouro-v2 daemon when it freezes\n\n[Service]\nType=oneshot\nKillMode=process\nExecStart=\"{}\" mind --bundle \"{}\"\n",
         exe.display(),
         bundle.display()
     );
@@ -292,6 +447,12 @@ pub(crate) fn keep(
         (format!("{name}.service"), service),
         (format!("{name}.timer"), timer),
     ];
+    let theirs = std::fs::read_to_string(units.join(format!("{name}.service"))).ok();
+    let theirs = theirs.and_then(|text| {
+        let (_, rest) = text.split_once(" mind --bundle \"")?;
+        rest.split_once("\"\n").map(|(path, _)| path.into())
+    });
+    not_anothers(&format!("{name}.timer"), theirs, bundle)?;
     let written = |(file, text): &(String, String)| {
         std::fs::read_to_string(units.join(file)).is_ok_and(|now| now == *text)
     };
@@ -330,7 +491,7 @@ mod tests {
             let mut said = Vec::new();
             while !self.looks.borrow().is_empty() {
                 self.now.set(self.now.get() + 60_000);
-                said.push(pass(self));
+                said.push(pass(self).map(|did| did.said));
             }
             said
         }
@@ -353,7 +514,13 @@ mod tests {
             self.did.borrow_mut().push(format!("go back from {commit}"));
             Ok("went back".into())
         }
-        fn restart(&self, started: u64) -> Result<String, String> {
+        fn frozen(&self, _: u64) -> Result<Frozen, String> {
+            Ok(Frozen {
+                pid: 1,
+                starter: Starter::Up,
+            })
+        }
+        fn restart(&self, started: u64, _: &Frozen) -> Result<String, String> {
             self.did.borrow_mut().push(format!("restart {started}"));
             Ok("restarted".into())
         }
@@ -457,6 +624,318 @@ mod tests {
         assert_eq!(world.state().silent, 0);
     }
 
+    /// An agent whose daemon is a socket of this test's, looked at by the real [`Here`]. Only
+    /// `ps`, `kill`, `launchctl` and the like are stood in for, by `run`.
+    struct Agent {
+        dir: tempfile::TempDir,
+        /// Taken when the daemon is killed.
+        listener: RefCell<Option<std::net::TcpListener>>,
+        now: Cell<u64>,
+        ran: RefCell<Vec<String>>,
+        /// The daemon's command line, or none when its pid is another program's by now.
+        command: Option<&'static str>,
+        /// What `ouro-v2 up` answers.
+        up: Result<(), &'static str>,
+        /// The systemd unit the daemon runs in, and its `Restart=`.
+        unit: Option<(&'static str, &'static str)>,
+    }
+
+    const PLAIN: &str = "/opt/ouro-v2 up --foreground --bundle BUNDLE --lane outward";
+
+    impl Agent {
+        fn new(command: Option<&'static str>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("me.ouro/state")).unwrap();
+            std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+            let agent = Self {
+                dir,
+                listener: RefCell::default(),
+                now: Cell::new(1_700_000_000_000),
+                ran: RefCell::default(),
+                command,
+                up: Ok(()),
+                unit: None,
+            };
+            agent.start(7);
+            agent
+        }
+
+        fn bundle(&self) -> PathBuf {
+            self.dir.path().join("me.ouro")
+        }
+
+        fn bin(&self) -> PathBuf {
+            self.dir.path().join("bin")
+        }
+
+        /// Starts a daemon that listens and never answers.
+        fn start(&self, started: u64) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let desc = ouro_daemon::DaemonDescriptor {
+                // One that is alive for the length of the test.
+                pid: std::process::id(),
+                addr: listener.local_addr().unwrap().to_string(),
+                token: "t".into(),
+                agent: "me".into(),
+                started_at_ms: started,
+                sense_socket: None,
+                sense_socket_id: None,
+            };
+            ouro_daemon::write_descriptor(&self.bundle(), &desc).unwrap();
+            *self.listener.borrow_mut() = Some(listener);
+        }
+
+        fn run(&self, program: &str, args: &[&str]) -> Result<String, String> {
+            let pid = std::process::id();
+            let bundle = self.bundle();
+            let command = self
+                .command
+                .map(|c| c.replace("BUNDLE", &bundle.to_string_lossy()));
+            match (program, args) {
+                ("ps", ["-axww", ..]) => Ok(command.map_or(String::new(), |c| {
+                    format!("{pid} {}\n", c.split(' ').next().unwrap())
+                })),
+                ("ps", _) => Ok(command.unwrap()),
+                ("cat", _) => self.unit.map_or(Err("no /proc".into()), |(unit, _)| {
+                    Ok(format!(
+                        "0::/user.slice/user@501.service/app.slice/{unit}\n"
+                    ))
+                }),
+                ("systemctl", ["--user", "show", ..]) => Ok(self.unit.unwrap().1.into()),
+                ("kill", _) => {
+                    self.listener.borrow_mut().take();
+                    self.ran
+                        .borrow_mut()
+                        .push(format!("{program} {}", args.join(" ")));
+                    Ok(String::new())
+                }
+                (_, ["up", ..]) => {
+                    self.ran.borrow_mut().push("up".into());
+                    self.up.map(|()| String::new()).map_err(Into::into)
+                }
+                _ => Err("none here".into()),
+            }
+        }
+
+        /// One look, a minute after the last.
+        fn look(&self) -> Option<Did> {
+            self.now.set(self.now.get() + 60_000);
+            self.look_now()
+        }
+
+        fn look_now(&self) -> Option<Did> {
+            pass(&Here {
+                bundle: &self.bundle(),
+                exe: self
+                    .bin()
+                    .join(format!("ouro-v2{}", std::env::consts::EXE_SUFFIX)),
+                wait: Duration::from_millis(100),
+                now: &|| self.now.get(),
+                run: &|program, args| self.run(program, args),
+                agents: self.dir.path().join("LaunchAgents"),
+                pause: Duration::from_millis(1),
+                comes_back: Duration::from_millis(50),
+            })
+        }
+
+        fn state(&self) -> State {
+            let text = std::fs::read_to_string(self.bundle().join("state/minder.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        }
+
+        /// It froze once already on the build tagged `tag`, a minute ago.
+        fn froze_on(&self, tag: &str) {
+            let commit = previous::fixture::commit(tag);
+            let state = State {
+                commit: commit.clone(),
+                froze: vec![(self.now.get(), commit)],
+                ..State::default()
+            };
+            let path = self.bundle().join("state/minder.json");
+            std::fs::write(path, json!(state).to_string()).unwrap();
+        }
+
+        /// Answers every connection with `reply`, for as long as the test runs.
+        fn answer(&self, reply: &'static str) {
+            use std::io::{Read, Write};
+            let listener = self.listener.borrow_mut().take().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let _ = stream.read(&mut [0; 4096]);
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_answers_at_all_is_not_frozen() {
+        // Too many callers, then a connection it closed without a word.
+        for reply in [
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "",
+        ] {
+            let agent = Agent::new(Some(PLAIN));
+            agent.answer(reply);
+            for _ in 0..4 {
+                assert_eq!(agent.look(), None, "{reply:?}");
+            }
+            assert!(agent.ran.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_process_that_is_not_its_daemon_puts_no_build_back() {
+        let agent = Agent::new(None);
+        previous::fixture::install(&agent.bin(), "v2-alpha.47");
+        previous::fixture::install(&agent.bin(), "v2-alpha.48");
+        agent.froze_on("v2-alpha.48");
+        let before = agent.state().froze;
+        agent.look();
+        agent.look();
+        let third = agent.look().unwrap();
+        assert!(third.failed, "{third:?}");
+        assert!(
+            third.said.contains("nothing was stopped: process"),
+            "{third:?}"
+        );
+        assert!(agent.ran.borrow().is_empty());
+        assert_eq!(previous::fixture::tag(&agent.bin()), "v2-alpha.48");
+        assert_eq!(agent.state().froze, before, "it counts as no freeze");
+    }
+
+    #[test]
+    fn it_goes_back_once_and_never_to_the_newer_build() {
+        let agent = Agent::new(Some(PLAIN));
+        previous::fixture::install(&agent.bin(), "v2-alpha.47");
+        previous::fixture::install(&agent.bin(), "v2-alpha.48");
+        agent.froze_on("v2-alpha.48");
+        let third = || {
+            agent.look();
+            agent.look();
+            agent.look().unwrap().said
+        };
+        let said = third();
+        assert!(
+            said.contains("went from v2-alpha.48 to v2-alpha.47"),
+            "{said}"
+        );
+        assert_eq!(previous::fixture::tag(&agent.bin()), "v2-alpha.47");
+        // The older one freezes twice as well.
+        agent.start(8);
+        agent.froze_on("v2-alpha.47");
+        let said = third();
+        assert!(said.contains("stays on it: v2-alpha.48"), "{said}");
+        assert_eq!(previous::fixture::tag(&agent.bin()), "v2-alpha.47");
+        assert!(previous::hold(&agent.bin(), agent.now.get()).is_some());
+    }
+
+    #[test]
+    fn looks_seconds_apart_count_once() {
+        let agent = Agent::new(Some(PLAIN));
+        let first = agent.look().unwrap().said;
+        assert!(first.starts_with("frozen at look 1 of 3"), "{first}");
+        for _ in 0..4 {
+            agent.now.set(agent.now.get() + 5_000);
+            let said = agent.look_now().unwrap().said;
+            assert!(said.contains("not counted"), "{said}");
+        }
+        // 60 s after the first, whatever was typed meanwhile.
+        agent.now.set(agent.now.get() + 40_000);
+        let second = agent.look_now().unwrap().said;
+        assert!(second.starts_with("frozen at look 2 of 3"), "{second}");
+        assert!(agent.ran.borrow().is_empty());
+        // A clock set back starts the count again.
+        agent.now.set(agent.now.get() - 3_600_000);
+        let said = agent.look_now().unwrap().said;
+        assert!(said.starts_with("frozen at look 1 of 3"), "{said}");
+    }
+
+    #[test]
+    fn a_daemon_nothing_would_start_again_is_left_running() {
+        let own = "/opt/ouro-v2 up --foreground --bundle BUNDLE --lane outward --addr 127.0.0.1:9";
+        let mut agent = Agent::new(Some(own));
+        agent.unit = Some(("me.service", "no"));
+        agent.look();
+        agent.look();
+        let third = agent.look().unwrap();
+        assert!(
+            third.failed && third.said.contains("nothing would start"),
+            "{third:?}"
+        );
+        assert!(agent.ran.borrow().is_empty());
+
+        // systemd starts this one again.
+        agent.unit = Some(("me.service", "always"));
+        agent.look();
+        agent.look();
+        let third = agent.look().unwrap();
+        assert!(
+            third.said.contains("the one systemd (me.service) starts"),
+            "{third:?}"
+        );
+        assert_eq!(agent.ran.borrow().len(), 1, "{:?}", agent.ran);
+    }
+
+    #[test]
+    fn a_restart_that_failed_says_so_and_counts_as_no_freeze() {
+        let mut agent = Agent::new(Some(PLAIN));
+        agent.up = Err("bad build");
+        agent.look();
+        agent.look();
+        let third = agent.look().unwrap();
+        assert!(third.failed, "{third:?}");
+        assert!(
+            third.said.contains("the new one didn't start: bad build"),
+            "{third:?}"
+        );
+        assert!(agent.state().froze.is_empty());
+    }
+
+    #[test]
+    fn a_job_that_minds_another_agent_of_the_same_name_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundle = |at: &str| {
+            let bundle = dir.path().join(at).join("me.ouro");
+            std::fs::create_dir_all(bundle.join("state")).unwrap();
+            std::fs::write(bundle.join("agent.json"), "{}").unwrap();
+            bundle
+        };
+        let (real, copy) = (bundle("real"), bundle("copy"));
+        let exe = Path::new("/opt/ouro/ouro-v2");
+        let on_mac = mac(&home);
+        let on_linux = |_: &str, _: &[&str]| -> Result<String, String> { Ok(String::new()) };
+        let hosts: [(Runner<'_>, bool, &str); 2] = [
+            (
+                &on_mac,
+                true,
+                "Library/LaunchAgents/bot.ouro.v2.me.minder.plist",
+            ),
+            (
+                &on_linux,
+                false,
+                ".config/systemd/user/ouro-v2-minder-me.service",
+            ),
+        ];
+        for (run, mac, job) in hosts {
+            keep(run, &home, "me", &real, exe, mac).unwrap();
+            let before = std::fs::read_to_string(home.join(job)).unwrap();
+            let refused = keep(run, &home, "me", &copy, exe, mac).unwrap_err();
+            assert!(
+                refused.contains("minds another agent of this name"),
+                "{refused}"
+            );
+            assert_eq!(std::fs::read_to_string(home.join(job)).unwrap(), before);
+        }
+        // Once the other agent is gone, its job is free.
+        std::fs::remove_dir_all(&real).unwrap();
+        for (run, mac, _) in hosts {
+            assert!(keep(run, &home, "me", &copy, exe, mac).unwrap().is_some());
+        }
+    }
+
     /// launchd, which loads a job once it is bootstrapped.
     fn mac(home: &Path) -> impl Fn(&str, &[&str]) -> Result<String, String> {
         let plist = home.join("Library/LaunchAgents/bot.ouro.v2.me.minder.plist");
@@ -527,6 +1006,8 @@ mod tests {
             service.contains("ExecStart=\"/opt/ouro/ouro-v2\" mind --bundle"),
             "{service}"
         );
+        // Without it systemd stops the daemon `mind` started as soon as `mind` ends.
+        assert!(service.contains("\nKillMode=process\n"), "{service}");
         let timer = std::fs::read_to_string(units.join("ouro-v2-minder-me.timer")).unwrap();
         assert!(timer.contains("OnUnitActiveSec=1min"), "{timer}");
         assert_eq!(keep(&run, &home, "me", &bundle, exe, false), Ok(None));

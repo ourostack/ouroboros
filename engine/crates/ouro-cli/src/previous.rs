@@ -189,6 +189,23 @@ fn undo(dir: &Path, replaced: Option<&Record>) -> String {
     }
 }
 
+/// Whether going back from the build in `dir` reaches an older release, or why not. After one
+/// `rollback` the kept build is the newer one, and one with no release can't be compared.
+pub(crate) fn kept_is_older(dir: &Path) -> Result<(), String> {
+    let installed = Record::read(&dir.join(main_binary()));
+    let (Some(installed), Some(earlier)) = (installed, kept(dir)) else {
+        return Err(format!("no earlier build is kept in {}", dir.display()));
+    };
+    match (&earlier.tag, &installed.tag) {
+        (Some(old), Some(new)) if updater::is_newer(old, new) => Ok(()),
+        _ => Err(format!(
+            "{}, the build kept beside {}, isn't known to be older",
+            name(&earlier),
+            name(&installed)
+        )),
+    }
+}
+
 pub(crate) fn go_back(dir: &Path, now_ms: u64) -> (OutcomeBuilder, String) {
     let installed = Record::read(&dir.join(main_binary()));
     let Some(earlier) = kept(dir) else {
@@ -264,22 +281,29 @@ fn capitalized(text: &str) -> String {
     first.into_iter().chain(chars).collect()
 }
 
+/// Installs with real build records, for tests here and in [`crate::minder`].
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod fixture {
     use super::*;
 
-    const NOW: u64 = 1_700_000_000_000;
-
-    fn build(tag: &str) -> Vec<u8> {
+    pub(crate) fn commit(tag: &str) -> String {
         let sha: String = tag.bytes().map(|b| format!("{b:02x}")).collect();
-        let sha = format!("{sha:0<40}");
+        format!("{sha:0<40}")
+    }
+
+    pub(crate) fn tag(dir: &Path) -> String {
+        Record::read(&dir.join(main_binary())).unwrap().tag.unwrap()
+    }
+
+    pub(crate) fn build(tag: &str) -> Vec<u8> {
+        let sha = commit(tag);
         let record = format!("\x1eouro-v2-build:{sha}|{sha}|true|false|{tag}|{sha}|{sha}|\x1e");
         [record.as_bytes(), WAITS].concat()
     }
 
     /// Installs a build as an update does: the engine and one sense.
-    fn install(dir: &Path, tag: &str) {
+    pub(crate) fn install(dir: &Path, tag: &str) {
         let staging = tempfile::tempdir_in(dir).unwrap();
         let sense = format!("sense-mail{}", std::env::consts::EXE_SUFFIX);
         let staged = [(main_binary(), build(tag)), (sense, tag.into())].map(|(name, bytes)| {
@@ -289,6 +313,15 @@ mod tests {
         });
         updater::install_binaries_atomically(dir, &staged, true).unwrap();
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::fixture::{build, install};
+    use super::*;
+
+    const NOW: u64 = 1_700_000_000_000;
 
     fn installed(dir: &Path) -> (String, String) {
         let sense = format!("sense-mail{}", std::env::consts::EXE_SUFFIX);
