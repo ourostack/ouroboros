@@ -217,7 +217,13 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
   })
 
-  it.each(["git@github.com:", "https://github.com:443/", "ssh://git@ssh.github.com:443/"])("names the GitHub repository Git resolves through %s before trying the public push", (prefix) => {
+  it.each([
+    "git@github.com:",
+    "github.com:",
+    "git+ssh://git@github.com/",
+    "https://github.com:443/",
+    "ssh://git@ssh.github.com:443/",
+  ])("names the GitHub repository Git resolves through %s before trying the public push", (prefix) => {
     const { repo, cargo, calls } = setUp()
     git(repo, "remote", "set-url", "origin", "gh:ourostack/ouroboros.git")
     git(repo, "config", `url.${prefix}.insteadOf`, "gh:")
@@ -244,6 +250,10 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     fs.utimesSync(path.join(repo, ".git/index"), when, when)
     fs.writeFileSync(source, "edited\n")
     fs.utimesSync(source, when, when)
+    // Another Git command can refresh the source index as soon as the copy finishes.
+    fs.writeFileSync(path.join(base, "bin/cp"), `#!/bin/bash
+/bin/cp "$@" && touch "${repo}/.git/index"
+`, { mode: 0o755 })
     fs.writeFileSync(path.join(repo, "engine/src/new.rs"), "new\n")
     const run = cargo(["--private", "test", "--", "--private"], undefined, { GH_HOST: "example.org" })
     expect(run.status, run.stderr).toBe(101)
@@ -480,9 +490,9 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     const { base, bare, repo, cargo, calls, ref } = setUp()
     if (tip === "ancestor") fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "edited\n")
     // Seed the name before receive-pack advertises refs, when Git would accept a no-op or fast-forward.
-    git(repo, "config", "remote.origin.receivepack", `for index in "${base}"/cargo-run.*; do
-  test -f "$index" || exit 1
-  ref="refs/run/\${index##*/}"
+    git(repo, "config", "remote.origin.receivepack", `for scratch in "${base}"/cargo-run.*; do
+  test -f "$scratch/index" || exit 1
+  ref="refs/run/\${scratch##*/}"
   echo "$ref" > "${base}/refs"
   git --git-dir="${bare}" update-ref "$ref" refs/heads/main || exit 1
 done
