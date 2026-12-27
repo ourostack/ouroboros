@@ -75,27 +75,33 @@ pub(crate) fn probe(daemon: &Daemon, ctx: &BuildContext, data: &mut Value) -> Ve
     found
 }
 
-/// Which backup a finding is about. A refusal is its own problem, so it is still told to an agent
-/// that already knows the backup couldn't be read.
+/// Which problem a backup has. Each is its own, so an agent that knows a backup couldn't be read
+/// is still told when it turns out refused.
 pub(crate) fn backup_problem(d: &Value) -> Option<String> {
-    let code = d["code"].as_str()?;
-    match code {
-        REFUSED | UNKNOWN | ABSENT | BACKUP_ONLY | NOT_CONFIGURED => {
-            let provider = d["message"].as_str()?.split('`').nth(1)?;
-            let backup = format!("`{provider}` vault backup");
-            Some(if code == REFUSED {
-                refusal_of(&backup)
-            } else {
-                backup
-            })
-        }
-        _ => None,
-    }
+    let which = match d["code"].as_str()? {
+        UNKNOWN => "",
+        REFUSED => " refused",
+        ABSENT => " missing",
+        BACKUP_ONLY => " untested",
+        NOT_CONFIGURED => " without a vault",
+        _ => return None,
+    };
+    let provider = d["message"].as_str()?.split('`').nth(1)?;
+    Some(format!("`{provider}` vault backup{which}"))
 }
 
-/// The refusal that stays open while `backup` has any other problem, since none of those retests it.
-pub(crate) fn refusal_of(backup: &str) -> String {
-    format!("{backup} refused")
+/// Whether a backup with the problem `now` may still have the one it was `told` of. An unread
+/// vault settles nothing. An untested backup may still be refused, but it isn't missing.
+pub(crate) fn may_still_be(now: &str, told: &str) -> bool {
+    match now.strip_suffix(" untested") {
+        Some(backup) => told.strip_suffix(" refused") == Some(backup),
+        None => {
+            now.ends_with(" vault backup")
+                && told
+                    .strip_prefix(now)
+                    .is_some_and(|rest| rest.starts_with(' '))
+        }
+    }
 }
 
 /// Where the sign-ins `vault.keychain` lists stand on this machine, by name, and a finding when
@@ -659,6 +665,7 @@ mod tests {
         let check = |locked: Option<&str>, status| {
             let whole_vault = locked == Some("vault");
             let spare = locked == Some("spare");
+            let gone = locked == Some("gone");
             let reader = creds().with_provider_vault(Arc::new(move |name| {
                 if whole_vault {
                     return Err("the vault is locked".into());
@@ -666,8 +673,14 @@ mod tests {
                 if name == SECOND_COPILOT && spare {
                     return Err("unreadable spare".into());
                 }
+                if name == SECOND_COPILOT && gone {
+                    return Ok(None);
+                }
                 Ok(Some(format!("fixture-{name}").into()))
             }));
+            if gone {
+                reader.store(SECOND_COPILOT, "second-local").unwrap();
+            }
             let transport = Arc::new(FakeTransport::new());
             let listing = r#"{"data":[{"id":"m1"}]}"#;
             transport
@@ -702,16 +715,25 @@ mod tests {
                 .iter()
                 .any(|l| !l.ok && l.says.contains("unreadable spare"))
         );
-        let (new, _) = crate::doctor_tell::news(&unreadable, &BTreeMap::new());
-        let before = BTreeMap::from([(new[0].0.clone(), new[0].2.says.clone())]);
-        let (now_refused, cleared) = crate::doctor_tell::news(&red, &before);
+        let missing = check(Some("gone"), 200);
+        for other in [&unreadable, &missing] {
+            let (new, _) = crate::doctor_tell::news(other, &BTreeMap::new());
+            let before = BTreeMap::from([(new[0].0.clone(), new[0].2.says.clone())]);
+            let (refused, cleared) = crate::doctor_tell::news(&red, &before);
+            assert_eq!(refused.len(), 1, "a refusal is news after {before:?}");
+            assert_eq!(refused[0].0, key);
+            assert_eq!(cleared, [new[0].0.clone()]);
+        }
+        let (new, cleared) = crate::doctor_tell::news(&missing, &told);
+        assert_eq!(new.len(), 1, "a missing backup is news after a refused one");
+        assert_eq!(cleared, [key.clone()], "a removed backup isn't refused");
+        let gone = BTreeMap::from([(new[0].0.clone(), new[0].2.says.clone())]);
+        let locked = check(Some("vault"), 200);
+        assert!(crate::doctor_tell::news(&locked, &gone).1.is_empty());
         assert_eq!(
-            now_refused.len(),
-            1,
-            "a refusal is news after an unread backup"
+            crate::doctor_tell::news(&check(None, 503), &gone).1.len(),
+            1
         );
-        assert_eq!(now_refused[0].0, key);
-        assert_eq!(cleared, [new[0].0.clone()]);
         for unconfirmed in [unreadable, check(Some("vault"), 200), check(None, 503)] {
             assert!(crate::doctor_tell::news(&unconfirmed, &told).1.is_empty());
         }

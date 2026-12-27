@@ -99,10 +99,11 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
                     _ => line.starts_with(&format!("{}:", l.area)),
                 })
             || lines.iter().filter(|l| l.unread || !l.ok).any(|l| {
-                l.problem.as_deref().is_some_and(|p| {
-                    let refusal = crate::doctor_custody::refusal_of(p);
-                    line == peers::problem(&l.area, Some(&refusal), "")
-                })
+                let told = line.strip_prefix(&format!("{}: ", l.area));
+                l.problem
+                    .as_deref()
+                    .zip(told)
+                    .is_some_and(|(now, told)| crate::doctor_custody::may_still_be(now, told))
             })
     })
 }
