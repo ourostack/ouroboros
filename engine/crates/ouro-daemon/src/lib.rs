@@ -30,6 +30,7 @@ pub mod synthetic;
 mod waiting;
 
 use hands::{chat_history, outbound_record};
+use heart::hand_off::Offer;
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
@@ -6769,6 +6770,7 @@ impl Daemon {
             req.trust,
             self.clock.now_ms(),
         );
+        let offer = Offer::of_turn(req, self.clock.now_ms());
         let mut waiting = outbound_record::waiting_guidance(
             self.bundle().root(),
             &shared.arc,
@@ -6785,6 +6787,9 @@ impl Daemon {
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
+            let offer = offer.as_ref();
+            let turn = history.get(mine..).unwrap_or_default();
+            news.extend(offer.and_then(|o| o.news(turn, self.clock.now_ms())));
             Ok(news)
         };
         let observer = TurnObserver {
@@ -7349,6 +7354,7 @@ impl Daemon {
             req.trust,
             self.clock.now_ms(),
         );
+        let offer = Offer::of_turn(req, self.clock.now_ms());
         let mut waiting = outbound_record::waiting_guidance(
             self.bundle().root(),
             &shared.arc,
@@ -7359,6 +7365,9 @@ impl Daemon {
         let mut news = |history: &[Message]| {
             let mut news = waiting(history)?;
             news.extend(own_jobs.news(history));
+            let offer = offer.as_ref();
+            let turn = history.get(opened..).unwrap_or_default();
+            news.extend(offer.and_then(|o| o.news(turn, self.clock.now_ms())));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
             news.extend(

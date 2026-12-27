@@ -8,6 +8,7 @@ use ouro_arc::{ArcStore, KIND_OBLIGATIONS, TASK_WATCHING};
 use ouro_core::{Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, Role, Trust};
 use ouro_daemon::heart::monitors::scan;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
+use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -325,6 +326,62 @@ fn nobody_is_woken_twice_when_a_wait_is_running() {
     assert_eq!(news, 1, "{heard:#?}");
     w.settle();
     assert_eq!(w.sent(), Vec::<String>::new());
+}
+
+/// What a turn that makes `calls` is offered at each step, when every step takes a minute.
+fn offers(req: &TurnRequest, calls: &[(&'static str, Value)]) -> Vec<usize> {
+    let w = world(model(|_, _| Ok(say("Done."))));
+    let (clock, calls) = (Arc::clone(&w.clock), calls.to_vec());
+    let chat = ScriptedModel::new(move |step, _| {
+        clock.advance(MINUTE);
+        Ok(match calls.get(step) {
+            Some((tool, input)) => call(&format!("call-{step}"), tool, input.clone()),
+            None => say("Tram A."),
+        })
+    });
+    w.daemon
+        .run_turn_arc(req, Arc::clone(&chat) as Arc<dyn ModelExecutor>)
+        .unwrap();
+    let steps = chat.requests().into_iter();
+    let steps = steps.map(|r| {
+        let texts: String = r.messages.iter().map(|m| m.text()).collect();
+        if let Some((_, offer)) = texts.split_once("move the rest out with `hand_off` ") {
+            let call = serde_json::Deserializer::from_str(offer).into_iter::<Value>();
+            let call = call.into_iter().next().unwrap().unwrap();
+            assert_eq!(call["answer_to"], comparison()["answer_to"]);
+        }
+        texts.matches("move the rest out").count()
+    });
+    steps.collect()
+}
+
+#[test]
+fn a_chat_kept_busy_for_two_minutes_is_offered_once_to_move_the_job() {
+    let look = || ("list_scheduled_tasks", json!({}));
+    let hand_off = || ("hand_off", comparison());
+    let mut req = TurnRequest::new("teams:conv-nora", "Which tram?");
+    req.trust = Trust::Friend;
+    req.reply_to = Some(ReplyTo {
+        sense: "teams".into(),
+        conversation_id: "conv-nora".into(),
+        message_id: Some("msg-7".into()),
+        in_reply_to: Some("msg-7".into()),
+    });
+    assert_eq!(offers(&req, &[look(), look(), look()]), [0, 0, 1, 1]);
+    // It has moved the job, and might move it twice.
+    assert_eq!(offers(&req, &[hand_off(), look(), look()]), [0; 4]);
+    let looks = [look(), look(), look()];
+    // Beside a busy turn, long work is that one's.
+    req.beside = Some(true);
+    assert_eq!(offers(&req, &looks), [0; 4]);
+    req.beside = None;
+    // A guest's turn can't hand a job off.
+    req.trust = Trust::Stranger;
+    assert_eq!(offers(&req, &looks), [0; 4]);
+    // Nobody waits in a chat.
+    req.trust = Trust::Friend;
+    req.reply_to = None;
+    assert_eq!(offers(&req, &looks), [0; 4]);
 }
 
 #[test]

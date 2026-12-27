@@ -9,6 +9,7 @@
 //! is done once it reached the person. While a turn of the asking chat runs, that turn is told
 //! instead ([`crate::heart::monitors::OwnJobs`]) and no other starts.
 
+use crate::TurnRequest;
 use crate::heart::monitors::{Scan, turn_that_may_hear};
 use crate::heart::scheduler::resolve_task_trust;
 use ouro_arc::{
@@ -903,6 +904,67 @@ pub(crate) fn settle(arc: &ArcStore, session: &str, trust: Trust, history: &[Mes
     }
 }
 
+/// How long a turn keeps its chat busy before it is offered to move the job.
+/// 2 min: the plan's author 12-25, before most people ask what is taking so long; guess, not measured
+const BUSY_MS: u64 = 120_000;
+
+/// The offer to move the job a chat's turn is busy with, made once in a turn.
+pub(crate) struct Offer {
+    began_ms: u64,
+    /// The `send_message` arguments that reach the chat.
+    answer_to: Value,
+}
+
+impl Offer {
+    /// `None` for a turn nobody waits for in a chat, or one that can't hand a job off. A turn beside
+    /// a busy one leaves long work to that one.
+    pub(crate) fn of_turn(req: &TurnRequest, began_ms: u64) -> Option<Self> {
+        let answer_to = req.reply_to.as_ref()?.arguments();
+        (req.trust >= Trust::Friend && req.beside.is_none()).then_some(Self {
+            began_ms,
+            answer_to,
+        })
+    }
+
+    /// The offer, once the turn has been busy for long. `turn` is what the turn has said and done,
+    /// from before a restart or an approval too: one that was offered already, or has handed a job
+    /// off, gets none, or it might move the same job twice.
+    pub(crate) fn news(&self, turn: &[Message], now_ms: u64) -> Option<String> {
+        let busy_ms = now_ms.saturating_sub(self.began_ms);
+        let head = format!("{NEWS_PREFIX} this turn has kept their chat busy for");
+        if busy_ms < BUSY_MS || answered(turn, &head).is_some() || moved_a_job(turn) {
+            return None;
+        }
+        let call = json!({
+            "job": "<what is left, with what you have so far>",
+            "done_when": "<what is true when it is done>",
+            "words": "<what they wrote, letter for letter>",
+            "answer_to": self.answer_to,
+        });
+        Some(format!(
+            "{head} {} minutes. If more than a few are left, move the rest out with `hand_off` \
+             {call} and tell them you're on it.",
+            busy_ms / 60_000
+        ))
+    }
+}
+
+/// Whether a `hand_off` in `turn` started a job.
+fn moved_a_job(turn: &[Message]) -> bool {
+    let blocks = || turn.iter().flat_map(|m| &m.content);
+    blocks().any(|block| match block {
+        ContentBlock::ToolUse { id, name, input }
+            if name == "hand_off" && input["job"].is_string() =>
+        {
+            blocks().any(|b| {
+                matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
+                    if tool_use_id == id)
+            })
+        }
+        _ => false,
+    })
+}
+
 /// The unfinished jobs handed off in `session` that a turn with `trust` may hear of.
 fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandOff)> {
     let jobs = arc.list(KIND_HAND_OFFS).unwrap_or_default().into_iter();
@@ -918,4 +980,35 @@ fn asked_here(arc: &ArcStore, session: &str, trust: Trust) -> Vec<(String, HandO
         may.then_some((rec.id, job))
     });
     jobs.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resumed_turn_that_was_offered_or_moved_a_job_is_not_offered_again() {
+        let offer = Offer {
+            began_ms: 0,
+            answer_to: json!({}),
+        };
+        let news = |turn: &[Message]| offer.news(turn, BUSY_MS);
+        let asked = Message::user_text("Which tram?");
+        let hand_off = |input: Value, is_error: bool| {
+            let call = ContentBlock::tool_use("off", "hand_off", input);
+            let result = ContentBlock::tool_result("off", "{}", is_error);
+            [
+                asked.clone(),
+                Message::assistant(vec![call]),
+                Message::user(vec![result]),
+            ]
+        };
+        let job = json!({"job": "Compare tram A and tram B."});
+        let made = news(std::slice::from_ref(&asked)).unwrap();
+        assert_eq!(news(&[asked.clone(), Message::user_text(made)]), None);
+        assert_eq!(news(&hand_off(job.clone(), false)), None);
+        // Neither of these moved a job.
+        assert!(news(&hand_off(job, true)).is_some());
+        assert!(news(&hand_off(json!({"id": "x", "say": "Go on"}), false)).is_some());
+    }
 }
