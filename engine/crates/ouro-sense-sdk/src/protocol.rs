@@ -86,6 +86,15 @@ impl RpcError {
         self.code == code::RETRYABLE || self.code == code::BACKPRESSURE
     }
 
+    /// A correlated A2A refusal of the entire message, not a retry hint or a transport error.
+    pub fn is_whole_peer_busy(&self) -> bool {
+        self.code == code::RETRYABLE
+            && self.data.as_ref().is_some_and(|data| {
+                data == &serde_json::json!({"verdict": "refused", "peer_code": code::BACKPRESSURE,
+                "whole_message": true})
+            })
+    }
+
     /// Voice knows the call ended and no attempt at this reply was ever spoken.
     pub fn call_ended() -> Self {
         Self {
