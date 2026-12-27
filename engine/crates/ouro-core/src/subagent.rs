@@ -302,8 +302,8 @@ fn stopped_short(why: &str, history: &[Message]) -> String {
         return told + &format!(", in the middle of this reply:\n\n{said}");
     }
     let said = history.iter().filter(|m| m.role == Role::Assistant);
-    let said = said.map(Message::text).filter(|t| !t.trim().is_empty());
-    match said.last() {
+    let mut said = said.map(Message::text).filter(|t| !t.trim().is_empty());
+    match said.next_back() {
         Some(said) => told + &format!(". The last thing it said:\n\n{said}"),
         None => told,
     }
