@@ -42,9 +42,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How many one-minute waits for a rate limit a whole run may take. Chosen 2026-12-27 by
-/// ax-and-harness-show, a guess: ten leave most of the job's 40 minutes for the build and the
-/// turns. A round still limited after them is listed as not counted.
+// One-minute waits for a rate limit in a whole run; a round still limited after them is listed as
+// not counted. 10: ax-and-harness-show 12-27, leaves most of the job's 40 min; guess, not measured
 const MAX_WAITS: u32 = 10;
 
 const CHAT: &str = "chat-ari";
