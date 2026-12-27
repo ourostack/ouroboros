@@ -70,7 +70,7 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
     // Only the first cause counts. In particular, never signal 0 (our group) or -1 (all processes).
     if (failure || !pid || pid <= 1) return
     child.off("close", closed)
-    failure = Object.assign(new Error(), { code, killed: true, signal: "SIGKILL" })
+    failure = Object.assign(new Error(), { code, killed: true, signal: "SIGTERM" })
     if (!grouped) {
       // taskkill needs a live parent, not a PID that Windows may already have reused.
       if (shellEnded()) return stopFailed("the shell has already exited")
