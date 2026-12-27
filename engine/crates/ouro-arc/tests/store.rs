@@ -168,6 +168,10 @@ fn no_query_or_count_shows_where_a_record_came_from() {
     assert_eq!(looked().rows, rows.rows);
     let after = store.db_stats().unwrap().tables;
     assert_eq!(after["arc_records"], counts["arc_records"]);
+    for name in ["rowid", "oid"] {
+        let row = asked(&format!("SELECT {name}, id FROM arc_records")).unwrap();
+        assert_eq!(row.rows, [json!({name: 1, "id": "s1"})]);
+    }
     // Nor does the help for a mistaken query.
     let help = asked("SELECT nonsense FROM arc_records").unwrap_err();
     assert!(!help.to_string().contains("said_by"), "{help}");
