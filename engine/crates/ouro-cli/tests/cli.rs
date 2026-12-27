@@ -91,6 +91,12 @@ fn a_linux_machine_with_no_keyring_keeps_a_key_and_a_fresh_process_finds_it() {
     assert!(checked.contains("sealed-file"), "{checked}");
     ouro(&[&on[..], &["--delete"]].concat(), "");
     assert_eq!(files(), 0);
+
+    ouro(&[&on[..], &["--credential-stdin"]].concat(), "sk-made-up");
+    let file = std::fs::read_dir(&sealed).unwrap().next().unwrap();
+    std::fs::write(file.unwrap().path(), "{}").unwrap();
+    let checked = ouro(&[&on[..], &["--check"]].concat(), "");
+    assert!(checked.contains("can't be read"), "{checked}");
 }
 
 #[test]

@@ -153,8 +153,19 @@ impl LinuxKeyring {
     pub(crate) fn delete(&self, service: &str, account: &str) -> Result<(), String> {
         let mut clear = Command::new(&self.tool);
         clear.args(["clear", "service", service, "account", account]);
-        let _ = output_by(&mut clear, Some(Instant::now() + SAVE_WAIT));
-        self.drop_sealed(service, account)
+        let cleared = output_by(&mut clear, Some(Instant::now() + SAVE_WAIT));
+        self.drop_sealed(service, account)?;
+        let why = match cleared {
+            Ok(out) if out.status.success() => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            // With nothing to say, it had no such item.
+            Ok(out) if out.stderr.trim_ascii().is_empty() => return Ok(()),
+            Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        Err(format!(
+            "no copy is left in a file, but the Linux keyring couldn't be asked to remove one it may hold from before ({why}). If this machine never had a working keyring, nothing is left"
+        ))
     }
 }
 
@@ -175,7 +186,7 @@ mod tests {
         let held = dir.join("held");
         let refuse = dir.join("refuse");
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\nstore) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; cat > '{0}';;\nlookup) [ -e '{0}' ] && cat '{0}';;\nclear) rm -f '{0}';;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\nstore) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; cat > '{0}';;\nlookup) [ -e '{0}' ] && cat '{0}';;\nclear) [ -e '{1}' ] && {{ echo 'Cannot autolaunch D-Bus' >&2; exit 1; }}; rm -f '{0}';;\nesac\n",
             held.display(),
             refuse.display()
         );
@@ -279,6 +290,33 @@ mod tests {
         machine.set_copy(SERVICE, ACCOUNT, "sk-vault").unwrap();
         let found = machine.get(SERVICE, ACCOUNT, None).unwrap();
         assert_eq!(found.as_deref(), Some("sk-vault"));
+    }
+
+    #[test]
+    fn an_older_key_in_a_keyring_that_does_not_answer_is_not_called_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = keyring(dir.path());
+        keyring.set(SERVICE, ACCOUNT, "sk-old").unwrap();
+        std::fs::write(dir.path().join("refuse"), "").unwrap();
+        keyring.set(SERVICE, ACCOUNT, "sk-new").unwrap();
+
+        let why = keyring.delete(SERVICE, ACCOUNT).unwrap_err();
+        assert!(why.contains("Cannot autolaunch D-Bus"), "{why}");
+        assert!(sealed_files(dir.path()).is_empty());
+
+        std::fs::remove_file(dir.path().join("refuse")).unwrap();
+        keyring.delete(SERVICE, ACCOUNT).unwrap();
+        assert_eq!(keyring.get(SERVICE, ACCOUNT, None), Ok(None));
+    }
+
+    #[test]
+    fn a_keyring_that_refuses_everything_does_not_stop_a_machine_that_can_seal() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyring = keyring(dir.path());
+        std::fs::write(dir.path().join("refuse"), "").unwrap();
+        let place = crate::credentials::can_keep(&keyring);
+        assert_eq!(place, Ok(crate::credentials::CredentialSource::SealedFile));
+        assert!(sealed_files(dir.path()).is_empty());
     }
 
     #[test]

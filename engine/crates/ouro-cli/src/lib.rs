@@ -3403,8 +3403,13 @@ fn run_auth(
         if let Err(e) = &deleted
             && provider != SECOND_COPILOT
         {
+            // Part of it may be gone, so a running daemon looks again.
+            let told = ToldDaemon::tell(root, provider);
             return auth_refused(
-                format!("the credential for `{provider}` may still be on this machine: {e}"),
+                format!(
+                    "the credential for `{provider}` may still be on this machine: {e}.{}",
+                    told.said
+                ),
                 "fix what that says, then run this again".into(),
                 "agent-runnable",
             );
@@ -3595,6 +3600,8 @@ fn run_auth(
                 "Credential for `{provider}` is configured (source: {}).",
                 status.source.map_or("unknown", CredentialSource::as_str)
             )
+        } else if let Some(why) = &status.problem {
+            format!("The credential for `{provider}` can't be read: {why}")
         } else {
             format!("No credential configured for `{provider}`.")
         },
@@ -3612,10 +3619,10 @@ fn run_auth(
     ExecResult::Outcome {
         text: format!(
             "auth {provider}: {}",
-            if status.configured {
-                "configured"
-            } else {
-                "missing"
+            match &status.problem {
+                Some(why) => format!("can't be read: {why}"),
+                None if status.configured => "configured".into(),
+                None => "missing".into(),
             }
         ),
         outcome: Box::new(out),
@@ -4571,6 +4578,24 @@ fn execute(
 
     // Asked before an agent is made, so there is no bundle yet.
     if p.command == "auth" && has(p, "can-keep") {
+        if let Some(other) = [
+            "check",
+            "delete",
+            "from-vault",
+            "credential-stdin",
+            "credential-file",
+        ]
+        .into_iter()
+        .find(|other| has(p, other) || flag(p, other).is_some())
+        {
+            return Ok(auth_refused(
+                format!(
+                    "`--can-keep` only asks about this machine, and `--{other}` does something with a credential"
+                ),
+                "pass one of them".into(),
+                "agent-runnable",
+            ));
+        }
         return Ok(auth_can_keep(&ouro_daemon::OsKeychain));
     }
 

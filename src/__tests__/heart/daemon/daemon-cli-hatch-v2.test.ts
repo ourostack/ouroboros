@@ -308,6 +308,15 @@ describe("hatching with the guide on ouro-v2", () => {
     expect(runSerpentGuide).not.toHaveBeenCalled()
   })
 
+  it("leaves the key question to the guide where the person chose where the vault unlock is kept", async () => {
+    vi.stubEnv("OURO_VAULT_UNLOCK_STORE", "plaintext-file")
+    const runSerpentGuide = guide(false)
+    const { done, deps } = run(["hatch"], { platform: "linux", canAskPerson: () => true, runSerpentGuide })
+    await done.finally(() => vi.unstubAllEnvs())
+    expect(runSerpentGuide).toHaveBeenCalled()
+    expect(deps.captureV2Command).not.toHaveBeenCalled()
+  })
+
   it("starts nothing when the person leaves the guide", async () => {
     const { done, deps } = run(["hatch"], { canAskPerson: () => true, runSerpentGuide: guide(false) })
     expect(await done).toBe("")

@@ -457,9 +457,7 @@ fn seal(slot: &Slot, secret: &str) -> Result<String, VaultError> {
         }))
     });
     sealed.map(|s| format!("{s}\n")).ok_or_else(|| {
-        VaultError::failed(
-            "a sealed file needs this machine's identity, and none is readable here; use a plaintext file",
-        )
+        VaultError::failed("a sealed file needs this machine's identity, and none is readable here")
     })
 }
 

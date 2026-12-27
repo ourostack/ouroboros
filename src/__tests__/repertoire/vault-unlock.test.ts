@@ -373,6 +373,34 @@ describe("vault unlock local stores", () => {
     expect(readVaultUnlockSecret(config, deps)).toMatchObject({ secret: "local-unlock-material", store })
   })
 
+  it("reads the newest unlock on Linux when a keyring goes away and comes back", () => {
+    emitTestEvent("vault unlock newest wins")
+    let answers = true
+    let held = ""
+    const deps: VaultUnlockDeps = {
+      homeDir: tempHome(),
+      platform: "linux",
+      spawnSync: vi.fn((_command: string, args: readonly string[], options?: { input?: string }) => {
+        if (args[0] === "--version") return ok()
+        if (!answers) return fail("secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY")
+        if (args[0] === "store") held = options?.input ?? ""
+        return ok(held)
+      }) as VaultUnlockDeps["spawnSync"],
+      readMachineIdentity: () => "made-up-machine",
+    }
+    const save = (secret: string) => storeVaultUnlockSecret(config, secret, deps)
+    const read = () => readVaultUnlockSecret(config, deps).secret
+
+    save("first")
+    answers = false
+    const sealed = save("second")
+    answers = true
+    expect(read()).toBe("second")
+    save("third")
+    expect(fs.existsSync(sealed.location)).toBe(false)
+    expect(read()).toBe("third")
+  })
+
   it("doesn't take a locked Linux keyring for a missing one", () => {
     emitTestEvent("vault unlock auto locked keyring")
     const spawnSync = vi.fn((_command: string, args: readonly string[]) => args[0] === "--version" ? ok() : fail("secret-tool: Cannot create an item in a locked collection")) as VaultUnlockDeps["spawnSync"]

@@ -116,6 +116,9 @@ pub struct CredentialStatus {
     pub source: Option<CredentialSource>,
     pub vault_configured: bool,
     pub keychain_backend: &'static str,
+    /// Why a credential that may be here couldn't be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// Abstract agent vault backend (Bitwarden/Vaultwarden in-memory unlocked client or test fake).
@@ -196,7 +199,11 @@ pub fn can_keep(keychain: &dyn KeychainBackend) -> Result<CredentialSource, Stri
     keychain.set(service, &account, "made-up")?;
     let sealed = keychain.is_sealed(service, &account);
     let read = keychain.get(service, &account);
-    keychain.delete(service, &account)?;
+    let deleted = keychain.delete(service, &account);
+    // A keyring that wouldn't take it can't be asked to remove it either, and holds nothing.
+    if !sealed || keychain.is_sealed(service, &account) {
+        deleted?;
+    }
     match read?.as_deref() {
         Some("made-up") if sealed => Ok(CredentialSource::SealedFile),
         Some("made-up") => Ok(CredentialSource::Keychain),
@@ -1443,9 +1450,14 @@ impl CredentialManager {
             allow_env_fallback: allow_env,
             ..CredentialLookup::default()
         };
-        let resolved = self.resolve(provider, &lookup).ok();
+        let (resolved, problem) = match self.resolve(provider, &lookup) {
+            Ok(found) => (Some(found), None),
+            Err(CredentialError::Missing { .. }) => (None, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         CredentialStatus {
             provider: provider.into(),
+            problem,
             configured: resolved.is_some(),
             source: resolved.map(|r| r.source),
             vault_configured: self.vault_reads_provider(provider),

@@ -57,8 +57,8 @@ export function localSecretPlatform(deps: LocalSecretDeps): NodeJS.Platform {
   return deps.platform ?? process.platform
 }
 
-function run(deps: LocalSecretDeps, command: string, args: string[], input?: string) {
-  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }) })
+function run(deps: LocalSecretDeps, command: string, args: string[], input?: string, env?: NodeJS.ProcessEnv) {
+  const result = (deps.spawnSync ?? defaultSpawnSync)(command, args, { encoding: "utf8", ...(input === undefined ? {} : { input }), ...(env && { env }) })
   const stderr = typeof result.stderr === "string" ? result.stderr.trim() : ""
   return {
     status: result.status,
@@ -73,11 +73,14 @@ export function secretToolAvailable(deps: LocalSecretDeps): boolean {
 }
 
 /** What `secret-tool` says where nothing answers as the Secret Service. A locked keyring answers, so it isn't here. */
-const NO_SECRET_SERVICE = /autolaunch D-Bus|message bus|org\.freedesktop\.secrets was not provided|could not connect/i
+const NO_SECRET_SERVICE = /\bD-?Bus|dbus-launch|message bus|org\.freedesktop\.secrets|activatable|could not connect/i
 
 /** Whether `secret-tool` is here and a Secret Service answers it, asked by looking `slot` up. */
 export function secretServiceAnswers(slot: LocalSecretSlot, deps: LocalSecretDeps): boolean {
-  return secretToolAvailable(deps) && !NO_SECRET_SERVICE.test(run(deps, "secret-tool", ["lookup", "service", slot.service, "account", slot.account]).detail)
+  if (!secretToolAvailable(deps)) return false
+  // In English, whatever language the person reads.
+  const asked = run(deps, "secret-tool", ["lookup", "service", slot.service, "account", slot.account], undefined, { ...process.env, LC_ALL: "C" })
+  return !NO_SECRET_SERVICE.test(asked.detail)
 }
 
 /** The file a file-backed store keeps this slot in. */
