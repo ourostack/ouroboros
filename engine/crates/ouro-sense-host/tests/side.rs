@@ -915,6 +915,8 @@ fn a_promise_is_not_followed_up_once_its_turn_is_over() {
     chat.pass(30);
     chat.side(1);
     wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    // After what the side turn said, so that can't have been for him.
+    chat.pass(1);
     chat.send("bob-ext", "k2", "is the van here?", Value::Null);
     gate.release();
     gate.wait_reached(2);
