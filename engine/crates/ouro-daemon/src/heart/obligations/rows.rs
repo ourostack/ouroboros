@@ -3,7 +3,7 @@
 use super::{card_field, read_card};
 use ouro_mind::now::{CardRow, RowState, Step};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub(crate) fn row_id(id: &str) -> bool {
@@ -35,6 +35,7 @@ type Table = HashMap<String, (String, Option<String>)>;
 /// A malformed table is unknown, not an invitation to add a duplicate row.
 fn table(card: &str) -> Option<Table> {
     let mut rows = Table::new();
+    let mut dependencies = Vec::new();
     let mut steps = false;
     let mut found = false;
     let mut fence = None;
@@ -69,6 +70,8 @@ fn table(card: &str) -> Option<Table> {
             matches.next().is_none().then_some(i)
         };
         let (id, state, evidence) = (column("Step")?, column("State")?, column("Evidence")?);
+        let depends = column("Depends on")?;
+        column("Repo")?;
         let rule = cells(lines.next()?);
         if rule.len() != header.len()
             || !rule.iter().all(|c| {
@@ -83,6 +86,12 @@ fn table(card: &str) -> Option<Table> {
             if fields.len() != header.len() || !row_id(fields[id]) {
                 return None;
             }
+            let needs: Vec<_> = fields[depends]
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !matches!(*s, "" | "-" | "—"))
+                .collect();
+            dependencies.push((fields[id], needs));
             let state = fields[state].to_ascii_lowercase();
             if !matches!(
                 state.as_str(),
@@ -101,6 +110,21 @@ fn table(card: &str) -> Option<Table> {
             if rows.insert(fields[id].into(), (state, proof)).is_some() {
                 return None;
             }
+        }
+    }
+    // Desk can't update a table with a missing dependency or a cycle.
+    let mut resolved = HashSet::new();
+    while !dependencies.is_empty() {
+        let before = dependencies.len();
+        dependencies.retain(|(id, needs)| {
+            if needs.iter().all(|dep| resolved.contains(*dep)) {
+                resolved.insert(*id);
+                return false;
+            }
+            true
+        });
+        if dependencies.len() == before {
+            return None;
         }
     }
     Some(rows)
@@ -269,20 +293,35 @@ mod tests {
     }
 
     #[test]
-    fn an_ambiguous_row_never_reports_delivery_or_suggests_a_duplicate() {
+    fn invalid_tables_never_report_delivery_or_suggest_a_duplicate() {
         let dir = tempfile::tempdir().unwrap();
         let card = dir.path().join("desk/site/art");
         std::fs::create_dir_all(&card).unwrap();
-        std::fs::write(
-            card.join("task.md"),
-            "---\nstatus: processing\n---\n## Steps\n| Step | State | Evidence |\n|---|---|---|\n\
-             | art | delivered | receipt |\n| art | pending | - |\n",
-        )
-        .unwrap();
         let ask = json!({"keptBy":"site/art", "steps":[{"step":"art"}]});
-        let mut cards = Cards::default();
-        let steps = cards.steps(dir.path(), &ask);
-        assert_eq!(steps[0].row.as_ref().unwrap().state, RowState::Unreadable);
-        assert!(cards.updates(dir.path(), &ask).is_empty());
+        let header = "| Step | Depends on | Repo | State | Evidence |\n|---|---|---|---|---|";
+        for table in [
+            "| Step | State | Evidence |\n|---|---|---|\n| art | delivered | receipt |".into(),
+            format!(
+                "{header}\n| art | - | - | delivered | receipt |\n| art | - | - | pending | - |"
+            ),
+            format!("{header}\n| art | other | - | delivered | receipt |"),
+            format!(
+                "{header}\n| art | other | - | delivered | receipt |\n| other | art | - | pending | - |"
+            ),
+        ] {
+            std::fs::write(
+                card.join("task.md"),
+                format!("---\nstatus: processing\n---\n## Steps\n{table}\n"),
+            )
+            .unwrap();
+            let mut cards = Cards::default();
+            let steps = cards.steps(dir.path(), &ask);
+            assert_eq!(
+                steps[0].row.as_ref().unwrap().state,
+                RowState::Unreadable,
+                "{table}"
+            );
+            assert!(cards.updates(dir.path(), &ask).is_empty());
+        }
     }
 }
