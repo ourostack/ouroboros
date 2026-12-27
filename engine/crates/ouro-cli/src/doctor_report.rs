@@ -1421,8 +1421,9 @@ fn and_list(names: &[String]) -> String {
 /// bot's one address points at, whether it works, and which others are ready for a handoff by
 /// hand, since the copies don't move the bot themselves. Green only when a live copy proving its
 /// own address holds it, the copies agree on that, and another live one is ready for the same
-/// bot. It names no address and no Azure detail. `None` when no copy says anything about Teams,
-/// and for a lone copy that isn't set up for handoffs.
+/// bot or no other is set up for it. A copy whose note can't be read may be the one the bot points
+/// at, so it is never green with one. It names no address and no Azure detail. `None` when no copy
+/// says anything about Teams, and for a lone copy that has no setup file and no tunnel job loaded.
 fn teams_bot_line(copies: &Value) -> Option<Line> {
     fn teams(c: &Value) -> &Value {
         &c["teams"]
@@ -1439,6 +1440,12 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         let w = teams(c);
         let why = match w["why"].as_str() {
             _ if c["alive"] != true => "not heard from",
+            _ if w["bot"].is_string() && w["bot"] != *bot => match tunnel_job(c) {
+                Some(_) => {
+                    "set up for another bot, which the tunnel job loaded there is taken to move"
+                }
+                None => "set up for another bot",
+            },
             Some("not_set_up") => "not set up for Teams",
             Some("setup_refused") => "its Teams setup is refused",
             Some("other_controller") => "another job there moves the bot",
@@ -1448,7 +1455,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             Some("sense_unhealthy") => "its sense-teams isn't linked or can't send",
             Some(_) => "its sense-teams' health can't be read",
             None if w["unread"] == true || !w["points_at"].is_string() => "can't read the bot",
-            None if w["bot"] != *bot => "set up for another bot",
+            None if w["bot"] != *bot => "doesn't say which bot it is set up for",
             None => return None,
         };
         Some(why)
@@ -1471,18 +1478,21 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
     if words.is_empty() {
         return None;
     }
+    let unread = copies.as_array()?.iter().any(|c| c["unreadable"] == true);
     let setup = "its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` (engine README, \"Teams on several copies\")";
     if !words.iter().any(|c| teams(c)["offers"].is_string()) {
-        // A lone copy has nobody to hand Teams to; its sense's own line says whether it works.
-        if words.len() == 1 {
+        // A lone copy has nobody to hand Teams to, and its sense's own line says whether it works,
+        // unless its setup file is refused, or launchd there has a tunnel job that points the bot,
+        // which needs an order to move off.
+        let speaks = |c: &&Value| {
+            c["alive"] == true
+                && (teams(c)["why"] == "setup_refused"
+                    || matches!(teams(c)["controller"].as_str(), Some("v1" | "other")))
+        };
+        if words.len() == 1 && !words.iter().any(speaks) {
             return None;
         }
-        return Some(red(
-            "no copy is set up to take Teams, so nobody can tell whether the bot's address works"
-                .into(),
-            format!("to watch Teams from a machine that runs sense-teams, {setup}"),
-            human,
-        ));
+        return Some(not_set_up(&words, setup, unread));
     }
     // What a live copy made of the bot: the copy here, else the one heard from last.
     let judged = |c: &&Value| {
@@ -1502,15 +1512,36 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         .filter(judged)
         .min_by_key(|c| c["seen_s_ago"].as_u64().unwrap_or(u64::MAX));
     let Some(view) = here.or(latest) else {
+        let loaded: String = (words.iter().filter(|c| c["alive"] == true))
+            .filter_map(|c| Some(format!("; launchd on {} has {} loaded, so leave that job and the bot as they are until then", name(c), tunnel_job(c)?)))
+            .collect();
         return Some(red(
             "no live copy set up for Teams has looked at the bot lately".into(),
-            "start a copy set up for Teams (`ouro-v2 up` there) and check again in a minute".into(),
+            format!(
+                "start a copy set up for Teams (`ouro-v2 up` there) and check again in a minute{loaded}"
+            ),
             agent,
         ));
     };
     let verdict = &teams(view)["verdict"];
     let (looker, holder) = (name(view), text(&verdict["holder"]));
     let looks = verdict["looks"].as_u64().unwrap_or(0);
+    let ambiguous = || {
+        red(
+            "the bot points at an address more than one copy offers".into(),
+            format!("give each machine its own `url`: {setup}"),
+            human,
+        )
+    };
+    // Live copies whose launchd may move the view's bot. A job on a copy set up for another bot is
+    // that bot's, and nothing here may tell anyone to retire it.
+    let movers: Vec<&Value> = (words.iter().copied())
+        .filter(|c| c["alive"] == true)
+        .filter(|c| !teams(c)["bot"].is_string() || teams(c)["bot"] == teams(view)["bot"])
+        .collect();
+    let jobs: Vec<&Value> = (movers.iter().copied())
+        .filter(|c| tunnel_job(c).is_some())
+        .collect();
     let disagree = || {
         red(
             "the copies don't agree on which copy the bot points at; a registration or a setup changed".into(),
@@ -1518,6 +1549,60 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             agent,
         )
     };
+    if unread && verdict["kind"] == "unclaimed" {
+        return Some(red(
+            "the bot points at an address no copy of this bot is known to offer, but another copy's note can't be read, so it may be that copy's".into(),
+            format!("leave the bot where it points; {COPIES_KEY_FIX}"),
+            agent,
+        ));
+    }
+    // A machine moving off a tunnel job can't be ready yet, so where its move stands comes first
+    // while the view's own read has the bot on it or on no copy of the view's bot. Any other
+    // verdict is shown as it is, and another copy's word about where the bot points never counts.
+    let (bot, points_at) = (&teams(view)["bot"], &teams(view)["points_at"]);
+    let moving = |c: &&Value| {
+        c["alive"] == true
+            && bot.is_string()
+            && teams(c)["bot"] == *bot
+            && teams(c)["offers"].is_string()
+            && teams(c)["why"] == "other_controller"
+            && matches!(teams(c)["controller"].as_str(), Some("v1" | "other"))
+    };
+    let tunnel = match verdict["kind"].as_str() {
+        Some("unclaimed") if points_at.is_string() => {
+            let tunnels = words.iter().copied().filter(moving);
+            if tunnels.clone().any(|c| teams(c)["offers"] == *points_at) {
+                return Some(disagree());
+            }
+            tunnels
+                .max_by_key(|c| c["here"] == true)
+                .map(|c| (c, false))
+        }
+        Some("here") if teams(view)["offers"] == *points_at => {
+            Some(view).filter(moving).map(|c| (c, true))
+        }
+        Some("held") if verdict["holder_machine"].is_string() => words
+            .iter()
+            .copied()
+            .find(|c| c["machine"] == verdict["holder_machine"])
+            .filter(moving)
+            .filter(|c| teams(c)["offers"] == *points_at)
+            .map(|c| (c, true)),
+        _ => None,
+    };
+    if let Some((copy, bot_on_it)) = tunnel {
+        if unread {
+            return Some(red(
+                format!(
+                    "the bot points at {}'s address, but another copy's note can't be read, so nobody can tell whether that copy offers the same address",
+                    name(copy)
+                ),
+                format!("retire no tunnel job yet; {COPIES_KEY_FIX}"),
+                agent,
+            ));
+        }
+        return Some(moving_off_a_tunnel_job(copy, bot_on_it));
+    }
     let holder_copy = match verdict["kind"].as_str() {
         Some("here")
             if teams(view)["offers"].is_string()
@@ -1556,6 +1641,30 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
                 human,
             ));
         }
+        Some("unclaimed") if !jobs.is_empty() => {
+            let (on, job) = (name(jobs[0]), tunnel_job(jobs[0]).unwrap_or_default());
+            let able = words.iter().find(|c| cannot(c, bot).is_none());
+            return Some(red(
+                format!(
+                    "the bot points at an address no copy of this bot offers, and launchd on {on} has {job} loaded, which may have pointed it there"
+                ),
+                match able {
+                    Some(to) => format!(
+                        "{}cut over in one sitting: point the bot at {to}'s address, check a message arrives through it, then retire {job} on {on}. {CUTOVER_GAP}",
+                        find_out_first(jobs[0]),
+                        to = name(to)
+                    ),
+                    None => format!(
+                        "leave {job} on {on} and the bot as they are until a copy set up for this bot can take Teams ({})",
+                        (words.iter())
+                            .filter_map(|c| Some(format!("{}: {}", name(c), cannot(c, bot)?)))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                },
+                human,
+            ));
+        }
         Some("unclaimed") => {
             return Some(red(
                 "the bot points at an address no copy of this bot offers".into(),
@@ -1563,13 +1672,7 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
                 human,
             ));
         }
-        Some("ambiguous") => {
-            return Some(red(
-                "the bot points at an address more than one copy offers".into(),
-                format!("give each machine its own `url`: {setup}"),
-                human,
-            ));
-        }
+        Some("ambiguous") => return Some(ambiguous()),
         Some("doubted") => {
             let (says, fix) = match verdict["because"].as_str() {
                 Some("few") => (
@@ -1641,16 +1744,67 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
             agent,
         ));
     }
-    let rest = words
-        .iter()
-        .copied()
-        .filter(|c| !std::ptr::eq(*c, holder_copy));
-    let (able, unable): (Vec<&Value>, Vec<&Value>) = rest.partition(|c| cannot(c, bot).is_none());
+    let rest = || (words.iter().copied()).filter(|c| !std::ptr::eq(*c, holder_copy));
+    // A setup can change after the holder looked.
+    if rest().any(|c| teams(c)["bot"] == *bot && teams(c)["offers"] == teams(holder_copy)["offers"])
+    {
+        return Some(ambiguous());
+    }
+    if unread {
+        return Some(red(
+            format!(
+                "{held_by} holds it and its address reaches its sense-teams, but another copy's note can't be read, so nobody can tell whether that copy offers the same address"
+            ),
+            COPIES_KEY_FIX.into(),
+            agent,
+        ));
+    }
+    // While such a job is loaded anywhere, the bot may not stay where it is.
+    if let Some(on) = jobs.first() {
+        let job = tunnel_job(on).unwrap_or_default();
+        let on_name = name(on);
+        return Some(red(
+            format!(
+                "{held_by} holds it and its address reaches its sense-teams, but launchd on {on_name} has {job} loaded, which may point the bot back at its own tunnel when it restarts"
+            ),
+            format!(
+                "{}check a message arrives through {held_by}'s address, then retire {job} on {on_name}",
+                find_out_first(on)
+            ),
+            human,
+        ));
+    }
+    if let Some(on) = (movers.iter()).find(|c| teams(c)["controller"] == "unknown") {
+        let on = name(on);
+        return Some(red(
+            format!(
+                "{held_by} holds it and its address reaches its sense-teams, but launchd on {on} can't be asked whether a job there may move the bot"
+            ),
+            format!("check that `launchctl list` works on {on}, then check again in a minute"),
+            agent,
+        ));
+    }
+    let (able, unable): (Vec<&Value>, Vec<&Value>) = rest().partition(|c| cannot(c, bot).is_none());
     let standby: Vec<String> = able.into_iter().map(name).collect();
     let others: Vec<String> = unable
         .into_iter()
         .filter_map(|c| cannot(c, bot).map(|why| format!("{}: {why}", name(c))))
         .collect();
+    // One stable address with one copy behind it is a setup of its own: nobody else was meant to
+    // take over unless another copy is set up for this bot, or has a setup that can't be read.
+    let alone = !rest().any(|c| {
+        let w = teams(c);
+        w["why"] == "setup_refused" || w["offers"].is_string() && w["bot"] == *bot
+    });
+    if standby.is_empty() && alone {
+        let mut says = format!(
+            "{held_by} holds it and its address reaches its sense-teams; no other copy is set up for this bot, so none can take Teams over if it goes down"
+        );
+        if !others.is_empty() {
+            says.push_str(&format!("; {}", others.join("; ")));
+        }
+        return Some(Line::green("teams bot", says));
+    }
     if standby.is_empty() {
         return Some(red(
             format!(
@@ -1669,6 +1823,208 @@ fn teams_bot_line(copies: &Value) -> Option<Line> {
         says.push_str(&format!("; {}", others.join("; ")));
     }
     Some(Line::green("teams bot", says))
+}
+
+/// What a cutover off v1's tunnel job can't avoid.
+const CUTOVER_GAP: &str = "Messages sent while the bot is switched can be missed; stopping the \
+     job first takes Teams down while the bot still points at its tunnel; and until the job is \
+     retired, it may point the bot back at its own tunnel when it restarts. This line can take \
+     about six minutes to see where the bot points now";
+
+/// The job launchd on `copy`'s machine has loaded that may move the bot, if any.
+fn tunnel_job(copy: &Value) -> Option<&'static str> {
+    match copy["teams"]["controller"].as_str()? {
+        "v1" => Some("v1's Teams tunnel job (`bot.ouro.teams-tunnel`)"),
+        "other" => Some("a job with `teams-tunnel` in its label"),
+        _ => None,
+    }
+}
+
+/// What comes before retiring the job on `copy`'s machine. One known only by its label may carry
+/// the stable address, and one on a copy that isn't set up may move another bot.
+fn find_out_first(copy: &Value) -> &'static str {
+    let w = &copy["teams"];
+    match (w["controller"] == "v1", w["bot"].is_string()) {
+        (true, true) => "",
+        (true, false) => {
+            "find out which bot that job moves first (leave it alone if it isn't this one); "
+        }
+        (false, true) => {
+            "find out what that job does first (if it carries the stable address itself, keep it, under a label without `teams-tunnel`, rather than retire it); "
+        }
+        (false, false) => {
+            "find out what that job does first (leave it alone if it moves another bot; if it carries the stable address itself, keep it, under a label without `teams-tunnel`, rather than retire it); "
+        }
+    }
+}
+
+/// The `teams bot` line for a copy set up for Teams whose machine still has a tunnel job that
+/// moves the bot, while the bot points at it (`bot_on_it`) or at no copy of its bot: where the
+/// move off that job stands. The copy can't report ready until the job is retired, so the line
+/// follows its own proof of the address and where the bot points instead.
+fn moving_off_a_tunnel_job(copy: &Value, bot_on_it: bool) -> Line {
+    let w = &copy["teams"];
+    let here = if copy["here"] == true { " (here)" } else { "" };
+    let n = format!("{}{here}", text(&copy["name"]));
+    let (job, first) = (tunnel_job(copy).unwrap_or_default(), find_out_first(copy));
+    let line = |says: String, fix: String| Line {
+        area: "teams bot".into(),
+        ok: false,
+        says,
+        problem: Some(fix.clone()),
+        fix: Some(fix),
+        actor: Some("human-choice".into()),
+        ..Line::default()
+    };
+    if w["proved"] != true {
+        let why = match w["unproved"].as_str() {
+            Some("other_bot") => "its sense-teams serves another bot",
+            Some("sense_unhealthy") => "its sense-teams isn't linked or can't send",
+            Some("health_unreadable") => "its sense-teams' health can't be read",
+            _ => "it doesn't reach its sense-teams",
+        };
+        let (on_it, leave) = match bot_on_it {
+            true => ("; the bot points at that address", ""),
+            false => ("", " and the bot where it points"),
+        };
+        return line(
+            format!(
+                "{n} is set up for Teams while launchd there still has {job} loaded, and its stable address isn't proved yet: {why}{on_it}"
+            ),
+            format!(
+                "make {n}'s stable address reach its sense-teams first; leave {job} as it is{leave} until this line says the address works"
+            ),
+        );
+    }
+    if bot_on_it {
+        return line(
+            format!(
+                "the bot points at {n}'s stable address, which reaches its sense-teams, but launchd there still has {job} loaded, so {n} can't report ready until it is retired"
+            ),
+            format!(
+                "{first}check a message arrives through the stable address, then retire {job}; {n} reports ready after that. Until it is retired, it may point the bot back at its own tunnel when it restarts"
+            ),
+        );
+    }
+    line(
+        format!(
+            "{n}'s stable address reaches its sense-teams, but launchd there still has {job} loaded, so {n} can't report ready until it is retired; the bot points at an address no copy offers"
+        ),
+        format!(
+            "{first}cut over in one sitting: point the bot at {n}'s stable address, check a message arrives through it, then retire {job}, after which {n} reports ready. {CUTOVER_GAP}"
+        ),
+    )
+}
+
+/// The `teams bot` line when no copy is set up to take Teams. It says when launchd on a live copy
+/// has v1's Teams tunnel job, or another like it, loaded, and the order for moving to the copies.
+/// A loaded job shows a controller is there, not where the bot points now or that Teams works. A
+/// setup file that is there but refused comes first: writing one is no advice for that copy.
+/// `unread` is whether another copy's note can't be read, which may hide one that is set up.
+fn not_set_up(words: &[&Value], setup: &str, unread: bool) -> Line {
+    use ouro_daemon::senses::teams_endpoint::V1_TUNNEL;
+    let live = |key: &str, code: &str| -> Vec<String> {
+        let copies = words.iter().copied();
+        let has = copies.filter(|c| c["alive"] == true && c["teams"][key] == code);
+        let named = has.map(|c| {
+            let here = if c["here"] == true { " (here)" } else { "" };
+            format!("{}{here}", text(&c["name"]))
+        });
+        named.collect()
+    };
+    let on = |kind: &str| live("controller", kind);
+    let (v1, other, unknown) = (on("v1"), on("other"), on("unknown"));
+    let refused = live("why", "setup_refused");
+    let not_set = if unread {
+        "no copy whose note can be read is set up to take Teams (another copy's can't be read)"
+    } else {
+        "no copy is set up to take Teams"
+    };
+    let order = |job: &str, on: &str| {
+        format!(
+            "leave {job} as it is while you prepare, in this order: 1) give the machine ({on}) a \
+             stable public address that reaches its sense-teams (a quick tunnel gets a new address \
+             each time it starts); 2) its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json` \
+             with that address, and this line then says whether the address reaches sense-teams \
+             (the copy can't report ready while {job} is loaded); 3) cut over in one sitting: \
+             point the bot at the stable address, check a message arrives through it, then retire \
+             {job}, once you know it moves this bot and not another agent's, after which the copy reports ready. {CUTOVER_GAP}"
+        )
+    };
+    let unknown_too = match (v1.is_empty() && other.is_empty(), unknown.is_empty()) {
+        (false, false) => format!(
+            "; launchd on {} can't be asked about such jobs",
+            unknown.join(", ")
+        ),
+        _ => String::new(),
+    };
+    let (says, fix) = if !refused.is_empty() {
+        let on = refused.join(", ");
+        let jobs = !(v1.is_empty() && other.is_empty() && unknown.is_empty());
+        let (loaded, leave) = match jobs {
+            true => (
+                "; a Teams tunnel job is loaded on one of the copies' machines, or launchd there can't be asked",
+                "; leave any such job, and the bot, as they are until this line says what comes next",
+            ),
+            false => ("", ""),
+        };
+        (
+            format!("{not_set}: the setup file on {on} is there but refused{loaded}"),
+            format!(
+                "on {on}, make `~/.ouro-cli/teams-endpoint/<agent>.json` a plain file outside the bundle, in a folder, both owned by its operator and writable by nobody else, with the contents the engine README shows (\"Teams on several copies\"); on Windows no setup is trusted yet{leave}"
+            ),
+        )
+    } else if !v1.is_empty() {
+        let on = v1.join(", ");
+        (
+            format!(
+                "{not_set}; launchd on {on} has v1's Teams tunnel job (`{V1_TUNNEL}`) loaded. That \
+                 shows v1 can point the bot from there, not that the bot points there now or that \
+                 Teams works (the `teams` line checks sense-teams){unknown_too}"
+            ),
+            order(&format!("v1's job (`{V1_TUNNEL}`)"), &on),
+        )
+    } else if !other.is_empty() {
+        let on = other.join(", ");
+        (
+            format!(
+                "{not_set}; launchd on {on} has a job with `teams-tunnel` in its label loaded, which \
+                 may point the bot. That doesn't show where the bot points now or that Teams works \
+                 (the `teams` line checks sense-teams){unknown_too}"
+            ),
+            format!(
+                "find out what that job does before changing anything (one that carries a stable address only needs a label without `teams-tunnel`); if it points the bot, {}",
+                order("that job", &on)
+            ),
+        )
+    } else if !unknown.is_empty() {
+        let on = unknown.join(", ");
+        (
+            format!(
+                "{not_set}, and launchd on {on} can't be asked whether v1's Teams tunnel job runs \
+                 there, so this can't tell what points the bot"
+            ),
+            format!(
+                "check `launchctl list` on {on} for `{V1_TUNNEL}` before changing anything; if it \
+                 runs, {}",
+                order("that job", &on)
+            ),
+        )
+    } else {
+        (
+            format!("{not_set}, so nobody can tell whether the bot's address works"),
+            format!("to watch Teams from a machine that runs sense-teams, {setup}"),
+        )
+    };
+    Line {
+        area: "teams bot".into(),
+        ok: false,
+        says,
+        problem: Some(fix.clone()),
+        fix: Some(fix),
+        actor: Some("human-choice".into()),
+        ..Line::default()
+    }
 }
 
 /// The `desk` line: whether the agent has Desk's skills, and whether its running daemon serves its
@@ -3717,6 +4073,632 @@ mod tests {
         assert!(late.contains("unproven  3 of 40 iMessages"), "{late}");
         assert!(late.contains("the longest took 11 min"), "{late}");
         assert!(late.contains("one still stuck on its way doesn't show"));
+    }
+
+    #[test]
+    fn with_no_copy_set_up_the_teams_bot_line_names_v1s_loaded_tunnel_job_and_the_order_to_move_off_it()
+     {
+        let copy = |name: &str, here: bool, alive: bool, controller: Option<&str>| {
+            let mut teams = json!({"why": "not_set_up", "verdict": {"kind": "off"}});
+            if let Some(c) = controller {
+                teams["controller"] = json!(c);
+            }
+            json!({"machine": format!("m-{name}"), "name": name, "here": here, "alive": alive,
+                "seen_s_ago": 5, "teams": teams})
+        };
+        let line = |copies: Value| teams_bot_line(&copies).unwrap();
+
+        let v1 = line(json!([
+            copy("mini", true, true, Some("v1")),
+            copy("studio", false, true, Some("none")),
+        ]));
+        assert!(!v1.ok);
+        assert_eq!(v1.actor.as_deref(), Some("human-choice"));
+        assert_eq!(
+            v1.says,
+            "no copy is set up to take Teams; launchd on mini (here) has v1's Teams tunnel job \
+             (`bot.ouro.teams-tunnel`) loaded. That shows v1 can point the bot from there, not \
+             that the bot points there now or that Teams works (the `teams` line checks \
+             sense-teams)"
+        );
+        let fix = v1.fix.unwrap();
+        let at = |what: &str| fix.find(what).unwrap_or_else(|| panic!("{what}: {fix}"));
+        assert!(
+            fix.starts_with("leave v1's job (`bot.ouro.teams-tunnel`) as it is while you prepare"),
+            "{fix}"
+        );
+        let steps = [
+            "1) give the machine (mini (here)) a stable public address",
+            "2) its operator writes `~/.ouro-cli/teams-endpoint/<agent>.json`",
+            "this line then says whether the address reaches sense-teams",
+            "the copy can't report ready while v1's job (`bot.ouro.teams-tunnel`) is loaded",
+            "3) cut over in one sitting: point the bot at the stable address",
+            "check a message arrives through it",
+            "then retire v1's job",
+            "after which the copy reports ready",
+        ];
+        for pair in steps.windows(2) {
+            assert!(at(pair[0]) < at(pair[1]), "{pair:?}: {fix}");
+        }
+        // It promises no unbroken service.
+        for gap in [
+            "Messages sent while the bot is switched can be missed",
+            "stopping the job first takes Teams down while the bot still points at its tunnel",
+            "it may point the bot back at its own tunnel when it restarts",
+        ] {
+            assert!(fix.contains(gap), "{gap}: {fix}");
+        }
+        for never in ["az bot", "launchctl bootout", "unload"] {
+            assert!(!fix.contains(never), "{never}: {fix}");
+        }
+        // A lone copy speaks only for a loaded tunnel job; otherwise its `teams` line is enough.
+        let lone = |c: Value| teams_bot_line(&json!([c]));
+        assert_eq!(
+            lone(copy("mini", true, true, Some("v1"))).unwrap().fix,
+            Some(fix)
+        );
+        for quiet in [
+            copy("mini", true, true, None),
+            copy("mini", true, true, Some("none")),
+            copy("mini", true, true, Some("unknown")),
+            copy("mini", false, false, Some("v1")),
+        ] {
+            assert_eq!(lone(quiet.clone()), None, "{quiet}");
+        }
+        let studio = copy("studio", false, true, Some("none"));
+
+        // A dead copy's word is old news; with nothing else known, the line is as it was.
+        let dead = line(json!([
+            copy("mini", false, false, Some("v1")),
+            studio.clone()
+        ]));
+        assert_eq!(
+            dead.says,
+            "no copy is set up to take Teams, so nobody can tell whether the bot's address works"
+        );
+        for absent in [None, Some("none")] {
+            let plain = line(json!([copy("mini", true, true, absent), studio.clone()]));
+            assert_eq!(plain.says, dead.says, "{absent:?}");
+        }
+
+        // launchd can't be asked: no claim either way.
+        let unknown = line(json!([copy("mini", true, true, Some("unknown")), studio]));
+        assert_eq!(
+            unknown.says,
+            "no copy is set up to take Teams, and launchd on mini (here) can't be asked whether \
+             v1's Teams tunnel job runs there, so this can't tell what points the bot"
+        );
+        assert!(unknown.fix.unwrap().starts_with(
+            "check `launchctl list` on mini (here) for `bot.ouro.teams-tunnel` before changing anything"
+        ));
+        let both = line(json!([
+            copy("mini", true, true, Some("v1")),
+            copy("studio", false, true, Some("unknown")),
+        ]));
+        assert!(
+            both.says
+                .ends_with("; launchd on studio can't be asked about such jobs"),
+            "{}",
+            both.says
+        );
+
+        let other = line(json!([copy("mini", true, true, Some("other"))]));
+        assert!(other.says.contains(
+            "has a job with `teams-tunnel` in its label loaded, which may point the bot"
+        ));
+        assert!(
+            other
+                .fix
+                .unwrap()
+                .starts_with("find out what that job does before changing anything")
+        );
+    }
+
+    #[test]
+    fn the_teams_bot_line_tells_a_copy_set_up_while_v1s_tunnel_job_is_loaded_where_its_move_stands()
+    {
+        let copy = |name: &str, here: bool, teams: Value| {
+            json!({"machine": format!("m-{name}"), "name": name, "here": here, "alive": true,
+                "seen_s_ago": 5, "teams": teams})
+        };
+        let mini = |proved: bool, verdict: &str| {
+            let mut w = json!({"bot": "b1", "offers": "a-mini", "points_at": "a-tunnel",
+                "why": "other_controller", "controller": "v1", "proved": proved,
+                "verdict": {"kind": verdict}});
+            if !proved {
+                w["unproved"] = json!("address_unproved");
+            }
+            if verdict == "here" {
+                w["points_at"] = json!("a-mini");
+            }
+            w
+        };
+        let line = |w: Value| teams_bot_line(&json!([copy("mini", true, w)])).unwrap();
+
+        // The address isn't proved: fix it first, and touch nothing else.
+        let first = line(mini(false, "unclaimed"));
+        assert_eq!(first.actor.as_deref(), Some("human-choice"));
+        assert_eq!(
+            first.says,
+            "mini (here) is set up for Teams while launchd there still has v1's Teams tunnel job \
+             (`bot.ouro.teams-tunnel`) loaded, and its stable address isn't proved yet: it \
+             doesn't reach its sense-teams"
+        );
+        assert!(first.fix.unwrap().starts_with("make mini (here)'s stable address reach its sense-teams first; leave v1's Teams tunnel job"));
+        // Already on the unproved address, the bot isn't to be left there as if it were fine.
+        let on_it = line(mini(false, "here"));
+        assert!(
+            on_it.says.ends_with("; the bot points at that address"),
+            "{}",
+            on_it.says
+        );
+        assert!(!on_it.fix.unwrap().contains("the bot where it points"));
+
+        // Proved, with the bot on no copy: the cutover, and its gap.
+        let ready = line(mini(true, "unclaimed"));
+        assert!(ready.says.ends_with(
+            "so mini (here) can't report ready until it is retired; the bot points at an address no copy offers"
+        ));
+        let fix = ready.fix.unwrap();
+        assert!(fix.starts_with("cut over in one sitting: point the bot at mini (here)'s stable address, check a message arrives through it, then retire v1's Teams tunnel job"), "{fix}");
+        assert!(
+            fix.contains("Messages sent while the bot is switched can be missed"),
+            "{fix}"
+        );
+        // Never the old advice that ignores the job.
+        assert!(
+            !fix.contains("decide whether the copies should watch Teams"),
+            "{fix}"
+        );
+
+        // The bot points at the stable address, and the job is still loaded.
+        let half = line(mini(true, "here"));
+        assert!(half.says.starts_with("the bot points at mini (here)'s stable address, which reaches its sense-teams, but launchd there still has"));
+        assert!(
+            half.fix
+                .unwrap()
+                .starts_with("check a message arrives through the stable address, then retire")
+        );
+
+        // A copy elsewhere moving off its job is named while the bot is on no copy.
+        let elsewhere = json!([
+            copy(
+                "studio",
+                true,
+                json!({"bot": "b1", "offers": "a-studio", "points_at": "a-tunnel",
+                "proved": true, "controller": "none", "verdict": {"kind": "unclaimed"}})
+            ),
+            copy("mini", false, mini(true, "unclaimed")),
+        ]);
+        let named = teams_bot_line(&elsewhere).unwrap();
+        assert!(
+            named
+                .says
+                .starts_with("mini's stable address reaches its sense-teams"),
+            "{}",
+            named.says
+        );
+
+        // Once the job is retired, the copy is judged as any other: one copy behind one stable
+        // address.
+        let mut done = mini(true, "here");
+        done["why"] = json!(null);
+        done["controller"] = json!("none");
+        let after = line(done);
+        assert!(after.ok);
+        assert_eq!(
+            after.says,
+            "mini (here) holds it and its address reaches its sense-teams; no other copy is set up \
+             for this bot, so none can take Teams over if it goes down"
+        );
+    }
+
+    #[test]
+    fn the_teams_bot_line_pairs_a_tunnel_copy_only_with_its_own_bot_and_never_hides_what_the_view_read()
+     {
+        let copy = |name: &str, here: bool, teams: Value| {
+            json!({"machine": format!("m-{name}"), "name": name, "here": here, "alive": true,
+                "seen_s_ago": 5, "teams": teams})
+        };
+        // mini is moving off v1's tunnel job; its own note says the bot points at it.
+        let mini = |bot: &str| {
+            copy(
+                "mini",
+                false,
+                json!({"bot": bot, "offers": "a-mini", "points_at": "a-mini", "proved": true,
+                    "why": "other_controller", "controller": "v1", "verdict": {"kind": "here"}}),
+            )
+        };
+        // studio, here, read the bot itself.
+        let studio = |verdict: Value, points_at: &str| {
+            copy(
+                "studio",
+                true,
+                json!({"bot": "b1", "offers": "a-studio", "points_at": points_at,
+                    "verdict": verdict}),
+            )
+        };
+        let line = |copies: Value| teams_bot_line(&copies).unwrap();
+        let moving = "mini's stable address reaches its sense-teams";
+
+        // A tunnel copy set up for another bot is never offered as this bot's way out.
+        let red = line(json!([
+            studio(json!({"kind": "unclaimed"}), "a-tunnel"),
+            mini("b2")
+        ]));
+        assert_eq!(
+            red.says,
+            "the bot points at an address no copy of this bot offers"
+        );
+        assert!(!red.fix.unwrap().contains("mini"));
+        let held = json!({"kind": "held", "holder": "mini", "holder_machine": "m-mini",
+            "answers": true, "proves": false});
+        let other = line(json!([studio(held.clone(), "a-mini"), mini("b2")]));
+        assert!(!other.says.contains(moving), "{}", other.says);
+        assert!(!other.ok);
+
+        // What studio read comes first; mini's own word that the bot is on it never hides it.
+        for (kind, says) in [
+            (
+                "unreadable",
+                "studio (here) can't read where the bot points",
+            ),
+            (
+                "invalid",
+                "the bot points at something that isn't a Teams address",
+            ),
+            (
+                "ambiguous",
+                "the bot points at an address more than one copy offers",
+            ),
+        ] {
+            let shown = line(json!([studio(json!({"kind": kind}), "a-mini"), mini("b1")]));
+            assert!(shown.says.starts_with(says), "{kind}: {}", shown.says);
+            assert!(!shown.ok);
+        }
+        let attic = copy(
+            "attic",
+            false,
+            json!({"bot": "b1", "offers": "a-attic", "points_at": "a-attic",
+                "verdict": {"kind": "here"}}),
+        );
+        let elsewhere = json!({"kind": "held", "holder": "attic", "holder_machine": "m-attic",
+            "answers": true, "proves": true});
+        let attics = line(json!([studio(elsewhere, "a-attic"), mini("b1"), attic]));
+        assert!(
+            attics
+                .says
+                .starts_with("attic holds it and its address reaches its sense-teams, but launchd on mini has v1's"),
+            "{}",
+            attics.says
+        );
+        assert!(!attics.ok);
+
+        // studio read the bot on mini's address, so mini's move is where it stands.
+        let on_mini = line(json!([studio(held.clone(), "a-mini"), mini("b1")]));
+        assert!(
+            on_mini.says.starts_with(
+                "the bot points at mini's stable address, which reaches its sense-teams"
+            ),
+            "{}",
+            on_mini.says
+        );
+        // A setup that changed since studio's read, either way round, is a disagreement.
+        let mut moved = mini("b1");
+        moved["teams"]["offers"] = json!("a-new");
+        let changed = line(json!([studio(held, "a-mini"), moved]));
+        assert!(
+            changed.says.starts_with("the copies don't agree"),
+            "{}",
+            changed.says
+        );
+        let stale = line(json!([
+            studio(json!({"kind": "unclaimed"}), "a-mini"),
+            mini("b1")
+        ]));
+        assert!(
+            stale.says.starts_with("the copies don't agree"),
+            "{}",
+            stale.says
+        );
+    }
+
+    #[test]
+    fn what_a_lone_copy_cant_read_is_what_the_teams_bot_line_says() {
+        let lone = |teams: Value| {
+            json!([{"machine": "m-mini", "name": "mini", "here": true, "alive": true,
+                "seen_s_ago": 5, "teams": teams}])
+        };
+        // It is set up and its address works, but where the bot points can't be read: no advice to
+        // move the bot or retire a job rests on that, whatever launchd has loaded.
+        for controller in ["none", "v1", "other", "unknown"] {
+            let mut teams = json!({"bot": "b1", "offers": "a-mini", "proved": true,
+                "unread": true, "controller": controller, "verdict": {"kind": "unreadable"}});
+            match controller {
+                "none" => {}
+                "unknown" => teams["why"] = json!("controller_unknown"),
+                _ => teams["why"] = json!("other_controller"),
+            }
+            let line = teams_bot_line(&lone(teams)).unwrap();
+            assert!(!line.ok);
+            assert_eq!(line.says, "mini (here) can't read where the bot points");
+            let fix = line.fix.unwrap();
+            assert!(fix.starts_with("check that `az bot show` works"), "{fix}");
+            assert!(
+                !fix.contains("retire") && !fix.contains("point the bot"),
+                "{fix}"
+            );
+        }
+
+        // Its setup file is there but refused: it isn't told to write one, and nothing is hidden.
+        for controller in ["none", "v1"] {
+            let line = teams_bot_line(&lone(json!({"why": "setup_refused",
+                "controller": controller, "verdict": {"kind": "off"}})))
+            .unwrap();
+            assert!(!line.ok);
+            assert!(
+                line.says.starts_with(
+                    "no copy is set up to take Teams: the setup file on mini (here) is there but refused"
+                ),
+                "{}",
+                line.says
+            );
+            let fix = line.fix.unwrap();
+            assert!(fix.contains("writable by nobody else"), "{fix}");
+            assert!(!fix.contains("retire"), "{fix}");
+            assert_eq!(
+                fix.contains("leave any such job"),
+                controller == "v1",
+                "{fix}"
+            );
+        }
+
+        // The one copy known wrote a note this machine can't read: the copies line says so, and
+        // nothing is claimed about Teams.
+        let mut d = data();
+        d["copies"] = json!([{"machine": "m-x", "name": "another copy", "here": false,
+            "unreadable": true, "seen_s_ago": 5}]);
+        let all = lines(&d);
+        assert!(all.iter().all(|l| l.area != "teams bot"));
+        assert!(all.iter().any(|l| l.area == "copies" && !l.ok));
+    }
+
+    #[test]
+    fn a_copy_whose_note_or_setup_cant_be_read_keeps_the_teams_bot_line_from_green() {
+        let mini = |points_at: &str, kind: &str| {
+            json!({"machine": "m-mini", "name": "mini", "here": true, "alive": true,
+                "seen_s_ago": 5, "teams": {"bot": "b1", "offers": "a-mini", "proved": true,
+                "controller": "none", "points_at": points_at, "verdict": {"kind": kind}}})
+        };
+        let holder = mini("a-mini", "here");
+        let unread = json!({"machine": "m-x", "name": "another copy", "here": false,
+            "unreadable": true, "seen_s_ago": 5});
+        let line = |copies: Value| teams_bot_line(&copies).unwrap();
+        assert!(line(json!([holder])).ok);
+
+        // The unread copy may offer the same address, with or without a ready standby.
+        let held = json!({"kind": "held", "holder": "mini", "holder_machine": "m-mini"});
+        let mut standby = mini("a-mini", "held");
+        standby["teams"]["verdict"] = held;
+        standby["name"] = json!("studio");
+        standby["machine"] = json!("m-studio");
+        standby["here"] = json!(false);
+        standby["teams"]["offers"] = json!("a-studio");
+        assert!(line(json!([holder, standby])).ok);
+        for copies in [json!([holder, unread]), json!([holder, standby, unread])] {
+            let red = line(copies);
+            assert!(!red.ok);
+            assert!(
+                red.says.contains("another copy's note can't be read"),
+                "{}",
+                red.says
+            );
+            assert!(red.fix.unwrap().contains("ouro vault unlock"));
+        }
+
+        // An address no known copy offers may be the unread copy's: no cutover is advised.
+        let mut moving = mini("a-tunnel", "unclaimed");
+        moving["teams"]["why"] = json!("other_controller");
+        moving["teams"]["controller"] = json!("v1");
+        assert!(line(json!([moving])).fix.unwrap().starts_with("cut over"));
+        let held_back = line(json!([moving, unread]));
+        assert!(
+            held_back.says.ends_with("so it may be that copy's"),
+            "{}",
+            held_back.says
+        );
+        assert!(
+            held_back
+                .fix
+                .unwrap()
+                .starts_with("leave the bot where it points")
+        );
+
+        // Nor is a job retired while the unread copy may offer the address the bot is on.
+        let mut on_it = moving.clone();
+        on_it["teams"]["points_at"] = json!("a-mini");
+        on_it["teams"]["verdict"] = json!({"kind": "here"});
+        assert!(
+            line(json!([on_it]))
+                .fix
+                .unwrap()
+                .starts_with("check a message")
+        );
+        let unsure = line(json!([on_it, unread]));
+        assert!(
+            unsure.says.contains("another copy's note can't be read"),
+            "{}",
+            unsure.says
+        );
+        assert!(unsure.fix.unwrap().starts_with("retire no tunnel job yet"));
+
+        // With v1's job loaded and no setup file, the unread note may hide a copy that is set up.
+        let bare = json!({"machine": "m-mini", "name": "mini", "here": true, "alive": true,
+            "teams": {"why": "not_set_up", "controller": "v1", "verdict": {"kind": "off"}}});
+        assert!(
+            line(json!([bare, unread]))
+                .says
+                .starts_with("no copy whose note can be read")
+        );
+
+        // A second copy with a refused setup was meant to be one: not a lone copy by choice.
+        let refused = json!({"machine": "m-attic", "name": "attic", "here": false, "alive": true,
+            "seen_s_ago": 5, "teams": {"why": "setup_refused", "verdict": {"kind": "off"}}});
+        let red = line(json!([holder, refused]));
+        assert!(!red.ok);
+        assert!(
+            red.says.contains("attic: its Teams setup is refused"),
+            "{}",
+            red.says
+        );
+    }
+
+    #[test]
+    fn a_tunnel_job_loaded_on_any_live_copy_is_never_left_out_of_the_teams_bot_line() {
+        let copy = |name: &str, alive: bool, teams: Value| {
+            json!({"machine": format!("m-{name}"), "name": name, "here": name == "studio",
+                "alive": alive, "seen_s_ago": 5, "teams": teams})
+        };
+        let studio = |points_at: &str, verdict: Value| {
+            json!({"bot": "b1", "offers": "a-studio", "proved": true, "controller": "none",
+                "points_at": points_at, "verdict": verdict})
+        };
+        let bare = |controller: &str| json!({"why": "not_set_up", "controller": controller, "verdict": {"kind": "off"}});
+        let line = |copies: Value| teams_bot_line(&copies).unwrap();
+        let here = studio("a-studio", json!({"kind": "here"}));
+        let unclaimed = studio("a-tunnel", json!({"kind": "unclaimed"}));
+        let v1 = "launchd on mini has v1's Teams tunnel job (`bot.ouro.teams-tunnel`) loaded";
+
+        // studio holds the bot, and mini's job may take it back.
+        let held = line(json!([
+            copy("studio", true, here.clone()),
+            copy("mini", true, bare("v1"))
+        ]));
+        assert!(!held.ok);
+        assert!(held.says.contains(v1), "{}", held.says);
+        assert!(
+            held.fix
+                .unwrap()
+                .contains("then retire v1's Teams tunnel job")
+        );
+        // A job known by its label alone may be the stable address's own tunnel.
+        let other = line(json!([
+            copy("studio", true, here.clone()),
+            copy("mini", true, bare("other"))
+        ]));
+        assert!(!other.ok);
+        assert!(
+            other
+                .fix
+                .unwrap()
+                .starts_with("find out what that job does first")
+        );
+        // A dead copy's job is old news.
+        assert!(
+            line(json!([
+                copy("studio", true, here.clone()),
+                copy("mini", false, bare("v1"))
+            ]))
+            .ok
+        );
+        // A standby still on its job has its setup file already: the job is what is left.
+        let standby = json!({"bot": "b1", "offers": "a-mini", "points_at": "a-studio",
+            "proved": true, "why": "other_controller", "controller": "v1",
+            "verdict": {"kind": "held", "holder": "studio", "holder_machine": "m-studio"}});
+        let left = line(json!([
+            copy("studio", true, here.clone()),
+            copy("mini", true, standby)
+        ]));
+        assert!(!left.ok);
+        assert!(!left.fix.unwrap().contains("its operator writes"));
+
+        // The bot is on no copy: over to the ready one, and only then the job.
+        let over = line(json!([
+            copy("studio", true, unclaimed.clone()),
+            copy("mini", true, bare("v1"))
+        ]));
+        assert!(over.says.contains(v1), "{}", over.says);
+        let fix = over.fix.unwrap();
+        assert!(
+            fix.starts_with("find out which bot that job moves first"),
+            "{fix}"
+        );
+        assert!(fix.contains("cut over in one sitting: point the bot at studio (here)'s address, check a message arrives through it, then retire"), "{fix}");
+        let mut unproved = unclaimed;
+        unproved["why"] = json!("address_unproved");
+        let wait = line(json!([
+            copy("studio", true, unproved),
+            copy("mini", true, bare("v1"))
+        ]));
+        let fix = wait.fix.unwrap();
+        assert!(fix.starts_with("leave v1's Teams tunnel job"), "{fix}");
+        assert!(
+            fix.contains("studio (here): its address doesn't reach its sense-teams"),
+            "{fix}"
+        );
+
+        // The only copy set up is down.
+        let down = line(json!([
+            copy("studio", false, here.clone()),
+            copy("mini", true, bare("v1"))
+        ]));
+        assert!(down.fix.unwrap().contains(v1));
+
+        // Another bot's job is that bot's: it is no reason for red here, and nobody is told to
+        // retire it.
+        let theirs = json!({"bot": "b2", "offers": "a-mini", "points_at": "a-tunnel",
+            "proved": true, "why": "other_controller", "controller": "v1",
+            "verdict": {"kind": "unclaimed"}});
+        let apart = line(json!([
+            copy("studio", true, here.clone()),
+            copy("mini", true, theirs)
+        ]));
+        assert!(apart.ok, "{}", apart.says);
+        assert!(
+            apart.says.ends_with(
+                "mini: set up for another bot, which the tunnel job loaded there is taken to move"
+            ),
+            "{}",
+            apart.says
+        );
+
+        // A job is no reason to hide a note that can't be read, which may offer the same address.
+        let unread = json!({"machine": "m-x", "name": "another copy", "here": false,
+            "unreadable": true, "seen_s_ago": 5});
+        let hidden = line(json!([
+            copy("studio", true, here.clone()),
+            copy("mini", true, bare("v1")),
+            unread
+        ]));
+        assert!(
+            hidden.says.contains("another copy's note can't be read"),
+            "{}",
+            hidden.says
+        );
+        assert!(!hidden.fix.unwrap().contains("retire"));
+
+        // Where launchd can't be asked, a job may be loaded.
+        let unasked = line(json!([
+            copy("studio", true, here.clone()),
+            copy("mini", true, bare("unknown"))
+        ]));
+        assert!(!unasked.ok);
+        assert!(
+            unasked.says.contains("launchd on mini can't be asked"),
+            "{}",
+            unasked.says
+        );
+
+        // A copy that took up the holder's own address since it looked.
+        let twin = studio("a-studio", json!({"kind": "here"}));
+        let two = line(json!([
+            copy("studio", true, here),
+            copy("attic", true, twin)
+        ]));
+        assert_eq!(
+            two.says,
+            "the bot points at an address more than one copy offers"
+        );
     }
 
     #[test]
