@@ -503,6 +503,7 @@ impl Reading {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn reads_df_and_refuses_what_it_cannot_parse() {
@@ -576,47 +577,111 @@ mod tests {
         assert_eq!(arc.counter("inner.noticed.token").unwrap(), 2);
     }
 
-    #[test]
-    fn only_a_send_that_became_unknown_in_the_last_day_shows_and_a_stale_one_is_given_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let arc = ArcStore::open(&dir.path().join("body.db")).unwrap();
-        let blind = |key: &str, at: u64| {
-            let attempt = ouro_arc::SideEffectAttempt {
-                idempotency_key: key,
-                action: "sense.outbound",
-                digest: "d",
-                supports_idempotency: false,
-                can_reconcile: false,
-            };
-            arc.begin_side_effect(&attempt, at).unwrap();
-            arc.recover_side_effects(at).unwrap();
-        };
-        let read = |now| {
-            sense(
-                &arc,
-                dir.path(),
-                &[],
-                "habit:heartbeat",
-                None,
-                None,
-                &Vec::new,
-                now,
-            )
-        };
+    /// A store whose send under each of `keys` became unknown at 1, then read by the agent's body
+    /// more than a day later.
+    fn unconfirmed_for_a_day(root: &Path, keys: &[&str]) -> ArcStore {
+        let arc = ArcStore::open(&root.join("body.db")).unwrap();
+        for key in keys {
+            unconfirmed(&arc, key, 1);
+        }
         let day = 24 * HOUR_MS;
-        blind("stale", 1);
         for now in [day + 2, day + 3] {
-            let body = read(now);
+            let body = body_at(&arc, root, now);
             assert!(!body.contains("unconfirmed sends"), "{body}");
         }
-        assert_eq!(
-            arc.get_side_effect("stale").unwrap().unwrap().status,
-            ouro_arc::SideEffectStatus::Cleared
-        );
-        blind("fresh", day + 4);
-        read(day + 5);
-        let body = read(day + 6);
+        arc
+    }
+
+    fn blind(key: &str) -> ouro_arc::SideEffectAttempt<'_> {
+        ouro_arc::SideEffectAttempt {
+            idempotency_key: key,
+            action: "sense.outbound",
+            digest: "d",
+            supports_idempotency: false,
+            can_reconcile: false,
+        }
+    }
+
+    fn unconfirmed(arc: &ArcStore, key: &str, at: u64) {
+        arc.begin_side_effect_with_payload(&blind(key), &json!({}), None, at)
+            .unwrap();
+        arc.recover_side_effects(at).unwrap();
+    }
+
+    fn body_at(arc: &ArcStore, root: &Path, now: u64) -> String {
+        sense(
+            arc,
+            root,
+            &[],
+            "habit:heartbeat",
+            None,
+            None,
+            &Vec::new,
+            now,
+        )
+    }
+
+    #[test]
+    fn an_unconfirmed_send_shows_for_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = unconfirmed_for_a_day(dir.path(), &["stale"]);
+        let day = 24 * HOUR_MS;
+        unconfirmed(&arc, "fresh", day + 4);
+        body_at(&arc, dir.path(), day + 5);
+        let body = body_at(&arc, dir.path(), day + 6);
         assert!(body.contains("1 unconfirmed sends in 24h"), "{body}");
+    }
+
+    /// #4248: without the warning the agent is only told its turn failed, or nothing at all.
+    #[test]
+    fn a_reply_unconfirmed_for_over_a_day_keeps_its_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = ["out:failed:1", "out:done:1"];
+        let arc = unconfirmed_for_a_day(dir.path(), &replies);
+        for key in ["failed", "done"] {
+            let payload = json!({"params": {"conversation_id": key,
+                "content_blocks": [{"kind": "text", "text": "Hi"}]}});
+            let event = ouro_arc::InboundEvent {
+                transport: "a",
+                idempotency_key: key,
+                payload: &payload,
+            };
+            arc.record_inbound(&event, 1).unwrap();
+            arc.begin_turn(key, 1, 1).unwrap();
+        }
+        arc.fail_turn("failed", "too many failed attempts", 0)
+            .unwrap();
+        arc.complete_turn("done").unwrap();
+
+        let owed = arc.owed_inbound(0).unwrap();
+        let told: Vec<_> = (owed.iter().flat_map(|chat| &chat.messages))
+            .map(|m| (m.inbound_key.as_str(), m.last_error.as_deref()))
+            .collect();
+        let lost = Some(ouro_arc::REPLY_UNCONFIRMED);
+        assert_eq!(told, [("failed", lost), ("done", lost)]);
+    }
+
+    /// #4247: whoever got the first one would get it twice.
+    #[test]
+    fn a_send_unconfirmed_for_over_a_day_is_not_made_again_under_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = unconfirmed_for_a_day(dir.path(), &["plain", "with payload"]);
+        let now = 24 * HOUR_MS + 4;
+        let again = arc.begin_side_effect(&blind("plain"), now).unwrap();
+        assert!(
+            matches!(again, ouro_arc::AttemptOutcome::Existing(_)),
+            "{again:?}"
+        );
+        let again = arc
+            .begin_side_effect_with_payload(&blind("with payload"), &json!({}), None, now)
+            .unwrap();
+        assert!(
+            matches!(
+                again,
+                ouro_arc::SideEffectWithPayloadOutcome::Existing { .. }
+            ),
+            "{again:?}"
+        );
     }
 
     #[test]
