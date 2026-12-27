@@ -353,6 +353,9 @@ fn every_standard_command_emits_valid_single_line_ax_outcome() {
     assert_eq!(paused.exit, EXIT_DONE);
     let v = assert_valid_ax_outcome(&paused);
     assert_eq!(v["data"]["paused"], true);
+    assert_eq!(v["state"], "done");
+    let how = v["postcondition"]["how"].as_str().unwrap();
+    assert!(how.contains("none is running"), "{how}");
 
     let resumed = call(&["senses", "--bundle", b, "--resume", "--json"]);
     assert_eq!(resumed.exit, EXIT_DONE);
@@ -644,6 +647,9 @@ fn binary_up_status_senses_run_turn_and_down_lifecycle_over_loopback_api() {
     assert!(paused.status.success());
     let p_json: Value = serde_json::from_slice(&paused.stdout).unwrap();
     assert_eq!(p_json["data"]["paused"], true);
+    assert_eq!(p_json["state"], "done");
+    assert_eq!(p_json["postcondition"]["holds"], true);
+    assert_eq!(p_json["postcondition"]["how"], "asked the running daemon");
 
     // Each command the CLI ran was counted by the live daemon, including `ax usage` itself.
     let usage = run_bin(&["ax", "usage", "--bundle", b, "--json"]);
