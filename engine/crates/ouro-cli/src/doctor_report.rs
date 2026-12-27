@@ -39,6 +39,19 @@ pub(super) fn report_with(
     ask_models: impl FnOnce(&Daemon) -> Vec<ouro_daemon::providers::LaneProbe>,
     github: crate::doctor_build::Github<'_>,
 ) -> Value {
+    let now = daemon.clock().now_ms();
+    if matches!(
+        crate::copy_inventory::is_test(daemon.bundle().root()),
+        Ok(true)
+    ) {
+        let mut data = json!({"agent": agent, "test_copy": true, "ok": true});
+        if crate::copy_inventory::isolation_unconfirmed(daemon.bundle().root()) {
+            data["isolation_unconfirmed"] = json!(true);
+            data["ok"] = json!(false);
+        }
+        crate::copy_inventory::add(&mut data, daemon, now);
+        return data;
+    }
     let database = database_lock(daemon.bundle().root());
     if let Some((pid, false)) = database {
         let mut data = json!({"ok": false, "database": {"pid": pid, "locked": false}});
@@ -55,6 +68,7 @@ pub(super) fn report_with(
             ),
         );
         crate::doctor_fix::add_findings(&mut data, &[lost]);
+        crate::copy_inventory::add(&mut data, daemon, now);
         return data;
     }
     let status = crate::live_status_for(daemon.bundle().root());
@@ -198,8 +212,10 @@ pub(super) fn report_with(
     if let Some(memory) = crate::memory::read() {
         data["memory"] = memory;
     }
-    let mut copies =
-        ouro_daemon::heart::copies::report(daemon.bundle().root(), daemon.clock().now_ms());
+    crate::copy_inventory::add(&mut data, daemon, now);
+    let (mut copies, silent) =
+        ouro_daemon::heart::copies::doctor_report(daemon.bundle().root(), now);
+    data["silent_copies"] = json!(silent);
     // Its last note outlives a daemon that died.
     let here = copies.as_array_mut().into_iter().flatten();
     for c in here.filter(|c| c["here"] == true && status.is_none()) {
@@ -1416,7 +1432,7 @@ fn copies_line(copies: &Value) -> Line {
             "agent-runnable",
         ),
         (of::COPIES_TOO_FEW, Some(_)) => (
-            "`sync` is off in agent.json, so this agent runs as one copy, on this machine. If it goes down, the agent goes dark".to_string(),
+            "`sync` is off in agent.json, so this copy shares no notes. Other machines can't tell what it does or cover it".to_string(),
             format!("turn on `sync` with a git remote and {add}"),
             "human-choice",
         ),
@@ -2440,9 +2456,26 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .collect();
     let mut out = Vec::new();
 
-    // Nothing else was checked.
+    if data["test_copy"] == true {
+        out.push(if data["isolation_unconfirmed"] == true {
+            Line {
+                area: "test copy".into(),
+                says: "marked test, but the daemon hasn't confirmed isolation. It may deliver messages".into(),
+                fix: Some("check `ouro-v2 status` and stop the intended copy with `ouro-v2 down`".into()),
+                actor: Some("agent-runnable".into()),
+                problem: Some("test_copy_unconfirmed".into()),
+                ..Line::default()
+            }
+        } else {
+            Line::green("test copy", "no senses, turns, scheduled work or sync; no delivery")
+        });
+        out.extend(crate::copy_inventory::lines(data));
+        return out;
+    }
     if let Some(lost) = diagnostics.iter().find(|d| d["code"] == DATABASE_LOCK_LOST) {
-        return vec![Line::red("database", lost)];
+        out.push(Line::red("database", lost));
+        out.extend(crate::copy_inventory::lines(data));
+        return out;
     }
     if data["database"]["locked"] == true {
         out.push(Line::green(
@@ -2618,6 +2651,39 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     if data["copies"].is_array() || data["copies"].is_object() {
         out.push(copies_line(&data["copies"]));
         out.extend(teams_bot_line(&data["copies"]));
+    }
+    out.extend(crate::copy_inventory::lines(data));
+    let remote = data["copies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["here"] != true && c["stopped"] != true && c["alive"] != true);
+    for copy in remote
+        .chain(data["silent_copies"].as_array().into_iter().flatten())
+        .filter(|c| !crate::copy_inventory::told_of(data, c))
+    {
+        let machine = if copy["unreadable"] == true {
+            text(&copy["machine"])
+        } else {
+            text(&copy["name"])
+        };
+        let build = copy["build"].as_str().unwrap_or("build unknown");
+        let seen = copy["last_seen_ms"]
+            .as_u64()
+            .map(ouro_arc::format_iso8601_utc)
+            .map(|at| format!(", last heard from {at}"))
+            .unwrap_or_default();
+        let gone = crate::copy_inventory::note_id(copy)
+            .map(|id| {
+                format!(". If that machine is gone for good: `ouro-v2 down --confirm-gone {id}`")
+            })
+            .unwrap_or_default();
+        out.push(Line {
+            unread: true,
+            ..Line::green("quiet copy", format!(
+                "{machine} ({build}){seen}: not confirmed stopped. Run `ouro-v2 doctor` there, then `ouro-v2 down --bundle <path>` there for the intended copy{gone}"
+            ))
+        });
     }
     out.extend(waiting_line(&data["waiting"]));
 
@@ -4418,6 +4484,27 @@ for line in sys.stdin:
              attic: stopped 2 h ago; shed: last heard from 3 days ago; 2 live copies, on 2 machines"
         );
         assert!(lines(&d).iter().any(|l| l.area == "copies"));
+        d["silent_copies"] = json!([{"name": "spare", "last_seen_ms": 1_700_000_000_000_u64}]);
+        let quiet: Vec<_> = lines(&d)
+            .into_iter()
+            .filter(|l| l.area == "quiet copy")
+            .collect();
+        assert_eq!(
+            quiet.len(),
+            2,
+            "neither the stopped nor the live copy needs a stop instruction"
+        );
+        assert!(quiet[0].says.starts_with("shed (build unknown)"));
+        assert!(
+            quiet[1]
+                .says
+                .starts_with("spare (build unknown), last heard from 2023")
+        );
+        assert!(
+            quiet
+                .iter()
+                .all(|l| l.unread && l.says.contains("down --bundle <path>` there"))
+        );
         d["copies"][0]["given_up"] =
             json!([{"what": "habit:pulse", "due": "2026-12-20T10:00:00Z"}]);
         let line = copies_line(&d["copies"]);
@@ -4497,7 +4584,7 @@ for line in sys.stdin:
         assert_eq!(line.problem.as_deref(), Some("copies_too_few"));
         assert!(
             line.says
-                .starts_with("`sync` is off in agent.json, so this agent runs as one copy")
+                .starts_with("`sync` is off in agent.json, so this copy shares no notes")
         );
         assert_eq!(line.actor.as_deref(), Some("human-choice"));
         assert!(

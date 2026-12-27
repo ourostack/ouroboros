@@ -11,20 +11,40 @@ use std::time::{Duration, Instant};
 /// What `command` says about an agent whose daemon takes connections and says nothing, as one on
 /// an overloaded machine does, and how long it took to say it.
 fn ask(command: &[&str]) -> (i32, Value, Duration) {
-    ask_after(0, command)
+    ask_after(0, Duration::ZERO, OK, command)
 }
 
-/// The same, of a daemon that answers its first `answers` requests and then goes silent.
-fn ask_after(answers: usize, command: &[&str]) -> (i32, Value, Duration) {
-    ask_with(answers, command, |_| (), |_, ()| ())
+const OK: &str = r#"{"ok":true}"#;
+
+/// The same, of a daemon that takes `each` to answer its first `answers` requests with `says` and
+/// then goes silent.
+fn ask_after(
+    answers: usize,
+    each: Duration,
+    says: &'static str,
+    command: &[&str],
+) -> (i32, Value, Duration) {
+    ask_of(answers, each, says, command, |_| (), |_, ()| ())
 }
 
 /// `answers` for a daemon that answers about its health and cuts off everything else.
 const ONLY_HEALTH: usize = usize::MAX;
 
-/// The same, with `before` done to the bundle ahead of the command and `after` once it's over.
+/// The same, of a daemon that answers at once, with `before` done to the bundle ahead of the
+/// command and `after` once it's over.
 fn ask_with<T>(
     answers: usize,
+    command: &[&str],
+    before: impl FnOnce(&Path) -> T,
+    after: impl FnOnce(&Path, T),
+) -> (i32, Value, Duration) {
+    ask_of(answers, Duration::ZERO, OK, command, before, after)
+}
+
+fn ask_of<T>(
+    answers: usize,
+    each: Duration,
+    says: &'static str,
     command: &[&str],
     before: impl FnOnce(&Path) -> T,
     after: impl FnOnce(&Path, T),
@@ -63,9 +83,13 @@ fn ask_with<T>(
                 {
                     continue;
                 }
-                asked
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
-                    .unwrap();
+                std::thread::sleep(each);
+                // Whoever asked may have stopped waiting.
+                let _ = write!(
+                    asked,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{says}",
+                    says.len()
+                );
             }
             // The next is cut off. Any after it wait, unanswered.
             drop(answering.accept());
@@ -118,7 +142,7 @@ fn a_pause_the_daemon_has_not_confirmed_says_so() {
     // Silent all along, silent only once it is asked, and well but for this.
     for answers in [0, 1, ONLY_HEALTH] {
         for (flag, paused) in [("--pause", true), ("--resume", false)] {
-            let (exit, v, _) = ask_after(answers, &["senses", flag]);
+            let (exit, v, _) = ask_after(answers, Duration::ZERO, OK, &["senses", flag]);
             assert_ne!(exit, 0, "{v}");
             assert_eq!(v["state"], "uncertain", "{v}");
             assert_eq!(v["data"]["paused"], paused, "the setting is saved: {v}");
@@ -225,6 +249,22 @@ fn up_starts_no_second_daemon() {
     let (exit, v, _) = ask(&["up", "--synthetic"]);
     assert_ne!(exit, 0, "{v}");
     assert_eq!(v["error"]["code"], "daemon_not_answering", "{v}");
+}
+
+#[test]
+fn up_finds_a_daemon_that_is_always_slow() {
+    let (exit, v, _) = ask_after(4, Duration::from_secs(3), OK, &["up", "--synthetic"]);
+    assert_eq!(exit, 0, "{v}");
+    assert_eq!(v["data"]["already_running"], true, "{v}");
+}
+
+#[test]
+fn up_gives_up_on_a_slow_daemon_that_never_finishes_stopping() {
+    let says = r#"{"ok":true,"stopping":true}"#;
+    let (exit, v, _) = ask_after(3, Duration::from_secs(3), says, &["up", "--synthetic"]);
+    assert_ne!(exit, 0, "{v}");
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(problem.contains("told to stop and still runs"), "{v}");
 }
 
 #[test]
