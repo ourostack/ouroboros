@@ -331,6 +331,9 @@ struct Turn {
     absorbed: Vec<Job>,
     /// Prefix covered by a confirmed write, even if a barge-in later closes the mailbox.
     written_through: usize,
+    /// Prefix it had read when it last said something on the way to its answer
+    /// ([`Host::turn_spoke`]).
+    spoken_through: usize,
     notes: ouro_core::SteerNotes,
     /// The message it opened with, without the rest of its quick burst (see [`Host::gather`]).
     opening: Job,
@@ -396,6 +399,7 @@ impl Turn {
             mailbox: None,
             absorbed: Vec::new(),
             written_through: 0,
+            spoken_through: 0,
             notes: Default::default(),
             opening: job.clone(),
             tell: None,
@@ -1385,10 +1389,23 @@ impl Host {
     /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
     /// with `send_message`: it has had its say on what it had been handed by then.
     pub fn turn_wrote(&self, ck: &str) {
-        let mut convs = lock(&self.inner.convs);
-        let Some(conv) = convs.get_mut(ck) else {
-            return;
-        };
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            self.had_its_say(conv);
+            conv.turn.written_through = conv.turn.absorbed.len();
+        }
+    }
+
+    /// Notes that words the turn in `ck` wrote before a tool call went out as a message. That is
+    /// its say on what it had been handed by then too, but no answer to what the person asked.
+    fn turn_spoke(&self, ck: &str) {
+        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+            self.had_its_say(conv);
+            conv.turn.spoken_through = conv.turn.absorbed.len();
+        }
+    }
+
+    /// Takes what the open turn has read out of its mailbox, and joins to it what it was handed.
+    fn had_its_say(&self, conv: &mut Conv) {
         let Some(mailbox) = conv.turn.mailbox.as_mut() else {
             return;
         };
@@ -1400,7 +1417,6 @@ impl Host {
             }
             conv.turn.absorbed.push(job);
         }
-        conv.turn.written_through = conv.turn.absorbed.len();
     }
 
     /// A resumed session can be answering a card from another thread. Its mailbox,
@@ -1560,6 +1576,18 @@ impl Host {
         if unsure && handed.in_doubt() {
             let why = "a second message with these words in it may not have arrived";
             self.alert("handed_message_unconfirmed", &job.key, why);
+            // Nobody is woken again, or each round could send another copy. The chat's next turn
+            // hears of it instead, when someone there writes.
+            let note = format!(
+                "[Ouro: another of your sessions had this for them, and it went out twice in \
+                 messages that may not have arrived: \"{}\". Don't send it again now. If what \
+                 they write shows that they don't have it, tell them then.]",
+                clip(handed.text, RECOVERY_SEND_CHARS)
+            );
+            lock(&self.inner.undelivered)
+                .entry(conv_key(&job.params.transport, conversation_id))
+                .or_default()
+                .push((job.key.clone(), note));
             return true;
         }
         let got: Vec<_> = landed.into_iter().rev().map(|(_, text)| text).collect();
@@ -3036,7 +3064,9 @@ impl Host {
             let id = said.id.unwrap_or_else(|| stream_id(ctx));
             // Not the turn's answer, so not one of the keys that say it was answered.
             self.deliver_notice(ctx, OutboundKind::StreamFinal, Some(id), &said.buffer);
-            self.typing(ctx.link, &ctx.job.params, TypingState::Start);
+            let p = &ctx.job.params;
+            self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
+            self.typing(ctx.link, p, TypingState::Start);
         }
     }
 
@@ -4473,8 +4503,9 @@ impl Host {
             // answers what a turn took in if nobody approves, so each runs next, as a message
             // sent while the card waits does. The burst it opened with is part of what it asks
             // about.
+            let said = written.max(conv.turn.spoken_through);
             let absorbed = conv.turn.absorbed.iter().enumerate();
-            let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < written));
+            let wrote = absorbed.filter(|(at, job)| job.is_handed() && (answers || *at < said));
             let mut joined: Vec<_> = wrote.map(|(_, job)| job.key.clone()).collect();
             let burst = Some(conv.turn.key.clone());
             conv.give_back(|at, job| match unconfirmed {
@@ -6311,7 +6342,10 @@ impl Host {
                 .saturating_sub(self.inner.config.turn_replay_window_ms);
             for t in turns.replay {
                 // It waits for the others' word ([`Self::judge`]), when there is any to be had.
-                if self.inner.copies.get().is_none()
+                // What a session handed over here has no other sender, so it is settled here.
+                let handed = relay::is_relay(&t.payload["params"]["transport_meta"]);
+                if !handed
+                    && self.inner.copies.get().is_none()
                     && store.elsewhere()(t.machine_id.as_deref())
                     && !ouro_arc::HEARD_BY_EVERY_COPY.contains(&sense_id)
                 {

@@ -11,7 +11,7 @@ use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Copies, Host, HostParts, REPEAT_WINDOW_MS, Say};
 use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
-use ouro_sense_sdk::{RpcError, code};
+use ouro_sense_sdk::{Capabilities, RpcError, code};
 use serde_json::json;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -729,6 +729,113 @@ fn a_line_said_again_wakes_the_agent_unless_it_was_in_doubt_already() {
         let woken: Vec<_> = woken.iter().map(|(_, _, unsure)| *unsure).collect();
         assert_eq!(woken, Vec::from_iter(woken_as), "{from}");
     }
+}
+
+/// Lost a second time, the line wakes nobody, or each round could send another copy. The agent
+/// still hears of it, in the chat's next turn.
+#[test]
+fn a_line_lost_twice_is_told_to_the_chats_next_turn() {
+    let chat = Chat::running(true, Box::new(|_, _| TurnReply::Text(LINK.into())));
+    let lost = RpcError::new(code::UNCONFIRMED, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    let from = format!("scheduled:{IN_DOUBT}1");
+    let item = Handed {
+        from: &from,
+        ..handed(LINK, "h17")
+    };
+    let relayed = chat.rig.host.relay("chat", "c1", &item, Trust::Family);
+    assert_eq!(relayed, Ok(Relayed::Handed));
+    chat.hold.release();
+    assert!(chat.rig.host.wait_idle(T));
+    *chat.rec.refusal.lock().unwrap() = None;
+    chat.client.send_inbound(&dm("k3", "thanks")).unwrap();
+    assert!(chat.rig.host.wait_idle(T));
+    let asked = chat.asked.lock().unwrap().clone();
+    let told: Vec<_> = asked
+        .iter()
+        .filter(|text| text.contains("Don't send it again now") && text.contains(LINK))
+        .collect();
+    assert_eq!(told.len(), 1, "{asked:?}");
+    assert!(chat.runner.left_out.lock().unwrap().is_empty());
+    chat.client.shutdown();
+}
+
+/// Where a reply is edited in as it is written, words before a tool call go out as a message of
+/// their own. They may have been the line in other words, so the agent judges and no copy follows.
+#[test]
+fn a_hand_off_said_before_a_tool_call_does_not_go_out_as_well() {
+    let line = "Your train is at 9";
+    for (said, fails) in [
+        ("Heads up, you're on the 9:00.", false),
+        ("Heads up, you're on the 9:00.", true),
+        ("Heads up, your train is at 9", false),
+    ] {
+        let hold = Arc::new(Hold::default());
+        let h = hold.clone();
+        let runner = FnRunner::new(move |req: &TurnRequest, on_delta| {
+            if req.text != "is it done?" {
+                return TurnReply::Silent;
+            }
+            h.arrive_and_wait();
+            assert_eq!(req.cancel.take_steering().len(), 1);
+            on_delta(said);
+            on_delta(ouro_core::turn::STEP_END);
+            match fails {
+                true => TurnReply::Failed {
+                    retryable: false,
+                    outage: false,
+                    detail: "broke".into(),
+                },
+                false => TurnReply::Silent,
+            }
+        });
+        let rig = rig_with(runner.clone(), |_| {});
+        let caps = Capabilities {
+            streaming_edits: true,
+            typing: true,
+            ..text_caps()
+        };
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", caps);
+        assert!(client.wait_connected(T));
+        client.send_inbound(&dm("k2", "is it done?")).unwrap();
+        hold.wait_arrived();
+        assert_eq!(relay(&rig, line, "h18"), Relayed::Handed);
+        hold.release();
+        assert!(rig.host.wait_idle(T));
+        let texts = rec.texts();
+        assert!(texts.iter().any(|t| t == said), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == line), "sent twice: {texts:?}");
+        let woken = runner.left_out.lock().unwrap().clone();
+        assert_eq!(woken.len(), 1, "{said}, fails: {fails}: {woken:?}");
+        assert_eq!(woken[0].0, line);
+        client.shutdown();
+    }
+}
+
+/// Another machine took the line in and never sent it. Unlike a person's message, nobody there
+/// is answering it.
+#[test]
+fn a_hand_off_that_moves_to_another_machine_still_goes_out() {
+    let (runner, _) = listening();
+    let rig = rig_with(runner, |_| {});
+    rig.store.set_machine("old-mac").unwrap();
+    let item = handed(LINK, "h19");
+    let mut params = dm(&item.journal_key(), &item.framed());
+    params.transport_meta = json!({"relay": item.meta(Trust::Family)});
+    let journaled = format!("chat:chat-dm:{}", item.journal_key());
+    let event = InboundEvent {
+        transport: "chat-dm",
+        idempotency_key: &journaled,
+        payload: &json!({"sense_id": "chat", "key": journaled, "params": params, "bound_approval": null}),
+    };
+    rig.store.record_inbound(&event, 1).unwrap();
+    rig.store.set_machine("new-mac").unwrap();
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    wait_for("the hand-off", || !rec.texts().is_empty());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), [LINK]);
+    client.shutdown();
 }
 
 fn from_in_doubt(read: &str) -> bool {
