@@ -112,15 +112,20 @@ fn only_the_first_eligible_turn_gets_the_change_even_across_restarts() {
 }
 
 #[test]
-fn no_change_on_a_fresh_install_or_the_same_version_and_another_release_says_both() {
-    for previous in [None, Some(ENGINE_VERSION), Some("v2-99.0.0")] {
+fn a_fresh_install_hears_nothing_and_any_earlier_build_is_named_once() {
+    // Every source build from before the notice left the same version.
+    for (previous, named) in [
+        (None, None),
+        (Some(ENGINE_VERSION), Some("an earlier source build")),
+        (Some("v2-99.0.0"), Some("v2-99.0.0")),
+    ] {
         let dir = bundle(previous);
         let daemon = Daemon::open(dir.path().join("reader.ouro")).unwrap();
         let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
         daemon.run_turn(&turn("one"), &model).unwrap();
         daemon.run_turn(&turn("two"), &model).unwrap();
-        let expected = (previous == Some("v2-99.0.0"))
-            .then(|| format!("Ouroboros changed from v2-99.0.0 to {}.", identity()));
+        let expected =
+            named.map(|named| format!("Ouroboros changed from {named} to {}.", identity()));
         let requests = model.requests();
         assert_eq!(notice(&requests[0]), expected.as_deref());
         assert_eq!(notice(&requests[1]), None);
@@ -357,6 +362,26 @@ fn an_unreported_intermediate_build_does_not_replace_the_baseline() {
         let expected = format!("Ouroboros changed from {initial} to {}.", identity());
         assert_eq!(notice(&model.requests()[0]), Some(expected.as_str()));
     }
+}
+
+#[test]
+fn an_unreadable_version_file_costs_no_later_notice() {
+    let dir = bundle(None);
+    let root = dir.path().join("reader.ouro");
+    fs::write(root.join("bundle-meta.json"), "<<<<<<< ours").unwrap();
+    let arc = ouro_arc::ArcStore::open_bundle(&root).unwrap();
+    assert!(
+        arc.observe_runtime_version(&root, "v2-alpha.8", "v2-alpha.8")
+            .is_err()
+    );
+    drop(arc);
+    let model = ScriptedModel::new(Box::new(|_, _| Ok(answer())));
+    Daemon::open(&root)
+        .unwrap()
+        .run_turn(&turn("next"), &model)
+        .unwrap();
+    let expected = format!("Ouroboros changed from v2-alpha.8 to {}.", identity());
+    assert_eq!(notice(&model.requests()[0]), Some(expected.as_str()));
 }
 
 #[test]

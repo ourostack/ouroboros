@@ -724,14 +724,16 @@ impl ArcStore {
         version: &str,
         build: &str,
     ) -> Result<()> {
-        let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle))?;
+        let meta = crate::bundle::read_meta(&crate::bundle::meta_path(bundle));
+        // A file that can't be read costs this change, not the next one too.
         let previous = meta
-            .get("runtimeVersion")
+            .as_ref()
+            .ok()
+            .and_then(|meta| meta.get("runtimeVersion"))
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|s| {
                 !s.is_empty()
-                    && *s != version
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
             });
@@ -740,6 +742,7 @@ impl ArcStore {
              ON CONFLICT(key) DO NOTHING",
             params![RUNTIME_VERSION, previous.unwrap_or(build)],
         )?;
+        meta?;
         crate::update_bundle_runtime_version(bundle, version)?;
         Ok(())
     }
