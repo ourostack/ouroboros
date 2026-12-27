@@ -322,7 +322,9 @@ fn a_tapback_is_not_an_answer_or_an_unconfirmed_text() {
     let w = World::new();
     let tap =
         json!({"sense":"imessage", "conversation_id":CHAT, "react":"heart", "react_to":"time"});
-    let result = rest_after(&w, "time", "When is dinner?", vec![tap]);
+    let refused =
+        json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven.","react":"heart"});
+    let result = rest_after(&w, "time", "When is dinner?", vec![tap, refused]);
     assert!(
         result.contains("still owed") && result.contains("When is dinner?"),
         "{result}"

@@ -14,10 +14,11 @@
 
 use super::*;
 use crate::hands::tools::{
-    TAPBACK_UNCONFIRMED, Tapback, destination, phone_key, said_receipt, sent_key, tapback,
+    ALREADY_HANDED, TAPBACK_UNCONFIRMED, Tapback, destination, handed_over, phone_key,
+    said_receipt, sent_key, tapback,
 };
 use crate::heart::monitors::ANOTHER_MACHINE;
-use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
+use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
 use ouro_core::{CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -229,20 +230,10 @@ fn abroad(session: &str) -> String {
     format!("{session} on another machine")
 }
 
-/// Reaction-bearing sends are always keyed by the tool. Check the entire request before
-/// reading a cached answer or asking another machine to make the call.
-fn check_tapback_key(session: &str, key: &str, input: &Value) -> Result<(), String> {
-    let marked = (key.starts_with("tool:send_message:") || key.starts_with("tool:react:"))
-        && key.ends_with(Tapback::KEY_SUFFIX);
-    if tapback(input)?.is_none() && !marked {
-        return Ok(());
-    }
-    let action = key.rsplit(':').nth(1);
-    let expected = action.and_then(|id| sent_key(session, id, input));
-    if expected.as_deref() != Some(key) {
-        return Err("This key does not match this message and reaction. Check the original request before sending again.".into());
-    }
-    Ok(())
+fn is_tapback_send(key: &str, input: &Value) -> bool {
+    !matches!(tapback(input), Ok(None))
+        || (key.starts_with("tool:send_message:") || key.starts_with("tool:react:"))
+            && key.ends_with(Tapback::KEY_SUFFIX)
 }
 
 /// Why there is no receipt.
@@ -549,26 +540,22 @@ impl Copies {
         files: &[OutboundMedia],
         cancel: &CancelToken,
     ) -> Result<String, NoReceipt> {
-        if tool == For::SendMessage {
-            check_tapback_key(session, key, input).map_err(|why| NoReceipt {
-                why,
-                never_sent: false,
-            })?;
-        }
         let going_up = FILES_LIMIT * u32::from(!files.is_empty());
         let _within = cancel.within(going_up + Duration::from_millis(WAIT) + GIT_LIMIT);
-        let sent = self.store.get_side_effect(key).ok().flatten();
-        if tool == For::SendMessage
-            && input.get("react").is_some()
-            && let Some(result) =
-                self.previous_tapback(input, &Self::call_id(session, key), sent.as_ref())
+        if tool == For::SendMessage && is_tapback_send(key, input) {
+            if let Some(result) = self.previous_tapback(session, key, input) {
+                return result.map_err(|why| NoReceipt {
+                    why,
+                    never_sent: false,
+                });
+            }
+        } else if let Some(receipt) = self
+            .store
+            .get_side_effect(key)
+            .ok()
+            .flatten()
+            .and_then(|s| s.receipt)
         {
-            return result.map_err(|why| NoReceipt {
-                why,
-                never_sent: false,
-            });
-        }
-        if let Some(receipt) = sent.and_then(|s| s.receipt) {
             return Ok(receipt.to_string());
         }
         let sense = input["sense"].as_str().unwrap_or_default().trim();
@@ -1232,32 +1219,82 @@ impl Copies {
     }
 
     /// A tapback may already have gone out here before either copy took over the call.
-    fn previous_tapback(
+    pub(crate) fn previous_tapback(
         &self,
+        session: &str,
+        key: &str,
         input: &Value,
-        dispatch: &str,
-        primary: Option<&SideEffectRecord>,
     ) -> Option<Result<String, String>> {
+        // Reaction-bearing sends always use tool-generated keys. Verify the entire
+        // request before looking up a receipt, including when a retry drops the tap.
+        let expected = key
+            .rsplit(':')
+            .nth(1)
+            .and_then(|id| sent_key(session, id, input));
+        if expected.as_deref() != Some(key) {
+            return Some(Err("This key does not match this message and reaction. Check the original request before sending again.".into()));
+        }
         let tap = tapback(input).ok()??;
         let to = destination(input).ok()?;
-        if let Some(row) = primary
-            && row.action == SENT_ELSEWHERE
-        {
-            return Some(tap.complete(input, row.receipt.as_ref()?.to_string()));
-        }
-        let confirmed = match tap.confirmed(&self.store, dispatch) {
+        let dispatch = Self::call_id(session, key);
+        let confirmed = match tap.confirmed(&self.store, &dispatch) {
             Ok(status) => status,
             Err(e) => return Some(Err(e.to_string())),
         };
         let target = json!({"sense":to.sense,"conversation_id":to.conversation_id});
-        let mut receipt = if ouro_core::waiting::sends_message(input) {
-            said_receipt(&target, primary?.receipt.as_ref()?)
-        } else if confirmed? {
-            target
-        } else {
+        let message = ouro_core::waiting::sends_message(input);
+        let host = self.calls.daemon().and_then(|d| d.sense_host());
+        // A local text keeps its original key. A forwarded text was journaled under
+        // the receiving session and dispatch id, even if that copy now owns the turn.
+        let forwarded = sent_key(&abroad(session), &dispatch, input)?;
+        for candidate in [key, &forwarded] {
+            let (record, payload) = match self.store.get_side_effect_and_payload(candidate) {
+                Ok(pair) => pair,
+                Err(e) => return Some(Err(e.to_string())),
+            };
+            if let Some(row) = record {
+                if row.action == SENT_ELSEWHERE
+                    && let Some(receipt) = row.receipt
+                {
+                    return Some(tap.complete(input, receipt.to_string()));
+                }
+                if message
+                    && row.action == ouro_sense_sdk::method::OUTBOUND
+                    && let Some(sent) = row.receipt
+                {
+                    if !payload.is_some_and(|p| {
+                        p.payload["idempotency_key"] == candidate
+                            && p.payload["conversation_id"] == to.conversation_id
+                            && p.payload["in_reply_to"] == json!(to.in_reply_to)
+                    }) {
+                        return Some(Err("The saved message does not match this chat and reply. Check the original request.".into()));
+                    }
+                    let mut receipt = said_receipt(&target, &sent);
+                    tap.replay(&mut receipt, confirmed == Some(true));
+                    return Some(Ok(receipt.to_string()));
+                }
+                return Some(Err(
+                    "Message delivery unconfirmed. Check the chat before sending again.".into(),
+                ));
+            }
+            if message && let Some(host) = &host {
+                match host.was_handed(to.sense, candidate) {
+                    Ok(true) => {
+                        let mut receipt = handed_over(to.sense, to.conversation_id, ALREADY_HANDED);
+                        tap.replay(&mut receipt, confirmed == Some(true));
+                        return Some(Ok(receipt.to_string()));
+                    }
+                    Err(e) => return Some(Err(e.to_string())),
+                    Ok(false) => {}
+                }
+            }
+        }
+        let confirmed = confirmed?;
+        if message || !confirmed {
             return Some(Err(TAPBACK_UNCONFIRMED.into()));
-        };
-        tap.replay(&mut receipt, confirmed == Some(true));
+        }
+        let mut receipt = target;
+        tap.replay(&mut receipt, true);
         Some(Ok(receipt.to_string()))
     }
 
@@ -1272,14 +1309,12 @@ impl Copies {
         if call.tool.is_safe_again() {
             return None;
         }
-        if call.tool == For::SendMessage {
+        if call.tool == For::SendMessage && is_tapback_send(&call.key, &call.input) {
             let session = call
                 .session
                 .strip_suffix(" on another machine")
                 .unwrap_or(&call.session);
-            if let Err(why) = check_tapback_key(session, &call.key, &call.input) {
-                return Some(Err(why));
-            }
+            return self.previous_tapback(session, &call.key, &call.input);
         }
         let unsure = || Err("it was tried here before, and nothing says how it ended".into());
         if call.tool == For::SendMessage
@@ -1289,15 +1324,10 @@ impl Copies {
             return Some(unsure());
         }
         let row = match self.store.get_side_effect(&call.key) {
-            Ok(row) => row.filter(|row| row.status != SideEffectStatus::Cleared),
+            Ok(row) => row.filter(|row| row.status != SideEffectStatus::Cleared)?,
             Err(e) => return Some(Err(e.to_string())),
         };
-        if call.tool == For::SendMessage
-            && let Some(result) = self.previous_tapback(&call.input, &call.id, row.as_ref())
-        {
-            return Some(result);
-        }
-        Some(row?.receipt.map_or_else(unsure, |receipt| {
+        Some(row.receipt.map_or_else(unsure, |receipt| {
             Ok(match call.tool {
                 For::SendMessage => said_receipt(&call.input, &receipt).to_string(),
                 _ => receipt.to_string(),

@@ -162,10 +162,10 @@ fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
         .ok_or_else(|| format!("`{key}` is required"))
 }
 
-const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
+pub(crate) const ALREADY_HANDED: &str = "already handed over by this same call; don't resend it";
 
 /// What `send_message` says of a message the turn running in that chat was given to say.
-fn handed_over(sense: &str, conversation_id: &str, note: &str) -> Value {
+pub(crate) fn handed_over(sense: &str, conversation_id: &str, note: &str) -> Value {
     json!({
         "handed": true,
         "sense": sense,
@@ -1409,26 +1409,9 @@ impl DaemonTools {
                     message_id: Some(tap.target.clone()),
                     in_reply_to: None,
                 };
-                let taken_over = turn.as_deref().is_some_and(|turn| {
-                    self.copies
-                        .get()
-                        .is_some_and(|copies| copies.started_elsewhere(turn))
-                });
-                let result = if taken_over {
-                    match tap.confirmed(host.store(), &dispatch) {
-                        Ok(Some(true)) => Ok(()),
-                        Ok(_) => Err(TAPBACK_UNCONFIRMED.into()),
-                        Err(e) => Err(e.to_string()),
-                    }
-                } else {
-                    host.react_to_message(&on, tap.name, &tap.action(&dispatch))
-                };
+                let result = host.react_to_message(&on, tap.name, &tap.action(&dispatch));
                 if !message && let Err(why) = &result {
-                    return Err(if taken_over {
-                        why.clone()
-                    } else {
-                        format!("Tapback to {}: {why}", tap.target)
-                    });
+                    return Err(format!("Tapback to {}: {why}", tap.target));
                 }
                 tap.note(&mut receipt, result);
             }
@@ -1438,6 +1421,7 @@ impl DaemonTools {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
             if message
+                && tap.is_none()
                 && let Some(h) = host.as_ref()
                 && h.was_handed(sense, &idempotency_key)
                     .map_err(|e| e.to_string())?
@@ -1452,6 +1436,27 @@ impl DaemonTools {
                     .iter()
                     .map(|m| json!({"name": m.name, "mime": m.mime, "sha256": m.sha256}))
                     .collect();
+            }
+            // A pending local peer message must go back to the text queue for its
+            // existing deadline, not become an unknown delivery or a new handoff.
+            let pending_peer = sense == receipts::PEERS && here && message && tap.is_some()
+                && self.store.as_ref().is_some_and(|store| {
+                    matches!(store.get_side_effect(&idempotency_key), Ok(Some(row)) if row.status == ouro_arc::SideEffectStatus::Attempted)
+                });
+            if tap.is_some() && !pending_peer {
+                if let Some(previous) =
+                    copies.previous_tapback(&ctx.session_id, &idempotency_key, &input)
+                {
+                    return previous;
+                }
+                // With no local receipt, forwarding a taken-over turn could toggle the
+                // original tapback on a third machine that has never seen this call.
+                if turn
+                    .as_deref()
+                    .is_some_and(|turn| copies.started_elsewhere(turn))
+                {
+                    return Err(TAPBACK_UNCONFIRMED.into());
+                }
             }
             if copies.carries(here, &ctx.session_id, &idempotency_key, &input) {
                 return copies
@@ -2694,7 +2699,7 @@ pub(crate) fn sent_receipt(
         && let Some(mut receipt) = row.receipt
     {
         receipt["replayed"] = json!(true);
-        return Ok(Some(receipt.to_string()));
+        return Ok(tap.complete(input, receipt.to_string()).ok());
     }
     let confirmed = tap.confirmed(store, &Copies::call_id(session_id, &key))?;
     let mut receipt = if ouro_core::waiting::sends_message(input) {
@@ -2747,7 +2752,7 @@ fn text_receipt(
     // A session-prefixed target is valid tool input, but the sense bridge compares
     // actual chat IDs to decide whether another final reply is needed.
     let delivered = |receipt: Value| {
-        if to.sense == IMESSAGE_SENSE {
+        if to.sense == IMESSAGE_SENSE || matches!(tapback(input), Ok(Some(_))) {
             let target = json!({"sense":to.sense,"conversation_id":to.conversation_id});
             said_receipt(&target, &receipt)
         } else {

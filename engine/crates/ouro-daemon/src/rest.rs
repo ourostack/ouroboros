@@ -187,7 +187,7 @@ impl Rest {
         error: bool,
         live: Option<(&ToolContext, &str)>,
     ) {
-        if !ouro_core::waiting::sends_message(input) {
+        if !ouro_core::waiting::sends_message(input) || tools::tapback(input).is_err() {
             return;
         }
         let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {

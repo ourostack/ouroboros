@@ -3773,6 +3773,54 @@ fn a_tapback_made_before_takeover_is_not_toggled_by_the_other_copy() {
 }
 
 #[test]
+fn the_executing_copy_recovers_the_text_it_forwarded_with_a_tapback() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input = json!({"sense":"teams","conversation_id":"teams:chat-ari","text":"At seven.","react":"heart","react_to":"photo"});
+    let up = [&first, &second];
+    let initial = until_sent(&w, &up, tapback_from(&second, &input));
+    assert!(!initial.is_error, "{}", initial.content);
+    w.clock.advance(11 * MINUTE);
+    let retry = tapback_from(&first, &input).join().unwrap();
+    println!("Executing copy: {}", retry.content);
+    assert!(!retry.is_error);
+    let receipt: Value = serde_json::from_str(&retry.content).unwrap();
+    assert_eq!(receipt["conversation_id"], "chat-ari");
+    assert_eq!(receipt["reacted"], true);
+    assert_eq!(receipt["replayed"], true);
+    assert_eq!(receipt["message_id"], "sent");
+    assert_eq!(*teams.sent.lock().unwrap(), ["At seven.", "heart on photo"]);
+}
+
+#[test]
+fn a_third_copy_does_not_toggle_a_tapback_on_takeover() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input =
+        json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+    let mut req = TurnRequest::new("desk", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("same-work".into());
+    first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    assert_eq!(*teams.sent.lock().unwrap(), ["heart on photo"]);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    w.bundle("third");
+    let third = w.start("third");
+    let moved = w.teams_on(&third);
+    let up = [&first, &second, &third];
+    w.pass(MINUTE, &up);
+    assert_eq!(second.copies.senses_elsewhere()["teams"], ["third"]);
+    let runner = second.daemon.clone();
+    let retry = until_sent(
+        &w,
+        &up,
+        std::thread::spawn(move || runner.run_turn(&req, &SyntheticModel).unwrap()),
+    );
+    println!("Third copy: {}; new posts: {}", retry.text, sent_by(&moved));
+    assert_eq!(sent_by(&moved), 0);
+    assert!(retry.text.contains("unconfirmed") && retry.delivered.is_empty());
+}
+
+#[test]
 fn a_tapback_is_not_repeated_when_the_sense_moves_before_takeover() {
     let (w, first, second, teams) = teams_on_the_first();
     let input =
@@ -3803,9 +3851,38 @@ fn a_tapback_is_not_repeated_when_the_sense_moves_before_takeover() {
 }
 
 #[test]
+fn a_resumed_tapback_with_text_credits_the_bare_chat_id() {
+    use ouro_core::{ContentBlock as Block, Message};
+    let (_world, first, _second, teams) = teams_on_the_first();
+    let input = json!({"sense":"teams","conversation_id":"teams:chat-ari","react":"heart","react_to":"photo","text":"At seven."});
+    let mut req = TurnRequest::new("session-1", "Answer and react.");
+    req.trust = Trust::Family;
+    req.inbound_key = Some("send".into());
+    let saved = json!([
+        Message::user_text(&req.message).with_id("turn:send"),
+        Message::assistant(vec![Block::tool_use(
+            "call_0",
+            "send_message",
+            input.clone()
+        )])
+        .with_id("step_1"),
+    ]);
+    first
+        .store
+        .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
+        .unwrap();
+    let out = tapback_from(&first, &input).join().unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    let report = first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    assert_eq!(report.delivered.len(), 1);
+    assert!(report.delivered[0].is_to("teams", "chat-ari"));
+    assert_eq!(*teams.sent.lock().unwrap(), ["At seven.", "heart on photo"]);
+}
+
+#[test]
 fn a_tapback_with_handed_text_survives_interruption_without_delivery_credit() {
     use ouro_core::{ContentBlock as Block, Message};
-    let (w, first, _second, teams) = teams_on_the_first();
+    let (w, first, second, teams) = teams_on_the_first();
     let hangs = w.hang_next();
     assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
     let until = std::time::Instant::now() + Duration::from_secs(30);
@@ -3831,6 +3908,7 @@ fn a_tapback_with_handed_text_survives_interruption_without_delivery_credit() {
         .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
         .unwrap();
     let out = tapback_from(&first, &input).join().unwrap();
+    let again = until_sent(&w, &[&first, &second], tapback_from(&second, &input));
     let report = first.daemon.run_turn(&req, &SyntheticModel).unwrap();
     let resumed = first
         .store
@@ -3840,6 +3918,11 @@ fn a_tapback_with_handed_text_survives_interruption_without_delivery_credit() {
     let steps: Vec<Message> = serde_json::from_str(&resumed).unwrap();
     hangs.store(false, SeqCst);
     assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(!again.is_error, "{}", again.content);
+    let handed: Value = serde_json::from_str(&again.content).unwrap();
+    assert_eq!(handed["handed"], true);
+    assert_eq!(handed["reacted"], true);
+    assert!(handed.get("delivered").is_none());
     assert_eq!(
         serde_json::from_str::<Value>(&out.content).unwrap()["handed"],
         true
