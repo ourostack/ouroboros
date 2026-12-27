@@ -1,6 +1,6 @@
 //! Connection loops: stdio and in-memory share one message pump.
 
-use super::{Connection, McpServer};
+use super::{Connection, Delivery, McpServer};
 use crate::client::ChannelPeer;
 use crate::jsonrpc::{PARSE_ERROR, RpcError, response_err};
 use crate::util::lock;
@@ -9,8 +9,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-
-type SendFn = Arc<dyn Fn(&Value) + Send + Sync>;
 
 enum Next {
     Message(Value),
@@ -24,24 +22,31 @@ fn is_request(v: &Value) -> bool {
 
 /// Pumps messages until `next` ends. Requests run on worker threads so a `notifications/cancelled`
 /// that arrives mid-call is read, and honoured, immediately.
-fn run_connection(server: &Arc<McpServer>, mut next: impl FnMut() -> Next, send: SendFn) {
+fn run_connection(
+    server: &Arc<McpServer>,
+    mut next: impl FnMut() -> Next,
+    send: impl FnMut(&Value) -> bool + Send + 'static,
+) {
     let conn = Arc::new(Connection::new());
+    let send = Arc::new(Mutex::new(send));
     let (tx, rx) = channel::<Value>();
     let sink = server.add_sink(tx);
     let notify_send = Arc::clone(&send);
     std::thread::spawn(move || {
         while let Ok(m) = rx.recv() {
-            notify_send(&m);
+            lock(&notify_send)(&m);
         }
     });
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     loop {
         match next() {
             Next::End => break,
-            Next::Invalid => send(&response_err(
-                Value::Null,
-                &RpcError::new(PARSE_ERROR, "parse error"),
-            )),
+            Next::Invalid => {
+                lock(&send)(&response_err(
+                    Value::Null,
+                    &RpcError::new(PARSE_ERROR, "parse error"),
+                ));
+            }
             // `initialize` runs inline so requests pipelined behind it see an initialized session.
             Next::Message(msg)
                 if is_request(&msg) && msg.get("method") != Some(&Value::from("initialize")) =>
@@ -53,14 +58,16 @@ fn run_connection(server: &Arc<McpServer>, mut next: impl FnMut() -> Next, send:
                     (Arc::clone(server), Arc::clone(&conn), Arc::clone(&send));
                 workers.retain(|h| !h.is_finished());
                 workers.push(std::thread::spawn(move || {
-                    if let Some(reply) = server.handle(&conn, msg) {
-                        send(&reply);
+                    let delivery = Delivery::default();
+                    if let Some(reply) = server.handle_tracked(&conn, msg, &delivery) {
+                        let mut send = lock(&send);
+                        delivery.finish(conn.begin_write(&reply) && send(&reply));
                     }
                 }));
             }
             Next::Message(msg) => {
                 if let Some(reply) = server.handle(&conn, msg) {
-                    send(&reply);
+                    lock(&send)(&reply);
                 }
             }
         }
@@ -76,16 +83,15 @@ fn run_connection(server: &Arc<McpServer>, mut next: impl FnMut() -> Next, send:
 pub fn serve_stdio<R: Read, W: Write + Send + 'static>(
     server: &Arc<McpServer>,
     reader: R,
-    writer: W,
+    mut writer: W,
 ) -> std::io::Result<()> {
-    let writer = Arc::new(Mutex::new(writer));
-    let send: SendFn = Arc::new(move |v: &Value| {
-        if let Ok(mut line) = serde_json::to_string(v) {
-            line.push('\n');
-            let mut w = lock(&writer);
-            let _ = w.write_all(line.as_bytes()).and_then(|()| w.flush());
-        }
-    });
+    let send = move |v: &Value| {
+        let line = format!("{v}\n");
+        writer
+            .write_all(line.as_bytes())
+            .and_then(|()| writer.flush())
+            .is_ok()
+    };
     let mut lines = BufReader::new(reader);
     let mut failure = None;
     run_connection(
@@ -123,16 +129,13 @@ pub fn serve_in_memory(server: &Arc<McpServer>, peer: ChannelPeer) -> JoinHandle
             from_client,
             to_client,
         } = peer;
-        let send: SendFn = Arc::new(move |v: &Value| {
-            let _ = to_client.send(v.clone());
-        });
         run_connection(
             &server,
             || match from_client.recv() {
                 Ok(v) => Next::Message(v),
                 Err(_) => Next::End,
             },
-            send,
+            move |v| to_client.send(v.clone()).is_ok(),
         );
     })
 }
