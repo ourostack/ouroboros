@@ -2,6 +2,7 @@
 import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
+import { PassThrough } from "stream"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const store = vi.hoisted(() => {
@@ -14,7 +15,7 @@ vi.mock("../../../heart/runtime-credentials", async (original) => ({
   refreshMachineRuntimeCredentialConfig: vi.fn(async () => store.here),
 }))
 import { gateCommandArgs } from "../../../heart/daemon/cli-gate"
-import { parseOuroCommand, runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
+import { createDefaultOuroCliDeps, parseOuroCommand, runOuroCli, type OuroCliDeps } from "../../../heart/daemon/daemon-cli"
 
 const platform = Object.getOwnPropertyDescriptor(process, "platform")!
 let dir = ""
@@ -125,6 +126,45 @@ function file(text: string): string {
 }
 
 describe("ouro connect voice on ouro-v2", () => {
+  it.each([
+    { flags: [], names: [], hint: "Run `ouro` to hatch one or `ouro clone <remote>` to add an existing agent." },
+    { flags: ["--number", "+15550100"], names: ["ada"], hint: "Agents here: ada." },
+  ])("names a missing agent instead of treating it as v1 with $flags", async ({ flags, names, hint }) => {
+    const here = mac([], undefined, { listDiscoveredAgents: () => names })
+    await expect(runOuroCli(["connect", "voice", "--agent", "Nobody", ...flags], here.deps)).rejects.toMatchObject({
+      code: "no-agent", message: `There is no agent named Nobody here. ${hint}`,
+    })
+    expect(said(here.deps)).toBe("")
+    expect(here.handed()).toEqual([])
+  })
+
+  it.for(["Twilio Account SID", "The tunnel's https address", "Twilio auth token", "OpenAI API key"])("stops at Ctrl+C during %s", async (stop, { onTestFinished }) => {
+    const input = Object.assign(new PassThrough(), { isTTY: true })
+    const output = Object.assign(new PassThrough(), { isTTY: true })
+    const stdin = Object.getOwnPropertyDescriptor(process, "stdin")!
+    const stdout = Object.getOwnPropertyDescriptor(process, "stdout")!
+    const { promptInput, promptSecret } = createDefaultOuroCliDeps()
+    const here = mac([], undefined, { promptInput, promptSecret })
+    let shown = ""
+    output.on("data", (chunk) => {
+      const text = chunk.toString()
+      shown += text
+      const answer = text.includes(stop) ? "\x03" : text.includes("Twilio Account SID") ? `${SID}\r`
+        : text.includes("The tunnel's https address") ? `${URL_}\r` : text.includes("Twilio auth token") ? `${TOKEN}\r` : undefined
+      if (answer) setImmediate(() => input.write(answer))
+    })
+    onTestFinished(() => {
+      Object.defineProperty(process, "stdin", stdin)
+      Object.defineProperty(process, "stdout", stdout)
+    })
+    Object.defineProperty(process, "stdin", { configurable: true, value: input })
+    Object.defineProperty(process, "stdout", { configurable: true, value: output })
+    await expect(here.connect("voice")).rejects.toThrow("Aborted with Ctrl+C")
+    expect(shown).toContain(stop)
+    expect(shown).not.toContain(TOKEN)
+    expect(here.handed()).toEqual([])
+  })
+
   it("says what it costs and what the tunnel leads to, then asks and leaves the rest to ouro-v2", async () => {
     const here = mac()
     expect(await here.connect("voice")).toBe("")

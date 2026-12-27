@@ -1,0 +1,1 @@
+`ouro connect voice` now names a missing agent and stops with an error when you press Ctrl+C at any question. On a Mac it distinguishes a missing default keychain from a locked one. If Twilio doesn't have the number you entered, the retry command no longer repeats `--number`.

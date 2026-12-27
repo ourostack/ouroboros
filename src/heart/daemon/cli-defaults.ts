@@ -554,6 +554,17 @@ function defaultHandOffDaemonRuntimeReplacement(): RuntimeReplacementHandoff | n
   })
 }
 
+// Callback readline and older Node promise interfaces close on Ctrl+C without settling the question.
+function interruptible(rl: import("readline").Interface | import("readline/promises").Interface, answer: Promise<string>): Promise<string> {
+  const interrupted = new Promise<never>((_, reject) => {
+    rl.once("SIGINT", () => {
+      process.stdout.write("\n")
+      reject(Object.assign(new Error("Aborted with Ctrl+C"), { code: "ABORT_ERR" }))
+    })
+  })
+  return Promise.race([answer, interrupted])
+}
+
 async function defaultPromptInput(question: string): Promise<string> {
   // The unattended updater runs `ouro up` with no one to answer; take the
   // default answer instead of waiting on a stdin that never ends. Piped
@@ -565,7 +576,7 @@ async function defaultPromptInput(question: string): Promise<string> {
     output: process.stdout,
   })
   try {
-    const response = await rl.question(question)
+    const response = await interruptible(rl, rl.question(question))
     return response.trim()
   } finally {
     rl.close()
@@ -596,14 +607,14 @@ async function defaultPromptSecret(question: string): Promise<string> {
     }
   }
   try {
-    const response = await new Promise<string>((resolve) => {
+    const answer = new Promise<string>((resolve) => {
       rl.question(question, (answer) => {
         process.stdout.write("\n")
         resolve(answer)
       })
       muted = true
     })
-    return response.trim()
+    return (await interruptible(rl, answer)).trim()
   } finally {
     if (originalWriteToOutput) {
       mutableRl._writeToOutput = originalWriteToOutput

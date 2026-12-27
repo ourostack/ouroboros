@@ -790,8 +790,10 @@ function resolveSelectedCliAgent(answer: string, agentNames: string[]): string |
   return agentNames[parsedIndex - 1]
 }
 
+const addAgentHint = "Run `ouro` to hatch one or `ouro clone <remote>` to add an existing agent."
+
 function noAgentsFoundMessage(): string {
-  return "no agents found. Run `ouro` to hatch one or `ouro clone <remote>` to add an existing agent."
+  return `no agents found. ${addAgentHint}`
 }
 
 function multipleAgentsFoundMessage(agentNames: string[]): string {
@@ -1236,7 +1238,7 @@ export async function runOnV2(agent: string, name: string, args: string[], witho
 }
 
 const noSuchAgent = (named: string, here: string[]): Error =>
-  Object.assign(new Error(`There is no agent named ${named} here. Agents here: ${here.join(", ")}.`), { code: "no-agent" })
+  Object.assign(new Error(`There is no agent named ${named} here. ${here.length ? `Agents here: ${here.join(", ")}.` : addAgentHint}`), { code: "no-agent" })
 
 type McpCommand = Extract<OuroCliCommand, { kind: "mcp.list" | "mcp.call" | "desk" }>
 
@@ -6819,6 +6821,9 @@ async function executeConnect(
   command: Extract<ResolvedOuroCliCommand, { kind: "connect" }>,
   deps: OuroCliDeps,
 ): Promise<string> {
+  if (command.target === "voice" && !fs.existsSync(path.join(agentBundleRoot(command.agent, deps), "agent.json"))) {
+    throw noSuchAgent(command.agent, await listCliAgents(deps))
+  }
   if (runsOnV2(command.agent, deps)) return (await import("./connect-v2")).connectOnV2(command, deps)
   const onlyV2 = command.apiKeyFile !== undefined ? "--api-key-file" : command.serverUrl !== undefined ? "--server-url" : command.appId !== undefined ? "--app-id" : command.tenant !== undefined ? "--tenant" : command.mayWrite !== undefined ? "--may-write" : command.accountSid !== undefined ? "--account-sid" : command.number !== undefined ? "--number" : command.voice !== undefined ? "--voice" : command.target === "a2a" ? undefined : command.port !== undefined ? "--port" : command.a2aPublicUrl !== undefined ? "--public-url" : undefined
   if (onlyV2) {
