@@ -892,11 +892,13 @@ impl ModelRequest {
                     add(format!("{tool} results"), content.len());
                     for block in media {
                         // A note may stand where an image was.
-                        let part = match block {
-                            ContentBlock::Media { .. } => "images and files",
-                            _ => "results",
+                        let (part, bytes) = match block {
+                            ContentBlock::Media { .. } => {
+                                ("images and files", ESTIMATED_MEDIA_BYTES)
+                            }
+                            _ => ("results", estimate_block_bytes(block)),
                         };
-                        add(format!("{tool} {part}"), estimate_block_bytes(block));
+                        add(format!("{tool} {part}"), bytes);
                     }
                 }
                 ContentBlock::ToolUse { name, .. } => add(format!("{name} calls"), bytes),
