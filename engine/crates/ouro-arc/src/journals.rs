@@ -2054,8 +2054,8 @@ impl ArcStore {
 
     /// Gives up on every send whose delivery has been `unknown` since before `before_ms`: no
     /// receipt came and nothing reconciles it, so it is cleared and flown as
-    /// `side_effect.given_up`. Returns how many. A phone call or a direct peer send stays
-    /// fenced, since a cleared one may be tried again.
+    /// `side_effect.given_up`. Returns how many. A phone call, a reaction or a direct peer send
+    /// stays fenced, since a cleared one may be tried again.
     pub fn give_up_unknown(&self, before_ms: u64, now_ms: u64) -> Result<usize> {
         let before = to_i64(before_ms, "before_ms")?;
         self.transaction(|tx| {
@@ -2063,7 +2063,8 @@ impl ArcStore {
                 .conn()
                 .prepare(
                     "SELECT idempotency_key FROM side_effect_journal \
-                     WHERE status = 'unknown' AND resolved_at_ms < ?1 AND action <> 'voice_call' \
+                     WHERE status = 'unknown' AND resolved_at_ms < ?1 \
+                     AND action NOT IN ('voice_call', 'sense.reaction') \
                      AND NOT (action = 'sense.outbound' AND can_reconcile AND NOT supports_idempotency)",
                 )?
                 .query_map(params![before], |r| r.get(0))?

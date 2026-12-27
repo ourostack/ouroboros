@@ -50,8 +50,8 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 mod calls;
-pub(crate) use calls::FOR_ANOTHER;
 pub use calls::{Call, For, NoReceipt, SessionMachine, Watch};
+pub(crate) use calls::{FOR_ANOTHER, Takeover, dispatch_id};
 mod texts;
 pub(crate) use texts::KIND_SHOWN_ELSEWHERE;
 
@@ -203,7 +203,10 @@ pub struct Here {
 
 impl Here {
     pub fn of(daemon: &Daemon, host: Option<&Host>) -> Self {
-        let mut answers = vec![For::ListScheduledTasks.tool().into()];
+        let mut answers = vec![
+            For::ListScheduledTasks.tool().into(),
+            For::TapbackReceipt.tool().into(),
+        ];
         if host.is_some_and(crate::hands::tools::finds_people) {
             answers.push(For::Whereabouts.tool().into());
         }

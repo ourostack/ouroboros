@@ -2938,10 +2938,14 @@ impl Daemon {
             subagent_depth: 0,
             action_key: Some(call.id.clone()),
         };
+        let mut input = call.input.clone();
+        if call.keep_back {
+            input[crate::hands::tools::KEEP_BACK] = json!(true);
+        }
         let made = ouro_core::ToolCall {
             id: call.id.clone(),
             name: call.tool.tool().into(),
-            input: call.input.clone(),
+            input,
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
         let out = state.base_tools.execute(&made, &ctx);

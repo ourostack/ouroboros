@@ -153,6 +153,21 @@ struct Phone {
 type Chat = Arc<Mutex<Vec<u64>>>;
 
 impl SenseHandler for Phone {
+    fn reaction(&self, p: ouro_sense_sdk::ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push(format!("{} on {}", p.name, p.target_external_id));
+        if self.unconfirmed {
+            return Err(RpcError::new(code::INTERNAL_ERROR, "tapback receipt lost"));
+        }
+        Ok(DeliveryReceipt {
+            external_message_id: "reaction".into(),
+            delivered_at: 1,
+            other_message_ids: vec![],
+        })
+    }
+
     fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
         let files = p.attachments.iter().map(|file| {
             let held = std::fs::read_to_string(file.path.as_ref().unwrap()).unwrap();
@@ -2729,6 +2744,7 @@ impl World {
         };
         let capabilities = Capabilities {
             media_upload: true,
+            reactions: true,
             ..Capabilities::default()
         };
         let sense = self.connect(copy, capabilities, Arc::new(phone));
@@ -3359,6 +3375,7 @@ fn sending_until(
             key,
             &input,
             &[],
+            false,
             &cancel,
         )
     })
@@ -3746,6 +3763,689 @@ fn a_receipt_for_one_chat_never_confirms_another_on_either_copy() {
         );
     }
     assert_eq!(sent_by(&teams), 1);
+}
+
+fn tapback_from(copy: &Copy, input: &Value) -> JoinHandle<ouro_core::ToolOutcome> {
+    use ouro_core::{ToolCall, ToolExecutor};
+    let tools =
+        ouro_daemon::DaemonTools::new(copy.daemon.bundle().root().into(), copy.daemon.clock())
+            .with_sense_host(Arc::new(Mutex::new(Some(copy.host.clone()))))
+            .with_store(Arc::new(copy.store.clone()))
+            .with_copies(Arc::new(std::sync::OnceLock::from(copy.copies.clone())));
+    let mut ctx = ouro_mind::testing::tool_context();
+    ctx.action_key = Some("same-turn-action".into());
+    let call = ToolCall {
+        id: "call_0".into(),
+        name: "send_message".into(),
+        input: input.clone(),
+    };
+    std::thread::spawn(move || tools.execute(&call, &ctx))
+}
+
+#[test]
+fn an_unsupported_tapback_does_not_cost_the_person_the_text() {
+    let w = World::new();
+    let copy = w.start("mini");
+    let mut input = json!({"sense":"imessage","conversation_id":"chat-ari","react":"heart","react_to":"photo","text":"At seven."});
+    let sent = tapback_from(&copy, &input).join().unwrap();
+    assert!(!sent.is_error, "{}", sent.content);
+    let receipt: Value = serde_json::from_str(&sent.content).unwrap();
+    println!("send_message: {receipt}");
+    assert_eq!(receipt["delivered"], true);
+    assert_eq!(receipt["message_id"], "sent");
+    assert_eq!(receipt["reacted"], false);
+    assert!(
+        receipt["reaction_error"]
+            .as_str()
+            .unwrap()
+            .contains("does not support reactions")
+    );
+    input["text"] = Value::Null;
+    let refused = tapback_from(&copy, &input).join().unwrap();
+    assert!(refused.is_error && refused.content.contains("does not support reactions"));
+    assert_eq!(*copy.sent.lock().unwrap(), ["At seven."]);
+}
+
+#[test]
+fn a_tapback_receipt_cannot_be_relabelled_for_a_different_chat() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input = json!({"sense":"teams","conversation_id":"room-a","text":"At seven.","react":"heart","react_to":"photo"});
+    let local = tapback_from(&first, &input).join().unwrap();
+    assert!(!local.is_error, "{}", local.content);
+    let key = first
+        .store
+        .list_side_effects(None)
+        .unwrap()
+        .into_iter()
+        .find(|r| {
+            r.idempotency_key
+                .starts_with("tool:send_message:session-1:")
+        })
+        .unwrap()
+        .idempotency_key;
+    let forward = |copy: &Copy, request: Value| {
+        let copies = Arc::clone(&copy.copies);
+        let key = key.clone();
+        until_sent(
+            &w,
+            &[&first, &second],
+            std::thread::spawn(move || {
+                copies.send_through_another(
+                    For::SendMessage,
+                    "session-1",
+                    Trust::Family,
+                    &key,
+                    &request,
+                    &[],
+                    false,
+                    &CancelToken::new(),
+                )
+            }),
+        )
+    };
+    for field in ["conversation_id", "react_to", "react", "text"] {
+        let mut changed = input.clone();
+        changed[field] = json!("different");
+        let result = forward(&second, changed);
+        assert!(result.is_err(), "reused key, changed {field}: {result:?}");
+    }
+    let no_tap = json!({"sense":"teams","conversation_id":"room-b","text":"At seven."});
+    assert!(forward(&second, no_tap).is_err());
+    for copy in [&second, &second, &first] {
+        let same = forward(copy, input.clone()).unwrap();
+        let receipt: Value = serde_json::from_str(&same).unwrap();
+        assert_eq!(receipt["conversation_id"], "room-a");
+        assert_eq!(receipt["delivered"], true);
+        assert_eq!(receipt["reacted"], true);
+        let mut changed = input.clone();
+        changed["conversation_id"] = json!("room-b");
+        let error = forward(copy, changed).unwrap_err();
+        println!("Changed destination: {}; original: {receipt}", error.why);
+        assert!(!error.why.contains("delivered"));
+    }
+    assert_eq!(*teams.sent.lock().unwrap(), ["At seven.", "heart on photo"]);
+}
+
+#[test]
+fn a_tapback_made_before_takeover_is_not_toggled_by_the_other_copy() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let mut input =
+        json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+    for text in [false, true] {
+        if text {
+            input["text"] = json!("At seven.");
+            input["react_to"] = json!("map");
+            input["conversation_id"] = json!("teams:chat-ari");
+        }
+        let local = tapback_from(&first, &input).join().unwrap();
+        assert!(!local.is_error, "{}", local.content);
+        let again = until_sent(&w, &[&first, &second], tapback_from(&second, &input));
+        println!(
+            "Takeover: {}; posts: {:?}",
+            again.content,
+            teams.sent.lock().unwrap()
+        );
+        assert!(!again.is_error, "{}", again.content);
+        let receipt: Value = serde_json::from_str(&again.content).unwrap();
+        assert_eq!(receipt["via"], "mini");
+        assert_eq!(receipt["conversation_id"], "chat-ari");
+        assert_eq!(receipt["reacted"], true);
+        assert_eq!(receipt["react_to"], input["react_to"]);
+        assert_eq!(receipt["delivered"] == true, text);
+        assert_eq!(sent_by(&teams), if text { 3 } else { 1 });
+    }
+    // If the sense moves, the original machine still knows what it sent locally.
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let moved = w.teams_on(&second);
+    w.pass(MINUTE, &[&first, &second]);
+    let again = until_sent(&w, &[&first, &second], tapback_from(&first, &input));
+    let receipt: Value = serde_json::from_str(&again.content).unwrap();
+    assert_eq!(receipt["reacted"], true);
+    assert_eq!(receipt["message_id"], "sent");
+    assert_eq!(sent_by(&moved), 0);
+}
+
+#[test]
+fn the_executing_copy_recovers_the_text_it_forwarded_with_a_tapback() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input = json!({"sense":"teams","conversation_id":"teams:chat-ari","text":"At seven.","react":"heart","react_to":"photo"});
+    let up = [&first, &second];
+    let initial = until_sent(&w, &up, tapback_from(&second, &input));
+    assert!(!initial.is_error, "{}", initial.content);
+    w.clock.advance(11 * MINUTE);
+    let retry = tapback_from(&first, &input).join().unwrap();
+    println!("Executing copy: {}", retry.content);
+    assert!(!retry.is_error);
+    let receipt: Value = serde_json::from_str(&retry.content).unwrap();
+    assert_eq!(receipt["conversation_id"], "chat-ari");
+    assert_eq!(receipt["reacted"], true);
+    assert_eq!(receipt["replayed"], true);
+    assert_eq!(receipt["message_id"], "sent");
+    assert_eq!(*teams.sent.lock().unwrap(), ["At seven.", "heart on photo"]);
+}
+
+#[test]
+fn a_third_copy_does_not_toggle_a_tapback_on_takeover() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input =
+        json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+    let mut req = TurnRequest::new("desk", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("same-work".into());
+    first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    assert_eq!(*teams.sent.lock().unwrap(), ["heart on photo"]);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    w.bundle("third");
+    let third = w.start("third");
+    let moved = w.teams_on(&third);
+    let up = [&first, &second, &third];
+    w.pass(MINUTE, &up);
+    assert_eq!(second.copies.senses_elsewhere()["teams"], ["third"]);
+    let runner = second.daemon.clone();
+    let retry = until_sent(
+        &w,
+        &up,
+        std::thread::spawn(move || runner.run_turn(&req, &SyntheticModel).unwrap()),
+    );
+    println!("Third copy: {}; new posts: {}", retry.text, sent_by(&moved));
+    assert_eq!(sent_by(&moved), 0);
+    assert!(retry.text.contains("\"reacted\":true") && retry.delivered.is_empty());
+}
+
+#[test]
+fn a_tapback_is_not_repeated_when_the_sense_moves_before_takeover() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input =
+        json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+    let mut req = TurnRequest::new("desk", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("same-work".into());
+    let original = first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    assert_eq!(
+        *teams.sent.lock().unwrap(),
+        ["heart on photo"],
+        "{}",
+        original.text
+    );
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let moved = w.teams_on(&second);
+    w.pass(MINUTE, &[&first, &second]);
+    let runner = second.daemon.clone();
+    let retry = until_sent(
+        &w,
+        &[&first, &second],
+        std::thread::spawn(move || runner.run_turn(&req, &SyntheticModel).unwrap()),
+    );
+    println!(
+        "Moved before takeover: {}; new posts: {}",
+        retry.text,
+        sent_by(&moved)
+    );
+    assert_eq!(sent_by(&moved), 0);
+    assert!(retry.text.contains("\"reacted\":true") && retry.delivered.is_empty());
+}
+
+/// The machine that began the turn stopped before this call, or can't be asked what it did. Its
+/// text goes once, as it would alone, and only the tapback is unknown.
+#[test]
+fn a_takeover_sends_the_text_and_keeps_back_only_the_tapback() {
+    for (moved, asked) in [(false, true), (true, true), (true, false)] {
+        let (w, first, second, teams) = teams_on_the_first();
+        let mut req = TurnRequest::new("desk", "hello");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("same-work".into());
+        first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        let (there, mut up) = if moved {
+            teams.sense.shutdown();
+            until_teams_is_gone(&first);
+            (w.teams_on(&second), vec![&first, &second])
+        } else {
+            (teams, vec![&first, &second])
+        };
+        w.pass(MINUTE, &up);
+        if !asked {
+            up.remove(0);
+            w.pass(11 * MINUTE, &up);
+        }
+        let input = json!({"sense":"teams","conversation_id":"chat-ari","text":"At seven.","react":"heart","react_to":"photo"});
+        let mut call = TurnRequest::new("desk", &format!("/tool send_message {input}"));
+        call.trust = Trust::Family;
+        call.inbound_key = Some("same-work".into());
+        let runner = second.daemon.clone();
+        let out = until_sent(
+            &w,
+            &up,
+            std::thread::spawn(move || runner.run_turn(&call, &SyntheticModel).unwrap()),
+        );
+        println!("moved {moved}, asked {asked}: {}", out.text);
+        let says = |part: &str| out.text.contains(part);
+        assert!(says("\"delivered\":true") && says("\"reacted\":false") && says("unconfirmed"));
+        assert_eq!(*there.sent.lock().unwrap(), ["At seven."]);
+        assert_eq!(out.delivered.len(), 1);
+    }
+}
+
+/// The machine that began the turn tried the text and lost the word of it.
+#[test]
+fn a_takeover_does_not_repeat_a_text_that_may_have_gone_with_its_tapback() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_that(&first, true);
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let input = json!({"sense":"teams","conversation_id":"chat-ari","text":"At seven.","react":"heart","react_to":"photo"});
+    let mut req = TurnRequest::new("desk", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("same-work".into());
+    first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    assert_eq!(*teams.sent.lock().unwrap(), ["At seven."]);
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let moved = w.teams_on(&second);
+    w.pass(MINUTE, &up);
+    let runner = second.daemon.clone();
+    let out = until_sent(
+        &w,
+        &up,
+        std::thread::spawn(move || runner.run_turn(&req, &SyntheticModel).unwrap()),
+    );
+    println!("lost text: {}", out.text);
+    assert!(out.text.contains("check the chat") && out.delivered.is_empty());
+    assert_eq!(sent_by(&moved), 0);
+}
+
+/// A chat that takes no tapbacks says so whoever began the turn and wherever its sense is. One that
+/// takes them isn't sent one there may already be.
+#[test]
+fn a_takeover_says_when_the_chat_takes_no_tapbacks() {
+    for (on_a_third, reactions) in [(false, false), (true, false), (true, true)] {
+        let w = World::new();
+        w.bundle("third");
+        let copies = [w.start("mini"), w.start("studio"), w.start("third")];
+        let [first, second, third] = &copies;
+        let phone = Arc::new(Phone {
+            sent: Arc::default(),
+            chat: w.chat.clone(),
+            clock: w.clock.clone(),
+            unconfirmed: false,
+        });
+        let sent = Arc::clone(&phone.sent);
+        let has_it = if on_a_third { third } else { second };
+        let capabilities = Capabilities {
+            reactions,
+            ..Capabilities::default()
+        };
+        let _client = w.connect_as("teams", has_it, capabilities, phone);
+        let up = [first, second, third];
+        let mut req = TurnRequest::new("desk", "hello");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("same-work".into());
+        first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        w.pass(MINUTE, &up);
+        let input = json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+        req.message = format!("/tool send_message {input}");
+        let runner = second.daemon.clone();
+        let out = until_sent(
+            &w,
+            &up,
+            std::thread::spawn(move || runner.run_turn(&req, &SyntheticModel).unwrap()),
+        );
+        println!(
+            "on a third {on_a_third}, takes them {reactions}: {}",
+            out.text
+        );
+        assert_eq!(out.text.contains("does not support reactions"), !reactions);
+        assert_eq!(out.text.contains("unconfirmed"), reactions);
+        assert!(sent.lock().unwrap().is_empty());
+    }
+}
+
+/// A machine that can't read the others' notes, all of them or one, can't know that another began
+/// the turn it takes over.
+#[test]
+fn a_tapback_stays_back_while_another_machines_notes_cannot_be_read() {
+    for away in [true, false] {
+        let mut w = World::new();
+        if !away {
+            // Notes are dated by git, so this runs at the real time.
+            w.clock = Arc::new(ManualClock::new(now_ms()));
+            let own = format!("{}A=", "B".repeat(42));
+            std::fs::write(w.root("studio").join("state/copies.key"), own).unwrap();
+        }
+        let (first, second) = (w.start("mini"), w.start("studio"));
+        let teams = w.teams_on(&second);
+        w.pass(MINUTE, &[&first, &second]);
+        if away {
+            move_dir(&w.dir.path().join("remote.git"), &w.dir.path().join("away"));
+        }
+        let mut req = TurnRequest::new("desk", "hello");
+        req.trust = Trust::Family;
+        req.inbound_key = Some("same-work".into());
+        first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        if !away {
+            // The note stays as unreadable a day later.
+            w.clock.advance(25 * 60 * MINUTE);
+        }
+        w.pass(5 * MINUTE, &[&second]);
+        let input = json!({"sense":"teams","conversation_id":"chat-ari","text":"At seven.","react":"heart","react_to":"photo"});
+        req.message = format!("/tool send_message {input}");
+        let runner = second.daemon.clone();
+        let out = until_sent(
+            &w,
+            &[&second],
+            std::thread::spawn(move || runner.run_turn(&req, &SyntheticModel).unwrap()),
+        );
+        println!("remote away {away}: {}", out.text);
+        let says = |part: &str| out.text.contains(part);
+        assert!(says("\"delivered\":true") && says("unconfirmed"));
+        assert_eq!(*teams.sent.lock().unwrap(), ["At seven."]);
+    }
+}
+
+/// A machine whose build knew no tapbacks sent only the words, and stopped before it said so. On
+/// this build it finds them under that older key.
+#[test]
+fn words_an_older_build_sent_without_their_tapback_are_not_sent_again() {
+    use sha2::Digest as _;
+    let input = json!({"sense":"teams","conversation_id":"chat-ari","text":"At seven.","react":"heart","react_to":"photo"});
+    // The id a forwarded call goes by is the same in every world.
+    let (w, first, second, _teams) = teams_on_the_first();
+    let out = until_sent(&w, &[&first, &second], tapback_from(&second, &input));
+    assert!(!out.is_error, "{}", out.content);
+    let rows = first.store.list_side_effects(None).unwrap();
+    let mut keys = rows.iter().map(|row| &row.idempotency_key);
+    let key = keys.find(|key| key.starts_with("tool:send_message:"));
+    let (forwarded, _) = key.unwrap().rsplit_once(':').unwrap();
+    let words = sha2::Sha256::digest("teams\0chat-ari\0At seven.");
+    let words: String = words[..8].iter().map(|b| format!("{b:02x}")).collect();
+
+    let (w, first, second, teams) = teams_on_the_first();
+    first
+        .host
+        .send_proactive(
+            "teams",
+            "chat-ari",
+            "At seven.",
+            &format!("{forwarded}:{words}"),
+        )
+        .unwrap();
+    let out = until_sent(&w, &[&first, &second], tapback_from(&second, &input));
+    println!("after the update: {}", out.content);
+    let said: Value = serde_json::from_str(&out.content).unwrap();
+    assert_eq!(
+        (&said["delivered"], &said["reacted"]),
+        (&json!(true), &json!(false))
+    );
+    assert_eq!(*teams.sent.lock().unwrap(), ["At seven."]);
+}
+
+/// A busy agent takes no tapback, and says so while the text waits. The same call again asks about
+/// that text, whose receipt it finds once it has gone.
+#[test]
+fn a_tapback_to_a_busy_agent_is_refused_at_once_while_its_text_waits() {
+    #[derive(Default)]
+    struct Busy {
+        ready: AtomicBool,
+        got: Mutex<Vec<String>>,
+    }
+    impl SenseHandler for Busy {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if !self.ready.load(SeqCst) {
+                return Err(RpcError {
+                    code: code::RETRYABLE,
+                    message: "busy".into(),
+                    data: Some(
+                        json!({"verdict":"refused","peer_code":code::BACKPRESSURE,"whole_message":true}),
+                    ),
+                });
+            }
+            self.got.lock().unwrap().push(p.text);
+            Ok(DeliveryReceipt {
+                external_message_id: "sent".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+    }
+    let w = World::new();
+    let copy = w.start("mini");
+    let peer = Arc::new(Busy::default());
+    let _client = w.connect_as("a2a", &copy, Capabilities::default(), peer.clone());
+    let input = json!({"sense":"a2a","conversation_id":"did:key:peer","text":"At seven.","react":"heart","react_to":"photo"});
+    let call = || {
+        let out = tapback_from(&copy, &input).join().unwrap();
+        println!("busy: {}", out.content);
+        assert!(!out.is_error, "{}", out.content);
+        let said: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(said["reacted"], false);
+        let why = said["reaction_error"].as_str().unwrap();
+        assert!(why.contains("does not support reactions"), "{why}");
+        said
+    };
+    let (once, again) = (call(), call());
+    for said in [&once, &again] {
+        assert_eq!(
+            (&said["queued"], &said["delivered"]),
+            (&json!(true), &json!(false))
+        );
+    }
+    assert_eq!(once["retry_until"], again["retry_until"]);
+    assert_eq!(copy.store.peer_waits().unwrap().len(), 1);
+    peer.ready.store(true, SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while peer.got.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < until, "it never went");
+        w.clock.advance(15 * SECOND);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(copy.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(call()["delivered"], true);
+    assert_eq!(peer.got.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_known_takeover_reads_a_handed_tapback_without_asking_for_a_new_send() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let up = [&first, &second];
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = json!({"sense":"teams","conversation_id":"a:chat","react":"heart","react_to":"photo","text":"At seven."});
+    let mut req = TurnRequest::new("desk", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("known-handoff".into());
+    let local = first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    assert!(local.text.contains("\"handed\":true"), "{}", local.text);
+    w.pass(MINUTE, &up);
+    let runner = second.daemon.clone();
+    let retry = until_sent(
+        &w,
+        &up,
+        std::thread::spawn(move || runner.run_turn(&req, &SyntheticModel).unwrap()),
+    );
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    println!("Known takeover: {}", retry.text);
+    assert!(retry.delivered.is_empty());
+    assert!(
+        retry.text.contains("\"handed\":true") && retry.text.contains("\"reacted\":true"),
+        "{}",
+        retry.text
+    );
+    assert_eq!(
+        teams
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == "heart on photo")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_tapback_retry_accepts_the_same_peer_after_an_address_change() {
+    let w = World::new();
+    let first = w.start("mini");
+    let record = json!({"id":"peer","name":"Peer","trustLevel":"family",
+        "externalIds":[{"provider":"a2a-agent","externalId":"did:key:current"}],
+        "retiredDids":{"did:key:retired":"did:key:current"}});
+    std::fs::write(w.root("mini").join("friends/peer.json"), record.to_string()).unwrap();
+    let sent = Arc::default();
+    let peer = Phone {
+        sent: Arc::clone(&sent),
+        chat: Arc::default(),
+        clock: w.clock.clone(),
+        unconfirmed: false,
+    };
+    let _client = w.connect_as("a2a", &first, Capabilities::default(), Arc::new(peer));
+    let input = json!({"sense":"a2a","conversation_id":"did:key:retired","text":"At seven.","react":"heart","react_to":"photo"});
+    for _ in 0..2 {
+        let out = tapback_from(&first, &input).join().unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let receipt: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(receipt["delivered"], true);
+        assert_eq!(receipt["reacted"], false);
+    }
+    assert_eq!(sent.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_resumed_tapback_with_text_credits_the_bare_chat_id() {
+    use ouro_core::{ContentBlock as Block, Message};
+    let (_world, first, _second, teams) = teams_on_the_first();
+    let input = json!({"sense":"teams","conversation_id":"teams:chat-ari","react":"heart","react_to":"photo","text":"At seven."});
+    let mut req = TurnRequest::new("session-1", "Answer and react.");
+    req.trust = Trust::Family;
+    req.inbound_key = Some("send".into());
+    let saved = json!([
+        Message::user_text(&req.message).with_id("turn:send"),
+        Message::assistant(vec![Block::tool_use(
+            "call_0",
+            "send_message",
+            input.clone()
+        )])
+        .with_id("step_1"),
+    ]);
+    first
+        .store
+        .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
+        .unwrap();
+    let out = tapback_from(&first, &input).join().unwrap();
+    assert!(!out.is_error, "{}", out.content);
+    let report = first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    assert_eq!(report.delivered.len(), 1);
+    assert!(report.delivered[0].is_to("teams", "chat-ari"));
+    assert_eq!(*teams.sent.lock().unwrap(), ["At seven.", "heart on photo"]);
+}
+
+#[test]
+fn a_tapback_with_handed_text_survives_interruption_without_delivery_credit() {
+    use ouro_core::{ContentBlock as Block, Message};
+    let (w, first, second, teams) = teams_on_the_first();
+    let hangs = w.hang_next();
+    assert!(teams.sense.send_inbound(&w.in_teams()).unwrap().accepted);
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while first.asked("question one") == 0 {
+        assert!(std::time::Instant::now() < until, "the turn never began");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let input = json!({"sense":"teams","conversation_id":"a:chat","react":"heart","react_to":"photo","text":"At seven."});
+    let mut req = TurnRequest::new("session-1", "Answer and react.");
+    req.trust = Trust::Family;
+    req.inbound_key = Some("handoff".into());
+    let saved = json!([
+        Message::user_text(&req.message).with_id("turn:handoff"),
+        Message::assistant(vec![Block::tool_use(
+            "call_0",
+            "send_message",
+            input.clone()
+        )])
+        .with_id("step_1"),
+    ]);
+    first
+        .store
+        .put_session_history_blob_cas_if_no_active_approval(&req.session, &saved.to_string(), 0)
+        .unwrap();
+    let out = tapback_from(&first, &input).join().unwrap();
+    let again = until_sent(&w, &[&first, &second], tapback_from(&second, &input));
+    let report = first.daemon.run_turn(&req, &SyntheticModel).unwrap();
+    let resumed = first
+        .store
+        .session_history_blob(&req.session)
+        .unwrap()
+        .unwrap();
+    let steps: Vec<Message> = serde_json::from_str(&resumed).unwrap();
+    hangs.store(false, SeqCst);
+    assert!(first.host.wait_idle(Duration::from_secs(30)));
+    assert!(!again.is_error, "{}", again.content);
+    let handed: Value = serde_json::from_str(&again.content).unwrap();
+    assert_eq!(handed["handed"], true);
+    assert_eq!(handed["reacted"], true);
+    assert!(handed.get("delivered").is_none());
+    assert_eq!(
+        serde_json::from_str::<Value>(&out.content).unwrap()["handed"],
+        true
+    );
+    let Block::ToolResult {
+        content, is_error, ..
+    } = &steps[2].content[0]
+    else {
+        panic!("missing result")
+    };
+    println!("Interrupted handoff: {content}");
+    assert!(!is_error);
+    let receipt: Value = serde_json::from_str(content).unwrap();
+    assert_eq!(receipt["handed"], true);
+    assert_eq!(receipt["reacted"], true);
+    assert!(receipt.get("delivered").is_none() && report.delivered.is_empty());
+    assert_eq!(
+        teams
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| *s == "heart on photo")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_forwarded_tapback_with_a_lost_receipt_stays_uncertain_and_is_not_repeated() {
+    let w = World::new();
+    let (first, second) = (w.start("mini"), w.start("studio"));
+    let teams = w.teams_that(&first, true);
+    let up = [&first, &second];
+    w.pass(MINUTE, &up);
+    let input =
+        json!({"sense":"teams","conversation_id":"chat-ari","react":"heart","react_to":"photo"});
+    for copy in [&second, &second, &first] {
+        let out = until_sent(&w, &up, tapback_from(copy, &input));
+        println!(
+            "Lost receipt: {}; posts: {:?}",
+            out.content,
+            teams.sent.lock().unwrap()
+        );
+        assert!(out.is_error && out.content.contains("unconfirmed"));
+        assert!(!out.content.contains("Nothing was sent"));
+        assert_eq!(*teams.sent.lock().unwrap(), ["heart on photo"]);
+    }
+    teams.sense.shutdown();
+    until_teams_is_gone(&first);
+    let moved = w.teams_on(&second);
+    w.pass(MINUTE, &up);
+    let again = until_sent(&w, &up, tapback_from(&first, &input));
+    assert!(again.is_error && again.content.contains("unconfirmed"));
+    assert_eq!(sent_by(&moved), 0);
 }
 
 /// Windows moves no folder while a file in it is open, and the copies' git may have one open.
@@ -4703,6 +5403,7 @@ mod phone {
                     key,
                     &input,
                     &[],
+                    false,
                     &cancel,
                 )
             })

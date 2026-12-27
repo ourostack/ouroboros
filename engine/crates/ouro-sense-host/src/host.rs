@@ -91,6 +91,8 @@ use decisions::{
     stored_payload_matches_approval,
 };
 
+/// Why a chat has no tapback, when its sense can't put one there.
+pub const NO_REACTIONS: &str = "this sense does not support reactions";
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How long to wait for a message's receipt. A sense may upload its `files` one at a time.
@@ -1144,6 +1146,13 @@ impl Host {
         let open = lock(&self.inner.approvals);
         let open = open.iter().filter(|(_, p)| p.prompt.expires_at_ms > now);
         open.map(|(chat, _)| chat.clone()).collect()
+    }
+
+    /// Whether the sense is connected and can put a reaction on a message.
+    pub fn takes_reactions(&self, sense_id: &str) -> bool {
+        lock(&self.inner.links)
+            .get(sense_id)
+            .is_some_and(|l| l.is_open() && l.capabilities.reactions)
     }
 
     /// Whether the connected sense declared `action` at its handshake.
@@ -5730,9 +5739,10 @@ impl Host {
         Some((message_id, now.saturating_sub(at)))
     }
 
-    /// A tapback only reaches the turn's own chat, never one from tool input.
-    /// Never retry an unconfirmed reaction: some transports toggle it on a second call.
-    pub fn react_to_message(&self, to: &ReplyTo, name: &str, inbound: &str) -> Result<(), String> {
+    /// `action` identifies one tapback across retries, not a text delivery.
+    /// Never retry an unconfirmed reaction: some transports toggle it on a second call. One the
+    /// sense can't take is journaled as cleared, so a later look knows it never went out.
+    pub fn react_to_message(&self, to: &ReplyTo, name: &str, action: &str) -> Result<(), String> {
         let target = to
             .message_id
             .as_deref()
@@ -5740,10 +5750,7 @@ impl Host {
             .ok_or("no message id")?;
         self.check_unprompted(&to.sense)?;
         let link = self.link_for(&to.sense).map_err(|e| e.to_string())?;
-        if !link.capabilities.reactions {
-            return Err("this sense does not support reactions".into());
-        }
-        let key = format!("reaction:{inbound}");
+        let key = format!("reaction:{action}");
         let p = ReactionParams {
             meta: SenseLink::blank_meta(),
             idempotency_key: key.clone(),
@@ -5771,6 +5778,12 @@ impl Host {
                 .receipt
                 .map(|_| ())
                 .ok_or_else(|| "previous delivery unconfirmed".into());
+        }
+        if !link.capabilities.reactions {
+            store
+                .clear_side_effect(&key, self.now())
+                .map_err(|e| e.to_string())?;
+            return Err(NO_REACTIONS.into());
         }
         match link.request(method::REACTION, &p, SEND_TIMEOUT) {
             Ok(receipt) => store

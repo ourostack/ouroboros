@@ -1,0 +1,1 @@
+An agent can now put a heart on one message and answer another in the same turn. `send_message` accepts `react` and `react_to` with or without text. If the chat cannot take a reaction, the text still goes through and the result says what happened.
