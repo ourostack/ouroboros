@@ -1,17 +1,92 @@
 import { describe, expect, it, vi } from "vitest"
+import { existsSync, mkdtempSync, readFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { getEventListeners } from "node:events"
 
 vi.mock("../../heart/identity", () => ({
+  DEFAULT_AGENT_CONTEXT: { maxTokens: 80000, contextMargin: 20 },
   getAgentName: () => "shell-fixture",
-  getAgentRoot: () => process.cwd(),
+  getAgentRoot: () => tmpdir(),
   loadAgentConfig: () => ({ shell: { defaultTimeout: 30000 } }),
 }))
 
+import { runAgent, type ProviderRuntime } from "../../heart/core"
+import { FrontendSessionService } from "../../heart/frontend-session-service"
+import { withTurnExecutionLease } from "../../heart/turn-execution-lease"
+import { execTool } from "../../repertoire/tools"
+import { getShellSession, tailShellSession } from "../../repertoire/shell-sessions"
 import { shellToolDefinitions } from "../../repertoire/tools-shell"
 
 const shell = shellToolDefinitions.find(entry => entry.tool.function.name === "shell")!
 const nodeCommand = (source: string) => `exec ${JSON.stringify(process.execPath)} -e '${source}'`
 
 describe("foreground shell process boundary", () => {
+  it.skipIf(process.platform === "win32")("Stop frees the same chat for its next turn and ends the shell and its child", async () => {
+    const home = mkdtempSync(join(tmpdir(), "shell-turn-"))
+    const owner = { agentName: "shell-fixture", agentRoot: home, signin: async () => undefined }
+    const command = 'printf started; sleep 6 & echo "$$ $!" > ready; wait'
+    const call = (id: string, name: string, args: Record<string, string>) => ({
+      content: "", outputItems: [], toolCalls: [{ id, name, arguments: JSON.stringify(args) }],
+    })
+    const output = vi.fn()
+    const provider: ProviderRuntime = {
+      id: "minimax", model: "shell-fixture", client: {}, capabilities: new Set(),
+      streamTurn: vi.fn()
+        .mockResolvedValueOnce(call("long", "shell", { command }))
+        .mockResolvedValueOnce(call("next", "shell", { command: "printf ready" }))
+        .mockResolvedValueOnce(call("answer", "settle", { answer: "ready", intent: "complete" })),
+      appendToolOutput: output, resetTurnState: vi.fn(), ping: vi.fn(), classifyError: () => "unknown",
+    }
+    const service = new FrontendSessionService({
+      runner: ({ signal, channel, userMessage }) => withTurnExecutionLease(async () => {
+        const result = await runAgent([{ role: "user", content: userMessage }], {
+          onModelStart: vi.fn(), onModelStreamStart: vi.fn(), onTextChunk: vi.fn(), onReasoningChunk: vi.fn(),
+          onToolStart: vi.fn(), onToolEnd: vi.fn(), onError: vi.fn(),
+        }, channel, signal, { providerRuntimeOverride: provider, toolContext: owner })
+        return { response: "", turnOutcome: result.outcome, deliveries: [], deliveryFailures: [], ponderDeferred: false }
+      }, signal),
+    })
+    const chat = { agent: owner.agentName, friendId: "fixture", channel: "cli" as const, sessionKey: "chat", ephemeral: true }
+    const first = service.runTurn({ ...chat, turnId: "first", message: "Run the long command" })
+    const pids = await vi.waitFor(() => {
+      const ready = readFileSync(join(home, "ready"), "utf8").trim()
+      expect(ready).toMatch(/^[1-9]\d* [1-9]\d*$/)
+      return ready.split(" ").map(Number)
+    }, { timeout: 3000 })
+    for (const pid of pids) expect(process.kill(pid, 0)).toBe(true)
+    const stoppedAt = performance.now()
+    expect(service.cancelTurn("first")).toBe(true)
+    expect((await first).outcome).toBe("aborted")
+    expect(performance.now() - stoppedAt).toBeLessThan(2000)
+    expect((await service.runTurn({ ...chat, turnId: "second", message: "Check again" })).outcome).toBe("settled")
+    expect(output).toHaveBeenCalledWith("next", "ready")
+    expect(output).toHaveBeenCalledWith("long", expect.stringContaining("(code: command-cancelled)\nstdout:\nstarted"))
+    await vi.waitFor(() => {
+      for (const pid of pids) expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
+    })
+  }, 10000)
+
+  it("does not launch a foreground command if the turn stopped before dispatch", async () => {
+    const home = mkdtempSync(join(tmpdir(), "shell-before-dispatch-"))
+    const context = { signin: async () => undefined, agentName: "shell-fixture", agentRoot: home, signal: AbortSignal.abort() }
+    await expect(execTool("shell", { command: "printf unexpected > started" }, context)).rejects.toThrow("command-cancelled")
+    expect(existsSync(join(home, "started"))).toBe(false)
+  })
+
+  it("lets an explicitly backgrounded job finish after its turn stops", async () => {
+    const controller = new AbortController()
+    const owner = { agentName: "shell-fixture", agentRoot: tmpdir(), signin: async () => undefined, signal: controller.signal }
+    const command = nodeCommand('setTimeout(() => process.stdout.write("finished"), 200)')
+    const { id } = JSON.parse(await execTool("shell", { command, background: true }, owner))
+    const job = getShellSession(id, owner)!
+    expect(job.status).toBe("running")
+    controller.abort()
+    await vi.waitFor(() => expect(getShellSession(id, owner)).toMatchObject({ status: "exited", exitCode: 0 }), { timeout: 3000 })
+    expect(tailShellSession(id, owner)).toBe("finished")
+    expect(() => process.kill(job.pid!, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
+  })
+
   it("keeps the receiver event loop responsive while a foreground command is running", async () => {
     const events: string[] = []
     const tick = new Promise<void>(resolve => setTimeout(() => { events.push("receiver-tick"); resolve() }, 0))
@@ -22,24 +97,33 @@ describe("foreground shell process boundary", () => {
     expect(events).toEqual(["receiver-tick", "shell-completed"])
   })
 
-  it("rejects failed commands with their stdout and stderr intact", async () => {
-    await expect(Promise.resolve().then(() => shell.handler({ command: nodeCommand('process.stdout.write("partial"); process.stderr.write("failure"); process.exit(7)') })))
-      .rejects.toMatchObject({ stdout: "partial", stderr: "failure" })
+  it.each([false, true])("rejects failures with both streams intact (cancellable: %s)", async (cancellable) => {
+    const controller = new AbortController()
+    const command = nodeCommand('process.stdout.write("partial"); process.stderr.write("failure"); process.exitCode = 7')
+    const context = cancellable ? { signin: async () => undefined, signal: controller.signal } : undefined
+    await expect(shell.handler({ command }, context)).rejects.toMatchObject({ code: 7, stdout: "partial", stderr: "failure" })
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
   })
 
-  it("closes unused stdin so foreground commands can finish on EOF", async () => {
+  it.each([false, true])("closes unused stdin so foreground commands can finish on EOF (cancellable: %s)", async (cancellable) => {
+    const controller = new AbortController()
+    const context = cancellable ? { signin: async () => undefined, signal: controller.signal } : undefined
     expect(await shell.handler({
       command: nodeCommand('process.stdin.resume(); process.stdin.on("end", () => process.stdout.write("eof"))'),
       timeout_ms: "500",
-    })).toBe("eof")
+    }, context)).toBe("eof")
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
   })
 
-  it("enforces a foreground timeout without blocking unrelated receiver work", async () => {
+  it.each([false, true])("enforces a foreground timeout without blocking receiver work (cancellable: %s)", async (cancellable) => {
+    const controller = new AbortController()
+    const context = cancellable ? { signin: async () => undefined, signal: controller.signal } : undefined
     let ticked = false
     const tick = new Promise<void>(resolve => setTimeout(() => { ticked = true; resolve() }, 0))
-    await expect(Promise.resolve().then(() => shell.handler({
+    await expect(shell.handler({
       command: nodeCommand('setTimeout(() => {}, 5000)'), timeout_ms: "100",
-    }))).rejects.toBeInstanceOf(Error)
+    }, context)).rejects.toThrow("command-timed-out")
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0)
     expect(ticked).toBe(true)
     await tick
   })
