@@ -2250,9 +2250,15 @@ impl Host {
         if !lock(&self.inner.active_keys).insert(job.key.clone()) {
             return;
         }
+        self.inner.queued.fetch_add(1, Ordering::SeqCst);
+        if self.answered_retry(&job) {
+            self.mark_peer_answer(&job.key);
+            self.complete_elsewhere(&job.key);
+            self.release(&job.key);
+            return;
+        }
         let ck = conv_key(&job.params.transport, &job.params.conversation_id);
         let transport = job.params.transport.clone();
-        self.inner.queued.fetch_add(1, Ordering::SeqCst);
         let now = self.now();
         let unread = (job.steer.is_some() && !job.files.is_empty()).then(|| job.clone());
         let owed = self.owes_a_word(&job, &ck).then(|| (now, job.clone()));
@@ -3051,6 +3057,10 @@ impl Host {
         {
             return;
         }
+        // Teams can buffer the start of a stream before it shows any words.
+        if !stream.shown && self.answered_batch(ctx.job) {
+            return;
+        }
         let kind = if stream.id.is_none() {
             stream.id = Some(stream_id(ctx));
             OutboundKind::StreamStart
@@ -3059,7 +3069,8 @@ impl Host {
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
         let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
-        if sent.is_ok() {
+        if let Ok(receipt) = sent {
+            stream.shown |= !receipt.external_message_id.is_empty();
             self.note_writing(ctx.job, true, true);
         }
     }
@@ -3071,6 +3082,10 @@ impl Host {
         self.note_writing(ctx.job, false, false);
         let shows = &ctx.link.capabilities;
         if !shows.typing || !shows.streaming_edits {
+            return;
+        }
+        if !stream.shown && self.answered_batch(ctx.job) {
+            *stream = StreamState::default();
             return;
         }
         let said = std::mem::take(stream);
@@ -3224,7 +3239,9 @@ impl Host {
                 self.deliver(ctx, kind, stream_id, &t, None)
             }
             TurnReply::Silent | TurnReply::Sent => {
-                if let (Some(id), Some(started)) = (stream_id, stream) {
+                if let (Some(id), Some(started)) = (stream_id, stream)
+                    && (started.shown || !self.answered_batch(ctx.job))
+                {
                     // Finish the display only. A failed edit must never resend it as a message.
                     let _ = self.send_outbound_unjournaled(
                         ctx,
@@ -6983,6 +7000,7 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+    shown: bool,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a

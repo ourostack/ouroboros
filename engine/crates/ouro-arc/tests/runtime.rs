@@ -363,6 +363,46 @@ fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
     assert!(row.receipt.is_none());
 }
 
+#[test]
+fn a_peer_answer_settles_only_its_own_message_even_after_a_failed_attempt() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let payload = json!({"params": {"conversation_id": "c", "content_blocks": [{"kind":"text","text":"Hi"}]}});
+    for key in ["earlier", "retried", "running"] {
+        s.record_inbound(&inbound(key, &payload), 98).unwrap();
+        s.begin_turn(key, 2, 99).unwrap();
+        if key != "running" {
+            s.fail_turn(key, "interrupted", 2).unwrap();
+        }
+        if key != "earlier" {
+            s.mark_answered_elsewhere(key, 100).unwrap();
+        }
+        s.complete_turn(key).unwrap();
+    }
+    let owed = s.owed_inbound(0).unwrap();
+    assert_eq!(owed[0].messages.len(), 1);
+    assert_eq!(owed[0].messages[0].inbound_key, "earlier");
+}
+
+#[test]
+fn copies_see_when_the_answer_to_a_whole_burst_never_left() {
+    let b = bundle();
+    let s = store_in(b.path());
+    for key in ["one", "two"] {
+        s.record_inbound(&inbound(key, &json!({})), 98).unwrap();
+    }
+    s.begin_turn("one", 1, 99).unwrap();
+    s.join_turn("one", "two", 99).unwrap();
+    s.begin_side_effect(&attempt("out:one:1", true, false), 100)
+        .unwrap();
+    s.mark_unsent("out:one:1", 101).unwrap();
+    s.complete_turn("one").unwrap();
+    s.complete_turn("two").unwrap();
+    let turns = s.recent_turns(0, 2).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert!(turns.iter().all(|t| t.went_out == Some(false)), "{turns:?}");
+}
+
 /// One part of an answer landed and a later one may not have: the message is still owed, and so
 /// is one that joined its turn, until the lost part turns out to have arrived.
 #[test]

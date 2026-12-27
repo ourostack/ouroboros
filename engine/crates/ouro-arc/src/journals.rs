@@ -10,7 +10,7 @@ use crate::backoff::{
 };
 use crate::error::{ArcError, Result};
 use crate::machine::remembered;
-use crate::owed::{joined_flag, waited_flag};
+use crate::owed::{TURNS_WITH_ANSWERER, joined_flag, waited_flag};
 use crate::store::{ArcStore, Tx};
 use crate::util::{day_from_ms, from_i64, to_i64};
 use rusqlite::{OptionalExtension, params, params_from_iter};
@@ -170,7 +170,7 @@ pub struct RecentTurn {
 fn recent_turns_sql() -> String {
     let answered = crate::owed::answered_sql("i.idempotency_key");
     format!(
-        "\
+        "{TURNS_WITH_ANSWERER}
 SELECT i.idempotency_key,
        coalesce(i.transport || ':' || json_extract(i.payload, '$.params.conversation_id'),
                 json_extract(i.payload, '$.session'), ''),
@@ -189,9 +189,9 @@ SELECT i.idempotency_key,
                         AND EXISTS (SELECT 1 FROM control_flags f
                                     WHERE f.name = 'unsent:' || j.idempotency_key AND f.value = 1)))
         FROM side_effect_journal j
-        WHERE j.idempotency_key > 'out:' || i.idempotency_key || ':'
-        AND j.idempotency_key < 'out:' || i.idempotency_key || ';')
-FROM inbound_journal i JOIN turn_attempts t ON t.inbound_key = i.idempotency_key
+        WHERE j.idempotency_key > 'out:' || t.answerer || ':'
+        AND j.idempotency_key < 'out:' || t.answerer || ';')
+FROM inbound_journal i JOIN turns t ON t.inbound_key = i.idempotency_key
 WHERE i.received_at_ms >= ?1
 ORDER BY i.seq DESC LIMIT ?2"
     )
