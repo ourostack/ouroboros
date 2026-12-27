@@ -131,7 +131,7 @@ struct Record {
     active: Option<Run>,
     last: Option<Interruption>,
     seen_panic: Option<u64>,
-    /// A panic no start has reported yet: the active run's, or that of a start that never served.
+    /// The panic of a start that never served, when no start has reported it yet.
     #[serde(skip)]
     panicked: Option<Run>,
 }
@@ -150,7 +150,17 @@ fn save(root: &Path, path: &str, value: &impl Serialize) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(root.join("state"))?;
     serde_json::to_writer(&mut file, value)?;
     file.as_file().sync_all()?;
-    file.persist(root.join(path))?;
+    // Windows refuses while a `status` has the old file open, which is over in a moment.
+    let mut tries = 0;
+    while let Err(e) = file.persist(root.join(path)) {
+        // 5 tries, 20 ms apart: Claude 2026-12-27, far longer than reading a small file; guess.
+        tries += 1;
+        if tries == 5 {
+            return Err(e.error);
+        }
+        file = e.file;
+        std::thread::sleep(Duration::from_millis(20));
+    }
     Ok(())
 }
 
@@ -163,10 +173,10 @@ impl Record {
             && Some(panic.id) != record.seen_panic
         {
             record.seen_panic = Some(panic.id);
-            if record.active.as_ref().is_some_and(|run| run.id == panic.id) {
-                record.active = None;
+            match &mut record.active {
+                Some(run) if run.id == panic.id => *run = panic,
+                _ => record.panicked = Some(panic),
             }
-            record.panicked = Some(panic);
         }
         Ok(record)
     }
@@ -189,7 +199,9 @@ fn latest(root: &Path) -> io::Result<Option<Interruption>> {
     // During startup the lock can already belong to the replacement, while the
     // record still names the process that died.
     let died = record.panicked.or_else(|| {
-        (record.active).filter(|run| stopped || !ouro_core::turn::is_os_pid_alive(run.pid))
+        (record.active).filter(|run| {
+            stopped || run.panic_at_ms.is_some() || !ouro_core::turn::is_os_pid_alive(run.pid)
+        })
     });
     if let Some(run) = died {
         return Ok(Some(Interruption::new(root, run, None)));
@@ -267,7 +279,7 @@ impl Daemon {
             .create(true)
             .truncate(false)
             .open(root.join(LOCK))?;
-        // Let an outgoing process finish its final sync and say that it stopped cleanly.
+        // Let an outgoing process say that it stopped cleanly.
         let give_up = Instant::now() + OUTGOING_WAIT;
         while let Err(e) = lock.try_lock() {
             match e {
@@ -276,6 +288,17 @@ impl Daemon {
                 }
                 e => return Err(e.into()),
             }
+        }
+        // This start may panic too, and there is one panic file. Keep what it says of a run that
+        // served.
+        if let Ok(record) = Record::read(root)
+            && record.panicked.is_none()
+            && record
+                .active
+                .as_ref()
+                .is_some_and(|run| run.panic_at_ms.is_some())
+        {
+            save(root, RECORD, &record)?;
         }
         Ok(Arc::new(Foreground {
             root: root.to_owned(),
@@ -350,7 +373,7 @@ impl Daemon {
         }
     }
 
-    /// Called after foreground cleanup, or before re-raising a handled stop signal.
+    /// Called as soon as the daemon is asked to stop: what its cleanup does isn't an interruption.
     pub fn finish_run(&self) {
         if let Some(active) = &self.foreground {
             active.finished.get_or_init(|| {

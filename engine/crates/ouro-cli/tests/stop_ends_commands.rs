@@ -346,6 +346,41 @@ fn a_start_that_panics_does_not_hide_the_death_before_it() {
 }
 
 #[test]
+fn a_panic_is_still_told_when_the_next_start_panics_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let run = |id: u64, place: &str| json!({"id": id, "pid": 1, "started_at_ms": 1000, "panic_at_ms": 2000, "panic_at": place});
+    let mut served = run(7, "");
+    served["panic_at_ms"] = json!(null);
+    served["panic_at"] = json!(null);
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("state/daemon-run.json"),
+        json!({"active": served, "last": null, "seen_panic": null}).to_string(),
+    )
+    .unwrap();
+    let panic = root.join("state/daemon-panic.json");
+    std::fs::write(&panic, run(7, "served.rs:1").to_string()).unwrap();
+    // This start is refused after it takes the lock, as one that panics would be.
+    let blocked = root.join("state/daemon.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let mut failed = spawn(&root);
+    assert!(!wait_for("refused startup exits", || failed.0.try_wait().unwrap()).success());
+    std::fs::remove_dir(&blocked).unwrap();
+    std::fs::write(&panic, run(8, "starting.rs:1").to_string()).unwrap();
+    let (_next, client) = start(&root);
+    let last = client.status().unwrap()["last_interruption"].clone();
+    assert_eq!(last["panic_at"], "starting.rs:1");
+    let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    let told = store.list_scheduled_tasks().unwrap();
+    assert_eq!(told.len(), 2);
+    assert!(told.iter().any(|t| t.prompt.contains("served.rs:1")));
+    assert!(told.iter().any(|t| t.prompt.contains("starting.rs:1")));
+}
+
+#[test]
 fn a_daemon_waits_briefly_for_the_one_before_it_and_starts_either_way() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
