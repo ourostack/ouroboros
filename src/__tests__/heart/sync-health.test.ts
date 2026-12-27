@@ -233,6 +233,19 @@ describe("checkBundleSyncHealth", () => {
       expect(read()).toEqual([expect.stringContaining("recovered"), expect.stringContaining("SSH key")])
     })
 
+    it("does not infer a successful push from a restore or conflict record alone", () => {
+      const { row, failure, read, check } = fixture()
+      const restore = failure("incomplete", 0, "repair_restore_incomplete")
+      const push = { firstFailedAt: new Date(now - 60 * 60_000).toISOString(), consecutiveFailures: 2, cause: "unknown" as const, exitCode: 128 }
+      check({ ...row, failure: { ...restore, push } })
+      const notices = read()
+      expect(notices).toEqual([expect.stringContaining("exit code 128")])
+      expect(notices[0]).not.toContain("ouro status")
+      check({ ...row, failure: restore })
+      check({ ...row, failure: failure("conflict", 0, "pull_rebase_conflict") })
+      expect(read()).toEqual([])
+    })
+
     it.each([
       ["push_rejected", "non-fast-forward", "branch moved ahead"],
       ["auth-failed", "Authentication failed", "refused authentication"],
