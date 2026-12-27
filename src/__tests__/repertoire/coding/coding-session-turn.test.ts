@@ -49,7 +49,7 @@ function orca(duringLaunch: () => Promise<void> = async () => undefined) {
     listTerminals: async () => [{ handle: `term_${handle}`, tabId: "tab", leafId: "leaf" }],
     listAgents: async () => { await duringLaunch(); return [{ state: "working", paneKey: "tab:leaf" }] },
     readTerminal: async () => ({ status: "running", tail: "" }),
-    closeTerminal: vi.fn(async () => undefined),
+    closeTerminal: vi.fn(async (_handle: string) => undefined),
   }
   const manager = new OrcaCodingSessionManager({ agentName: "ada", cli: cli as never, stateFilePath: stateFile, launchStartTimeoutMs: 0 })
   getCodingSessionManager.mockReturnValue(manager)
@@ -88,12 +88,14 @@ describe("a coding session started from a friend's turn", () => {
     expect(await turnOfCallFrom({ ORCA_TERMINAL_HANDLE: "term_1", ORCA_PANE_KEY: "tab:leaf" })).toBe(turn)
   })
 
-  it("isn't started when its turn can't be kept", async () => {
+  it("is stopped at once when its turn can't be kept", async () => {
     fs.mkdirSync(path.dirname(stateFile), { recursive: true })
     fs.writeFileSync(path.join(path.dirname(stateFile), "orca-turns"), "in the way")
     const { manager, cli } = orca()
-    await expect(spawnFromAFriendsTurn()).rejects.toThrow("the agent never started")
-    expect(cli.closeTerminal).toHaveBeenCalledTimes(2)
+    await expect(spawnFromAFriendsTurn()).rejects.toThrow("so its tab was closed")
+    expect(cli.closeTerminal.mock.calls).toEqual([["term_1"]])
+    cli.closeTerminal.mockRejectedValueOnce(new Error("busy"))
+    await expect(spawnFromAFriendsTurn()).rejects.toThrow("close it by hand")
     expect(manager.listSessions()).toEqual([])
   })
 
