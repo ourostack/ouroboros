@@ -20,8 +20,8 @@ use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_WATCHING, day_from_ms, lifecycle_open, record_due_ms,
-    record_time_ms,
+    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, day_from_ms, lifecycle_open,
+    record_due_ms, record_time_ms,
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
@@ -165,14 +165,9 @@ impl View<'_> {
             };
             board.cards_unknown = open.partial;
             board.remote_unknown = self.copies.is_some_and(|copies| !copies.observing());
-            let work = running.and_then(|rows| self.work(since, open, &active, &rows, now_ms));
-            match work {
-                Ok((work, unnamed)) => {
-                    board.work = work;
-                    board.unnamed = unnamed;
-                }
-                Err(_) => board.work_unknown = true,
-            }
+            let work =
+                running.and_then(|rows| self.work(&mut board, since, open, &active, &rows, now_ms));
+            board.work_unknown = work.is_err();
         }
         board
     }
@@ -326,26 +321,19 @@ impl View<'_> {
     /// watches that name no card, on any machine: each may cover any of them.
     fn work(
         &self,
+        board: &mut NowBoard,
         mut since: BTreeMap<String, u64>,
         open: &OpenCards,
         active: &[ActiveTurn],
         running: &[RunningInbound],
         now_ms: u64,
-    ) -> ouro_arc::Result<(Vec<Work>, Vec<String>)> {
+    ) -> ouro_arc::Result<()> {
         // A paused card can still keep a person's ask. Leave the ask visible, not an idle warning.
         since.retain(|id, _| !id.contains('/') || open.updated.contains_key(id));
-        if since.is_empty() && open.updated.is_empty() {
-            return Ok(Default::default());
-        }
         let mut targets: BTreeMap<_, _> =
             since.into_iter().map(|(id, at)| (id, Some(at))).collect();
         for id in open.updated.keys() {
             targets.entry(id.clone()).or_default();
-        }
-        // A malformed row must not silently disappear and make a card look idle.
-        let mut watches = HashMap::new();
-        for r in self.arc.list(KIND_JOB_MONITORS)? {
-            watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
         }
         let mut tasks: Vec<_> = self
             .arc
@@ -354,12 +342,35 @@ impl View<'_> {
             .into_iter()
             .map(|r| r.body)
             .collect();
+        let mut there = self.copies.map(Copies::watching).unwrap_or_default();
+        there.retain(|(on, w)| {
+            if w.paused {
+                board
+                    .paused_watches
+                    .push((w.id.clone(), place(on, &w.what)));
+            }
+            !w.paused
+        });
+        if targets.is_empty() && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
+            return Ok(());
+        }
+        // A malformed row must not silently disappear and make a card look idle.
+        let mut watches = HashMap::new();
+        for r in self.arc.list(KIND_JOB_MONITORS)? {
+            watches.insert(r.id, serde_json::from_value::<JobMonitor>(r.body)?);
+        }
         tasks.retain(|t| {
             let over = |m: &JobMonitor| m.done || monitors::kept_by(self.arc, t, m).is_some();
+            if t.status == TASK_PAUSED && watches.get(&t.id).is_some_and(|m| !over(m)) {
+                board.paused_watches.push((t.id.clone(), t.prompt.clone()));
+            }
             t.enabled
                 && matches!(t.status.as_str(), "active" | "running" | TASK_WATCHING)
                 && !watches.get(&t.id).is_some_and(over)
         });
+        if targets.is_empty() {
+            return Ok(());
+        }
         tasks.sort_by_key(|t| t.next_run_ms.unwrap_or(u64::MAX));
         let live: Vec<(&ScheduledTask, String)> = tasks
             .iter()
@@ -371,21 +382,19 @@ impl View<'_> {
             })
             .collect();
         let sessions = self.sessions(&targets, active, running, &live)?;
-        let there = self.copies.map(Copies::watching).unwrap_or_default();
-        let mut unnamed = Vec::new();
         for (task, words) in &live {
             if watches.get(&task.id).is_some_and(|m| m.max_wakes > 1)
                 && !open.updated.keys().any(|id| names(words, id))
             {
-                unnamed.push(task.prompt.clone());
+                board.unnamed.push(task.prompt.clone());
             }
         }
         for (on, watch) in &there {
             if watch.standing && watch.cards.is_empty() {
-                unnamed.push(place(on, &watch.what));
+                board.unnamed.push(place(on, &watch.what));
             }
         }
-        let work = targets
+        board.work = targets
             .iter()
             .filter_map(|(id, asked)| {
                 let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
@@ -432,7 +441,7 @@ impl View<'_> {
                 (asked.is_some() || work.idle()).then_some(work)
             })
             .collect();
-        Ok((work, unnamed))
+        Ok(())
     }
 
     /// Only asks need ended sessions. For other cards, read a lane's history only if it's

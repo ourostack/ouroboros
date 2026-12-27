@@ -193,6 +193,10 @@ A copy that can't reach the bundle's git remote, or can't read a note because it
 
 A background job, a watch and an unfinished turn stay with the machine that started them for good, because their processes are there. Another copy never restarts or stops one: `job_kill` there says which machine it runs on. If that machine is lost, its jobs and watches are lost with it.
 
+**Pause a watch without cancelling it.** On the machine shown by `list_scheduled_tasks`, use `tune_watch {"id":"<watch-id>","status":"paused"}`. The scheduler saves the pause, stops the job and holds even an already queued wake across restarts. If a wake is running, wait for that turn to finish and try again. The board and task list say `paused`. Stopping a process by hand does not save a pause.
+
+Set `status` to `watching` with the same id to resume. The watch keeps its unread output or events, pending matches, remaining wakes and original expiry. The scheduler starts a stopped command afresh under its original policy, so scripts need their own checkpoint to keep progress outside the watch. If the deadline passed while paused, the scheduler settles the watch on resume without starting the command. An expired event watch keeps confirmed matches but skips the unread event backlog, whose lines may be undated. `cancel_scheduled_task` ends a paused watch permanently.
+
 Commands started by `shell` get `OURO_SESSION_ID` so shared tools can group log entries by session without recording a chat ID or contact details. Foreground commands, background jobs and `wake_on` watches from the same session share one opaque value. It stays the same across restarts and agent renames as long as the agent keeps its local database. A relaunched watch keeps its starter's ID even if it wakes a different chat. Any command can change its environment, so never use this value to grant access.
 
 On Unix, foreground commands, background jobs and `wake_on` watches start with `umask 022`. New files normally get `0644` and directories `0755`. A command can set a stricter mask, such as `umask 077` for private output. The daemon, its job logs and exit files, and MCP servers keep their existing defaults.
