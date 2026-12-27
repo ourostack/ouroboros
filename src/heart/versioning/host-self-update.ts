@@ -105,6 +105,17 @@ export function ownMemoryStat(readFile: (file: string) => string): string | null
 }
 
 /**
+ * Node's arguments for one unattended pass. The launcher would wait in memory for the whole pass, and the pass counts
+ * that against the room it needs to switch (#3856), so run the selected release itself. The launcher is only needed
+ * to put `CurrentVersion` right when it differs from the recorded choice.
+ */
+export function updaterPassArgs(selected: { entry: string; version: string | null; recorded: string | null; launcher: string }, exists: (file: string) => boolean): string[] {
+  const settled = selected.version !== null && (selected.recorded === null || selected.recorded === selected.version)
+  const start = settled && exists(selected.entry) ? ["--max-semi-space-size=1", "--optimize-for-size", selected.entry] : [selected.launcher]
+  return [...start, "self-update", "--unattended"]
+}
+
+/**
  * The updater's command line: `ionice -c 3` and `nice -n 19` in front of node
  * when this host has them, so an install yields CPU and disk to everything else.
  */
