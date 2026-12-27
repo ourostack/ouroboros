@@ -1169,6 +1169,39 @@ describe("daemon command plane branches", () => {
     }
   })
 
+  it("answers ouro msg while the turn it started still runs, and logs a turn that then fails", async () => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-operator-cli-running-"))
+    const ledgerPath = path.join(bundlesRoot, "ledger.jsonl")
+    const { daemon, processManager } = make(tmpSocketPath("daemon-operator-cli-running"), bundlesRoot, { privateRuntimePolicyDeps: privateRuntimePolicyDeps(ledgerPath, "allow") })
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot()])
+    let failTurn!: (error: Error) => void
+    const dispatchToAgent = vi.fn(() => new Promise<void>((_resolve, reject) => { failTurn = reject }))
+    ;(processManager as typeof processManager & { dispatchToAgent: typeof dispatchToAgent }).dispatchToAgent = dispatchToAgent
+    const failures = () => mockEmitNervesEvent.mock.calls.map(([event]) => event).filter((event) => event.event === "daemon.operator_message_turn_failed")
+    const before = failures().length
+
+    try {
+      const wake = await daemon.handleCommand({
+        kind: "private.wake",
+        agent: "slugger",
+        reason: "operator CLI message",
+        triggerSource: "operator-cli",
+        budgetClass: "interactive",
+        idempotencyKey: "cli:message:slugger:msg-1",
+        originRefs: [{ kind: "cli-command", id: "ouro msg" }, { kind: "daemon-receipt", id: "msg-1" }],
+      })
+      expect(wake).toMatchObject({ ok: true, message: "woke private runtime for slugger" })
+      expect(dispatchToAgent).toHaveBeenCalledOnce()
+      expect(failures()).toHaveLength(before)
+
+      failTurn(new Error("the worker exited"))
+      await vi.waitFor(() => expect(failures()).toHaveLength(before + 1))
+      expect(failures().at(-1).meta).toEqual({ agent: "slugger", error: "Error: the worker exited" })
+    } finally {
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
+  })
+
   it("builds a Shepherd wake into a private-turn request the default policy allows, and denies one without the sense reference", async () => {
     const socketPath = tmpSocketPath("daemon-shepherd-private-wake")
     const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-shepherd-wake-bundles-"))

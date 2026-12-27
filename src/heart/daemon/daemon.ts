@@ -2502,8 +2502,20 @@ export class OuroDaemon {
     await beforeDispatch?.(decision)
     await this.processManager.startAgent(command.agent)
     const message = this.buildPrivateRuntimeWorkerWakeMessage(command, decision, externalEvent)
-    if (this.processManager.dispatchToAgent) await this.processManager.dispatchToAgent(command.agent, message)
-    else this.processManager.sendToAgent?.(command.agent, message)
+    if (this.processManager.dispatchToAgent) {
+      const finished = this.processManager.dispatchToAgent(command.agent, message)
+      // `ouro msg` has queued its message and ignores the result. Waiting for the turn would keep its whole process, over
+      // 100 MB, in memory beside the job it started.
+      if (command.kind === "private.wake" && command.triggerSource === "operator-cli") {
+        finished.catch((error) => emitNervesEvent({
+          level: "warn",
+          component: "daemon",
+          event: "daemon.operator_message_turn_failed",
+          message: "the turn started for an ouro msg message failed",
+          meta: { agent: command.agent, error: String(error) },
+        }))
+      } else await finished
+    } else this.processManager.sendToAgent?.(command.agent, message)
     return {
       ok: true,
       message: `woke private runtime for ${command.agent}`,

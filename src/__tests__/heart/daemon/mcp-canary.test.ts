@@ -4,6 +4,7 @@ import type { ChildProcess, SpawnOptionsWithoutStdio } from "child_process"
 import {
   buildMcpBridgeRepairGuidance,
   classifyMcpBoundary,
+  MCP_CANARY_HEALTHY_MS,
   createMcpStatusCanaryProbe,
   DEFAULT_CANARY_TIMEOUT_MS,
   formatMcpStatusDoctorResult,
@@ -716,6 +717,23 @@ describe("mcp canary", () => {
       ok: true,
       detail: expect.stringContaining("mcp canary ok"),
     })
+  })
+
+  it("asks a bridge that answered again only after an hour, and one that failed at every check", async () => {
+    const statuses = ["daemon=running\thealth=ok", "daemon=stopped\thealth=error", "daemon=running\thealth=ok"]
+    const spawnImpl = vi.fn(() => createFakeChild(statuses.shift()!) as unknown as ChildProcess)
+    let clock = 0
+    const probe = createMcpStatusCanaryProbe({ agent: "slugger", spawnImpl }, () => clock)
+
+    const first = await probe.check()
+    clock = MCP_CANARY_HEALTHY_MS - 1
+    expect(await probe.check()).toEqual(first)
+    expect(spawnImpl).toHaveBeenCalledTimes(1)
+
+    clock = MCP_CANARY_HEALTHY_MS
+    expect((await probe.check()).ok).toBe(false)
+    expect((await probe.check()).ok).toBe(true)
+    expect(spawnImpl).toHaveBeenCalledTimes(3)
   })
 
   it("formats canary output for the CLI", () => {

@@ -604,12 +604,23 @@ export function formatMcpStatusDoctorResult(result: McpStatusCanaryResult, agent
   return lines.join("\n")
 }
 
-export function createMcpStatusCanaryProbe(options: Omit<McpStatusCanaryOptions, "spawnImpl">): SenseProbe {
+/** How long a bridge that answered counts as healthy. */
+export const MCP_CANARY_HEALTHY_MS = 60 * 60_000
+
+/**
+ * Each check starts a whole Ouro process, and the health monitor asks every minute. So a bridge that answered is asked
+ * again after an hour, and one that failed at the next check.
+ */
+export function createMcpStatusCanaryProbe(options: McpStatusCanaryOptions, now: () => number = Date.now): SenseProbe {
+  let healthy: { until: number; result: Awaited<ReturnType<SenseProbe["check"]>> } | null = null
   return {
     name: `mcp-canary:${options.agent}`,
     check: async () => {
-      const result = await runMcpStatusCanary(options)
-      return { ok: result.ok, detail: result.summary }
+      if (healthy && now() < healthy.until) return healthy.result
+      const canary = await runMcpStatusCanary(options)
+      const result = { ok: canary.ok, detail: canary.summary }
+      healthy = canary.ok ? { until: now() + MCP_CANARY_HEALTHY_MS, result } : null
+      return result
     },
   }
 }
