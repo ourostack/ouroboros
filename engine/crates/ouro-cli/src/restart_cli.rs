@@ -164,7 +164,8 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     if let Some(id) = flag(p, "sense") {
         let selected = crate::shortest_name(bundle);
         let check = format!("{TOOL_NAME} doctor {selected} --sense {}", shell_word(id));
-        return one_sense(agent, id, check, launchd::restart_sense(daemon, id));
+        let result = launchd::restart_sense(daemon, id, launchd::SenseRestart::InPlace);
+        return one_sense(agent, id, check, result);
     }
     let here = Restart {
         run: &launchd::system,
@@ -674,6 +675,25 @@ mod tests {
             panic!("restart answers an outcome")
         };
         (outcome.state.as_str(), text.clone())
+    }
+
+    #[test]
+    fn one_sense_missing_a_name_never_suggests_restarting_everything() {
+        let args = ["restart", "--agent", "sample", "--sense", "--json"];
+        let result = crate::run(&args.map(String::from), &mut std::io::empty());
+        assert_eq!(result.exit, crate::ax::EXIT_USAGE);
+        let out: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+        let error = &out["error"];
+        for suggestion in [
+            &error["fix"],
+            &error["repair"]["action"],
+            &error["valid"][0],
+        ] {
+            assert!(
+                suggestion.as_str().unwrap().contains("--sense <name>"),
+                "{out}"
+            );
+        }
     }
 
     #[test]
