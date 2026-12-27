@@ -1048,6 +1048,20 @@ impl Drop for EmptyDirGuard {
     }
 }
 
+/// Leaves the installed file at `target` also at `backup`, ready for the new one to replace it.
+///
+/// macOS looks up a running program's permissions through the path of its file. Moving that file
+/// takes the path with it, so jobs still running from the old build would lose theirs (#4140). On
+/// macOS the backup is therefore a copy, and the old file stays put until the new one replaces it.
+fn set_aside(target: &Path, backup: &Path) -> std::io::Result<()> {
+    if cfg!(target_os = "macos") && std::fs::symlink_metadata(target)?.is_file() {
+        return std::fs::copy(target, backup).map(drop).inspect_err(|_| {
+            let _ = std::fs::remove_file(backup);
+        });
+    }
+    std::fs::rename(target, backup)
+}
+
 struct SwappedBinary {
     target: PathBuf,
     backup: PathBuf,
@@ -1078,7 +1092,7 @@ fn rollback_swapped(swapped: &[SwappedBinary]) -> Vec<String> {
     issues
 }
 
-/// Swaps the staged binaries in, all or none. With `keep`, the build they replace moves to
+/// Swaps the staged binaries in, all or none. With `keep`, the build they replace goes to
 /// [`previous::folder`] for `ouro-v2 rollback`, unless it is the same build.
 ///
 /// Uses transaction-specific backups so a rollback never destroys a previous installation's backups.
@@ -1127,10 +1141,10 @@ pub fn install_binaries_atomically(
         }
 
         let had_existing = std::fs::symlink_metadata(&target).is_ok();
-        if had_existing && let Err(e) = std::fs::rename(&target, &backup) {
+        if had_existing && let Err(e) = set_aside(&target, &backup) {
             let rb = rollback_swapped(&swapped);
             return Err(format!(
-                "cannot move existing `{}` to backup `{}`: {e}{}",
+                "cannot set aside existing `{}` as backup `{}`: {e}{}",
                 target.display(),
                 backup.display(),
                 if rb.is_empty() {
@@ -2304,6 +2318,47 @@ mod tests {
         );
         assert!(!dir.path().join("ouro-v2.bak").exists());
         assert!(previous::kept(dir.path()).is_none());
+    }
+
+    /// macOS finds a running job's permissions through this path (#4140).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_running_job_keeps_the_installed_path_through_updates() {
+        struct Job(std::process::Child);
+        impl Drop for Job {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let installed = dir.path().canonicalize().unwrap().join("ouro-v2");
+        std::fs::copy("/bin/sleep", &installed).unwrap();
+        let old = std::fs::read(&installed).unwrap();
+        let job = Job(std::process::Command::new(&installed)
+            .arg("600")
+            .spawn()
+            .unwrap());
+        let program = || {
+            let out = std::process::Command::new("/usr/sbin/lsof")
+                .args(["-a", "-p", &job.0.id().to_string(), "-d", "txt", "-Fn"])
+                .output()
+                .unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let first = out.lines().find_map(|line| line.strip_prefix('n'));
+            PathBuf::from(first.unwrap_or_else(|| panic!("no program file: {out}")))
+        };
+        assert_eq!(program(), installed);
+
+        for (new, replaced) in [("first", old.as_slice()), ("second", &b"first"[..])] {
+            let staged = dir.path().join("staged");
+            std::fs::write(&staged, new).unwrap();
+            install_binaries_atomically(dir.path(), &[("ouro-v2".into(), staged)], true).unwrap();
+            assert_eq!(program(), installed, "after the {new} update");
+            assert_eq!(std::fs::read(&installed).unwrap(), new.as_bytes());
+            let kept = previous::folder(dir.path()).join("ouro-v2");
+            assert_eq!(std::fs::read(kept).unwrap(), replaced);
+        }
     }
 
     #[test]
