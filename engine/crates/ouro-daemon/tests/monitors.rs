@@ -9,7 +9,7 @@ use ouro_core::{
     CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, StopReason, Trust,
 };
-use ouro_daemon::heart::monitors::{MAX_RELAUNCHES, scan};
+use ouro_daemon::heart::monitors::{MAX_RELAUNCHES, Scan, scan};
 use ouro_daemon::heart::scheduler::run_habit_now_on_daemon;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::turn_context_of;
@@ -188,6 +188,36 @@ impl World {
         std::fs::write(self.root.join(name), "").unwrap();
     }
 
+    fn card(&self, asked: bool) {
+        let dir = self.root.join("desk/site/film-day");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("task.md"), "---\nstatus: processing\n---\n").unwrap();
+        if !asked {
+            return;
+        }
+        self.arc()
+            .put_record(
+                ouro_arc::KIND_OBLIGATIONS,
+                "film",
+                &json!({"status":"asked", "words":"film", "keptBy":"site/film-day",
+                    "createdAt":"2026-12-20T10:00:00Z", "origin":{"friendId":"friend-owner"}}),
+            )
+            .unwrap();
+    }
+
+    fn board(&self) -> String {
+        let mut req = TurnRequest::new("cli:board", "what is open?");
+        req.trust = Trust::Family;
+        self.daemon.run_turn(&req, self.model.as_ref()).unwrap();
+        self.model.context.lock().unwrap().clone()
+    }
+
+    fn listed(&self, input: Value) -> Value {
+        let (list, error) = self.call("list_scheduled_tasks", input);
+        assert!(!error, "{list}");
+        list["scheduled_tasks"][0].clone()
+    }
+
     /// Waits until the job's log holds `text`.
     fn wait_output(&self, id: &str, text: &str) {
         let jobs = self.daemon.job_manager().unwrap();
@@ -313,6 +343,7 @@ fn a_paused_watch_neither_runs_its_command_nor_wakes_after_restart_and_job_loss(
             !failed && task["status"] == "paused" && task["enabled"] == false,
             "{task}"
         );
+        assert_eq!(task["observation"]["state"], "paused", "{task}");
     }
     assert!(!w.call("cancel_scheduled_task", json!({"id":control})).1);
     quiet();
@@ -488,20 +519,308 @@ fn a_paused_watch_never_restarts_a_finished_or_expired_command() {
     assert_eq!(w.arc().list_jobs(None).unwrap().len(), 2);
 }
 
+/// Stop only this test's disposable jobs, even if an assertion fails while one is frozen.
+#[cfg(unix)]
+pub(super) struct WatchCleanup(Arc<ouro_hands::JobManager>, Vec<String>);
+
+#[cfg(unix)]
+impl WatchCleanup {
+    pub(super) fn new(daemon: &Daemon) -> Self {
+        Self(daemon.job_manager().unwrap(), Vec::new())
+    }
+
+    pub(super) fn keep(&mut self, job: &str) {
+        self.1.push(job.to_owned());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WatchCleanup {
+    fn drop(&mut self) {
+        for job in &self.1 {
+            self.0.kill(job).unwrap();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_quiet_watch_and_a_frozen_one_read_differently_without_changing_the_job() {
+    let w = world();
+    w.card(true);
+    let id = w
+        .monitor(
+            "echo ready; sleep 60",
+            json!({"wake_on":"line","match":"^news","prompt":"Read site/film-day."}),
+        )
+        .unwrap();
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let job = w.job(&id);
+    jobs.keep(&job.job_id);
+    let group = job.pgid.unwrap();
+    assert_eq!(group, job.pid);
+    assert!(group > 1);
+    w.wait_output(&id, "ready");
+    let check = || {
+        let now = w.daemon.clock().now_ms();
+        let read = scan(&w.daemon, now);
+        assert!(read.errors.is_empty() && read.fired.is_empty(), "{read:?}");
+        now
+    };
+    check();
+    let generation = || {
+        w.arc()
+            .get_record(KIND_JOB_MONITORS, &id)
+            .unwrap()
+            .unwrap()
+            .generation
+    };
+    let before = generation();
+    w.clock.advance(60_000);
+    let quiet = check();
+    assert_eq!(generation(), before, "a quiet scan rewrote the monitor");
+    let brief = w.listed(json!({}));
+    assert_eq!(brief["status"], "watching", "{brief}");
+    assert_eq!(brief["observation"]["last_scan_ms"], quiet);
+    assert_eq!(brief["observation"]["script_check"], "unknown");
+    let board = w.board();
+    assert!(
+        board.contains("output checked 2026-12-21T17:01:01Z"),
+        "{board}"
+    );
+    assert!(board.contains("script check unknown"), "{board}");
+
+    let signal = |how: &str, target: String| {
+        assert_eq!(w.job(&id), job);
+        let mut kill = std::process::Command::new("/bin/kill");
+        kill.args(["-s", how]);
+        // Linux kill can parse a negative group id as another signal.
+        if cfg!(target_os = "linux") {
+            kill.arg("--");
+        }
+        let sent = kill.arg(&target).output().unwrap();
+        assert!(
+            sent.status.success(),
+            "{how} {target}: {}",
+            String::from_utf8_lossy(&sent.stderr)
+        );
+    };
+    signal("STOP", job.pid.to_string());
+    assert!(wait_for(|| w.listed(json!({}))["status"] == "unknown"));
+    signal("STOP", format!("-{group}"));
+    assert!(wait_for(|| w.listed(json!({}))["status"] == "frozen"));
+    let stopped = check();
+    w.clock.advance(60_000);
+    check();
+    for input in [json!({}), json!({"id":id})] {
+        let listed = w.listed(input);
+        assert_eq!(listed["status"], "frozen", "{listed}");
+        assert_eq!(listed["observation"]["last_scan_ms"], quiet);
+        assert_eq!(listed["observation"]["first_seen_stopped_ms"], stopped);
+    }
+    let board = w.board();
+    assert!(
+        board.contains("not looking") && !board.contains("wakes me"),
+        "{board}"
+    );
+    assert!(
+        board.contains(&ouro_arc::format_iso8601_utc(stopped)),
+        "{board}"
+    );
+    assert!(
+        board.contains(&ouro_arc::format_iso8601_utc(quiet)),
+        "{board}"
+    );
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    assert_eq!(w.record(&id).wakes, 0);
+    assert_eq!(w.job(&id), job);
+
+    signal("CONT", format!("-{group}"));
+    assert!(wait_for(|| {
+        check();
+        w.listed(json!({}))["status"] == "watching"
+    }));
+    assert!(!w.board().contains("not looking"));
+    assert_eq!(w.record(&id).relaunches, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gone_job_is_missing_on_the_board_and_both_lists_without_running_the_watch() {
+    let w = world();
+    w.card(true);
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "echo ready; while [ ! -f go ]; do sleep 0.1; done",
+            json!({"wake_on":"line","match":"^news","prompt":"Read site/film-day."}),
+        )
+        .unwrap();
+    let job = w.record(&id).job_id;
+    jobs.keep(&job);
+    w.wait_output(&id, "ready");
+    let checked = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, checked), Scan::default());
+    let monitor = w.record(&id);
+    w.touch("go");
+    let arc = w.arc();
+    assert!(wait_for(
+        || arc.get_job(&job).unwrap().unwrap().status == JobStatus::Exited
+    ));
+
+    // Read after the process has gone but before the scheduler handles its exit.
+    let before = arc.list_jobs(None).unwrap();
+    let board = w.board();
+    assert!(
+        board.contains("not looking: job gone") && !board.contains("wakes me"),
+        "{board}"
+    );
+    assert!(
+        board.contains(&ouro_arc::format_iso8601_utc(checked)),
+        "{board}"
+    );
+    for input in [json!({}), json!({"id":id})] {
+        let listed = w.listed(input);
+        assert_eq!(listed["id"], id);
+        assert_eq!(listed["status"], "missing", "{listed}");
+        assert_eq!(listed["observation"]["last_scan_ms"], checked);
+    }
+    assert_eq!(w.status(&id), TASK_WATCHING);
+    assert_eq!(w.record(&id), monitor);
+    assert_eq!(arc.list_jobs(None).unwrap(), before);
+}
+
+#[test]
+fn a_standing_watch_reports_quiet_checks_during_a_wake_and_keeps_them_on_pause() {
+    let w = world();
+    let (made, error) = w.call(
+        "schedule_task",
+        json!({"title":"Film", "prompt":"Check the film.", "on_event":"^news", "max_wakes":2}),
+    );
+    assert!(!error, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    ouro_daemon::senses::events::append(&w.root, &["news".into()]).unwrap();
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+    w.clock.advance(60_000);
+    let checked = w.daemon.clock().now_ms();
+    assert_eq!(scan(&w.daemon, checked), Scan::default());
+    let evidence = format!(
+        "event log checked {}",
+        ouro_arc::format_iso8601_utc(checked)
+    );
+    let board = w.board();
+    assert!(
+        board.contains("wake queued") && board.contains(&evidence),
+        "{board}"
+    );
+    let arc = w.arc();
+    let claim = arc
+        .claim_due_scheduled_task(checked, "busy", false, &[])
+        .unwrap()
+        .unwrap();
+    let board = w.board();
+    assert!(
+        board.contains("wake running") && board.contains(&evidence),
+        "{board}"
+    );
+    assert!(arc.release_scheduled_task_claim(&claim).unwrap());
+    w.tune(id, "paused");
+    assert_eq!(w.record(id).last_scan_ms, Some(checked));
+    assert_eq!(w.record(id).wakes, 1);
+}
+
+#[test]
+fn an_event_watch_reports_input_even_when_nothing_matches() {
+    let w = world();
+    w.card(false);
+    let (made, error) = w.call(
+        "schedule_task",
+        json!({
+            "title":"Film", "prompt":"Read site/film-day.", "on_event":"^wanted"
+        }),
+    );
+    assert!(!error, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    let check = || {
+        let now = w.daemon.clock().now_ms();
+        assert!(scan(&w.daemon, now).fired.is_empty());
+        now
+    };
+    check();
+    assert!(w.listed(json!({}))["observation"]["last_event_seen_ms"].is_null());
+    ouro_daemon::senses::events::append(&w.root, &["other event".into()]).unwrap();
+    let seen = check();
+    w.clock.advance(60_000);
+    let quiet = check();
+    let brief = w.listed(json!({}));
+    assert_eq!(brief["status"], "watching", "{brief}");
+    let obs = &brief["observation"];
+    assert_eq!(obs["last_event_seen_ms"], seen);
+    assert_eq!(obs["last_scan_ms"], quiet);
+    assert_eq!(*obs, w.listed(json!({"id":id}))["observation"]);
+    let board = w.board();
+    assert!(
+        board.contains("event log checked 2026-12-21T17:01:02Z"),
+        "{board}"
+    );
+    assert!(
+        board.contains("last event seen 2026-12-21T17:00:02Z"),
+        "{board}"
+    );
+    assert_eq!(w.record(id).wakes, 0);
+
+    let log = ouro_arc::events_log_path(&w.root);
+    std::fs::rename(&log, log.with_extension("log.1")).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    w.arc()
+        .put_record(
+            "event_relay",
+            "cursor",
+            &json!({
+                "at_ms":seen, "failing":{"tried_ms":quiet}
+            }),
+        )
+        .unwrap();
+    check();
+    let unreadable = w.listed(json!({}));
+    assert_eq!(unreadable["status"], "unknown");
+    let obs = &unreadable["observation"];
+    assert_eq!(obs["last_scan_ms"], quiet);
+    assert_eq!(obs["last_event_seen_ms"], seen);
+    assert_eq!(obs["relay_checked_ms"], seen);
+    assert_eq!(obs["relay_failed_ms"], quiet);
+    let board = w.board();
+    assert!(
+        board.contains("could not check") && board.contains("relay pull failed"),
+        "{board}"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn an_exit_monitor_wakes_once_when_its_command_exits_and_spends_no_turn_while_waiting() {
     let w = world();
-    let Some(id) = w.monitor(
-        "while [ ! -f go ]; do sleep 0.1; done; echo the mac is up; exit 4",
-        json!({"wake_on": "exit", "prompt": "Tell Ari the Mac is back."}),
-    ) else {
-        return;
-    };
+    w.card(false);
+    let mut jobs = WatchCleanup::new(&w.daemon);
+    let id = w
+        .monitor(
+            "while [ ! -f go ]; do sleep 0.1; done; echo the mac is up; exit 4",
+            json!({"wake_on": "exit", "max_wakes": 2, "prompt": "Tell Ari the Mac is back."}),
+        )
+        .unwrap();
+    jobs.keep(&w.record(&id).job_id);
     assert_eq!(w.status(&id), TASK_WATCHING);
     let (list, _) = w.call("list_scheduled_tasks", json!({"include_completed": false}));
     let listed = &list["scheduled_tasks"][0];
     assert_eq!(listed["status"], "watching");
     assert_eq!(listed["watch"]["wake_on"], "exit");
+    let board = w.board();
+    assert!(
+        board.contains("Tell Ari the Mac is back.")
+            && board.contains("nothing I can see is set to wake me")
+            && !board.contains("may cover some"),
+        "{board}"
+    );
 
     let calls = w.model.all().len();
     for _ in 0..3 {
