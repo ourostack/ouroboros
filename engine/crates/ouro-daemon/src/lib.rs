@@ -30,7 +30,7 @@ pub mod synthetic;
 mod waiting;
 
 use hands::{chat_history, outbound_record};
-use heart::hand_off::InTurn;
+use heart::hand_off::{InTurn, Offer};
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
 
@@ -6953,6 +6953,7 @@ impl Daemon {
                     .saved(self.clock.now_ms());
             }
         };
+        let offer = Offer::of_turn(req, self.clock.now_ms());
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -6975,6 +6976,9 @@ impl Daemon {
             news.extend(self.news(req, &shared.arc));
             let related = desk.as_ref().map(|desk| desk.news(history, &self.redactor));
             news.extend(handed_off.news(history));
+            let offer = offer.as_ref();
+            let turn = history.get(mine..).unwrap_or_default();
+            news.extend(offer.and_then(|o| o.news(turn, self.clock.now_ms())));
             news.extend(related.into_iter().flatten());
             news.extend(own_jobs.news(history));
             Ok(news)
@@ -7540,6 +7544,7 @@ impl Daemon {
             }
         };
         let desk = Desk::seen_by(&view, self.clock.now_ms());
+        let offer = Offer::of_turn(req, self.clock.now_ms());
         let handed_off = InTurn::begin(&shared.arc, &self.redactor, &req.session, req.trust);
         let own_jobs = OwnJobs::of_turn(
             &shared.arc,
@@ -7566,6 +7571,9 @@ impl Daemon {
                     .flatten(),
             );
             news.extend(handed_off.news(history));
+            let offer = offer.as_ref();
+            let turn = history.get(opened..).unwrap_or_default();
+            news.extend(offer.and_then(|o| o.news(turn, self.clock.now_ms())));
             Ok(news)
         };
         let answering = self
