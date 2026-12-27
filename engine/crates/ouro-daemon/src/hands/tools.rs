@@ -3015,6 +3015,8 @@ fn run_child(
     );
     if standalone {
         calls.finish(&result);
+    } else if matches!(result, Ok(TurnOutcome::Completed { .. })) {
+        calls.settle_inline(false);
     }
     // A sub-agent can't wait for an approval: only a finished one has dealt with its jobs.
     let finished = matches!(result, Ok(TurnOutcome::Completed { .. }));

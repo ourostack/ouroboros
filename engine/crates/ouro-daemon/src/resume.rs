@@ -173,19 +173,17 @@ pub(crate) fn interrupted_sends(
 
 /// What turn `key` delivered with `send_message`, read from the saved history (a turn that
 /// failed keeps every step it finished).
-pub(crate) fn delivered(mut history: &[Message], key: &str) -> Vec<Delivered> {
-    let mut sent = Vec::new();
-    while let Some(start) = history.iter().position(|m| turn_key(m) == Some(key)) {
-        let this = &history[start..];
-        let end = this
-            .iter()
-            .skip(1)
-            .position(|m| turn_key(m).is_some())
-            .map_or(this.len(), |i| i + 1);
-        sent.extend(deliveries(&this[..end]));
-        history = &this[end..];
-    }
-    sent
+pub(crate) fn delivered(history: &[Message], key: &str) -> Vec<Delivered> {
+    attempts(history, key).flat_map(deliveries).collect()
+}
+
+pub(crate) fn attempts<'a>(
+    history: &'a [Message],
+    key: &'a str,
+) -> impl Iterator<Item = &'a [Message]> {
+    history
+        .chunk_by(|_, next| turn_key(next).is_none())
+        .filter(move |span| turn_key(&span[0]) == Some(key))
 }
 
 /// Where the turn that `history` ends in opened.

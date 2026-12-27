@@ -635,8 +635,36 @@ fn rest_after_a_reused_call_id_keeps_only_the_actual_send_receipt() {
     opening.id = Some("turn:time".into());
     let input = json!({"sense":"imessage","conversation_id":CHAT,"text":"At seven."});
     let receipt = json!({"delivered":true,"sense":"imessage","conversation_id":CHAT});
+    let wake = |n| ouro_arc::ModelWake {
+        habit_id: "watch".into(),
+        wake_number: n,
+        wake_ms: u64::from(n),
+    };
+    let notice = |n| {
+        Message::user_text(format!(
+            "{} a job this turn started woke you (watch `watch`, wake {n}).",
+            ouro_mind::now::NEWS_PREFIX,
+        ))
+    };
+    let store = w.daemon.arc_store().unwrap();
+    for n in [1, 2] {
+        let call = ouro_core::ModelCall {
+            id: format!("step-{n}"),
+            started_ms: u64::from(n),
+            model: "m".into(),
+            requested_model: None,
+            response_id: None,
+            actual_model: None,
+            account: None,
+            usage: None,
+        };
+        store
+            .record_model_call("time", &req.session, "m", &call, Some(3), &[wake(n)])
+            .unwrap();
+    }
     let saved = json!([
         opening,
+        notice(1),
         Message::assistant(vec![ContentBlock::tool_use(
             "call_0",
             "send_message",
@@ -647,6 +675,7 @@ fn rest_after_a_reused_call_id_keeps_only_the_actual_send_receipt() {
             receipt.to_string(),
             false
         )]),
+        notice(2),
         Message::assistant(vec![ContentBlock::tool_use(
             "call_0",
             "sense_status",
@@ -665,11 +694,21 @@ fn rest_after_a_reused_call_id_keeps_only_the_actual_send_receipt() {
         .arc_store()
         .unwrap()
         .query_readonly(
-            "SELECT outcome FROM model_calls WHERE turn_id = 'time'",
+            "SELECT DISTINCT outcome FROM model_calls WHERE turn_id = 'time'",
             Default::default(),
         )
         .unwrap();
     assert_eq!(calls.rows, [json!({"outcome":"acted"})]);
+    let wakes = store
+        .query_readonly(
+            "SELECT outcome FROM monitor_usage ORDER BY wake_number",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        wakes.rows,
+        [json!({"outcome":"acted"}), json!({"outcome":"rested"})]
+    );
     assert!(
         result.contains("If it answered") && !result.contains("unconfirmed"),
         "{result}"

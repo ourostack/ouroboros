@@ -110,6 +110,46 @@ fn a_replayed_call_refines_cache_counts_and_keeps_an_earlier_approved_write() {
 }
 
 #[test]
+fn a_turns_earlier_delivery_and_its_childs_later_wake_have_separate_outcomes() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let call = ouro_core::ModelCall {
+        id: "late".into(),
+        started_ms: 9,
+        model: "m".into(),
+        requested_model: None,
+        response_id: None,
+        actual_model: None,
+        account: None,
+        usage: None,
+    };
+    let wake = ouro_arc::ModelWake {
+        habit_id: "watch".into(),
+        wake_number: 1,
+        wake_ms: 8,
+    };
+    store
+        .record_model_call("parent", "chat/sub-1", "m", &call, Some(10), &[wake])
+        .unwrap();
+    store.note_model_call_outcome("parent", true).unwrap();
+    store
+        .note_inline_outcome("parent", "chat", true, None)
+        .unwrap();
+    store
+        .note_inline_outcome("parent", "chat/sub-1", false, None)
+        .unwrap();
+    let read = |sql| store.query_readonly(sql, Default::default()).unwrap().rows;
+    assert_eq!(
+        read("SELECT outcome FROM model_calls"),
+        [json!({"outcome":"acted"})]
+    );
+    assert_eq!(
+        read("SELECT outcome FROM monitor_usage"),
+        [json!({"outcome":"rested"})]
+    );
+}
+
+#[test]
 fn newer_schema_is_refused() {
     let b = bundle();
     drop(store_in(b.path()));

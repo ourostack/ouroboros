@@ -34,25 +34,61 @@ impl TurnCalls {
     }
 
     pub fn restore(&mut self, history: &[ouro_core::Message]) {
-        if !crate::resume::delivered(history, &self.turn).is_empty() {
-            self.acted();
+        let delivered = !crate::resume::delivered(history, &self.turn).is_empty();
+        if delivered {
+            self.saved(self.store.note_model_call_outcome(&self.turn, true));
         }
-        if let Some(id) = self.session.strip_prefix("scheduled:") {
-            match self.store.turn_wakes(&self.turn) {
-                Ok(wakes) => self.scheduled = wakes,
+        let scheduled = self.session.strip_prefix("scheduled:");
+        if delivered || scheduled.is_some() {
+            match self.store.turn_wakes(&self.turn, &self.session) {
+                Ok(wakes) => {
+                    for wake in wakes {
+                        if scheduled == Some(wake.habit_id.as_str()) {
+                            self.scheduled.push(wake);
+                        } else if delivered && self.delivered_after(history, &wake) {
+                            self.saved(self.store.note_inline_outcome(
+                                &self.turn,
+                                &self.session,
+                                true,
+                                Some(&wake),
+                            ));
+                        }
+                    }
+                }
                 Err(error) => self.saved(Err(error)),
             }
-            if self.scheduled.is_empty()
-                && let Some(monitor) = crate::heart::monitors::of(&self.store, id)
-                && let Some(wake) = monitor.wake
-            {
-                self.scheduled.push(ModelWake {
-                    habit_id: id.into(),
-                    wake_number: monitor.wakes,
-                    wake_ms: wake.at_ms,
-                });
+        }
+        if let Some(id) = scheduled
+            && self.scheduled.is_empty()
+            && let Some(monitor) = crate::heart::monitors::of(&self.store, id)
+            && let Some(wake) = monitor.wake
+        {
+            self.scheduled.push(ModelWake {
+                habit_id: id.into(),
+                wake_number: monitor.wakes,
+                wake_ms: wake.at_ms,
+            });
+        }
+    }
+
+    fn delivered_after(&self, history: &[ouro_core::Message], wake: &ModelWake) -> bool {
+        let head = crate::heart::monitors::wake_head(&wake.habit_id, wake.wake_number);
+        let mut shown = false;
+        for messages in crate::resume::attempts(history, &self.turn) {
+            let later = if shown {
+                messages
+            } else {
+                let Some(later) = crate::heart::monitors::after_wake(messages, &head) else {
+                    continue;
+                };
+                shown = true;
+                later
+            };
+            if !crate::deliveries(later).is_empty() {
+                return true;
             }
         }
+        false
     }
 
     // Accounting must not make the host retry an already executed action.
@@ -81,9 +117,15 @@ impl TurnCalls {
         // A schedule's final text goes to its receipt. Only a successful action reaches outside.
         let scheduled =
             self.session.starts_with("scheduled:") || self.session.starts_with("habit:");
+        let acted = !scheduled && !is_silent_reply(text);
+        self.saved(self.store.note_model_call_outcome(&self.turn, acted));
+        self.settle_inline(acted);
+    }
+
+    pub fn settle_inline(&self, acted: bool) {
         self.saved(
             self.store
-                .note_model_call_outcome(&self.turn, !scheduled && !is_silent_reply(text)),
+                .note_inline_outcome(&self.turn, &self.session, acted, None),
         );
     }
 }
@@ -114,5 +156,6 @@ impl ModelCallLog for TurnCalls {
 
     fn acted(&self) {
         self.saved(self.store.note_model_call_outcome(&self.turn, true));
+        self.settle_inline(true);
     }
 }

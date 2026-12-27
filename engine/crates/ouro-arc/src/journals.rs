@@ -532,13 +532,13 @@ impl ArcStore {
         })
     }
 
-    pub fn turn_wakes(&self, turn_id: &str) -> Result<Vec<ModelWake>> {
+    pub fn turn_wakes(&self, turn_id: &str, session: &str) -> Result<Vec<ModelWake>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT w.habit_id, w.wake_number, w.wake_ms FROM model_call_wakes w \
-             JOIN model_calls c USING(call_id) WHERE c.turn_id = ?1 AND w.habit_id = c.habit_id",
+             JOIN model_calls c USING(call_id) WHERE c.turn_id = ?1 AND c.session = ?2",
         )?;
-        let rows = stmt.query_map([turn_id], |r| {
+        let rows = stmt.query_map([turn_id, session], |r| {
             Ok(ModelWake {
                 habit_id: r.get(0)?,
                 wake_number: r.get(1)?,
@@ -561,15 +561,27 @@ impl ArcStore {
                 "UPDATE model_calls SET outcome = ?2 WHERE turn_id = ?1 AND outcome IS NOT 'acted'",
                 params![turn_id, if acted { "acted" } else { "rested" }],
             )?;
-            // Inline wakes only inherit actions that happened after they reached the model.
-            tx.conn().execute(
-                "UPDATE model_call_wakes SET outcome = ?2
-                 WHERE call_id IN (SELECT call_id FROM model_calls WHERE turn_id = ?1)
-                 AND outcome IS NULL",
-                params![turn_id, if acted { "acted" } else { "rested" }],
-            )?;
             Ok(())
         })
+    }
+
+    /// A child may finish after its parent. Only settle inline wakes in this session, and
+    /// on recovery only the wake known to precede the recovered delivery.
+    pub fn note_inline_outcome(
+        &self,
+        turn_id: &str,
+        session: &str,
+        acted: bool,
+        wake: Option<&ModelWake>,
+    ) -> Result<()> {
+        self.lock_conn().execute(
+            "UPDATE model_call_wakes SET outcome = ?3
+             WHERE call_id IN (SELECT call_id FROM model_calls WHERE turn_id = ?1 AND session = ?2)
+             AND outcome IS NULL AND (?4 IS NULL OR (habit_id = ?4 AND wake_number = ?5 AND wake_ms = ?6))",
+            params![turn_id, session, if acted { "acted" } else { "rested" },
+                wake.map(|w| &w.habit_id), wake.map(|w| w.wake_number), wake.map(|w| w.wake_ms)],
+        )?;
+        Ok(())
     }
 
     /// Durably journals an inbound event before acknowledgement. A repeated idempotency key
