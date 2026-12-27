@@ -81,6 +81,10 @@ pub use owed::{
 mod side;
 pub use side::{BRIEF, HANDED_BACK};
 
+#[path = "busy_peer.rs"]
+mod busy_peer;
+pub use busy_peer::PeerDelivery;
+
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
     ResumedRecord, Resuming, approval_digest_in_params, payload_carries_approval_digest,
@@ -971,6 +975,7 @@ impl Host {
             }),
         };
         host.restore_decisions();
+        host.restore_peer_sends();
         host
     }
 
@@ -1151,7 +1156,7 @@ impl Host {
         true
     }
 
-    fn claim_imessage(&self, key: &str) -> Option<SendClaim> {
+    fn claim_send(&self, key: &str) -> Option<SendClaim> {
         if !lock(&self.inner.idle.0).insert(key.to_string()) {
             return None;
         }
@@ -5378,6 +5383,34 @@ impl Host {
         attachments: &[OutboundMedia],
         idempotency_key: &str,
     ) -> Result<(String, bool), String> {
+        let (link, params) = self.prepare_proactive(
+            sense_id,
+            conversation_id,
+            in_reply_to,
+            text,
+            attachments,
+            idempotency_key,
+        )?;
+        match self.send_unprompted(&link, &params, false)? {
+            PeerDelivery::Delivered {
+                message_id,
+                replayed,
+            } => Ok((message_id, replayed)),
+            PeerDelivery::Retrying { .. } => {
+                Err("this message is already waiting for its peer".into())
+            }
+        }
+    }
+
+    fn prepare_proactive(
+        &self,
+        sense_id: &str,
+        conversation_id: &str,
+        in_reply_to: Option<&str>,
+        text: &str,
+        attachments: &[OutboundMedia],
+        idempotency_key: &str,
+    ) -> Result<(Arc<SenseLink>, OutboundParams), String> {
         if sense_id.trim().is_empty() {
             return Err("sense_id must not be empty".into());
         }
@@ -5430,7 +5463,7 @@ impl Host {
                 .map(OutboundMedia::attachment_ref)
                 .collect(),
         };
-        self.send_unprompted(&link, &params)
+        Ok((link, params))
     }
 
     /// The message id of the same text delivered to the same chat, answering the same message
@@ -5613,7 +5646,8 @@ impl Host {
         &self,
         link: &SenseLink,
         params: &OutboundParams,
-    ) -> Result<(String, bool), String> {
+        peer: bool,
+    ) -> Result<PeerDelivery, String> {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
         let conversation_id = params.conversation_id.as_str();
@@ -5625,14 +5659,24 @@ impl Host {
         let payload = serde_json::to_value(params).unwrap_or(Value::Null);
         let digest = digest_of(&payload);
         let store = &self.inner.store;
-        match store
+        let _claim = if peer {
+            Some(
+                self.claim_send(idempotency_key)
+                    .ok_or("this peer send is in progress; do not resend")?,
+            )
+        } else {
+            None
+        };
+        let attempt = match store
             .begin_side_effect_with_payload(
                 &SideEffectAttempt {
                     idempotency_key,
                     action: method::OUTBOUND,
                     digest: &digest,
-                    supports_idempotency,
-                    can_reconcile: false,
+                    // A proactive peer send is never replayable just because the sense
+                    // deduplicates. Only the peer's refusal can authorize another attempt.
+                    supports_idempotency: supports_idempotency && !peer,
+                    can_reconcile: peer,
                 },
                 &payload,
                 None,
@@ -5642,7 +5686,23 @@ impl Host {
         {
             SideEffectWithPayloadOutcome::Existing { record, .. } => {
                 if let Some(receipt) = record.receipt {
-                    return Ok((receipt_message_id(&receipt, idempotency_key), true));
+                    return Ok(PeerDelivery::Delivered {
+                        message_id: receipt_message_id(&receipt, idempotency_key),
+                        replayed: true,
+                    });
+                }
+                if peer
+                    && record.is_peer_send()
+                    && record.status == SideEffectStatus::Attempted
+                    && let Some(wait) = store.peer_wait(&digest).map_err(|e| e.to_string())?
+                    && wait.attempt == record.attempts
+                    && wait.key == idempotency_key
+                    && wait.machine == store.machine()
+                    && wait.until_ms > self.now()
+                {
+                    return Ok(PeerDelivery::Retrying {
+                        until_ms: wait.until_ms,
+                    });
                 }
                 if record.status == SideEffectStatus::Cleared && sense_id == "voice" {
                     return Err(RpcError::call_ended().message);
@@ -5656,8 +5716,8 @@ impl Host {
                     "outbound `{idempotency_key}` conflicts with an existing stored payload; refusing duplicate send"
                 ));
             }
-            SideEffectWithPayloadOutcome::Started { .. } => {}
-        }
+            SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
+        };
         self.emit(
             "outbound_attempted",
             Level::Info,
@@ -5672,7 +5732,11 @@ impl Host {
         let patience = receipt_timeout(params.attachments.len());
         match link.request(method::OUTBOUND, params, patience) {
             Ok(v) => {
-                let _ = store.record_receipt(idempotency_key, &v, self.now());
+                store
+                    .record_receipt(idempotency_key, &v, self.now())
+                    .map_err(|e| {
+                        format!("delivery receipt could not be saved; do not resend: {e}")
+                    })?;
                 let msg_id = receipt_message_id(&v, idempotency_key);
                 self.emit(
                     "outbound_delivered",
@@ -5686,7 +5750,16 @@ impl Host {
                 );
                 let ck = conv_key(&params.transport, conversation_id);
                 self.on_conv(&ck, |conv| conv.already_went(params));
-                Ok((msg_id, false))
+                Ok(PeerDelivery::Delivered {
+                    message_id: msg_id,
+                    replayed: false,
+                })
+            }
+            Err(LinkError::Rejected(e)) if peer && e.is_whole_peer_busy() => {
+                let until = self
+                    .now()
+                    .saturating_add(self.inner.config.outbound_resend_window_ms);
+                self.defer_peer(params, digest, attempt, until)
             }
             Err(e) => {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
@@ -5782,7 +5855,7 @@ impl Host {
     /// A plan is not a claim. The preceding request may have used the rest of this
     /// send's window, or another pass may have claimed or settled it in the meantime.
     fn recover_imessage(&self, link: &SenseLink, key: &str, attempt: u32, digest: &str) -> bool {
-        let Some(_claim) = self.claim_imessage(key) else {
+        let Some(_claim) = self.claim_send(key) else {
             return false;
         };
         let store = &self.inner.store;
@@ -5876,6 +5949,17 @@ impl Host {
         let (mut handled, mut waiting) = (0, false);
         for rec in rows.iter().filter(|r| r.action == method::OUTBOUND) {
             let key = rec.idempotency_key.as_str();
+            if rec.is_peer_send() {
+                match self.poll_peer(rec) {
+                    Ok(true) => handled += 1,
+                    Ok(false) => waiting = true,
+                    Err(why) => {
+                        self.alert("peer_retry_failed", key, &why);
+                        waiting = true;
+                    }
+                }
+                continue;
+            }
             let Ok((_, Some(stored))) = store.get_side_effect_and_payload(key) else {
                 continue;
             };
@@ -5974,6 +6058,10 @@ impl Host {
                     );
                     continue;
                 };
+                if journal.as_ref().is_some_and(SideEffectRecord::is_peer_send) {
+                    // A reconnect is not a refusal. The dedicated sweep owns these sends.
+                    continue;
+                }
                 let Ok(params) = serde_json::from_value::<OutboundParams>(stored.payload.clone())
                 else {
                     self.alert(

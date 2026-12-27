@@ -247,7 +247,7 @@ pub fn reopen(rig: Rig, runner: Arc<dyn TurnRunner>) -> Rig {
     rig_in(dir, runner, |_| {}, friends(), Arc::new(SystemClock))
 }
 
-fn rig_in(
+pub fn rig_in(
     dir: tempfile::TempDir,
     runner: Arc<dyn TurnRunner>,
     tweak: impl FnOnce(&mut HostConfig),
