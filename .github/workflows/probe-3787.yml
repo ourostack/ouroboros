@@ -13,25 +13,13 @@ jobs:
       - uses: actions/cache/restore@v4
         with: { path: "~/.cargo/registry\n~/.cargo/git\nengine/target", key: none, restore-keys: rust-v2-ubuntu-latest- }
       - run: cargo fmt --all --check
-      - run: cargo clippy -p ouro-cli -p ouro-daemon --all-targets --locked -- -D warnings
+      - run: cargo clippy -p ouro-cli --all-targets --locked -- -D warnings
         if: always()
       - run: cargo test -p ouro-cli --locked
         if: always()
-      - run: cargo test -p ouro-daemon --locked --lib
+      - name: The new test fails with main's ten seconds
         if: always()
-  gate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v6
-        with: { path: new }
-      - uses: actions/checkout@v6
-        with: { path: old, ref: main }
-      - run: cd new/engine && (rustup show active-toolchain || rustup toolchain install)
-      - run: cd new/engine && python3 -m unittest discover -s tools/lived-in
-      - run: cd new/engine && cargo build --locked --bin ouro-v2 --bin sense-imessage --bin sense-ahp --bin sense-a2a --bin sense-teams
-      - run: cd new/engine && python3 tools/lived-in/run_lived_in.py --mode strict --bin-dir target/debug --summary "$GITHUB_STEP_SUMMARY" > /tmp/card.json
-      - run: cd old/engine && CARGO_TARGET_DIR=$PWD/target cargo build --locked --bin ouro-v2 --bin sense-imessage --bin sense-ahp --bin sense-a2a --bin sense-teams
-        if: always()
-      - run: bash new/.github/probe/slow.sh old old/engine/target/debug; bash new/.github/probe/slow.sh new new/engine/target/debug
-        if: always()
+        run: |
+          sed -i 's/^const DESK_AT_START.*/const DESK_AT_START: Duration = Duration::from_secs(10);/' crates/ouro-cli/src/lib.rs
+          git diff --stat
+          if cargo test -p ouro-cli --locked --lib desk_can_arrive; then echo "it still passed"; exit 1; fi
