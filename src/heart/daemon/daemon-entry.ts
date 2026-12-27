@@ -1260,8 +1260,8 @@ function stopAndExit(): void {
 }
 
 process.on("uncaughtException", (error) => {
-  // EPIPE is normal for detached daemon processes — parent closed the pipe
-  if ((error as NodeJS.ErrnoException).code === "EPIPE") return
+  // EPIPE is normal for detached daemon processes — parent closed the pipe. A job that caused one may still wait on it.
+  if ((error as NodeJS.ErrnoException).code === "EPIPE") return crashJobOfStrayError(error, stopAndExit)
 
   _uncaughtCount++
   _lastKnownCause = error

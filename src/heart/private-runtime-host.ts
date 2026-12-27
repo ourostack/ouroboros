@@ -147,7 +147,7 @@ export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | 
   }
 
   const crash = (error: Error, restartDaemon: () => void): void => {
-    if (running === 0 || stop.signal.aborted) return // the job had already ended, or is being stopped
+    if (running === 0 || stop.signal.aborted) return // no job is running, or this one is being stopped
     crashed = true
     emitNervesEvent({
       level: "error",
