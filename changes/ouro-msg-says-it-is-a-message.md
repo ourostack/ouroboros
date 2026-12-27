@@ -1,0 +1,1 @@
+- A message sent with `ouro msg` now reaches the agent labelled as fresh work. It used to sit unlabelled under the wake-up text, where a model could take it for the agent's own notes and ignore it.

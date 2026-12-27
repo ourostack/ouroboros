@@ -951,13 +951,16 @@ function liveWorldStateSection(options?: BuildSystemOptions): string {
   })
 }
 
+/** What tells the agent that the messages under it are for it to act on, wherever they are placed. */
+export const PENDING_MESSAGES_INTRO = [
+  "## pending messages",
+  "these are fresh work items that arrived for me this turn. if one needs action, i take the next concrete step before i rest or call the queue clear.",
+].join("\n")
+
 function pendingMessagesSection(options?: BuildSystemOptions): string {
   const pending = options?.pendingMessages
   if (!pending || pending.length === 0) return ""
-  const lines = [
-    "## pending messages",
-    "these are fresh work items that arrived for me this turn. if one needs action, i take the next concrete step before i rest or call the queue clear.",
-  ]
+  const lines = [PENDING_MESSAGES_INTRO]
   for (const msg of pending) {
     lines.push(`- from ${msg.from}: ${msg.content}`)
   }
