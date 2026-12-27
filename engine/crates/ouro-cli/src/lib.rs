@@ -770,7 +770,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "run-turn",
         aliases: &[],
-        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming, and wait until it ends, however long it takes and through a restart of the daemon. The turn uses the agent's live model and is kept in its record. To time the engine, use `ouro-v2 time-turns`",
+        summary: "Run one journaled turn for a session with built-in tools, sub-agents, and context trimming, and wait until it ends, however long it takes and through a restart of the daemon. The turn uses the agent's live model and is kept in its record, as one with `--synthetic` is too. To time the engine, use `ouro-v2 time-turns`",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,

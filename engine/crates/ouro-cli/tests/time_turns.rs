@@ -142,6 +142,6 @@ fn help_says_that_a_turn_is_kept_and_where_to_time() {
         help.contains("uses the agent's live model and is kept in its record"),
         "{help}"
     );
-    assert!(help.contains("the turn is still kept"), "{help}");
+    assert!(help.contains("as one with `--synthetic` is too"), "{help}");
     assert!(help.contains("`ouro-v2 time-turns`"), "{help}");
 }
