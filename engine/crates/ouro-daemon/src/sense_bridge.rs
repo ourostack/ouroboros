@@ -480,22 +480,29 @@ impl TurnRunner for DaemonTurnRunner {
         }
     }
 
-    fn peer_delivered(&self, host: &Host, key: &str, message_id: &str, text: &str) {
-        let via = if key.starts_with("tool:send_message:") {
+    fn peer_delivered(
+        &self,
+        host: &Host,
+        key: &str,
+        message_id: &str,
+        text: &str,
+        from_session: Option<&str>,
+    ) {
+        let via = if from_session.is_some() {
             "send_message"
         } else {
             "the Control API"
         };
-        let record = self
-            .daemon
-            .outbound_recorder(via)
-            .send_through(host, key, None, |_| {
-                Ok(Sent {
-                    message_id: message_id.into(),
-                    replayed: false,
-                    said: peer_text(text),
-                })
-            });
+        let record =
+            self.daemon
+                .outbound_recorder(via)
+                .send_through(host, key, from_session, |_| {
+                    Ok(Sent {
+                        message_id: message_id.into(),
+                        replayed: false,
+                        said: peer_text(text),
+                    })
+                });
         let error = match record.map(|sent| sent.record) {
             Err(error) | Ok(SessionRecord::Failed(error)) => error,
             Ok(_) => return,

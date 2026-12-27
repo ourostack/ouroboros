@@ -1078,6 +1078,9 @@ fn busy_peer_send_message_reports_waiting_and_only_records_a_real_receipt() {
     assert_eq!(answer["queued"], true);
     assert!(answer["retry_until"].is_string() && answer.get("message_id").is_none());
     assert!(peer.messages.sent().is_empty());
+    let waits = host.store().peer_waits().unwrap();
+    assert_eq!(waits.len(), 1);
+    assert_eq!(waits[0].from_session.as_deref(), Some("cli:owner"));
     let doctor = || {
         let live = world.daemon.senses_snapshot(Some(&host));
         check_senses(&world.daemon, Some(&live))
@@ -1091,13 +1094,32 @@ fn busy_peer_send_message_reports_waiting_and_only_records_a_real_receipt() {
         "{v:?}"
     );
     assert!(!v.says.contains("synthetic note"));
-    peer.ready.store(true, Ordering::SeqCst);
-    assert_eq!(peer.messages.wait_for(1).len(), 1);
+    plugin.shutdown();
     host.shutdown();
-    assert_eq!(
-        world.records(&format!("a2a:{PEER}")),
-        ["[you sent this via send_message] synthetic note"]
-    );
+    peer.ready.store(true, Ordering::SeqCst);
+    let host = build_sense_host(
+        world.daemon.clone(),
+        world.model.clone(),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    world.daemon.attach_sense_host(host.clone());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let delivered = peer.messages.wait_for(1);
+    assert_eq!(delivered.len(), 1);
+    assert!(!delivered[0].1.contains("cli:owner"));
+    host.shutdown();
+    let records = world.records(&format!("a2a:{PEER}"));
+    assert_eq!(records.len(), 1);
+    let (header, text) = records[0].split_once("] ").unwrap();
+    assert_eq!(text, "synthetic note");
+    if header != "[you sent this via send_message" {
+        let at = header
+            .strip_prefix("[you sent this to this chat via send_message from cli:owner at ")
+            .unwrap();
+        assert!(ouro_arc::parse_iso8601_utc_ms(at).is_ok());
+    }
     assert!(host.busy_peers().unwrap().is_empty());
     plugin.shutdown();
 }
@@ -1385,13 +1407,14 @@ fn busy_peer_control_api_returns_the_same_wait_not_a_delivery() {
     )
     .unwrap();
     let client = server.client();
-    let body =
-        json!({"conversation_id":PEER, "text":"synthetic", "idempotency_key":"same-api-key"});
+    let key = "tool:send_message:cli:other:call:digest";
+    let body = json!({"conversation_id":PEER, "text":"synthetic", "idempotency_key":key});
     let (status, pending) = client.post("/v1/senses/a2a/send", &body).unwrap();
     assert_eq!(status, 202);
     assert_eq!(pending["delivered"], false);
     assert_eq!(pending["queued"], true);
-    assert_eq!(pending["idempotency_key"], "same-api-key");
+    assert_eq!(pending["idempotency_key"], key);
+    assert_eq!(host.store().peer_waits().unwrap()[0].from_session, None);
     assert_eq!(client.send_sense_message("a2a", &body).unwrap(), pending);
     assert_eq!(peer.0.lock().unwrap().len(), 1);
     plugin.shutdown();

@@ -274,6 +274,9 @@ pub struct PeerWait {
     /// Turn replies (including cards) already belong to the chat's own record.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reply: bool,
+    /// Origin of a tool send, for the private delivery record only. Never sent to the peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<String>,
 }
 
 const PEER_WAITS: &str = "busy_peer_sends";
