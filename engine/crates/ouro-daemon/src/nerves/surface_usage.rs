@@ -276,7 +276,8 @@ fn label<'a>(s: &'a str, redactor: &SecretRedactor) -> &'a str {
 #[derive(Default)]
 struct Capture {
     recent: VecDeque<TelemetryEvent>,
-    // Only diagnostics wait for the store. Debug traffic cannot displace startup warnings.
+    // Only diagnostics wait for the store, until it opens and while its connection is in use.
+    // Debug traffic cannot displace them.
     pending: VecDeque<TelemetryEvent>,
     #[cfg(feature = "test-telemetry")]
     probe: Option<VecDeque<TelemetryEvent>>,
@@ -309,22 +310,22 @@ impl LedgerSink {
     }
 
     pub fn attach(&self, ledger: UsageLedger) {
-        let pending = {
-            let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.ledger.set(ledger).is_err() {
-                return;
-            }
-            std::mem::take(&mut capture.pending)
-        };
-        if let Some(ledger) = self.ledger.get() {
-            for event in pending {
-                self.record(&ledger.store, &event);
-            }
+        if self.ledger.set(ledger).is_ok() {
+            self.flush();
         }
     }
 
-    fn record(&self, store: &ArcStore, event: &TelemetryEvent) {
-        if let Err(error) = store.record_daemon_event(event) {
+    /// Writes the diagnostics that wait. Those that come while the store's connection is in use,
+    /// perhaps by this very thread, wait for the next event or the daemon's next beat.
+    pub(crate) fn flush(&self) {
+        let Some(ledger) = self.ledger.get() else {
+            return;
+        };
+        let take = || {
+            let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut capture.pending).into()
+        };
+        if let Err(error) = ledger.store.record_daemon_events(take) {
             self.write_error.call_once(|| {
                 // Never send a diagnostic about the sink back through the sink.
                 let _ = writeln!(
@@ -364,26 +365,23 @@ impl TelemetrySink for LedgerSink {
         if boundary && let Some(id) = event.attrs.get("turn_id").and_then(Value::as_i64) {
             summary = summary.attr("turn_id", id);
         }
-        let diagnostic = persist.then(|| summary.clone());
-        let ledger = {
+        {
             let mut capture = self.capture.lock().unwrap_or_else(PoisonError::into_inner);
-            let ledger = self.ledger.get();
             #[cfg(feature = "test-telemetry")]
             if let Some(probe) = &mut capture.probe {
                 remember(probe, event.clone());
             }
+            if persist {
+                remember(&mut capture.pending, summary.clone());
+            }
             remember(&mut capture.recent, summary);
-            let Some(ledger) = ledger else {
-                if let Some(diagnostic) = diagnostic {
-                    remember(&mut capture.pending, diagnostic);
-                }
-                return;
-            };
-            ledger
-        };
-        if let Some(diagnostic) = diagnostic {
-            self.record(&ledger.store, &diagnostic);
         }
+        if persist {
+            self.flush();
+        }
+        let Some(ledger) = self.ledger.get() else {
+            return;
+        };
         if let Some((surface, session, ok)) = surface_use(&event) {
             let bytes = event.attrs.get("bytes").and_then(Value::as_u64);
             ledger.record_sized(event.ts_ms, &surface, &session, ok, bytes);

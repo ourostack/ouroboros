@@ -2976,6 +2976,7 @@ impl Daemon {
     }
 
     pub fn flush_snapshots_if_due(&self) -> Result<Option<ExportReceipt>> {
+        self.sink.flush();
         match self.state.get() {
             Some(s) => Ok(s.exporter.flush_if_due()?),
             None => Ok(None),
@@ -2983,6 +2984,7 @@ impl Daemon {
     }
 
     pub fn flush_snapshots_now(&self) -> Result<Option<ExportReceipt>> {
+        self.sink.flush();
         match self.state.get() {
             Some(s) => Ok(s.exporter.flush_now()?),
             None => Ok(None),

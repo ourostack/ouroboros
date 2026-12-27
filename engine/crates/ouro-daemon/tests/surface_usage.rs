@@ -229,6 +229,38 @@ fn a_failed_diagnostic_write_does_not_disable_recording_or_usage_counts() {
     assert_eq!(saved.rows, [json!({"kind":"loop_broken"})]);
 }
 
+#[test]
+fn a_warning_from_inside_a_transaction_waits_for_the_next_event_and_never_hangs() {
+    let (_dir, store) = store();
+    let sink = LedgerSink::default();
+    sink.attach(UsageLedger::new(Arc::clone(&store)));
+    store
+        .transaction(|_| {
+            sink.emit(TelemetryEvent::new(
+                "daemon",
+                "turn_waits_for_process",
+                Level::Warn,
+                1,
+            ));
+            Ok(())
+        })
+        .unwrap();
+    sink.emit(TelemetryEvent::new("engine", "turn_start", Level::Info, 2));
+    let saved = store
+        .query_readonly(
+            "SELECT kind FROM daemon_events ORDER BY seq",
+            QueryOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        saved.rows,
+        [
+            json!({"kind":"turn_waits_for_process"}),
+            json!({"kind":"turn_start"})
+        ]
+    );
+}
+
 fn synthetic_bundle(dir: &std::path::Path) -> std::path::PathBuf {
     let root = dir.join("synthetic.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();

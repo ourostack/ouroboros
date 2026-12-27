@@ -1328,17 +1328,27 @@ impl ArcStore {
         })
     }
 
-    /// Record only the daemon's diagnostic metadata, never the event's attribute map.
-    pub fn record_daemon_event(&self, event: &TelemetryEvent) -> Result<()> {
-        let level = match event.level {
-            Level::Debug => "debug",
-            Level::Info => "info",
-            Level::Warn => "warn",
-            Level::Error => "error",
+    /// Records the events `take` gives, in order: only their diagnostic metadata, never their
+    /// attribute maps. An event can come from inside a transaction of this store, so while the
+    /// connection is in use this neither waits nor calls `take`.
+    pub fn record_daemon_events(&self, take: impl FnOnce() -> Vec<TelemetryEvent>) -> Result<()> {
+        let Some(mut conn) = self.try_lock_conn() else {
+            return Ok(());
         };
-        let turn_id = event.attrs.get("turn_id").and_then(|id| id.as_i64());
-        self.lock_conn()
-            .prepare_cached(
+        let events = take();
+        if events.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for event in events {
+            let level = match event.level {
+                Level::Debug => "debug",
+                Level::Info => "info",
+                Level::Warn => "warn",
+                Level::Error => "error",
+            };
+            let turn_id = event.attrs.get("turn_id").and_then(|id| id.as_i64());
+            tx.prepare_cached(
                 "INSERT OR REPLACE INTO daemon_events (ts_ms, level, component, kind, turn_id) \
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?
@@ -1349,6 +1359,8 @@ impl ArcStore {
                 event.name,
                 turn_id
             ])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
