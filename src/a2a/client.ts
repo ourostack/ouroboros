@@ -80,7 +80,6 @@ export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcReques
     : undefined
   const response = await fetchImpl(endpointUrl, {
     method: "POST",
-    ...(options.strict ? { redirect: "error" } : {}),
     headers: { "content-type": "application/json", "A2A-Version": protocolVersion },
     body: JSON.stringify(request),
     ...(dispatcher ? { dispatcher } : {}),
