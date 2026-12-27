@@ -324,6 +324,7 @@ impl OutboundRecorder {
                                 conversation_id,
                                 &guidance,
                                 Some(&send_id(idempotency_key, &guidance)),
+                                false,
                             )
                             .is_ok();
                     record
@@ -1026,7 +1027,7 @@ mod tests {
         already_live.note = true;
         already_live.guidance = Some(already_live.text.clone());
         write_pending(dir.path(), &already_live).unwrap();
-        cancel.steer_note("live", Some(&already_live.delivery_id));
+        cancel.steer_note("live", Some(&already_live.delivery_id), true);
         let history = [Message::user_text("taken")];
         assert_eq!(waiting(&history).unwrap(), ["still waiting", "late note"]);
         assert!(waiting(&[]).unwrap().is_empty());
@@ -1169,7 +1170,7 @@ mod tests {
             waiting(std::slice::from_ref(&quoted)).unwrap(),
             [words.as_str()]
         );
-        assert!(!cancel.steer_note(&words, Some(&send_id(key, &words))));
+        assert!(!cancel.steer_note(&words, Some(&send_id(key, &words)), true));
 
         // The preview never committed. Only the person's quote survived the restart.
         write_session_history(&session_history_path(root, session), &[quoted]).unwrap();
@@ -1188,7 +1189,7 @@ mod tests {
 
         // The opening drain can win while the live push is already in the mailbox.
         let opening = CancelToken::new();
-        assert!(opening.steer_note(&words, Some(&send_id(key, &words))));
+        assert!(opening.steer_note(&words, Some(&send_id(key, &words)), true));
         crate::account_idle_notes(&opening, &saved);
         assert!(opening.take_steering().is_empty());
     }
