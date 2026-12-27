@@ -502,6 +502,29 @@ describe("frontend session service", () => {
     fs.rmSync(root, { recursive: true, force: true })
   })
 
+  it("tells the next turn once what a turn that died never answered, and runs none of it again", async () => {
+    const { FrontendJournalStore } = await import("../../heart/frontend-journal")
+    const { FrontendSessionService } = await import("../../heart/frontend-session-service")
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "cut-off-chat-"))
+    const journal = new FrontendJournalStore({ agentRoot: () => root })
+    const identity = { agent: "boss", friendId: "friend-1", sessionId: "session-1" }
+    // An answered turn, then one whose process died: no ending.
+    journal.append(identity, { turnId: "answered", type: "user_message", data: { text: "earlier" } })
+    journal.append(identity, { turnId: "answered", type: "turn_completed", data: {} })
+    journal.append(identity, { turnId: "died", type: "user_message", data: { text: "book the room" } })
+    journal.append(identity, { turnId: "died", type: "turn_started", data: {} })
+    journal.append(identity, { turnId: "died", type: "user_message", data: { text: "for four", messageId: "m" } })
+    const heard: string[] = []
+    const service = new FrontendSessionService({ journal, runner: async (turn) => { heard.push(turn.userMessage); return settledResult() } })
+    await service.runTurn({ ...request("looks-only"), ephemeral: true })
+    await service.runTurn(request("next"))
+    await service.runTurn(request("after"))
+    expect(heard).toEqual(["hello", expect.stringMatching(/^\[Ouro stopped[^]*check before[^]*\n\nbook the room\n\nfor four\n\nThe new message follows\.\]\n\nhello$/), "hello"])
+    // The record keeps the person's own words.
+    expect(journal.replay(identity).events.filter((event) => event.turnId === "next")[0]!.data).toEqual({ text: "hello" })
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+
   it("isolates frontend listener failures from the turn", async () => {
     const { FrontendSessionService } = await import("../../heart/frontend-session-service")
     const service = new FrontendSessionService({ runner: async () => settledResult() })
