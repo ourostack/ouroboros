@@ -42,6 +42,8 @@ export interface CodingSessionRequest {
   prompt: string
   taskRef?: string
   originSession?: CodingSessionOrigin
+  /** The OURO_TURN of the turn that started the session: `ouro mcp call` from the session has that turn's trust. */
+  turn?: string
   obligationId?: string
   evolutionCaseId?: string
   sessionId?: string
