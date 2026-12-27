@@ -18,6 +18,9 @@ on:
       rounds:
         description: "How many times each model meets each moment"
         default: "3"
+      board_sample:
+        description: "Retry just one missing board sample (for example before/Family/pia/240/5)"
+        required: false
   pull_request:
     paths:
       - .github/workflows/moments.yml
@@ -29,7 +32,7 @@ permissions:
 
 jobs:
   moment:
-    if: github.event_name == 'pull_request' || inputs.scenario == 'tools'
+    if: github.event_name == 'pull_request' || (inputs.scenario == 'tools' && !inputs.board_sample)
     name: ${{ matrix.tool }}, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 short live turns, with room.
@@ -112,7 +115,7 @@ jobs:
           fi | tee -a "$GITHUB_STEP_SUMMARY"
 
   board:
-    if: inputs.scenario == 'board'
+    if: inputs.scenario == 'board' || inputs.board_sample != ''
     name: Private board, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Chosen 2026-12-27 for #3499: allow a cold build and 40 CPU-only turns; estimate.
@@ -130,6 +133,7 @@ jobs:
       RUSTFLAGS: "-C debuginfo=0"
       LABEL: ${{ matrix.version }}
       ROUNDS: ${{ inputs.rounds }}
+      SAMPLE: ${{ inputs.board_sample }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -140,17 +144,24 @@ jobs:
           path: subject
           persist-credentials: false
       - name: Check the board and app with a stand-in
+        id: check
         working-directory: subject/engine
         run: |
           set -eo pipefail
+          case "$SAMPLE" in
+            ""|"$LABEL/"*) ;;
+            before/*|already-fixed-917e22438/*|v2-alpha.119/*) exit 0 ;;
+            *) echo 'Use version/trust/chat/minutes/round for board_sample'; exit 1 ;;
+          esac
           git rev-parse HEAD
           mkdir -p crates/ouro-daemon/examples
           cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/private_board.rs" crates/ouro-daemon/examples/
           rustup show active-toolchain || rustup toolchain install
           cargo build --locked -p ouro-daemon --example private_board
-          target/debug/examples/private_board "$LABEL" "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+          target/debug/examples/private_board "$LABEL" "$ROUNDS" "$SAMPLE" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "selected=true" >> "$GITHUB_OUTPUT"
       - name: Give each turn to the same model on the runner
-        if: matrix.version != 'already-fixed-917e22438'
+        if: steps.check.outputs.selected == 'true' && matrix.version != 'already-fixed-917e22438'
         working-directory: ${{ runner.temp }}
         run: |
           set -eo pipefail
@@ -166,4 +177,4 @@ jobs:
           trap 'if kill -0 "$pid" 2>/dev/null; then kill "$pid"; fi; wait "$pid" || test "$?" = 143' EXIT
           curl -fsS --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:8080/health
           kill -0 "$pid"
-          "$GITHUB_WORKSPACE/subject/engine/target/debug/examples/private_board" "$LABEL" "$ROUNDS" --live | tee -a "$GITHUB_STEP_SUMMARY"
+          "$GITHUB_WORKSPACE/subject/engine/target/debug/examples/private_board" "$LABEL" "$ROUNDS" "$SAMPLE" --live | tee -a "$GITHUB_STEP_SUMMARY"

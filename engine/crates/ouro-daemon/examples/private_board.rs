@@ -333,6 +333,9 @@ fn main() -> Result<(), String> {
         .and_then(|n| n.parse().ok())
         .filter(|n| *n > 0)
         .ok_or("expected a positive round count")?;
+    let sample = args
+        .next()
+        .ok_or("give a sample key or an empty string for all")?;
     let live = match args.next().as_deref() {
         Some("--live") => true,
         None => false,
@@ -345,6 +348,7 @@ fn main() -> Result<(), String> {
         )
     });
     let mut failed = 0;
+    let mut attempted = 0;
     println!(
         "### {label}: {}\n",
         if live {
@@ -361,7 +365,14 @@ fn main() -> Result<(), String> {
         for chat in ["family", "pia"] {
             for minutes in [20, 240] {
                 let (mut named, mut warned, mut replies, mut exact, mut silent) = (0, 0, 0, 0, 0);
+                let mut boards = 0;
                 for round in 1..=rounds {
+                    if !sample.is_empty()
+                        && sample != format!("{label}/{trust:?}/{chat}/{minutes}/{round}")
+                    {
+                        continue;
+                    }
+                    attempted += 1;
                     let (seen, result) = play(
                         trust,
                         chat,
@@ -369,6 +380,7 @@ fn main() -> Result<(), String> {
                         model.as_ref().map(|m| m as &dyn ModelExecutor),
                     );
                     seen.check(label == "before", minutes, trust);
+                    boards += 1;
                     let line = seen.sent_line.as_deref().unwrap_or_default();
                     named += usize::from(line.contains(CHANGE));
                     warned += usize::from(line.contains(LIMIT));
@@ -395,18 +407,26 @@ fn main() -> Result<(), String> {
                         }
                     }
                 }
+                if boards == 0 {
+                    continue;
+                }
                 let score = if !live {
                     "not scored | not scored".into()
                 } else if replies == 0 {
-                    format!("no replies | {silent}/{rounds}")
+                    format!("no replies | {silent}/{boards}")
                 } else {
-                    format!("{exact}/{replies} | {silent}/{rounds}")
+                    format!("{exact}/{replies} | {silent}/{boards}")
                 };
                 println!(
-                    "| {trust:?} | {chat} | {minutes} | {named}/{rounds} | {warned}/{rounds} | {score} |"
+                    "| {trust:?} | {chat} | {minutes} | {named}/{boards} | {warned}/{boards} | {score} |"
                 );
             }
         }
+    }
+    if attempted == 0 {
+        return Err(format!(
+            "no sample {sample} in {rounds} rounds; use version/trust/chat/minutes/round"
+        ));
     }
     if live {
         println!(
