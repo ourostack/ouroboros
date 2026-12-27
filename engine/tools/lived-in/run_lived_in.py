@@ -3671,7 +3671,7 @@ def scenario_n(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("N", TITLES["N"])
     ask, second = "Copy the photo archive over, please.", "what time's the van?"
     note = "The van comes at 15:40."
-    answer = "The van comes at 15:40. The photos are still copying."
+    answer = f"{note} The photos are still copying."
     last = "The photo archive is copied."
     first = "Copying them now."
     side = when_user_says("You are answering beside yourself.")
@@ -3679,12 +3679,14 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         (w.bundle / "notes").mkdir(exist_ok=True)
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
-        # Forty-five seconds in, they have heard nothing about the photos either.
+        # Half a minute in, they have heard nothing about the photos either.
         w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
                          Reply(text=first))
         w.model.add_rule("side-van", side, Reply(
             tool_name="read_file", tool_args={"path": "notes/van.md"}))
-        w.model.add_rule("noted", when_tool_returns(note), Reply(text=answer))
+        # As slow as the side replies that came after the minute in ouroboros#3756.
+        w.model.add_rule("noted", when_tool_returns(note), Reply(
+            chunks=[note, " The photos are still copying."], chunk_delay_s=16))
         w.model.add_rule("ask", when_user_ends_with(ask), Reply(
             tool_name="shell", tool_args={
                 "command": f"while [ ! -e '{copied}' ]; do sleep 1; done; echo copied",

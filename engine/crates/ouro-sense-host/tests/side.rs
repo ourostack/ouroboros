@@ -1,5 +1,5 @@
 //! While a chat's turn is busy or stuck, a side turn answers a person who has heard nothing for
-//! 45 seconds. It stays away when they have heard something, when the turn chose to say nothing,
+//! 30 seconds. It stays away when they have heard something, when the turn chose to say nothing,
 //! while the model is out, while they are still writing, and from group talk that isn't for the
 //! agent. There is one per chat, and the busy turn is told what it said.
 
@@ -120,12 +120,12 @@ impl Chat {
 }
 
 #[test]
-fn a_side_strand_answers_after_45_seconds_of_silence() {
+fn a_side_strand_answers_after_30_seconds_of_silence() {
     let gate = Arc::new(Gate::default());
     let chat = Chat::stuck(&gate);
     chat.nora("k1", "what time's the van?");
     gate.wait_reached(1);
-    chat.clock.advance(44_999);
+    chat.clock.advance(29_999);
     assert!(chat.asked().is_empty());
     chat.clock.advance(1);
     assert!(chat.side(1).contains("what time's the van?"));
@@ -140,7 +140,7 @@ fn a_word_from_the_busy_turn_stops_the_clock() {
     let chat = Chat::stuck(&gate);
     chat.nora("k1", "can you make the album?");
     gate.wait_reached(1);
-    chat.pass(30);
+    chat.pass(20);
     let said = "On it, about ten minutes.";
     let host = &chat.rig.host;
     host.send_proactive("chat", "c1", said, "w1").unwrap();
@@ -148,7 +148,7 @@ fn a_word_from_the_busy_turn_stops_the_clock() {
     assert!(chat.asked().is_empty());
     // What she sends after it starts the clock again.
     chat.nora("k2", "what time's the van?");
-    chat.pass(45);
+    chat.pass(30);
     let asked = chat.side(1);
     assert!(asked.contains("what time's the van?"), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == [said, "side: 1"]);
@@ -161,13 +161,13 @@ fn a_rest_stops_the_clock() {
     let chat = Chat::stuck(&gate);
     chat.nora("k1", "never mind, found it");
     gate.wait_reached(1);
-    chat.pass(30);
+    chat.pass(15);
     // Bob's waits its turn, since the running one answers Nora.
     chat.send("bob-ext", "k2", "is the van here?", Value::Null);
     chat.pass(10);
     gate.release();
     gate.wait_reached(2);
-    chat.pass(34);
+    chat.pass(19);
     assert!(chat.asked().is_empty());
     chat.pass(1);
     let asked = chat.side(1);
@@ -193,7 +193,7 @@ fn a_rest_that_says_listening_keeps_the_side_strand_away() {
     chat.pass(90);
     assert!(chat.asked().is_empty());
     chat.send("bob-ext", "k3", "testagent, can you add it?", Value::Null);
-    chat.pass(45);
+    chat.pass(30);
     let asked = chat.side(1);
     assert!(asked.contains("can you add it?"), "{asked}");
     assert!(!wrote(&asked).contains("for four"), "{asked}");
@@ -214,7 +214,7 @@ fn there_is_one_side_strand_per_chat() {
         chat.pass(5);
         chat.nora(key, text);
     }
-    chat.pass(45);
+    chat.pass(30);
     let asked = chat.side(1);
     for text in ["is it raining", "we land at nine", "bring coats?"] {
         assert!(asked.contains(text), "{asked}");
@@ -224,10 +224,10 @@ fn there_is_one_side_strand_per_chat() {
     chat.pass(300);
     assert_eq!(chat.asked().len(), 1);
     chat.beside.release();
-    // The one it never saw gets its own, 45 seconds after those words.
+    // The one it never saw gets its own, 30 seconds after those words.
     wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
     assert_eq!(chat.asked().len(), 1);
-    chat.pass(46);
+    chat.pass(31);
     let asked = chat.side(2);
     assert!(asked.contains("or umbrellas?"), "{asked}");
     assert!(!wrote(&asked).contains("raining"), "{asked}");
@@ -273,7 +273,7 @@ fn the_busy_turn_is_told_what_the_side_strand_said() {
     chat.nora("k1", "can you make the album?");
     gate.wait_reached(1);
     chat.nora("k2", "what time's the van?");
-    chat.pass(45);
+    chat.pass(30);
     wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
     let rig = &chat.rig;
     wait_for("what it said to be passed on", || told(rig) >= 2);
@@ -320,7 +320,7 @@ fn in_a_group_only_a_message_for_me_starts_the_clock() {
         chat.pass(90);
         assert!(chat.asked().is_empty());
         chat.send("alice-ext", "k2", text, meta);
-        chat.pass(45);
+        chat.pass(30);
         let asked = chat.side(1);
         assert!(asked.contains(text), "{asked}");
         assert!(!wrote(&asked).contains("cake"), "{asked}");
@@ -347,7 +347,7 @@ fn six_texts_in_forty_seconds_are_answered_together_once_she_is_done() {
         chat.nora(&format!("k{nth}"), text);
         gate.wait_reached(1);
     }
-    chat.pass(44);
+    chat.pass(29);
     assert!(chat.asked().is_empty(), "it cut in before she was done");
     chat.pass(1);
     let asked = chat.side(1);
@@ -361,14 +361,14 @@ fn someone_who_never_stops_writing_is_answered_after_two_minutes() {
     let chat = Chat::stuck(&gate);
     chat.nora("k0", "part 0");
     gate.wait_reached(1);
-    for nth in 1..4 {
-        chat.pass(30);
+    for nth in 1..6 {
+        chat.pass(20);
         chat.nora(&format!("k{nth}"), &format!("part {nth}"));
     }
-    chat.pass(29);
+    chat.pass(19);
     assert!(chat.asked().is_empty());
     chat.pass(1);
-    assert!(chat.side(1).contains("part 3"));
+    assert!(chat.side(1).contains("part 5"));
     chat.end(&gate);
 }
 
@@ -383,7 +383,7 @@ fn a_turn_writing_its_last_words_gets_ten_seconds_more() {
     });
     chat.nora("k1", "what time's the van?");
     gate.wait_reached(1);
-    chat.pass(54);
+    chat.pass(39);
     assert!(chat.asked().is_empty());
     chat.pass(1);
     chat.side(1);
@@ -409,7 +409,7 @@ fn words_already_showing_in_the_chat_stop_the_clock() {
     assert!(chat.asked().is_empty());
     chat.nora("k2", "and where from?");
     // It is still writing, as far as anyone can tell.
-    chat.pass(55);
+    chat.pass(40);
     assert!(chat.side(1).contains("and where from?"));
     chat.end(&gate);
 }
@@ -428,7 +428,7 @@ fn a_reply_that_stopped_halfway_does_not_keep_her_waiting() {
     gate.wait_reached(1);
     chat.pass(20);
     chat.nora("k2", "hello?");
-    chat.pass(55);
+    chat.pass(40);
     let asked = chat.side(1);
     assert!(asked.contains("what time's the van?") && asked.contains("hello?"));
     wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
@@ -449,14 +449,14 @@ fn the_side_strand_takes_only_what_the_busy_turn_has_not_read() {
     });
     chat.nora("k1", "make the album");
     gate.wait_reached(1);
-    chat.pass(45);
+    chat.pass(30);
     let asked = chat.side(1);
     assert!(asked.contains("start nothing"), "{asked}");
     wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
 
     chat.pass(1);
     chat.nora("k2", "and turn the porch light on");
-    chat.pass(45);
+    chat.pass(30);
     let asked = chat.side(2);
     assert!(!asked.contains("start nothing"), "{asked}");
     assert!(asked.contains("was asked: \"make the album\""), "{asked}");
@@ -483,7 +483,7 @@ fn a_side_answer_the_busy_turn_overtook_is_dropped() {
     });
     chat.nora("k1", "what time's the van?");
     gate.wait_reached(1);
-    chat.pass(45);
+    chat.pass(30);
     chat.side(1);
     chat.pass(2);
     let host = &chat.rig.host;
