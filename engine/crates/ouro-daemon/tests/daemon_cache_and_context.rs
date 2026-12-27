@@ -700,7 +700,22 @@ fn a_cut_before_a_guidance_checkpoint_reaches_the_same_key_retry_once() {
 }
 
 #[test]
-fn an_unrelated_turn_cannot_consume_a_pending_cut_and_a_lower_trust_retry_gets_no_dates() {
+fn whichever_turn_comes_next_hears_an_unseen_cut_once_and_a_lower_trust_gets_no_dates() {
+    for (next, trust, times) in [
+        (
+            "other",
+            Trust::Family,
+            "Known turn times: 2025-12-31T00:00:00Z to 2025-12-31T12:00:00Z. Check this chat's timeline with peek_session if needed.",
+        ),
+        ("other", Trust::Friend, "Turn times unknown."),
+        ("waiting", Trust::Friend, "Turn times unknown."),
+    ] {
+        check_unseen_cut(next, trust, times);
+    }
+}
+
+/// The turn `waiting` made a cut and failed. `next` is the key of the turn after it.
+fn check_unseen_cut(next: &str, trust: Trust, times: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path(), json!({}));
     let mut opening = attach_turn_context(
@@ -715,20 +730,18 @@ fn an_unrelated_turn_cannot_consume_a_pending_cut_and_a_lower_trust_retry_gets_n
     seed_history(&root, "ledger", &[opening]);
     let (d, _) = daemon(&root);
     let model = Scripted::new(|_, _| reply("Checked.", usage(900, 12, 0, 0)));
-    assert_completed(
-        &d.run_turn(&turn("ledger", "Next batch?", "other"), model.as_ref())
-            .unwrap(),
-    );
-    let mut retry = turn("ledger", "Which store did we choose?", "waiting");
-    retry.trust = Trust::Friend;
-    assert_completed(
-        &d.run_turn_unjournaled(&retry, model.as_ref(), CancelToken::new())
-            .unwrap(),
-    );
+    let mut req = turn("ledger", "Which store did we choose?", next);
+    req.trust = trust;
+    for req in [req, turn("ledger", "Next batch?", "later")] {
+        let report = d
+            .run_turn_unjournaled(&req, model.as_ref(), CancelToken::new())
+            .unwrap();
+        assert_completed(&report);
+    }
     let calls = model.requests(Call::Loop);
-    assert!(!unmarked(&calls[0].messages).contains(CUT));
+    assert_eq!(cut_notice(&calls[0]), format!("{CUT} {times}"), "{next}");
     assert!(calls[0].messages.iter().all(|m| m.pending_trim.is_none()));
-    assert_eq!(cut_notice(&calls[1]), format!("{CUT} Turn times unknown."));
+    assert!(!unmarked(&calls[1].messages).contains(CUT), "{next}");
 }
 
 #[test]

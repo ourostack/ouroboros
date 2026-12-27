@@ -622,7 +622,7 @@ pub struct Message {
     /// Internal note IDs checkpointed with this turn's opening, never sent to a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_notes: Vec<String>,
-    /// Only the same inbound turn may pick this up. Never sent on provider wires.
+    /// Saved with a turn that failed, for the next one to tell. Never sent on provider wires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_trim: Option<PendingTrim>,
     /// How long the person this turn answers had waited as of this step, never sent to a provider.
