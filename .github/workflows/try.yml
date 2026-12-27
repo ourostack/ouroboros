@@ -15,6 +15,25 @@ jobs:
         with:
           node-version: 22
       - run: bash new-person.sh "$TAG" "$CLI"
+  secret-tool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gnome-keyring libsecret-tools dbus-x11 >/dev/null
+          cat > ask.sh <<'ASK'
+          say() { echo "-- $1"; shift; "$@" >out 2>err; echo "exit $? out=[$(cat out)] err=[$(cat err)]"; }
+          say "clear, tool installed, no bus" env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/nowhere secret-tool clear service s account none
+          dbus-run-session -- bash -c '
+            say() { echo "-- $1"; shift; "$@" >out 2>err; echo "exit $? out=[$(cat out)] err=[$(cat err)]"; }
+            printf pw | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1
+            say "clear, nothing matches" secret-tool clear service s account none
+            printf made-up | secret-tool store --label x service s account one
+            say "lookup" secret-tool lookup service s account one
+            say "clear, one matches" secret-tool clear service s account one
+            say "lookup after" secret-tool lookup service s account one'
+          ASK
+          bash ask.sh
   wsl2:
     runs-on: windows-2025
     timeout-minutes: 30
