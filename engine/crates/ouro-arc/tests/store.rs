@@ -1,8 +1,11 @@
 use crate::common::{bundle, store_in};
-use ouro_arc::{ArcError, ArcStore, KIND_OBLIGATIONS_INNER, Lane, TYPED_KINDS, bundle_db_path};
+use ouro_arc::{
+    ArcError, ArcStore, KIND_OBLIGATIONS_INNER, KIND_SCHEDULED_TASKS, Lane, Place, Source,
+    TYPED_KINDS, bundle_db_path,
+};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Item {
@@ -13,123 +16,130 @@ fn item(t: &str) -> Item {
     Item { title: t.into() }
 }
 
-#[test]
-fn older_records_use_only_the_evidence_they_carried() {
-    use ouro_arc::{Place, Source};
-    let b = bundle();
-    let store = store_in(b.path());
-    for (id, body, place, by) in [
-        (
-            "known",
-            json!({"origin":{"key":"imessage:one","friendId":"pat"}}),
-            Place::Chat("imessage:one".into()),
-            Some("pat"),
-        ),
-        (
-            "v1",
-            json!({"origin":{"channel":"teams","key":"19:conversation","friendId":"pat"}}),
-            Place::Chat("teams:19:conversation".into()),
-            Some("pat"),
-        ),
-        (
-            "scoped",
-            json!({"origin":{"key":"teams:recorder","friendId":"pat"},"ask":{"decisions":[
-                {"source":{"who":"sam","session":"imessage:one","at_ms":1}},
-                {"source":{"who":"pat","session":"imessage:later","at_ms":2}}
-            ]}}),
-            Place::Chat("imessage:one".into()),
-            Some("sam"),
-        ),
-        (
-            "person",
-            json!({"origin":{"friendId":"pat"}}),
-            Place::Unknown,
-            Some("pat"),
-        ),
-        (
-            "missing",
-            json!({"owedTo":{"friendId":"pat"}}),
-            Place::Unknown,
-            None,
-        ),
-        (
-            "old-tool",
-            json!({"origin":{"friendId":"pat"},"sourceProvenance":{"source":"track_promise","ref":"teams:two"}}),
-            Place::Chat("teams:two".into()),
-            None,
-        ),
-    ] {
-        store.put_record("obligations", id, &body).unwrap();
-        let origin = store.record_source("obligations", id).unwrap();
-        assert_eq!((origin.place, origin.said_by.as_deref()), (place, by));
-        assert_eq!(
-            store.get_record("obligations", id).unwrap().unwrap().body,
-            body
-        );
-    }
-    let correction = json!({"place":"teams:one#thread","tenant":"example","at_ms":7,"applies":{"person":["pat"]}});
-    assert_eq!(
-        Source::legacy(&correction).place,
-        Place::Chat("teams:one#thread".into())
-    );
-    assert_eq!(Source::legacy(&correction).said_by.as_deref(), Some("pat"));
+/// `body` read back as a record from before sources, whatever it hints at.
+fn unknown_place(store: &ArcStore, kind: &str, id: &str, body: &Value) {
+    store.put_record(kind, id, body).unwrap();
+    let source = store.record_source(kind, id).unwrap();
+    assert_eq!(source, Source::default(), "{body}");
+    assert_eq!(source.place, Place::Unknown);
+    assert_eq!(&store.get_record(kind, id).unwrap().unwrap().body, body);
 }
 
 #[test]
-fn a_job_without_a_chat_never_borrows_the_delivery_target() {
-    use ouro_arc::Place;
+fn a_record_from_before_has_an_unknown_place_whatever_its_body_hints_at() {
     let b = bundle();
     let store = store_in(b.path());
-    let mut task = store.wake_task(
-        "independent".into(),
-        "job".into(),
-        "pack".into(),
-        "friend",
-        7,
-    );
+    for (id, body) in [
+        (
+            "v1",
+            json!({"origin": {"channel": "teams", "key": "room", "friendId": "pat"}}),
+        ),
+        (
+            "tool",
+            json!({"sourceProvenance": {"source": "track_promise", "ref": "teams:two"}}),
+        ),
+        ("none", json!({"owedTo": {"friendId": "pat"}})),
+    ] {
+        unknown_place(&store, "obligations", id, &body);
+    }
+    let mut task = store.wake_task("old".into(), "job".into(), "pack".into(), "friend", 7);
+    task.created_by_session = Some("teams:room".into());
     task.target_sense = Some("teams".into());
     task.target_conversation_id = Some("not-the-author".into());
-    store.create_scheduled_task(&task).unwrap();
-    let source = |id| store.source_for_session(id, Some(9)).unwrap().place;
-    assert_eq!(source("scheduled:independent"), Place::Outside);
-    assert_eq!(source("scheduled:gone"), Place::Unknown);
-    for (id, parent) in [("a", "b"), ("b", "a")] {
-        task.id = id.into();
-        task.created_by_session = Some(format!("scheduled:{parent}"));
-        store
-            .put_record("scheduled_tasks", id, &json!(task))
-            .unwrap();
+    unknown_place(&store, KIND_SCHEDULED_TASKS, "old", &json!(task));
+    for run in ["scheduled:old", "scheduled:gone"] {
+        let source = store.source_for_session(run, Some(9)).unwrap();
+        assert_eq!(source, Source::default(), "{run}");
     }
-    assert_eq!(source("scheduled:a"), Place::Unknown);
+}
+
+#[test]
+fn what_a_session_saves_belongs_to_it_and_a_run_to_its_tasks_place() {
+    let b = bundle();
+    let store = store_in(b.path());
+    store.set_machine("mini").unwrap();
+    let place = |session: &str| {
+        let source = store.source_for_session(session, Some(9)).unwrap();
+        assert_eq!(source.machine.as_deref(), Some("mini"));
+        source.place
+    };
+    // What is said in a terminal is said to somebody, on one machine.
+    for chat in ["teams:room#thread", "mcp:tool", "cli", "film-look"] {
+        assert_eq!(place(chat), Place::Chat(chat.into()));
+    }
+    assert_eq!(place("habit:heartbeat"), Place::Outside);
+    assert_eq!(place("habit:asked-for-somewhere"), Place::Unknown);
+    assert_eq!(place(""), Place::Unknown);
+    let from = store.source_for_session("teams:room", Some(9)).unwrap();
+    let mut session = "teams:room".to_string();
+    for id in ["first", "second"] {
+        let mut task = store.wake_task(id.into(), "job".into(), "pack".into(), "friend", 7);
+        task.created_by_session = Some(session);
+        let source = task.created_by_session.as_deref().unwrap();
+        let source = store.source_for_session(source, Some(9)).unwrap();
+        store.create_scheduled_task_from(&task, &source).unwrap();
+        session = format!("scheduled:{id}");
+        assert_eq!(store.source_for_session(&session, Some(10)).unwrap(), from);
+    }
 }
 
 #[test]
 fn an_older_copy_can_learn_the_first_place_but_cannot_replace_it() {
-    use ouro_arc::{KIND_SCHEDULED_TASKS, Source};
     let b = bundle();
     let store = store_in(b.path());
     let task = store.wake_task("one".into(), "task".into(), "pack".into(), "friend", 1);
-    store
-        .put_record(KIND_SCHEDULED_TASKS, &task.id, &json!(task))
-        .unwrap();
+    store.create_scheduled_task(&task).unwrap();
     let original = Source::session("teams:first", Some(1));
     let later = Source::session("teams:later", Some(2));
-    store.learn_task_source(&task, &original).unwrap();
-    store.learn_task_source(&task, &later).unwrap();
-    assert_eq!(
-        store.source_for_session("scheduled:one", None).unwrap(),
-        original
-    );
-    assert_eq!(
-        store.get_scheduled_task("one").unwrap().unwrap().generation,
-        1
-    );
-    store.delete_record(KIND_SCHEDULED_TASKS, "one", 1).unwrap();
+    for source in [&original, &later] {
+        store.learn_task_source(&task, &json!(source)).unwrap();
+    }
+    let kept = || store.source_for_session("scheduled:one", None).unwrap();
+    assert_eq!(kept(), original);
+    let known = store.get_scheduled_task("one").unwrap().unwrap();
+    assert_eq!(known.generation, 1);
+    // An older build writes back only what it knows, and that isn't where the source is.
+    store
+        .cas_update(KIND_SCHEDULED_TASKS, "one", 1, &json!(task))
+        .unwrap();
+    assert_eq!(kept(), original);
+    store.delete_record(KIND_SCHEDULED_TASKS, "one", 2).unwrap();
+    assert_eq!(kept(), Source::default());
     store.create_scheduled_task_from(&task, &later).unwrap();
-    assert_eq!(
-        store.source_for_session("scheduled:one", None).unwrap(),
-        later
-    );
+    assert_eq!(kept(), later);
+    // One an older build deleted leaves its source, which the next task of that id doesn't get.
+    Connection::open(bundle_db_path(b.path()))
+        .unwrap()
+        .execute("DELETE FROM scheduled_tasks WHERE id = 'one'", [])
+        .unwrap();
+    store.create_scheduled_task_from(&task, &original).unwrap();
+    assert_eq!(kept(), original);
+}
+
+#[test]
+fn what_a_later_build_wrote_is_unknown_here_and_handed_on_whole() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let written = [
+        json!({"place": {"hologram": "x"}, "at_ms": 5, "only": true}),
+        json!("unreadable"),
+    ];
+    for (n, source) in written.iter().enumerate() {
+        let id = format!("task-{n}");
+        let task = store.wake_task(id.clone(), "task".into(), "pack".into(), "friend", 1);
+        store.create_scheduled_task(&task).unwrap();
+        store.learn_task_source(&task, source).unwrap();
+        let read = store.record_source(KIND_SCHEDULED_TASKS, &id).unwrap();
+        let at_ms = source["at_ms"].as_u64();
+        assert_eq!(
+            read,
+            Source {
+                at_ms,
+                ..Source::default()
+            }
+        );
+        assert_eq!(&store.task_sources(&[task]).unwrap()[&id], source);
+    }
 }
 
 #[test]
