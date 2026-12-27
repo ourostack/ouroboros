@@ -773,6 +773,7 @@ struct Mac {
     state: PathBuf,
     target: updater::ReleaseTarget,
     marked: RefCell<Vec<BadRelease>>,
+    github: Box<dyn updater::ReleaseTransport>,
 }
 
 impl Mac {
@@ -790,8 +791,7 @@ impl Mac {
             install_dir: Some(self.dir.clone()),
             target: self.target,
         };
-        let transport = updater::HttpsReleaseTransport::new(crate::cli_version());
-        updater::run_update(&options, &transport)
+        updater::run_update(&options, self.github.as_ref())
     }
 }
 
@@ -1060,6 +1060,7 @@ fn job(starter: Option<PathBuf>) -> Result<Done, String> {
         state: state_dir().ok_or("no home folder to keep the update's state in")?,
         target: updater::current_target()?,
         marked: RefCell::default(),
+        github: Box::new(updater::HttpsReleaseTransport::new(crate::cli_version())),
     };
     // launchd names the job a process runs in XPC_SERVICE_NAME.
     if std::env::var("XPC_SERVICE_NAME").is_ok_and(|job| job == launchd::UPDATE_JOB) {
@@ -2234,11 +2235,42 @@ mod tests {
         new: PathBuf,
         /// Whether doctor's lines stay green on this build.
         good: bool,
+        /// Whether v2-2.0.7 is marked bad. Once it has been, the job asks GitHub for releases.
+        marked: std::rc::Rc<Cell<bool>>,
         /// How many turns ran when it was installed.
         cut: Cell<usize>,
         /// Unloads the agent however the test ends, then removes the folder.
         _leave: Leave,
         dir: tempfile::TempDir,
+    }
+
+    /// GitHub as it was when v2-2.0.7 was the newest release, with the mark put into its answer
+    /// here: marking the real one would send every machine back.
+    #[cfg(target_os = "macos")]
+    struct MarkedOnTheWay(std::rc::Rc<Cell<bool>>);
+
+    #[cfg(target_os = "macos")]
+    impl updater::ReleaseTransport for MarkedOnTheWay {
+        fn get_json(&self, url: &str) -> Result<Value, String> {
+            let real = updater::HttpsReleaseTransport::new(crate::cli_version());
+            let api = format!("https://api.github.com/repos/{}", updater::DEFAULT_REPO);
+            if url != format!("{api}/releases?per_page=50") {
+                return real.get_json(url);
+            }
+            let mut found = Vec::new();
+            for tag in ["v2-2.0.7", "v2-2.0.6"] {
+                found.push(real.get_json(&format!("{api}/releases/tags/{tag}"))?);
+            }
+            if self.0.get() {
+                found[0]["body"] = json!(
+                    "> **Bad release.** Works on v2-2.0.6. Case: a message sent during a restart is lost"
+                );
+            }
+            Ok(json!(found))
+        }
+        fn get_bytes(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+            updater::HttpsReleaseTransport::new(crate::cli_version()).get_bytes(url, max_bytes)
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -2308,8 +2340,14 @@ mod tests {
         fn live(&self, agent: &Agent) -> Live {
             self.mac.live(agent)
         }
-        fn newer(&self, _: bool) -> Result<Option<String>, String> {
+        fn newer(&self, older: bool) -> Result<Option<String>, String> {
+            if self.marked.get() {
+                return self.mac.newer(older);
+            }
             Ok(Some("v2-alpha.999".into()))
+        }
+        fn marked(&self) -> Vec<BadRelease> {
+            self.mac.marked()
         }
         fn installed(&self) -> Option<(String, String)> {
             self.mac.installed()
@@ -2317,7 +2355,10 @@ mod tests {
         fn on_hold(&self) -> Option<Hold> {
             None
         }
-        fn install(&self, _: bool) -> Result<Option<String>, String> {
+        fn install(&self, older: bool) -> Result<Option<String>, String> {
+            if self.marked.get() {
+                return self.mac.install(older);
+            }
             if let Live::Up(status) = self.live(&self.agent) {
                 self.cut.set(turns(&status).unwrap_or(0));
             }
@@ -2433,13 +2474,17 @@ mod tests {
             ),
         )
         .unwrap();
+        let marked = std::rc::Rc::new(Cell::new(false));
         let trial = Trial {
             mac: Mac {
                 dir: dir.join("bin"),
                 starter: Some(root.clone()),
                 state: dir.join("kept"),
                 target,
+                marked: RefCell::default(),
+                github: Box::new(MarkedOnTheWay(marked.clone())),
             },
+            marked,
             agent: Agent {
                 name: "twin".into(),
                 root: root.clone(),
@@ -2546,7 +2591,7 @@ mod tests {
             }
         };
         // This build opens it again: the rows v2-alpha.74 added are this machine's.
-        trial.install().unwrap();
+        trial.install(false).unwrap();
         trial.restart(&trial.agent).unwrap();
         assert!(up(&trial.new), "this build runs again");
         trial.use_it("forward");
@@ -2561,5 +2606,56 @@ mod tests {
             2,
             "{jobs:?}"
         );
+    }
+
+    /// Run it on a Mac no agent lives on, since it adds a LaunchAgent:
+    /// `cargo on-macos test -p ouro-cli leaves_a_release_marked_bad -- --ignored`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "downloads two releases and adds a LaunchAgent"]
+    fn a_real_mac_leaves_a_release_marked_bad_and_one_not_on_it_yet_stays() {
+        let trial = trial_on("v2-2.0.7", true);
+        trial.use_it("on-the-bad-one");
+        assert_eq!(trial.mac.newer(false), Ok(None), "nothing is marked yet");
+
+        // The Mac on it goes back, and what it was told before is still there.
+        trial.marked.set(true);
+        let done = run(&trial);
+        let Done::WentBack(back) = &done else {
+            panic!("{done:?}")
+        };
+        assert_eq!((&*back.bad.tag, &*back.to), ("v2-2.0.7", "v2-2.0.6"));
+        let (here, commit) = trial.installed().unwrap();
+        assert_eq!(here, "v2-2.0.6");
+        assert!(trial.runs(&trial.agent, &commit), "the agent runs it");
+        trial.use_it("after");
+        let store = ouro_arc::ArcStore::open_bundle(&trial.agent.root).unwrap();
+        for key in ["on-the-bad-one", "after"] {
+            let turn = store.turn_attempt(key).unwrap().unwrap();
+            assert_eq!(turn.status, ouro_arc::TurnStatus::Completed, "{key}");
+        }
+        let told = line(true, Some(&here), &trial.state(), None);
+        assert!(
+            !told.ok
+                && told
+                    .says
+                    .contains("a message sent during a restart is lost")
+        );
+
+        // Now it is a second machine: on v2-2.0.6, with the marked one the newest.
+        trial.save(&State::default());
+        assert_eq!(run(&trial), Done::UpToDate);
+        let says = line(true, Some(&here), &trial.state(), None).says;
+        assert!(
+            says.contains("a message sent during a restart is lost"),
+            "{says}"
+        );
+        assert!(says.contains("so it isn't installed here"), "{says}");
+        println!("told on the one that went back: {}", told.says);
+        println!("told on the one that skipped it: {says}");
+
+        // v2-2.0.6 turned out to have the fault too, so the mark comes off.
+        trial.marked.set(false);
+        assert_eq!(trial.mac.newer(false), Ok(Some("v2-2.0.7".into())));
     }
 }
