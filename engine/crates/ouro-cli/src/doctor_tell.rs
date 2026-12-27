@@ -809,6 +809,32 @@ mod tests {
     }
 
     #[test]
+    fn a_message_still_unanswered_has_not_cleared_when_its_turn_gets_on() {
+        let found = |ok: bool, says: &str| {
+            let code = (!ok).then_some("sense_message_unanswered");
+            let data = json!({"senses": [{"sense": "teams", "ok": ok, "code": code,
+                "says": says}]});
+            let mut lines = crate::doctor_report::lines(&data);
+            lines.push(line("lanes", true, "ok"));
+            vec![(member("slugger"), lines)]
+        };
+        let unread = found(
+            false,
+            "no reply; the turn running in its chat hasn't read it",
+        );
+        let told: BTreeMap<String, String> = (news(&unread, &BTreeMap::new()).0.iter())
+            .map(|(k, _, l)| (k.clone(), l.says.clone()))
+            .filter(|(k, _)| k.contains(" teams: "))
+            .collect();
+        assert_eq!(told.len(), 1);
+        let stopped = found(false, "no reply; its turn has made no progress for 16 min");
+        let (fresh, cleared) = news(&stopped, &told);
+        assert!(fresh.iter().all(|(_, _, l)| l.area != "teams"));
+        assert!(cleared.is_empty(), "{cleared:?}");
+        assert_eq!(news(&found(true, "connected"), &told).1.len(), 1);
+    }
+
+    #[test]
     fn a_send_failure_that_changes_its_words_has_not_cleared() {
         let run = |says: &str| {
             let lines = crate::doctor_report::lines(&json!({"diagnostics": [
