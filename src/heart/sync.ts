@@ -1237,7 +1237,24 @@ function settleIntegrated(agentRoot: string, config: SyncConfig, agentName: stri
   clearConflictState(agentRoot)
   const pending = readPreviousFailure(agentRoot)
   if (!pending) return
-  if (pending.classification === "pull_rebase_conflict" || commitsAhead(agentRoot, agentName, config) === 0) settlePendingSync(agentRoot)
+  if (commitsAhead(agentRoot, agentName, config) === 0) return settlePendingSync(agentRoot)
+  if (pending.classification !== "pull_rebase_conflict") return
+  // Pushes failed before this conflict and none has succeeded since: only the conflict is over.
+  if (pending.push) keepPushFailure(agentRoot, pending.push, pending.lastFailedAt)
+  else settlePendingSync(agentRoot)
+}
+
+/** Leave a pending push failure as the record once whatever was recorded over it has cleared. */
+function keepPushFailure(agentRoot: string, push: PushStreak, failedAt: string): void {
+  writeJsonAtomicSync(pendingSyncPath(agentRoot), {
+    error: "git push failed: my commits still haven't reached the remote; the next push will say why",
+    failedAt,
+    classification: "unknown",
+    conflictFiles: [],
+    firstFailedAt: push.firstFailedAt,
+    consecutiveFailures: push.consecutiveFailures,
+    push,
+  } satisfies PendingSyncRecord)
 }
 
 function integrateCore(agentRoot: string, config: SyncConfig, agentName: string, commitMessage = "sync: pre-turn update"): IntegrateOutcome {
