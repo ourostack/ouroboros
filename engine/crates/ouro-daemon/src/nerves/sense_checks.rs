@@ -96,6 +96,8 @@ pub struct SenseActivity {
     pub latest_chat: Option<(String, String)>,
     /// Whether a running turn has read the latest message: it opened with it, or took it in.
     pub turn_read_it: bool,
+    /// Whether a side turn, one that runs beside a busy one, read it and chose to say nothing.
+    pub side_rested: bool,
     /// When the agent last wrote in that conversation, from any session, with a receipt.
     pub last_wrote_there_ms: Option<u64>,
 }
@@ -371,14 +373,13 @@ fn verdict(
         .last_inbound_ms
         .filter(|&t| activity.last_reply_ms.is_none_or(|r| r < t))
         .map(|t| now_ms.saturating_sub(t));
+    let read = activity.turn_read_it || activity.side_rested;
     // A completed turn is an answer, even a deliberately silent one (`NO_REPLY`); one that
     // completed with an error is not.
     let turn = match (activity.latest_turn.as_deref(), progress) {
         (Some("completed" | "refused"), _) => None,
         (Some("failed"), _) => Some("its turn failed (the `work` line has the error)".into()),
-        (Some("running"), _) if !activity.turn_read_it => {
-            Some("the turn running in its chat hasn't read it".into())
-        }
+        (Some("running"), _) if !read => Some("the turn running in its chat hasn't read it".into()),
         (Some("running"), Some(p)) if p.stuck => Some(format!(
             "its turn is still running but has made no progress for {}",
             age(p.since_ms)
@@ -390,7 +391,7 @@ fn verdict(
     };
     let late =
         waited.filter(|&w| w >= UNANSWERED_AFTER_MS && turn.is_some() && CHAT_SENSES.contains(&id));
-    let working = progress.filter(|p| activity.turn_read_it && !p.stuck);
+    let working = progress.filter(|p| read && !p.stuck);
     if let Some(turn) = turn
         && let Some(late) = late
         && working.is_none()
@@ -434,12 +435,32 @@ fn working_says(a: &SenseActivity, late: u64, turn: TurnProgress, now_ms: u64) -
         || "nothing written to them yet".into(),
         |t| format!("last wrote to them {} ago", age(now_ms.saturating_sub(t))),
     );
-    format!(
-        "connected; the latest message came in {} ago and has no reply yet; its turn has read it and is working, last progress {} ago; {wrote}",
+    let read = if a.turn_read_it {
+        "its turn has read it and is working"
+    } else {
+        "a side turn read it and said nothing; the running turn is working"
+    };
+    let mut says = format!(
+        "connected; the latest message came in {} ago and has no reply yet; {read}, last progress {} ago; {wrote}",
         age(late),
         age(turn.since_ms)
-    )
+    );
+    if let (Some(true), Some(gap), Some(usual)) =
+        (a.unusually_quiet(), a.incoming_gap_ms, a.usual_gap_ms)
+    {
+        says += &format!(
+            "; unusually quiet: {} since a message last came in here on its own, usually {} or less. Check incoming delivery",
+            age(gap),
+            age(usual)
+        );
+    }
+    if a.usual_gap_ms.is_none() {
+        says += TOO_LITTLE_HISTORY;
+    }
+    says
 }
+
+const TOO_LITTLE_HISTORY: &str = "; too little history to tell how often messages arrive";
 
 fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
     let reply = a.last_reply_ms.map_or_else(
@@ -463,7 +484,7 @@ fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
         (None, _) => "connected; nothing in or out yet".into(),
     };
     if a.usual_gap_ms.is_none() {
-        says += "; too little history to tell how often messages arrive";
+        says += TOO_LITTLE_HISTORY;
     }
     match a.call_ended_replies {
         0 => says,
@@ -496,7 +517,8 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     let cutoff = now_ms.saturating_sub(SEND_UNCONFIRMED_AFTER_MS);
     // Keys carry the sense id (`<id>:<transport>:...` in, `out:<id>:...` out); a payload's
     // `transport` need not be the id (sense-voice says `voice_pstn`). A `send_message` key names
-    // the session that called it: one the latest message's own chat sent to itself answers it.
+    // the session that called it: one the latest message's own chat sent to itself answers it. So do
+    // the words of the turn that runs beside a busy one there (`side:<id>:...`).
     let call_over = match id {
         "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
         _ => 0,
@@ -547,6 +569,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), told AS ( \
            SELECT MAX(wrote.at) AS at FROM wrote, latest \
            WHERE instr(sent, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
+             OR instr(sent, 'side:{id}:') = 1 \
          ), missed AS ( \
            SELECT status, attempted_at_ms AS at FROM side_effect_journal \
            WHERE {ours} AND status <> 'receipt' AND attempted_at_ms > COALESCE((SELECT at FROM reply), 0) \
@@ -574,6 +597,9 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
                     AND f.name IN ('joined:' || k || char(10) || r.inbound_key, \
                                    'waited:' || k || char(10) || r.inbound_key)))) \
                   AS turn_read_it, \
+                EXISTS (SELECT 1 FROM side_effect_journal, latest WHERE idempotency_key IN ( \
+                  'rest:side:' || k, 'rest:' || (SELECT json_extract(payload, '$.side_turn') \
+                    FROM inbound_journal WHERE idempotency_key = 'back:' || k))) AS side_rested, \
                 (SELECT COUNT(*) FROM missed WHERE at > {call_over} \
                   AND (status = 'unknown' OR (status = 'attempted' AND at <= {cutoff}))) \
                   AS unconfirmed_sends, \
@@ -602,6 +628,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
         latest_chat: (row["transport"].as_str().map(str::to_string))
             .zip(row["conversation"].as_str().map(str::to_string)),
         turn_read_it: ms("turn_read_it") == Some(1),
+        side_rested: ms("side_rested") == Some(1),
         last_wrote_there_ms: ms("last_wrote_there_ms"),
     }
 }
@@ -986,12 +1013,12 @@ mod tests {
     }
 
     #[test]
-    fn a_message_a_running_turn_answered_with_send_message_is_not_a_fault() {
+    fn a_message_answered_while_its_turn_runs_is_not_a_fault() {
         let dir = tempfile::tempdir().unwrap();
         let b = bundle(dir.path(), json!({"imessage": {"enabled": true}}));
         let (arc, db) = store(&b);
         let chat = "any;-;ari";
-        for (key, at) in [("1", NOW - 23 * MIN), ("2", NOW - 11 * MIN)] {
+        let came = |key: &str, at: u64| {
             let payload = json!({"sense_id": "imessage", "params": {"transport": "imessage",
                 "conversation_id": chat, "content_blocks": [{"kind": "text", "text": "hi"}]}});
             arc.record_inbound(
@@ -1003,7 +1030,9 @@ mod tests {
                 at,
             )
             .unwrap();
-        }
+        };
+        came("1", NOW - 23 * MIN);
+        came("2", NOW - 11 * MIN);
         arc.begin_turn("imessage:imessage:1", 3, NOW - 23 * MIN)
             .unwrap();
         let l = live(json!([connected("imessage")]), false);
@@ -1025,13 +1054,29 @@ mod tests {
         );
         assert!(!unanswered.ok());
 
-        send("imessage:any;-;ari", chat, NOW - 10 * MIN);
+        send("imessage:any;-;ari", chat, NOW - 10 * MIN - 30_000);
         let answered = &run(&b, &db, Some(&l))[0];
         assert!(answered.ok(), "{}", answered.says);
         assert_eq!(
             answered.says,
             "connected; last message 11 min ago, last reply 10 min ago; too little history to tell how often messages arrive"
         );
+
+        // What a side turn of another chat wrote answers nobody here.
+        came("3", NOW - 10 * MIN);
+        let side = |to: &str, at: u64| {
+            let key = format!("side:imessage:imessage:{to}@{at}");
+            arc.save_side_effect_payload(&key, &json!({"conversation_id": to}))
+                .unwrap();
+            reply(&arc, &key, at, true);
+        };
+        side("any;-;jordan", NOW - 9 * MIN);
+        assert!(!run(&b, &db, Some(&l))[0].ok());
+
+        // 2026-12-28: a side turn had answered in this one, and doctor still called it unanswered.
+        side(chat, NOW - 9 * MIN);
+        let answered = &run(&b, &db, Some(&l))[0];
+        assert!(answered.ok(), "{}", answered.says);
     }
 
     /// 2026-12-27: three emoji a long turn had already read turned the chat red, and the fix said
@@ -1076,14 +1121,53 @@ mod tests {
         let fix = unread.problem.unwrap().fix;
         assert!(fix.starts_with("nothing has stopped"), "{fix}");
 
+        // Nor has it when a side turn took the message, until that one says what it made of it.
+        let taken = json!({"side_turn": "side:imessage:imessage:0"});
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: "back:imessage:imessage:2",
+            payload: &taken,
+        };
+        arc.record_inbound(&event, NOW - 18 * MIN).unwrap();
+        assert!(!check(&moving).ok());
+        // Silence answers nobody, so it is no fault only while the running turn is at work.
+        arc.record_rest("side:imessage:imessage:0", &json!({}), NOW - 17 * MIN)
+            .unwrap();
+        let rested = check(&moving);
+        assert!(rested.ok(), "{}", rested.says);
+        assert!(
+            rested.says.contains(
+                "has no reply yet; a side turn read it and said nothing; the running turn is working, last progress 12 s ago"
+            ),
+            "{}",
+            rested.says
+        );
+        assert!(!check(&turn(chat, 16 * MIN, 16 * MIN, true)).ok());
+
         // It read it, and is still at work: the line shows the wait and wakes nobody.
         arc.join_turn(opening, latest, NOW - 18 * MIN).unwrap();
         let working = check(&moving);
         assert_eq!(
             working.says,
-            "connected; the latest message came in 19 min ago and has no reply yet; its turn has read it and is working, last progress 12 s ago; last wrote to them 21 min ago"
+            "connected; the latest message came in 19 min ago and has no reply yet; its turn has read it and is working, last progress 12 s ago; last wrote to them 21 min ago; too little history to tell how often messages arrive"
         );
         assert!(working.ok() && working.diagnostic().is_none());
+        assert_eq!(working.to_json()["incoming"], "unproven");
+        // A message another machine handed over doesn't hide that none come in here.
+        let quiet = SenseActivity {
+            incoming_gap_ms: Some(7 * DAY),
+            usual_gap_ms: Some(DAY),
+            ..SenseActivity::default()
+        };
+        let progress = TurnProgress {
+            since_ms: 12_000,
+            stuck: false,
+        };
+        let says = working_says(&quiet, 19 * MIN, progress, NOW);
+        assert!(
+            says.ends_with("unusually quiet: 7 d since a message last came in here on its own, usually 24 h or less. Check incoming delivery"),
+            "{says}"
+        );
         // So is one inside a tool call that said it may be silent for this long.
         let long_call = check(&turn(chat, 0, 17 * MIN, true));
         assert!(long_call.ok(), "{}", long_call.says);
