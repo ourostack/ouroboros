@@ -1,4 +1,5 @@
 import { emitNervesEvent } from "../../nerves/runtime"
+import { mayHoldVaultSecret } from "./cli-arg-redaction"
 import { messageSenderError, usage } from "./cli-parse"
 import { CLI_COMMANDS, type CliCommandDeclaration } from "./cli-manifest"
 
@@ -146,9 +147,16 @@ function refuse(name: string, code: GateRefusal, message: string): GateResult {
 }
 
 function refuseFlag(name: string, flag: string, known: string[]): GateResult {
-  const suggestion = nearestFlag(flag, known);
-  const fix = suggestion ? `use ${suggestion}` : `drop ${flag}; \`ouro ${name} --help\` lists its flags`;
-  return refuse(name, "unknown-flag", `Unknown flag ${flag} for "ouro ${name}". Fix: ${fix}.`);
+  // The value may be a secret typed after a misspelt flag, so the refusal leaves it out.
+  const [bare, ...value] = flag.split("=");
+  const shown = value.length ? `${bare}=…` : flag;
+  const suggestion = nearestFlag(bare!, known);
+  if (mayHoldVaultSecret([...name.split(" "), flag])) {
+    const safeFix = suggestion ? `use ${suggestion}` : `\`ouro ${name} --help\` lists its flags`;
+    return refuse(name, "unknown-flag", `Unknown flag for "ouro ${name}", not shown here in case it holds a secret. Fix: ${safeFix}.`);
+  }
+  const fix = suggestion ? `use ${suggestion}` : `drop ${shown}; \`ouro ${name} --help\` lists its flags`;
+  return refuse(name, "unknown-flag", `Unknown flag ${shown} for "ouro ${name}". Fix: ${fix}.`);
 }
 
 /**

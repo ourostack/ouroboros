@@ -5,6 +5,7 @@
  * Each command group has its own parser; parseOuroCommand dispatches.
  */
 
+import { showableCliArgs } from "./cli-arg-redaction"
 import type { ServiceSupervision } from "./linux-service"
 import * as fs from "fs"
 import * as path from "path"
@@ -3428,5 +3429,5 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
   const suggestion = suggestCommand(head)
   const hint = suggestion ? ` Did you mean '${suggestion}'?` : ""
   // The CLI's unknown-door card (cli-manifest.ts serverErrors) names this answer.
-  throw Object.assign(new Error(`Unknown command '${args.join(" ")}'.${hint}\n${usage()}`), { code: "unknown-door" })
+  throw Object.assign(new Error(`Unknown command '${showableCliArgs(args).join(" ")}'.${hint}\n${usage()}`), { code: "unknown-door" })
 }
