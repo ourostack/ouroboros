@@ -1,0 +1,39 @@
+name: one-test
+on:
+  push:
+    branches: ["scratch/handed-twice"]
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: |
+          set -o pipefail
+          cargo clippy --locked -p ouro-sense-host -p ouro-daemon --all-targets -- -D warnings 2>&1 | tail -60
+          cargo test --locked -p ouro-sense-host 2>&1 | grep -v '^test .*ok$' | tail -120
+          cargo test --locked -p ouro-daemon --test '*' -- live_steer copies 2>&1 | grep -v '^test .*ok$' | tail -60
+          echo "=== the code before, expected to fail each new test"
+          git fetch -q --depth 1 origin 522458dd448d50badf5a4fdd0ea415763eafa982
+          git checkout -q 522458dd448d50badf5a4fdd0ea415763eafa982 -- crates/ouro-sense-host/src crates/ouro-daemon/src
+          cargo test --locked --no-fail-fast -p ouro-sense-host -p ouro-daemon --test '*' -- a_line_lost_twice_is_told a_hand_off_said_before a_hand_off_that_moves a_left_out_line_comes_back 2>&1 | grep -E '^test |panicked' > /tmp/old.txt || true
+          cat /tmp/old.txt
+          test "$(grep -c 'FAILED' /tmp/old.txt)" = 4
+
