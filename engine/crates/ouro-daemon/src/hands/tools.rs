@@ -2484,7 +2484,8 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
         .unwrap_or(conversation_id);
     let in_reply_to = match &input["in_reply_to"] {
         Value::Null => None,
-        Value::String(id) if !id.trim().is_empty() => Some(id.trim()),
+        // Some models fill every field, so a blank one names no message.
+        Value::String(id) => Some(id.trim()).filter(|id| !id.is_empty()),
         _ => {
             return Err(
                 "`in_reply_to` must be a message id from that conversation (`message_id` in \

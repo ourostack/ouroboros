@@ -1,0 +1,1 @@
+- Agents on Ouro v2 whose model fills in every field, as GPT does, can send a message again. A blank `in_reply_to` on `send_message` now means the message answers no particular one. Before this the tool refused it each time, so the agent could repeat the call until its turn was ended and the message never went. `view_image` takes a blank `mime_type` the same way.

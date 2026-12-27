@@ -349,8 +349,21 @@ fn main() -> ExitCode {
     println!("### The same words again, {}\n", flags.label);
     println!("| moment | model | sent again | wanted | other texts sent | the model's own calls |");
     println!("|---|---|---|---|---|---|");
-    let mut round = |moment: &Moment, provider: &str, model: &str, then: Box<dyn ModelExecutor>| {
-        let played = match play(moment, provider, model, then) {
+    let mut round = |moment: &Moment,
+                     provider: &str,
+                     model: &str,
+                     then: &dyn Fn() -> Box<dyn ModelExecutor>| {
+        let mut played = play(moment, provider, model, then());
+        // Chosen 2026-12-27 by ax-and-harness-show: two runs' worth of rounds shared one account's
+        // rate limit, and a minute clears it. A guess; a round still limited is listed as not run.
+        for _ in 0..3 {
+            if !(played.as_ref()).is_err_and(|e| e.contains("rate limited")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(60));
+            played = play(moment, provider, model, then());
+        }
+        let played = match played {
             Ok(played) => played,
             Err(e) => {
                 failures.push(format!("{}, {model}: {e}", moment.name));
@@ -387,14 +400,11 @@ fn main() -> ExitCode {
         if flags.secrets.is_none() {
             for (insists, expected) in [(true, flags.insists), (false, 0)] {
                 let does = if insists { "insists" } else { "stops" };
-                let step = AtomicUsize::new(0);
                 let model = format!("stand-in that {does}");
-                let copies = round(
-                    moment,
-                    "synthetic",
-                    &model,
-                    Box::new(StandIn { insists, step }),
-                );
+                let copies = round(moment, "synthetic", &model, &|| {
+                    let step = AtomicUsize::new(0);
+                    Box::new(StandIn { insists, step })
+                });
                 if copies.is_some_and(|copies| copies != expected) {
                     wrong.push(format!(
                         "{}: a model that {does} sent {copies:?} more copies, not {expected}",
@@ -410,17 +420,13 @@ fn main() -> ExitCode {
                 sink: Arc::new(NoTelemetry),
             };
             for _ in 0..flags.rounds {
-                match live::settings(target) {
-                    Ok(s) => {
-                        round(
-                            moment,
-                            &target.provider,
-                            &target.model,
-                            build_executor(s, &ctx),
-                        );
-                    }
-                    Err(e) => wrong.push(format!("{}: {e}", target.model)),
+                if let Err(e) = live::settings(target) {
+                    wrong.push(format!("{}: {e}", target.model));
+                    continue;
                 }
+                round(moment, &target.provider, &target.model, &|| {
+                    build_executor(live::settings(target).unwrap(), &ctx)
+                });
             }
         }
     }
