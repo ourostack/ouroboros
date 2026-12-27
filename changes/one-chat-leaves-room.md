@@ -9,3 +9,5 @@ A queued answer or reminder stays with one sender. Retries leave room for fresh 
 Questions that arrive after a progress update still get answered. Replies and approval cards refused as busy wait for a retry slot instead of being treated as lost, and a typed approval still requires the matching card's receipt.
 
 If an older daemon interrupts a queued peer send, its private deadline check can still warn the agent. The check cannot send messages, and a confirmed delivery cancels it.
+
+After a restart, a queued peer message keeps its sending session for the private delivery record. The peer does not receive that session name.

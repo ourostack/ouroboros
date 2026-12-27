@@ -83,7 +83,7 @@ pub use side::{BRIEF, HANDED_BACK};
 
 #[path = "busy_peer.rs"]
 mod busy_peer;
-pub use busy_peer::PeerDelivery;
+pub use busy_peer::{PeerDelivery, PeerSender};
 
 use decisions::{
     ApprovalIdentity, ApprovalOrigin, Approved, Decided, Decisions, ResumedDisposition,
@@ -5230,7 +5230,9 @@ impl Host {
                     };
                     until = until.min(expires);
                 }
-                if let Err(why) = self.defer_peer(params, rec.digest, rec.attempts, until, true) {
+                if let Err(why) =
+                    self.defer_peer(params, rec.digest, rec.attempts, until, true, None)
+                {
                     self.alert("peer_retry_failed", key, &why);
                 }
                 // A queued card is not delivered. Its receipt callback alone enables replies.
@@ -5853,7 +5855,7 @@ impl Host {
         link: &SenseLink,
         params: &OutboundParams,
         peer: bool,
-        turn: Option<&str>,
+        sender: Option<PeerSender<'_>>,
     ) -> Result<PeerDelivery, String> {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
@@ -5925,7 +5927,7 @@ impl Host {
             }
             SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
         };
-        if let Some(turn) = turn {
+        if let Some(turn) = sender.as_ref().and_then(|s| s.turn) {
             let covered = self
                 .on_turn(turn, |reader| {
                     if reader.sense_id != "a2a" || reader.conversation_id != params.conversation_id
@@ -5992,7 +5994,14 @@ impl Host {
                 let until = self
                     .now()
                     .saturating_add(self.inner.config.outbound_resend_window_ms);
-                self.defer_peer(params, digest, attempt, until, false)
+                self.defer_peer(
+                    params,
+                    digest,
+                    attempt,
+                    until,
+                    false,
+                    sender.map(|s| s.session.to_owned()),
+                )
             }
             Err(e) => {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
