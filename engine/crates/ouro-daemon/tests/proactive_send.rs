@@ -1959,3 +1959,5 @@ fn a_peer_that_changed_its_key_keeps_its_chat_and_its_old_address() {
         .collect();
     assert_eq!(names, ["Biscuit", "Biscuit"]);
 }
+
+mod handed_sends;
