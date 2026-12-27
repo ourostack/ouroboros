@@ -661,8 +661,8 @@ async function resolveMaxAutoContinuations(): Promise<number> {
 }
 
 async function hasNewPendingWork(pendingDir: string): Promise<boolean> {
-  const { hasPendingMessages } = await import("../mind/pending")
-  return hasPendingMessages(pendingDir)
+  const { hasNewMessages } = await import("../mind/pending")
+  return hasNewMessages(pendingDir)
 }
 
 function prependTurnSections(

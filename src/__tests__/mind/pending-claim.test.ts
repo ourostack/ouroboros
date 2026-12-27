@@ -3,7 +3,7 @@ import * as os from "node:os"
 import * as path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import * as nervesRuntime from "../../nerves/runtime"
-import { claimPending, countRetriedMessages, hasPendingMessages, MAX_PENDING_FAILED_TRIES, queuePendingMessage, queuePendingMessageOnce, releaseHeldPendingClaimsOnExit, type PendingMessage } from "../../mind/pending"
+import { claimPending, countRetriedMessages, hasNewMessages, hasPendingMessages, MAX_PENDING_FAILED_TRIES, queuePendingMessage, queuePendingMessageOnce, releaseHeldPendingClaimsOnExit, type PendingMessage } from "../../mind/pending"
 
 // A pending message (a mail notice, an app-session report) is only deleted once a turn has handled it. A turn that
 // never got to it leaves it for the next turn, and a message that keeps failing is set aside instead of failing
@@ -209,6 +209,38 @@ describe("claimPending", () => {
     // One that a process died holding counts too.
     fs.writeFileSync(path.join(dir, "5-e.json.claimed"), JSON.stringify(message("left", 5)))
     expect(countRetriedMessages(dir)).toBe(1)
+  })
+
+  it("doesn't call a message a turn failed on new, so it cuts no other turn short", () => {
+    const dir = pendingDir()
+    expect(hasNewMessages(path.join(dir, "missing"))).toBe(false)
+    queuePendingMessage(dir, message("bad", 1))
+    claimPending(dir).release({ failed: true })
+    expect([hasPendingMessages(dir), hasNewMessages(dir)]).toEqual([true, false])
+    queuePendingMessage(dir, message("new", 2))
+    expect(hasNewMessages(dir)).toBe(true)
+  })
+
+  it("still tells the agent about a failed message with no time or words", () => {
+    const dir = pendingDir()
+    fs.writeFileSync(path.join(dir, "1-a.json"), JSON.stringify({ from: "mail", failedTries: MAX_PENDING_FAILED_TRIES }))
+    expect(claimPending(dir).messages[0]!.content).toMatch(/It came from mail and said:\n\n$/)
+    expect(fs.existsSync(path.join(dir, "1-a.json.failed"))).toBe(true)
+  })
+
+  it("keeps a failed message in the queue while its note can't be written", () => {
+    const dir = pendingDir()
+    fs.writeFileSync(path.join(dir, "1-a.json"), JSON.stringify({ ...message("bad", 1), failedTries: MAX_PENDING_FAILED_TRIES }))
+    const stringify = JSON.stringify
+    const failing = vi.spyOn(JSON, "stringify").mockImplementation((value: any, ...rest: any[]) => {
+      if (value?.packetId?.startsWith("set-aside:")) throw new Error("disk full")
+      return stringify(value, ...rest)
+    })
+    expect(claimPending(dir).messages).toEqual([])
+    failing.mockRestore()
+    expect(fs.readdirSync(dir)).toEqual(["1-a.json.claimed"])
+    expect(claimPending(dir).messages.map((m) => m.from)).toEqual(["ouro"])
+    expect(fs.existsSync(path.join(dir, "1-a.json.failed"))).toBe(true)
   })
 
   it("cuts a long message in its note", () => {
