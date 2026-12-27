@@ -11,7 +11,12 @@ import { classifyHttpError } from "./error-classification";
  */
 export const MINIMAX_PROVIDER_BASE_URL = "https://api.minimaxi.chat/v1"
 
+// MiniMax documents code 1008, "insufficient balance", but not the HTTP status that carries it, so the words decide
+// (https://platform.minimax.io/docs/api-reference/errorcode).
+const SPENT_BALANCE = /insufficient[ _](?:account[ _])?(?:balance|credit)/i
+
 export function classifyMinimaxError(error: Error): ProviderErrorClassification {
+  if (SPENT_BALANCE.test(error.message)) return "usage-limit"
   return classifyHttpError(error)
 }
 import { streamChatCompletion } from "../streaming";
