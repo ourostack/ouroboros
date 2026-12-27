@@ -212,7 +212,7 @@ describe("runSelfUpdate", () => {
     expect(busy).toBe(false)
   })
 
-  it("does not wake a second time when a worker already started the turn but the acknowledgement timed out", async () => {
+  it.each(["lease refused", "turn running"])("checks whether the worker took the note after claiming execution: %s", async phase => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-wake-timeout-"))
     const root = path.join(homeDir, "AgentBundles", "caretaker.ouro")
     fs.mkdirSync(root, { recursive: true })
@@ -238,17 +238,22 @@ describe("runSelfUpdate", () => {
       const executions = path.join(root, "state", "private-runtime", "executions")
       fs.mkdirSync(executions, { recursive: true })
       fs.writeFileSync(path.join(executions, `${decision.receiptId}.json`), JSON.stringify({ receiptId: decision.receiptId, idempotencyKey: decision.idempotencyKey, requestFingerprint: decision.requestFingerprint }))
+      if (phase === "lease refused" && now === NOW + 86_400_000) return { ok: false, error: "lease refused" }
+      expect(drainPending(getPrivateRuntimePendingDir("caretaker", root))).toHaveLength(1)
+      if (phase === "lease refused") return { ok: true, data: { decision } }
       busy = true
       throw new Error("dispatch timed out")
     })
     await runSelfUpdate(deps)
     now += 86_400_000
-    expect((await runSelfUpdate(deps)).state?.noticeWoken).toBe(true)
+    const first = await runSelfUpdate(deps)
+    if (phase === "lease refused") expect(first.state?.noticeError).toContain("lease refused")
+    else expect(first.state?.noticeWoken).toBe(true)
     expect(local.readState()?.noticeWoken).toBeUndefined()
     busy = false
     now += 3_600_000
     await runSelfUpdate(deps)
-    expect(wake).toHaveBeenCalledOnce()
+    expect(wake).toHaveBeenCalledTimes(phase === "lease refused" ? 2 : 1)
     expect(local.readState()?.noticeWoken).toBe(true)
     expect(local.readState()?.noticeError).toBeUndefined()
   })
@@ -798,15 +803,26 @@ describe("runSelfUpdate", () => {
       fs.symlinkSync(path.join(versions, previous), path.join(cli, "previous"))
       const socketPath = path.join(homeDir, "test.sock")
       if (reason === "silent daemon") fs.writeFileSync(socketPath, "")
+      const local = createDefaultSelfUpdateDeps({ homeDir, socketPath })
       const m = machine({
         current, daemonVersion: reason === "daemon" ? previous : reason === "unknown daemon" ? "unknown" : null,
         intent: reason === "intent" ? { schemaVersion: 1, mode: "latest", targetVersion: previous } : null,
       })
       m.deps.diskSpace = withNpm => ({ freeBytes: 170, neededBytes: withNpm ? 220 : 160 })
-      m.deps.reclaimDisk = createDefaultSelfUpdateDeps({ homeDir, socketPath }).reclaimDisk
       m.deps.install = async (_version, _found, beforeNpm) => { beforeNpm(); return "npmjs" }
-      expect((await runSelfUpdate(m.deps)).outcome).toBe("install-failed")
+      const deps = { ...local, ...m.deps }
+      expect((await runSelfUpdate(deps)).outcome).toBe("install-failed")
       expect(fs.existsSync(path.join(versions, previous))).toBe(true)
+      if (reason === "silent daemon" || reason === "unknown daemon") {
+        fs.mkdirSync(path.join(versions, "0.1.0-alpha.896"))
+        fs.writeFileSync(path.join(cli, "self-update.json"), JSON.stringify({ schemaVersion: 1, enabled: true, lean: true, keepVersions: 2, reserveMb: 64, minMemAvailableMb: 250 }))
+        deps.isInstalled = () => true
+        deps.directRestart = true
+        deps.memory = () => ({ availableBytes: 0, floorBytes: 1 })
+        deps.sleep = async () => {}
+        expect((await runSelfUpdate(deps)).outcome).toBe("deferred")
+        expect(fs.existsSync(path.join(versions, previous))).toBe(true)
+      }
     } finally {
       fs.rmSync(homeDir, { recursive: true, force: true })
     }
