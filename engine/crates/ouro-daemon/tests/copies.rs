@@ -4,6 +4,7 @@
 //! and peers the copies answer see, in the cases where they get two answers too (engine README,
 //! "One answer per message").
 
+use crate::copy_repos::{git, init_bundle, init_remote};
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -53,16 +54,6 @@ use zeroize::Zeroizing;
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 const T0: u64 = 1_800_000_000_000;
-
-fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}: {out:?}");
-}
 
 /// Answers every turn in words of its own, as two real models never word one answer alike, and
 /// remembers what each was asked.
@@ -198,11 +189,7 @@ impl World {
             ticks: Mutex::default(),
             vault: None,
         };
-        std::fs::create_dir(world.dir.path().join("remote.git")).unwrap();
-        git(
-            &world.dir.path().join("remote.git"),
-            &["init", "-q", "--bare"],
-        );
+        init_remote(world.dir.path());
         for machine in ["mini", "studio"] {
             world.bundle(machine);
         }
@@ -248,7 +235,6 @@ impl World {
             "---\ntitle: Pulse\ninterval: 1h\nstatus: active\n---\nTake the pulse.\n",
         )
         .unwrap();
-        let remote = self.dir.path().join("remote.git");
         // As a second copy is set up: with the first one's key.
         std::fs::create_dir(root.join("state")).unwrap();
         std::fs::write(
@@ -256,11 +242,7 @@ impl World {
             format!("{}=", "A".repeat(43)),
         )
         .unwrap();
-        git(&root, &["init", "-q"]);
-        git(
-            &root,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
+        init_bundle(&root, self.dir.path());
     }
 
     fn start(&self, machine: &'static str) -> Copy {
