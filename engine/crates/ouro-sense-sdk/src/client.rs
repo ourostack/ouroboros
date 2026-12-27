@@ -392,7 +392,7 @@ impl SenseClient {
     }
 
     /// Stops reconnecting, closes the connection and joins the worker.
-    pub fn shutdown(self) {
+    pub fn shutdown(&self) {
         self.stop_now();
     }
 

@@ -184,6 +184,14 @@ impl MockHost {
         }
     }
 
+    /// Answers the plugin's request `id`, for a host made without `auto_ack`.
+    pub fn answer(&self, id: u64, result: &impl Serialize) -> bool {
+        match lock(&self.to_plugin).as_mut() {
+            Some(w) => w.send(&Frame::ok(id, result)).is_ok(),
+            None => false,
+        }
+    }
+
     /// The next frame the plugin sent, oldest first, including any [`MockHost::recv_response`]
     /// read past.
     pub fn recv(&self, timeout: Duration) -> Option<Frame> {

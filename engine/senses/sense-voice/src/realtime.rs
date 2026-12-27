@@ -10,6 +10,7 @@ use ouro_sense_sdk::{ContentBlock, InboundParams, SenseClient, now_ms};
 use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The Realtime session for one call: G.711 mu-law both ways (what Twilio carries, so no
 /// transcoding), the caller's speech transcribed, server VAD that marks speech but never answers
@@ -163,7 +164,7 @@ pub fn handle_realtime_event(
     call_id: &str,
     event: &Value,
     handler: &VoiceHandler,
-    client: Option<&SenseClient>,
+    client: Option<&Arc<SenseClient>>,
     now_ms: u64,
 ) -> RealtimeEventOutcome {
     let ty = event.get("type").and_then(Value::as_str).unwrap_or("");

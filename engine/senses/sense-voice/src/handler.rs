@@ -9,6 +9,7 @@
 //! only when the actuator did it.
 
 use crate::dial::{Dialer, OUTCOME_WAIT, PlacedCall};
+use crate::outbox::Outbox;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{
     ActionRequest, ActionResult, DeliveryReceipt, HealthStatus, InboundParams, OutboundParams,
@@ -269,6 +270,7 @@ pub struct VoiceHandler {
     /// Recent receipts. A repeated reply gets its own back instead of playing twice, so
     /// `call_ended` means no attempt at that reply was ever spoken.
     receipts: Mutex<VecDeque<DeliveryReceipt>>,
+    outbox: Arc<Outbox>,
 }
 
 impl VoiceHandler {
@@ -280,6 +282,7 @@ impl VoiceHandler {
         telemetry: Arc<dyn TelemetrySink>,
         shutdown: Arc<ShutdownSignal>,
     ) -> Self {
+        let outbox = Outbox::new(Arc::clone(&telemetry), Arc::clone(&shutdown));
         Self {
             public_base_url: public_base_url.trim_end_matches('/').into(),
             instance: random_token_hex(16),
@@ -293,6 +296,7 @@ impl VoiceHandler {
             speech_over: Condvar::new(),
             ended: Mutex::new(VecDeque::new()),
             receipts: Mutex::new(VecDeque::new()),
+            outbox: Arc::new(outbox),
         }
     }
 
@@ -374,9 +378,10 @@ impl VoiceHandler {
             .ok_or_else(|| RpcError::new(code::UNCONFIRMED, "the placed call was forgotten"))
     }
 
-    /// Sends a caller's words (or the call's connection) to the host as an inbound turn. A
-    /// refusal is logged, never dropped: a call the mind never hears is a broken call.
-    pub fn deliver(&self, client: &SenseClient, params: &InboundParams) {
+    /// Sends a caller's words (or the call's connection) to the host as an inbound turn, without
+    /// waiting for it. A lost connection only delays them, in order. Words the host never takes
+    /// are logged, never dropped: a call the mind never hears is a broken call.
+    pub fn deliver(&self, client: &Arc<SenseClient>, params: &InboundParams) {
         let mut params = params.clone();
         // Whoever the agent called is no stranger on that call.
         if lock(&self.calls)
@@ -385,14 +390,12 @@ impl VoiceHandler {
         {
             params.transport_meta["admitted"] = json!(true);
         }
-        if let Err(error) = client.send_inbound(&params) {
-            self.telemetry.emit(
-                TelemetryEvent::new("sense_voice", "inbound_refused", Level::Error, now_ms())
-                    .attr("call_id", params.conversation_id.as_str())
-                    .attr("transport", params.transport.as_str())
-                    .attr("error", error.to_string()),
-            );
-        }
+        self.outbox.send(client, params);
+    }
+
+    /// Waits until everything given to [`Self::deliver`] was taken by the host or logged.
+    pub(crate) fn wait_delivered(&self) {
+        self.outbox.wait_settled();
     }
 
     /// Hands an admitted call's media stream to the actuator.

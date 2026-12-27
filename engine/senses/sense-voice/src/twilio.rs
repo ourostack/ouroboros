@@ -14,6 +14,7 @@ use ouro_voice_sense::trust::PSTN_CALLER_ID_MAX_TRUST;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const CALL_TOKEN_TTL_MS: u64 = 120_000;
 const STREAM_FAILURE_LINE: &str = "Sorry, I couldn't connect this call. Please try again.";
@@ -218,7 +219,7 @@ pub fn handle_media_stream_frame(
     cfg: &VoiceConfig,
     pending: &PendingCallRegistry,
     handler: &VoiceHandler,
-    client: Option<&SenseClient>,
+    client: Option<&Arc<SenseClient>>,
     active_call_id: &mut Option<String>,
     now: u64,
 ) -> MediaFrameOutcome {
