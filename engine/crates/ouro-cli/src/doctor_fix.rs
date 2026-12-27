@@ -782,10 +782,7 @@ fn repair_senses(daemon: &Daemon) -> Vec<Value> {
     repairs(
         &ouro_daemon::nerves::sense_checks::check_senses(daemon, live.as_ref()),
         |id| client.ask_sense(id, "repair"),
-        |id| {
-            use ouro_daemon::heart::launchd::{SenseRestart, restart_sense};
-            restart_sense(daemon, id, SenseRestart::Reload)
-        },
+        |id| ouro_daemon::heart::launchd::restart_sense(root, id),
         |id| wait_connected(&client, id),
     )
 }

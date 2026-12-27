@@ -164,8 +164,7 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     if let Some(id) = flag(p, "sense") {
         let selected = crate::shortest_name(bundle);
         let check = format!("{TOOL_NAME} doctor {selected} --sense {}", shell_word(id));
-        let result = launchd::restart_sense(daemon, id, launchd::SenseRestart::InPlace);
-        return one_sense(agent, id, check, result);
+        return one_sense(agent, id, check, restart_sense(bundle, id));
     }
     let here = Restart {
         run: &launchd::system,
@@ -189,14 +188,30 @@ pub(crate) fn run(p: &Parsed, daemon: &Daemon) -> ExecResult {
     }
 }
 
-fn one_sense(agent: &str, id: &str, check: String, result: Result<String, String>) -> ExecResult {
+/// Restarts one sense's launchd job. The running daemon does it, since a sandboxed caller can't;
+/// with none running, or one too old to know how, this process does.
+fn restart_sense(bundle: &Path, id: &str) -> Result<(), String> {
+    if let Some(desc) = read_descriptor(bundle) {
+        match ControlClient::from_descriptor(&desc).ask_sense(id, "restart") {
+            Ok(answer) if answer["ok"] == true => return Ok(()),
+            Ok(answer) => return Err(answer["error"].as_str().unwrap_or("it failed").into()),
+            Err(e) if e.starts_with("HTTP 404") || nobody_there(&e) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    launchd::restart_sense(bundle, id).map(drop)
+}
+
+fn one_sense(agent: &str, id: &str, check: String, result: Result<(), String>) -> ExecResult {
     if let Err(why) = result {
         return reply(
             failure("restart", "restart_failed", why, format!("run `{check}`")),
             String::new(),
         );
     }
-    let summary = format!("Requested a restart of sense-{id} only for `{agent}`.");
+    let summary = format!(
+        "Restarting sense-{id} for `{agent}`; the daemon and the other senses keep running."
+    );
     let mut out = OutcomeBuilder::done("restart", &summary);
     out.target = Some(AxRef {
         kind: "sense".into(),
@@ -207,13 +222,11 @@ fn one_sense(agent: &str, id: &str, check: String, result: Result<String, String
     out.postcondition = Postcondition {
         checked: false,
         holds: None,
-        how: "launchd accepted the restart; reconnection has not been checked".into(),
+        how: "its launchd job is being restarted; whether it reconnected has not been checked"
+            .into(),
     };
-    out.next = vec![next_step(&check, "check that the sense reconnected")];
-    reply(
-        out,
-        format!("{summary} Check the connection with `{check}`."),
-    )
+    out.next = vec![next_step(&check, "see that the sense reconnected")];
+    reply(out, format!("{summary} `{check}` says whether it is back."))
 }
 
 /// Starts a restart of `agent`'s daemon and senses and returns once launchd has it, without
@@ -719,14 +732,14 @@ mod tests {
     fn one_sense_reports_the_request_not_a_daemon_restart_or_a_reconnection() {
         let check = "ouro-v2 doctor --agent slugger --sense mail";
         let one = |result| one_sense("slugger", "mail", check.into(), result);
-        let ExecResult::Outcome { outcome, text } = one(Ok("requested".into())) else {
+        let ExecResult::Outcome { outcome, text } = one(Ok(())) else {
             panic!("expected a restart receipt")
         };
         assert_eq!(outcome.state.as_str(), "queued");
         assert_eq!(outcome.target.as_ref().unwrap().id, "mail");
         assert!(!outcome.postcondition.checked);
         assert_eq!(outcome.next[0].command, check);
-        assert!(text.contains(check) && !text.contains("daemon"));
+        assert!(text.contains(check) && text.contains("keep running"));
         let refusal = one(Err("not loaded".into()));
         let (state, text) = said(&refusal);
         assert_eq!(state, "failed");
