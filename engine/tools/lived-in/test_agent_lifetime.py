@@ -57,10 +57,12 @@ with http.server.HTTPServer(("127.0.0.1", 0), Health) as server:
 
 
 CALLER = """
-import json, os, struct, subprocess, sys
+import json, os, signal, struct, subprocess, sys
 from pathlib import Path
 import run_lived_in as li
 
+if "partial" in sys.argv or "reply" in sys.argv:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
 with li.World("A", li.Context(Path(sys.argv[1]), keep_artifacts="keep" in sys.argv)) as w:
     if "start" in sys.argv:
         w.start_daemon()

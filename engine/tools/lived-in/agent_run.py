@@ -312,6 +312,9 @@ def _transfer(caller: int, operation: Callable[..., Any], *args: Any) -> Any:
 
 
 def _serve(pipe: Connection, caller: int) -> None:
+    # The launching thread's mask survives exec. Only the private owner needs
+    # its alarm unblocked to interrupt a send or receive after caller death.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
     children: List[_Group] = []
     keep = False
     with ExitStack() as handles, ExitStack() as processes:
