@@ -9047,6 +9047,26 @@ mod approval_durability_tests {
 }
 
 #[cfg(test)]
+mod imessage_verdict_tests {
+    use super::*;
+    use ouro_arc::MomentKind::{NotSent, Sent, Unconfirmed};
+
+    #[test]
+    fn an_old_verdict_is_told_only_when_nothing_on_record_holds_the_send() {
+        for (kind, old, on_record, stale) in [
+            (Unconfirmed, true, true, false),
+            (Sent, false, true, false),
+            (Sent, true, false, false),
+            (Sent, true, true, true),
+            (NotSent, false, false, false),
+            (NotSent, true, false, true),
+        ] {
+            assert_eq!(stale_news(kind, old, || on_record), stale, "{kind:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod waiting_tests {
     use super::*;
