@@ -10,6 +10,7 @@ use crate::server::ServerState;
 use crate::twilio::{MediaFrameOutcome, process_media_stream_frame};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use ouro_sense_sdk::polled::PolledStream;
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent};
 use ouro_sense_sdk::{SenseClient, now_ms};
 use serde_json::Value;
@@ -86,7 +87,12 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME));
-    let mut ws = WebSocket::from_partially_read(stream, leftover, Role::Server, Some(cfg));
+    let mut ws = WebSocket::from_partially_read(
+        PolledStream::new(stream),
+        leftover,
+        Role::Server,
+        Some(cfg),
+    );
     let (to_caller, outbox) = mpsc::channel::<Value>();
     let mut active: Option<String> = None;
     let mut attached: Option<String> = None;
@@ -180,7 +186,7 @@ pub(crate) fn serve(req: &HttpRequest, mut stream: TcpStream, leftover: Vec<u8>,
 }
 
 /// Writes everything queued for the caller. `false` when the socket is gone.
-fn drain(ws: &mut WebSocket<TcpStream>, outbox: &Receiver<Value>) -> bool {
+fn drain(ws: &mut WebSocket<PolledStream>, outbox: &Receiver<Value>) -> bool {
     let mut wrote = false;
     while let Ok(frame) = outbox.try_recv() {
         if ws.write(Message::text(frame.to_string())).is_err() {

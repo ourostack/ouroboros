@@ -685,6 +685,102 @@ fn with_a_loopback_leg_caller_audio_reaches_the_model_and_barge_in_stops_playbac
     sense.stop();
 }
 
+/// A call `CA1` on a loopback leg, with nothing said on it yet.
+fn quiet_call() -> (Arc<RecordingCallControl>, VoiceHandler) {
+    let leg = Arc::new(RecordingCallControl::default());
+    let handler = VoiceHandler::new(
+        BASE_URL,
+        ReconnectConfig::default(),
+        Arc::clone(&leg) as Arc<dyn CallControlSink>,
+        Arc::new(NullSink),
+        Arc::new(ShutdownSignal::default()),
+    );
+    handler.register_call("CA1", TRANSPORT_PSTN, "+15550101", Some("MZ1"));
+    (leg, handler)
+}
+
+#[test]
+fn a_stopped_replys_mark_leaves_the_floor_with_the_caller() {
+    let (host, _connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let (leg, handler) = quiet_call();
+    let say = |key: &str| handler.outbound(outbound(&host, "CA1", key, "We open at nine."));
+    assert!(say("speak-1").is_ok());
+    assert!(handler.on_caller_speech("CA1", "item-1", None).is_some());
+    // `clear` makes Twilio return the stopped reply's mark at once. They are still talking.
+    handler.on_assistant_speech_done("CA1", "resp:speak-1");
+    let held = say("speak-2").unwrap_err();
+    assert!(
+        held.message.contains("caller_has_floor"),
+        "{}",
+        held.message
+    );
+    assert_eq!(leg.playing("CA1"), []);
+    handler.on_caller_transcript("CA1", "item-1");
+    assert!(say("speak-2").is_ok());
+}
+
+#[test]
+fn a_hang_up_waits_for_a_reply_that_got_in_first_and_stays_if_they_talk_over_it() {
+    let (host, _connector) = MockHost::new("tok-voice", Limits::default(), true);
+    for talks_over in [false, true] {
+        let (leg, handler) = quiet_call();
+        let (reached, go) = leg.hold_next_speech();
+        let hung_up = || leg.events().iter().any(|e| e.starts_with("hangup:"));
+        std::thread::scope(|scope| {
+            scope.spawn(|| handler.outbound(outbound(&host, "CA1", "speak-1", "One moment.")));
+            reached.recv_timeout(WAIT).unwrap();
+            // Nothing is playing when the hang-up looks, so it waits only for its turn.
+            handler.on_assistant_speech_done("CA1", "resp:speak-1");
+            let args = json!({"call_id": "CA1"});
+            let end = action(&host, "end-1", ActionName::VoiceEndCall, args);
+            let end = scope.spawn(|| handler.execute_action(&{ end }));
+            std::thread::sleep(Duration::from_millis(100));
+            handler.on_assistant_speech_started("CA1", "resp:speak-2");
+            let caller = talks_over.then(|| {
+                let speaks = scope.spawn(|| handler.on_caller_speech("CA1", "item-1", None));
+                std::thread::sleep(Duration::from_millis(100));
+                speaks
+            });
+            go.send(()).unwrap();
+            let early = wait_until(Duration::from_millis(100), hung_up);
+            handler.on_assistant_speech_done("CA1", "resp:speak-2");
+            assert!(!early, "it hung up over a reply or a caller");
+            assert!(caller.is_none_or(|c| c.join().unwrap().is_some()));
+            let end = end.join().unwrap();
+            assert_eq!(end.status == ActionStatus::Ok, !talks_over);
+        });
+        assert_eq!(hung_up(), !talks_over);
+    }
+}
+
+#[test]
+fn a_reply_on_its_way_to_the_model_still_stops() {
+    let (host, _connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let speech = |h: &VoiceHandler| h.on_caller_speech("CA1", "item-1", None).is_some();
+    let cancel = |h: &VoiceHandler| {
+        let args = json!({"call_id": "CA1"});
+        h.execute_action(&action(&host, "stop-1", ActionName::ResponseCancel, args))
+            .status
+            == ActionStatus::Ok
+    };
+    for stop in [&speech as &(dyn Fn(&VoiceHandler) -> bool + Sync), &cancel] {
+        let (leg, handler) = quiet_call();
+        let reply = outbound(&host, "CA1", "speak-1", "We open at nine.");
+        let (reached, go) = leg.hold_next_speech();
+        std::thread::scope(|scope| {
+            let spoken = scope.spawn(|| handler.outbound(reply));
+            reached.recv_timeout(WAIT).unwrap();
+            let stopped = scope.spawn(|| stop(&handler));
+            // Stopping it now would come too early to stop anything, so it waits its turn.
+            wait_until(Duration::from_millis(100), || stopped.is_finished());
+            go.send(()).unwrap();
+            assert!(spoken.join().unwrap().is_ok());
+            assert!(stopped.join().unwrap());
+        });
+        assert_eq!(leg.playing("CA1"), [], "{:?}", leg.events());
+    }
+}
+
 #[test]
 fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_reconnect() {
     let leg = Arc::new(RecordingCallControl::default());
