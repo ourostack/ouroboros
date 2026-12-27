@@ -1704,12 +1704,13 @@ impl ArcStore {
             let kind = crate::KIND_SCHEDULED_TASKS;
             match tx.get_record(kind, &notice.id)? {
                 Some(record) if pending_peer_notice(&record, &rec.digest) => {
-                    tx.cas_update(
-                        kind,
-                        &notice.id,
-                        record.generation,
-                        &serde_json::to_value(notice)?,
-                    )?;
+                    let mut body = serde_json::to_value(notice)?;
+                    if event == "side_effect.unknown" {
+                        // The refusal, spent on the attempt that was cut off, named the session
+                        // it came from. The words saved with it still do.
+                        body["prompt"] = record.body["prompt"].clone();
+                    }
+                    tx.cas_update(kind, &notice.id, record.generation, &body)?;
                 }
                 Some(_) => {}
                 None => {

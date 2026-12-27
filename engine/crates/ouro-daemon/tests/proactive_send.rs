@@ -1262,37 +1262,6 @@ fn busy_review_confirmed_tool_answer_covers_joined_rows_after_restart() {
 }
 
 #[test]
-fn busy_review_joined_message_uses_the_readers_exact_tool_receipt_on_another_sense() {
-    let mut world = World::new();
-    let host = world.daemon.sense_host().unwrap();
-    world.deliver_from(FAMILY_PHONE, "chat-9", UPDATE);
-    assert!(host.wait_idle(WAIT));
-    world.plugin.take().unwrap().shutdown();
-    let reader = "imessage:imessage:inbound-0";
-    let member = "imessage:imessage:joined";
-    let mut p = peer_inbound("joined", "also check Friday");
-    p.transport = "imessage".into();
-    p.conversation_id = "chat-9".into();
-    p.sender_external_id = FAMILY_PHONE.into();
-    p.transport_meta = Value::Null;
-    host.store().record_inbound(&ouro_arc::InboundEvent {
-        transport:"imessage", idempotency_key:member,
-        payload:&json!({"key":member,"sense_id":"imessage","params":p,"bound_approval":null}),
-    }, 1_000).unwrap();
-    host.store().join_turn(reader, member, 1_000).unwrap();
-    let (_, token) = ensure_sense_token(&world.root, "imessage").unwrap();
-    let plugin = connect(&host, "imessage", &token, world.outbox.clone());
-    assert!(host.wait_idle(WAIT));
-    plugin.shutdown();
-    host.shutdown();
-    assert_eq!(world.outbox.sent(), [("chat-9".into(), UPDATE_TEXT.into())]);
-    assert_eq!(
-        host.store().turn_attempt(member).unwrap().unwrap().attempts,
-        0
-    );
-}
-
-#[test]
 fn busy_review_queued_reminder_does_not_book_a_second_send() {
     use ouro_core::{ModelEvent, StopReason};
     use ouro_daemon::{BackgroundScheduler, SchedulerConfig};

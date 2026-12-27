@@ -285,7 +285,7 @@ impl OutboundRecorder {
                 let until = ouro_arc::format_iso8601_utc(until_ms);
                 Ok(Delivery::Retrying(json!({
                     "delivered": false, "queued": true, "retry_until": until,
-                    "detail": format!("They're busy. I'll retry until {until} and tell you privately if it fails. Don't resend."),
+                    "detail": format!("They're busy. I'll retry until {until} and tell you privately if it fails. Don't resend. If this went to the chat you're answering, it is your answer there: your final text won't be sent too, so put anything more in another `send_message`."),
                 })))
             }
             PeerDelivery::Delivered {

@@ -220,9 +220,9 @@ A task switched off (`enabled: false`) on one copy is off on that copy only. Can
 
 #### When another agent is busy
 
-When another agent says it is too busy to take a text message, `send_message` and the Control API answer `queued: true`, `delivered: false` and `retry_until` (UTC; the API's status is 202). End the turn: the daemon keeps sending it under the same key, across restarts, for 10 minutes by default. If it never gets there, the agent is woken once with the text and the session it came from. `ouro-v2 doctor` names the busy peer.
+When another agent says it is too busy to take a text message, `send_message` and the Control API answer `queued: true`, `delivered: false` and `retry_until` (UTC; the API's status is 202). End the turn: the daemon keeps sending it under the same key, across restarts, for 10 minutes by default. If it never gets there, the agent is woken once with the text and the session it came from. Until then the wait shows as a scheduled task, and cancelling that task stops the retries. `ouro-v2 doctor` names the busy peer.
 
-Only a refusal of the whole message is retried. A timeout or a dropped connection may have delivered it, so it is reported and never sent again automatically. Files, and messages sent through another machine, keep their own rules.
+Only a refusal of the whole message is retried. A timeout or a dropped connection may have delivered it, so the daemon reports it and never retries it. A reminder whose message failed that way still runs again, as any undelivered reminder does. Files, and messages sent through another machine, keep their own rules.
 
 A queued message counts as the turn's answer in that chat, as a delivered one does, so its final text is not sent as well. It answers only what the turn had read by then: a later question runs by itself. A reminder that queued a message is done, and its record says `queued`. A turn's own replies and approval cards are resent as before.
 

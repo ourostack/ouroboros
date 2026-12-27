@@ -675,7 +675,19 @@ fn busy_peer_refusal_can_be_spent_once_and_a_crash_in_flight_does_not_rearm_it()
     });
     let peer = Scripted::new(|_, _| Err(peer_busy()));
     let client = connect_as(&rig, "a2a", peer.clone());
-    send_peer(&rig).unwrap();
+    let from = PeerSender {
+        session: "cli:owner",
+        turn: None,
+    };
+    rig.host
+        .send_peer_message(
+            "did:key:butler",
+            None,
+            "private test words",
+            "same-key",
+            Some(from),
+        )
+        .unwrap();
     let wait = rig.store.peer_waits().unwrap().pop().unwrap();
     let stored = rig
         .store
@@ -718,11 +730,10 @@ fn busy_peer_refusal_can_be_spent_once_and_a_crash_in_flight_does_not_rearm_it()
             .is_some_and(|s| s.status == SideEffectStatus::Unknown)
     });
     assert_eq!(peer.kinds().len(), 1);
-    assert!(
-        rig.store.list_scheduled_tasks().unwrap()[0]
-            .prompt
-            .contains("may have arrived")
-    );
+    let told = rig.store.list_scheduled_tasks().unwrap().remove(0).prompt;
+    for text in ["may have arrived", "private test words", "`cli:owner`"] {
+        assert!(told.contains(text), "{told}");
+    }
     client.shutdown();
     rig.host.shutdown();
 }
