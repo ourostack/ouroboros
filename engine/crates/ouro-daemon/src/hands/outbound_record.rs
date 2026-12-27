@@ -556,16 +556,6 @@ pub(crate) fn hide_sessions(history: &mut Cow<'_, [Message]>, room: Option<&Repl
     }
 }
 
-enum Settlement {
-    Missing,
-    Recorded,
-    /// Restore a refused turn's send before any later turn that could have heard
-    /// another delivery while the host was committing the refusal.
-    Refused(usize),
-    /// A turn took the guidance, but the host can still hide it on refusal.
-    AwaitingDecision,
-}
-
 impl PendingRecord {
     fn history_id(&self) -> String {
         if self.note {
@@ -653,6 +643,17 @@ impl PendingRecord {
             .with_proactive_outbound()
             .with_id(self.history_id())
     }
+}
+
+/// What the chat's history says became of a send that is still waiting.
+enum Settlement {
+    Missing,
+    Recorded,
+    /// Restore a refused turn's send before any later turn that could have heard
+    /// another delivery while the host was committing the refusal.
+    Refused(usize),
+    /// A turn took the guidance, but the host can still hide it on refusal.
+    AwaitingDecision,
 }
 
 /// When a cut splits a turn, keep the send IDs with their surviving lines. Never carry a
