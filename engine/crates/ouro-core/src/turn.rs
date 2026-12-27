@@ -6677,7 +6677,7 @@ fn process_calls(
     let changed = |call: &ToolCall| {
         let original = bindings?;
         (original.get(&call.name) != binding(&call.name)).then(|| format!(
-            "`{}` did not run: its server was removed or its settings changed while approval was pending. Check the available tools and request the call again.",
+            "`{}` did not run: its server isn't available now, or its settings changed while approval was pending. Check the available tools and request the call again.",
             call.name
         ))
     };
