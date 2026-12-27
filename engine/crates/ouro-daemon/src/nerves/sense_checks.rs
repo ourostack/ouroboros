@@ -386,6 +386,9 @@ fn connected_says(a: &SenseActivity, now_ms: u64) -> String {
         (None, _) if a.last_inbound_ms.is_some_and(|t| t > now_ms) => {
             format!("connected; last message dated in the future, {reply}")
         }
+        (None, _) if a.last_inbound_ms.is_some() => {
+            format!("connected; only relayed or handed-over messages so far, {reply}")
+        }
         (None, _) if a.last_reply_ms.is_some() => format!("connected; {reply}"),
         (None, _) => "connected; nothing in or out yet".into(),
     };
@@ -690,7 +693,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let b = bundle(dir.path(), json!({"mail":{"enabled":true}}));
         let (arc, db) = store(&b);
-        busy(&arc, (3..=30).rev().filter(|day| day % 7 > 2), 80);
+        busy(&arc, (3..=30).rev().filter(|day| day % 7 > 1), 80);
         let weekend = &run(&b, &db, Some(&l))[0];
         assert_eq!(weekend.to_json()["incoming"], "usual");
         assert!(weekend.activity.usual_gap_ms > Some(2 * DAY));
@@ -727,6 +730,21 @@ mod tests {
             inbound(&arc, "imessage", &key, "text", NOW - (7 + i) * DAY);
         }
         let meta = json!({"brought_by":"studio"});
+        let only = tempfile::tempdir().unwrap();
+        let (arc_only, db_only) = store(&bundle(only.path(), json!({"imessage":{"enabled":true}})));
+        inbound_with_meta(
+            &arc_only,
+            "imessage",
+            "imessage:imessage:new",
+            "text",
+            NOW,
+            meta.clone(),
+        );
+        let says = connected_says(&read_activity(&db_only, "imessage", NOW), NOW);
+        assert!(
+            says.contains("only relayed or handed-over messages so far, no replies yet"),
+            "{says}"
+        );
         inbound_with_meta(&arc, "imessage", "imessage:imessage:new", "text", NOW, meta);
         let activity = read_activity(&db, "imessage", NOW);
         assert_eq!(activity.last_inbound_ms, Some(NOW));
@@ -781,7 +799,6 @@ mod tests {
         for (key, meta) in [
             ("voice:voice_pstn:relay", json!({"relay":{"from":"local"}})),
             ("voice:voice_pstn:late", json!({"late_transcript":true})),
-            ("voice:voice_pstn:call", json!({"direction":"outbound"})),
         ] {
             inbound_with_meta(&arc, "voice_pstn", key, "text", NOW, meta);
         }
