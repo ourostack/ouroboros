@@ -808,6 +808,26 @@ fn a_hang_up_waits_for_a_reply_that_got_in_first_and_stays_if_they_talk_over_it(
 }
 
 #[test]
+fn a_hang_up_stays_if_they_speak_in_the_silence_after_the_last_words() {
+    let (host, _connector) = MockHost::new("tok-voice", Limits::default(), true);
+    let (leg, handler) = quiet_call();
+    let (reached, go) = leg.hold_next_speech();
+    let args = json!({"call_id": "CA1", "last_words": "Goodbye."});
+    let end = action(&host, "end-1", ActionName::VoiceEndCall, args);
+    let end = std::thread::scope(|scope| {
+        let end = scope.spawn(|| handler.execute_action(&{ end }));
+        let last_words = reached.recv_timeout(WAIT).unwrap();
+        // They heard it all, then spoke before the hang-up looked again.
+        handler.on_assistant_speech_done("CA1", &last_words);
+        assert!(handler.on_caller_speech("CA1", "item-1", None).is_none());
+        go.send(()).unwrap();
+        end.join().unwrap()
+    });
+    assert_ne!(end.status, ActionStatus::Ok);
+    assert!(!leg.events().iter().any(|e| e.starts_with("hangup:")));
+}
+
+#[test]
 fn a_reply_on_its_way_to_the_model_still_stops() {
     let (host, _connector) = MockHost::new("tok-voice", Limits::default(), true);
     let speech = |h: &VoiceHandler| h.on_caller_speech("CA1", "item-1", None).is_some();

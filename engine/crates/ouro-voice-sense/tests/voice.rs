@@ -40,7 +40,7 @@ fn caller_speech_over_a_reply_dispatches_response_cancel() {
     assert_eq!(cancel.host_event.call_id, "CA123");
     assert_eq!(ctrl.phase(), VoiceFloorPhase::Interrupted);
     assert_eq!(ctrl.owner(), VoiceFloorOwner::Caller);
-    assert_eq!(ctrl.barge_in_count(), 1);
+    assert_eq!(ctrl.speech_starts(), 1);
 }
 
 #[test]
