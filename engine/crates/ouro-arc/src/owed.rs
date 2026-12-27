@@ -31,6 +31,10 @@ pub const REPLY_UNCONFIRMED: &str = "the reply was sent and may not have arrived
 /// same message and the copies settle between them which one answers.
 pub const HEARD_BY_EVERY_COPY: [&str; 2] = ["imessage", "mail"];
 
+/// Senses that bring each message to one machine, whose copy answers it, though a retry can bring it
+/// to another: that copy answers too unless this one's answer is known to have arrived.
+pub const ANSWERED_WHERE_IT_LANDS: [&str; 2] = ["teams", "a2a"];
+
 /// The flag that marks a failed turn as settled by an answer from its recovery turn.
 pub(crate) fn settled_flag(inbound_key: &str) -> String {
     format!("owed-settled:{inbound_key}")
