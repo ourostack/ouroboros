@@ -17,4 +17,4 @@ const l=await ask('tools/list',{});mark('tools '+l.result?.tools?.length);await 
 const T=async(n,a)=>{let r;for(let i=0;i<60;i++){r=await ask('tools/call',{name:n,arguments:a});if(!/no operation was dispatched/.test(JSON.stringify(r)))break;await nap(1)}mark(n+' '+JSON.stringify(r).slice(0,300))};
 await T('task_create',{track:'house',slug:'s1',title:'Speed test',status:'processing',body:'This was a test.',steps:[{id:'say-so',state:'pending',depends_on:[],repo:'—'}]});
 await T('task_update',{track:'house',slug:'s1',status:'done',step:{id:'say-so',state:'delivered',evidence:'the line'},evidence:{kind:'steps'},note:'This was a test.'});
-await nap(45);mark('end');peak.end={own:now};fs.appendFileSync(out,JSON.stringify(peak,null,1)+'\n');c.stdin.end();await nap(3);console.log(execSync(`git --git-dir=${H}/r.git log --oneline main`,{encoding:'utf8'}));c.kill();process.exit(0)
+await nap(45);mark('end');peak.end={own:now};fs.writeFileSync(out+'.json',JSON.stringify(peak));fs.appendFileSync(out,JSON.stringify(peak,null,1)+'\n');c.stdin.end();await nap(3);console.log(execSync(`git --git-dir=${H}/r.git log --oneline main`,{encoding:'utf8'}));c.kill();process.exit(0)
