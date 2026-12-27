@@ -31,9 +31,9 @@ jobs:
           cargo test --locked -p ouro-sense-host 2>&1 | grep -v '^test .*ok$' | tail -90
           cargo test --locked -p ouro-daemon --test '*' -- scheduler sched reminder live_steer monitors 2>&1 | grep -v '^test .*ok$' | tail -90
           echo "=== main's code, expected to fail each new test"
-          git fetch -q --depth 1 origin 4d7fd4f375c262d9a5cecf420dd39612075f8aea
-          git checkout -q 4d7fd4f375c262d9a5cecf420dd39612075f8aea -- crates/ouro-sense-host/src crates/ouro-daemon/src
+          git fetch -q --depth 1 origin d45ba75eb5977f0cbf4d76a9d37f3406766f75fc
+          git checkout -q d45ba75eb5977f0cbf4d76a9d37f3406766f75fc -- crates/ouro-sense-host/src crates/ouro-daemon/src
           cargo test --locked --no-fail-fast -p ouro-sense-host -p ouro-daemon --test '*' -- a_hand_off_outlasts_a_pause a_hand_off_inside_a_longer a_one_word_line_is_not a_one_shot_that_tells_no_one 2>&1 | grep -E '^test |panicked|given up' > /tmp/old.txt || true
           cat /tmp/old.txt
-          test "$(grep -c 'FAILED' /tmp/old.txt)" = 4
+          test "$(grep -c '^test .*::.*FAILED' /tmp/old.txt)" = 4
 

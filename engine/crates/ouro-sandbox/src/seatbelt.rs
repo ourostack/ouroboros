@@ -28,6 +28,33 @@ const BASH_HEREDOCS: &str = "(allow file-write-data (literal \"/private/var/tmp\
      (allow file-read-data file-write-create file-write-data file-write-unlink \
       (require-all (vnode-type REGULAR-FILE) (regex #\"^/private/var/tmp/sh-thd-[0-9]+$\")))\n";
 
+/// All that a guest's command may start on macOS: the system's everyday programs, which run no
+/// code but the shell's own.
+pub const GUEST_PROGRAMS: &[&str] = &[
+    "[", "awk", "base64", "basename", "bash", "bc", "bsdtar", "cat", "chmod", "cksum", "cmp",
+    "comm", "cp", "cut", "dash", "date", "dd", "diff", "dirname", "du", "echo", "egrep", "env",
+    "expr", "false", "fgrep", "file", "find", "fold", "grep", "gunzip", "gzip", "head", "hexdump",
+    "iconv", "id", "join", "jq", "kill", "ln", "ls", "md5", "mkdir", "mktemp", "mv", "nl", "od",
+    "paste", "printf", "pwd", "readlink", "realpath", "rev", "rm", "rmdir", "sed", "seq", "sh",
+    "sleep", "sort", "split", "stat", "tail", "tar", "tee", "test", "timeout", "touch", "tr",
+    "true", "uname", "uniq", "unzip", "wc", "which", "xargs", "xxd", "zip", "zsh",
+];
+
+/// What a guest's profile ends with ([`SandboxSpec::guest`]). It loads the system's own libraries.
+fn guest_rules() -> String {
+    let programs = GUEST_PROGRAMS.iter().flat_map(|name| {
+        ["/bin", "/usr/bin", "/sbin"].map(|dir| format!("(literal \"{dir}/{name}\")"))
+    });
+    format!(
+        "(deny file-write-create (vnode-type SYMLINK) (vnode-type FIFO))\n\
+         (deny process-exec)\n(allow process-exec {})\n\
+         (deny file-map-executable)\n\
+         (allow file-map-executable (subpath \"/usr/lib\") (subpath \"/System\") \
+          (subpath \"/usr/bin\") (subpath \"/bin\") (subpath \"/sbin\"))\n",
+        programs.collect::<Vec<_>>().join(" ")
+    )
+}
+
 /// The SBPL text for a profile whose paths are already canonical.
 pub fn profile(
     resolved: &ResolvedPaths,
@@ -78,8 +105,8 @@ pub fn profile(
 pub fn prepare(spec: &SandboxSpec, cmd: &CommandSpec) -> Result<Launch, SandboxError> {
     let resolved = paths::resolve(spec)?;
     let mut profile = profile(&resolved, &paths::system_read_paths(), spec.network);
-    if spec.plain_files {
-        profile.push_str("(deny file-write-create (vnode-type SYMLINK) (vnode-type FIFO))\n");
+    if spec.guest {
+        profile.push_str(&guest_rules());
     }
     let mut command = Command::new(SANDBOX_EXEC);
     command
