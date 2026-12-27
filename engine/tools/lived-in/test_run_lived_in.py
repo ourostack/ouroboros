@@ -1798,7 +1798,7 @@ class A2aWorldTests(unittest.TestCase):
     def test_the_seed_is_read_from_the_worlds_store(self) -> None:
         world = self.world()
         self.assertIsNone(world.a2a_seed())
-        world.a2a_key_dir.mkdir()
+        world._run.mkdir(world.a2a_key_dir)
         key = world.a2a_key_dir / f"{li.AGENT_NAME}.json"
         key.write_text(json.dumps({"version": 1, "did": "did:key:z6Mk", "seed": "c2VlZA"}))
         self.assertEqual(world.a2a_seed(), "c2VlZA")

@@ -34,7 +34,7 @@ with World("smoke", Context(ENGINE_DIR / "target/debug")) as world:
     assert code == 0, status
 ```
 
-The runner stops the processes even when it keeps the files. On success it removes the temporary directory. If the script is killed, a separate process sees the pipe close, stops its children and removes the directory unless you asked to keep it. It never searches for previous runs, follows a moved bundle or clears a replacement. Killing the owner as well, or losing power, can still leave files behind.
+The runner stops the processes even when it keeps the files. On success it removes the temporary directory. If the script is killed, a separate process notices the caller is gone and stops the foreground processes and their process groups, even if a worker inherited the caller's pipe. It never searches for previous runs. If a directory the runner made has been replaced, it reports the mismatch and leaves the files alone. Killing the owner as well, or losing power, can still leave files behind.
 
 A failed check (even in audit mode), a startup error or an exception keeps the directory and prints its path on stderr. Look there for the bundle, `logs/` and, when teardown completed, `artifacts.json`. To keep a successful script's files, pass `keep_artifacts=True` to `Context`.
 

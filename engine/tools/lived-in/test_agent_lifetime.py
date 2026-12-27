@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import agent_run
 import run_lived_in as li
 
 
@@ -56,16 +57,22 @@ with http.server.HTTPServer(("127.0.0.1", 0), Health) as server:
 
 
 CALLER = """
-import json, sys
+import json, subprocess, sys
 from pathlib import Path
 import run_lived_in as li
 
 with li.World("A", li.Context(Path(sys.argv[1]), keep_artifacts="keep" in sys.argv)) as w:
     if "start" in sys.argv:
         w.start_daemon()
+    if "inherit" in sys.argv:
+        observer = subprocess.Popen([sys.executable, "-c", sys.argv[-1], str(w.root), sys.argv[1]],
+                                    pass_fds=(w._run.pipe.fileno(),), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     desc = w.descriptor()
     print(json.dumps([str(w.root), [desc["pid"], desc["worker"]] if desc else []]), flush=True)
     sys.stdin.readline()
+if "inherit" in sys.argv:
+    observer.wait(timeout=10)
 """
 
 
@@ -133,6 +140,42 @@ class AgentLifetimeTests(unittest.TestCase):
     def test_killed_before_starting_the_daemon_leaves_no_world(self):
         self.caller(interrupt=signal.SIGKILL)
 
+    def test_inherited_socket_cannot_extend_normal_or_interrupted_lifetime(self):
+        observer = """
+import os, sys, time
+from pathlib import Path
+root, base = map(Path, sys.argv[1:])
+deadline = time.monotonic() + 8
+while root.exists() and time.monotonic() < deadline:
+    time.sleep(0.05)
+if not root.exists():
+    (base / (root.name + ".observed")).write_text(str(os.getpid()))
+"""
+        for interruption in (None, signal.SIGKILL):
+            with self.subTest(interruption=interruption):
+                before = set(self.base.glob("*.observed"))
+                self.caller("inherit", observer, interrupt=interruption)
+                self.assertTrue(li.wait_until(lambda: set(self.base.glob("*.observed")) - before, 5))
+                [report] = set(self.base.glob("*.observed")) - before
+                self.assertTrue(li.wait_until(lambda: report.stat().st_size, 5))
+
+    def test_term_ignoring_worker_cannot_outlive_an_already_exited_leader(self):
+        ready = self.base / "worker.pid"
+        worker = ("import os, signal, time, pathlib; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                  f"pathlib.Path({str(ready)!r}).write_text(str(os.getpid())); time.sleep(20)")
+        program = self.base / "sense-imessage"
+        program.write_text(f"#!{sys.executable}\nimport subprocess, sys\n"
+                           f"subprocess.Popen([sys.executable, '-c', {worker!r}])\n")
+        program.chmod(0o700)
+        with li.World("A", li.Context(self.base)) as world:
+            world.sense = world._spawn("sense-imessage", [])
+            self.assertEqual(world.sense.wait(5), 0)
+            self.assertTrue(li.wait_until(lambda: ready.exists() and ready.stat().st_size, 5))
+            pid = int(ready.read_text())
+            self.assertTrue(li.pid_alive(pid))
+        self.assertTrue(li.wait_until(lambda: not li.pid_alive(pid), 5))
+        self.assertFalse(world.root.exists())
+
     def test_killed_after_replacement_stops_the_children_without_touching_either_path(self):
         self.caller("start", interrupt=signal.SIGKILL, replace_root=True)
 
@@ -167,7 +210,8 @@ class AgentLifetimeTests(unittest.TestCase):
         self.assertIn(str(root), logged.call_args[0][0])
 
     def test_replaced_root_bundle_and_symlink_are_not_ours(self):
-        for attr, link in (("root", False), ("bundle", False), ("root", True)):
+        for attr, link in (("root", False), ("bundle", False), ("root", True),
+                           ("logs", False), ("state", False), ("home", True)):
             with self.subTest(attr=attr, link=link), self.assertRaisesRegex(OSError, "replaced"):
                 with li.World("A", li.Context(self.base)) as world:
                     path = getattr(world, attr)
@@ -179,6 +223,71 @@ class AgentLifetimeTests(unittest.TestCase):
                     (path / "unrelated").write_text("not ours")
             self.assertEqual((path / "unrelated").read_text(), "not ours")
             self.assertTrue(original.is_dir())
+
+    def test_renamed_nested_directory_spares_the_entire_world(self):
+        with self.assertRaisesRegex(OSError, "replaced"):
+            with li.World("A", li.Context(self.base)) as world:
+                nested = world.bundle / "desk/_record/notes"
+                nested.rename(self.base / "old-notes")
+                nested.mkdir()
+                (nested / "new").write_text("not ours")
+        self.assertEqual((nested / "new").read_text(), "not ours")
+        self.assertTrue((self.base / "old-notes/week.md").exists())
+        self.assertTrue(world.logs.exists())
+
+    def test_late_arrival_at_the_original_name_survives_removal(self):
+        root = self.base / "fresh"
+        root.mkdir()
+        rename = os.rename
+
+        def replace_after_detach(*args, **kwargs):
+            rename(*args, **kwargs)
+            root.mkdir()
+            (root / "new").write_text("not ours")
+
+        with contextlib.ExitStack() as handles:
+            handles.callback(os.chdir, Path.cwd())
+            files = agent_run._Files(root, handles)
+            files.mkdir(Path("logs"))
+            with mock.patch.object(os, "rename", replace_after_detach):
+                files.remove()
+        self.assertEqual((root / "new").read_text(), "not ours")
+
+    def test_evidence_does_not_overwrite_a_substituted_file(self):
+        target = self.earlier / "note"
+        for name in ("artifacts.json", "logs/ouro-v2.log"):
+            with self.subTest(name=name), self.assertRaises(FileExistsError):
+                with li.World("A", li.Context(self.base, keep_artifacts=True)) as world:
+                    (world.root / name).symlink_to(target)
+                    if name.startswith("logs/"):
+                        world.start_daemon()
+            self.assertEqual(target.read_text(), "unrelated")
+
+    def test_command_cannot_redirect_its_transcript_before_returning(self):
+        fake = self.base / "ouro-v2"
+        fake.write_text("""#!/bin/sh
+set -eu
+mv "$HOME/../logs" "$HOME/../moved"
+mkdir "$HOME/../logs"
+printf 'not ours' > "$HOME/../logs/ouro-v2-cli.log"
+echo result
+""")
+        with self.assertRaisesRegex(OSError, "replaced"):
+            with li.World("A", li.Context(self.base)) as world:
+                world.run_cli("status")
+        self.assertEqual((world.logs / "ouro-v2-cli.log").read_text(), "not ours")
+
+    def test_shutdown_never_uses_a_replacement_even_if_it_claims_the_same_pid(self):
+        with li.World("A", li.Context(self.base)) as world:
+            world.start_daemon()
+            pid = world.daemon.pid
+            descriptor = world.descriptor()
+            descriptor["addr"] = "127.0.0.1:1"
+            (world.state / "daemon.json").write_text(json.dumps(descriptor))
+            with mock.patch.object(li, "http_request") as request:
+                world.stop_daemon()
+                request.assert_not_called()
+            self.assertFalse(li.pid_alive(pid))
 
     def test_an_earlier_artifact_directory_is_never_replaced(self):
         out = self.base / "out"

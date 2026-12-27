@@ -6,9 +6,11 @@ the pipe, so even SIGKILL during a spawn leaves someone to stop and reap that ch
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,22 +19,37 @@ from contextlib import ExitStack
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional
+from weakref import WeakSet
+
+
+_caller_pipes: WeakSet[Connection] = WeakSet()
+
+
+def _after_fork() -> None:
+    for pipe in _caller_pipes:
+        pipe.close()
+
+
+os.register_at_fork(after_in_child=_after_fork)
 
 
 class AgentRun:
-    def __init__(self, label: str, bundle: str, socket_limit: int, keep: bool) -> None:
+    def __init__(self, label: str, bundle: str, socket_limit: int, keep: bool,
+                 timeout: float) -> None:
+        self.timeout = timeout
         self.pipe, remote = Pipe()
+        _caller_pipes.add(self.pipe)
         with remote:
             fd = remote.fileno()
             self.owner = subprocess.Popen(
-                [sys.executable, "-B", __file__, str(fd)], pass_fds=(fd,),
+                [sys.executable, "-B", __file__, str(fd), str(os.getpid())], pass_fds=(fd,),
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
         try:
             self.root = self.request("create", label, bundle, socket_limit, keep)
         except BaseException:
             self.pipe.close()
-            self.owner.wait()
+            self.owner.wait(timeout=self.timeout)
             raise
 
     def request(self, action: str, *args: Any) -> Any:
@@ -46,14 +63,26 @@ class AgentRun:
         index, pid = self.request("spawn", command, env, log)
         return Child(self, index, pid)
 
+    def mkdir(self, path: Path) -> None:
+        self.request("mkdir", path.relative_to(self.root))
+
+    def write(self, path: Path, text: str) -> None:
+        self.request("write", path, text.encode("utf-8"))
+
     def finish(self, keep: bool) -> None:
         try:
             if keep:
                 self.request("keep")
         finally:
-            self.pipe.close()
-            if self.owner.wait() != 0:
-                raise RuntimeError(f"could not finish the test run at {self.root}")
+            # A duplicate of this socket in another process need not close
+            # before the caller can finish its run.
+            try:
+                with socket.fromfd(self.pipe.fileno(), socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                    sock.shutdown(socket.SHUT_WR)
+            finally:
+                self.pipe.close()
+                if self.owner.wait(timeout=self.timeout) != 0:
+                    raise RuntimeError(f"could not finish the test run at {self.root}")
 
 
 class Child:
@@ -88,59 +117,153 @@ def _create(label: str, bundle: str, socket_limit: int) -> Path:
     raise OSError("no temp directory is short enough for the sense socket path")
 
 
-def _check(owned: Dict[Path, int]) -> None:
-    for path, fd in owned.items():
-        if not os.path.samestat(os.fstat(fd), path.lstat()):
-            raise OSError(f"{path} was replaced; leaving it untouched")
+class _Files:
+    """Pin each directory the harness creates, not just the outer bundle."""
 
+    def __init__(self, root: Path, handles: ExitStack) -> None:
+        self.root = root
+        self.handles = handles
+        # The system temp base itself can be a symlink (notably /tmp on macOS).
+        self.parent = self._open(root.parent.resolve(strict=True))
+        self.dirs = {Path("."): self._open(root.name, self.parent)}
+        self.outputs: Dict[Path, BinaryIO] = {}
 
-def _remove(owned: Dict[Path, int]) -> None:
-    _check(owned)
-    # Empty the bundle first, then its parent. Never traverse a replacement at either name.
-    for path, fd in reversed(owned.items()):
-        # Only this private process changes directory. This also works before
-        # Python 3.11, when rmtree didn't take a directory descriptor.
+    def _open(self, name: Path | str, parent: Optional[int] = None) -> int:
+        fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        self.handles.callback(os.close, fd)
+        return fd
+
+    def mkdir(self, relative: Path) -> None:
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(f"not a test directory: {relative}")
+        self.check()
+        current = Path(".")
+        for name in relative.parts:
+            fd = self.dirs[current]
+            current /= name
+            if current not in self.dirs:
+                os.mkdir(name, mode=0o700, dir_fd=fd)
+                self.dirs[current] = self._open(name, fd)
+
+    def check(self, location: Optional[Path] = None) -> None:
+        for relative, fd in self.dirs.items():
+            path = (location or self.root) / relative
+            if not os.path.samestat(os.fstat(fd), path.lstat()):
+                raise OSError(f"{path} was replaced; leaving it untouched")
+        for relative, output in self.outputs.items():
+            path = (location or self.root) / relative
+            original = os.fstat(output.fileno())
+            if original.st_nlink != 1 or not os.path.samestat(original, path.lstat()):
+                raise OSError(f"{path} was replaced or linked; leaving it untouched")
+
+    def output(self, path: Path) -> BinaryIO:
+        self.check()
+        relative = path.relative_to(self.root)
+        if relative not in self.outputs:
+            flags = os.O_CREAT | os.O_EXCL | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW
+            fd = os.open(relative.name, flags, 0o600, dir_fd=self.dirs[relative.parent])
+            self.outputs[relative] = self.handles.enter_context(os.fdopen(fd, "ab"))
+        return self.outputs[relative]
+
+    def _check_tree(self, location: Path) -> None:
+        self.check(location)
+        # Unlike the agent's private working directories, these contain only
+        # directories created explicitly through mkdir, never runtime subtrees.
+        for parent in (Path("."), Path("logs"), Path("secrets")):
+            if parent not in self.dirs:
+                continue
+            with os.scandir(self.dirs[parent]) as entries:
+                for entry in entries:
+                    relative = parent / entry.name
+                    if entry.is_dir(follow_symlinks=False) and relative not in self.dirs:
+                        raise OSError(f"unowned directory: {location / relative}")
+
+    def remove(self) -> None:
+        self._check_tree(self.root)
+        # Detach once, then verify the moved tree before touching its contents.
+        # A late arrival at the public name is never a target of rmtree or rmdir.
+        stage = Path(tempfile.mkdtemp(dir=self.root.parent))
+        fd = self._open(stage.name, self.parent)
+        os.rename(self.root.name, "tree", src_dir_fd=self.parent, dst_dir_fd=fd)
         os.fchdir(fd)
-        with os.scandir(".") as entries:
-            for entry in entries:
-                if path / entry.name in owned:
-                    raise OSError(f"{path / entry.name} was replaced; leaving it untouched")
-                if entry.is_dir(follow_symlinks=False):
-                    shutil.rmtree(entry.name)
-                else:
-                    os.unlink(entry.name)
-        _check({path: fd})
-        path.rmdir()
-
-
-def _signal(child: subprocess.Popen, sig: int) -> None:
-    # Each foreground child leads a new session. Only signal its group while its
-    # unreaped PID still belongs to us, including any helpers it started.
-    if child.poll() is None:
         try:
-            os.killpg(child.pid, sig)
-        except ProcessLookupError:
-            child.wait()
+            self._check_tree(Path("tree"))
+            shutil.rmtree("tree")
+        except OSError as err:
+            raise OSError(f"could not remove {stage / 'tree'}: {err}") from err
+        finally:
+            os.fchdir(self.parent)
+        if not os.path.samestat(os.fstat(fd), stage.lstat()):
+            raise OSError(f"{stage} was replaced; leaving it untouched")
+        os.rmdir(stage.name, dir_fd=self.parent)
 
 
-def _stop(child: subprocess.Popen) -> None:
-    # Keep the lived-in runner's five-second grace period for each foreground process.
-    _signal(child, signal.SIGTERM)
-    try:
-        child.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        _signal(child, signal.SIGKILL)
-        child.wait(timeout=5)
+def _group_args(group: int) -> Dict[str, Any]:
+    if sys.version_info >= (3, 11):
+        return {"process_group": group}
+    # The dedicated owner is single threaded, including on older Python.
+    return {"preexec_fn": lambda: os.setpgid(0, group)}
 
 
-def _command(pipe: Connection, command: List[str], env: Dict[str, str],
+class _Group:
+    """Keep an unreaped group leader of our own even after the program exits."""
+
+    def __init__(self, command: List[str], env: Dict[str, str], **streams: Any) -> None:
+        self.anchor = subprocess.Popen(
+            [sys.executable, "-B", "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **_group_args(0))
+        try:
+            self.child = subprocess.Popen(command, stdin=subprocess.DEVNULL, env=env,
+                                          **streams, **_group_args(self.anchor.pid))
+        except BaseException:
+            self.anchor.stdin.close()
+            self.anchor.wait()
+            raise
+
+    def signal(self, sig: int) -> None:
+        if self.anchor.returncode is None:
+            try:
+                os.killpg(self.anchor.pid, sig)
+            except ProcessLookupError:
+                pass  # All members have already exited.
+
+    def stop(self) -> None:
+        if self.anchor.returncode is not None:
+            return
+        self.signal(signal.SIGTERM)
+        try:
+            # Keep the runner's existing five-second grace period.
+            self.child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        # A worker can outlive the program and ignore TERM. Kill the group
+        # before reaping the anchor, so its numeric ID cannot have been reused.
+        self.signal(signal.SIGKILL)
+        self.anchor.stdin.close()
+        self.child.wait(timeout=5)
+        self.anchor.wait(timeout=5)
+        if sys.platform == "linux":
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    pid, _ = os.waitpid(-self.anchor.pid, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if not pid:
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(self.child.args, 5)
+                    time.sleep(0.01)
+
+
+def _command(pipe: Connection, caller: int, command: List[str], env: Dict[str, str],
              timeout: float) -> subprocess.CompletedProcess:
-    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, env=env, start_new_session=True,
-                             encoding="utf-8", errors="replace")
+    group = _Group(command, env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                   encoding="utf-8", errors="replace")
+    child = group.child
     try:
         deadline = time.monotonic() + timeout
-        while not pipe.poll():
+        while os.getppid() == caller and not pipe.poll():
             try:
                 # Check for caller death at the runner's usual wait_until cadence.
                 out, err = child.communicate(timeout=min(deadline - time.monotonic(), 0.1))
@@ -151,61 +274,74 @@ def _command(pipe: Connection, command: List[str], env: Dict[str, str],
         raise EOFError
     finally:
         with child:
-            _stop(child)
+            group.stop()
 
 
-def _serve(pipe: Connection) -> None:
-    children: List[subprocess.Popen] = []
-    owned: Dict[Path, int] = {}
+def _receive(pipe: Connection, caller: int) -> Any:
+    # A non-Python fork can retain a descriptor without running _after_fork.
+    # Check actual parentage at the runner's wait_until cadence as well as EOF.
+    while os.getppid() == caller:
+        if pipe.poll(0.1):
+            return pipe.recv()
+    raise EOFError
+
+
+def _serve(pipe: Connection, caller: int) -> None:
+    children: List[_Group] = []
     keep = False
     with ExitStack() as handles, ExitStack() as processes:
         try:
-            _, label, bundle, limit, keep = pipe.recv()
+            _, label, bundle, limit, keep = _receive(pipe, caller)
         except (EOFError, OSError):
             return  # The caller disappeared before requesting a directory.
         try:
+            if sys.platform == "linux":
+                # PR_SET_CHILD_SUBREAPER: only this private owner adopts and
+                # waits for orphaned workers, not the user's test process.
+                if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
+                    raise OSError(ctypes.get_errno(), "cannot adopt test workers")
             root = _create(label, bundle, limit)
-            (root / bundle).mkdir()
-            for path in (root, root / bundle):
-                owned[path] = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
-                handles.callback(os.close, owned[path])
+            files = _Files(root, handles)
+            files.mkdir(Path(bundle))
         except (OSError, ValueError) as err:
             pipe.send(err)
             return
         try:
             pipe.send(root)
             while True:
-                action, *args = pipe.recv()
+                action, *args = _receive(pipe, caller)
                 try:
                     if action == "spawn":
                         command, env, log = args
-                        _check(owned)
-                        with log.open("ab") as output:
-                            child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
-                                                     stdout=output, stderr=subprocess.STDOUT,
-                                                     start_new_session=True)
-                        processes.callback(_stop, child)
-                        children.append(child)
-                        answer = len(children) - 1, child.pid
+                        group = _Group(command, env, stdout=files.output(log), stderr=subprocess.STDOUT)
+                        processes.callback(group.stop)
+                        children.append(group)
+                        answer = len(children) - 1, group.child.pid
                     elif action == "run":
-                        _check(owned)
-                        answer = _command(pipe, *args)
+                        files.check()
+                        answer = _command(pipe, caller, *args)
                     elif action == "poll":
-                        answer = children[args[0]].poll()
+                        answer = children[args[0]].child.poll()
                     elif action == "wait":
-                        answer = children[args[0]].wait(timeout=args[1])
+                        answer = children[args[0]].child.wait(timeout=args[1])
                     elif action == "stop":
-                        answer = _stop(children[args[0]])
+                        answer = children[args[0]].stop()
                     elif action == "kill":
-                        answer = _signal(children[args[0]], signal.SIGKILL)
+                        answer = children[args[0]].signal(signal.SIGKILL)
                     elif action == "check":
-                        answer = _check(owned)
+                        answer = files.check()
+                    elif action == "mkdir":
+                        answer = files.mkdir(*args)
+                    elif action == "write":
+                        output = files.output(args[0])
+                        output.write(args[1])
+                        answer = output.flush()
                     elif action == "keep":
                         keep = True
                         answer = None
                     else:
                         raise ValueError(f"unknown operation: {action}")
-                except (OSError, subprocess.TimeoutExpired) as err:
+                except (OSError, ValueError, subprocess.TimeoutExpired) as err:
                     answer = err
                 pipe.send(answer)
         except (EOFError, OSError):
@@ -213,13 +349,13 @@ def _serve(pipe: Connection) -> None:
             # read (OSError), not a clean EOF. Both end this private run.
             pass
         processes.close()
-        if owned and not keep:
-            _remove(owned)
+        if not keep:
+            files.remove()
 
 
 if __name__ == "__main__":
     try:
         with Connection(int(sys.argv[1])) as channel:
-            _serve(channel)
+            _serve(channel, int(sys.argv[2]))
     except (OSError, subprocess.TimeoutExpired) as err:
         sys.exit(f"[lived-in] could not clean up the test agent: {err}")

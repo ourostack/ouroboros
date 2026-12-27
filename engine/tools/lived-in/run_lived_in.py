@@ -1321,7 +1321,8 @@ def agent_json(webhook_port: int, extra_senses: Tuple[str, ...] = (),
 def write_synthetic_bundle(parent: Path, webhook_port: int,
                            habits: Optional[Dict[str, str]] = None,
                            extra_senses: Tuple[str, ...] = (),
-                           a2a_port: Optional[int] = None) -> Path:
+                           a2a_port: Optional[int] = None,
+                           mkdir: Optional[Callable[[Path], None]] = None) -> Path:
     """Writes `synthetic-slugger.ouro`: an authentic bundle layout holding only invented data."""
     root = parent / f"{AGENT_NAME}.ouro"
     friend = {
@@ -1348,7 +1349,10 @@ def write_synthetic_bundle(parent: Path, webhook_port: int,
         files[f"habits/{name}"] = text
     for rel, text in files.items():
         path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
+        if mkdir is not None:
+            mkdir(path.parent)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     return root
 
@@ -1574,7 +1578,9 @@ def _copy_if_there(source: str, dest: str) -> None:
     """`shutil.copytree` copier: a server the daemon just stopped may still be closing its
     database, so a file it removes meanwhile is not an error."""
     try:
-        shutil.copy2(source, dest)
+        with open(source, "rb") as contents, open(dest, "xb") as copy:
+            shutil.copyfileobj(contents, copy)
+            os.fchmod(copy.fileno(), stat.S_IMODE(os.fstat(contents.fileno()).st_mode))
     except FileNotFoundError:
         if os.path.exists(source):
             raise
@@ -1728,7 +1734,7 @@ class World:
 
     def __enter__(self) -> World:
         self._run = AgentRun(self.label, f"{AGENT_NAME}.ouro", MAX_SOCKET_PATH_BYTES,
-                             self.ctx.keep_artifacts)
+                             self.ctx.keep_artifacts, CLI_SECONDS)
         self.root = self._run.root
         self._servers = ExitStack()
         try:
@@ -1751,11 +1757,10 @@ class World:
     def _prepare(self, edit_fault: Optional[str], habits: Optional[Dict[str, str]],
                  extra_senses: Tuple[str, ...], a2a: bool) -> None:
         self.home = self.root / "home"
-        self.home.mkdir()
         self.logs = self.root / "logs"
-        self.logs.mkdir()
         secrets = self.root / "secrets"
-        secrets.mkdir(mode=0o700)
+        for directory in (self.home, self.logs, secrets):
+            self._run.mkdir(directory)
         password = f"bb-pass-{os.urandom(6).hex()}"
         self.webhook_secret = f"hook-{os.urandom(6).hex()}"
         self.password_file = secrets / "bluebubbles-password"
@@ -1770,9 +1775,10 @@ class World:
         # The loopback port sense-a2a listens on, named in agent.json; None without an a2a sense.
         self.a2a_port = free_port() if a2a else None
         self.bundle = write_synthetic_bundle(self.root, self.webhook_port, habits, extra_senses,
-                                             self.a2a_port)
+                                             self.a2a_port, self._run.mkdir)
         self.credential_file = secrets / "copilot-credential.json"
         self.daemon: Optional[Child] = None
+        self._healthy_daemon: Optional[Dict[str, Any]] = None
         self.sense: Optional[Child] = None
         self.second: Optional[Child] = None
         self.a2a: Optional[Child] = None
@@ -1790,7 +1796,7 @@ class World:
         tools = [self.home / ".local" / "bin" / t for t in ("whisper-cli", "ffmpeg", "ffprobe")]
         model = self.state / "tools" / "whisper-cpp" / "models" / "ggml-base.en.bin"
         for path in (*tools, model):
-            path.parent.mkdir(parents=True, exist_ok=True)
+            self._run.mkdir(path.parent)
             path.write_text("#!/bin/sh\n")
             path.chmod(0o755)
         self.webhooks: Dict[str, Dict[str, Any]] = {}
@@ -1851,7 +1857,7 @@ class World:
         self._close(failed)
 
     def _save_artifacts(self) -> None:
-        (self.root / "artifacts.json").write_text(json.dumps({
+        self._run.write(self.root / "artifacts.json", json.dumps({
             "bluebubbles": self.bb.snapshot(),
             "teams": self.teams.calls,
             "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
@@ -1900,6 +1906,7 @@ class World:
         self.start()
 
     def start_daemon(self, timeout: float = START_SECONDS) -> None:
+        self._healthy_daemon = None
         self.daemon = self._spawn("ouro-v2", ["up", "--foreground", "--bundle", str(self.bundle),
                                                "--credential-file", str(self.credential_file)])
         if not wait_until(self._daemon_ready, timeout):
@@ -1915,10 +1922,13 @@ class World:
         if not desc or desc.get("pid") != self.daemon.pid:
             return False
         try:
-            status, body = self.control("GET", "/v1/health", timeout=2)
+            status, body = self._request(desc, "GET", "/v1/health", None, 2)
         except OSError:
             return False
-        return status == 200 and isinstance(body, dict) and body.get("ok") is True
+        if status == 200 and isinstance(body, dict) and body.get("ok") is True:
+            self._healthy_daemon = desc
+            return True
+        return False
 
     def start_sense(self, timeout: float = START_SECONDS) -> None:
         self.sense = self._spawn("sense-imessage", [
@@ -2031,7 +2041,8 @@ class World:
             self.make_keychain()
             return ["--keychain-service", A2A_KEYCHAIN_SERVICE], self.env
         no_tools = self.root / "no-keychain-tools"
-        no_tools.mkdir(exist_ok=True)
+        self._run.mkdir(no_tools)
+        self._run.mkdir(self.a2a_key_dir)
         return (["--plaintext-key-dir", str(self.a2a_key_dir)],
                 {**self.env, "PATH": str(no_tools)})
 
@@ -2050,7 +2061,7 @@ class World:
         if self.keychain is not None:
             return
         path = self.home / "Library" / "Keychains" / "login.keychain-db"
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self._run.mkdir(path.parent)
         code, _, err = self.security("create-keychain", "-p", os.urandom(16).hex(), str(path))
         if code != 0:
             raise HarnessError(f"could not make the world's keychain (security exit {code}): {err}")
@@ -2123,14 +2134,16 @@ class World:
     def stop_daemon(self) -> None:
         if self.daemon is None:
             return
-        if self.daemon.poll() is None:
+        # A replacement descriptor is not authority to shut anything down.
+        # Fall back to stopping the owned group if the original identity changed.
+        started = self._healthy_daemon
+        self._healthy_daemon = None
+        if (started and started["pid"] == self.daemon.pid and started == self.descriptor()
+                and self.daemon.poll() is None):
             try:
-                self.control("POST", "/v1/actions/shutdown", {}, timeout=5)
-            except OSError:
-                pass
-            try:
+                self._request(started, "POST", "/v1/actions/shutdown", {}, 5)
                 self.daemon.wait(timeout=10)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
         self.daemon.stop()
         self.daemon = None
@@ -2148,6 +2161,11 @@ class World:
         desc = self.descriptor()
         if not desc:
             raise OSError("daemon descriptor missing")
+        return self._request(desc, method, path, body, timeout)
+
+    @staticmethod
+    def _request(desc: Dict[str, Any], method: str, path: str, body: Any,
+                 timeout: float) -> Tuple[int, Any]:
         return http_request(method, f"http://{desc['addr']}{path}", body,
                             {"Authorization": f"Bearer {desc['token']}"}, timeout)
 
@@ -2170,8 +2188,8 @@ class World:
             out = self._run.request("run", command, self.env, timeout)
         except subprocess.TimeoutExpired as err:
             raise HarnessError(f"`{shown}` did not finish within {timeout:g}s") from err
-        with (self.logs / "ouro-v2-cli.log").open("a", encoding="utf-8") as transcript:
-            transcript.write(f"$ {shown}\n{out.stdout}{out.stderr}[exit {out.returncode}]\n")
+        self._run.write(self.logs / "ouro-v2-cli.log",
+                        f"$ {shown}\n{out.stdout}{out.stderr}[exit {out.returncode}]\n")
         try:
             parsed = json.loads(out.stdout)
         except ValueError:
@@ -3180,7 +3198,7 @@ def scenario_i(ctx: Context) -> ScenarioResult:
                 "sha256": hashlib.sha256(png).hexdigest()}
     with World("I", ctx) as w:
         shot = w.bundle / "screenshots" / SCREENSHOT_NAME
-        shot.parent.mkdir(parents=True, exist_ok=True)
+        w._run.mkdir(shot.parent)
         shot.write_bytes(png)
         w.model.add_rule("screenshot", when_user_says(owner_ask), Reply(
             tool_name="send_message",
@@ -3534,7 +3552,7 @@ def scenario_l(ctx: Context) -> ScenarioResult:
         before = tacit.read_text(encoding="utf-8")
         tacit.write_text(before + TACIT_EDIT, encoding="utf-8")
         records = w.root / "hook-records"
-        records.mkdir()
+        w._run.mkdir(records)
         (w.bundle / "hooks.json").write_text(json.dumps(lived_in_hooks(records), indent=2) + "\n",
                                              encoding="utf-8")
         w.deliver("li-l-2", m2)
@@ -3718,7 +3736,7 @@ def scenario_n(ctx: Context) -> ScenarioResult:
     first = "Copying them now."
     side = when_user_says("You are answering beside yourself.")
     with World("N", ctx) as w:
-        (w.bundle / "notes").mkdir(exist_ok=True)
+        w._run.mkdir(w.bundle / "notes")
         (w.bundle / "notes" / "van.md").write_text(note + "\n")
         copied = w.root / "copied"
         # Forty-five seconds in, they have heard nothing about the photos either.
@@ -3897,6 +3915,7 @@ def scenario_p(ctx: Context) -> ScenarioResult:
     note = f"restarted the `{MCP_SERVER}` MCP server"
     with World("P", ctx) as w:
         server_dir = w.root / "mcp"
+        w._run.mkdir(server_dir)
         w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(server_dir)})
         for n, (ask, text) in enumerate(zip(asks, answers), start=1):
             w.model.add_rule(f"ping-{n}", when_user_ends_with(ask),
@@ -4020,7 +4039,7 @@ def scenario_r(ctx: Context) -> ScenarioResult:
         # readable by everyone. The owner had written the habit note by hand. The agent is not
         # running: the owner repairs first.
         for folder in ("senses", "sense-tokens"):
-            (w.state / folder).mkdir(parents=True)
+            w._run.mkdir(w.state / folder)
             (w.state / folder).chmod(0o700)
         token = os.urandom(32).hex() + "\n"
         token_digest = hashlib.sha256(token.encode()).hexdigest()
@@ -4553,7 +4572,7 @@ def copy_of_the_agent(w: World, remote: Path, key: str, machine: str) -> None:
     agent["sync"] = {"enabled": True}
     agent_path.write_text(json.dumps(agent, indent=2) + "\n", encoding="utf-8")
     machine_file = w.home / ".ouro-cli" / "machine.json"
-    machine_file.parent.mkdir(parents=True, exist_ok=True)
+    w._run.mkdir(machine_file.parent)
     machine_file.write_text(json.dumps({"schemaVersion": 1, "machineId": f"machine_{machine}",
                                         "hostnameAliases": [machine]}) + "\n")
     key_file = w.state / "copies.key"
@@ -4584,6 +4603,7 @@ def scenario_v(ctx: Context) -> ScenarioResult:
     prompt = when_user_says(COPIES_HABIT_PROMPT)
     with World("V-first", ctx) as first, World("V-second", ctx) as second:
         remote = first.root / "copies-remote.git"
+        first._run.mkdir(remote)
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], capture_output=True,
                        timeout=30, check=True)
         key = base64.b64encode(os.urandom(32)).decode()
@@ -5026,7 +5046,7 @@ def scenario_y(ctx: Context) -> ScenarioResult:
         # torn write would leave it: verify must find it is no backup.
         name = path.name if path else ""
         damaged = w.root / "damaged" / (name or "missing.db")
-        damaged.parent.mkdir()
+        w._run.mkdir(damaged.parent)
         page = table_page(path, "habits") if on_disk and path else None
         if page is not None and path:
             damaged.write_bytes(damage_page(path.read_bytes(), page))
