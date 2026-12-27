@@ -1,0 +1,1 @@
+On Windows, a message that arrives just as Ouroboros stops waiting for one is no longer lost. Before, that could drop an app's connection to an agent, or make an agent treat someone still waiting for a reply as gone.

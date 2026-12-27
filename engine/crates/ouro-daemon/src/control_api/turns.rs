@@ -14,6 +14,7 @@ use crate::hands::tools::child_registry::{ChildRegistry, IdleMeter};
 use crate::imessage_health::{STOOD_STILL, STOPPED_ON_REQUEST};
 use ouro_core::CancelToken;
 use ouro_core::telemetry::{Level, TelemetryEvent};
+use ouro_sense_sdk::polled;
 use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::net::TcpStream;
@@ -233,8 +234,8 @@ impl Running {
             // Its request is read, so the read timeout is free to use; a non-blocking socket
             // would break the reply's writes, which share it.
             let _ = client.set_read_timeout(Some(Duration::from_millis(1)));
-            match client.peek(&mut [0]) {
-                Ok(read) => read == 0,
+            match polled::wait(client) {
+                Ok(more) => !more,
                 Err(e) => !matches!(
                     e.kind(),
                     ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
