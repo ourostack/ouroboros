@@ -1053,7 +1053,8 @@ fn friends_hears_the_words_and_times_of_two_messages_around_another_persons() {
     host.shutdown();
 }
 
-/// friends heard what a turn sent only if the turn finished the step (ouroboros#3603).
+/// friends heard no words of a turn that didn't finish, and nothing of what one had sent in the
+/// step it asked for an approval in (ouroboros#3603).
 #[test]
 fn friends_hears_what_a_turn_delivered_before_it_stopped_failed_or_waited() {
     let sent = || {
@@ -1101,7 +1102,7 @@ fn friends_hears_what_a_turn_delivered_before_it_stopped_failed_or_waited() {
             kept
         };
         let answer = ["agent", ANSWER, "2026-12-24T12:00:00.123Z"].map(str::to_string);
-        assert_eq!(ours(&root), [answer.clone()], "{how}");
+        assert_eq!(ours(&root), std::slice::from_ref(&answer), "{how}");
         if how == "waits" {
             say(&sense, "m2", "approve", NOON);
             until("never went on", &root, || {
