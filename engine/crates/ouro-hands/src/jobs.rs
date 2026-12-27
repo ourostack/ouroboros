@@ -4,7 +4,7 @@
 //! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
 
 use ouro_arc::{ArcError, ArcStore, JobRecord, JobStatus, NewJob};
-use ouro_core::{OsRng, random_hex};
+use ouro_core::{Clock, OsRng, SystemClock, ToolContext, Trust, random_hex};
 use ouro_sandbox::{
     CommandSpec, ContainerHandle, ContainerRuntime, ProcInfo, Sandbox, SandboxError, SandboxSpec,
     booted_at, inspect_process, kill_tree, open_plain,
@@ -149,10 +149,12 @@ impl JobManager {
     }
 
     /// Foreground commands and jobs get the same child-only environment. A Unix job's outer
-    /// shell also records its exit code so a restarted daemon can recover it.
+    /// shell also records its exit code so a restarted daemon can recover it. `limit_ms` is when
+    /// Ouro stops the command, if it does: what outlives it no longer has its turn's trust.
     pub(crate) fn shell_command(
         &self,
-        session: &str,
+        ctx: &ToolContext,
+        limit_ms: Option<u64>,
         command: &str,
         cwd: &Path,
         exit: Option<&Path>,
@@ -177,8 +179,11 @@ impl JobManager {
         } else {
             CommandSpec::new("/bin/sh", &["-c", RUN, "ouro-shell", command], cwd)
         };
-        let id = self.store.shell_session_id(session)?;
+        let id = self.store.shell_session_id(&ctx.session_id)?;
+        let until_ms = limit_ms.map(|limit| SystemClock.now_ms().saturating_add(limit));
         cmd.env.push(("OURO_SESSION_ID".into(), id));
+        cmd.env
+            .push((Trust::SHELL_ENV.into(), ctx.trust.for_shell(until_ms)));
         Ok(cmd)
     }
 
@@ -190,13 +195,13 @@ impl JobManager {
         spec: &SandboxSpec,
         command: &str,
         cwd: &Path,
-        session: &str,
+        ctx: &ToolContext,
     ) -> Result<String, JobError> {
         let id = format!("job-{}", random_hex(&OsRng, 6));
         let job_dir = self.dir.join(&id);
         let log = job_dir.join("out.log");
         let exit = exit_file(&self.dir, &id);
-        let mut cmd = self.shell_command(session, command, cwd, Some(&exit))?;
+        let mut cmd = self.shell_command(ctx, None, command, cwd, Some(&exit))?;
         std::fs::create_dir_all(&job_dir).map_err(|e| JobError::Io(e.to_string()))?;
         let mut spec = spec.clone();
         for (file, writes) in [(&exit, true), (&log, cfg!(target_os = "linux"))] {

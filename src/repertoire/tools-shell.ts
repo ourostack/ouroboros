@@ -8,6 +8,7 @@ import { emitNervesEvent } from "../nerves/runtime";
 import type { ToolContext, ToolDefinition } from "./tools-base";
 import { habitCommandStarted, habitCommandsHaveEnded } from "./habit-commands";
 import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
+import { turnEnv } from "./mcp-write-guard";
 import { withCode } from "./tool-error-code";
 import { assertRelationshipToolOwner } from "./tool-arguments";
 import { TOOL_MAX_CHARS, TOOL_MAX_LINES, cutNotice } from "./tool-limits";
@@ -30,7 +31,7 @@ type ShellCallback = (error: (Error & ShellFailure) | null, stdout: string, stde
 const TASKKILL_MS = 10_000
 
 // exec can't create a private process group. Killing just its shell leaves children running with the pipes open.
-function runTurnCommand(command: string, cwd: string, timeout: number, signal: AbortSignal, habit: { agent: string; name: string } | undefined, finish: ShellCallback): void {
+function runTurnCommand(command: string, cwd: string, env: NodeJS.ProcessEnv, timeout: number, signal: AbortSignal, habit: { agent: string; name: string } | undefined, finish: ShellCallback): void {
   if (signal.aborted || (habit && habitCommandsHaveEnded())) {
     finish(Object.assign(new Error(), { code: "ABORT_ERR" }), "", "")
     return
@@ -38,7 +39,7 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
   const grouped = process.platform !== "win32"
   // A shell around the command's own leads the group. Leading it, a bare `setsid program` would have to fork to get its
   // session, and end, which leaves nothing to trace the program by.
-  const options = { cwd, detached: grouped, stdio: ["ignore", "pipe", "pipe"] } satisfies SpawnOptions
+  const options = { cwd, env, detached: grouped, stdio: ["ignore", "pipe", "pipe"] } satisfies SpawnOptions
   const child: ChildProcess = grouped
     ? spawn("/bin/sh", ["-c", '/bin/sh -c "$1"; exit $?', "sh", command], options)
     : spawn(command, { ...options, shell: true })
@@ -225,7 +226,7 @@ export const shellToolDefinitions: ToolDefinition[] = [
 
       // Background mode: spawn and return immediately
       if ((a as { background?: boolean }).background === true) {
-        const session = spawnBackgroundShell(a.command, shellOwner(ctx), runIn)
+        const session = spawnBackgroundShell(a.command, shellOwner(ctx), turnEnv(ctx), runIn)
         return JSON.stringify({ id: session.id, command: session.command, status: session.status })
       }
 
@@ -262,8 +263,10 @@ export const shellToolDefinitions: ToolDefinition[] = [
         const habitName = ctx?.habitSession?.habitName
         const habit = habitName ? { agent: ctx.agentName ?? getAgentName(), name: habitName } : undefined
         const signal = ctx?.signal ?? (habit ? new AbortController().signal : undefined)
-        if (signal) return runTurnCommand(a.command, runIn ?? home, timeout, signal, habit, finish)
-        const child = exec(a.command, { encoding: "utf-8", timeout, cwd: runIn ?? home, maxBuffer: MAX_BUFFER }, finish)
+        // A timeout of 0 is no limit, so the turn's details get no end time.
+        const env = turnEnv(ctx, timeout || undefined)
+        if (signal) return runTurnCommand(a.command, runIn ?? home, env, timeout, signal, habit, finish)
+        const child = exec(a.command, { encoding: "utf-8", timeout, cwd: runIn ?? home, env, maxBuffer: MAX_BUFFER }, finish)
         child.stdin?.end()
       })
 
