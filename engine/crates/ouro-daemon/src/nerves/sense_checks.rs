@@ -302,37 +302,11 @@ fn verdict(
         );
     }
     let intake = &live["intake"];
-    let window = &entry["health"]["inbound_busy"];
-    let busy = if let Some(since) = window["since_ms"].as_u64() {
-        Some(format!(
-            "busy for {}: {} inbound messages awaiting acknowledgement, {} refused",
-            age(now_ms.saturating_sub(since)),
-            window["inflight"],
-            window["refused"]
-        ))
-    } else if id == "a2a"
-        && let Some(since) = intake["since_ms"].as_u64()
-    {
-        Some(format!(
-            "daemon busy for {}: {} turns running, {} chats waiting, {} refused; messages from known senders are saved",
-            age(now_ms.saturating_sub(since)),
-            intake["running"],
-            intake["waiting"],
-            intake["refused"]
-        ))
-    } else {
-        None
-    };
-    if let Some(mut says) = busy {
-        says += &oldest_turn(intake, None, now_ms, redactor).unwrap_or_default();
-        return red(says, codes::INTAKE_BUSY,
-            "check running turns with `ouro-v2 status`; run `ouro-v2 doctor` again when capacity returns".into(),
-            RepairActor::AgentRunnable);
-    }
+    let running = oldest_turn(intake, Some(id), now_ms, redactor).unwrap_or_default();
     if activity.unconfirmed_sends > 0 {
         return red(
             format!(
-                "{} repl{} sent with no delivery receipt, so people may not have them",
+                "{} repl{} sent with no delivery receipt, so people may not have them{running}",
                 activity.unconfirmed_sends,
                 if activity.unconfirmed_sends == 1 {
                     "y was"
@@ -351,6 +325,35 @@ fn verdict(
             RepairActor::AgentRunnable,
         );
     }
+    let full = intake["since_ms"].as_u64().map(|since| {
+        format!(
+            "daemon busy for {}: {} turns running, {} chats waiting, {} messages from people it doesn't know refused; those from people it knows are kept",
+            age(now_ms.saturating_sub(since)),
+            intake["running"],
+            intake["waiting"],
+            intake["refused"]
+        )
+    });
+    // Every credit in use for a moment is ordinary; a message turned away is not.
+    let window = &entry["health"]["inbound_busy"];
+    let refusing = window["since_ms"]
+        .as_u64()
+        .filter(|_| window["refused"].as_u64() > Some(0));
+    let busy = match refusing {
+        Some(since) => Some(format!(
+            "busy for {}: {} inbound messages awaiting acknowledgement, {} refused",
+            age(now_ms.saturating_sub(since)),
+            window["inflight"],
+            window["refused"]
+        )),
+        None => full.clone().filter(|_| id == "a2a"),
+    };
+    if let Some(mut says) = busy {
+        says += &oldest_turn(intake, None, now_ms, redactor).unwrap_or_default();
+        return red(says, codes::INTAKE_BUSY,
+            "check running turns with `ouro-v2 status`; run `ouro-v2 doctor` again when capacity returns".into(),
+            RepairActor::AgentRunnable);
+    }
     let waited = activity
         .last_inbound_ms
         .filter(|&t| activity.last_reply_ms.is_none_or(|r| r < t))
@@ -365,15 +368,15 @@ fn verdict(
         Some("abandoned") => Some("its turn failed and was given up on"),
         _ => Some("no turn started for it"),
     };
-    let running = oldest_turn(intake, Some(id), now_ms, redactor).unwrap_or_default();
     if let Some(turn) = turn
         && CHAT_SENSES.contains(&id)
         && waited.is_some_and(|w| w >= UNANSWERED_AFTER_MS)
     {
         return red(
             format!(
-                "the latest message came in {} ago and has no reply; {turn}{running}",
-                age(waited.unwrap_or(0))
+                "the latest message came in {} ago and has no reply; {turn}{running}{}",
+                age(waited.unwrap_or(0)),
+                full.map(|full| format!("; {full}")).unwrap_or_default()
             ),
             codes::SENSE_MESSAGE_UNANSWERED,
             "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person".into(),
@@ -609,6 +612,9 @@ mod tests {
             "refused": 7, "inflight": 8});
         let v = &run(&b, &db, Some(&l))[0];
         assert!(!v.ok() && v.says.contains("7 refused") && v.says.contains("8 inbound"));
+        l["senses"][0]["health"]["inbound_busy"]["refused"] = json!(0);
+        let v = &run(&b, &db, Some(&l))[0];
+        assert!(v.ok(), "nothing was turned away: {}", v.says);
         l["senses"][0] = connected("a2a");
         assert!(run(&b, &db, Some(&l))[0].ok());
     }

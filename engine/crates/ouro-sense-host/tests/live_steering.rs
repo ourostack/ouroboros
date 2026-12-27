@@ -182,6 +182,45 @@ fn busy_chat_yields_its_slot_to_the_next_chat_without_refusing_waiting_messages(
     client.shutdown();
 }
 
+#[test]
+fn a_strangers_flood_is_limited_while_turns_are_free_and_never_shuts_out_someone_known() {
+    let gate = Arc::new(Gate::default());
+    let g = gate.clone();
+    let rig = rig_with(
+        Scripted::new(move |req, _| {
+            if req.text == "first" {
+                g.pass();
+            }
+            TurnReply::Text(req.text.clone())
+        }),
+        |cfg| cfg.max_queued_turns = 2,
+    );
+    let (client, _) = connected(&rig, text_caps());
+    let opening = dm("a", "first");
+    let group = opening.conversation_id.clone();
+    client.send_inbound(&opening).unwrap();
+    gate.wait_reached(1);
+    let stranger =
+        |key: &str| client.send_inbound(&inbound("chat-dm", &group, "unknown", key, key));
+    for key in ["s1", "s2"] {
+        assert!(!stranger(key).unwrap().accepted);
+    }
+    assert!(stranger("s1").unwrap().duplicate);
+    assert_eq!(stranger("s3"), Err(ClientError::Backpressure));
+    assert!(rig.host.intake_snapshot()["since_ms"].is_null());
+    assert!(
+        client
+            .send_inbound(&dm("b", "still here"))
+            .unwrap()
+            .accepted
+    );
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert!(stranger("s3").is_ok(), "room comes back by itself");
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
 /// The host's own events called `name`, in order.
 fn host_events(rig: &Rig, name: &str) -> Vec<TelemetryEvent> {
     rig.sink

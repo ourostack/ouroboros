@@ -333,9 +333,9 @@ impl Host {
         }
         let errand = {
             let mut convs = lock(&self.inner.convs);
-            if convs.full(self.inner.config.max_queued_turns)
-                || !lock(&self.inner.active_keys).insert(key.clone())
-            {
+            // Never held back for want of a slot: a person is waiting on a stuck turn, and each
+            // chat has one of these at most.
+            if !lock(&self.inner.active_keys).insert(key.clone()) {
                 return;
             }
             convs.beside += 1;
@@ -356,7 +356,7 @@ impl Host {
             let next = {
                 let mut convs = lock(&host.inner.convs);
                 convs.beside -= 1;
-                convs.next(host.now())
+                convs.next(host.inner.config.max_queued_turns, host.now())
             };
             host.release(&key);
             if let Some((ck, job)) = next {
