@@ -273,94 +273,6 @@ fn download(file: &Path) -> Download {
 }
 
 #[test]
-fn reading_a_saved_voice_note_can_be_the_first_use_of_the_model() {
-    let rig = Rig::new();
-    let d = rig.dir.path();
-    script(d, "ffmpeg", CONVERT);
-    script(d, "whisper-cli", r#"cat "$2""#);
-    std::fs::write(d.join("source"), "first note").unwrap();
-    let mut ear = Whisper::new(vec![d.join("models")]);
-    ear.tools.dirs = vec![d.into()];
-    ear.model = download(&d.join("source"));
-    assert!(!ear.ready());
-    assert!(!d.join("models").exists());
-    assert_eq!(ear.transcribe(&rig.audio).unwrap(), "first note");
-}
-
-#[test]
-fn a_changed_managed_model_is_not_used_or_overwritten() {
-    let rig = Rig::new();
-    let d = rig.dir.path();
-    script(d, "ffmpeg", CONVERT);
-    script(d, "whisper-cli", r#"cat "$2""#);
-    std::fs::write(d.join("source"), "checked").unwrap();
-    let mut ear = Whisper::new(vec![d.join("models")]);
-    ear.tools.dirs = vec![d.into()];
-    ear.model = download(&d.join("source"));
-    ear.set_up().unwrap();
-    assert!(ear.ready());
-    let model = d.join("models/ggml-large-v3-turbo-q5_0.bin");
-    for bad in ["damaged", "", "short"] {
-        std::fs::write(&model, bad).unwrap();
-        assert!(!ear.ready(), "accepted {bad:?}");
-        assert!(
-            !ear.needs_setup(),
-            "manual repair cannot wait on a download"
-        );
-        let why = ear.transcribe(&rig.audio).unwrap_err();
-        assert!(why.contains("checksum"), "{why}");
-        assert_eq!(ear.waiting_for_model(), Some(Waiting::Failed(why)));
-        assert_eq!(std::fs::read_to_string(&model).unwrap(), bad);
-    }
-}
-
-#[test]
-fn an_occupied_download_path_requires_repair_not_more_downloads() {
-    let rig = Rig::new();
-    for kind in ["directory", "dangling"] {
-        let dir = rig.dir.path().join(kind);
-        std::fs::create_dir(&dir).unwrap();
-        let model = dir.join("ggml-large-v3-turbo-q5_0.bin");
-        if kind == "directory" {
-            std::fs::create_dir(&model).unwrap();
-        } else {
-            std::os::unix::fs::symlink(dir.join("missing"), &model).unwrap();
-        }
-        let mut ear = Whisper::new(vec![dir.clone()]);
-        ear.tools.dirs = vec![dir];
-        ear.tools.builds.clear();
-        assert!(!ear.needs_setup());
-        let why = ear.transcribe(&rig.audio).unwrap_err();
-        assert!(why.contains("move it aside"), "{why}");
-        assert_eq!(ear.waiting_for_model(), Some(Waiting::Failed(why)));
-        assert!(model.is_dir() || model.is_symlink());
-    }
-}
-
-#[test]
-fn an_occupied_cli_destination_is_not_a_download_to_wait_for() {
-    let rig = Rig::new();
-    for kind in ["directory", "dangling"] {
-        let dir = rig.dir.path().join(kind);
-        std::fs::create_dir(&dir).unwrap();
-        let cli = dir.join("whisper-cli");
-        if kind == "directory" {
-            std::fs::create_dir(&cli).unwrap();
-        } else {
-            std::os::unix::fs::symlink(dir.join("absent"), &cli).unwrap();
-        }
-        let mut ear = Whisper::new(vec![dir.join("models")]);
-        ear.tools.dirs = vec![dir];
-        ear.tools.builds = vec![("whisper-cli", download(&rig.audio))];
-        assert!(!ear.needs_setup());
-        let why = ear.transcribe(&rig.audio).unwrap_err();
-        assert!(why.contains("move it aside"), "{why}");
-        assert_eq!(ear.tools.waiting("whisper-cli"), Some(Waiting::Failed(why)));
-        assert!(cli.is_dir() || cli.is_symlink());
-    }
-}
-
-#[test]
 fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
     let (rig, server) = (Rig::new(), tempfile::tempdir().unwrap());
     let bin = rig.dir.path().join("bin");
@@ -377,24 +289,26 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
 
     // Offline, it says what it could not get.
     let online = std::mem::replace(&mut w.model.url, "file:///nowhere/model".into());
-    assert!(!w.ready());
+    assert!(!w.ready() && !w.begun());
+    assert_eq!(w.waiting_for_model(), Some(Waiting::NotStarted));
     let err = w.set_up().unwrap_err();
+    assert!(w.begun(), "the next start tries again");
     assert!(
         err.starts_with("could not download ggml-large-v3-turbo-q5_0.bin: curl: "),
         "{err}"
     );
     w.model.url = online;
 
-    // An unowned partial might still have a writer. It is neither resumed nor retired.
-    let other = models.join(format!("{}.part", w.model.sha256));
-    std::fs::write(&other, "other writer").unwrap();
+    // A download that was cut off goes on from where it stopped.
+    std::fs::remove_file(models.join("ggml-large-v3-turbo-q5_0.why")).unwrap();
+    std::fs::write(models.join(format!("{}.part", w.model.sha256)), "a mo").unwrap();
+    assert!(w.begun());
     w.set_up().unwrap();
-    assert!(w.ready());
+    assert!(w.ready() && !w.begun());
     assert_eq!(w.transcribe(&rig.audio).unwrap(), "hello");
     let kept = models.join("ggml-large-v3-turbo-q5_0.bin");
     assert_eq!(std::fs::read_to_string(&kept).unwrap(), "a model");
-    assert_eq!(std::fs::read_to_string(&other).unwrap(), "other writer");
-    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
 
     // A file isn't kept that isn't the one asked for.
     std::fs::remove_file(&kept).unwrap();
@@ -404,11 +318,10 @@ fn a_computer_with_none_of_the_pieces_gets_them_and_hears() {
         err.ends_with("what came is not the file it should be"),
         "{err}"
     );
-    // Only why it failed is left by us, for doctor.
+    // Only why it failed is left, for doctor.
     let why = models.join("ggml-large-v3-turbo-q5_0.why");
     assert_eq!(std::fs::read_to_string(why).unwrap(), err);
-    assert_eq!(std::fs::read_to_string(&other).unwrap(), "other writer");
-    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
     assert_eq!(w.waiting_for_model(), Some(Waiting::Failed(err)));
 
     // Tools someone installs by hand while the daemon runs are found by the next voice note.

@@ -632,25 +632,6 @@ pub struct HostParts {
     pub telemetry: Arc<dyn TelemetrySink>,
 }
 
-type SpeechAttempt = OnceLock<Result<(), String>>;
-
-#[derive(Default)]
-struct FileSetup {
-    why: String,
-    speech: std::sync::Weak<SpeechAttempt>,
-}
-
-impl FileSetup {
-    fn speech_attempt(&mut self) -> Arc<SpeechAttempt> {
-        if let Some(attempt) = self.speech.upgrade() {
-            return attempt;
-        }
-        let attempt = Arc::new(SpeechAttempt::new());
-        self.speech = Arc::downgrade(&attempt);
-        attempt
-    }
-}
-
 struct Inner {
     config: HostConfig,
     auth: Authenticator,
@@ -671,7 +652,8 @@ struct Inner {
     held: Mutex<Vec<Job>>,
     /// Late files being opened, by key.
     unheard: Mutex<HashSet<String>>,
-    files: Mutex<FileSetup>,
+    /// Why the last try to get what opening files needs failed.
+    cannot_open: Mutex<String>,
     closed: AtomicBool,
     recovering: AtomicUsize,
     idle: (Mutex<HashSet<String>>, Condvar),
@@ -941,7 +923,7 @@ impl Host {
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
                 unheard: Mutex::new(HashSet::new()),
-                files: Mutex::default(),
+                cannot_open: Mutex::new(String::new()),
                 closed: AtomicBool::new(false),
                 recovering: AtomicUsize::new(0),
                 idle: (Mutex::new(HashSet::new()), Condvar::new()),
@@ -1753,7 +1735,7 @@ impl Host {
     /// Whether hearing `m` takes something this computer is still getting.
     fn no_ear_yet(&self, m: &StagedMedia) -> bool {
         let transcriber = self.inner.config.media.transcriber.as_ref();
-        spoken(&m.mime).is_some() && transcriber.is_some_and(|t| t.needs_setup())
+        spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
     }
 
     /// While what opens a file is still being set up, its message goes ahead without what is in
@@ -1788,7 +1770,7 @@ impl Host {
         meta.remove("attachment_errors");
         meta.insert(LATE_FILE_META.into(), json!(true));
         p.transport_meta = Value::Object(meta);
-        let so_far = match lock(&self.inner.files).why.as_str() {
+        let so_far = match lock(&self.inner.cannot_open).as_str() {
             "" => String::new(),
             why => format!(" ({why}; trying again)"),
         };
@@ -1823,15 +1805,22 @@ impl Host {
         Some(transcribe::transcript_line(what, &heard))
     }
 
-    /// Warm up video previews, but leave speech downloads for the first file with sound.
+    /// Gets what seeing videos needs before the first one comes. What hears them is about 590 MB, so
+    /// it waits for the first voice note or video, unless an earlier download is still to finish.
     pub fn get_ready_for_files(&self) {
-        let video = StagedMedia::of_type("video/quicktime");
-        if self.inner.config.senses.is_empty() || !self.no_ffmpeg_yet(&video) {
+        // A video takes all of it: something to hear with and something to see with.
+        const ALL: &str = "video/quicktime";
+        let all = StagedMedia::of_type(ALL);
+        let ear = self.inner.config.media.transcriber.as_ref();
+        let hear = ear.is_some_and(|t| t.begun()) && self.no_ear_yet(&all);
+        if self.inner.config.senses.is_empty() || !(self.no_ffmpeg_yet(&all) || hear) {
             return;
         }
         let host = self.clone();
         std::thread::spawn(move || {
-            host.wait_for_tools(video, false);
+            if host.wait_for(ALL, hear) {
+                host.emit("files_ready", Level::Info, &[]);
+            }
         });
     }
 
@@ -1839,51 +1828,33 @@ impl Host {
     /// when it can't (a Mac that just started may have no network yet). False when the host closed
     /// first.
     pub(super) fn wait_to_open(&self, mime: &str) -> bool {
-        self.wait_for_tools(StagedMedia::of_type(mime), true)
+        self.wait_for(mime, true)
     }
 
-    fn wait_for_tools(&self, m: StagedMedia, with_sound: bool) -> bool {
+    fn wait_for(&self, mime: &str, to_hear: bool) -> bool {
         let media = &self.inner.config.media;
         let closed = || self.inner.closed.load(Ordering::SeqCst);
+        let m = StagedMedia::of_type(mime);
         loop {
-            if closed() {
-                return false;
-            }
-            let (see, hear) = (self.no_ffmpeg_yet(&m), with_sound && self.no_ear_yet(&m));
-            if !(see || hear) {
-                self.emit("files_ready", Level::Info, &[]);
-                return true;
+            let (see, hear) = (self.no_ffmpeg_yet(&m), to_hear && self.no_ear_yet(&m));
+            if !(see || hear) || closed() {
+                break;
             }
             // ffmpeg first: it comes in seconds, the model that hears in minutes.
             let sees = media.get_ffmpeg.filter(|_| see).map_or(Ok(()), |get| get());
             let ear = media.transcriber.as_ref().filter(|_| hear);
-            let hears = ear.map_or(Ok(()), |ear| {
-                // Notes that arrive together share just this attempt. The host holds no guard
-                // while downloading, and the last caller drops the result so a failure can retry.
-                let attempt = lock(&self.inner.files).speech_attempt();
-                attempt
-                    .get_or_init(|| {
-                        if ear.needs_setup() {
-                            ear.set_up()
-                        } else {
-                            Ok(())
-                        }
-                    })
-                    .clone()
-            });
+            let hears = ear.map_or(Ok(()), |ear| ear.set_up());
             let why = sees.and(hears).err().unwrap_or_default();
-            let said = std::mem::replace(&mut lock(&self.inner.files).why, why.clone());
+            let said = std::mem::replace(&mut *lock(&self.inner.cannot_open), why.clone());
             if why.is_empty() {
                 continue;
             }
             if why != said {
                 self.emit("files_not_ready", Level::Warn, &[("error", json!(why))]);
             }
-            if !see && !self.no_ear_yet(&m) {
-                continue;
-            }
             std::thread::sleep(media.set_up_retry);
         }
+        !closed()
     }
 
     /// The picture the model sees for an attachment: an image as it is when a vision model takes

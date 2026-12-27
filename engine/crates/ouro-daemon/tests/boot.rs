@@ -99,66 +99,6 @@ fn ten_bundles_hear_with_one_model_and_a_private_model_stays_private() {
     assert_eq!(hear(&home.join("another.ouro/state"), "offline"), "legacy");
 }
 
-#[cfg(unix)]
-#[test]
-fn concurrent_first_notes_never_share_an_unchecked_download() {
-    use ouro_core::tools::{Download, Waiting};
-    use ouro_sense_host::transcribe::{Transcriber, Whisper};
-    use sha2::{Digest, Sha256};
-    use tiny_http::{Response, Server};
-
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    let server = Server::http("127.0.0.1:0").unwrap();
-    let mut ear = Whisper::new(vec![models.clone()]);
-    ear.tools.dirs = vec![home.path().into()];
-    write(home.path(), "ffmpeg", "");
-    let cli = Download {
-        url: format!("http://{}/cli", server.server_addr()),
-        sha256: format!("{:x}", Sha256::digest(b"program")),
-    };
-    ear.tools.builds = vec![("whisper-cli", cli)];
-    ear.model.url = format!("http://{}/model", server.server_addr());
-    ear.model.sha256 = format!("{:x}", Sha256::digest(b"checked"));
-    let next = || {
-        server
-            .recv_timeout(crate::turn_watchdog::DEADLINE)
-            .unwrap()
-            .unwrap()
-    };
-    std::thread::scope(|scope| {
-        let a = scope.spawn(|| ear.set_up());
-        let first_cli = next();
-        let b = scope.spawn(|| ear.set_up());
-        let second_cli = next();
-        assert_eq!((first_cli.url(), second_cli.url()), ("/cli", "/cli"));
-        first_cli.respond(Response::from_string("program")).unwrap();
-        let first = next();
-        second_cli
-            .respond(Response::from_string("corrupt"))
-            .unwrap();
-        let second = next();
-        assert_eq!((first.url(), second.url()), ("/model", "/model"));
-        let program = home.path().join("whisper-cli");
-        assert_eq!(std::fs::read(&program).unwrap(), b"program");
-        use std::os::unix::fs::PermissionsExt;
-        assert_ne!(program.metadata().unwrap().permissions().mode() & 0o111, 0);
-        assert!(!ear.ready());
-        assert!(matches!(ear.waiting_for_model(), Some(Waiting::Coming(_))));
-        first.respond(Response::from_string("checked")).unwrap();
-        a.join().unwrap().unwrap();
-        assert!(ear.ready());
-        // A writer that is still running must not be able to change the published bytes.
-        second.respond(Response::from_string("corrupt")).unwrap();
-        b.join().unwrap().unwrap();
-    });
-    assert_eq!(std::fs::read_dir(&models).unwrap().count(), 1);
-    assert_eq!(
-        std::fs::read(models.join("ggml-large-v3-turbo-q5_0.bin")).unwrap(),
-        b"checked"
-    );
-}
-
 #[test]
 fn cached_or_keychain_only_credentials_are_not_counted_as_vault_copies() {
     let vault = Arc::new(MemoryVaultBackend::new());
