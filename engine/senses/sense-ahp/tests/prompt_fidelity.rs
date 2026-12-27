@@ -29,6 +29,7 @@ use ouro_sense_host::runner::{
     ApprovalDecision, CoreTurnRunner, TurnReply, TurnRequest, TurnRunner,
 };
 use ouro_sense_host::steer;
+use ouro_sense_host::transcribe::Transcriber;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{InboundParams, NullSink};
 use sense_ahp::{AhpSense, AhpSenseConfig, SENSE_ID, TRANSPORT};
@@ -36,6 +37,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tungstenite::{Message, WebSocket};
@@ -170,12 +172,23 @@ struct Rig {
 
 impl Rig {
     fn start(runner: Arc<dyn TurnRunner>) -> Rig {
-        let bundle = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), runner, None)
+    }
+
+    fn start_in(
+        bundle: tempfile::TempDir,
+        runner: Arc<dyn TurnRunner>,
+        ear: Option<Arc<dyn Transcriber>>,
+    ) -> Rig {
         let state = bundle.path().join("state");
         std::fs::create_dir_all(state.join("media")).unwrap();
         // The daemon's policy: its own staging root, plus the folders senses stage under.
         let mut policy = MediaPolicy::new(&state.join("media"));
         policy.extra_staging_roots.push(state.join("senses"));
+        if let Some(ear) = ear {
+            policy.transcriber = Some(ear);
+            policy.set_up_retry = Duration::from_millis(10);
+        }
         let mut config = HostConfig::new("testagent", policy.clone());
         config.senses = vec![SenseBinding::new(
             SENSE_ID,
@@ -612,6 +625,165 @@ fn a_picture_with_no_words_is_staged_checked_by_the_host_and_seen_by_the_model()
     );
     assert_eq!(rig.status("t1"), Some(TurnStatus::Completed));
     drop(requests);
+    rig.shutdown();
+}
+
+#[derive(Debug, Default)]
+struct Ear(AtomicBool);
+
+impl Transcriber for Ear {
+    fn ready(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn set_up(&self) -> Result<(), String> {
+        self.ready().then_some(()).ok_or("offline".into())
+    }
+
+    fn transcribe(&self, _: &Path) -> Result<String, String> {
+        self.set_up()?;
+        Ok("call me back".into())
+    }
+}
+
+fn voice_note() -> Value {
+    inline_file("note.m4a", "audio/mp4", b"\0\0\0\x1cftypM4A \0\0\0\0")
+}
+
+fn voice_rig(bundle: tempfile::TempDir, ear: &Arc<Ear>) -> Rig {
+    let runner = Arc::new(core_runner(echo_model(), Arc::new(NoTools)));
+    Rig::start_in(bundle, runner, Some(ear.clone()))
+}
+
+fn send_note(rig: &Rig, app: &mut Ws, seq: u64, id: &str) -> String {
+    let r = app.dispatch(seq, prompt(id, "", &[voice_note()]));
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(app.action("chat/turnComplete")["action"]["turnId"], id);
+    assert!(rig.host.wait_idle(T));
+    let turns = app.turns();
+    turns.last().unwrap()["responseParts"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn follow_ups(rig: &Rig) -> Vec<Value> {
+    rig.store
+        .query_readonly(
+            "SELECT json_extract(payload, '$.params.transport_meta.ahp.item_id') AS item \
+             FROM inbound_journal WHERE json_extract(payload, '$.params.transport_meta.late_transcript') \
+             ORDER BY seq",
+            QueryOptions::default(),
+        )
+        .unwrap()
+        .rows
+}
+
+#[test]
+fn repeated_voice_note_is_heard_in_the_second_message_when_ready() {
+    let ear = Arc::new(Ear::default());
+    let rig = voice_rig(tempfile::tempdir().unwrap(), &ear);
+    let mut app = Ws::client(rig.addr());
+    let first = send_note(&rig, &mut app, 1, "t1");
+    assert!(first.contains("will follow by itself"), "{first}");
+    ear.0.store(true, Ordering::SeqCst);
+    app.action("chat/turnComplete");
+    assert!(rig.host.wait_idle(T));
+    let second = send_note(&rig, &mut app, 2, "t2");
+    assert!(second.contains("call me back"), "{second}");
+    assert!(!second.contains("will follow"), "{second}");
+    assert_eq!(follow_ups(&rig), [json!({"item": "t1"})]);
+    assert_eq!(app.turns().len(), 3);
+    rig.shutdown();
+}
+
+#[test]
+fn repeated_voice_note_waiting_twice_follows_each_message_once_even_on_redelivery() {
+    let ear = Arc::new(Ear::default());
+    let rig = voice_rig(tempfile::tempdir().unwrap(), &ear);
+    let mut app = Ws::client(rig.addr());
+    for (seq, id) in [(1, "t1"), (2, "t2")] {
+        let reply = send_note(&rig, &mut app, seq, id);
+        assert!(reply.contains("will follow by itself"), "{reply}");
+    }
+    let first = rig.journaled("t1").unwrap();
+    assert_eq!(first.attachments, rig.journaled("t2").unwrap().attachments);
+    let client = rig.sense.as_ref().unwrap().client();
+    assert!(client.send_inbound(&first).unwrap().duplicate);
+    let pending = follow_ups(&rig);
+    ear.0.store(true, Ordering::SeqCst);
+    for _ in &pending {
+        app.action("chat/turnComplete");
+    }
+    assert_eq!(pending, [json!({"item": "t1"}), json!({"item": "t2"})]);
+    assert!(client.send_inbound(&first).unwrap().duplicate);
+    assert!(rig.host.wait_idle(T));
+    let turns = app.turns();
+    assert_eq!(turns.len(), 4, "{turns:?}");
+    for turn in &turns[2..] {
+        let reply = turn["responseParts"][0]["content"].as_str().unwrap();
+        assert!(reply.contains("call me back"), "{reply}");
+    }
+    rig.shutdown();
+}
+
+#[test]
+fn repeated_voice_note_after_restart_keeps_the_legacy_follow_up_only_for_its_message() {
+    // A crash left both the original turn and its old file-only follow-up pending.
+    let bundle = tempfile::tempdir().unwrap();
+    let stager = sense_ahp::Stager::new(Some(bundle.path().join("state/media")));
+    let msg = serde_json::from_value(message("", &[voice_note()])).unwrap();
+    let mut source = sense_ahp::PromptSource {
+        chat: PRIMARY_CHAT,
+        client_id: CLIENT,
+        client_seq: Some(1),
+        item_id: "t1",
+        pending: false,
+        steer: false,
+        sent_at: 1,
+    };
+    let staged = stager.stage(&msg);
+    let original = sense_ahp::inbound_for(&source, &msg, &staged);
+    // The older envelope lacks the optional delivery sequence for the same chat and item.
+    source.client_seq = None;
+    let mut late = sense_ahp::inbound_for(&source, &msg, &staged);
+    late.idempotency_key = format!("heard:{}", original.attachments[0].handle);
+    late.transport_meta["late_transcript"] = json!(true);
+    late.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text {
+        text: "[what is in the voice note they sent earlier]".into(),
+    }];
+    let store = ArcStore::open_bundle(bundle.path()).unwrap();
+    for p in [original, late] {
+        let key = format!("{SENSE_ID}:{TRANSPORT}:{}", p.idempotency_key);
+        let event = ouro_arc::InboundEvent {
+            transport: TRANSPORT,
+            idempotency_key: &key,
+            payload: &json!({"sense_id": SENSE_ID, "key": key, "params": p, "bound_approval": null}),
+        };
+        store.record_inbound(&event, 1).unwrap();
+    }
+    drop(store);
+
+    let ear = Arc::new(Ear::default());
+    let rig = voice_rig(bundle, &ear);
+    rig.wait_for("the original turn to replay", || {
+        rig.status("t1") == Some(TurnStatus::Completed)
+    });
+    let mut app = Ws::client(rig.addr());
+    ear.0.store(true, Ordering::SeqCst);
+    app.action("chat/turnComplete");
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(follow_ups(&rig), [json!({"item": "t1"})]);
+    let turns = app.turns();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert!(
+        turns[1]["responseParts"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("call me back")
+    );
+    let second = send_note(&rig, &mut app, 2, "t2");
+    assert!(second.contains("call me back"), "{second}");
     rig.shutdown();
 }
 
