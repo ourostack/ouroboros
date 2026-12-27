@@ -1545,9 +1545,9 @@ fn the_owner_holds_a_groups_reply_from_their_own_chat() {
     assert!(results.contains("steered"), "{results}");
     let next_step = serde_json::to_string(&drafting.seen.lock().unwrap()[1].messages).unwrap();
     assert!(
-        next_step.contains(&format!(
-            "[from your own session imessage:{OWNER_CHAT} at 2026-12-20T14:30:00Z] hold your reply, the owner wants to add something"
-        )),
+        next_step.contains(
+            "[from your own session elsewhere at 2026-12-20T14:30:00Z] hold your reply, the owner wants to add something"
+        ) && !next_step.contains(OWNER_CHAT),
         "{next_step}"
     );
 }
@@ -2524,7 +2524,7 @@ fn guidance_for_an_idle_session_is_there_when_its_next_turn_starts() {
             .unwrap();
         let sent = serde_json::to_string(&model.0.lock().unwrap()[0].messages).unwrap();
         assert_eq!(sent.matches("I already sent the joint text").count(), 1);
-        assert!(sent.contains("[from your own session imessage:chat-owner at "));
+        assert!(sent.contains("[from your own session elsewhere at "));
     }
 }
 

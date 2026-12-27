@@ -640,6 +640,43 @@ fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
     assert!(kept().contains("700"), "a part does not count: {}", kept());
 }
 
+#[test]
+fn a_chat_is_still_measured_when_a_guests_turn_is_not_told_who_left_a_note() {
+    let w = world();
+    let recorder = w.daemon.outbound_recorder("steer_session");
+    for (nth, tokens) in [("1", 300), ("2", 700)] {
+        recorder.note(SAM, "imessage:+15550100", nth, "Lunch is at one.", 1_000);
+        let model = ScriptedModel::new(Box::new(move |_, _| {
+            Ok(vec![
+                ModelEvent::Block(ContentBlock::text("Yes.")),
+                ModelEvent::Usage(ouro_core::Usage {
+                    input_tokens: tokens,
+                    ..Default::default()
+                }),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        }));
+        let mut turn = TurnRequest::new(SAM, "Anything new?");
+        turn.trust = Trust::Friend;
+        w.clock.advance(10);
+        w.daemon.run_turn(&turn, &model).unwrap();
+        // The words alone: a message's id stays on this machine.
+        let requests = model.requests();
+        let sent: Vec<_> = requests.iter().flat_map(|r| &r.messages).collect();
+        let sent = format!("{:?}", sent.iter().map(|m| m.text()).collect::<Vec<_>>());
+        assert!(
+            sent.contains("Lunch is at one.") && !sent.contains("+15550100"),
+            "{sent}"
+        );
+        let usage = std::fs::read_dir(w.root.join("state/session-usage")).unwrap();
+        let kept = usage.map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap());
+        assert!(
+            kept.into_iter()
+                .any(|kept| kept.contains(&tokens.to_string()))
+        );
+    }
+}
+
 /// One turn in the group chat, whose model reads `path` if it is given one and then says `answer`.
 /// Returns all that the model was sent.
 fn in_the_group(

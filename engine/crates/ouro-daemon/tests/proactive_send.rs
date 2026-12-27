@@ -916,7 +916,8 @@ fn a_fresh_turn_sees_who_sent_the_second_line_and_when() {
         assert_eq!(records[0].role, Role::Assistant);
         seen.push(records[0].text());
     }
-    assert_eq!(seen, vec![sent_by("cli:dispatch", line); 3]);
+    // A guest's turn isn't told which session it was.
+    assert_eq!(seen, vec![sent_by("elsewhere", line); 3]);
 }
 
 #[test]
@@ -940,22 +941,25 @@ fn a_live_send_taken_by_the_turn_stays_in_its_history_once() {
     world.model.release();
     assert!(host.wait_idle(WAIT));
     let words = sent_by("cli:w", line);
-    let shown = |request: &ModelRequest| {
+    let shown = |request: &ModelRequest, words: &str| {
         request
             .messages
             .iter()
             .flat_map(|m| &m.content)
-            .filter(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text == &words))
+            .filter(|b| matches!(b, ouro_core::ContentBlock::Text { text, .. } if text == words))
             .count()
     };
     assert_eq!(
-        shown(world.model.requests.lock().unwrap().last().unwrap()),
+        shown(world.model.requests.lock().unwrap().last().unwrap(), &words),
         1
     );
     assert!(world.records("imessage:bridge").is_empty());
     world.inbound("bridge", "Did it go out?");
     assert_eq!(
-        shown(world.model.requests.lock().unwrap().last().unwrap()),
+        shown(
+            world.model.requests.lock().unwrap().last().unwrap(),
+            &sent_by("elsewhere", line)
+        ),
         1
     );
     let sent = world.outbox.sent();
@@ -979,7 +983,7 @@ fn a_reply_to_a_send_message_arrives_in_a_conversation_that_holds_the_sent_messa
     assert!(reply.contains("Which desk?"), "{reply}");
     assert_seen_before(
         &world.model.shown_with("Thanks! Which desk?"),
-        &record,
+        &sent_by("elsewhere", text),
         "Thanks! Which desk?",
     );
     assert_eq!(world.records("imessage:chat-1"), vec![record]);
@@ -1110,7 +1114,7 @@ fn a_send_that_waited_behind_a_held_conversation_lands_before_the_next_turn_ther
     world.inbound("chat-4", "Noon works.");
     assert_seen_before(
         &world.model.shown_with("Noon works."),
-        &record,
+        &sent_by("elsewhere", "The plumber comes at noon."),
         "Noon works.",
     );
     assert_eq!(world.records("imessage:chat-4"), vec![record]);
