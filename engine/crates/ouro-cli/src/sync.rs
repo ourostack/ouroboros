@@ -891,12 +891,21 @@ fn last(root: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// What git said, without the sign-in an address in it can hold.
 pub(crate) fn safe_problem(why: &str) -> String {
-    // Git can echo the full remote URL, including user information, in its error.
-    if why.contains("://") && why.contains('@') {
-        return "git could not sync the bundle; check the remote address and sign-in".into();
+    let mut said = String::new();
+    let mut rest = why;
+    while let Some((before, address)) = rest.split_once("://") {
+        said.push_str(before);
+        said.push_str("://");
+        let host_ends = |c: char| c.is_whitespace() || "/'\"".contains(c);
+        let end = address.find(host_ends).unwrap_or(address.len());
+        let from = address[..end].rfind('@').map_or(0, |at| at + 1);
+        said.push_str(&address[from..end]);
+        rest = &address[end..];
     }
-    ouro_core::redact::SecretRedactor::new().redact(why)
+    said.push_str(rest);
+    ouro_core::redact::SecretRedactor::new().redact(&said)
 }
 
 /// Runs one try and records it. Returns whether it worked.

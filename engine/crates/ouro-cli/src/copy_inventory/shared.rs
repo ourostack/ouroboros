@@ -9,13 +9,15 @@
 
 use super::{Line, Start, directory, file, format_iso8601_utc, previous};
 use ouro_core::turn::{local_host_id, local_machine_id, read_local_machine_name};
+use ouro_daemon::heart::copies;
 use ouro_daemon::heart::git::{address, git_in, run_until};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 const STARTS: &str = "refs/ouro/starts/";
 const GONE: &str = "refs/ouro/gone/";
@@ -24,10 +26,12 @@ const GONE: &str = "refs/ouro/gone/";
 pub(super) const EVERY_MS: u64 = 15 * 60_000;
 /// Three missed records in a row.
 const SILENT_MS: u64 = 3 * EVERY_MS;
-/// For one git command in the background, as for the copies' notes.
+/// For everything one try takes, its turn included. In the background, as for the copies' notes.
 pub(super) const PATIENT: Duration = Duration::from_secs(20);
 /// While someone waits for the answer of `down` or `doctor`.
 pub(super) const BRIEF: Duration = Duration::from_secs(8);
+/// While a daemon ends, which a restart may be waiting for.
+pub(super) const PARTING: Duration = Duration::from_secs(4);
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -81,7 +85,16 @@ impl Observation {
 /// The line of git's answer that says what went wrong, without a sign-in from the address.
 fn reason(said: &str) -> String {
     let said = said.strip_prefix("git: ").unwrap_or(said);
-    let line = said.lines().map(str::trim).find(|l| !l.is_empty());
+    let mut lines = said.lines().map(str::trim).filter(|l| !l.is_empty());
+    // SSH can put warnings and a banner before what went wrong.
+    let fault = |l: &&str| {
+        ["ERROR:", "remote:", "error:", "fatal:", "ssh:"]
+            .iter()
+            .any(|start| l.starts_with(start))
+            || l.contains("Permission denied")
+            || l.contains("verification failed")
+    };
+    let line = lines.clone().find(fault).or_else(|| lines.next());
     crate::sync::safe_problem(line.unwrap_or("git gave no reason"))
         .trim_end_matches('.')
         .to_string()
@@ -91,14 +104,22 @@ struct Board {
     bundle: PathBuf,
     repo: PathBuf,
     remote: String,
-    limit: Duration,
+    until: Instant,
+    /// Ends what is under way.
+    ending: Arc<AtomicBool>,
     /// Held for as long as the board is open, so what one process of this copy writes never
     /// overtakes another's.
     _held: File,
 }
 
 impl Board {
-    fn open(bundle: &Path, remote: String, limit: Duration) -> Result<Self> {
+    fn open(
+        bundle: &Path,
+        remote: String,
+        limit: Duration,
+        ending: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let until = Instant::now() + limit;
         if remote.starts_with('-') || remote.contains([':', '/']) {
             return Err(
                 "`sync.remote` in agent.json must be the name of a git remote, such as `origin`"
@@ -109,18 +130,33 @@ impl Board {
         std::fs::create_dir_all(directory().map_err(io)?).map_err(io)?;
         let repo = file(bundle).map_err(io)?.with_extension("git");
         let held = File::create(repo.with_extension("lock")).map_err(io)?;
-        held.lock().map_err(io)?;
+        loop {
+            match held.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::Error(e)) => return Err(io(e)),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if Instant::now() >= until || ending.load(Ordering::SeqCst) {
+                return Err("another process of this copy is still at it".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let board = Self {
             bundle: bundle.into(),
             repo,
             remote,
-            limit,
+            until,
+            ending,
             _held: held,
         };
         if !board.repo.join("HEAD").exists() {
             board.git(&["init", "-q", "--bare"], None)?;
         }
         Ok(board)
+    }
+
+    fn left(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
     }
 
     fn git(&self, args: &[&str], input: Option<&str>) -> Result<String> {
@@ -134,7 +170,7 @@ impl Board {
         c.arg(format!("--git-dir={}", self.repo.display()));
         c.args(args);
         c.env("LC_ALL", "C");
-        run_until(c, input, self.limit, &AtomicBool::new(false))
+        run_until(c, input, self.left(), &self.ending)
             .map(|s| s.trim().to_string())
             .map_err(|why| reason(&why))
     }
@@ -167,7 +203,7 @@ impl Board {
         let in_bundle = |args: &[&str]| {
             let mut c = git_in(&self.bundle);
             c.args(args);
-            run_until(c, None, self.limit, &AtomicBool::new(false))
+            run_until(c, None, self.left(), &self.ending)
         };
         let taken = format!("--remotes={}", self.remote);
         let email = address(in_bundle, &agent.to_string_lossy(), &taken);
@@ -264,7 +300,7 @@ pub(super) fn shares(start: &Start) -> bool {
 /// Puts what this machine knows of the copy in `bundle` on the remote, unless the remote has it
 /// already. It reads the copy's local record once it is its turn, so a slow process never says
 /// something older than what is there.
-pub(super) fn publish(bundle: &Path, limit: Duration) -> Result<()> {
+pub(super) fn publish(bundle: &Path, limit: Duration, ending: Arc<AtomicBool>) -> Result<()> {
     let known = || previous(bundle).map_err(|e| e.to_string());
     let Some(start) = known()? else {
         return Ok(());
@@ -280,7 +316,7 @@ pub(super) fn publish(bundle: &Path, limit: Duration) -> Result<()> {
             Ok(())
         };
     };
-    let board = Board::open(bundle, remote, limit)?;
+    let board = Board::open(bundle, remote, limit, ending)?;
     let Some(start) = known()? else {
         return Ok(());
     };
@@ -312,11 +348,16 @@ pub(super) fn add(data: &mut Value, bundle: &Path, now: u64) {
     let Some(remote) = crate::sync::remote(bundle) else {
         return;
     };
-    let read = Board::open(bundle, remote, BRIEF).and_then(|board| {
+    let read = Board::open(bundle, remote, BRIEF, Arc::default()).and_then(|board| {
         let fetched = board.fetch();
-        board.starts().map(|read| (read, fetched))
+        // What is here already takes no time to read, however long the remote took.
+        let board = Board {
+            until: Instant::now() + BRIEF,
+            ..board
+        };
+        Ok((board.starts()?, board.records(GONE)?, fetched))
     });
-    let ((seen, unreadable), fetched) = match read {
+    let ((seen, unreadable), gone, fetched) = match read {
         Ok(read) => read,
         Err(why) => {
             data["starts_error"] = json!(format!("can't read the copies' start records: {why}"));
@@ -350,25 +391,44 @@ pub(super) fn add(data: &mut Value, bundle: &Path, now: u64) {
         all.push(item);
     }
     data["copy_starts"] = json!(all);
+    let gone = gone
+        .iter()
+        .filter_map(|(key, _, _)| Some(key.split_once('/')?.0));
+    data["reported_gone"] = json!(gone.collect::<Vec<_>>());
 }
 
 pub(crate) fn confirm_gone(bundle: &Path, observation: &str, now: u64) -> Result<()> {
     let bundle = &bundle.canonicalize().map_err(|e| e.to_string())?;
     let remote = crate::sync::remote(bundle)
         .ok_or("`sync` is off in agent.json, so there are no start records")?;
-    let board = Board::open(bundle, remote, PATIENT)?;
+    let board = Board::open(bundle, remote, PATIENT, Arc::default())?;
     // What it said last decides, so not from memory.
     board.fetch()?;
     let (seen, _) = board.starts()?;
     let by = local_machine_id().map_err(|e| format!("this machine has no id: {e}"))?;
-    let Some(one) = seen.iter().find(|one| one.observation == observation) else {
-        return Err("no copy's last start record is that one; it may have been heard from".into());
+    let start = seen.iter().find(|one| one.observation == observation);
+    let (machine, last_seen_ms) = if let Some(one) = start {
+        if one.row.stopped {
+            return Err("that copy already said it stopped".into());
+        }
+        (one.row.machine.clone(), one.row.last_seen_ms)
+    } else {
+        // A copy on a build from before start records has only its note.
+        let (copies, silent) = copies::doctor_report(bundle, now);
+        copies
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(&silent)
+            .filter(|c| c["here"] != true && c["stopped"] != true)
+            .find(|c| note_id(c).as_deref() == Some(observation))
+            .and_then(|c| Some((c["machine"].as_str()?.into(), c["last_seen_ms"].as_u64()?)))
+            .ok_or(
+                "no copy was last heard from in that record; it may have been heard from since",
+            )?
     };
-    if one.row.stopped {
-        return Err("that copy already said it stopped".into());
-    }
-    if one.row.machine == by || now.saturating_sub(one.row.last_seen_ms) < SILENT_MS {
-        return Err("only a silent copy on another machine can be reported gone".into());
+    if machine == by || now.saturating_sub(last_seen_ms) < SILENT_MS {
+        return Err("only a copy on another machine that hasn't been heard from for 45 minutes can be reported gone".into());
     }
     let word = Gone {
         by,
@@ -378,9 +438,40 @@ pub(crate) fn confirm_gone(bundle: &Path, observation: &str, now: u64) -> Result
     board.put(&format!("{GONE}{observation}/{}", word.by), &word)
 }
 
+/// What `--confirm-gone` takes for a copy known only by its note: whose, and when it went out.
+pub(crate) fn note_id(copy: &Value) -> Option<String> {
+    let machine = copy["machine"].as_str().filter(|m| part(m))?;
+    Some(format!("{machine}-{}", copy["last_seen_ms"].as_u64()?))
+}
+
+/// Whether a quiet copy's note adds nothing to what the start records say of its machine: they
+/// name it, or it was stopped or reported gone since that note.
+pub(crate) fn told_of(data: &Value, copy: &Value) -> bool {
+    let gone = data["reported_gone"].as_array().into_iter().flatten();
+    if note_id(copy).is_some_and(|id| gone.into_iter().any(|g| *g == id)) {
+        return true;
+    }
+    let seen = copy["last_seen_ms"].as_u64().unwrap_or(u64::MAX);
+    let starts = data["copy_starts"].as_array().into_iter().flatten();
+    let mut here = starts
+        .filter(|s| copy["machine"].is_string() && s["machine"] == copy["machine"])
+        .map(|s| match &s["reported_gone"]["at_ms"] {
+            Value::Null if s["stopped"] == true => s["last_seen_ms"].as_u64(),
+            Value::Null => Some(u64::MAX),
+            at => at.as_u64(),
+        });
+    here.any(|closed| closed >= Some(seen))
+}
+
+/// Whether a copy on `row`'s machine shares notes now.
+fn shares_notes(data: &Value, row: &Value) -> bool {
+    let mut notes = data["copies"].as_array().into_iter().flatten();
+    notes.any(|c| c["alive"] == true && c["unreadable"] != true && c["machine"] == row["machine"])
+}
+
 /// The start records doctor names: every copy not known to have stopped, but for one whose notes
 /// already show it alive. A machine has one note however many copies run there.
-pub(crate) fn named(data: &Value) -> Vec<&Value> {
+fn named(data: &Value) -> Vec<&Value> {
     let open: Vec<_> = data["copy_starts"]
         .as_array()
         .into_iter()
@@ -388,10 +479,8 @@ pub(crate) fn named(data: &Value) -> Vec<&Value> {
         .filter(|row| row["stopped"] != true && row["reported_gone"].is_null())
         .collect();
     let covered = |row: &Value| {
-        let notes = data["copies"].as_array().into_iter().flatten();
-        let mut alive = notes.filter(|c| c["alive"] == true && c["unreadable"] != true);
         row["silent"] != true
-            && alive.any(|c| c["machine"] == row["machine"])
+            && shares_notes(data, row)
             && open
                 .iter()
                 .filter(|o| o["machine"] == row["machine"])
@@ -421,8 +510,10 @@ pub(super) fn lines(data: &Value, lines: &mut Vec<Line>) {
         );
         says.push_str(if row["silent"] == true {
             "; not confirmed stopped"
+        } else if shares_notes(data, row) {
+            "; one copy on that machine shares notes, and this may not be the one"
         } else {
-            "; it is running and shares no notes, so it may answer twice or miss what others did"
+            "; it shares no notes, so while it runs it may answer twice or miss what others did"
         });
         says.push_str(". To stop it, run `ouro-v2 doctor` on that machine: it prints the `ouro-v2 down --bundle <path>` to use");
         if row["silent"] == true {
@@ -435,5 +526,70 @@ pub(super) fn lines(data: &Value, lines: &mut Vec<Line>) {
             unread: true,
             ..Line::green("copy start", says)
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_from_before_the_stop_or_the_report_is_not_named_again() {
+        let copy = json!({"machine": "machine_shed", "last_seen_ms": 5_000, "alive": false});
+        let with = |start: Value, gone: Value| {
+            told_of(
+                &json!({"copy_starts": [start], "reported_gone": gone}),
+                &copy,
+            )
+        };
+        let start = |stopped: bool, seen: u64, gone: Value| json!({"machine": "machine_shed", "last_seen_ms": seen, "stopped": stopped, "reported_gone": gone});
+        assert!(
+            with(start(false, 4_000, Value::Null), json!([])),
+            "its start names it"
+        );
+        assert!(with(start(true, 6_000, Value::Null), json!([])));
+        assert!(
+            !with(start(true, 4_000, Value::Null), json!([])),
+            "it wrote a note since"
+        );
+        assert!(with(
+            start(false, 4_000, json!({"at_ms": 9_000})),
+            json!([])
+        ));
+        assert!(!with(json!({"machine": "machine_other"}), json!([])));
+        // Known only by its note.
+        assert!(with(json!({}), json!(["machine_shed-5000"])));
+        assert!(
+            !with(json!({}), json!(["machine_shed-4000"])),
+            "it was heard from later"
+        );
+    }
+
+    #[test]
+    fn a_copy_is_named_unless_its_own_notes_show_it_alive() {
+        let start =
+            json!({"machine": "machine_b", "name": "b.local", "silent": false, "stopped": false});
+        let note = json!([{"machine": "machine_b", "alive": true}]);
+        let said = |starts: Value, notes: &Value| {
+            let mut lines = Vec::new();
+            super::lines(&json!({"copy_starts": starts, "copies": notes}), &mut lines);
+            lines.into_iter().map(|l| l.says).collect::<Vec<_>>()
+        };
+        assert!(said(json!([start]), &note).is_empty());
+        assert!(said(json!([start]), &json!([]))[0].contains("it shares no notes"));
+        // One note can't speak for two copies.
+        let two = said(json!([start, start]), &note);
+        assert_eq!(two.len(), 2);
+        assert!(two[0].contains("may not be the one"));
+    }
+
+    #[test]
+    fn the_reason_is_the_fault_without_the_sign_in() {
+        let said = "git: Warning: Permanently added 'host' to the list of known hosts.\nWelcome\nfatal: unable to access 'https://me:s3cr@t@host.invalid/b.git/': The requested URL returned error: 403";
+        assert_eq!(
+            reason(said),
+            "fatal: unable to access 'https://host.invalid/b.git/': The requested URL returned error: 403"
+        );
+        assert_eq!(reason("git: no answer in 8 s"), "no answer in 8 s");
     }
 }
