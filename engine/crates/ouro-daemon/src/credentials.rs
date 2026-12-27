@@ -293,6 +293,52 @@ fn a_retry_reads_the_supported_vault_afresh_without_writing_back_a_stale_answer(
     ));
 }
 
+/// The refused sign-in is no use meanwhile, so an older copy from the vault is worth a try. It is
+/// never written over this machine's, which the next retry reads.
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_retry_tries_the_vaults_copy_only_while_this_machines_cannot_be_read() {
+    struct Locks(MemoryKeychain, std::sync::atomic::AtomicBool);
+    impl KeychainBackend for Locks {
+        fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("locked".into());
+            }
+            self.0.get(service, account)
+        }
+        fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+            self.0.set(service, account, secret)
+        }
+        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+            self.0.delete(service, account)
+        }
+        fn backend_name(&self) -> &'static str {
+            "locks"
+        }
+    }
+    let keychain = Arc::new(Locks(MemoryKeychain::new(), true.into()));
+    let item = "providers/github-copilot";
+    keychain.set("ouroboros-v2.test", item, "repaired").unwrap();
+    let credentials = CredentialManager::new("test", Arc::new(SecretRedactor::new()))
+        .with_keychain(keychain.clone())
+        .with_provider_vault(Arc::new(|_| Ok(Some("older".to_string().into()))));
+    let retry = || {
+        let as_of = credentials.times_forgotten("github-copilot");
+        let found = credentials
+            .read_for_retry("github-copilot", crate::providers::LOOK_AGAIN)
+            .unwrap();
+        let secret = found.secret.to_string();
+        (
+            secret,
+            credentials.take_repair("github-copilot", as_of, found),
+        )
+    };
+    assert_eq!(retry(), ("older".into(), true));
+    keychain.1.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(retry(), ("repaired".into(), true));
+}
+
 #[cfg(test)]
 #[test]
 #[allow(clippy::unwrap_used)]
