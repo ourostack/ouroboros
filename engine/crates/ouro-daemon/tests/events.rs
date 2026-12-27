@@ -555,6 +555,7 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
         "^tailscale host online",
         "pull_request closed",
         "github-actions",
+        "desk online",
         "^github x|^desk y",
     ] {
         let reply = watch(&w, pattern);
@@ -562,7 +563,7 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
     }
     assert!(seen.lock().unwrap().is_empty());
     w.hear(&["github example/project#1 pull_request closed"]);
-    let reply = watch(&w, "github example/project#(42|43) pull_request closed");
+    let reply = watch(&w, r"(?i)^github.*#(42|43)\b.*closed");
     let warning = reply["warning"].as_str().unwrap();
     for part in ["github", "won't fire", "`shell`", "wake_on: line"] {
         assert!(warning.contains(part), "{warning}");
@@ -574,7 +575,7 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
             .unwrap()
             .contains("won't fire")
     );
-    for pattern in ["^github ping", "appstore Example", "desk news"] {
+    for pattern in ["^github ping", "appstore Example", "^desk news"] {
         let reply = watch(&w, pattern);
         let warning = reply["warning"].as_str().unwrap();
         assert!(
@@ -587,6 +588,38 @@ fn setup_warns_only_about_the_named_relay_source_and_distinguishes_unknown() {
         );
     }
     assert_eq!(seen.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn a_source_the_relay_takes_is_unverified_while_this_machine_cannot_pull() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("events-token");
+    std::fs::write(&token, "test").unwrap();
+    // The pull is refused; the webhook address would still say the source is wired.
+    let (url, seen) = relay_server(vec![(401, json!({"ok": false})), wired("github")]);
+    let w = world(Some(
+        json!({"enabled": true, "relay": url, "tokenFile": token}),
+    ));
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    spawn_relay(Arc::clone(&w.daemon), Arc::clone(&stop));
+    let failed = || {
+        let arc = w.daemon.arc_store().unwrap();
+        let kept = arc.get_record("event_relay", "cursor").unwrap();
+        kept.is_some_and(|r| r.body["failing"].is_object())
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    while !failed() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    *stop.0.lock().unwrap() = true;
+    stop.1.notify_all();
+    assert!(failed() && seen.lock().unwrap().len() == 1);
+    let reply = watch(&w, "^github ping");
+    let warning = reply["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("last pull from the relay failed"),
+        "{warning}"
+    );
 }
 
 #[test]
