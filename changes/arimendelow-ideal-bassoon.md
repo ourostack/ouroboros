@@ -1,0 +1,1 @@
+On a cold start, `ouro-v2` waits for Desk and the plugins you named before taking the first message. Their skills no longer appear halfway through a conversation and invalidate the prompt cache. If setup is still running at the deadline, startup reports the problem instead of serving a partial list. A failed download still lets you work offline with the skills on disk.

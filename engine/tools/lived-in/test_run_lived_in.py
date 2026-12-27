@@ -523,6 +523,17 @@ class ModelRequestTests(unittest.TestCase):
         self.assertEqual(r.system_text(), 'be "brief"\nand kind')
         self.assertEqual(self.request([{"role": "user", "content": "hi"}]).system_text(), "")
 
+    def test_a_skill_named_by_the_user_or_loaded_later_cannot_cover_a_cold_start(self) -> None:
+        partial = "Skills\n- skill-management: Manage skills.\n- train-times: Find trains."
+        desk = "\n- add-workspace-mcp: Add a server."
+        first = self.request([{"role": "system", "content": partial},
+                              {"role": "user", "content": desk}])
+        later = self.request([{"role": "system", "content": partial + desk}])
+        result = li.ScenarioResult("J", li.TITLES["J"])
+        li._check_first_request_skills(result, [first, later])
+        self.assertFalse(result.passed)
+        self.assertIn("add-workspace-mcp", result.checks[0].detail)
+
     def test_matchers_look_at_the_final_message_only(self) -> None:
         r = self.request([{"role": "user", "content": "plan?"},
                           {"role": "tool", "content": '{"stdout": "ok-token"}'}])
