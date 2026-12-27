@@ -3655,7 +3655,7 @@ async function executePresence(command: PresenceCliCommand, deps: OuroCliDeps): 
   const homeDir = providerCliHomeDir(deps)
   if (command.kind === "presence.location") {
     writeLocalPresenceSettings({ ...readLocalPresenceSettings(homeDir, {}), location: command.location }, homeDir)
-    const message = `this machine's location is now ${command.location}`
+    const message = `this machine's location is now ${command.location}. Only agents on v1 whose presence roster includes this machine read it; agents on ouro-v2 don't.`
     deps.writeStdout(message)
     return message
   }

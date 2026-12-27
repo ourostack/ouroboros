@@ -33,6 +33,7 @@ mod memory;
 mod memory_cli;
 mod minder;
 mod models_cli;
+mod no_roster;
 mod ouro_update;
 mod peer_board_cli;
 mod previous;
@@ -6458,6 +6459,9 @@ pub fn run_with(args: &[String], stdin: &mut dyn Read, stdout: Stdout) -> Output
     let parsed = match parse(args) {
         Ok(p) => p,
         Err(mut u) => {
+            if let Some(answer) = no_roster::answer(args) {
+                return answer;
+            }
             if let Some(who) = agent_for_follow_ups(&only_names_agent(args)) {
                 u.fix = name_agent_in_commands(&u.fix, &who);
             }

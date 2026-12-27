@@ -147,6 +147,14 @@ fn runs_on_v2(bundle: &Path, agent: Option<&Value>) -> bool {
         || agent.is_some_and(|a| a["providerFallback"].is_object())
 }
 
+/// Whether ouro-v2 runs the agent at `bundle`, or is meant to: by the signs [`runs_on_v2`] reads,
+/// or a live daemon of its serving the bundle (v1's `runsOnOuroV2`, src/heart/daemon/v2-bundle.ts).
+pub(crate) fn runs_on_ouro_v2(bundle: &Path) -> bool {
+    runs_on_v2(bundle, object(&bundle.join("agent.json")).as_ref())
+        || ouro_daemon::read_descriptor(bundle)
+            .is_some_and(|daemon| ouro_core::turn::is_os_pid_alive(daemon.pid))
+}
+
 /// The ouro-v2 agents in `folder` by name, each with its bundle and whether it is turned on. One
 /// whose agent.json doesn't parse counts as on, so a command about it says what is wrong with it.
 pub(crate) fn v2_agents(folder: &Path) -> BTreeMap<String, (PathBuf, bool)> {
