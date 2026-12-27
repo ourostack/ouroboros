@@ -537,7 +537,8 @@ fn read_member(m: &Member, home: Option<&Path>, mode: Mode) -> Vec<Line> {
         return match ouro_daemon::Daemon::open(&root) {
             Ok(daemon) => {
                 let daemon = daemon.with_desk(crate::user_home_dir());
-                let data = doctor_report::report(&daemon, &m.agent, mode.probe);
+                // The scheduler looks up the bundle's own LaunchAgent, not its fleet alias.
+                let data = doctor_report::report(&daemon, &daemon.bundle().agent.name, mode.probe);
                 lines_of_outcome(m, &json!({"data": data}))
             }
             Err(e) => vec![red(

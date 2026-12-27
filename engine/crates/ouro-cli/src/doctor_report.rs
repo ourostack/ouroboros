@@ -63,7 +63,7 @@ pub(super) fn report_with(
         data["database"] = json!({"pid": pid, "locked": true});
     }
     imessage_health::extend_doctor(daemon, status.as_ref(), &mut data);
-    crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
+    let update_job = crate::launchd_check::extend_doctor(agent, daemon.bundle().root(), &mut data);
     if let Some(failed) = crate::restart_cli::last_failure(daemon.bundle().root()) {
         if failed.severity == ouro_mind::Severity::Error {
             data["ok"] = json!(false);
@@ -85,6 +85,7 @@ pub(super) fn report_with(
     };
     let update = crate::auto_update::line(
         auto_update,
+        update_job,
         installed.as_deref(),
         &crate::auto_update::read_state(),
         crate::updater::default_install_dir()
