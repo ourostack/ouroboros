@@ -150,6 +150,7 @@ it("renders phone-clear approval prompts without internal names or JSON", () => 
   }
   expect(formatTelegramApprovalPrompt("move", { from: "<to>", to: "b" }, "Move <from> to <to>?")).toBe("Move <to> to b?")
   expect(formatTelegramApprovalPrompt("other_tool", { value: 1 })).toContain("Allow other_tool?\n\nvalue: 1")
+  expect(formatTelegramApprovalPrompt("other_tool", {})).toBe("Allow other_tool?")
 })
 
 const baseRecord = {
