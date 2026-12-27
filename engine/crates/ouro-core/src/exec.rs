@@ -204,8 +204,7 @@ impl Steering {
     }
 
     fn knows(&self, id: &str) -> bool {
-        self.defers(id)
-            || self.read.iter().any(|seen| seen == id)
+        self.read.iter().any(|seen| seen == id)
             || self
                 .queued
                 .iter()
@@ -451,22 +450,28 @@ impl CancelToken {
 
     /// [`Self::steer`], with the pictures the words describe.
     pub fn steer_with(&self, text: impl Into<String>, pictures: Vec<ContentBlock>) {
-        self.queue(text.into(), pictures, true, None, None);
+        let _ = self.queue(text.into(), pictures, true, None, None);
     }
 
     /// [`Self::steer_with`], for a message the person the turn answers sent at `sent_ms`.
     pub fn steer_said(&self, text: impl Into<String>, pictures: Vec<ContentBlock>, sent_ms: u64) {
-        self.queue(text.into(), pictures, true, None, Some(sent_ms));
+        let _ = self.queue(text.into(), pictures, true, None, Some(sent_ms));
     }
 
-    /// False when the pending-file reader or another push already took this ID.
+    /// True only when this push added guidance to the mailbox.
     pub fn steer_note(&self, text: &str, id: Option<&str>) -> bool {
+        self.try_steer_note(text, id) == Some(true)
+    }
+
+    /// `None` when the note is deferred. `Some(false)` means it was blank
+    /// or the pending-file reader or another push already took this ID.
+    pub fn try_steer_note(&self, text: &str, id: Option<&str>) -> Option<bool> {
         self.queue(text.into(), Vec::new(), true, id.map(str::to_owned), None)
     }
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
     pub fn note(&self, text: impl Into<String>) {
-        self.queue(text.into(), Vec::new(), false, None, None);
+        let _ = self.queue(text.into(), Vec::new(), false, None, None);
     }
 
     fn queue(
@@ -476,13 +481,16 @@ impl CancelToken {
         urgent: bool,
         note_id: Option<String>,
         sent_ms: Option<u64>,
-    ) -> bool {
+    ) -> Option<bool> {
         if text.trim().is_empty() {
-            return false;
+            return Some(false);
         }
         let mut steering = self.steering();
+        if note_id.as_deref().is_some_and(|id| steering.defers(id)) {
+            return None;
+        }
         if note_id.as_deref().is_some_and(|id| steering.knows(id)) {
-            return false;
+            return Some(false);
         }
         steering.queued.push(Guidance {
             text,
@@ -491,7 +499,7 @@ impl CancelToken {
             sent_ms,
             urgent,
         });
-        true
+        Some(true)
     }
 
     /// Puts `new` where the first piece of guidance not yet delivered that starts with `old` has
@@ -552,7 +560,7 @@ impl CancelToken {
     /// access happens while the mailbox is locked.
     pub fn claim_pending_note(&self, id: &str) -> bool {
         let mut steering = self.steering();
-        if steering.knows(id) {
+        if steering.defers(id) || steering.knows(id) {
             return false;
         }
         steering.read.push(id.into());
@@ -642,9 +650,10 @@ impl CancelToken {
 
     /// Closes a mailbox without treating its remaining guidance as read.
     pub fn take_unread(&self) -> (usize, SteerNotes) {
-        let Steering {
-            queued: left, read, ..
-        } = std::mem::take(&mut *self.steering());
+        let mut steering = self.steering();
+        let left = std::mem::take(&mut steering.queued);
+        let read = std::mem::take(&mut steering.read);
+        drop(steering);
         (
             left.len(),
             SteerNotes {

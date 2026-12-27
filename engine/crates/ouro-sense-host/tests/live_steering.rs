@@ -357,6 +357,7 @@ fn a_delayed_push_for_an_already_read_note_keeps_unseen_follow_ups_aligned() {
     let rig = rig_with(
         Scripted::new(move |req, _| {
             if req.text == "first" {
+                let _defer = req.cancel.defer_notes("send:");
                 req.cancel.read_note("note:helper:1");
                 g.pass();
                 assert_eq!(req.cancel.steering_len(), 1);
@@ -374,7 +375,11 @@ fn a_delayed_push_for_an_already_read_note_keeps_unseen_follow_ups_aligned() {
     rig.host
         .steer_active_note("chat-dm", "c1", "read from disk", Some("note:helper:1"))
         .unwrap();
+    let deferred = rig
+        .host
+        .steer_active_note("chat-dm", "c1", "new delivery", Some("send:new"));
     gate.release();
+    assert_eq!(deferred, Err(SteerError::NotSteerable("chat-dm:c1".into())));
     assert!(rig.host.wait_idle(T));
     assert_eq!(rec.texts(), ["echo: first", "echo: still owed"]);
     assert_eq!(counts(&host_events(&rig, "turn_steered")), [json!(1)]);

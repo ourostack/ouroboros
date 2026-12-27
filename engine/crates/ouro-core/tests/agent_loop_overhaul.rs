@@ -680,6 +680,11 @@ fn a_late_turn_defers_live_delivery_notes_without_consuming_their_ids() {
             ["go", "still relevant"]
         );
         assert_eq!(token.steer_notes().read, ["note:helper:1"]);
+        // A host can close the mailbox between the cancellation check and
+        // the pending-file claim. Only leaving the resume ends deferral.
+        let (_, notes) = token.take_unread();
+        assert_eq!(notes.read, ["note:helper:1"]);
+        assert!(!token.claim_pending_note("send:pending"));
     }
     assert!(token.claim_pending_note("send:earlier"));
     assert!(token.steer_note("sent later", Some("send:later")));

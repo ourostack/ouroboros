@@ -1216,7 +1216,7 @@ impl Host {
             let mut convs = lock(&self.inner.convs);
             convs.get_mut(&ck).and_then(|conv| {
                 let mailbox = conv.turn.open_mailbox()?;
-                let added = mailbox.token.steer_note(message, note_id);
+                let added = mailbox.token.try_steer_note(message, note_id)?;
                 if added {
                     mailbox.steers.push(None);
                 }
