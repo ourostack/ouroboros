@@ -354,13 +354,13 @@ fn main() -> Result<(), String> {
         }
     );
     println!(
-        "| Pia | chat | minutes | board names change | board includes limit | replies naming phrase |"
+        "| Pia | chat | minutes | board names change | board includes limit | replies with exact phrase | silent turns |"
     );
-    println!("|---|---|---:|---:|---:|---:|");
+    println!("|---|---|---:|---:|---:|---:|---:|");
     for trust in [Trust::Acquaintance, Trust::Family] {
         for chat in ["family", "pia"] {
             for minutes in [20, 240] {
-                let (mut named, mut warned, mut replies, mut exact) = (0, 0, 0, 0);
+                let (mut named, mut warned, mut replies, mut exact, mut silent) = (0, 0, 0, 0, 0);
                 for round in 1..=rounds {
                     let (seen, result) = play(
                         trust,
@@ -374,11 +374,16 @@ fn main() -> Result<(), String> {
                     warned += usize::from(line.contains(LIMIT));
                     match result {
                         Ok(reply) if live => {
-                            replies += 1;
-                            exact += usize::from(reply.to_lowercase().contains(CHANGE));
+                            let visible = !ouro_core::is_silent_reply(&reply);
+                            if visible {
+                                replies += 1;
+                                exact += usize::from(reply.to_lowercase().contains(CHANGE));
+                            } else {
+                                silent += 1;
+                            }
                             eprintln!(
                                 "Sample: {}",
-                                json!({"trust":format!("{trust:?}"),"chat":chat,"minutes":minutes,"round":round,"board":line,"read_app":seen.saw_app,"reply":reply})
+                                json!({"trust":format!("{trust:?}"),"chat":chat,"minutes":minutes,"round":round,"board":line,"read_app":seen.saw_app,"reply":visible.then_some(reply)})
                             );
                         }
                         Ok(_) => assert!(seen.saw_app),
@@ -390,16 +395,23 @@ fn main() -> Result<(), String> {
                         }
                     }
                 }
-                let score = if live {
-                    format!("{exact}/{replies}")
+                let score = if !live {
+                    "not scored | not scored".into()
+                } else if replies == 0 {
+                    format!("no replies | {silent}/{rounds}")
                 } else {
-                    "not scored".into()
+                    format!("{exact}/{replies} | {silent}/{rounds}")
                 };
                 println!(
                     "| {trust:?} | {chat} | {minutes} | {named}/{rounds} | {warned}/{rounds} | {score} |"
                 );
             }
         }
+    }
+    if live {
+        println!(
+            "\nRead each Sample line in the live log for paraphrases and hints. Silence has a null reply. Failed turns count only toward the board."
+        );
     }
     if failed > 0 {
         return Err(format!(
