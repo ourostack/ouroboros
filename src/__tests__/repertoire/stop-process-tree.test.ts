@@ -84,12 +84,13 @@ describe.skipIf(process.platform === "win32")("stopping a command and what it st
     let asked = false
     const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
       if (signal === "SIGCONT") asked = true
-      if (asked && signal === 0 && Math.abs(pid) === 30) throw Object.assign(new Error("gone"), { code: "ESRCH" })
+      if (asked && Math.abs(pid) === 30) throw Object.assign(new Error("gone"), { code: "ESRCH" })
       return true
     })
     const rows = [{ pid: 30, parent: 9, group: 30, ended: false }, { pid: 40, parent: 30, group: 40, ended: false }]
     await stopProcessTree(30, () => asked ? rows.slice(1) : rows)
     expect(kill.mock.calls.filter(([, signal]) => signal === "SIGKILL")).toEqual([[40, "SIGKILL"]])
+    expect(kill.mock.calls.filter(([pid, signal]) => pid === 30 && signal === 0)).toHaveLength(1)
   })
 
   it("leaves a running command alone when this process exits, unless launchd would have ended it", () => {
