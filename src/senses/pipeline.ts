@@ -51,7 +51,7 @@ import { detectBundleState } from "../heart/bundle-state"
 import { preTurnPull, postTurnPush } from "../heart/sync"
 import type { SyncConfig } from "../heart/config"
 import { readAgentHomeElsewhere } from "../heart/daemon/agent-discovery"
-import { describeSyncFailure, isBundlePushFailure, pushReason, readBundleSyncFailure, refusedSyncKey, syncNoticeDir } from "../heart/sync-health"
+import { describeSyncFailure, isBundlePushFailure, pushReason, pushStreak, readBundleSyncFailure, refusedSyncKey, syncNoticeDir } from "../heart/sync-health"
 import { getSyncConfig } from "../heart/config"
 import { describeCurrentSessionTiming, stampIngressTime, type SessionEvent } from "../heart/session-events"
 import { describeSessionActivityTiming, selectFreshestFriendFacingActivity } from "../heart/session-activity"
@@ -562,7 +562,7 @@ export interface InboundTurnInput {
    * A turn handled them when it finished and its postTurn ran, was suspended for approval, or reached a tool call,
    * even one that was then refused (a retry could repeat what it did). Any other turn puts them back for the next one.
    */
-  claimPending?: (pendingDir: string) => PendingClaim
+  claimPending?: typeof import("../mind/pending").claimPending
   drainDeferredReturns?: (friendId: string) => PendingMessage[]
   /**
    * Routine notices held for the friend's return summary. They reach the turn once, as context for one summary, and
@@ -1181,8 +1181,9 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     // The daemon queues push incidents privately. Don't replay the same refusal on every fetch and every turn.
     if (fs.existsSync(path.join(agentRoot, "state", "pending-sync.json"))) {
       const failure = readBundleSyncFailure(agentRoot)
-      if (failure && isBundlePushFailure(failure)) {
-        pendingPush = pushReason(failure)
+      const push = pushStreak(failure)
+      if (failure && push && isBundlePushFailure(failure)) {
+        pendingPush = pushReason(push)
         if (syncFailure && refusedSyncKey(syncFailure) && refusedSyncKey(failure.error)) syncFailure = undefined
       } else if (!syncFailure) {
         syncFailure = failure ? `bundle ${describeSyncFailure(failure)}` : "bundle sync failed earlier; state/pending-sync.json is unreadable"
@@ -1213,8 +1214,8 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     channel: input.channel,
     friendStore: input.friendStore,
   })
-  // Propagate sync failure from pre-turn pull
-  if (input.channel === "cli" && !ctx.daemonRunning && !syncFailure) syncFailure = pendingPush
+  // A stale daemon socket isn't evidence that the private runtime is running. The local CLI keeps its status hint.
+  if (input.channel === "cli" && !syncFailure) syncFailure = pendingPush
   ctx.syncFailure = syncFailure
   const { activeBridges, sessionActivity, pendingObligations, codingSessions, otherCodingSessions, backgroundOperations } = ctx
   const bridgeContext = formatBridgeContext(activeBridges) || undefined
@@ -1255,7 +1256,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   // Scoped prompts omit pending messages. Never claim or charge a retry for an advisory they cannot see.
   if (input.channel === "inner" && !input.runAgentOptions?.toolContext?.relationshipAuthorization) {
     const notices = syncNoticeDir(input.pendingDir)
-    if (fs.existsSync(notices)) syncClaim = input.claimPending?.(notices)
+    if (fs.existsSync(notices)) syncClaim = input.claimPending?.(notices, "advisory")
   }
   const sessionPending = pendingClaim ? pendingClaim.messages : input.drainPending(input.pendingDir)
   // A deferred return was saved for the friend's next message, whenever that comes, so a

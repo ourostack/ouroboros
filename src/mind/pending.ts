@@ -264,7 +264,7 @@ function pendingStem(name: string): string {
  * process holds was left by a process that died mid-turn: it is read again and counted as a failed try. After
  * MAX_PENDING_FAILED_TRIES failed tries the message is set aside as `.json.failed`, so it cannot fail every later turn.
  */
-export function claimPending(pendingDir: string): PendingClaim {
+export function claimPending(pendingDir: string, kind: "work" | "advisory" = "work"): PendingClaim {
   installExitHandlers()
   let held: HeldMessage[] = []
   const releaseHeld = (failed: boolean): void => {
@@ -341,7 +341,8 @@ export function claimPending(pendingDir: string): PendingClaim {
         continue
       }
       const { failedTries: earlierFailedTries, ...message } = stored
-      const failedTries = (earlierFailedTries ?? 0) + (leftByCrash ? 1 : 0)
+      // Passive advisories never execute a job; a process crash before prompt delivery cannot exhaust one.
+      const failedTries = kind === "advisory" ? 0 : (earlierFailedTries ?? 0) + (leftByCrash ? 1 : 0)
       if (failedTries >= MAX_PENDING_FAILED_TRIES) {
         if (setAside()) emitNervesEvent({ level: "error", event: "mind.pending_message_failed", component: "mind", message: "set aside a pending message that no turn finished; it is kept as .json.failed", meta: { pendingDir, file: name, failedTries } })
         continue

@@ -87,6 +87,14 @@ describe("parseBundleSyncFailure", () => {
     expect(parseBundleSyncFailure({ sync: { enabled: true } })).toBeNull()
   })
 
+  it("does not accept arbitrary stored text as a push diagnosis", () => {
+    const failure = parseBundleSyncFailure({
+      error: "git push failed: unknown",
+      push: { firstFailedAt: "2026-12-25T08:12:00Z", consecutiveFailures: 2, cause: "untrusted remote text" },
+    })
+    expect(failure?.push).toBeUndefined()
+  })
+
   it("accepts the status shape with lastFailedAt", () => {
     expect(parseBundleSyncFailure({
       error: "e",

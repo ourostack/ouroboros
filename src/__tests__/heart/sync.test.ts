@@ -259,9 +259,17 @@ describe("postTurnPush", () => {
     fs.writeFileSync(fakeGit, `#!/bin/sh
 case "$*" in
   *" remote") echo origin ;;
-  *" rev-parse "*) test ! -f untracked ;;
-  *" ls-remote "*) if test ! -f empty; then echo 'Permission denied (publickey).' >&2; exit 1; fi ;;
-  *" push "*) if test ! -f accepted; then echo 'Permission denied (publickey).' >&2; exit 1; fi ;;
+  *" status "*) if test -f local-error; then echo 'busy' >&2; exit 1; fi ;;
+  *" rev-parse "*) if test -f untracked; then exit 1; fi ;;
+  *" ls-remote "*) if test -f empty; then exit 0; fi ;;
+  *" push "*) if test -f accepted; then exit 0; fi ;;
+  *) exit 0 ;;
+esac
+case "$*" in
+  *" ls-remote "*|*" push "*)
+    if test -f network; then echo 'Connection refused' >&2; exit 1; fi
+    if test -f unusual; then echo 'remote: do not quote this' >&2; exit 128; fi
+    echo 'Permission denied (publickey).' >&2; exit 1 ;;
 esac
 `, { mode: 0o755 })
     vi.doMock("../../heart/git-binary", () => ({ resolveGitBinary: () => fakeGit, gitRuntimeEnv: () => ({}) }))
@@ -299,7 +307,50 @@ esac
     expect((await restartAndPush()).error).toContain("git ls-remote failed")
     expect(pending(bundle)).toMatchObject({ classification: "auth-failed", consecutiveFailures: 2 })
     expect(read()).toEqual([expect.stringContaining("SSH key")])
+    write(bundle, "empty", "")
+    expect(await restartAndPush()).toMatchObject({ firstPushHeld: true })
+    expect(read()).toEqual([expect.stringMatching(/remote check.*recovered.*approval/i)])
     expect(notices.map((notice) => notice.noticeId)).toEqual(["sync-first-push-held:agent"])
+  })
+
+  it("does not turn waiting for approval into a prolonged preflight outage", async () => {
+    const { bundle, restartAndPush, check, read } = fakePush()
+    write(bundle, "untracked", "")
+    write(bundle, "network", "")
+    await restartAndPush()
+    await restartAndPush()
+    write(bundle, "empty", "")
+    expect(await restartAndPush()).toMatchObject({ firstPushHeld: true })
+    vi.setSystemTime(Date.now() + 60 * 60_000)
+    check()
+    expect(read()).toEqual([])
+  })
+
+  it("keeps a pending push diagnosis when a local error intervenes during the grace period", async () => {
+    const { bundle, restartAndPush, read } = fakePush()
+    write(bundle, "network", "")
+    await restartAndPush()
+    await restartAndPush()
+    write(bundle, "local-error", "")
+    const sync = await import("../../heart/sync")
+    expect(sync.postTurnPush(bundle, CONFIG).error).toContain("busy")
+    vi.setSystemTime(Date.now() + 60 * 60_000)
+    write(bundle, "accepted", "")
+    await restartAndPush()
+    expect(read()).toEqual([expect.stringContaining("couldn't reach the remote"), expect.stringContaining("recovered")])
+  })
+
+  it("retains a safe diagnostic even after an unusual push failure clears before delivery", async () => {
+    const { bundle, restartAndPush, read } = fakePush()
+    write(bundle, "unusual", "")
+    await restartAndPush()
+    vi.setSystemTime(Date.now() + 60 * 60_000)
+    await restartAndPush()
+    write(bundle, "accepted", "")
+    await restartAndPush()
+    const messages = read()
+    expect(messages).toEqual([expect.stringContaining("exit code 128"), expect.stringContaining("recovered")])
+    expect(messages[0]).not.toContain("do not quote")
   })
 
   it("preserves the first refused push across a restart and both edges between health checks", async () => {
