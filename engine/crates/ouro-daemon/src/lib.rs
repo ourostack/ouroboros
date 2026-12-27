@@ -1855,15 +1855,24 @@ fn until_first_output(mut stream: ModelStream) -> std::result::Result<ModelStrea
 /// tells the model only the harness writes `<turn_context>` blocks, so every look-alike tag the
 /// sender adds is made inert ([`neutralize_turn_context_tags`]) before the model sees it or the
 /// session is saved.
-#[derive(Clone, Copy)]
 struct TurnGuard {
-    /// Index of the turn's first message in the loop's history.
+    /// Where new messages start in the loop's history.
     start: usize,
+    /// Openings of this turn's earlier attempts, identified before the request drops their ids.
+    attempts: Vec<usize>,
     /// Whether that message opens with the turn's own evidence, the one block left as it is.
     evidence_first: bool,
 }
 
 impl TurnGuard {
+    fn attempts(history: &[Message], key: &str) -> Vec<usize> {
+        history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (resume::turn_key(m) == Some(key)).then_some(i))
+            .collect()
+    }
+
     /// `history` with look-alike tags defused in the text the user side added from `start` on,
     /// except the turn's evidence. Borrowed when there was nothing to defuse.
     fn apply<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
@@ -2052,11 +2061,17 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         // trimmed left out; sent in place of the request's own messages when that changed them.
         let guarded = self.guard.apply(&request.messages);
         let (trust, room, sends) = &self.viewer;
-        let heard =
-            match recent_exchange::heard_by(*trust, *room, &guarded, self.guard.start, sends) {
-                Cow::Owned(heard) => Some(heard),
-                Cow::Borrowed(_) => None,
-            };
+        let heard = match recent_exchange::heard_on_turn(
+            *trust,
+            *room,
+            &guarded,
+            self.guard.start,
+            sends,
+            &self.guard.attempts,
+        ) {
+            Cow::Owned(heard) => Some(heard),
+            Cow::Borrowed(_) => None,
+        };
         state.partial = heard.is_some();
         let differs = heard.is_some() || matches!(guarded, Cow::Owned(_));
         // A refused item is looked up in the stored history, which holds it whole.
@@ -5515,7 +5530,7 @@ impl Daemon {
         }
         if let Some(arc) = arc_ref {
             let session = self.canonical_session(&req.session);
-            let view = self.view(req, arc, &session);
+            let view = self.view(req, arc, &session).for_board(req);
             let now_ms = self.clock.now_ms();
             let limits = proprioception::limits::told(&view, &evidence, now_ms, &self.redactor);
             push_line(&mut evidence, &limits.unwrap_or_default());
@@ -6373,10 +6388,11 @@ impl Daemon {
             cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
         ));
+        let history_trust = view.history_trust(req.trust);
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
-            req.trust,
+            history_trust,
             req.reply_to.as_ref(),
         ));
         // A clean turn runs on nothing stored and is saved after it.
@@ -6526,6 +6542,8 @@ impl Daemon {
                 .attr("messages_dropped", trim.messages_dropped),
             );
         }
+        // Trimming only drops messages from before the turn's own.
+        let mine = own - trim.messages_dropped;
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
         let looped = TrimmingExecutor::new(
@@ -6536,10 +6554,15 @@ impl Daemon {
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
+                attempts: if history_trust < req.trust && mine < turn_start {
+                    TurnGuard::attempts(&history, key)
+                } else {
+                    Vec::new()
+                },
                 evidence_first: true,
             },
             (
-                req.trust,
+                history_trust,
                 answers.as_ref(),
                 outbound_record::TakenSends::of(&history),
             ),
@@ -6552,8 +6575,6 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        // Trimming only drops messages from before the turn's own.
-        let mine = own - trim.messages_dropped;
         let note_ran = |history: &[Message]| {
             let tools = receipts::ran(history.get(mine..).unwrap_or_default());
             self.steering.note_ran(&req.session, tools);
@@ -7034,8 +7055,6 @@ impl Daemon {
             trust: req.trust.min(asker.unwrap_or(req.trust)),
             ..req.clone()
         };
-        // The turn goes on under the board it started with; what came since is its news.
-        let mut evidence = self.turn_evidence(req);
         let origin = checkpoint
             .as_ref()
             .and_then(|cp| cp.assistant_message_id.as_deref())
@@ -7049,6 +7068,26 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        // The turn goes on under the board it started with. The approval itself may
+        // carry no roster, so check the saved opening before replaying earlier turns.
+        let view = proprioception::now_board::View {
+            whole: self.steering.whole(&req.session),
+            ..self.view(req, &shared.arc, &req.session)
+        };
+        let group = req.group.is_some()
+            || history
+                .get(opened)
+                .is_some_and(recent_exchange::opened_in_group);
+        let history_trust = if group {
+            view.history_trust(req.trust)
+        } else {
+            req.trust
+        };
+        let mut evidence = if history_trust < req.trust {
+            self.volatile_context(req)
+        } else {
+            self.turn_evidence(req)
+        };
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7092,10 +7131,17 @@ impl Daemon {
             self.clock.as_ref(),
             TurnGuard {
                 start: turn_start,
+                attempts: if history_trust < req.trust
+                    && let Some(key) = &original_key
+                {
+                    TurnGuard::attempts(&history, key)
+                } else {
+                    Vec::new()
+                },
                 evidence_first: false,
             },
             (
-                req.trust,
+                history_trust,
                 answers.as_ref(),
                 outbound_record::TakenSends::of(&history),
             ),
@@ -7133,10 +7179,6 @@ impl Daemon {
             &cancel,
             &rng,
         );
-        let view = proprioception::now_board::View {
-            whole: self.steering.whole(&req.session),
-            ..self.view(req, &shared.arc, &req.session)
-        };
         // History persistence during approval resume is fatal and serialized with SQLite
         // checkpoint ownership AND expected-generation CAS: never retire a checkpoint if
         // persisting fails, and never let a stalled writer overwrite history after another
