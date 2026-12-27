@@ -159,6 +159,40 @@ fn a_strangers_message_starts_no_turn_however_it_arrives() {
 }
 
 #[test]
+fn ambiguous_sender_names_both_friend_records_without_starting_a_turn() {
+    let candidates = vec![
+        friend("Kit", Trust::Friend, "imessage", "+15550142"),
+        friend("Pat", Trust::Family, "imessage", "+15550142"),
+    ];
+    let rig = rig_with_friends(
+        echo_runner(),
+        |cfg| {
+            cfg.senses[0].transports.push(TransportBinding {
+                transport: "imessage".into(),
+                trust_ceiling: Trust::Family,
+            });
+        },
+        candidates,
+    );
+    let (client, rec) = connected(&rig, text_caps());
+    let mut message = inbound("imessage", "group-1", "+15550142", "ambiguous", "hi");
+    message.transport_meta = json!({
+        "is_group": true,
+        "participants": ["+15550142", "+15550143"]
+    });
+
+    client.send_inbound(&message).unwrap();
+    let key = "chat:imessage:ambiguous";
+    wait_for("ambiguous message held", || {
+        turn_status(&rig, key) == Some(TurnStatus::Completed)
+    });
+    let note = held(&rig, key).unwrap();
+    assert!(note["reason"].as_str().unwrap().contains("Kit, Pat"));
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+#[test]
 fn a_call_from_a_stranger_is_hung_up() {
     let rig = rig_with(echo_runner(), |_| {});
     let caps = Capabilities {
