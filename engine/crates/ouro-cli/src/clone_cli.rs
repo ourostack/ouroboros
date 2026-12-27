@@ -52,22 +52,28 @@ fn is_local(remote: &str) -> bool {
     !remote.contains("://") && (drive || !first.contains(':'))
 }
 
-/// `remote` without the password or token in it, to print and to compare.
-fn without_secret(remote: &str) -> String {
-    let Some((scheme, rest)) = remote.split_once("://") else {
-        return remote.into();
-    };
-    let host = rest.find('/').unwrap_or(rest.len());
-    let Some(at) = rest[..host].rfind('@') else {
-        return remote.into();
-    };
-    let user = rest[..at].split(':').next().unwrap_or_default();
-    // A token can stand where the user does on the web; over ssh the user is part of the address.
-    if scheme.starts_with("http") || user.is_empty() {
-        format!("{scheme}://{}", &rest[at + 1..])
-    } else {
-        format!("{scheme}://{user}{}", &rest[at..])
+/// `text`, a remote or what git said about one, without the password or token of any address in it.
+fn without_secret(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find("://") {
+        let (scheme, address) = rest.split_at(at + 3);
+        out += scheme;
+        rest = address;
+        let ends = |c: char| c == '/' || c.is_whitespace() || "'\"`".contains(c);
+        let host = address.find(ends).unwrap_or(address.len());
+        if let Some(at) = address[..host].rfind('@') {
+            // A token can stand where the user does on the web; over ssh the user is part of the
+            // address.
+            let web = scheme.ends_with("http://") || scheme.ends_with("https://");
+            let user = address[..at].split(':').next().unwrap_or_default();
+            if !web && !user.is_empty() {
+                out += user;
+                out.push('@');
+            }
+            rest = &address[at + 1..];
+        }
     }
+    out + rest
 }
 
 /// `remote` as two spellings of the same one agree on it.
@@ -122,6 +128,28 @@ struct Remote {
     v2: bool,
     /// The other computers that left notes there.
     others: usize,
+}
+
+/// How `bring` left the agent.
+struct Here {
+    /// Whether it was fetched now, or was here before.
+    fetched: bool,
+    /// Whether `sync` was turned on now, which a daemon that is running doesn't take up.
+    changed: bool,
+    /// [`Remote::others`]
+    others: usize,
+}
+
+/// How the wait for the other computers' notes ended.
+#[derive(PartialEq)]
+enum Notes {
+    Read,
+    /// They are here, and this computer's key doesn't open them.
+    Sealed,
+    /// They hadn't come in time.
+    Late,
+    /// No other computer left any.
+    None,
 }
 
 pub(crate) fn run(p: &Parsed) -> Result<ExecResult, Usage> {
@@ -180,21 +208,20 @@ pub(crate) fn run(p: &Parsed) -> Result<ExecResult, Usage> {
     // What a refusal says to run next is about this agent, wherever the command was typed.
     let _ = p.bundle.set(coming.bundle.clone());
     match coming.bring() {
-        Ok((fetched, remote)) => coming.start(fetched, remote),
+        Ok(here) => coming.start(&here),
         Err(why) => Ok(crate::refused(why)),
     }
 }
 
 impl Coming {
-    /// Puts the agent on this computer with `sync` on and its vault open. Whether it was fetched
-    /// now, and what its remote holds.
-    fn bring(&self) -> Result<(bool, Remote), Refused> {
+    /// Puts the agent on this computer with its vault open and `sync` on.
+    fn bring(&self) -> Result<Here, Refused> {
         let folder = self.bundle.parent().unwrap_or(&self.bundle);
         if let Err(e) = std::fs::create_dir_all(folder) {
             return refuse(
                 "folder_unwritable",
                 format!("could not make {}: {e}", folder.display()),
-                format!("make that folder writable, then run `{}` again", self.again),
+                format!("make that folder writable, then {}", self.once_more()),
             );
         }
         if let Err(why) = git(folder, &["--version"], REMOTE_ANSWERS) {
@@ -202,8 +229,8 @@ impl Coming {
                 "git_missing",
                 format!("git doesn't run on this computer ({why})"),
                 format!(
-                    "install git (on Linux, `ouro git install` brings one), then run `{}` again",
-                    self.again
+                    "install git (on Linux, `ouro git install` brings one), then {}",
+                    self.once_more()
                 ),
             );
         }
@@ -227,10 +254,38 @@ impl Coming {
             self.fetch(folder, &remote)?;
         } else if !self.is_v2(&self.bundle, &remote) {
             return self.runs_on_v1(false);
+        } else if let Err(problem) = self.mark(&self.bundle) {
+            let fix = format!("correct that file, then {}", self.once_more());
+            return refuse("folder_unwritable", problem, fix);
         }
-        self.turn_sync_on()?;
         self.open_vault()?;
-        Ok((!here, remote))
+        // Last, so that a run that stopped at the vault still finds it to do.
+        let changed = self.turn_sync_on()?;
+        Ok(Here {
+            fetched: !here,
+            changed,
+            others: remote.others,
+        })
+    }
+
+    /// How to run this command again.
+    fn once_more(&self) -> String {
+        let run = format!("run `{}` again", self.again);
+        // Once the agent is here, its own `origin` signs in.
+        if self.shown == self.remote || self.bundle.exists() {
+            return run;
+        }
+        run + " (with the sign-in put back in the address; it is left out here)"
+    }
+
+    /// Without the mark, v1 on this computer would take the agent for its own until ouro-v2 has
+    /// run it.
+    fn mark(&self, bundle: &Path) -> Result<(), String> {
+        if ouro_update::runs_on_v2(bundle, agent_json(bundle).as_ref()) {
+            return Ok(());
+        }
+        ouro_arc::mark_engine_v2(bundle)
+            .map_err(|e| format!("could not mark `{}` as ouro-v2's: {e}", self.name))
     }
 
     /// Whether the folder that is already there is a clone of the same remote.
@@ -250,7 +305,7 @@ impl Coming {
         let said = match git(dir, &["ls-remote", "--", remote], REMOTE_ANSWERS) {
             Ok(said) => said,
             Err(why) => {
-                let why = why.replace(&self.remote, &self.shown);
+                let why = without_secret(&why);
                 return refuse(
                     "remote_unreachable",
                     format!("could not read {}: {why}", self.shown),
@@ -290,7 +345,7 @@ impl Coming {
         } else {
             "check the address and this computer's network"
         };
-        format!("{first}, then run `{}` again", self.again)
+        format!("{first}, then {}", self.once_more())
     }
 
     fn is_v2(&self, bundle: &Path, remote: &Remote) -> bool {
@@ -307,9 +362,9 @@ impl Coming {
                 self.shown, self.name
             ),
             format!(
-                "for an agent on v1, run `ouro clone {}`; for one on ouro-v2, start it once on a computer that has it, with `sync` on, then run `{}` again",
+                "for an agent on v1, run `ouro clone {}`; for one on ouro-v2, start it once on a computer that has it, with `sync` on, then {}",
                 shell_word(&self.shown),
-                self.again
+                self.once_more()
             ),
         )
     }
@@ -317,7 +372,6 @@ impl Coming {
     /// Clones beside where the agent goes and moves it there once it is known to be one, so a
     /// clone that fails or stops halfway is never taken for an agent.
     fn fetch(&self, folder: &Path, remote: &Remote) -> Result<(), Refused> {
-        let again = || format!("run `{}` again", self.again);
         let coming = tempfile::Builder::new()
             .prefix(".clone-")
             .tempdir_in(folder);
@@ -325,14 +379,14 @@ impl Coming {
             Ok(coming) => coming,
             Err(e) => {
                 let problem = format!("could not write in {}: {e}", folder.display());
-                let fix = format!("make that folder writable, then {}", again());
+                let fix = format!("make that folder writable, then {}", self.once_more());
                 return refuse("folder_unwritable", problem, fix);
             }
         };
         eprintln!("{TOOL_NAME}: fetching `{}` from {}", self.name, self.shown);
         let ask = ["clone", "--quiet", "--", &self.remote, "agent"];
         if let Err(why) = git(coming.path(), &ask, FETCHED_WITHIN) {
-            let why = why.replace(&self.remote, &self.shown);
+            let why = without_secret(&why);
             let problem = format!("could not clone {}: {why}", self.shown);
             return refuse("clone_failed", problem, self.reach(&why));
         }
@@ -363,37 +417,33 @@ impl Coming {
                 format!(
                     "on a computer that has `{}`, push that branch or correct `sync.branch` in agent.json, then {}",
                     self.name,
-                    again()
+                    self.once_more()
                 ),
             );
         }
         if !self.is_v2(&bundle, remote) {
             return self.runs_on_v1(true);
         }
-        // Without it, v1 on this computer would take the agent for its own until ouro-v2 runs it.
-        let meta = bundle.join("bundle-meta.json");
-        let marked = match meta.exists() {
-            true => Ok(()),
-            false => std::fs::write(&meta, "{\n  \"engine\": \"rust-v2\"\n}\n"),
-        };
-        if let Err(e) = marked.and_then(|()| std::fs::rename(&bundle, &self.bundle)) {
-            let problem = format!(
-                "could not put `{}` in {}: {e}",
-                self.name,
-                self.bundle.display()
-            );
-            return refuse("folder_unwritable", problem, again());
+        let put = self.mark(&bundle).and_then(|()| {
+            std::fs::rename(&bundle, &self.bundle).map_err(|e| {
+                let to = self.bundle.display();
+                format!("could not put `{}` in {to}: {e}", self.name)
+            })
+        });
+        match put {
+            Ok(()) => Ok(()),
+            Err(problem) => refuse("folder_unwritable", problem, self.once_more()),
         }
-        Ok(())
     }
 
-    fn turn_sync_on(&self) -> Result<(), Refused> {
+    /// Whether it was off.
+    fn turn_sync_on(&self) -> Result<bool, Refused> {
         let ask = ["symbolic-ref", "--short", "HEAD"];
         let branch = git(&self.bundle, &ask, REMOTE_ANSWERS).unwrap_or_default();
         // `main` is what sync takes when agent.json names none.
         let branch = Some(branch.trim()).filter(|b| !b.is_empty() && *b != "main");
         match ouro_daemon::agent_json::enable_sync(&self.bundle, branch) {
-            Ok(_) => Ok(()),
+            Ok(changed) => Ok(changed),
             Err(why) => refuse(
                 "agent_json_unwritable",
                 format!(
@@ -401,7 +451,7 @@ impl Coming {
                     self.name,
                     self.bundle.display()
                 ),
-                format!("correct agent.json there, then run `{}` again", self.again),
+                format!("correct agent.json there, then {}", self.once_more()),
             ),
         }
     }
@@ -415,7 +465,7 @@ impl Coming {
         let Err(e) = vault.within(VAULT_ANSWERS, |v| v.item("runtime/config").map(drop)) else {
             return Ok(());
         };
-        let again = format!("then run `{}` again", self.again);
+        let again = format!("then {}", self.once_more());
         let unlock = format!("`ouro vault unlock --agent {}`", shell_word(&self.name));
         let (code, why, fix, person) = match e.kind {
             VaultErrorKind::Locked => (
@@ -471,8 +521,9 @@ impl Coming {
         }
     }
 
-    fn start(&self, fetched: bool, remote: Remote) -> Result<ExecResult, Usage> {
-        let moved = format!("{TOOL_NAME} doctor --moved {}", shortest_name(&self.bundle));
+    fn start(&self, here: &Here) -> Result<ExecResult, Usage> {
+        let who = shortest_name(&self.bundle);
+        let moved = format!("{TOOL_NAME} doctor --moved {who}");
         let stopped = |mut out: Box<OutcomeBuilder>, what: &str| {
             out.action = "clone".into();
             if let Some(error) = out.error.as_mut() {
@@ -485,7 +536,15 @@ impl Coming {
             let what = format!("is in {}, but didn't start", self.bundle.display());
             return Ok(stopped(up, &what));
         }
-        let heard = self.settle(remote.others > 0);
+        // The daemon looks for the other computers' notes only when `sync` was on as it started.
+        if here.changed && up.data.is_some_and(|up| up["already_running"] == true) {
+            let (again, _) = self.on_it(&["restart"])?;
+            if again.error.is_some() {
+                let what = "is here, but its daemon didn't restart to take up `sync`";
+                return Ok(stopped(again, what));
+            }
+        }
+        let notes = self.settle(here.others > 0);
         let (found, list) = self.on_it(&["doctor", "--moved"])?;
         if found.error.is_some() {
             let what = "is here and running, but what it can do here couldn't be checked";
@@ -495,14 +554,39 @@ impl Coming {
         let headline = format!("`{}` is here and running.", self.name);
         let mut text = format!("{headline}\n{list}");
         let mut next = found.next;
-        if !heard {
-            text += &format!(
-                "\nWhat its other computers could do hasn't arrived yet, so this list isn't compared with it: run `{moved}` in a few minutes.\n"
-            );
-            next = vec![next_step(
-                moved,
-                "compare again once the other computers' records are here",
-            )];
+        match notes {
+            Notes::Read | Notes::None => {}
+            Notes::Late => {
+                text += &format!(
+                    "\nWhat its other computers could do hasn't arrived yet, so this list isn't compared with it: run `{moved}` in a few minutes.\n"
+                );
+                next = vec![next_step(
+                    moved,
+                    "compare again once the other computers' records are here",
+                )];
+            }
+            Notes::Sealed if AgentVault::of(&self.bundle).is_some() => {
+                let unlock = format!("ouro vault unlock --agent {}", shell_word(&self.name));
+                text += &format!(
+                    "\nWhat its other computers could do was written with another key than its vault's, so this list isn't compared with it: run `{unlock}` on each of them, then `{moved}` here 15 minutes later.\n"
+                );
+                next = vec![next_step(
+                    moved,
+                    "compare again once the other computers write with the vault's key",
+                )];
+            }
+            Notes::Sealed => {
+                let key = self.bundle.join("state/copies.key");
+                let restart = format!("{TOOL_NAME} restart {who}");
+                text += &format!(
+                    "\nWhat its other computers could do can't be read with this computer's key, so this list isn't compared with it: copy `state/copies.key` from the agent's folder on one of them to {}, then run `{restart}` and `{moved}`.\n",
+                    key.display()
+                );
+                next = vec![next_step(
+                    restart,
+                    "take up the copies key, once it is copied here from another of its computers",
+                )];
+            }
         }
         let mut out = OutcomeBuilder::done("clone", format!("{headline} {}", found.summary));
         let mut abilities = data["abilities"].as_array().into_iter().flatten();
@@ -520,8 +604,8 @@ impl Coming {
         out.data = Some(json!({
             "agent": self.name,
             "path": self.bundle,
-            "fetched": fetched,
-            "compared": heard,
+            "fetched": here.fetched,
+            "compared": notes == Notes::Read,
             "moved": data,
         }));
         out.next = next;
@@ -529,26 +613,32 @@ impl Coming {
     }
 
     /// Waits for what the first list needs: the other computers' notes, when they left any, and
-    /// Node, which the daemon downloads for the tool servers. Whether the notes have come.
-    fn settle(&self, others: bool) -> bool {
+    /// Node, which the daemon downloads for the tool servers.
+    fn settle(&self, others: bool) -> Notes {
         use ouro_core::tools::{Tools, Waiting};
         let until = Instant::now() + SETTLED_WITHIN;
         let tools = Tools::of_this_computer();
         let mut told = false;
         loop {
             let now = ouro_core::Clock::now_ms(&ouro_core::SystemClock);
-            let heard = !others || {
-                let said = copies::had_elsewhere(&self.bundle, now);
-                // With the vault's key here, notes that still can't be read never will be.
-                let keyed = self.bundle.join("state/copies.key").exists();
-                !said.machines.is_empty() || (keyed && said.unreadable > 0)
+            let said = copies::had_elsewhere(&self.bundle, now);
+            // With a key here, notes that still can't be read never will be.
+            let keyed = self.bundle.join("state/copies.key").exists();
+            let notes = if !said.machines.is_empty() {
+                Notes::Read
+            } else if keyed && said.unreadable > 0 {
+                Notes::Sealed
+            } else if others {
+                Notes::Late
+            } else {
+                Notes::None
             };
             let node = matches!(
                 tools.waiting("node"),
                 Some(Waiting::Coming(_) | Waiting::NotStarted)
             );
-            if (heard && !node) || Instant::now() >= until {
-                return heard;
+            if (notes != Notes::Late && !node) || Instant::now() >= until {
+                return notes;
             }
             if !told {
                 eprintln!(
@@ -593,6 +683,10 @@ mod tests {
             ),
             ("https://example.com/a@b.git", "https://example.com/a@b.git"),
             ("git@example.com:a.git", "git@example.com:a.git"),
+            (
+                "fatal: no 'https://tok@example.com': see https://me:tok@example.com/b",
+                "fatal: no 'https://example.com': see https://example.com/b",
+            ),
         ] {
             assert_eq!(without_secret(remote), shown);
         }
