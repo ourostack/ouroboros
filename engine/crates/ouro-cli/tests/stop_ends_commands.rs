@@ -230,6 +230,14 @@ fn a_daemon_interruption_reaches_the_agent_once_even_after_reading_status() {
     };
     let (mut first, _) = start(&root);
     assert!(status().get("last_interruption").is_none());
+    let served = read_descriptor(&root).unwrap().started_at_ms;
+    wait_for("the running daemon notes that it is", || {
+        let noted = std::fs::metadata(root.join("state/daemon-running.lock"))
+            .and_then(|m| m.modified())
+            .unwrap();
+        let noted = noted.duration_since(std::time::UNIX_EPOCH).unwrap();
+        (noted.as_millis() as u64 >= served).then_some(())
+    });
     first.0.kill().unwrap();
     assert!(!wait_for("killed daemon exits", || first.0.try_wait().unwrap()).success());
 
@@ -310,6 +318,54 @@ fn a_daemon_interruption_reaches_the_agent_once_even_after_reading_status() {
     assert!(wait_for("clean restart exits", || third.0.try_wait().unwrap()).success());
     assert_eq!(store.list_scheduled_tasks().unwrap().len(), 1);
     assert_eq!(store.list_habit_receipts(Some(&task.id)).unwrap().len(), 1);
+}
+
+#[test]
+fn a_start_that_panics_does_not_hide_the_death_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let (mut first, _) = start(&root);
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    let panic = json!({"id": 7, "pid": 1, "started_at_ms": 1000, "panic_at_ms": 2000, "panic_at": "made_up.rs:1"});
+    std::fs::write(root.join("state/daemon-panic.json"), panic.to_string()).unwrap();
+    let (_next, client) = start(&root);
+    assert_eq!(
+        client.status().unwrap()["last_interruption"]["reason"],
+        "panic"
+    );
+    let store = ouro_arc::ArcStore::open_for_status(&ouro_arc::bundle_db_path(&root))
+        .unwrap()
+        .unwrap();
+    let told: Vec<_> = (store.list_scheduled_tasks().unwrap().into_iter())
+        .map(|task| task.prompt)
+        .collect();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told.iter().any(|t| t.contains("no reason recorded")));
+    assert!(told.iter().any(|t| t.contains("made_up.rs:1")));
+}
+
+#[test]
+fn a_daemon_waits_briefly_for_the_one_before_it_and_starts_either_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let outgoing = std::fs::File::create(root.join("state/daemon-running.lock")).unwrap();
+    outgoing.try_lock().unwrap();
+    let (mut unrecorded, client) = start(&root);
+    assert!(!root.join("state/daemon-run.json").exists());
+    client.shutdown().unwrap();
+    assert!(wait_for("it stops", || unrecorded.0.try_wait().unwrap()).success());
+
+    let mut next = spawn(&root);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(read_descriptor(&root).is_none());
+    outgoing.unlock().unwrap();
+    wait_for("the next run is recorded", || {
+        root.join("state/daemon-run.json").exists().then_some(())
+    });
+    next.0.kill().unwrap();
+    next.0.wait().unwrap();
 }
 
 #[test]
