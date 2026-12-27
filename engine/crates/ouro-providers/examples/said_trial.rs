@@ -75,6 +75,7 @@ fn tools(arm: &str) -> Vec<ToolDescriptor> {
             let line = match arm {
                 "line" => Some(LINE),
                 "line-now" => Some(LINE_NOW),
+                "line-msg" if *name == "send_message" => Some(LINE_NOW),
                 _ => None,
             };
             if let Some(line) = line.filter(|_| *name != "read_file") {
@@ -153,7 +154,11 @@ fn play(case: &Value, arm: &str, model: &str, exec: &dyn ModelExecutor) -> Resul
         let id = format!("opening_{i}");
         let name = call["name"].as_str().unwrap();
         let mut input = call["input"].clone();
-        if arm.starts_with("line") && name != "read_file" {
+        let lined = match arm {
+            "line-msg" => name == "send_message",
+            _ => arm.starts_with("line") && name != "read_file",
+        };
+        if lined {
             input["as_said"] = json!("Only looking, nothing changes.");
         }
         messages.push(Message::assistant(vec![ContentBlock::tool_use(
