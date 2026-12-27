@@ -1028,10 +1028,8 @@ fn kept(root: &Path) -> Vec<[String; 3]> {
 }
 
 fn kept_of(root: &Path, which: impl Fn(&Value) -> bool) -> Vec<[String; 3]> {
-    let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap_or_default();
-    let events = heard
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap());
+    let heard = finished_lines(&root.join("heard.jsonl"));
+    let events = heard.iter().map(|line| serde_json::from_str(line).unwrap());
     let part = |event: &Value, name: &str| event[name].as_str().unwrap_or_default().to_string();
     let events = events.filter(|event| which(event));
     events
