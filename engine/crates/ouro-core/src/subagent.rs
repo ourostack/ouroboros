@@ -601,13 +601,9 @@ impl ToolExecutor for SubagentTools {
                 Err(e) => e,
             },
             "subagent_cancel" => match handle() {
-                Ok(h) => {
-                    let cancelled = self.spawner.cancel(&h);
-                    if cancelled {
-                        cancel.acted();
-                    }
-                    ToolOutcome::ok(json!({ "id": h.id, "cancelled": cancelled }).to_string())
-                }
+                Ok(h) => ToolOutcome::ok(
+                    json!({ "id": h.id, "cancelled": self.spawner.cancel(&h) }).to_string(),
+                ),
                 Err(e) => e,
             },
             _ => self.inner.execute_cancellable(call, ctx, cancel),

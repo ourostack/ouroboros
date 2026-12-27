@@ -498,7 +498,20 @@ fn arc_query_counts_each_monitor_wake_once_and_keeps_a_write_before_no_reply() {
     let model = Scripted::new(|n, _| match n {
         0 => tool_call("write", "update_flag", usage(12, 3, 8, 2)),
         1 => reply("NO_REPLY", usage(14, 1, 10, 0)),
-        2 => tool_call("read", "chat_history", usage(5, 1, 0, 0)),
+        2 => stream(vec![
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "show",
+                "chat_history",
+                json!({}),
+            ))),
+            Ok(ModelEvent::Block(ContentBlock::tool_use(
+                "noop",
+                "chat_history",
+                json!({"restore":0}),
+            ))),
+            Ok(ModelEvent::Usage(usage(5, 1, 0, 0))),
+            Ok(ModelEvent::Stop(StopReason::ToolUse)),
+        ]),
         _ => reply("NO_REPLY", usage(7, 2, 4, 0)),
     });
     let wake = |key| {

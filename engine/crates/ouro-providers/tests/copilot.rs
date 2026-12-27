@@ -617,6 +617,38 @@ impl ouro_core::ModelCallLog for Attempts {
 }
 
 #[test]
+fn a_plain_json_refusal_still_reports_the_answering_model_and_usage() {
+    let t = Arc::new(FakeTransport::new());
+    t.push(FakeResponse::json(200, &json!({
+        "id":"response", "model":"served", "choices":[{"finish_reason":"content_filter"}],
+        "usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":80},"completion_tokens":3}
+    })));
+    let provider = ouro_providers::OpenAiCompatibleProvider::new(
+        ouro_providers::OpenAiCompatConfig::openai("synthetic"),
+        t,
+    );
+    let attempts = Arc::new(Attempts::default());
+    let cancel = ouro_core::CancelToken::new().with_model_calls(attempts.clone());
+    let result = provider
+        .complete(&req("asked"), &cancel)
+        .and_then(ouro_core::collect_response);
+    assert!(matches!(result, Err(ModelError::Refused(_))));
+    let calls = attempts.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].response_id.as_deref(), Some("response"));
+    assert_eq!(calls[0].actual_model.as_deref(), Some("served"));
+    let usage = calls[0].usage.unwrap();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cache_read_tokens,
+            usage.output_tokens
+        ),
+        (20, 80, 3)
+    );
+}
+
+#[test]
 fn github_token_exchange_retries_once_on_401() {
     let t = Arc::new(FakeTransport::new());
     let clock = Arc::new(ManualClock::new(1_000_000));

@@ -523,7 +523,8 @@ impl ArcStore {
             )?;
             for wake in wakes {
                 conn.execute(
-                    "INSERT INTO model_call_wakes VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
+                    "INSERT INTO model_call_wakes (call_id, habit_id, wake_number, wake_ms)
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
                     params![call_id, wake.habit_id, wake.wake_number, wake.wake_ms],
                 )?;
             }
@@ -558,6 +559,13 @@ impl ArcStore {
             }
             tx.conn().execute(
                 "UPDATE model_calls SET outcome = ?2 WHERE turn_id = ?1 AND outcome IS NOT 'acted'",
+                params![turn_id, if acted { "acted" } else { "rested" }],
+            )?;
+            // Inline wakes only inherit actions that happened after they reached the model.
+            tx.conn().execute(
+                "UPDATE model_call_wakes SET outcome = ?2
+                 WHERE call_id IN (SELECT call_id FROM model_calls WHERE turn_id = ?1)
+                 AND outcome IS NULL",
                 params![turn_id, if acted { "acted" } else { "rested" }],
             )?;
             Ok(())

@@ -274,6 +274,7 @@ CREATE TABLE IF NOT EXISTS model_call_wakes (
     habit_id TEXT NOT NULL,
     wake_number INTEGER NOT NULL,
     wake_ms INTEGER NOT NULL,
+    outcome TEXT CHECK (outcome IN ('acted','rested')),
     PRIMARY KEY (habit_id, wake_number, call_id)
 );
 CREATE INDEX IF NOT EXISTS model_call_wakes_by_call ON model_call_wakes(call_id);
@@ -282,8 +283,8 @@ SELECT w.habit_id, w.wake_number, w.wake_ms, count(*) AS calls,
        sum(c.input_tokens) AS input_tokens, sum(c.cached_input_tokens) AS cached_input_tokens,
        sum(c.cache_write_tokens) AS cache_write_tokens, sum(c.output_tokens) AS output_tokens,
        count(*) - count(c.input_tokens) AS unreported_calls,
-       CASE WHEN max(c.outcome = 'acted') THEN 'acted'
-            WHEN max(c.outcome = 'rested') THEN 'rested' END AS outcome
+       CASE max(CASE WHEN c.habit_id = w.habit_id THEN c.outcome ELSE w.outcome END = 'acted')
+            WHEN 1 THEN 'acted' WHEN 0 THEN 'rested' END AS outcome
 FROM model_call_wakes w JOIN model_calls c USING (call_id)
 GROUP BY w.habit_id, w.wake_number, w.wake_ms;";
 

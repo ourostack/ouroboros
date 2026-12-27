@@ -375,6 +375,14 @@ impl ResponsesDecoder {
 }
 
 impl Decoder for ResponsesDecoder {
+    fn on_json(&self, response: &Value) {
+        self.report.response(
+            response["id"].as_str(),
+            response["model"].as_str(),
+            Self::usage(&response["usage"]),
+        );
+    }
+
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         if ev.is_done() {
             return Ok(Vec::new());

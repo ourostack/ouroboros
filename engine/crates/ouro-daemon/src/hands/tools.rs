@@ -3165,7 +3165,13 @@ impl SubagentSpawner for DaemonSubagentSpawner {
     }
 
     fn cancel(&self, handle: &SubagentHandle) -> bool {
-        self.children.cancel(&handle.id, self.conversation())
+        let result = self.children.cancel(&handle.id, self.conversation());
+        if result == Some(true)
+            && let Some(parent) = &self.parent
+        {
+            ouro_core::ModelCallLog::acted(parent.as_ref());
+        }
+        result.is_some()
     }
 
     fn beats(&self, handle: &SubagentHandle) -> u64 {

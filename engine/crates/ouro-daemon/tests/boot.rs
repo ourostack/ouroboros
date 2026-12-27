@@ -2179,6 +2179,39 @@ impl HttpTransport for Slow {
 }
 
 #[test]
+fn a_missing_provider_does_not_count_as_a_model_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = synthetic_bundle(
+        dir.path(),
+        &agent(json!({
+            "outward": {"provider":"openai", "model":"requested"}
+        })),
+    );
+    let creds = CredentialManager::new("missing", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()));
+    let model = ouro_daemon::DeferredLaneExecutor::new(
+        LaneName::Outward,
+        Bundle::load(&root).unwrap().agent,
+        Arc::new(creds),
+        Arc::new(ManualClock::new(1_000)),
+        Arc::new(MemorySink::default()),
+    );
+    let d = Daemon::open(&root).unwrap();
+    assert!(
+        d.run_turn(&TurnRequest::new("lookup", "hello"), &model)
+            .is_err()
+    );
+    assert_eq!(
+        d.arc_store()
+            .unwrap()
+            .query_readonly("SELECT * FROM model_calls", Default::default())
+            .unwrap()
+            .row_count,
+        0
+    );
+}
+
+#[test]
 fn a_replayed_provider_response_counts_once_across_fallback_and_restart() {
     let dir = tempfile::tempdir().unwrap();
     let root = synthetic_bundle(

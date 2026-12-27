@@ -462,13 +462,14 @@ impl ModelExecutor for DeferredLaneExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> std::result::Result<ModelStream, ModelError> {
+        let routed = cancel.for_provider(&self.provider());
         let executor = self.executor().map_err(|error| {
             if !matches!(error, DaemonError::CredentialUnreadable { .. }) {
                 self.unavailable(&error);
             }
             ModelError::Invalid(format!("lane `{}` cannot run: {error}", self.lane.as_str()))
         })?;
-        executor.complete(request, cancel)
+        executor.complete(request, &routed)
     }
 }
 

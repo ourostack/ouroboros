@@ -605,6 +605,16 @@ fn map_stop(reason: &str) -> StopReason {
 }
 
 impl Decoder for AnthropicDecoder {
+    fn on_json(&self, message: &Value) {
+        let usage = message["usage"].is_object().then(|| {
+            let mut usage = Usage::default();
+            merge_usage(&mut usage, &message["usage"]);
+            usage
+        });
+        self.report
+            .response(message["id"].as_str(), message["model"].as_str(), usage);
+    }
+
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         let v = parse_json(&ev.data)?;
         let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or("");

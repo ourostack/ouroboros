@@ -486,6 +486,14 @@ impl ChatDecoder {
 }
 
 impl Decoder for ChatDecoder {
+    fn on_json(&self, response: &Value) {
+        self.report.response(
+            response["id"].as_str(),
+            response["model"].as_str(),
+            crate::responses::ResponsesDecoder::usage(&response["usage"]),
+        );
+    }
+
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         if ev.is_done() {
             return self.tail();

@@ -254,8 +254,12 @@ impl ToolExecutor for ChatHistory {
         ctx: &ToolContext,
         cancel: &ouro_core::CancelToken,
     ) -> ToolOutcome {
+        let before = ["remove", "restore"].into_iter().find_map(|key| {
+            let index = usize::try_from(call.input[key].as_u64()?).ok()?;
+            self.stored.get(index).map(|_| (index, self.current(index)))
+        });
         let out = self.execute(call, ctx);
-        if !out.is_error && (!call.input["remove"].is_null() || !call.input["restore"].is_null()) {
+        if !out.is_error && before.is_some_and(|(index, mark)| self.current(index) != mark) {
             cancel.acted();
         }
         out
