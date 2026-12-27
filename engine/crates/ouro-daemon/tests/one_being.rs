@@ -1002,9 +1002,10 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
         "steps":[{"step":"book"}, {"step":"tell"}, {"step":"missing"}]});
     arc.put_record(ouro_arc::KIND_OBLIGATIONS, "boat", &ask)
         .unwrap();
-    let watch = json!({"id":"crew", "title":"Check crew", "prompt":"Check trips/boat#tell-crew",
+    let mut watch = json!({"id":"crew", "title":"Check crew", "prompt":"Check trips/boat#tell-crew",
         "schedule":"once", "status":ouro_arc::TASK_WATCHING, "enabled":true, "one_shot":true});
-    arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
+    let generation = arc
+        .put_record(ouro_arc::KIND_SCHEDULED_TASKS, "crew", &watch)
         .unwrap();
     arc.put_record(
         ouro_arc::KIND_JOB_MONITORS,
@@ -1049,6 +1050,24 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
         "{seen}"
     );
     assert!(!seen.contains("trips/boat#tell: pending; nobody"), "{seen}");
+
+    // Pausing the card suppresses its idle warning, not the watch on this row.
+    write(
+        &root,
+        "desk/trips/boat/task.md",
+        "---\nstatus: paused\n---\n## Steps\n| Step | Depends on | Repo | State | Evidence |\n\
+         |---|---|---|---|---|\n| tell | - | - | pending | - |\n",
+    );
+    watch["prompt"] = json!("Check trips/boat#tell");
+    arc.cas_update(ouro_arc::KIND_SCHEDULED_TASKS, "crew", generation, &watch)
+        .unwrap();
+    let seen = board();
+    assert!(
+        seen.lines()
+            .any(|line| line.contains("trips/boat#tell: pending") && line.contains("watch crew")),
+        "{seen}"
+    );
+    assert!(!seen.contains("- on trips/boat"), "{seen}");
 }
 
 /// Finished work was closed as kept while the person had never heard. A close names the message that

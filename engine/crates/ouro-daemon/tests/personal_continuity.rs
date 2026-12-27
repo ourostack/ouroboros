@@ -190,6 +190,15 @@ fn linking_a_step_leaves_the_card_to_desk_and_only_an_explicit_tick_finishes_it(
     );
     assert!(!notice.contains("private request"));
     assert_eq!(std::fs::read_to_string(h.root.join(card)).unwrap(), before);
+    write(&h.root, card, &before.replace("processing", "done"));
+    let closed = link(2, "publish");
+    assert_eq!(closed["card_updates"], json!([]));
+    assert!(
+        closed["next"]
+            .as_str()
+            .unwrap()
+            .contains("site/launch is done")
+    );
     write(&h.root, card, &format!("{before}\n{notice}\n"));
     assert_eq!(link(2, "publish")["card_updates"], json!([]));
     let add = link(3, "notify");

@@ -356,11 +356,6 @@ impl View<'_> {
             .flat_map(|ask| &mut ask.left)
             .filter_map(|step| step.row.as_mut())
             .filter(|row| matches!(row.state, RowState::Recorded(_)))
-            .filter(|row| {
-                row.id
-                    .split_once('#')
-                    .is_some_and(|(card, _)| open.updated.contains_key(card))
-            })
             .collect();
         for row in &rows {
             targets.insert(row.id.clone(), None);

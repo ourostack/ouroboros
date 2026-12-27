@@ -474,9 +474,12 @@ impl MemoryTools {
         }
         let updates = rows::Cards::default().updates(&self.bundle_root, body);
         if !updates.is_empty() {
-            reply["next"] = json!(
-                "Run the card_updates below through Desk so the person working from the card knows to tell the requester. The card hasn't changed yet."
-            );
+            let next = reply["next"]
+                .as_str()
+                .map_or_else(String::new, |s| format!("{s}. "));
+            reply["next"] = json!(format!(
+                "{next}Run the card_updates through Desk so whoever reads the card knows to tell the requester. The card hasn't changed yet."
+            ));
         }
         reply["card_updates"] = json!(updates);
     }
@@ -604,10 +607,18 @@ impl MemoryTools {
             else {
                 return Err("link a step with `kept_by` as track/slug#row, using the card's kebab-case row id".into());
             };
-            if let Keeper::Gone(why) = keeper(&self.store, &self.bundle_root, card) {
-                return Err(format!(
-                    "`kept_by`: {why}; link a row on an existing card as track/slug#row"
-                ));
+            match keeper(&self.store, &self.bundle_root, card) {
+                Keeper::Gone(why) => {
+                    return Err(format!(
+                        "`kept_by`: {why}; link a row on an existing card as track/slug#row"
+                    ));
+                }
+                Keeper::Done(_) => {
+                    reply["next"] = json!(format!(
+                        "{card} is done, so there is no card edit. Check the result and tell the requester"
+                    ));
+                }
+                Keeper::Working | Keeper::Told(_) => {}
             }
             body["steps"][number - 1]["keptBy"] = json!(kept_by);
             reply["step_number"] = json!(number);
