@@ -215,10 +215,11 @@ impl Request {
         };
         let task_body = serde_json::to_value(&task).map_err(|e| e.to_string())?;
         let monitor_body = serde_json::to_value(&monitor).map_err(|e| e.to_string())?;
+        let source = store.tool_source(ctx, now_ms).map_err(|e| e.to_string())?;
         store
             .transaction(|tx| {
-                tx.put_record(KIND_SCHEDULED_TASKS, &id, &task_body)?;
-                tx.put_record(KIND_JOB_MONITORS, &id, &monitor_body)?;
+                tx.put_record_from(KIND_SCHEDULED_TASKS, &id, &task_body, &source)?;
+                tx.put_record_from(KIND_JOB_MONITORS, &id, &monitor_body, &source)?;
                 Ok(())
             })
             .map_err(|e| e.to_string())?;
