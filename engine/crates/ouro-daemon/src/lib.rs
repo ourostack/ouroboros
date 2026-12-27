@@ -881,6 +881,7 @@ impl TurnMailbox {
 /// A turn running on a token the daemon made.
 pub(crate) struct OwnTurn {
     token: CancelToken,
+    key: Option<String>,
     transport: String,
     attempt: Option<u32>,
     started_ms: u64,
@@ -4843,6 +4844,7 @@ impl Daemon {
         &self,
         session: &str,
         mailbox: TurnMailbox,
+        key: Option<&str>,
     ) -> (CancelToken, Option<OwnTurnListing<'_>>) {
         let (token, listing) = match mailbox {
             TurnMailbox::Caller(token) => (token, None),
@@ -4858,6 +4860,7 @@ impl Daemon {
                     session.to_string(),
                     OwnTurn {
                         token: token.clone(),
+                        key: key.map(str::to_string),
                         transport,
                         attempt,
                         started_ms: self.clock.now_ms(),
@@ -6603,7 +6606,7 @@ impl Daemon {
         let rng = OsRng;
         let sense = turn_sense(req);
         // Listed from here, so guidance sent while the turn starts reaches its first step.
-        let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
+        let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox, Some(key));
         let opening = self.deps(
             &model,
             active_tools.as_ref(),
@@ -7270,7 +7273,8 @@ impl Daemon {
             ),
         );
         let rng = OsRng;
-        let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
+        let (cancel, mut listing) =
+            self.open_mailbox(&req.session, mailbox, original_key.as_deref());
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {

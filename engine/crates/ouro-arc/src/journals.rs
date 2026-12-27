@@ -261,6 +261,80 @@ pub struct SideEffectRecord {
     pub resolved_at_ms: Option<u64>,
 }
 
+/// One refusal authorizes just the next attempt, on the machine that received it. The
+/// payload stays in the write-once journal; the deadline never moves on a later refusal.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeerWait {
+    pub key: String,
+    pub digest: String,
+    pub attempt: u32,
+    pub machine: Option<String>,
+    pub due_ms: u64,
+    pub until_ms: u64,
+    /// Origin of a tool send, for the private delivery record only. Never sent to the peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<String>,
+}
+
+const PEER_WAITS: &str = "busy_peer_sends";
+
+impl PeerWait {
+    /// Not a `refusal-` id: those wakes get only `rest`, and this one asks the agent to act.
+    pub fn notice_id(digest: &str) -> String {
+        format!("peer-undelivered-{digest}")
+    }
+}
+
+// Only a still-unclaimed fallback belongs to the retry loop. Once a scheduler has
+// taken it, even an older scheduler, never re-arm it or overwrite its result.
+fn pending_peer_notice(record: &crate::Record, digest: &str) -> bool {
+    record.body["peer_wait"] == digest
+        && record.body["status"] == "active"
+        && record.body["enabled"] == true
+        && record.body["claim_token"].is_null()
+        && record.body["last_run_ms"].is_null()
+}
+
+fn reserve_peer_notice(tx: &Tx<'_>, wait: &PeerWait, notice: &crate::ScheduledTask) -> Result<()> {
+    let id = PeerWait::notice_id(&wait.digest);
+    if notice.id != id
+        || notice.next_run_ms != Some(wait.until_ms)
+        || !notice.one_shot
+        || notice.target_sense.is_some()
+        || notice.target_conversation_id.is_some()
+        || notice.machine_id != wait.machine
+        || notice.trust.as_deref() != Some("friend")
+    {
+        return Err(ArcError::Invalid {
+            what: "peer notice",
+            detail: "expected a private check at the original deadline".into(),
+        });
+    }
+    match tx.get_record(crate::KIND_SCHEDULED_TASKS, &id)? {
+        None => {
+            let mut body = serde_json::to_value(notice)?;
+            body["peer_wait"] = json!(wait.digest);
+            tx.put_record(crate::KIND_SCHEDULED_TASKS, &id, &body)?;
+        }
+        Some(record)
+            if pending_peer_notice(&record, &wait.digest)
+                && record.body["next_run_ms"] == wait.until_ms => {}
+        Some(_) => {
+            return Err(ArcError::Invalid {
+                what: "peer notice",
+                detail: "the private check is no longer available".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+impl SideEffectRecord {
+    pub fn is_peer_send(&self) -> bool {
+        self.action == "sense.outbound" && !self.supports_idempotency && self.can_reconcile
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AttemptOutcome {
     /// Journaled and committed; the caller may now perform the external write.
@@ -425,9 +499,12 @@ fn require_side_effect(tx: &Tx<'_>, key: &str) -> Result<SideEffectRecord> {
     })
 }
 
-// A cleared effect normally permits another attempt. A target's terminal refusal does not.
-fn terminal_refusal(tx: &Tx<'_>, key: &str) -> Result<bool> {
-    flag_in(tx, &format!("refused:{key}"))
+// A cleared effect normally permits another attempt. A target's terminal refusal does not, and
+// a direct peer send goes again only on the peer's own refusal ([`PeerWait`]).
+fn can_reopen(tx: &Tx<'_>, rec: &SideEffectRecord) -> Result<bool> {
+    Ok(rec.status == SideEffectStatus::Cleared
+        && !rec.is_peer_send()
+        && !flag_in(tx, &format!("refused:{}", rec.idempotency_key))?)
 }
 
 fn flag_in(tx: &Tx<'_>, name: &str) -> Result<bool> {
@@ -915,7 +992,7 @@ impl ArcStore {
             let asked = |row: &str| {
                 format!(
                     "json_remove({row}.payload, '$.inbound_key', '$.owner', '$.command', \
-                     '$.stepped', '$.alive_ms')"
+                     '$.stepped', '$.alive_ms', '$.peer_sends')"
                 )
             };
             let sql = format!(
@@ -1116,6 +1193,67 @@ impl ArcStore {
         })
     }
 
+    /// Bind a direct peer send to the exact turn that asked for it before dispatch. The
+    /// journal, not a tool result or a matching string of words, owns its eventual outcome.
+    pub fn bind_peer_send(&self, turn: &str, key: &str, covered: &[String]) -> Result<()> {
+        self.transaction(|tx| {
+            let send = require_side_effect(tx, key)?;
+            if !send.is_peer_send() || send.status != SideEffectStatus::Attempted {
+                return Err(not_allowed(key, &send, "not a pending peer send"));
+            }
+            let changed = tx.conn().execute(
+                "UPDATE inbound_journal SET payload = json_insert( \
+                   json_insert(payload, '$.peer_sends', json('[]')), '$.peer_sends[#]', ?1) \
+                 WHERE idempotency_key = ?2 AND EXISTS (SELECT 1 FROM turn_attempts \
+                    WHERE inbound_key = ?2 AND status = 'running')",
+                params![key, turn],
+            )?;
+            if changed != 1 {
+                return Err(not_allowed(
+                    key,
+                    &send,
+                    "the sending turn is no longer running",
+                ));
+            }
+            // Record membership, not a timestamp: several messages may share a clock
+            // tick, and an unread message may have arrived before the tool ran.
+            for member in covered {
+                tx.conn().execute(
+                    "UPDATE inbound_journal SET payload = json_insert( \
+                        json_insert(payload, '$.peer_sends', json('[]')), '$.peer_sends[#]', ?1) \
+                     WHERE idempotency_key = ?2",
+                    params![key, member],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// For a chat, only its own peer counts. A reminder supplies its delivery target.
+    pub fn peer_submission(
+        &self,
+        turn: &str,
+        target: Option<&str>,
+    ) -> Result<Option<SideEffectStatus>> {
+        self.read_transaction(|tx| {
+            let status: Option<String> = tx.conn().query_row(
+                "SELECT j.status FROM inbound_journal i, json_each(i.payload, '$.peer_sends') s \
+                 JOIN side_effect_journal j ON j.idempotency_key = s.value \
+                 JOIN side_effect_payloads p ON p.idempotency_key = s.value \
+                 WHERE i.idempotency_key = ?1 AND j.action = 'sense.outbound' \
+                 AND json_extract(p.payload, '$.transport') = 'a2a' \
+                 AND json_extract(p.payload, '$.conversation_id') = COALESCE(?2, \
+                    CASE WHEN json_extract(i.payload, '$.sense_id') = 'a2a' \
+                    THEN json_extract(i.payload, '$.params.conversation_id') END) \
+                 ORDER BY j.status = 'receipt' DESC, j.status = 'attempted' DESC LIMIT 1",
+                params![turn, target], |row| row.get(0),
+            ).optional()?;
+            status
+                .map(|s| SideEffectStatus::parse(&s, turn))
+                .transpose()
+        })
+    }
+
     /// Notes that a turn's running attempt finished a step, as `stepped` in its inbound payload.
     pub fn note_turn_step(&self, inbound_key: &str) -> Result<()> {
         self.transaction(|tx| {
@@ -1268,10 +1406,7 @@ impl ArcStore {
                         Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
                             key: a.idempotency_key.into(),
                         }),
-                        Some(rec)
-                            if rec.status == SideEffectStatus::Cleared
-                                && !terminal_refusal(tx, a.idempotency_key)? =>
-                        {
+                        Some(rec) if can_reopen(tx, &rec)? => {
                             if stored.payload != *payload {
                                 return Ok(SideEffectWithPayloadOutcome::PayloadConflict {
                                     stored,
@@ -1331,10 +1466,7 @@ impl ArcStore {
                     Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
                         key: a.idempotency_key.into(),
                     }),
-                    Some(rec)
-                        if rec.status == SideEffectStatus::Cleared
-                            && !terminal_refusal(tx, a.idempotency_key)? =>
-                    {
+                    Some(rec) if can_reopen(tx, &rec)? => {
                         let inserted = insert_side_effect_payload_with_approval(
                             tx,
                             a.idempotency_key,
@@ -1412,6 +1544,181 @@ impl ArcStore {
             let record = load_side_effect(tx, key)?;
             let payload = load_side_effect_payload_with_approval(tx, key)?;
             Ok((record, payload))
+        })
+    }
+
+    /// Old readers see an unresolved, non-replayable send, never a cleared key that a
+    /// takeover could send a second way. Only this attempt's explicit refusal can arm it.
+    pub fn wait_for_peer(
+        &self,
+        wait: &PeerWait,
+        notice: &crate::ScheduledTask,
+        now: u64,
+    ) -> Result<()> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, &wait.key)?;
+            if !rec.is_peer_send()
+                || rec.status != SideEffectStatus::Attempted
+                || rec.attempts != wait.attempt
+                || rec.digest != wait.digest
+                || remembered(tx)? != wait.machine
+            {
+                return Err(not_allowed(
+                    &wait.key,
+                    &rec,
+                    "peer refusal is not for this attempt",
+                ));
+            }
+            // A downgraded daemon understands a scheduled one-shot even though its
+            // connected sweep may quarantine the send and never look at peer waits.
+            reserve_peer_notice(tx, wait, notice)?;
+            tx.put_record(PEER_WAITS, &wait.digest, &serde_json::to_value(wait)?)?;
+            flight(tx, now, "side_effect.peer_busy", &rec)
+        })
+    }
+
+    pub fn peer_wait(&self, digest: &str) -> Result<Option<PeerWait>> {
+        self.get_record(PEER_WAITS, digest)?
+            .map(|record| serde_json::from_value(record.body).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn peer_waits(&self) -> Result<Vec<PeerWait>> {
+        self.list(PEER_WAITS)?
+            .into_iter()
+            .map(|r| serde_json::from_value(r.body).map_err(Into::into))
+            .collect()
+    }
+
+    /// A different reader may have retired the attempt, not the grant. A matching
+    /// grant then owns only the notice; it never authorizes another write.
+    pub fn interrupted_peer_waits(&self) -> Result<Vec<PeerWait>> {
+        self.read_transaction(|tx| {
+            let mut stmt = tx.conn().prepare(
+                "SELECT w.body FROM arc_records w JOIN side_effect_journal j \
+                 ON j.idempotency_key = json_extract(w.body, '$.key') \
+                 WHERE w.kind = ?1 AND j.digest = w.id AND j.status IN ('unknown', 'cleared')",
+            )?;
+            stmt.query_map([PEER_WAITS], |row| row.get::<_, String>(0))?
+                .map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect()
+        })
+    }
+
+    /// Consume the refusal and advance the attempt *before* writing. A crash from here
+    /// until another refusal or a receipt is ambiguous, not permission to retry.
+    pub fn claim_peer_retry(
+        &self,
+        wait: &PeerWait,
+        payload: &StoredSideEffectPayload,
+        clock: &dyn ouro_core::Clock,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            let Some(proof) = tx.get_record(PEER_WAITS, &wait.digest)? else {
+                return Ok(false);
+            };
+            let rec = require_side_effect(tx, &wait.key)?;
+            // Acquiring the SQLite writer can itself outlast the retry window.
+            let now = clock.now_ms();
+            let notice = tx.get_record(
+                crate::KIND_SCHEDULED_TASKS,
+                &PeerWait::notice_id(&wait.digest),
+            )?;
+            if now < wait.due_ms
+                || now >= wait.until_ms
+                || notice.is_some_and(|r| !pending_peer_notice(&r, &wait.digest))
+                || flag_in(tx, "paused")?
+                || flag_in(tx, "paused:a2a")?
+                || remembered(tx)? != wait.machine
+                || proof.body != serde_json::to_value(wait)?
+                || !rec.is_peer_send()
+                || rec.status != SideEffectStatus::Attempted
+                || rec.attempts != wait.attempt
+                || rec.digest != wait.digest
+                || load_side_effect_payload_with_approval(tx, &wait.key)?.as_ref() != Some(payload)
+            {
+                return Ok(false);
+            }
+            tx.delete_record(PEER_WAITS, &wait.digest, proof.generation)?;
+            tx.conn().execute(
+                "UPDATE side_effect_journal SET attempts = attempts + 1, attempted_at_ms = ?1, \
+                 generation = generation + 1 WHERE idempotency_key = ?2",
+                params![to_i64(now, "now_ms")?, wait.key],
+            )?;
+            flight(
+                tx,
+                now,
+                "side_effect.attempted",
+                &require_side_effect(tx, &wait.key)?,
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Fence the key and wake the agent atomically. `cleared` would let older copies
+    /// start a different send, even after expiry, so retain their no-resend fence.
+    pub fn stop_peer_send(
+        &self,
+        rec: &SideEffectRecord,
+        notice: &crate::ScheduledTask,
+        now: u64,
+    ) -> Result<bool> {
+        self.transaction(|tx| {
+            let key = &rec.idempotency_key;
+            if !rec.is_peer_send()
+                || rec.receipt.is_some()
+                || notice.id != PeerWait::notice_id(&rec.digest)
+                || require_side_effect(tx, key)? != *rec
+            {
+                return Ok(false);
+            }
+            let interrupted = matches!(
+                rec.status,
+                SideEffectStatus::Unknown | SideEffectStatus::Cleared
+            );
+            let event = if let Some(proof) = tx.get_record(PEER_WAITS, &rec.digest)? {
+                let wait: PeerWait = serde_json::from_value(proof.body)?;
+                if wait.key != *key
+                    || wait.attempt != rec.attempts
+                    || wait.digest != rec.digest
+                    || (!interrupted && now < wait.until_ms)
+                    || wait.machine != remembered(tx)?
+                {
+                    return Ok(false);
+                }
+                tx.delete_record(PEER_WAITS, &rec.digest, proof.generation)?;
+                if interrupted {
+                    "side_effect.peer_wait_interrupted"
+                } else {
+                    set_flag(tx, &format!("refused:{key}"), true, now)?;
+                    "side_effect.peer_expired"
+                }
+            } else if interrupted {
+                return Ok(false);
+            } else {
+                "side_effect.unknown"
+            };
+            if !interrupted {
+                set_side_effect(tx, key, SideEffectStatus::Unknown, None, now)?;
+            }
+            let kind = crate::KIND_SCHEDULED_TASKS;
+            match tx.get_record(kind, &notice.id)? {
+                Some(record) if pending_peer_notice(&record, &rec.digest) => {
+                    let mut body = serde_json::to_value(notice)?;
+                    if event == "side_effect.unknown" {
+                        // The refusal, spent on the attempt that was cut off, named the session
+                        // it came from. The words saved with it still do.
+                        body["prompt"] = record.body["prompt"].clone();
+                    }
+                    tx.cas_update(kind, &notice.id, record.generation, &body)?;
+                }
+                Some(_) => {}
+                None => {
+                    tx.put_record(kind, &notice.id, &serde_json::to_value(notice)?)?;
+                }
+            }
+            flight(tx, now, event, rec)?;
+            Ok(true)
         })
     }
 
@@ -1638,6 +1945,24 @@ impl ArcStore {
                 SideEffectStatus::Receipt => Ok(()),
                 SideEffectStatus::Attempted | SideEffectStatus::Unknown => {
                     set_side_effect(tx, key, SideEffectStatus::Receipt, Some(receipt), now_ms)?;
+                    if rec.is_peer_send()
+                        && let Some(mut check) = tx.get_record(
+                            crate::KIND_SCHEDULED_TASKS,
+                            &PeerWait::notice_id(&rec.digest),
+                        )?
+                        && pending_peer_notice(&check, &rec.digest)
+                    {
+                        check.body["enabled"] = json!(false);
+                        check.body["status"] = json!("cancelled");
+                        check.body["next_run_ms"] = Value::Null;
+                        check.body["prompt"] = json!("Peer delivery confirmed.");
+                        tx.cas_update(
+                            crate::KIND_SCHEDULED_TASKS,
+                            &check.id,
+                            check.generation,
+                            &check.body,
+                        )?;
+                    }
                     flight(
                         tx,
                         now_ms,
@@ -1729,8 +2054,8 @@ impl ArcStore {
 
     /// Gives up on every send whose delivery has been `unknown` since before `before_ms`: no
     /// receipt came and nothing reconciles it, so it is cleared and flown as
-    /// `side_effect.given_up`. Returns how many. A phone call stays unknown, since a cleared one
-    /// may be dialed again.
+    /// `side_effect.given_up`. Returns how many. A phone call or a direct peer send stays
+    /// fenced, since a cleared one may be tried again.
     pub fn give_up_unknown(&self, before_ms: u64, now_ms: u64) -> Result<usize> {
         let before = to_i64(before_ms, "before_ms")?;
         self.transaction(|tx| {
@@ -1738,7 +2063,8 @@ impl ArcStore {
                 .conn()
                 .prepare(
                     "SELECT idempotency_key FROM side_effect_journal \
-                     WHERE status = 'unknown' AND resolved_at_ms < ?1 AND action <> 'voice_call'",
+                     WHERE status = 'unknown' AND resolved_at_ms < ?1 AND action <> 'voice_call' \
+                     AND NOT (action = 'sense.outbound' AND can_reconcile AND NOT supports_idempotency)",
                 )?
                 .query_map(params![before], |r| r.get(0))?
                 .collect::<std::result::Result<_, _>>()?;
@@ -1866,10 +2192,7 @@ fn begin_side_effect_in_tx(
         Some(rec) if rec.digest != a.digest => Err(ArcError::DigestMismatch {
             key: a.idempotency_key.into(),
         }),
-        Some(rec)
-            if rec.status == SideEffectStatus::Cleared
-                && !terminal_refusal(tx, a.idempotency_key)? =>
-        {
+        Some(rec) if can_reopen(tx, &rec)? => {
             let attempt = rec.attempts + 1;
             tx.conn().execute(
                 "UPDATE side_effect_journal SET status = 'attempted', attempts = ?1, \

@@ -450,12 +450,59 @@ fn a_busy_peer_is_retryable_and_never_relayed() {
     );
     assert_eq!(
         err.data,
-        Some(json!({"verdict": "refused", "peer_code": -32012}))
+        Some(json!({"verdict": "refused", "peer_code": -32012, "whole_message": true}))
     );
     let err = rig.send("k-down").unwrap_err();
     assert_eq!(err.code, code::RETRYABLE);
     assert!(err.message.contains("host unavailable"), "{}", err.message);
     assert!(queued.lock().unwrap().is_empty());
+}
+
+#[test]
+fn busy_requires_a_correlated_whole_refusal_and_does_not_break_local_health() {
+    let busy = r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012,"message":"busy"}}"#;
+    let (url, _) = peer(vec![
+        (429, busy),
+        (429, busy),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32012,"message":"busy"}}"#,
+        ),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":$ID,"result":{},"error":{"code":-32012,"message":"busy"}}"#,
+        ),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012,"message":"busy","data":{"partial":true}}}"#,
+        ),
+        (
+            429,
+            r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012,"message":"busy","partial":true}}"#,
+        ),
+        (429, r#"{"jsonrpc":"2.0","id":$ID,"error":{"code":-32012}}"#),
+        (200, busy),
+    ]);
+    let rig = Rig::new(Some(&url), None);
+    for key in ["one", "two"] {
+        let err = rig.send(key).unwrap_err();
+        assert_eq!(err.data.unwrap()["whole_message"], true);
+    }
+    assert_eq!(
+        rig.handler.health().report(true).consecutive_send_failures,
+        0
+    );
+    for key in [
+        "no-id",
+        "both",
+        "partial",
+        "extra",
+        "incomplete",
+        "wrong-status",
+    ] {
+        let err = rig.send(key).unwrap_err();
+        assert_ne!(err.data.unwrap()["whole_message"], true);
+    }
 }
 
 #[test]
