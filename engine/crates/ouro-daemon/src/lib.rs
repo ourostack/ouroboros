@@ -149,6 +149,7 @@ pub use synthetic::{SYNTHETIC_PROVIDER, SyntheticModel};
 
 pub const ENGINE_NAME: &str = "ouroboros-v2";
 pub const ENGINE_VERSION: &str = ouro_core::build::VERSION;
+pub const PLUGIN_CHECK: &str = "plugins_and_skills_valid";
 
 /// Why a pause or resume wasn't made.
 fn superseded(action: &str) -> DaemonError {
@@ -3530,7 +3531,7 @@ impl Daemon {
             json!({"check": "outward_lane_complete", "ok": self.bundle().agent.outward.is_complete()}),
             json!({"check": "inner_lane_complete", "ok": self.bundle().agent.inner.is_complete()}),
             json!({"check": "no_blocking_diagnostics", "ok": !self.bundle().has_errors()}),
-            json!({"check": "plugins_and_skills_valid", "ok": plugin_problems.is_empty()}),
+            json!({"check": PLUGIN_CHECK, "ok": plugin_problems.is_empty()}),
         ];
         // What turns will run: a broken `hooks.json` stops every turn.
         let hooks = match self.load_hooks() {
