@@ -1210,6 +1210,9 @@ mod tests {
                 .is_string()
         );
         let inspected = call("cli:worker", Trust::Family, json!({"check":offer}));
+        // Some models fill in every field, with a blank in the ones they don't use.
+        let filled = json!({"check":offer, "accept":"", "component":"", "evidence":null});
+        assert_eq!(call("cli:worker", Trust::Family, filled), inspected);
         println!("Check: {inspected}");
         assert_eq!(inspected["path"], first["path"]);
         assert_eq!(
