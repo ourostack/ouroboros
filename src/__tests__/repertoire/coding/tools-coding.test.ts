@@ -308,6 +308,7 @@ describe("coding tool contracts", () => {
         workdir: "/Users/test/AgentWorkspaces/ouroboros",
         prompt: "execute",
         taskRef: "task-auto",
+        turn: expect.any(String),
       },
       existingSessions: [],
       activeWorkFrame,
