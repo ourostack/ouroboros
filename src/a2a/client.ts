@@ -6,6 +6,9 @@ import { A2A_REPLY_HEARTBEAT_MS, A2A_TURN_TIMEOUT_MS } from "./config"
 import { openChatMessage, sealChatMessage } from "./sealed-chat"
 import type { A2AAgentCard, A2AJsonRpcRequest, A2AJsonRpcResponse, A2AMessage, A2ATask } from "./types"
 
+// Queue + turn + one heartbeat for transit: Copilot 2026-12-27, bound a peer that keeps writing but never answers; derived.
+const REPLY_TIMEOUT_MS = 2 * A2A_TURN_TIMEOUT_MS + A2A_REPLY_HEARTBEAT_MS
+
 /** The trimmed `did:key` a card serves, or undefined when the card is did-less. */
 export function cardDid(card: A2AAgentCard): string | undefined {
   const did = card.did
@@ -68,12 +71,19 @@ export class A2ARpcError extends Error {
  * POST one JSON-RPC request. A strict send needs a response to this request, not a proxy page or another call's
  * answer. In particular, only a matching method-not-found can justify sending with the other spelling.
  */
-export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, protocolVersion = "1.0", options: { strict?: boolean; signal?: AbortSignal } = {}): Promise<A2AJsonRpcResponse> {
+export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, protocolVersion = "1.0", options: { strict?: boolean; signal?: AbortSignal; waitForTurn?: boolean } = {}): Promise<A2AJsonRpcResponse> {
+  // A signal alone cannot extend fetch's idle windows. Older peers and buffering proxies may send nothing until
+  // the final answer. Compose with the current dispatcher for this POST only; leave all other requests alone.
+  const dispatcher = options.waitForTurn
+    ? (await import("undici")).getGlobalDispatcher().compose((dispatch) => (opts, handler) =>
+        dispatch({ ...opts, headersTimeout: REPLY_TIMEOUT_MS, bodyTimeout: REPLY_TIMEOUT_MS }, handler))
+    : undefined
   const response = await fetchImpl(endpointUrl, {
     method: "POST",
-    redirect: "error",
+    ...(options.strict ? { redirect: "error" } : {}),
     headers: { "content-type": "application/json", "A2A-Version": protocolVersion },
     body: JSON.stringify(request),
+    ...(dispatcher ? { dispatcher } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   })
   if (!response.ok) {
@@ -83,15 +93,19 @@ export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcReques
     throw new A2AHttpStatusError(response.status, response.statusText, !!answer)
   }
   if (!options.strict) return await response.json() as A2AJsonRpcResponse
-  const answer = parseJsonRpcEnvelope(await response.text())
-  if (!answer || answer.id !== request.id) throw new A2AHttpStatusError(response.status, `${response.statusText}, not a JSON-RPC answer`, !!answer)
+  const text = await response.text()
+  const answer = parseJsonRpcEnvelope(text)
+  if (!answer || answer.id !== request.id) {
+    // A stream that ended after only the heartbeat is not evidence the agent was unreachable.
+    throw new A2AHttpStatusError(response.status, `${response.statusText}, not a JSON-RPC answer`, !!answer || !text.trim())
+  }
   return answer
 }
 
 /** A response without a usable RPC answer. An answer with a different id does not prove non-delivery. */
 export class A2AHttpStatusError extends Error {
   readonly status: number
-  constructor(status: number, statusText: string, readonly unmatchedReply = false) {
+  constructor(status: number, statusText: string, readonly deliveryUncertain = false) {
     super(`A2A JSON-RPC request failed (${status} ${statusText})`)
     this.status = status
   }
@@ -115,16 +129,15 @@ function methodNotFound(response: A2AJsonRpcResponse): boolean {
 /** A waiting send is one action. Losing its reply is not a reason to send it a second time. */
 async function postWaitingMessage(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, version: string, signal?: AbortSignal): Promise<A2AJsonRpcResponse> {
   signal?.throwIfAborted()
-  // Queue + turn + one heartbeat for transit: Copilot 2026-12-27, bound a peer that keeps writing but never answers; derived.
-  const deadline = AbortSignal.timeout(2 * A2A_TURN_TIMEOUT_MS + A2A_REPLY_HEARTBEAT_MS)
+  const deadline = AbortSignal.timeout(REPLY_TIMEOUT_MS)
   try {
     return await postJsonRpc(endpointUrl, request, fetchImpl, version, {
-      strict: true, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      strict: true, waitForTurn: true, signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
     })
   } catch (error) {
     signal?.throwIfAborted()
-    const reason = deadline.aborted ? "timed out waiting for the reply" : error instanceof A2AHttpStatusError ? error.message : "lost the connection before receiving the reply"
-    throw new Error(`A2A: ${reason}. The action may already have run. Check with the peer before sending again.`, { cause: error })
+    const reason = deadline.aborted ? "Timed out waiting for the A2A reply" : error instanceof A2AHttpStatusError ? error.message : "Lost the connection before receiving the A2A reply"
+    throw new Error(`${reason}. The action may already have run. Check with the peer before sending again.`, { cause: error })
   }
 }
 
@@ -234,9 +247,10 @@ export async function postA2AMessageEnvelope(input: {
     message: "posting sealed A2A message envelope (direct rung)",
     meta: { endpointUrl: input.endpointUrl },
   })
-  let rpc = await postJsonRpc(input.endpointUrl, request, fetchImpl, "0.3", { strict: true })
+  const options = { strict: true, waitForTurn: true, signal: AbortSignal.timeout(REPLY_TIMEOUT_MS) }
+  let rpc = await postJsonRpc(input.endpointUrl, request, fetchImpl, "0.3", options)
   if (methodNotFound(rpc)) {
-    rpc = await postJsonRpc(input.endpointUrl, { ...request, method: "SendMessage" }, fetchImpl, "1.0", { strict: true })
+    rpc = await postJsonRpc(input.endpointUrl, { ...request, method: "SendMessage" }, fetchImpl, "1.0", options)
   }
   if ("error" in rpc) {
     throw new A2ARpcError(rpc.error)
