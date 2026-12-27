@@ -2392,18 +2392,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let daemon = if uses_synthetic {
             daemon
         } else {
-            if let Err(why) = prepare_desk(&daemon, DESK_AT_START) {
-                return refused(Box::new(failure(
-                    "up",
-                    "desk_startup_error",
-                    why,
-                    format!(
-                        "check the connection to GitHub and run `{TOOL_NAME} up --bundle {} --foreground`",
-                        root.display()
-                    ),
-                )));
-            }
-            daemon.with_startup_desk(user_home_dir())
+            prepare_desk(&daemon, DESK_AT_START);
+            daemon.with_desk(user_home_dir())
         };
         #[cfg(windows)]
         if let Err(error) = daemon.observe_commands() {
@@ -3756,9 +3746,13 @@ const UP_ANSWERS: Duration = restart_cli::COMES_BACK;
 /// 45 s: Copilot 2026-12-27, reserve the usual 15 seconds for the rest of startup; derived.
 const DESK_AT_START: Duration = UP_ANSWERS.saturating_sub(Duration::from_secs(15));
 
-/// Fetch the pinned Desk and named plugins before `with_desk` takes the first skill snapshot.
-/// An offline agent can still start after a failed fetch, but not partway through a slow one.
-fn prepare_desk(daemon: &Daemon, limit: Duration) -> Result<(), String> {
+/// Gets Node, which Desk and many tool servers run on, if this computer lacks it, makes the agent's
+/// own desk, and fetches the Desk this build pins and the plugins the agent names, before a daemon
+/// starts, so its first turn has their skills. The daemon starts without them when that takes longer
+/// than `limit` or fails: an agent on a slow line still answers, and gets the skills once they come.
+/// Node is tried until it comes, and the servers that wait for it then start; Desk's own servers get
+/// it if it isn't there when they start.
+fn prepare_desk(daemon: &Daemon, limit: Duration) {
     /// As long as a voice note's or a video's tools wait (`MediaPolicy::set_up_retry`).
     const TRY_AGAIN: Duration = Duration::from_secs(60);
     let home = user_home_dir();
@@ -3809,16 +3803,18 @@ fn prepare_desk(daemon: &Daemon, limit: Duration) -> Result<(), String> {
             )
             .attr("error", why),
         );
-    })
+    });
 }
 
+/// Waits for Node a little, and for Desk and the plugins up to `limit`. `warn` hears of each that
+/// didn't come.
 fn finish_desk(
     node: mpsc::Receiver<Result<(), String>>,
     fetched: mpsc::Receiver<Result<(), String>>,
     start: Instant,
     limit: Duration,
     mut warn: impl FnMut(String),
-) -> Result<(), String> {
+) {
     match node.recv_timeout(NODE_AT_START.min(limit).saturating_sub(start.elapsed())) {
         Ok(Ok(())) => {}
         Ok(Err(why)) => warn(why),
@@ -3830,16 +3826,13 @@ fn finish_desk(
         }
     }
     match fetched.recv_timeout(limit.saturating_sub(start.elapsed())) {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(why)) => {
-            warn(why);
-            Ok(())
-        }
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => warn(why),
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            Err("Desk and plugin setup did not finish before the startup deadline".into())
+            warn("the download is slow and goes on in the background".into());
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            Err("Desk and plugin setup stopped without reporting a result".into())
+            warn("Desk and plugin setup stopped without reporting a result".into());
         }
     }
 }
@@ -6358,17 +6351,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn node_cannot_admit_a_turn_while_desk_is_still_loading() {
+    fn node_does_not_stand_in_for_desk_and_a_slow_desk_does_not_stop_the_daemon() {
         let (node_done, node) = mpsc::channel();
         let (_held, fetched) = mpsc::channel();
         node_done.send(Err("Node unavailable".into())).unwrap();
         node_done.send(Ok(())).unwrap();
         let mut warnings = Vec::new();
-        let result = finish_desk(node, fetched, Instant::now(), Duration::ZERO, |why| {
+        finish_desk(node, fetched, Instant::now(), Duration::ZERO, |why| {
             warnings.push(why);
         });
-        assert_eq!(warnings, ["Node unavailable"]);
-        assert!(result.unwrap_err().contains("deadline"));
+        assert_eq!(warnings[0], "Node unavailable");
+        assert!(warnings[1].contains("in the background"), "{warnings:?}");
     }
 
     #[test]
@@ -6376,15 +6369,11 @@ mod tests {
         let (_, node) = mpsc::channel();
         let (_, fetched) = mpsc::channel();
         let mut warnings = Vec::new();
-        let result = finish_desk(node, fetched, Instant::now(), DESK_AT_START, |why| {
+        finish_desk(node, fetched, Instant::now(), DESK_AT_START, |why| {
             warnings.push(why);
         });
         assert!(warnings[0].contains("Node setup stopped"));
-        assert!(
-            result
-                .unwrap_err()
-                .contains("Desk and plugin setup stopped")
-        );
+        assert!(warnings[1].contains("Desk and plugin setup stopped"));
     }
 
     #[test]
@@ -6399,8 +6388,7 @@ mod tests {
                     done.send(result.clone()).unwrap();
                 }
                 warnings.push(why);
-            })
-            .unwrap();
+            });
             assert!(warnings[0].contains("Node"));
             assert_eq!(warnings.get(1), result.as_ref().err());
         }

@@ -2156,8 +2156,6 @@ pub struct BundleExtensions {
     /// The plugins `agent.json` names that weren't on this machine when these were loaded, and
     /// the home folder they come to.
     pub(crate) absent: Vec<(PathBuf, String)>,
-    /// A late download must not silently change an offline daemon's initial skill set.
-    pub(crate) unavailable_at_start: BTreeMap<String, String>,
 }
 
 impl BundleExtensions {
@@ -2171,7 +2169,6 @@ impl BundleExtensions {
         self.plugin_diagnostics
             .iter()
             .cloned()
-            .chain(self.unavailable_at_start.values().cloned())
             .chain(absent)
             .collect()
     }
@@ -2257,7 +2254,6 @@ impl BundleExtensions {
             plugin_diagnostics,
             skill_notes,
             absent: Vec::new(),
-            unavailable_at_start: Default::default(),
         }
     }
 
