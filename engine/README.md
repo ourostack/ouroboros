@@ -185,6 +185,8 @@ An agent whose bundle has `sync.enabled` in `agent.json` can run on several mach
 
 #### Work that belongs to one machine
 
+When another copy is known on a different machine, `local_machine:` tells the agent which machine's files and apps are local, using the name in its matching `~/.ouro-cli/machine.json` record. It appears only in the current model request for the agent's own work or a chat with the full now board. A single machine, an unknown name, a restricted chat or a scheduled delivery to a chat gets no line.
+
 A scheduled task belongs to the machine it was made on, because its files are probably there. A habit's file is the same on every machine, so it says where it belongs: `machine: <name or id>` in its frontmatter, or `tune_habit` with `machine`. A habit that names no machine runs on any copy, in the order above. `list_scheduled_tasks` shows the machine of each task and habit.
 
 The other copies leave that work alone while the machine's note is less than 3 minutes old, even if the machine is busy or restarting. After that any copy runs it, so a machine that is off holds nothing up. If the machine's own run stands still for 3 minutes, another copy takes that over too.

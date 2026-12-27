@@ -103,6 +103,18 @@ impl View<'_> {
                 .eq(group.participants.iter().map(|p| Some(p.handle.as_str())))
     }
 
+    /// A scheduled delivery's audience isn't known from the task creator's trust.
+    pub(crate) fn local_machine(&self, private_work: bool) -> Option<String> {
+        let copies = self.copies.filter(|_| self.whole || private_work)?;
+        if let Some(id) = self.session.strip_prefix("scheduled:") {
+            let task = self.arc.get_scheduled_task(id).ok()??.body;
+            if task.target_sense.is_some() || task.target_conversation_id.is_some() {
+                return None;
+            }
+        }
+        copies.local_name_with_peers()
+    }
+
     /// The board a turn starts with.
     pub(crate) fn board(&self, now_ms: u64, desk: Option<&Desk>) -> NowBoard {
         let Self {

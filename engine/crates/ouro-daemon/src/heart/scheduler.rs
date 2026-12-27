@@ -1962,10 +1962,12 @@ impl HabitRunner for LiveHabitRunner {
             &session,
             self.sink.as_ref(),
             self.clock.as_ref(),
-            crate::TurnGuard {
-                start: own,
-                evidence_first: true,
-            },
+            crate::TurnGuard::opening(
+                own,
+                &evidence,
+                view.local_machine(trust == Trust::Own),
+                &self.redactor,
+            ),
             (trust, None),
         );
         let deps = TurnDeps {

@@ -1851,15 +1851,37 @@ fn until_first_output(mut stream: ModelStream) -> std::result::Result<ModelStrea
 /// tells the model only the harness writes `<turn_context>` blocks, so every look-alike tag the
 /// sender adds is made inert ([`neutralize_turn_context_tags`]) before the model sees it or the
 /// session is saved.
-#[derive(Clone, Copy)]
 struct TurnGuard {
     /// Index of the turn's first message in the loop's history.
     start: usize,
     /// Whether that message opens with the turn's own evidence, the one block left as it is.
     evidence_first: bool,
+    /// The opening with this machine's name, only for the model. The next turn in
+    /// this chat may run on another machine or have a different audience.
+    local_context: Option<String>,
 }
 
 impl TurnGuard {
+    fn opening(
+        start: usize,
+        evidence: &str,
+        machine: Option<String>,
+        redactor: &SecretRedactor,
+    ) -> Self {
+        let local_context = machine
+            .filter(|name| redactor.redact(name) == *name)
+            .and_then(|name| {
+                ouro_mind::prompt::render_turn_context(&format!(
+                    "local_machine: {name}\n{evidence}"
+                ))
+            });
+        Self {
+            start,
+            evidence_first: true,
+            local_context,
+        }
+    }
+
     /// `history` with look-alike tags defused in the text the user side added from `start` on,
     /// except the turn's evidence. Borrowed when there was nothing to defuse.
     fn apply<'h>(&self, history: &'h [Message]) -> Cow<'h, [Message]> {
@@ -2009,9 +2031,17 @@ impl<'a> TrimmingExecutor<'a> {
         measured: &Arc<AtomicU64>,
     ) -> std::result::Result<ModelStream, ModelError> {
         let stream = match messages {
-            None => self.inner.complete(request, cancel)?,
-            Some(messages) => {
-                let mut messages = messages.to_vec();
+            None if self.guard.local_context.is_none() => self.inner.complete(request, cancel)?,
+            messages => {
+                let mut messages = messages.unwrap_or(&request.messages).to_vec();
+                let dropped = request.messages.len() - messages.len();
+                if let Some(context) = &self.guard.local_context
+                    && let Some(start) = self.guard.start.checked_sub(dropped)
+                    && let Some(opening) = messages.get_mut(start)
+                    && turn_context_of(opening).is_some()
+                {
+                    opening.content[0] = ContentBlock::text(context);
+                }
                 apply_conversation_cache_checkpoint(&mut messages, 1);
                 let mut sent = ModelRequest::new(&request.lane, &request.model, messages);
                 sent.system = request.system.clone();
@@ -6480,8 +6510,8 @@ impl Daemon {
                 push_line(&mut evidence, &self.redactor.redact(&text));
             }
         }
-        // The evidence rides on the turn's own user message and is saved with it, so `system`
-        // stays byte-identical and every earlier turn goes out again exactly as it was cached.
+        // Evidence rides on the turn's own user message so `system` stays byte-identical.
+        // Only the current machine is added at send time, not saved with the conversation.
         self.append_caller_claims(req, &mut evidence);
         let user_message = attach_turn_context(&user_message, &evidence);
         let budget = self.budget(&cfg.model);
@@ -6522,16 +6552,19 @@ impl Daemon {
         }
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
+        let private_work = req.trust == Trust::Own && req.group.is_none();
         let looped = TrimmingExecutor::new(
             &model,
             budget,
             &req.session,
             log.as_ref(),
             self.clock.as_ref(),
-            TurnGuard {
-                start: turn_start,
-                evidence_first: true,
-            },
+            TurnGuard::opening(
+                turn_start,
+                &evidence,
+                view.local_machine(private_work),
+                &self.redactor,
+            ),
             (req.trust, answers.as_ref()),
         );
         let deps = self.deps(
@@ -7083,6 +7116,7 @@ impl Daemon {
             TurnGuard {
                 start: turn_start,
                 evidence_first: false,
+                local_context: None,
             },
             (req.trust, answers.as_ref()),
         );
