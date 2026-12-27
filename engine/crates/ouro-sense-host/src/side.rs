@@ -19,7 +19,9 @@
 //!
 //! The busy turn may stay stuck, so whoever a side turn answered hears how it stands again until
 //! that turn is over ([`Followed`]), first after [`NEWS_AFTER_MS`], then after twice as long each
-//! time.
+//! time. One that failed with nothing sent is tried again after [`ANSWER_AFTER_MS`], and that
+//! doubles too. A side turn that only follows up stops when someone writes, who comes first, and
+//! when the busy turn is over.
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
@@ -97,6 +99,8 @@ struct Followed {
     /// How long after that a side turn says how it stands. It doubles each time one tried, so one
     /// that keeps failing tries ever less often.
     wait_ms: u64,
+    /// The side turns that were on it, by key, oldest first.
+    sides: Vec<String>,
 }
 
 impl Followed {
@@ -112,6 +116,8 @@ pub(super) struct Unheard {
     waiting: Vec<(u64, Job)>,
     /// The messages a side turn was on.
     followed: Vec<Followed>,
+    /// The first message of the side turn that is following up now, and what stops it.
+    following: Option<(String, CancelToken)>,
     /// Whether the turn is writing something nobody sees yet.
     writing: bool,
     /// When the turn last started, or last waited for a model that is out.
@@ -119,20 +125,24 @@ pub(super) struct Unheard {
 }
 
 impl Unheard {
-    /// `job` came at `now`, and its sender is owed a word.
-    pub(super) fn owe(&mut self, job: Job, now: u64) {
+    /// `job` came at `now`, and its sender is owed a word. A side turn may have `told` them one.
+    pub(super) fn owe(&mut self, job: Job, told: bool, now: u64) {
         if job.key.starts_with(BACK) {
-            self.follow(job, now);
-        } else {
-            self.waiting.push((now, job));
+            self.follow(job, if told { NEWS_AFTER_MS } else { ANSWER_AFTER_MS }, now);
+            return;
+        }
+        self.waiting.push((now, job));
+        if let Some((_, stop)) = &self.following {
+            stop.cancel();
         }
     }
 
-    fn follow(&mut self, job: Job, since_ms: u64) {
+    fn follow(&mut self, job: Job, wait_ms: u64, since_ms: u64) {
         self.followed.push(Followed {
-            job,
             since_ms,
-            wait_ms: ANSWER_AFTER_MS,
+            wait_ms,
+            sides: job.side_turn.iter().cloned().collect(),
+            job,
         });
     }
 
@@ -140,6 +150,10 @@ impl Unheard {
     pub(super) fn retain(&mut self, still: impl Fn(&Job) -> bool) {
         self.waiting.retain(|(_, job)| still(job));
         self.followed.retain(|followed| still(&followed.job));
+        let over = |key: &str| !self.followed.iter().any(|f| f.job.key == key);
+        if let Some((_, stop)) = self.following.as_ref().filter(|(key, _)| over(key)) {
+            stop.cancel();
+        }
     }
 
     /// Something reached the chat at `at`.
@@ -179,6 +193,10 @@ struct Errand {
     again: bool,
     /// The messages it answers, all from one person.
     jobs: Vec<Job>,
+    /// The side turns that were on them before, by key, oldest first.
+    sides: Vec<String>,
+    /// What stops it.
+    stop: CancelToken,
     /// When the first came.
     since_ms: u64,
     /// How many of them, from the first, the busy turn hadn't read, so they are marked as taken.
@@ -196,6 +214,12 @@ impl Errand {
     /// Whether the busy turn has read none of them, so what they ask is the side turn's to do.
     fn takes(&self) -> bool {
         self.taken == self.jobs.len()
+    }
+
+    /// The key of the chat it is in.
+    fn chat_key(&self) -> String {
+        let p = &self.jobs[0].params;
+        conv_key(&p.transport, &p.conversation_id)
     }
 }
 
@@ -253,15 +277,22 @@ impl Conv {
         let taken = jobs.iter().take_while(|job| self.take(&job.key)).count();
         // What it takes is followed once it comes back.
         for job in &jobs[taken..] {
-            self.unheard.follow(job.clone(), now_ms);
+            (self.unheard).follow(job.clone(), ANSWER_AFTER_MS, now_ms);
         }
         let mut key = format!("side:{}", first.key);
+        let (mut sides, stop) = (Vec::new(), CancelToken::new());
         if again {
+            self.unheard.following = Some((first.key.clone(), stop.clone()));
             // One word covers all of theirs, and each such word is a message of its own.
             for followed in &mut self.unheard.followed {
                 if same(&followed.job) {
                     followed.wait_ms *= 2;
                     jobs.push(followed.job.clone());
+                    for side in &followed.sides {
+                        if !sides.contains(side) {
+                            sides.push(side.clone());
+                        }
+                    }
                 }
             }
             key += &format!("@{now_ms}");
@@ -275,6 +306,8 @@ impl Conv {
             key,
             again,
             jobs,
+            sides,
+            stop,
             since_ms,
             taken,
             chat: busy.session_id,
@@ -445,7 +478,7 @@ impl Host {
         };
         let pictures = errand.jobs.iter().flat_map(Job::read);
         let pictures = pictures.filter_map(|file| file.picture.as_ref());
-        let ck = conv_key(&p.transport, &p.conversation_id);
+        let ck = errand.chat_key();
         let last = errand.jobs.last().unwrap_or(first);
         let to = self.reply_to(last, &session_of(&ck, p));
         let request = TurnRequest {
@@ -453,7 +486,7 @@ impl Host {
             text: self.side_brief(errand),
             sender,
             attempt: 1,
-            cancel: CancelToken::new(),
+            cancel: errand.stop.clone(),
             media: pictures.map(|(staged, _)| staged.clone()).collect(),
             group: self.group_of(first),
             reply_to: to.clone(),
@@ -465,8 +498,9 @@ impl Host {
             takes: errand.takes(),
         };
         let text = match self.inner.runner.run_beside(&request, &beside) {
-            TurnReply::Text(text) => text,
             TurnReply::Sent => return "said",
+            _ if errand.stop.is_cancelled() => return "gave way",
+            TurnReply::Text(text) => text,
             TurnReply::Silent => return "said nothing",
             _ => return "failed",
         };
@@ -545,6 +579,12 @@ impl Host {
         Some((sent.receipt.is_some(), text))
     }
 
+    /// Whether the side turn that had `job` before may have told its sender something.
+    pub(super) fn side_told(&self, job: &Job) -> bool {
+        let side = job.side_turn.as_deref();
+        side.is_some_and(|side| self.side_words(side).is_some())
+    }
+
     /// What the side turn `key` wrote to the chat, for a turn that may otherwise say it again.
     fn side_wrote(&self, key: &str) -> Option<String> {
         let (arrived, text) = self.side_words(key)?;
@@ -582,21 +622,33 @@ impl Host {
         for job in &errand.jobs[..errand.taken] {
             self.give_again(job, side);
         }
+        // What may have arrived isn't tried again as if nothing had: that could say it twice.
+        let went = || self.side_words(side).is_some() || self.reached(p, errand.since_ms).is_some();
         let wait_ms = match ended {
             "said" | "said nothing" | "overtaken" => NEWS_AFTER_MS,
+            _ if went() => NEWS_AFTER_MS,
             _ => 0,
         };
+        let gave_way = ended == "gave way";
         let had: Vec<_> = (errand.jobs.iter())
             .flat_map(|job| [job.key.clone(), back_key(&job.key)])
             .collect();
         self.on_conv(ck, |conv| {
-            for (came, _) in &mut conv.unheard.waiting {
+            conv.unheard.following = None;
+            // One that gave way said nothing since they wrote, so they don't wait any longer.
+            for (came, _) in conv.unheard.waiting.iter_mut().filter(|_| !gave_way) {
                 *came = (*came).max(now + 1);
             }
             for followed in &mut conv.unheard.followed {
                 followed.since_ms = now + 1;
                 if had.contains(&followed.job.key) {
+                    if gave_way {
+                        followed.wait_ms /= 2;
+                    }
                     followed.wait_ms = followed.wait_ms.max(wait_ms);
+                    if !followed.sides.contains(side) {
+                        followed.sides.push(side.clone());
+                    }
                 }
             }
         });
@@ -660,6 +712,17 @@ impl Host {
                 "That turn was asked: \"{}\"\n",
                 clip(asked, RECOVERY_SEND_CHARS)
             );
+        }
+        let session = session(&errand.chat_key());
+        for side in &errand.sides {
+            let wrote = self.side_wrote(side);
+            let calls = self.inner.runner.did_beside(&session, side);
+            let calls = calls.filter(|calls| !calls.is_empty());
+            let calls = calls.map(|calls| format!("It made these calls: {}.", calls.join("; ")));
+            let told: Vec<_> = wrote.into_iter().chain(calls).collect();
+            if !told.is_empty() {
+                brief += &format!("A side turn before you: {}\n", told.join(" "));
+            }
         }
         brief += "They wrote:";
         for job in &errand.jobs {

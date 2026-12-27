@@ -1,0 +1,43 @@
+name: one-test
+on:
+  push:
+    branches: ["scratch/side-followed"]
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: |
+          set +e -uo pipefail
+          cp crates/ouro-sense-host/src/side.rs /tmp/side.rs; cp crates/ouro-sense-host/src/host.rs /tmp/host.rs
+          echo "=== with the fix"
+          cargo test -p ouro-sense-host > /tmp/new.txt 2>&1; new=$?
+          grep -aE '^test result|FAILED|panicked|^error|^warning: unused' /tmp/new.txt
+          [ $new = 0 ] || grep -aE -A25 '^error|panicked at' /tmp/new.txt | head -150
+          cargo clippy -p ouro-sense-host --all-targets -- -D warnings > /tmp/clippy.txt 2>&1; clip=$?; tail -25 /tmp/clippy.txt
+          echo "=== before the reader's fixes"
+          git fetch -q --depth=1 origin arimendelow/side-promise-is-followed-up
+          for f in side host; do git show FETCH_HEAD:engine/crates/ouro-sense-host/src/$f.rs > crates/ouro-sense-host/src/$f.rs; done
+          cargo test -p ouro-sense-host --test ouro-sense-host side:: > /tmp/old.txt 2>&1; old=$?
+          grep -aE '^test .*FAILED|^test result|^error' /tmp/old.txt
+          echo "old=$old new=$new clippy=$clip"
+          [ $old != 0 ] && [ $new = 0 ] && [ $clip = 0 ]
+
