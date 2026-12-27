@@ -2318,6 +2318,7 @@ async function runCountedTurn(
   const habitSession = options?.habitSession ?? baseToolContext?.habitSession
   const augmentedToolContext: ToolContext = {
         ...baseToolContext,
+        signal,
         supportedReasoningEfforts: providerRuntime.supportedReasoningEfforts,
         setReasoningEffort: (level: string) => { currentReasoningEffort = level; },
         activeWorkFrame: options?.activeWorkFrame,
@@ -2327,7 +2328,7 @@ async function runCountedTurn(
         selectCurrentTools,
         notesShown: new Set(),
       };
-  const trustedToolContext = options?.toolContext || turnOrientationFrame || habitSession ? augmentedToolContext : undefined
+  const trustedToolContext = options?.toolContext || turnOrientationFrame || habitSession || signal ? augmentedToolContext : undefined
   // For one call: executeTool calls beforeHandler only once its guards pass, just before the handler runs.
   const withDispatchNotice = (context: ToolContext, name: string): ToolContext => ({
     ...context,
