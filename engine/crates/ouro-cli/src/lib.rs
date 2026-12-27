@@ -1914,6 +1914,24 @@ fn model_for(
     }
 }
 
+/// Saves the pause where the daemon reads it, for when no daemon answers.
+fn save_pause(daemon: &Daemon, pause: bool) -> Result<(), String> {
+    daemon
+        .set_paused(pause)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Asks a daemon that answers to pause or resume. It gets as long as any quick request, not the
+/// minutes a turn may take.
+fn ask_to_pause(client: &ControlClient, pause: bool) -> Result<(), String> {
+    client
+        .clone()
+        .with_turn_timeout(ControlClient::DEFAULT_READ_TIMEOUT)
+        .action(if pause { "pause" } else { "resume" }, &json!({}))
+        .map(|_| ())
+}
+
 type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 
 /// The daemon a bundle's `state/daemon.json` names.
@@ -5327,19 +5345,32 @@ fn execute_for_bundle(
                 }
                 return Ok(sense_connect::telegram(&daemon, read_bounded_stdin(stdin)));
             }
-            let reached = Reached::look(daemon.bundle().root(), SOON);
-            let silent = matches!(reached, Reached::Silent(..));
-            let live = reached.live();
-            if has(p, "pause") || has(p, "resume") {
-                let want_pause = has(p, "pause");
-                let op_res = match &live {
-                    Some((_, client)) => client
-                        .action(if want_pause { "pause" } else { "resume" }, &json!({}))
-                        .map(|_| ()),
-                    None => daemon
-                        .set_paused(want_pause)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
+            let root = daemon.bundle().root();
+            let want = if has(p, "pause") {
+                Some(true)
+            } else if has(p, "resume") {
+                Some(false)
+            } else {
+                None
+            };
+            let mut reached = Reached::look(root, SOON);
+            if let Some(pause) = want {
+                let asked = match &reached {
+                    Reached::Live(_, client) => Some(ask_to_pause(client, pause)),
+                    _ => None,
+                };
+                let op_res = match asked {
+                    Some(Ok(())) => Ok(()),
+                    // It may have stopped answering since it was looked for, or only its answer
+                    // was lost. Asking twice does no more than asking once.
+                    Some(Err(_)) => {
+                        reached = Reached::look(root, SOON);
+                        match &reached {
+                            Reached::Live(_, client) => ask_to_pause(client, pause),
+                            _ => save_pause(&daemon, pause),
+                        }
+                    }
+                    None => save_pause(&daemon, pause),
                 };
                 if let Err(msg) = op_res {
                     let o = OutcomeBuilder::failed(
@@ -5366,12 +5397,17 @@ fn execute_for_bundle(
                     });
                 }
             }
-            let data = match &live {
-                Some((_, client)) => client
-                    .senses()
-                    .unwrap_or_else(|_| daemon.senses_snapshot(None)),
-                None => daemon.senses_snapshot(None),
+            let told = matches!(reached, Reached::Live(..));
+            let seen = match &reached {
+                Reached::Live(_, client) => client.senses().ok(),
+                _ => None,
             };
+            if told && seen.is_none() {
+                reached = Reached::look(root, SOON);
+            }
+            let silent = matches!(reached, Reached::Silent(..));
+            let asked = seen.is_some();
+            let data = seen.unwrap_or_else(|| daemon.senses_snapshot(None));
             let paused = data["paused"] == json!(true);
             let mut text = format!(
                 "{}; the notices it sends are {}",
@@ -5383,6 +5419,18 @@ fn execute_for_bundle(
                     "; the daemon is running but not answering, so which are connected isn't known",
                 );
             }
+            // Messages owed to a conversation go out when the daemon hears of a resume, or when
+            // their sense next reconnects.
+            let unheard = want.filter(|_| silent && !told);
+            match unheard {
+                Some(true) => text.push_str(
+                    ". The pause is saved, but the daemon hasn't confirmed it. It reads the setting before each notice",
+                ),
+                Some(false) => text.push_str(
+                    ". The resume is saved, but the daemon hasn't confirmed it. Some messages the pause held back may wait until it does",
+                ),
+                None => {}
+            }
             let mut out = OutcomeBuilder::done("senses", &text);
             out.target = Some(AxRef {
                 kind: "agent".into(),
@@ -5390,17 +5438,52 @@ fn execute_for_bundle(
                 name: None,
             });
             out.data = Some(data);
-            out.next = vec![next_step(
-                format!(
-                    "{TOOL_NAME} senses {} --json",
-                    if paused { "--resume" } else { "--pause" }
-                ),
-                if paused {
-                    "resume outbound notices"
-                } else {
-                    "pause outbound notices without calling a model"
-                },
-            )];
+            let holds = want.is_none_or(|pause| pause == paused);
+            let how = if asked {
+                Some("asked the running daemon")
+            } else if told && want.is_some() {
+                Some("the running daemon made the change")
+            } else if matches!(reached, Reached::Gone) {
+                Some(
+                    "read the setting saved in state/ouro.db, which the daemon reads when it starts; none is running",
+                )
+            } else {
+                None
+            };
+            out.postcondition = Postcondition {
+                checked: how.is_some(),
+                holds: how.map(|_| holds),
+                how: how
+                    .unwrap_or(
+                        "read the setting saved in state/ouro.db; the running daemon didn't answer",
+                    )
+                    .into(),
+            };
+            if unheard.is_some() || !holds {
+                out.state = OutcomeState::Uncertain;
+            }
+            out.next = vec![if let Some(pause) = unheard {
+                next_step(
+                    format!(
+                        "{TOOL_NAME} senses --bundle {} {} --json",
+                        root.display(),
+                        if pause { "--pause" } else { "--resume" }
+                    ),
+                    "ask again once the daemon answers, so it confirms this",
+                )
+            } else {
+                next_step(
+                    format!(
+                        "{TOOL_NAME} senses {} --json",
+                        if paused { "--resume" } else { "--pause" }
+                    ),
+                    if paused {
+                        "resume outbound notices"
+                    } else {
+                        "pause outbound notices without calling a model"
+                    },
+                )
+            }];
             ExecResult::Outcome {
                 outcome: Box::new(out),
                 text,
