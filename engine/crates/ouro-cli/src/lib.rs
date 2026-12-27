@@ -3161,13 +3161,23 @@ fn stop_error(command: &str, e: std::io::Error) -> ExecResult {
         "check `ouro-v2 status --bundle <path>` and `~/.ouro-cli/copies`, then retry `ouro-v2 down --bundle <path>`".into())))
 }
 
+/// The end of `down`'s answer when other machines couldn't be told of the stop.
+fn unsaid(warning: Option<&str>) -> String {
+    warning.map(|why| format!(" {why}.")).unwrap_or_default()
+}
+
 fn stopped_up(daemon: &Daemon, test_copy: bool) -> ExecResult {
     let agent = &daemon.bundle().agent.name;
     let kind = if test_copy { "test copy" } else { "daemon" };
-    if let Err(e) = daemon.bundle().root().canonicalize().and_then(|root| {
+    match daemon.bundle().root().canonicalize().and_then(|root| {
         copy_inventory::stopped(&root, Some(std::process::id()), daemon.clock().now_ms())
     }) {
-        return stop_error("up", e);
+        Ok(stop) => {
+            if let Some(why) = stop.warning {
+                eprintln!("{why}");
+            }
+        }
+        Err(e) => return stop_error("up", e),
     }
     let mut out = OutcomeBuilder::done("up", format!("{kind} for `{agent}` stopped cleanly."));
     out.data = Some(json!({"agent": agent, "stopped": true, "test_copy": test_copy}));
@@ -3249,15 +3259,18 @@ fn run_down(daemon: &Daemon, test_copy: bool) -> ExecResult {
         )
     });
     let Some(desc) = read_descriptor(root) else {
-        if let Err(e) = confirm(started) {
-            return stop_error("down", e);
-        }
+        let warning = match confirm(started) {
+            Ok(stop) => stop.warning,
+            Err(e) => return stop_error("down", e),
+        };
+        let stays = format!("{stays}{}", unsaid(warning.as_deref()));
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
         );
-        out.data =
-            Some(json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent}));
+        out.data = Some(
+            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "stop_warning": warning}),
+        );
         out.next = vec![next_step(
             format!(
                 "{TOOL_NAME} {up} --bundle {} --json",
@@ -3298,9 +3311,11 @@ fn run_down(daemon: &Daemon, test_copy: bool) -> ExecResult {
         return refused(Box::new(failure("down", "still_running", problem, fix)));
     }
     remove_descriptor(root, desc.pid);
-    if let Err(e) = confirm(Some(desc.pid)) {
-        return stop_error("down", e);
-    }
+    let warning = match confirm(Some(desc.pid)) {
+        Ok(stop) => stop.warning,
+        Err(e) => return stop_error("down", e),
+    };
+    let stays = format!("{stays}{}", unsaid(warning.as_deref()));
     let mut out = OutcomeBuilder::done(
         "down",
         if test_copy && shut_ok {
@@ -3332,6 +3347,7 @@ fn run_down(daemon: &Daemon, test_copy: bool) -> ExecResult {
         "pid": desc.pid,
         "was_running": shut_ok || by_launchd,
         "launch_agent": launch_agent,
+        "stop_warning": warning,
     }));
     out.next = vec![next_step(
         format!(
@@ -4776,10 +4792,11 @@ fn execute(
             None,
             ouro_core::Clock::now_ms(&ouro_core::SystemClock),
         ) {
-            Ok(true) => {
+            Ok(stop) if stop.confirmed || stop.warning.is_some() => {
                 let text = format!(
-                    "Confirmed the removed copy at {} is stopped.",
-                    bundle_dir.display()
+                    "Confirmed the removed copy at {} is stopped.{}",
+                    bundle_dir.display(),
+                    unsaid(stop.warning.as_deref())
                 );
                 return Ok(ExecResult::Outcome {
                     outcome: Box::new(OutcomeBuilder::done("down", &text)),
@@ -4787,7 +4804,7 @@ fn execute(
                 });
             }
             Err(e) => return Ok(stop_error("down", e)),
-            Ok(false) => {}
+            Ok(_) => {}
         }
     }
     let daemon = match Daemon::open(&bundle_dir) {

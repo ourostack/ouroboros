@@ -14,9 +14,10 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 mod shared;
-pub(crate) use shared::confirm_gone;
+pub(crate) use shared::{confirm_gone, named};
 
 const TEST: &str = "state/test-copy";
 
@@ -59,6 +60,9 @@ pub(crate) struct Start {
     copy_id: String,
     #[serde(default)]
     start_warning: Option<String>,
+    /// Its first start record is still on its way to the remote.
+    #[serde(default)]
+    sharing: bool,
     pid: u32,
     started_ms: u64,
     last_seen_ms: u64,
@@ -122,6 +126,16 @@ pub(crate) fn isolation_unconfirmed(root: &Path) -> bool {
     }
 }
 
+/// How long `up` waits to hear whether the start record reached the remote. The daemon already
+/// answers by then and keeps trying.
+const FIRST_WORD: Duration = Duration::from_secs(10);
+
+fn unshared(why: &str) -> String {
+    format!(
+        "couldn't leave this copy's start record on the bundle's git remote, so doctor on another machine may not show it ({why}). It answers all the same and keeps trying"
+    )
+}
+
 fn previous(root: &Path) -> io::Result<Option<Start>> {
     match read(&file(root)?) {
         Ok(record) => Ok(Some(record)),
@@ -140,9 +154,19 @@ impl Start {
         test_copy: bool,
     ) -> io::Result<Option<String>> {
         let bundle = daemon.bundle().root().canonicalize()?;
-        let registered = previous(&bundle)?.filter(|old| {
-            old.pid == desc.pid && old.stopped_ms.is_none() && old.test_copy == test_copy
-        });
+        let asked = Instant::now();
+        let registered = loop {
+            let found = previous(&bundle)?.filter(|old| {
+                old.pid == desc.pid && old.stopped_ms.is_none() && old.test_copy == test_copy
+            });
+            if !found.as_ref().is_some_and(|old| old.sharing) {
+                break found;
+            }
+            if asked.elapsed() >= FIRST_WORD {
+                return Ok(Some(unshared("no answer yet")));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         if let Some(old) = &registered
             && !test_copy
         {
@@ -179,7 +203,7 @@ impl Start {
         Ok(record.start_warning)
     }
 
-    pub(crate) fn register(daemon: &Daemon, test_copy: bool) -> io::Result<Self> {
+    pub(crate) fn register(daemon: &Daemon, test_copy: bool) -> io::Result<Running> {
         let bundle = daemon.bundle().root().canonicalize()?;
         let old = previous(&bundle)?;
         if test_copy {
@@ -202,15 +226,17 @@ impl Start {
                 record.failed_since_ms = old.failed_since_ms;
             }
         }
+        record.sharing = shared::shares(&record);
         record.save()?;
-        if let Err(why) = shared::publish(&record, None) {
-            eprintln!("copy start: {why}. Check `ouro-v2 doctor`.");
-            record.start_warning = Some(why.into());
-            if let Err(e) = record.save() {
-                eprintln!("could not record the start warning: {e}");
-            }
+        let mut running = Running {
+            shared_ms: record.last_seen_ms,
+            start: record,
+            word: None,
+        };
+        if running.start.sharing {
+            running.share();
         }
-        Ok(record)
+        Ok(running)
     }
 
     fn new(daemon: &Daemon, bundle: PathBuf, test_copy: bool) -> Self {
@@ -232,6 +258,7 @@ impl Start {
             // and no part of a local path appears in a ref.
             copy_id: ouro_core::random_hex(&ouro_core::OsRng, 16),
             start_warning: None,
+            sharing: false,
             test_copy,
             pid: std::process::id(),
             started_ms: now,
@@ -246,63 +273,134 @@ impl Start {
         fs::create_dir_all(directory()?)?;
         write(file(&self.bundle)?, self)
     }
+}
+
+/// This process's own copy, for as long as it runs.
+pub(crate) struct Running {
+    start: Start,
+    /// When the remote was last tried.
+    shared_ms: u64,
+    /// The try under way. Never waited for: a remote that is slow or gone must not hold up a
+    /// start, a stop or an answer.
+    word: Option<std::thread::JoinHandle<std::result::Result<(), String>>>,
+}
+
+impl Running {
+    fn share(&mut self) {
+        let bundle = self.start.bundle.clone();
+        self.word = Some(std::thread::spawn(move || {
+            shared::publish(&bundle, shared::PATIENT)
+        }));
+    }
+
+    /// Takes in how the last try went. Whether that changed what doctor and `up` say.
+    fn heard(&mut self) -> bool {
+        let Some(word) = self.word.take_if(|word| word.is_finished()) else {
+            return false;
+        };
+        let warning = match word.join() {
+            Ok(Ok(())) => None,
+            Ok(Err(why)) => Some(unshared(&why)),
+            Err(_) => Some(unshared("the try ended early")),
+        };
+        if let Some(why) = warning
+            .as_ref()
+            .filter(|_| self.start.start_warning != warning)
+        {
+            eprintln!("copy start: {why}");
+        }
+        let changed = self.start.sharing || self.start.start_warning != warning;
+        self.start.sharing = false;
+        self.start.start_warning = warning;
+        changed
+    }
 
     pub(crate) fn pulse(&mut self, daemon: &Daemon) {
         let now = daemon.clock().now_ms();
         let copies = daemon.copies();
         let problem = copies.and_then(|copies| copies.note_problem());
         let pending = problem.is_none()
-            && self.note_problem.is_some()
+            && self.start.note_problem.is_some()
             && copies.is_some_and(|copies| !copies.has_published());
         // #3913, 2026-12-27: three chances to hear from the daemon in the copies' existing
         // silence window; a note failure shows up on the first pass, not after that window.
-        let due = now.saturating_sub(self.last_seen_ms) >= SILENT / 3;
-        if !due && (pending || self.note_problem.as_deref() == problem.map(|(why, _)| why)) {
+        let due = now.saturating_sub(self.start.last_seen_ms) >= SILENT / 3;
+        let heard = self.heard();
+        if !due
+            && !heard
+            && (pending || self.start.note_problem.as_deref() == problem.map(|(why, _)| why))
+        {
             return;
         }
-        if ouro_daemon::read_descriptor(&self.bundle).is_none_or(|d| d.pid != self.pid) {
+        if ouro_daemon::read_descriptor(&self.start.bundle).is_none_or(|d| d.pid != self.start.pid)
+        {
             return;
         }
         if due {
-            self.last_seen_ms = now;
-            self.start_warning = shared::publish(self, None).err().map(String::from);
+            self.start.last_seen_ms = now;
         }
         if !pending {
-            self.note_problem = problem.map(|(why, _)| why.into());
-            self.failed_since_ms = problem.map(|(_, at)| self.failed_since_ms.unwrap_or(at));
+            self.start.note_problem = problem.map(|(why, _)| why.into());
+            self.start.failed_since_ms =
+                problem.map(|(_, at)| self.start.failed_since_ms.unwrap_or(at));
         }
-        if let Err(e) = self.save() {
+        if let Err(e) = self.start.save() {
             eprintln!("could not update the local copy inventory: {e}");
+        }
+        // After a failure, at the next heartbeat.
+        let every = if self.start.start_warning.is_some() {
+            SILENT / 3
+        } else {
+            shared::EVERY_MS
+        };
+        if due
+            && self.word.is_none()
+            && now.saturating_sub(self.shared_ms) >= every
+            && shared::shares(&self.start)
+        {
+            self.shared_ms = now;
+            self.share();
         }
     }
 }
 
+/// What came of recording a stop.
+#[derive(Default)]
+pub(crate) struct Stop {
+    /// This call is the one that recorded it.
+    pub confirmed: bool,
+    /// Why doctor on another machine may still name the copy.
+    pub warning: Option<String>,
+}
+
 /// Only an observed shutdown or an explicit `down` can retire a start. The old daemon's
 /// shutdown can finish after its replacement has started.
-pub(crate) fn stopped(root: &Path, pid: Option<u32>, now: u64) -> io::Result<bool> {
+pub(crate) fn stopped(root: &Path, pid: Option<u32>, now: u64) -> io::Result<Stop> {
     let Some(record) = previous(root)? else {
-        return Ok(false);
+        return Ok(Stop::default());
     };
-    if record.stopped_ms.is_some() || pid.is_some_and(|pid| pid != record.pid) {
-        return Ok(false);
+    if pid.is_some_and(|pid| pid != record.pid) {
+        return Ok(Stop::default());
     }
-    if pid.is_none() && ouro_core::turn::is_os_pid_alive(record.pid) {
-        return Err(io::Error::other(format!(
-            "no daemon descriptor, but process {} still exists; check that process before confirming a stop",
-            record.pid
-        )));
+    let confirmed = record.stopped_ms.is_none();
+    if confirmed {
+        if pid.is_none() && ouro_core::turn::is_os_pid_alive(record.pid) {
+            return Err(io::Error::other(format!(
+                "no daemon descriptor, but process {} still exists; check that process before confirming a stop",
+                record.pid
+            )));
+        }
+        // A late stop never replaces the start it is reporting on, or a newer one.
+        write(
+            file(root)?.with_extension("stopped"),
+            &(record.pid, record.started_ms, now),
+        )?;
     }
-    // A late stop never replaces the start it is reporting on, or a newer one.
-    write(
-        file(root)?.with_extension("stopped"),
-        &(record.pid, record.started_ms, now),
-    )?;
-    if !record.copy_id.is_empty()
-        && let Err(why) = shared::publish(&record, Some(now))
-    {
-        eprintln!("copy stopped locally, but the shared stop could not be recorded: {why}");
-    }
-    Ok(true)
+    // Also when the stop is known here already: the remote may not have it yet.
+    let warning = shared::publish(root, shared::BRIEF).err().map(|why| {
+        format!("Couldn't say so on the bundle's git remote, so doctor on another machine may still name this copy ({why}). `ouro-v2 down` tries again")
+    });
+    Ok(Stop { confirmed, warning })
 }
 
 fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
