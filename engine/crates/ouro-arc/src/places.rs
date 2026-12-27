@@ -111,9 +111,11 @@ impl Source {
 }
 
 /// A line of a diary or friend file is known by its words, for the files are plain text that git
-/// merges, people edit and the agent moves lines between: neither file nor position lasts.
-fn line_key(line: &str) -> String {
-    format!("lines/{}", sha256_hex(line.trim().as_bytes()))
+/// merges, people edit and the agent moves lines between: neither file nor position lasts. Each
+/// machine has records of its own, so two that write the same words never disagree over a file.
+fn line_key(machine: &str, line: &str) -> String {
+    let known_by = format!("{machine}\n{}", line.trim());
+    format!("lines/{}", sha256_hex(known_by.as_bytes()))
 }
 
 // Both a kind (obligations/inner) and an id may contain slashes.
@@ -180,24 +182,20 @@ impl ArcStore {
         self.read_transaction(|tx| tx.saved_source(kind, id))
     }
 
-    /// Keeps where each line of `text` comes from. Called before the text is saved, so that no line
-    /// is ever there with its source lost on the way. The same words from two places are from
-    /// neither for certain, nor are those already written with no place kept, which `written`
-    /// tells of.
-    pub fn keep_line_sources(
-        &self,
-        text: &str,
-        source: &Source,
-        written: impl Fn(&str) -> bool,
-    ) -> Result<()> {
+    /// Keeps where each line of `text`, about to be written on this machine, comes from. Called
+    /// before the text is saved, so that no line is ever there with its source lost on the way.
+    /// The same words from two places are from neither for certain.
+    pub fn keep_line_sources(&self, text: &str, source: &Source) -> Result<()> {
+        let value = serde_json::to_value(source)?;
         let unknown = serde_json::to_value(Source::default())?;
-        let source_value = serde_json::to_value(source)?;
         self.transaction(|tx| {
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let key = line_key(line);
+            let Some(machine) = remembered(tx)? else {
+                return Ok(());
+            };
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let key = line_key(&machine, line);
                 match tx.get_record(SOURCES, &key)? {
-                    None if written(line) => tx.put_record(SOURCES, &key, &unknown)?,
-                    None => tx.put_record(SOURCES, &key, &source_value)?,
+                    None => tx.put_record(SOURCES, &key, &value)?,
                     Some(kept) => {
                         let known = serde_json::from_value::<Source>(kept.body);
                         if known.is_ok_and(|known| known.agrees_with(source)) {
@@ -211,9 +209,22 @@ impl ArcStore {
         })
     }
 
-    /// Where a line of a diary or friend file comes from.
-    pub fn line_source(&self, line: &str) -> Result<Source> {
-        self.read_transaction(|tx| tx.source_at(&line_key(line)))
+    /// Where `line` comes from, if this machine wrote it. `lines` is every line now in the diary
+    /// and notes: words there twice may also be from before this was kept, from another machine or
+    /// from somebody's own edit, so nobody can say which of them the kept source is for.
+    pub fn line_source<'a>(
+        &self,
+        line: &str,
+        lines: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Source> {
+        let same = lines.into_iter().filter(|l| l.trim() == line.trim());
+        if same.take(2).count() != 1 {
+            return Ok(Source::default());
+        }
+        self.read_transaction(|tx| match remembered(tx)? {
+            Some(machine) => tx.source_at(&line_key(&machine, line)),
+            None => Ok(Source::default()),
+        })
     }
 
     /// An old peer's task may arrive before the note with its source. Do not rewrite the
