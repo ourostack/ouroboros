@@ -183,6 +183,9 @@ impl HandOff {
     }
 }
 
+/// How the id of every handed-off job begins.
+const PREFIX: &str = "handoff-";
+
 /// The job kept for scheduled task `id`, if it is one that was handed off.
 pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
     let rec = arc.get_record(KIND_HAND_OFFS, id).ok()??;
@@ -190,9 +193,10 @@ pub(crate) fn of(arc: &ArcStore, id: &str) -> Option<HandOff> {
 }
 
 /// Whether task `id` is a handed-off job or the wake that tells of one.
-pub(crate) fn is_of_one(arc: &ArcStore, id: &str) -> bool {
-    let told = id.strip_prefix("wake-").and_then(|id| id.rsplit_once('-'));
-    of(arc, id).is_some() || told.is_some_and(|(job, _)| of(arc, job).is_some())
+///
+/// The id says so, because another machine has the wake without the record of its job.
+pub(crate) fn is_of_one(id: &str) -> bool {
+    id.strip_prefix("wake-").unwrap_or(id).starts_with(PREFIX)
 }
 
 /// Changes job `id` and its task in one transaction. `change` says no with why.
@@ -282,7 +286,7 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
             .ok_or("`tries` is how many copies of the job run side by side, from 1")?,
     };
     let asker = ouro_hands::chat_of(Some(store), ctx);
-    let made = format!("handoff-{now_ms}-{}", random_hex(&OsRng, 4));
+    let made = format!("{PREFIX}{now_ms}-{}", random_hex(&OsRng, 4));
     let mut ids = Vec::new();
     let mut rows = Vec::new();
     for nth in 1..=tries {
@@ -484,12 +488,9 @@ pub(crate) fn went(arc: &ArcStore, id: &str, read: &HandOff, went: Went<'_>) -> 
         // Words that came later start it again anyway, and these go with them.
         if job.said.last().is_none_or(|s| s.n <= known) {
             // Otherwise words start it again once, and never one that can't get on.
-            let failed = stopped.is_some();
-            let (lost, kept) = std::mem::take(&mut job.said)
-                .into_iter()
-                .partition::<Vec<_>, _>(|s| failed || s.tried);
-            job.said = kept;
-            if !lost.is_empty() {
+            let give_up = stopped.is_some() || job.said.iter().all(|s| s.tried);
+            let lost = give_up.then(|| std::mem::take(&mut job.said));
+            if let Some(lost) = lost.filter(|l| !l.is_empty()) {
                 let why = stopped.get_or_insert_with(|| "its turn ended before it began".into());
                 for said in lost {
                     why.push_str(&format!("; it didn't get to \"{}\"", said.text));
