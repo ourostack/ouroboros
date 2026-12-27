@@ -214,6 +214,7 @@ describe("coding tool contracts", () => {
     })
 
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "claude",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -312,6 +313,7 @@ describe("coding tool contracts", () => {
       activeWorkFrame,
     })
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "codex",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -353,6 +355,7 @@ describe("coding tool contracts", () => {
 
     expect(prepareCodingContextPack).not.toHaveBeenCalled()
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "codex",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -393,6 +396,7 @@ describe("coding tool contracts", () => {
 
     expect(prepareCodingContextPack).toHaveBeenCalledOnce()
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "codex",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -433,6 +437,7 @@ describe("coding tool contracts", () => {
 
     expect(prepareCodingContextPack).toHaveBeenCalledOnce()
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "codex",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -700,6 +705,7 @@ describe("coding tool contracts", () => {
     )
 
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "codex",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -759,6 +765,7 @@ describe("coding tool contracts", () => {
     )
 
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "claude",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -841,6 +848,7 @@ describe("coding tool contracts", () => {
     )
 
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "claude",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -899,6 +907,7 @@ describe("coding tool contracts", () => {
     })
 
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "claude",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -1012,6 +1021,7 @@ describe("coding tool contracts", () => {
     )
 
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "claude",
       workdir: "/Users/test/AgentWorkspaces/ouroboros",
       prompt: "execute",
@@ -1101,6 +1111,7 @@ describe("coding tool contracts", () => {
     })
 
     expect(manager.spawnSession).toHaveBeenCalledWith({
+      turn: expect.any(String),
       runner: "codex",
       workdir: "/Users/test/AgentWorkspaces/slugger",
       prompt: "plan",
