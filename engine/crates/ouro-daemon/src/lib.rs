@@ -1934,6 +1934,9 @@ struct TrimmingExecutor<'a> {
     sink: &'a dyn TelemetrySink,
     clock: &'a dyn Clock,
     guard: TurnGuard,
+    /// An approval resumes inside a saved turn. Its opening still owns the steps
+    /// that a later refusal must hide, even though only new input needs guarding.
+    keep_from: usize,
     /// Whose turn it is and the chat it answers: what of the chat's other turns it may be sent
     /// ([`recent_exchange::heard_by`]). Only requests leave the rest out, never what is saved.
     /// The sends come from the stored history: a request's messages don't hold their ids.
@@ -1972,6 +1975,7 @@ impl<'a> TrimmingExecutor<'a> {
             sink,
             clock,
             guard,
+            keep_from: guard.start,
             viewer,
             state: Mutex::new(TrimState::default()),
         }
@@ -2109,7 +2113,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             }
         };
         let mut working = session.unwrap_or_else(|| without_cache_marks(history.to_vec()));
-        let keep_from = self.guard.start.saturating_sub(state.dropped);
+        let keep_from = self.keep_from.saturating_sub(state.dropped);
         // The cut is made in the saved history too, so it is chosen where every call is in sight.
         let trim = trim_report(
             guarded.get(state.dropped..).unwrap_or_default(),
@@ -6162,6 +6166,9 @@ impl Daemon {
             arc.refuse_turn(key, reason, notice.as_ref(), &[], &notes, now)?;
             self.mark_snapshots_dirty();
         }
+        // Only after the journal hides the refused span can the drain tell which
+        // delivered sends need a standalone record. The session is still locked.
+        self.drain_outbound_records(&req.session);
         let mut result = report(key, "refused", REFUSAL_REPLY);
         result.delivered = resume::delivered(history, key);
         result.undelivered_guidance = missed;
@@ -7157,7 +7164,7 @@ impl Daemon {
         // Everything from here on is new: the turn's evidence is already in the saved history.
         let turn_start = history.len();
         let answers = recent_exchange::room_of(req);
-        let looped = TrimmingExecutor::new(
+        let mut looped = TrimmingExecutor::new(
             &model,
             self.budget(&cfg.model),
             &req.session,
@@ -7173,6 +7180,7 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
+        looped.keep_from = opened;
         let rng = OsRng;
         let (cancel, mut listing) = self.open_mailbox(&req.session, mailbox);
         let approvals = if listing.is_some()
