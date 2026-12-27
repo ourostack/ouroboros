@@ -146,12 +146,12 @@ function refuse(name: string, code: GateRefusal, message: string): GateResult {
   return { kind: "refuse", code, message };
 }
 
-function refuseFlag(name: string, flag: string, known: string[]): GateResult {
+function refuseFlag(name: string, flag: string, known: string[], hide = false): GateResult {
   // The value may be a secret typed after a misspelt flag, so the refusal leaves it out.
   const [bare, ...value] = flag.split("=");
   const shown = value.length ? `${bare}=…` : flag;
   const suggestion = nearestFlag(bare!, known);
-  if (mayHoldVaultSecret([...name.split(" "), flag])) {
+  if (hide) {
     const safeFix = suggestion ? `use ${suggestion}` : `\`ouro ${name} --help\` lists its flags`;
     return refuse(name, "unknown-flag", `Unknown flag for "ouro ${name}", not shown here in case it holds a secret. Fix: ${safeFix}.`);
   }
@@ -210,7 +210,8 @@ export function gateCommandArgs(args: string[]): GateResult {
       return refuse(name, "unknown-flag", "Use --secret-stdin only with ouro vault item set. Pipe the value instead of passing it as an argument.");
     }
     if (known.includes(token) || (others && whyFlag(token))) continue;
-    return refuseFlag(name, token, known);
+    // A read takes no secret, so it names the flag unless one on the line looks like a secret's.
+    return refuseFlag(name, token, known, mayHoldVaultSecret(declaration.readOnly ? rest : args));
   }
 
   if (others) {
