@@ -4799,7 +4799,7 @@ fn execute_for_bundle(
             };
             let (data, text) = match doctor_moved::run(&daemon, &agent, &scope) {
                 Ok(told) => told,
-                Err(why) => return refused(why),
+                Err(why) => return Ok(refused(why)),
             };
             let mut out = OutcomeBuilder::done("doctor", doctor_moved::headline(&data));
             out.target = Some(AxRef {
