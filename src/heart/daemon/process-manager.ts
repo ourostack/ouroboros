@@ -2,6 +2,7 @@ import { spawn as nodeSpawn, type ChildProcess } from "child_process"
 import { randomUUID } from "crypto"
 import * as path from "path"
 import { getRepoRoot } from "../identity"
+import { redactString } from "../../nerves/redact"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { EXIT_REASON_MESSAGE } from "../../senses/entry-failure"
 import { killProcessTree, listProcesses, processTreeTargets, sendSignal, targetsStillInTree, type ProcessRow } from "./process-tree"
@@ -536,7 +537,9 @@ export class DaemonProcessManager {
         const result = message as { type?: unknown; dispatchId?: unknown; ok?: unknown; error?: unknown; reason?: unknown }
         // Taken from a child that is already gone too: its last words can arrive after its exit.
         if (result.type === EXIT_REASON_MESSAGE && typeof result.reason === "string") {
-          emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_exit_reason", message: `${agent} stopped because of an error: ${result.reason}`, meta: { error: result.reason, agent, pid: child.pid ?? null } })
+          // Redacted here because the terminal log, which is a container's only log, prints what it is given.
+          const reason = redactString(result.reason)
+          emitNervesEvent({ level: "error", component: "daemon", event: "daemon.agent_exit_reason", message: `${agent} stopped because of an error: ${reason}`, meta: { error: reason, agent, pid: child.pid ?? null } })
           return
         }
         if (state.process !== child) return

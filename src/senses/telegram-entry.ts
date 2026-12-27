@@ -22,6 +22,9 @@ emitNervesEvent({
   meta: { entry: "telegram", agentName },
 })
 
+// An error thrown outside the start below ends the process too; this says why first.
+process.once("uncaughtException", (error) => { exitSense("telegram", "Telegram", agentName, error) })
+
 Promise.all([
   import("../heart/runtime-credentials"),
   import("../heart/machine-identity"),
