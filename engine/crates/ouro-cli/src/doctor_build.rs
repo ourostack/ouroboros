@@ -374,7 +374,9 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
             ));
         } else if let Some(why) = unasked {
             unread = true;
-            said.push(format!("{who} {runs} {c}, not compared with main: {why}"));
+            said.push(format!(
+                "{who} {runs} {c}, not fully compared with main and the newest release: {why}"
+            ));
         } else {
             red = true;
             said.push(format!(
@@ -562,7 +564,7 @@ mod tests {
             assert!(v["fix"].is_null(), "{v}");
             let says = v["says"].as_str().unwrap_or_default();
             assert!(
-                says.contains("not compared with main: API rate limit"),
+                says.contains("compared with main") && says.contains(": API rate limit"),
                 "{v}"
             );
         }
