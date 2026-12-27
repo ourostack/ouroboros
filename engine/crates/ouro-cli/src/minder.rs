@@ -557,7 +557,7 @@ pub(crate) fn for_undo(bundle: &Path) -> Result<(String, Option<Running>, String
     let mut note = keep(run, &home, &agent, bundle, &exe, mac)
         .map_err(|why| format!("nothing would run it: {why}"))?
         .map_or(String::new(), |said| {
-            format!(" Its job was missing, so it was put in place: {said}.")
+            format!(" Its job was missing or ran another copy, so it was put in place: {said}.")
         });
     if !mac {
         // One that is enabled can still be stopped.
