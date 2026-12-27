@@ -293,12 +293,17 @@ impl Job {
         let lost = lost.and_then(Value::as_array).into_iter().flatten();
         let field = |e: &Value, k: &str| e[k].as_str().unwrap_or("unknown").to_string();
         (self.read().flat_map(|file| file.notes.clone()))
-            .chain(lost.map(|e| {
-                format!(
+            .chain(lost.map(|e| match e["follows"] == true {
+                true => format!(
+                    "[attachment \"{}\" is still on its way to this computer and follows by \
+                     itself; don't tell them it's missing]",
+                    field(e, "name")
+                ),
+                false => format!(
                     "[attachment \"{}\" could not be received: {}]",
                     field(e, "name"),
                     field(e, "reason")
-                )
+                ),
             }))
             .collect()
     }

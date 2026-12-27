@@ -5,5 +5,6 @@ mod corpus;
 mod find_my;
 mod imessage;
 mod imessage_delight;
+mod late_files;
 mod media_and_quotes;
 mod rich_text;

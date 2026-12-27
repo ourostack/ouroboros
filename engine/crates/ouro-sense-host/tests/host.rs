@@ -2245,7 +2245,8 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
     });
     // A file the sense could not fetch is still told, never dropped.
     p.transport_meta = json!({"attachment_errors": [
-        {"name": "IMG_0526.MOV", "reason": "attachment exceeds 104857600 bytes"}
+        {"name": "IMG_0526.MOV", "reason": "attachment exceeds 104857600 bytes"},
+        {"name": "IMG_0527.HEIC", "reason": "HTTP 500", "follows": true}
     ]});
     client.send_inbound(&p).unwrap();
     assert!(rig.host.wait_idle(T));
@@ -2281,6 +2282,12 @@ fn a_phone_video_and_photo_reach_the_model_as_pictures_and_words() {
         ),
         "{text}"
     );
+    // One still being fetched is no loss to tell them of.
+    assert!(
+        text.contains("[attachment \"IMG_0527.HEIC\" is still on its way"),
+        "{text}"
+    );
+    assert!(!text.contains("HTTP 500"), "{text}");
     assert_eq!(*heard.0.lock().unwrap(), vec!["IMG_0524.mov", "trick.mp4"]);
     let handles: Vec<&str> = media.iter().map(|m| m.handle.as_str()).collect();
     assert_eq!(
