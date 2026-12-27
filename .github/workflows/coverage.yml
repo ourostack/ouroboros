@@ -118,8 +118,8 @@ jobs:
     # A skipped yield (every push and merge queue build) must not skip the shards.
     if: ${{ !cancelled() && (needs.yield.result == 'success' || needs.yield.result == 'skipped') && github.event_name != 'schedule' }}
     runs-on: ubuntu-latest
-    # A shard takes 2 minutes, and the slowest of 8,734 took 10. One whose machine is lost only ends here, and the
-    # merge queue waits for it.
+    # A shard takes 2 minutes, and the slowest of 8,734 took 10. One whose machine is lost only ends here, or up to
+    # 5 minutes later when GitHub has to force it, and the merge queue waits for it.
     timeout-minutes: 15
     strategy:
       matrix:
