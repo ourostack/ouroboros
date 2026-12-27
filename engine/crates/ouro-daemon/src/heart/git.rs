@@ -1,6 +1,6 @@
 //! Git commands for the bundle that end in time and aren't steered by whoever started the daemon.
 
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,16 +76,10 @@ pub fn run_until(
             None => std::thread::sleep(Duration::from_millis(20)),
         }
     };
-    let read = |file: &mut std::fs::File| {
-        let mut bytes = Vec::new();
-        let _ = file.seek(SeekFrom::Start(0));
-        let _ = file.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
     if status.success() {
-        return Ok(read(&mut out));
+        return read_output(&mut out).map_err(io);
     }
-    let said = read(&mut err);
+    let said = read_output(&mut err).map_err(io)?;
     let said = said.trim();
     Err(format!(
         "{name}: {}",
@@ -95,6 +89,13 @@ pub fn run_until(
             said.into()
         }
     ))
+}
+
+fn read_output(file: &mut std::fs::File) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// `git` in `root`, whatever repository the process that started this one was working in.
@@ -127,4 +128,13 @@ pub fn git_in(root: &Path) -> Command {
     }
     c.env("GIT_TERMINAL_PROMPT", "0");
     c
+}
+
+#[test]
+fn unreadable_output_is_not_a_clean_history_check() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut output = std::fs::File::create(dir.path().join("write-only"))?;
+    output.write_all(b"state/local\0")?;
+    assert!(read_output(&mut output).is_err());
+    Ok(())
 }
