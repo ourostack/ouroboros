@@ -162,11 +162,12 @@ fn an_unconfirmed_account_is_nobody_i_know() {
             "id":"unverified", "name":"Pat", "trustLevel":"friend", "admissionState":"unverified"
         }),
     );
-    for chat in ["red", "blue"] {
+    // The same words again in one chat still came from there; in another, from either.
+    for (key, chat) in [("1", "red"), ("2", "red"), ("3", "blue")] {
         h.store
             .record_inbound(
                 &ouro_arc::InboundEvent {
-                    idempotency_key: chat,
+                    idempotency_key: key,
                     transport: "teams",
                     payload: &json!({"friend_id":"unverified","params":{
                         "transport":"teams","conversation_id":chat,

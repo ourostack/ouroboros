@@ -1,19 +1,28 @@
 //! Where saved material came from. A source is evidence, never permission. Keep it out of
 //! searchable text and tool results; the ordinary Arc snapshot carries it beside its record.
+//!
+//! Beside, because a build from before sources reads a record into a type without them and writes
+//! it back without them. A record of a kind it doesn't know it keeps, exports and imports whole.
+//!
+//! A record without a source, such as every one from before this, has [`Place::Unknown`]. Its body
+//! may hint at a place; none is worked out from that afterwards.
 
-use crate::{ArcStore, KIND_SCHEDULED_TASKS, Result, ScheduledTask, Tx, UNIFIED_THREAD_TRANSPORTS};
+use crate::error::Result;
+use crate::machine::remembered;
+use crate::{ArcStore, KIND_SCHEDULED_TASKS, ScheduledTask, Tx, UNIFIED_THREAD_TRANSPORTS};
 use ouro_core::ToolContext;
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 pub(crate) const SOURCES: &str = "record_sources";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Place {
+    /// A conversation, by its session. One in a terminal is on [`Source::machine`] alone.
     Chat(String),
-    Repository(String),
     /// Work known to have started outside a chat.
     Outside,
     /// No reliable evidence, including a missing handoff.
@@ -24,10 +33,25 @@ pub enum Place {
 /// The first source survives a copy, even if the copy was made somewhere else.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
+    #[serde(default, deserialize_with = "known")]
     pub place: Place,
+    #[serde(default, deserialize_with = "known")]
     pub tenant: Option<String>,
+    /// The confirmed friend whose words these are, by id.
+    #[serde(default, deserialize_with = "known")]
     pub said_by: Option<String>,
+    #[serde(default, deserialize_with = "known")]
     pub at_ms: Option<u64>,
+    /// The machine it was saved on.
+    #[serde(default, deserialize_with = "known")]
+    pub machine: Option<String>,
+}
+
+/// What a later build wrote that this one can't read is unknown here, and spoils nothing else.
+fn known<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+    d: D,
+) -> std::result::Result<T, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).unwrap_or_default())
 }
 
 fn text(v: &Value) -> Option<&str> {
@@ -37,14 +61,13 @@ fn text(v: &Value) -> Option<&str> {
 impl Source {
     /// A direct session, before any forwarding. A scheduled session needs its saved parent.
     pub fn session(session: &str, at_ms: Option<u64>) -> Self {
-        let place = match session.split_once(':') {
-            Some(("scheduled", _)) => Place::Unknown,
-            Some(("habit" | "inner" | "heartbeat" | "scheduler", _)) => Place::Outside,
-            Some((sense, chat)) if !sense.trim().is_empty() && !chat.trim().is_empty() => {
-                Place::Chat(session.into())
-            }
-            None if !session.trim().is_empty() => Place::Outside,
-            _ => Place::Unknown,
+        let place = match session.split_once(':').map_or(session, |(kind, _)| kind) {
+            // The built-in one. Any other habit may have been asked for in a chat, and nothing
+            // says which.
+            _ if session == "habit:heartbeat" => Place::Outside,
+            "scheduled" | "habit" => Place::Unknown,
+            _ if session.trim().is_empty() => Place::Unknown,
+            _ => Place::Chat(session.into()),
         };
         Self {
             place,
@@ -78,47 +101,14 @@ impl Source {
         source
     }
 
-    /// Read older records in place. `track_promise` used `origin.friendId` for the beneficiary.
-    pub fn legacy(body: &Value) -> Self {
-        if body["source"] == "github"
-            && let Some(repo) = text(&body["payload"]["repository"]["full_name"])
-        {
-            return Self {
-                place: Place::Repository(repo.into()),
-                at_ms: body["received_at_ms"].as_u64(),
-                ..Self::default()
-            };
-        }
-        let origin = &body["origin"];
-        let provenance = &body["sourceProvenance"];
-        let request = &body["ask"]["decisions"][0]["source"];
-        let tracked = provenance["source"] == "track_promise";
-        let original = match (text(&origin["channel"]), text(&origin["key"])) {
-            (Some(channel), Some(key)) if !tracked && !key.starts_with(&format!("{channel}:")) => {
-                Some(format!("{channel}:{key}"))
+    /// Whether both were said in one place, by the same person.
+    pub fn agrees_with(&self, other: &Self) -> bool {
+        let at_ms = self.at_ms;
+        *self
+            == Self {
+                at_ms,
+                ..other.clone()
             }
-            (_, key) => key.map(str::to_owned),
-        };
-        let session = text(&request["session"])
-            .or_else(|| text(&body["place"]))
-            .or(original.as_deref())
-            .or_else(|| text(&body["created_by_session"]))
-            .or_else(|| text(&body["parent_session"]))
-            .or_else(|| text(&body["session"]))
-            .or_else(|| text(&provenance["ref"]).filter(|_| tracked));
-        let at = request["at_ms"]
-            .as_u64()
-            .or_else(|| body["at_ms"].as_u64())
-            .or_else(|| body["created_at_ms"].as_u64())
-            .or_else(|| text(&body["createdAt"]).and_then(|s| crate::parse_iso8601_utc_ms(s).ok()));
-        let mut source = Self::session(session.unwrap_or_default(), at);
-        source.tenant = text(&body["tenant"]).map(str::to_owned);
-        source.said_by = text(&request["who"])
-            .or_else(|| text(&body["said_by"]))
-            .or_else(|| text(&body["applies"]["person"][0]))
-            .or_else(|| text(&origin["friendId"]).filter(|_| !tracked))
-            .map(str::to_owned);
-        source
     }
 }
 
@@ -136,11 +126,10 @@ impl Tx<'_> {
         source: &Source,
     ) -> Result<u64> {
         let generation = self.put_record(kind, id, body)?;
-        self.put_record(
-            SOURCES,
-            &record_key(kind, id),
-            &serde_json::to_value(source)?,
-        )?;
+        // An older build deletes a record and leaves its source, which isn't this one's.
+        self.forget_record_source(kind, id)?;
+        let source = serde_json::to_value(source)?;
+        self.put_record(SOURCES, &record_key(kind, id), &source)?;
         Ok(generation)
     }
 
@@ -152,41 +141,25 @@ impl Tx<'_> {
         Ok(())
     }
 
-    fn saved_source(&self, kind: &str, id: &str) -> Result<Option<Source>> {
-        self.get_record(SOURCES, &record_key(kind, id))?
-            .map(|r| serde_json::from_value(r.body).map_err(Into::into))
-            .transpose()
+    fn saved_source(&self, kind: &str, id: &str) -> Result<Source> {
+        let kept = self.get_record(SOURCES, &record_key(kind, id))?;
+        let read = kept.and_then(|r| serde_json::from_value(r.body).ok());
+        Ok(read.unwrap_or_default())
     }
 
+    /// Where what `session` saves now comes from: for a scheduled run, where its task does.
     pub fn session_source(&self, session: &str, at_ms: Option<u64>) -> Result<Source> {
-        let mut seen = HashSet::new();
-        let mut session = session.to_owned();
-        let mut at = at_ms;
-        while let Some(id) = session.strip_prefix("scheduled:") {
-            if !seen.insert(id.to_owned()) {
-                return Ok(Source::default());
-            }
-            if let Some(saved) = self.saved_source(KIND_SCHEDULED_TASKS, id)? {
-                return Ok(saved);
-            }
-            let Some(record) = self.get_record(KIND_SCHEDULED_TASKS, id)? else {
-                return Ok(Source::default());
-            };
-            let Some(creator) = text(&record.body["created_by_session"]) else {
-                return Ok(Source::default());
-            };
-            at = record.body["created_at_ms"].as_u64();
-            session = creator.to_owned();
+        if let Some(id) = session.strip_prefix("scheduled:") {
+            return self.saved_source(KIND_SCHEDULED_TASKS, id);
         }
-        Ok(Source::session(&session, at))
+        let mut source = Source::session(session, at_ms);
+        source.machine = remembered(self)?;
+        Ok(source)
     }
 }
 
 impl ArcStore {
     pub fn source_for_session(&self, session: &str, at_ms: Option<u64>) -> Result<Source> {
-        if !session.starts_with("scheduled:") {
-            return Ok(Source::session(session, at_ms));
-        }
         self.read_transaction(|tx| tx.session_source(session, at_ms))
     }
 
@@ -195,29 +168,13 @@ impl ArcStore {
     }
 
     pub fn record_source(&self, kind: &str, id: &str) -> Result<Source> {
-        self.read_transaction(|tx| {
-            if let Some(source) = tx.saved_source(kind, id)? {
-                return Ok(source);
-            }
-            let Some(record) = tx.get_record(kind, id)? else {
-                return Ok(Source::default());
-            };
-            let source = Source::legacy(&record.body);
-            if let Some(parent) = text(&record.body["created_by_session"])
-                .or_else(|| text(&record.body["parent_session"]))
-                .or_else(|| text(&record.body["origin"]["key"]))
-                && parent.starts_with("scheduled:")
-                && source.place == Place::Unknown
-            {
-                return tx.session_source(parent, source.at_ms);
-            }
-            Ok(source)
-        })
+        self.read_transaction(|tx| tx.saved_source(kind, id))
     }
 
     /// An old peer's task may arrive before the note with its source. Do not rewrite the
-    /// schedule, or attach a different task's source when an id has been reused.
-    pub fn learn_task_source(&self, task: &ScheduledTask, source: &Source) -> Result<()> {
+    /// schedule, or attach a different task's source when an id has been reused. `source` is kept
+    /// as it came, so what a later build wrote in it goes on to the next copy.
+    pub fn learn_task_source(&self, task: &ScheduledTask, source: &Value) -> Result<()> {
         let key = record_key(KIND_SCHEDULED_TASKS, &task.id);
         if self.get_record(SOURCES, &key)?.is_some() {
             return Ok(());
@@ -230,14 +187,14 @@ impl ArcStore {
                 && local.body["created_by_session"].as_str() == task.created_by_session.as_deref()
                 && tx.get_record(SOURCES, &key)?.is_none()
             {
-                tx.put_record(SOURCES, &key, &serde_json::to_value(source)?)?;
+                tx.put_record(SOURCES, &key, source)?;
             }
             Ok(())
         })
     }
 
     /// Only sources for tasks actually going into this copy's note, in one indexed lookup.
-    pub fn task_sources(&self, tasks: &[ScheduledTask]) -> Result<BTreeMap<String, Source>> {
+    pub fn task_sources(&self, tasks: &[ScheduledTask]) -> Result<BTreeMap<String, Value>> {
         let ids: Vec<_> = tasks.iter().map(|t| &t.id).collect();
         self.read_transaction(|tx| {
             let mut stmt = tx.conn().prepare(
@@ -251,10 +208,8 @@ impl ArcStore {
             ])?;
             let mut sources = BTreeMap::new();
             while let Some(row) = rows.next()? {
-                sources.insert(
-                    row.get(0)?,
-                    serde_json::from_str(&row.get::<_, String>(1)?)?,
-                );
+                let source = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                sources.insert(row.get(0)?, source);
             }
             Ok(sources)
         })

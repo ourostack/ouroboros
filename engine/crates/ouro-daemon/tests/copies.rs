@@ -587,28 +587,40 @@ fn total(copies: &[&Copy], what: &str) -> usize {
 fn a_job_handed_off_keeps_its_place() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
-    let mut task = a.store.wake_task(
-        "atlas".into(),
-        "atlas".into(),
-        "pack".into(),
-        "friend",
-        T0 + 20 * MINUTE,
-    );
+    let due = T0 + 90 * MINUTE;
+    let mut task =
+        (a.store).wake_task("atlas".into(), "atlas".into(), "pack".into(), "friend", due);
     task.created_by_session = Some("scheduled:parent".into());
     task.target_sense = Some("imessage".into());
     task.target_conversation_id = Some("destination".into());
     let source = ouro_arc::Source::session("teams:room#thread", Some(T0));
     a.store.create_scheduled_task_from(&task, &source).unwrap();
-    w.pass(5 * MINUTE, &[&a, &b]);
+    // One from before places were kept, which nobody makes one up for.
+    a.remind("from-before", due);
+    w.pass(2 * MINUTE, &[&a, &b]);
     let copied = b.store.get_scheduled_task("atlas").unwrap().unwrap().body;
     assert_eq!(copied.created_by_session, task.created_by_session);
     assert_eq!(copied.target_conversation_id, task.target_conversation_id);
-    assert_eq!(
-        b.store
-            .source_for_session("scheduled:atlas", Some(T0 + MINUTE))
-            .unwrap(),
-        source
-    );
+    let place = |c: &Copy, id: &str| c.store.record_source("scheduled_tasks", id).unwrap();
+    assert_eq!(place(&b, "atlas"), source);
+
+    // `studio` goes on as a build that drops sources, and a third copy hears of the task there.
+    let gone = b.store.list("record_sources").unwrap();
+    assert_eq!(gone.len(), 1);
+    b.store
+        .delete_record("record_sources", &gone[0].id, gone[0].generation)
+        .unwrap();
+    let c = w.start("laptop");
+    w.pass(2 * MINUTE, &[&b, &c]);
+    assert!(c.store.get_scheduled_task("atlas").unwrap().is_some());
+    assert_eq!(place(&c, "atlas"), ouro_arc::Source::default());
+    // Whoever hears from the first copy has it again.
+    w.pass(2 * MINUTE, &[&a, &b, &c]);
+    for copy in [&a, &b, &c] {
+        assert_eq!(place(copy, "atlas"), source, "{}", copy.machine);
+        let before = place(copy, "from-before");
+        assert_eq!(before, ouro_arc::Source::default(), "{}", copy.machine);
+    }
 }
 
 #[test]
