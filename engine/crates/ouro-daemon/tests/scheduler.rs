@@ -204,7 +204,7 @@ impl ModelExecutor for ReminderDeliveryModel {
     }
 }
 
-fn last_tool_result_for_session(root: &Path, session: &str) -> (String, bool) {
+pub fn last_tool_result_for_session(root: &Path, session: &str) -> (String, bool) {
     let path = root
         .join("state")
         .join("sessions")

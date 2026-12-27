@@ -13,6 +13,8 @@ use std::sync::Arc;
 /// A call of each tool that has optional text, with only the fields it needs.
 fn calls() -> Vec<(&'static str, Value)> {
     vec![
+        // First, because it reads back the calls made before it.
+        ("peek_session", json!({})),
         ("arc_query", json!({"table": "obligations"})),
         ("grep", json!({"pattern": "Keep the wor[k]"})),
         ("list_scheduled_tasks", json!({})),
@@ -21,7 +23,6 @@ fn calls() -> Vec<(&'static str, Value)> {
             "mail_sender",
             json!({"sender": "pat@example.com", "decision": "let_in"}),
         ),
-        ("peek_session", json!({})),
         ("recall_memory", json!({})),
         ("recall_memory", json!({"query": "boat", "kinds": [""]})),
         (
@@ -105,30 +106,41 @@ fn optional_text(schema: &Value) -> Vec<String> {
         .collect()
 }
 
-/// What the tool answered on a new desk, without the parts that differ on every run.
-fn answer(tool: &str, input: &Value) -> String {
+/// What each call answered on one new desk, without the parts that differ on every run.
+fn answers<'a>(calls: impl Iterator<Item = (&'a str, &'a Value)>) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let root = bundle(dir.path());
-    let clock = Arc::new(ManualClock::new(1_798_000_000_000));
-    let daemon = (Daemon::open(&root).unwrap()).with_clock(clock as Arc<dyn Clock>);
-    let mut req = TurnRequest::new("imessage:chat-pat", &format!("/tool {tool} {input}"));
-    req.transport = Some("imessage".into());
-    req.friend_id = Some("friend-pat".into());
-    req.trust = Trust::Family;
-    let report = (Arc::new(daemon))
-        .run_turn_arc(&req, Arc::new(SyntheticModel))
-        .unwrap();
-    let place = dir.path().canonicalize().unwrap();
-    // A tool that reads the chat back quotes the call itself.
-    let quoted = json!(input.to_string()).to_string();
-    let said = (report.text)
-        .replace(quoted.trim_matches('"'), "<call>")
-        .replace(place.to_str().unwrap(), "<dir>")
-        .replace(dir.path().to_str().unwrap(), "<dir>");
-    regex::Regex::new("[0-9a-f]{8,}|\"(took|duration|elapsed)[a-z_]*\":[0-9.]+")
+    // Paths come out in several forms on Windows, and only this name differs between desks.
+    let place = dir
+        .path()
+        .file_name()
         .unwrap()
-        .replace_all(&said, "#")
-        .into_owned()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let clock = Arc::new(ManualClock::new(1_798_000_000_000));
+    let root = bundle(dir.path());
+    let daemon = Daemon::open(&root).unwrap();
+    let daemon = Arc::new(daemon.with_clock(Arc::clone(&clock) as Arc<dyn Clock>));
+    let varies = regex::Regex::new("[0-9a-f]{8,}|\"(took|duration|elapsed)[a-z_]*\":[0-9.]+");
+    let varies = varies.unwrap();
+    let answer = |(n, (tool, input)): (usize, (&str, &Value))| {
+        clock.advance(1_000);
+        let session = format!("pat-{n}");
+        let mut req = TurnRequest::new(&session, &format!("/tool {tool} {input}"));
+        req.transport = Some("imessage".into());
+        req.friend_id = Some("friend-pat".into());
+        req.trust = Trust::Family;
+        daemon.run_turn_arc(&req, Arc::new(SyntheticModel)).unwrap();
+        // The stand-in's reply shows only the start of what the tool said.
+        let (said, _) = crate::scheduler::last_tool_result_for_session(&root, &session);
+        // A tool that reads the chat back quotes the call itself.
+        let quoted = json!(input.to_string()).to_string();
+        let said = said
+            .replace(quoted.trim_matches('"'), "<call>")
+            .replace(&place, "<dir>");
+        varies.replace_all(&said, "#").into_owned()
+    };
+    calls.enumerate().map(answer).collect()
 }
 
 #[test]
@@ -138,41 +150,40 @@ fn a_blank_optional_field_is_the_same_as_leaving_it_out() {
         .tool_descriptors()
         .unwrap();
     let calls = calls();
-    let mut wrong = Vec::new();
-    for (name, _) in &calls {
-        assert!(tools.iter().any(|t| t.name == *name), "no tool `{name}`");
-    }
-    for tool in tools {
+    for tool in &tools {
         let fields = optional_text(&tool.input_schema);
-        if fields.is_empty() || NOT_CALLED.contains(&&*tool.name) {
-            continue;
-        }
-        let mut tried = calls
-            .iter()
-            .filter(|(name, _)| *name == tool.name)
-            .peekable();
         assert!(
-            tried.peek().is_some(),
+            fields.is_empty()
+                || NOT_CALLED.contains(&&*tool.name)
+                || calls.iter().any(|(name, _)| *name == tool.name),
             "`{}` has optional text ({fields:?}): add a call of it to `calls`",
             tool.name
         );
-        for (name, call) in tried {
-            let mut filled = call.clone();
-            for field in &fields {
-                if filled.get(field).is_none() {
-                    filled[field] = json!("");
-                }
+    }
+    let fill = |(name, call): &(&str, Value)| {
+        let tool = tools.iter().find(|t| t.name == *name);
+        let mut filled = call.clone();
+        for field in optional_text(&tool.expect(name).input_schema) {
+            if filled.get(&field).is_none() {
+                filled[field] = json!("");
             }
-            let (without, with) = (answer(name, call), answer(name, &filled));
-            println!(
-                "{name} {call}: {}",
-                without.chars().take(160).collect::<String>()
-            );
-            if with != without {
-                wrong.push(format!(
-                    "{name} {filled}\n  blank: {with}\n  left out: {without}"
-                ));
-            }
+        }
+        filled
+    };
+    let filled: Vec<Value> = calls.iter().map(fill).collect();
+    let without = answers(calls.iter().map(|(name, call)| (*name, call)));
+    let with = answers(calls.iter().map(|(name, _)| *name).zip(&filled));
+    let mut wrong = Vec::new();
+    for (n, (name, _)) in calls.iter().enumerate() {
+        println!(
+            "{name}: {}",
+            without[n].chars().take(160).collect::<String>()
+        );
+        if with[n] != without[n] {
+            wrong.push(format!(
+                "{name} {}\n  blank: {}\n  left out: {}",
+                filled[n], with[n], without[n]
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
