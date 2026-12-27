@@ -43,6 +43,12 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
     baseURL: MINIMAX_PROVIDER_BASE_URL,
     maxRetries: 0,
   });
+  // MiniMax plans between tool calls and expects its own thinking back with each result, or it starts the plan over
+  // (https://platform.minimax.io/docs/guides/text-m2-function-call). Kept here by the step's first tool call and never saved,
+  // and dropped when the next message comes in. On one question run five times each way, sending it back halved the median time
+  // to an answer; it did not lower the number of calls.
+  const thinkingByCall = new Map<string, string>();
+
   return {
     id: "minimax",
     model,
@@ -54,24 +60,35 @@ export function createMinimaxProviderRuntime(model: string, minimaxConfig: Minim
     appendToolOutput(_callId: string, _output: string): void {
       // Chat-completions providers rely on canonical messages only.
     },
-    streamTurn(request: ProviderTurnRequest) {
+    async streamTurn(request: ProviderTurnRequest) {
+      const callOf = (message: ProviderTurnRequest["messages"][number]) => message.role === "assistant" ? message.tool_calls?.[0]?.id ?? "" : "";
+      if (request.messages.at(-1)?.role === "user") for (const message of request.messages) thinkingByCall.delete(callOf(message));
       const params: Record<string, unknown> = {
-        messages: request.messages,
+        messages: request.messages.map((message) => {
+          const thinking = thinkingByCall.get(callOf(message));
+          return thinking ? { ...message, reasoning_content: thinking } : message;
+        }),
         tools: request.activeTools,
         stream: true,
+        // Thinking comes in its own field instead of as <think> text inside the answer.
+        reasoning_split: true,
       };
       if (this.model) params.model = this.model;
       if (request.traceId) params.metadata = { trace_id: request.traceId };
       // Asked for a call with no tools to call, MiniMax writes one out as text.
       if (request.toolChoiceRequired && request.activeTools.length > 0) params.tool_choice = "required";
-      return streamChatCompletion(
+      let thinking = "";
+      const result = await streamChatCompletion(
         this.client as OpenAI,
         params,
-        request.callbacks,
+        { ...request.callbacks, onReasoningChunk: (text) => { thinking += text; request.callbacks.onReasoningChunk(text); } },
         request.signal,
         request.eagerSettleStreaming,
         MINIMAX_CALL_MARKS,
       );
+      const firstCall = result.toolCalls[0]?.id;
+      if (firstCall && thinking) thinkingByCall.set(firstCall, thinking);
+      return result;
     },
     /* v8 ignore start -- ping: tested via provider-ping.test.ts @preserve */
     async ping(signal?: AbortSignal): Promise<void> {
