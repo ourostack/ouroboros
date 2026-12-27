@@ -1,0 +1,2 @@
+- A habit set for certain days or several times a day, such as `0 9 * * 1` for Mondays at 9, is now caught up when its time was missed or a restart cut its run off. Within minutes of coming back, Ouro runs it once. Before this only daily and interval habits were caught up, so a missed weekly habit waited a week.
+- A weekly habit no longer runs every day on a Mac.
