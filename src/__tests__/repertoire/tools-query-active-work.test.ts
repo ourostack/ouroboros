@@ -28,7 +28,7 @@ function makeEmptyBoard() {
 }
 
 const getBoardMock = vi.fn(() => makeEmptyBoard())
-const listSessionActivityMock = vi.fn(() => [
+const listSessionActivityMock = vi.fn<typeof import("../../heart/session-activity").listSessionActivity>(() => [
   {
     friendId: "friend-1",
     friendName: "Ari",
@@ -109,13 +109,15 @@ const listCodingSessionsMock = vi.fn(() => [
   },
 ])
 const listBackgroundOperationsMock = vi.fn(() => [])
-vi.mock("fs", () => ({
+const sessionFs = vi.hoisted(() => ({
   existsSync: vi.fn(),
+  statSync: vi.fn(),
   readFileSync: vi.fn(),
   writeFileSync: vi.fn(),
   readdirSync: vi.fn(),
   mkdirSync: vi.fn(),
 }))
+vi.mock("fs", () => sessionFs)
 
 vi.mock("child_process", () => ({
   execSync: vi.fn(),
@@ -337,8 +339,67 @@ describe("query_active_work tool", () => {
     expect(result).toContain("## live coding work")
     expect(result).toContain("codex coding-083")
     expect(result).toContain("## other active sessions")
-    expect(result).toContain("Ari/bluebubbles/chat:any;-;owner@example.test")
+    expect(result).toContain("- Jordan/teams/thread-1: [active]")
+    expect(result).not.toContain("Ari/bluebubbles/chat:any;-;owner@example.test")
     expect(result).not.toContain("coding-001")
+  })
+
+  it("shows who still needs a reply after a release, irrespective of peer, channel or age", async ({ onTestFinished }) => {
+    const { listSessionActivity } = await vi.importActual<typeof import("../../heart/session-activity")>("../../heart/session-activity")
+    listSessionActivityMock.mockImplementation(listSessionActivity)
+    listCodingSessionsMock.mockReturnValue([])
+    readPendingObligationsMock.mockReturnValue([])
+    const now = Date.now()
+    const old = now - 8 * 24 * 60 * 60 * 1000
+    const question = { role: "user", content: "(replay) what time is it?" }
+    const reply = { role: "assistant", content: "10:02" }
+    const root = "/mock/agent-root/state/sessions"
+    const files = new Map<string, { mtime: Date; data: string }>()
+    function chat(path: string, events: object[], at = now) {
+      const mtime = new Date(at)
+      files.set(`${root}/${path}.json`, {
+        mtime,
+        data: JSON.stringify({ version: 2, events, projection: {}, state: { lastFriendActivityAt: mtime.toISOString() } }),
+      })
+    }
+    sessionFs.existsSync.mockImplementation((path: string) => path === root)
+    sessionFs.readdirSync.mockImplementation((dir: string) => [...new Set([...files.keys()]
+      .filter((file) => file.startsWith(`${dir}/`)).map((file) => file.slice(dir.length + 1).split("/")[0]))])
+    sessionFs.statSync.mockImplementation((path: string) => {
+      const { mtime } = files.get(path)!
+      return { mtime, mtimeMs: mtime.getTime() }
+    })
+    sessionFs.readFileSync.mockImplementation((path: string) => files.get(path)?.data ?? "{}")
+    onTestFinished(() => { for (const mock of Object.values(sessionFs)) mock.mockReset() })
+    const { sessionToolDefinitions } = await import("../../repertoire/tools-session")
+    const tool = sessionToolDefinitions.find((entry) => entry.tool.function.name === "query_active_work")!
+    chat("peer/a2a/finished", [question, reply])
+    chat("peer/a2a/filed", [{ role: "user", content: "file an await named replay_plain_sample" }, reply])
+    chat("peer/telegram/settled", [question, reply])
+    chat("peer/cli/empty", [])
+    expect(await tool.handler({})).not.toMatch(/other active sessions|contact timing|peer\//)
+
+    chat("peer/a2a/waiting", [question])
+    chat("peer/teams/reopened", [question, reply, question])
+    chat("other/a2a/last-week", [question], old)
+    chat("other/telegram/older", [question], old)
+    chat("peer/mcp/checking", [question, { role: "assistant", content: null, toolCalls: [
+      { id: "call", type: "function", function: { name: "lookup", arguments: "{}" } },
+    ] }, { role: "tool", toolCallId: "call", content: "10:02" }])
+    chat("peer/cli/notice", [question, { ...reply, provenance: { outbound: { origin: "proactive", deliveryId: "notice" } } }])
+    chat("peer/telegram/promised_result", [question, reply], old)
+    const origin = { friendId: "peer", channel: "telegram", key: "promised:result" }
+    readPendingObligationsMock.mockReturnValue([{
+      id: "owed", origin, owedTo: origin, status: "pending", content: "send the report", createdAt: new Date(old).toISOString(),
+    }])
+    const result = await tool.handler({})
+    expect(result).not.toMatch(/finished|filed|settled|empty/)
+    expect(result).toContain("send the report")
+    const sessions = result.split("## other active sessions\n")[1]!.split("\n\n")[0]!
+    expect(sessions.split("\n").map((row) => row.split(": [")[0]).sort()).toEqual([
+      "- other/a2a/last-week", "- other/telegram/older", "- peer/a2a/waiting", "- peer/cli/notice",
+      "- peer/mcp/checking", "- peer/teams/reopened", "- peer/telegram/promised:result",
+    ])
   })
 
   it("adds the product's status sections only for the agent the product runs", async () => {
