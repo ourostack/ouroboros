@@ -4,10 +4,12 @@
 //! - detects the current OS/arch release target (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
 //!   `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`),
 //! - queries GitHub Releases over HTTPS for the latest `v2-*` release (or `--version <tag>`),
+//! - passes over a release marked bad there, and goes back from one ([`crate::bad_release`]),
 //! - verifies the downloaded archive against `SHA256SUMS.txt` in constant time (fail-closed!),
 //! - stages extracted binaries (`ouro-v2` + `sense-*`) inside `--install-dir` and swaps them
 //!   atomically with `.bak` rollback on error.
 
+use crate::bad_release::{self, BadRelease};
 use crate::previous::{self, Hold};
 use ouro_core::{Clock, OsRng, SystemClock, random_hex};
 use serde_json::{Value, json};
@@ -379,6 +381,8 @@ pub struct ReleaseMeta {
     pub tag_name: String,
     pub prerelease: bool,
     pub assets: Vec<ReleaseAsset>,
+    /// The mark that says it is bad, or why there is one that can't be read.
+    pub bad: Result<Option<BadRelease>, String>,
 }
 
 fn parse_release_object(obj: &Value) -> Option<ReleaseMeta> {
@@ -414,6 +418,7 @@ fn parse_release_object(obj: &Value) -> Option<ReleaseMeta> {
         })
         .unwrap_or_default();
     Some(ReleaseMeta {
+        bad: bad_release::read(&tag_name, &obj["body"]),
         tag_name,
         prerelease,
         assets,
@@ -768,6 +773,9 @@ pub struct CheckReport {
     pub asset: String,
     pub download_url: String,
     pub sha256: String,
+    /// The marked releases it met: the one asked for by name, or each newer than the newest good
+    /// one.
+    pub marked: Vec<BadRelease>,
 }
 
 impl CheckReport {
@@ -781,6 +789,7 @@ impl CheckReport {
             "asset": self.asset,
             "download_url": self.download_url,
             "sha256": self.sha256,
+            "marked_bad": self.marked,
         })
     }
 }
@@ -796,8 +805,10 @@ pub struct InstallReport {
     pub sha256: String,
     pub install_dir: PathBuf,
     pub installed_binaries: Vec<String>,
-    /// Set when this went back to an older release, so automatic updates wait.
+    /// Set when this installed a release the hourly job would replace, so automatic updates wait.
     pub(crate) held: Result<Option<Hold>, String>,
+    /// As in [`CheckReport::marked`].
+    pub marked: Vec<BadRelease>,
 }
 
 impl InstallReport {
@@ -813,6 +824,7 @@ impl InstallReport {
             "sha256": self.sha256,
             "install_dir": self.install_dir.to_string_lossy(),
             "installed_binaries": self.installed_binaries,
+            "marked_bad": self.marked,
         })
     }
 }
@@ -1417,15 +1429,39 @@ pub(crate) fn install_main(dir: &Path) -> Result<(Vec<String>, Value), String> {
 
 const UNVERIFIED: &str = "installed release unverified; automatic update refused. Check the release and choose an explicit --version";
 
-/// The newest published `v2-*` release. GitHub lists releases newest first, so the first page
+/// The newest release in `listed` that isn't marked bad, when there is one. The marked ones it
+/// passes over are added to `marked`.
+fn newest_good(listed: Value, marked: &mut Vec<BadRelease>) -> Result<Option<ReleaseMeta>, String> {
+    let mut left = listed;
+    while let Ok(release) = select_release(&left, None) {
+        let Some(bad) = release.bad.clone()? else {
+            return Ok(Some(release));
+        };
+        if let Some(all) = left.as_array_mut() {
+            all.retain(|one| {
+                one["tag_name"].as_str().map(str::trim) != Some(release.tag_name.as_str())
+            });
+        }
+        if !marked.contains(&bad) {
+            marked.push(bad);
+        }
+    }
+    Ok(None)
+}
+
+/// The newest published `v2-*` release that isn't marked bad, and the newer ones that are. GitHub lists releases newest first, so the first page
 /// holds the newest v2 release whenever it holds any; when v1's more frequent releases fill
 /// that page, the newest `v2-*` tag is found by name and its release read, stepping down past
 /// a tag whose release isn't published yet.
-fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<ReleaseMeta, String> {
+fn latest_release(
+    transport: &dyn ReleaseTransport,
+    repo: &str,
+) -> Result<(ReleaseMeta, Vec<BadRelease>), String> {
     let api = format!("https://api.github.com/repos/{repo}");
     let listed = transport.get_json(&format!("{api}/releases?per_page=50"))?;
-    if let Ok(release) = select_release(&listed, None) {
-        return Ok(release);
+    let mut marked = Vec::new();
+    if let Some(release) = newest_good(listed, &mut marked)? {
+        return Ok((release, marked));
     }
     let refs = transport.get_json(&format!("{api}/git/matching-refs/tags/v2-"))?;
     let mut tags: Vec<(ParsedVersion, &str)> = refs
@@ -1439,12 +1475,16 @@ fn latest_release(transport: &dyn ReleaseTransport, repo: &str) -> Result<Releas
     tags.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
     for (_, tag) in tags {
         if let Ok(json) = transport.get_json(&format!("{api}/releases/tags/{tag}"))
-            && let Ok(release) = select_release(&json, Some(tag))
+            && let Some(release) = newest_good(json!([json]), &mut marked)?
         {
-            return Ok(release);
+            return Ok((release, marked));
         }
     }
-    Err("no published `v2-*` GitHub Releases found".into())
+    Err(if marked.is_empty() {
+        "no published `v2-*` GitHub Releases found".into()
+    } else {
+        "every published `v2-*` release is marked bad".into()
+    })
 }
 
 /// Checks for (and optionally downloads, SHA-256-verifies, and atomically installs) an `ouro-v2`
@@ -1488,14 +1528,17 @@ pub fn run_update(
     }
     let current_version = current.as_deref().unwrap_or("unverified");
 
-    let release = match &opts.requested_version {
-        Some(tag) => select_release(
-            &transport.get_json(&format!(
+    let (release, marked) = match &opts.requested_version {
+        Some(tag) => {
+            let json = transport.get_json(&format!(
                 "https://api.github.com/repos/{}/releases/tags/{tag}",
                 opts.repo
-            ))?,
-            Some(tag),
-        )?,
+            ))?;
+            let release = select_release(&json, Some(tag))?;
+            // Someone who names a release gets it, whatever its mark says.
+            let marked = release.bad.clone().unwrap_or_default();
+            (release, marked.into_iter().collect())
+        }
         None => latest_release(transport, &opts.repo)?,
     };
     let (archive_asset, checksums_asset) = select_assets(&release, opts.target)?;
@@ -1511,7 +1554,12 @@ pub fn run_update(
                 && current_version.trim() != release.tag_name.trim()
         }
         None if current_version == NOT_INSTALLED => parse_version(&release.tag_name).is_some(),
-        None => current.is_some() && is_newer(current_version, &release.tag_name),
+        // From a release that is marked bad, the newest good one may be an older one.
+        None => {
+            current.is_some()
+                && (is_newer(current_version, &release.tag_name)
+                    || marked.iter().any(|bad| bad.tag == current_version))
+        }
     };
     if current_version == NOT_INSTALLED && !update_available {
         return Err(
@@ -1528,6 +1576,7 @@ pub fn run_update(
         asset: archive_asset.name.clone(),
         download_url: archive_asset.download_url.clone(),
         sha256: expected_sha256.clone(),
+        marked: marked.clone(),
     };
 
     let install_dir = match &install_dir {
@@ -1615,10 +1664,12 @@ pub fn run_update(
         }
     }
     let installed_binaries = install_binaries_atomically(&install_dir, &staged_binaries, true)?;
-    let held = previous::hold_if_older(
+    let held = previous::hold_after(
         &install_dir,
         current.as_deref(),
-        Some(&release.tag_name),
+        &release.tag_name,
+        opts.requested_version.is_some(),
+        &marked,
         SystemClock.now_ms(),
     );
 
@@ -1633,6 +1684,7 @@ pub fn run_update(
         install_dir,
         installed_binaries,
         held,
+        marked,
     }))
 }
 
@@ -2081,6 +2133,168 @@ mod tests {
             std::fs::read(dir.path().join(target.main_binary_name())).unwrap(),
             b"#!/bin/sh\necho alpha7\n"
         );
+    }
+
+    /// GitHub with these releases, newest first: a tag, its notes and what its engine holds.
+    fn github(target: ReleaseTarget, releases: &[(&str, &str, Vec<u8>)]) -> MockTransport {
+        let api = format!("https://api.github.com/repos/{DEFAULT_REPO}/releases");
+        let mut transport = MockTransport {
+            json_map: BTreeMap::new(),
+            bytes_map: BTreeMap::new(),
+        };
+        let mut all = Vec::new();
+        for (tag, notes, engine) in releases {
+            let name = target.archive_name(tag);
+            let archive = build_mock_archive(target, tag, &[("ouro-v2", engine)]);
+            let at = |file: &str| format!("https://example.invalid/{tag}/{file}");
+            let sums = format!("{}  {name}\n", sha256_hex(&archive));
+            let release = json!({"tag_name": tag, "body": notes, "assets": [
+                {"name": name, "browser_download_url": at(&name)},
+                {"name": CHECKSUMS_ASSET_NAME, "browser_download_url": at(CHECKSUMS_ASSET_NAME)}
+            ]});
+            transport.bytes_map.insert(at(&name), archive);
+            let sums = (at(CHECKSUMS_ASSET_NAME), sums.into_bytes());
+            transport.bytes_map.insert(sums.0, sums.1);
+            let one = format!("{api}/tags/{tag}");
+            transport.json_map.insert(one, release.clone());
+            all.push(release);
+        }
+        let list = format!("{api}?per_page=50");
+        transport.json_map.insert(list, json!(all));
+        transport
+    }
+
+    const BAD: &str =
+        "> **Bad release.** Works on v2-2.0.6. Case: a sent message is lost\n\n## What's Changed";
+
+    /// `ouro-v2 update` in `dir`, with `--version` when `named`.
+    fn update_in(
+        dir: &Path,
+        named: Option<&str>,
+        transport: &MockTransport,
+    ) -> Result<UpdateResult, String> {
+        let options = UpdateOptions {
+            current_version: "0.1.0".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: named.map(str::to_owned),
+            check_only: false,
+            install_dir: Some(dir.to_owned()),
+            target: current_target().unwrap(),
+        };
+        run_update(&options, transport)
+    }
+
+    fn tag_in(dir: &Path) -> String {
+        let main = dir.join(current_target().unwrap().main_binary_name());
+        let record = ouro_daemon::installation::Record::read(&main);
+        record.unwrap().tag.unwrap()
+    }
+
+    #[test]
+    fn a_marked_release_is_not_installed() {
+        use crate::previous::fixture::{build, install};
+        let target = current_target().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), "v2-2.0.6");
+        let six = ("v2-2.0.6", "", build("v2-2.0.6"));
+        let marked = [("v2-2.0.7", BAD, build("v2-2.0.7")), six.clone()];
+        let result = update_in(dir.path(), None, &github(target, &marked)).unwrap();
+        let UpdateResult::UpToDate(rep) = result else {
+            panic!("the marked release was installed: {result:?}");
+        };
+        assert_eq!(rep.latest_version, "v2-2.0.6");
+        let says = bad_release::say(&rep.marked, &rep.current_version, &rep.latest_version);
+        assert!(says.contains("a sent message is lost"), "{says}");
+        assert!(says.contains("update --version v2-2.0.7"), "{says}");
+        assert_eq!(rep.to_json()["marked_bad"][0]["tag"], "v2-2.0.7");
+        assert_eq!(tag_in(dir.path()), "v2-2.0.6");
+
+        // A first install takes the good one too, and the mark's end lets the release in.
+        let fresh = tempfile::tempdir().unwrap();
+        update_in(fresh.path(), None, &github(target, &marked)).unwrap();
+        assert_eq!(tag_in(fresh.path()), "v2-2.0.6");
+        let cleared = [("v2-2.0.7", "", build("v2-2.0.7")), six];
+        update_in(dir.path(), None, &github(target, &cleared)).unwrap();
+        assert_eq!(tag_in(dir.path()), "v2-2.0.7");
+    }
+
+    #[test]
+    fn a_machine_already_on_a_marked_release_goes_back() {
+        use crate::previous::fixture::{build, install};
+        let target = current_target().unwrap();
+        let old_build = release_bytes("v2-2.0.6");
+        for (six, holds) in [(build("v2-2.0.6"), false), (old_build, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            install(dir.path(), "v2-2.0.7");
+            // A release after it is marked too.
+            let releases = [
+                ("v2-2.0.8", BAD, build("v2-2.0.8")),
+                ("v2-2.0.7", BAD, build("v2-2.0.7")),
+                ("v2-2.0.6", "", six),
+            ];
+            let result = update_in(dir.path(), None, &github(target, &releases)).unwrap();
+            let UpdateResult::Installed(ins) = result else {
+                panic!("it stayed on the marked release: {result:?}");
+            };
+            assert_eq!(tag_in(dir.path()), "v2-2.0.6");
+            // Only a build that can't read marks has to be kept from installing it again, and one
+            // from before holds can't be.
+            assert_eq!(ins.held.is_err(), holds, "{:?}", ins.held);
+            assert!(ins.held.is_err() || ins.held == Ok(None));
+            let kept = previous::kept(dir.path()).unwrap();
+            assert_eq!(kept.tag.as_deref(), Some("v2-2.0.7"));
+        }
+    }
+
+    #[test]
+    fn a_marked_release_can_be_installed_by_name() {
+        use crate::previous::fixture::{build, install};
+        let target = current_target().unwrap();
+        let releases = [
+            ("v2-2.0.7", BAD, build("v2-2.0.7")),
+            ("v2-2.0.6", "", build("v2-2.0.6")),
+        ];
+        let github = github(target, &releases);
+        let empty = tempfile::tempdir().unwrap();
+        let six = tempfile::tempdir().unwrap();
+        install(six.path(), "v2-2.0.6");
+        for dir in [empty.path(), six.path()] {
+            let named = update_in(dir, Some("v2-2.0.7"), &github).unwrap();
+            let UpdateResult::Installed(ins) = named else {
+                panic!("it was asked for by name: {named:?}");
+            };
+            assert_eq!(tag_in(dir), "v2-2.0.7");
+            let hold = ins.held.unwrap().unwrap();
+            assert_eq!(previous::hold(dir, 0).as_ref(), Some(&hold));
+            let why = hold.why();
+            assert!(
+                why.contains("marked bad and was installed by name"),
+                "{why}"
+            );
+        }
+        // A plain update ends that.
+        update_in(six.path(), None, &github).unwrap();
+        assert_eq!(tag_in(six.path()), "v2-2.0.6");
+        assert_eq!(previous::hold(six.path(), 0), None);
+    }
+
+    #[test]
+    fn a_mark_that_cannot_be_read_changes_nothing() {
+        use crate::previous::fixture::{build, install};
+        let target = current_target().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), "v2-2.0.6");
+        let releases = [
+            (
+                "v2-2.0.7",
+                "> **Bad release.** loses messages",
+                build("v2-2.0.7"),
+            ),
+            ("v2-2.0.6", "", build("v2-2.0.6")),
+        ];
+        let why = update_in(dir.path(), None, &github(target, &releases)).unwrap_err();
+        assert!(why.contains("mark on v2-2.0.7 can't be read"), "{why}");
+        assert_eq!(tag_in(dir.path()), "v2-2.0.6");
     }
 
     #[test]

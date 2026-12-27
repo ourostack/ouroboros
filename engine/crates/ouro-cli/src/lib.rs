@@ -13,6 +13,7 @@ mod acp;
 mod auto_update;
 pub mod ax;
 mod backup_cli;
+pub mod bad_release;
 mod cancel_cli;
 pub mod chat;
 mod doctor_build;
@@ -4343,6 +4344,8 @@ fn execute(
                         rep.current_version, rep.latest_version, rep.sha256
                     )
                 };
+                let text = text
+                    + &bad_release::say(&rep.marked, &rep.current_version, &rep.latest_version);
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
@@ -4383,6 +4386,7 @@ fn execute(
                         update_command(p, Some(&rep.latest_version))
                     )
                 };
+                text += &bad_release::say(&rep.marked, &rep.current_version, &rep.latest_version);
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
                     kind: "release".into(),
@@ -4414,6 +4418,7 @@ fn execute(
                     ins.installed_binaries.len(),
                     ins.sha256
                 );
+                text += &bad_release::say(&ins.marked, &ins.current_version, &ins.latest_version);
                 text.push_str(&previous::hold_says(&ins.held));
                 let mut out = OutcomeBuilder::done("update", &text);
                 out.target = Some(AxRef {
