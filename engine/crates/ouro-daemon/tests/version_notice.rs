@@ -337,6 +337,21 @@ fn a_failed_metadata_refresh_does_not_repeat_a_saved_notice() {
     let requests = model.requests();
     assert!(notice(&requests[0]).is_some());
     assert_eq!(notice(&requests[1]), None);
+
+    // Once writable again, a *different* marker is evidence of an intervening legacy run.
+    fs::rename(
+        root.join(".bundle-meta.json.tmp-ouro"),
+        root.join("staging-blocker"),
+    )
+    .unwrap();
+    ouro_arc::update_bundle_runtime_version(&root, "v2-alpha.8").unwrap();
+    let returned = Daemon::open(&root).unwrap();
+    returned.run_turn(&turn("after-legacy"), &model).unwrap();
+    returned.run_turn(&turn("later"), &model).unwrap();
+    let requests = model.requests();
+    let expected = format!("Ouroboros updated from v2-alpha.8 to {ENGINE_VERSION}.");
+    assert_eq!(notice(&requests[2]), Some(expected.as_str()));
+    assert_eq!(notice(&requests[3]), None);
 }
 
 #[test]
