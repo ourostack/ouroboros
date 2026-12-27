@@ -18,7 +18,7 @@ import { isTrustedLevel, describeTrustContext, getChannelCapabilities, isRemoteC
 import { emitNervesEvent } from "../nerves/runtime";
 import { agentNameFromRoot, tellOwner } from "../heart/sync";
 import { renderRelationshipPreferences } from "../repertoire/relationship-authorization";
-import { isGuestTurn } from "../repertoire/guest-tools";
+import { isGuest } from "../repertoire/guest-tools";
 import { backfillBundleMeta, getPackageVersion, getChangelogPath } from "./bundle-manifest";
 import type { BundleMeta } from "./bundle-manifest";
 import { getFirstImpressions } from "./first-impressions";
@@ -700,7 +700,7 @@ function toolsSection(options?: BuildSystemOptions): string {
 }
 
 export function toolRestrictionSection(context?: ResolvedContext): string {
-  if (!isGuestTurn({ friend: context?.friend })) return ""
+  if (!isGuest(context?.friend)) return ""
   return [
     "## what this turn can do",
     "this person isn't family, so this turn has a smaller set of tools, and only what they may know is in front of me.",
@@ -1369,7 +1369,7 @@ export function contextSection(context?: ResolvedContext, options?: BuildSystemO
   }
 
   // A guest's turn has none of the notes, psyche files or desk these lines speak of.
-  if (isGuestTurn({ friend })) return lines.join("\n")
+  if (isGuest(friend)) return lines.join("\n")
 
   // Note-awareness lines (locked content)
   lines.push("")
@@ -1559,7 +1559,7 @@ export async function buildSystem(channel: Channel = "cli", options?: BuildSyste
   backfillBundleMeta(getAgentRoot());
 
   // Someone below family is never shown what I keep about my work, my home, other people or other chats.
-  const guest = isGuestTurn({ friend: context?.friend })
+  const guest = isGuest(context?.friend)
   const relationshipScoped = options?.relationshipContextScopes !== undefined
   if (relationshipScoped) {
     const authorizedPsyche = (isRelationshipProfile(options.relationshipProfileId) || isRelationshipProfile(context?.friend?.capabilityProfileId))

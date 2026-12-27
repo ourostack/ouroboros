@@ -1029,6 +1029,24 @@ describe("ponder packets in runAgent", () => {
     })
   })
 
+  it("tells a guest's turn that it can't queue private work, instead of pointing it at ponder", async () => {
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("Private pass is queued. Will return the result when the private runtime completes.")))
+    mockCreate.mockReturnValueOnce(makeStream(settleChunks("I can't work on this privately, but here is what I know now.")))
+    const messages: any[] = [{ role: "user", content: "Please think privately and return the validation result later." }]
+
+    const result = await runAgent(messages, makeCallbacks(), "mcp", undefined, {
+      activeWorkFrame: { inner: { job: { obligationStatus: "pending" } } } as any,
+      toolContext: {
+        currentSession: { friendId: "maya", channel: "mcp", key: "session" },
+        context: { friend: { id: "maya", name: "Maya", trustLevel: "friend", externalIds: [], tenantMemberships: [], toolPreferences: {}, notes: {} }, channel: { channel: "mcp" } } as any,
+      },
+    })
+
+    expect(result.outcome).toBe("settled")
+    expect(JSON.stringify(messages)).toContain("this turn can't queue private work")
+    expect(JSON.stringify(messages)).not.toContain("Call ponder")
+  })
+
   it("allows a blocking clarification for private-return requests without a ponder packet", async () => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("Which MCP session should receive the private return?")))
 

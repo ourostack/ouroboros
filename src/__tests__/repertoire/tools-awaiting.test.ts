@@ -829,6 +829,11 @@ describe("tools-awaiting", () => {
   })
 
   describe("delivery deps injection", () => {
+    beforeEach(() => {
+      fs.mkdirSync(path.join(agentRoot, "friends"), { recursive: true })
+      fs.writeFileSync(path.join(agentRoot, "friends", "ari.json"), JSON.stringify({ id: "ari", trustLevel: "family" }))
+    })
+
     it("resetAwaitToolDeps clears injection and uses default writer", async () => {
       resetAwaitToolDeps()
       // file an await
@@ -863,6 +868,26 @@ describe("tools-awaiting", () => {
       // a pending envelope was queued
       const files = fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir) : []
       expect(files.length).toBeGreaterThan(0)
+    })
+
+    it("hands a guest's alert to the guest, not to my private folder", async () => {
+      resetAwaitToolDeps()
+      const friend = path.join(agentRoot, "friends", "maya.json")
+      fs.mkdirSync(path.dirname(friend), { recursive: true })
+      fs.writeFileSync(friend, JSON.stringify({ id: "maya", name: "Maya", trustLevel: "friend" }))
+      const surfaceTool = await import("../../repertoire/tools-surface")
+      const route = vi.spyOn(surfaceTool, "routeSurfaceToFriend").mockResolvedValue({ status: "queued" })
+      const { getPrivateRuntimePendingDir } = await import("../../mind/pending")
+      const pendingDir = getPrivateRuntimePendingDir("slugger")
+      const before = fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir).length : 0
+      await fileAwaitDef.handler({ name: "tide", condition: "c", cadence: "5m" }, { currentSession: { friendId: "maya", channel: "bluebubbles", key: "x", sessionPath: "" } } as any)
+      mockDeliverAwaitAlert.mockImplementationOnce(async ({ deliveryDeps }) => {
+        deliveryDeps.queuePending({ from: "slugger", friendId: "maya", channel: "bluebubbles", key: "x", content: "high tide", timestamp: 123 })
+        return { attempted: true, delivery: { status: "queued_for_later", detail: "queued" } }
+      })
+      await resolveAwaitDef.handler({ name: "tide", verdict: "yes", observation: "ok" }, undefined)
+      await vi.waitFor(() => expect(route).toHaveBeenCalledWith("slugger", "maya", "high tide"))
+      expect(fs.existsSync(pendingDir) ? fs.readdirSync(pendingDir).length : 0).toBe(before)
     })
 
     it("default writer caps oversized pending message content before queueing", async () => {

@@ -141,7 +141,8 @@ export function parseAwaitFile(content: string, filePath: string): AwaitFile {
 function formatFrontmatterValue(value: unknown): string {
   if (value === null || value === undefined) return "null"
   if (Array.isArray(value)) return `[${value.join(", ")}]`
-  return String(value)
+  // One line each: a line break in a value would end the frontmatter early, or write a field of its own.
+  return String(value).replace(/[\r\n\u2028\u2029]+/gu, " ")
 }
 
 export function renderAwaitFile(frontmatter: Record<string, unknown>, body: string): string {
