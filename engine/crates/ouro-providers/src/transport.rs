@@ -126,7 +126,9 @@ impl Default for TransportConfig {
     fn default() -> Self {
         Self {
             connect_timeout_ms: 10_000,
-            read_timeout_ms: 120_000,
+            // Chosen by the agent on #3801, 2026-12-27: how long OpenAI's Codex lets a stream be
+            // silent (`DEFAULT_STREAM_IDLE_TIMEOUT_MS`). Fairly sure; 120 s, before, cut thinking off.
+            read_timeout_ms: 300_000,
             write_timeout_ms: 30_000,
             user_agent: "ouroboros-v2".into(),
         }

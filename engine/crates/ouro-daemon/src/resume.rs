@@ -202,6 +202,52 @@ pub(crate) fn with_cut_step(history: &[Message], waiting: &ApprovalCheckpoint) -
     history
 }
 
+/// Opens the list of files the steps before a cut changed.
+const CHANGED: &str = "Files those steps changed. Read one again before you change it, so you build on what is there:";
+
+/// The files that `steps` wrote with the file tools, each once, in order. What a shell command
+/// changed isn't known.
+fn changed_files(steps: &[Message]) -> Vec<&str> {
+    let failed = |call: &str| {
+        steps.iter().flat_map(|m| &m.content).any(|b| {
+            matches!(b, ContentBlock::ToolResult { tool_use_id, is_error: true, .. }
+                if tool_use_id == call)
+        })
+    };
+    let mut changed = Vec::new();
+    for (id, name, input) in steps.iter().flat_map(Message::tool_uses) {
+        let paths = match name {
+            "write_file" | "append_file" | "edit_file" => {
+                input["path"].as_str().into_iter().collect()
+            }
+            "apply_patch" => patched(input["patch"].as_str().unwrap_or_default()),
+            _ => Vec::new(),
+        };
+        for path in paths {
+            if !changed.contains(&path) && !failed(id) {
+                changed.push(path);
+            }
+        }
+    }
+    changed
+}
+
+/// The files `patch` names, in either form `apply_patch` takes.
+fn patched(patch: &str) -> Vec<&str> {
+    let heads = [
+        "*** Add File:",
+        "*** Update File:",
+        "*** Delete File:",
+        "*** Move to:",
+        "+++ b/",
+    ];
+    let lines = patch.lines();
+    lines
+        .filter_map(|line| heads.iter().find_map(|head| line.strip_prefix(head)))
+        .map(str::trim)
+        .collect()
+}
+
 /// Where the turn that `history` ends in opened.
 pub(crate) fn opened(history: &[Message]) -> usize {
     let opening = |m: &Message| turn_key(m).is_some();
@@ -308,6 +354,10 @@ pub(crate) fn find(
             .any(|kept| last.contains(kept))
     {
         ask = format!("{ask}\n\n{}", relay::SEEN_TO);
+    }
+    let changed = changed_files(steps);
+    if !changed.is_empty() {
+        ask = format!("{ask}\n\n{CHANGED}\n{}", changed.join("\n"));
     }
     // Other turns ran in this conversation since: say which message this is about.
     if history[end..].iter().any(|m| m.role == Role::User) {

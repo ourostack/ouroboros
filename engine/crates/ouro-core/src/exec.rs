@@ -231,12 +231,16 @@ impl std::fmt::Debug for ApprovalStop {
 #[derive(Debug, Default)]
 struct TurnSignals {
     cancelled: AtomicBool,
+    abandoned: AtomicBool,
     approval_stop: Option<ApprovalStop>,
     steering: Mutex<Steering>,
     beats: AtomicU64,
     beat_at: BeatAt,
-    /// The limit of each tool call under way that can say nothing for long, by its number.
-    limits: Mutex<Vec<(u64, Duration)>>,
+    /// Each tool call under way that can say nothing for long.
+    limits: Mutex<Vec<Limit>>,
+    /// What else the turn has open, by number, for as long as that takes.
+    open: Mutex<Vec<(u64, Alive)>>,
+    opened: AtomicU64,
     waiting: AtomicU64,
     parent: Option<Arc<TurnSignals>>,
 }
@@ -245,6 +249,26 @@ struct TurnSignals {
 pub struct SteerNotes {
     pub read: Vec<String>,
     pub unread: Vec<String>,
+}
+
+/// What a turn that says nothing has going on inside it ([`CancelToken::alive_inside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Alive {
+    Command,
+    Helper,
+    /// A request to the model that nothing has come back from yet.
+    ModelOpen,
+    WaitingFor(&'static str),
+    Nothing,
+}
+
+/// A tool call that ends itself by `limit`.
+#[derive(Debug)]
+struct Limit {
+    call: u64,
+    limit: Duration,
+    what: Alive,
+    began: Instant,
 }
 
 /// When a turn last beat, or began.
@@ -258,12 +282,17 @@ impl Default for BeatAt {
 }
 
 impl TurnSignals {
-    fn beat(&self) -> u64 {
+    /// Counts its stillness from now.
+    fn touch(&self) {
         *self
             .beat_at
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    fn beat(&self) -> u64 {
+        self.touch();
         self.beats.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -384,6 +413,17 @@ impl CancelToken {
         self.0.is_cancelled()
     }
 
+    /// Cancels the turn for good: another attempt has taken its place, so whatever of it comes
+    /// back to life saves, sends and tells nothing.
+    pub fn abandon(&self) {
+        self.0.root().abandoned.store(true, Ordering::SeqCst);
+        self.0.root().cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_abandoned(&self) -> bool {
+        self.0.root().abandoned.load(Ordering::SeqCst)
+    }
+
     /// Marks progress: the turn loop beats as each tool call starts and ends, and whatever sees
     /// a long call get on (a shell's output, a sub-agent's steps, the model's stream) beats too.
     pub fn beat(&self) {
@@ -395,16 +435,47 @@ impl CancelToken {
         self.0.root().beats.load(Ordering::SeqCst)
     }
 
-    /// Says that the tool call now starting may be silent for up to `limit`. In force until the
-    /// returned value is dropped.
+    /// Says that the tool call now starting may be silent for up to `limit`, and `what` it is. In
+    /// force until the returned value is dropped.
     ///
     /// The caller must end the call itself by `limit`: until then nothing else stops a call that
     /// hangs.
-    pub fn within(&self, limit: Duration) -> Within {
+    pub fn within(&self, limit: Duration, what: Alive) -> Within {
         let root = self.0.root();
         let call = root.beat();
-        lock_limits(root).push((call, limit));
+        lock_limits(root).push(Limit {
+            call,
+            limit,
+            what,
+            began: Instant::now(),
+        });
         Within(self.clone(), call)
+    }
+
+    /// Says that `what` is alive in the turn, however long it says nothing, until the returned
+    /// value is dropped. For what something else ends, such as a request with its own timeout.
+    pub fn alive_while(&self, what: Alive) -> AliveWhile {
+        let root = self.0.root();
+        let id = root.opened.fetch_add(1, Ordering::SeqCst);
+        lock_open(root).push((id, what));
+        AliveWhile(self.clone(), id)
+    }
+
+    /// What is alive in the turn now. A call past the limit it named no longer is.
+    pub fn alive_inside(&self) -> Alive {
+        let root = self.0.root();
+        let limits = lock_limits(root);
+        let call = limits.iter().rev().find(|l| l.began.elapsed() < l.limit);
+        if let Some(call) = call {
+            return call.what;
+        }
+        if let Some((_, what)) = lock_open(root).last() {
+            return *what;
+        }
+        if self.waits() {
+            return Alive::WaitingFor("something outside the turn");
+        }
+        Alive::Nothing
     }
 
     /// Says that the turn waits for something outside it, until the returned value is dropped.
@@ -421,11 +492,11 @@ impl CancelToken {
     /// How far the turn is.
     pub fn progress(&self) -> Progress {
         let limits = lock_limits(self.0.root());
-        let longest = limits.iter().max_by_key(|(_, limit)| *limit);
+        let longest = limits.iter().max_by_key(|call| call.limit);
         Progress {
             beats: self.beats(),
-            call: longest.map_or(0, |(call, _)| *call),
-            limit: longest.map_or(Duration::ZERO, |(_, limit)| *limit),
+            call: longest.map_or(0, |call| call.call),
+            limit: longest.map_or(Duration::ZERO, |call| call.limit),
         }
     }
 
@@ -640,8 +711,12 @@ impl CancelToken {
     }
 }
 
-fn lock_limits(root: &TurnSignals) -> MutexGuard<'_, Vec<(u64, Duration)>> {
+fn lock_limits(root: &TurnSignals) -> MutexGuard<'_, Vec<Limit>> {
     root.limits.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_open(root: &TurnSignals) -> MutexGuard<'_, Vec<(u64, Alive)>> {
+    root.open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How far a running turn is ([`CancelToken::progress`]).
@@ -661,7 +736,22 @@ pub struct Within(CancelToken, u64);
 
 impl Drop for Within {
     fn drop(&mut self) {
-        lock_limits(self.0.0.root()).retain(|(call, _)| *call != self.1);
+        let root = self.0.0.root();
+        // It was alive until now, so the turn's stillness starts here.
+        root.touch();
+        lock_limits(root).retain(|call| call.call != self.1);
+    }
+}
+
+/// Something alive in a turn ([`CancelToken::alive_while`]).
+#[must_use]
+pub struct AliveWhile(CancelToken, u64);
+
+impl Drop for AliveWhile {
+    fn drop(&mut self) {
+        let root = self.0.0.root();
+        root.touch();
+        lock_open(root).retain(|(id, _)| *id != self.1);
     }
 }
 
@@ -670,6 +760,7 @@ pub struct Waits(CancelToken);
 
 impl Drop for Waits {
     fn drop(&mut self) {
+        self.0.0.root().touch();
         self.0.0.root().waiting.fetch_sub(1, Ordering::SeqCst);
     }
 }

@@ -8,8 +8,8 @@
 
 use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
-    CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest, Rng,
-    StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
+    Alive, CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest,
+    Rng, StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
     Trust, Usage, collect_response, collect_response_streaming, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
@@ -5952,6 +5952,7 @@ fn drive(
         }
         // A request the provider refuses outright fails the same way every time, so a stored
         // block it no longer accepts would sink every later turn: send it repaired, once.
+        let mut open = Some(deps.cancel.alive_while(Alive::ModelOpen));
         let sent = match deps.model.complete(&request, deps.cancel) {
             Err(ModelError::InvalidRequest(why)) => {
                 deps.telemetry.emit(
@@ -5975,6 +5976,13 @@ fn drive(
                 return Err(err.into());
             }
         };
+        // Alive until the reply's first words: what comes before them (usage, thinking) says
+        // nothing about how long the model will think next.
+        let stream = Box::new(stream.inspect(move |event| {
+            if matches!(event, Ok(crate::exec::ModelEvent::TextDelta(_))) {
+                drop(open.take());
+            }
+        }));
         // A continuation streams straight on from the cut-off text, with no step separator.
         let response_res = match dctx.observer.on_delta.as_deref_mut() {
             Some(cb) => {
