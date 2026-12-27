@@ -1990,15 +1990,21 @@ fn subagent_wait_returns_early_when_the_parent_turn_is_steered_or_cancelled() {
         .unwrap()
         .to_string();
 
-    for (steer, note) in [(true, "new guidance"), (false, "cancelled")] {
+    for (by, note) in [
+        ("steer", "new guidance"),
+        ("note", "new guidance"),
+        ("cancel", "cancelled"),
+    ] {
         let turn = CancelToken::new();
         let signal = turn.clone();
         let signaller = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            if steer {
-                signal.steer("change of plan");
-            } else {
-                signal.cancel();
+            match by {
+                "steer" => signal.steer("change of plan"),
+                "note" => {
+                    signal.steer_note("the build finished", Some("n1"), false);
+                }
+                _ => signal.cancel(),
             }
         });
         let started = Instant::now();

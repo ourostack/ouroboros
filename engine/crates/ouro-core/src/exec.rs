@@ -506,7 +506,7 @@ impl CancelToken {
         self.steering().queued.iter().any(|piece| piece.urgent)
     }
 
-    /// [`Self::has_steering`], or a note from another session the turn should read before it rests.
+    /// [`Self::has_steering`], or a note from another session the turn should read before it rests or waits on.
     pub(crate) fn has_unread(&self) -> bool {
         let steering = self.steering();
         let mut queued = steering.queued.iter();
