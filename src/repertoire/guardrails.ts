@@ -1321,15 +1321,14 @@ function shellCommandsContainMailCacheSync(
   return false
 }
 
-const VAULT_ITEM_GET = /\bvault\s+item\s+get\b/
-// Programs that only search for or record the words, programs that pass on what they read, and programs that run the
-// command after them. v2's shell keeps the same lists in engine/crates/ouro-hands/src/vault_pipe.rs.
+// v2's shell keeps the same rule and lists, with their reasons, in engine/crates/ouro-hands/src/vault_pipe.rs.
+const VAULT_ITEM_GET = /\bvault\s+(?:-.*\s)?item\s+(?:-.*\s)?get\b/
 const ONLY_MENTION = new Set(["grep", "egrep", "rg", "git", "gh"])
-const DISPLAY = new Set(["awk", "base64", "cat", "cut", "grep", "head", "hexdump", "jq", "less", "more", "nl", "od", "rev", "sed", "sort", "strings", "tail", "tee", "tr", "xxd"])
-const RUNNERS = new Set(["command", "env", "exec", "nohup", "sudo", "time"])
+const SHOWS = new Set("awk base64 cat column cut dd echo egrep expand fmt fold grep head hexdump iconv jq less more nl od openssl paste pr printf rev rg sed sort strings tac tail tee tr uniq xxd builtin caffeinate command doas env eval exec nice nohup script setsid stdbuf sudo time timeout xargs".split(" "))
+const TAKES_SCRIPT = new Set("bash bun dash deno fish ksh node osascript perl php python python3 ruby sh zsh".split(" "))
 
-function readsVaultItem(executable: string): boolean {
-  return executable.replace(/['"\\]/g, "").split(/[;&|\n()`]/)
+function readsVaultItem(command: string): boolean {
+  return command.replace(/['"\\]/g, "").split(/[;&|\n`]|[$<>]\(/)
     .some(part => VAULT_ITEM_GET.test(part) && !ONLY_MENTION.has(path.posix.basename(part.trim().split(/\s+/)[0]!)))
 }
 
@@ -1338,19 +1337,22 @@ function privateCommandGuardrail(toolName: string, args: Record<string, string>,
   const command = args.command ?? ""
   const executable = executableShellView(command)
   // The shell captures stdout for the conversation. Its capture pipe is not a recipient for a vault value.
-  if (readsVaultItem(executable) || shellContainsAmbiguousAnsiCommand(executable, ["ouro", "vault", "item", "get"])) {
-    const words = literalShellTokens(normalizeShellNewlines(command)) ?? []
+  // A shell joins continued lines before it reads a word.
+  const joined = command.replace(/\\\r?\n/g, "")
+  if (readsVaultItem(executableShellView(joined)) || shellContainsAmbiguousAnsiCommand(executable, ["ouro", "vault", "item", "get"])) {
+    const words = literalShellTokens(normalizeShellNewlines(joined)) ?? []
     if (words[0] === "ouro" && words.every(word => typeof word === "string") && (words[1] === "help" || words.includes("--help") || words.includes("-h"))) return allow
     if (context.trustLevel !== "family" || !context.agentRoot) return deny("piping a vault item requires family trust in the owning agent's chat.")
     const pipe = words.findIndex(word => typeof word !== "string" && "op" in word && word.op === "|")
     const owner = words.indexOf("--agent")
     const consumer = words.slice(pipe + 1).map(String)
-    const program = path.posix.basename(consumer.find(word => !word.includes("=") && !RUNNERS.has(path.posix.basename(word))) ?? "")
+    const program = path.posix.basename(consumer[0] ?? "")
+    const script = consumer[1] !== undefined && !consumer[1].startsWith("-")
     const agent = path.basename(context.agentRoot, ".ouro")
     if (pipe < 0 || pipe === words.length - 1 || owner < 0 || owner >= pipe || words[owner + 1] !== agent
       || words.some((word, index) => index !== pipe && typeof word !== "string")
       || words.slice(0, 4).join(" ") !== "ouro vault item get" || words.lastIndexOf("--agent", pipe) !== owner
-      || !program || DISPLAY.has(program) || VAULT_ITEM_GET.test(consumer.join(" "))) {
+      || program.includes("=") || SHOWS.has(program) || (TAKES_SCRIPT.has(program) && !script) || VAULT_ITEM_GET.test(consumer.join(" "))) {
       return deny("pipe only your own vault item directly into the command that uses it, not one that shows it: ouro vault item get --agent <your-name> --item <path> | your-command.")
     }
   }
