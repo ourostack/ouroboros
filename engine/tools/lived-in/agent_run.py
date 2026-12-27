@@ -19,6 +19,7 @@ from contextlib import ExitStack
 from multiprocessing import Pipe
 from multiprocessing.connection import Connection
 from pathlib import Path
+from threading import Lock
 from typing import Any, BinaryIO, Callable, Dict, List, Optional
 from weakref import WeakSet
 
@@ -38,6 +39,7 @@ class AgentRun:
     def __init__(self, label: str, bundle: str, socket_limit: int, keep: bool,
                  timeout: float) -> None:
         self.timeout = timeout
+        self.lock = Lock()
         self.pipe, remote = Pipe()
         _caller_pipes.add(self.pipe)
         with remote:
@@ -53,8 +55,9 @@ class AgentRun:
             raise
 
     def request(self, action: str, *args: Any) -> Any:
-        self.pipe.send((action, *args))
-        answer = self.pipe.recv()
+        with self.lock:
+            self.pipe.send((action, *args))
+            answer = self.pipe.recv()
         if isinstance(answer, Exception):
             raise answer
         return answer
@@ -193,7 +196,7 @@ class _Files:
         self._check_tree(self.root)
         # Detach once, then verify the moved tree before touching its contents.
         # A late arrival at the public name is never a target of rmtree or rmdir.
-        stage = Path(tempfile.mkdtemp(dir=self.root.parent))
+        stage = Path(tempfile.mkdtemp(prefix="ouro-lived-in-removing-", dir=self.root.parent))
         fd = self._open(stage.name, self.parent)
         os.rename(self.root.name, "tree", src_dir_fd=self.parent, dst_dir_fd=fd)
         try:
@@ -203,10 +206,17 @@ class _Files:
             except OSError:
                 self._restore(fd, stage)
                 raise
-            try:
-                shutil.rmtree("tree")
-            except OSError as err:
-                raise OSError(f"could not remove {stage / 'tree'}: {err}") from err
+            # A process that left our groups may write here for a moment longer.
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    shutil.rmtree("tree")
+                    break
+                except OSError as err:
+                    if time.monotonic() >= deadline:
+                        self._restore(fd, stage)
+                        raise OSError(f"could not remove {self.root}: {err}") from err
+                    time.sleep(0.1)
         finally:
             os.fchdir(self.parent)
             if not os.listdir(fd):
@@ -277,6 +287,23 @@ class _Group:
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(self.child.args, 5)
                     time.sleep(0.01)
+
+
+def _stop_adopted() -> None:
+    """Linux gives the owner every orphan of this run, those that left our groups included. Call
+    it once the groups are gone: whatever child is left was started by this run's programs."""
+    listing = Path(f"/proc/self/task/{os.getpid()}/children")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        for pid in listing.read_text().split():
+            # Ours and not reaped yet, so the number can't belong to anyone else.
+            os.kill(int(pid), signal.SIGKILL)
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        time.sleep(0.01)
 
 
 def _command(pipe: Connection, caller: int, command: List[str], env: Dict[str, str],
@@ -383,6 +410,8 @@ def _serve(pipe: Connection, caller: int) -> None:
             # read (OSError), not a clean EOF. Both end this private run.
             pass
         processes.close()
+        if sys.platform == "linux":
+            _stop_adopted()
         if not keep:
             files.remove()
 
