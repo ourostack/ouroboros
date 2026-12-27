@@ -812,6 +812,29 @@ fn a_side_answer_that_may_have_arrived_is_not_called_unsaid() {
     );
 }
 
+/// The same words aren't sent again half a minute later, as they are when nothing went out. The one
+/// that follows up is told they may have arrived.
+#[test]
+fn a_side_answer_that_may_have_arrived_is_not_tried_again_at_once() {
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    let lost = RpcError::new(code::INTERNAL_ERROR, "the line dropped");
+    *chat.rec.refusal.lock().unwrap() = Some(lost);
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(30);
+    wait_for("the side turn's end", || {
+        ended(&chat.rig) == ["not delivered"]
+    });
+    chat.pass(599);
+    assert_eq!(chat.asked().len(), 1);
+    chat.pass(2);
+    let asked = chat.side(2);
+    let told = "\"side: 1\", which may have arrived";
+    assert!(asked.contains(told), "{asked}");
+    chat.end(&gate);
+}
+
 /// The daemon stops while a side turn is on a message: the next start answers it once, and that
 /// turn knows it can't tell what the side turn did.
 #[test]
@@ -874,6 +897,11 @@ fn a_promise_the_busy_turn_never_gets_to_is_followed_up() {
         let asked = chat.side(nth);
         assert!(asked.contains("book a table for two"), "{asked}");
         assert!(asked.contains("start nothing"), "{asked}");
+        // It knows what each one before it said, so it doesn't say that again.
+        for before in 1..nth {
+            let told = format!("It told them \"side: {before}\".");
+            assert!(asked.contains(&told), "{asked}");
+        }
         // What came back tells the busy turn to do it. That isn't for a side turn.
         assert!(!asked.contains("is yours now"), "{asked}");
         wait_for("the side turn's end", || ended(&chat.rig).len() == nth);
@@ -926,6 +954,66 @@ fn a_promise_is_not_followed_up_once_its_turn_is_over() {
     chat.pass(601);
     let asked = chat.side(3);
     assert!(!wrote(&asked).contains("the album"), "{asked}");
+    chat.end(&gate);
+}
+
+/// A chat where she had the first side turn's words, and the one that follows up is held.
+fn following_up(gate: &Arc<Gate>) -> Chat {
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(30);
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    chat.pass(601);
+    chat.side(2);
+    chat.beside.wait_reached(2);
+    chat
+}
+
+/// She writes while a side turn is only following up. It gives way with nothing sent, and she waits
+/// no longer for hers than if it had never run.
+#[test]
+fn a_follow_up_gives_way_to_whoever_writes() {
+    let gate = Arc::new(Gate::default());
+    let chat = following_up(&gate);
+    chat.nora("k2", "what time's the van?");
+    // The host has taken hers in, and one side turn runs at a time.
+    assert_eq!(chat.asked().len(), 2);
+    chat.pass(16);
+    chat.beside.release();
+    wait_for("the side turn's end", || {
+        ended(&chat.rig) == ["said", "gave way"]
+    });
+    chat.pass(14);
+    let asked = chat.side(3);
+    assert!(wrote(&asked).contains("what time's the van?"), "{asked}");
+    chat.beside.release();
+    wait_for("the side's words", || {
+        chat.rec.texts() == ["side: 1", "side: 3"]
+    });
+    chat.end(&gate);
+}
+
+/// The busy turn ends, choosing to say nothing, while a side turn is following up. "Still on it"
+/// would be untrue by then.
+#[test]
+fn a_follow_up_says_nothing_once_the_turn_is_over() {
+    let gate = Arc::new(Gate::default());
+    let chat = following_up(&gate);
+    gate.release();
+    let host = &chat.rig.host;
+    wait_for("the busy turn's end", || {
+        host.active_turns_snapshot().is_empty()
+    });
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 2);
+    assert_eq!(ended(&chat.rig), ["said", "gave way"]);
+    assert_eq!(chat.rec.texts(), ["side: 1"]);
     chat.end(&gate);
 }
 
@@ -1018,6 +1106,61 @@ fn a_daemon_that_stops_during_a_side_turn_answers_her_once() {
     client.shutdown();
     // The old daemon's threads end with the test.
     beside.release();
+    gate.release();
+}
+
+/// She was told "I'll do that next", then the daemon stops and comes back to a busy turn. She isn't
+/// told how it stands again half a minute later, and whoever tells her knows what she was told.
+#[test]
+fn a_restart_does_not_hurry_the_follow_up() {
+    const TABLE: &str = "book a table for two";
+    let gate = Arc::new(Gate::default());
+    let chat = Chat::stuck(&gate);
+    chat.nora("k1", "make the album");
+    gate.wait_reached(1);
+    chat.pass(1);
+    let host = chat.rig.host.clone();
+    host.send_proactive("chat", "c1", "On it.", "w1").unwrap();
+    chat.pass(1);
+    chat.nora("k2", TABLE);
+    chat.pass(30);
+    chat.side(1);
+    wait_for("the side turn's end", || ended(&chat.rig).len() == 1);
+    chat.client.shutdown();
+    host.shutdown();
+
+    let (busy, asked) = (Arc::new(Gate::default()), Arc::new(Mutex::new(Vec::new())));
+    let (stuck, asks) = (busy.clone(), asked.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == SIDE {
+            asks.lock().unwrap().push(req.text.clone());
+            return TurnReply::Text("Still on the album.".into());
+        }
+        stuck.pass();
+        TurnReply::Silent
+    });
+    let Chat { rig, clock, .. } = chat;
+    let rig = reopen_on(clock.clone(), rig, runner);
+    let (client, _rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    busy.wait_reached(1);
+    let about_the_table = || {
+        let asked = asked.lock().unwrap();
+        asked.iter().find(|a| wrote(a).contains(TABLE)).cloned()
+    };
+    clock.advance(60 * SEC);
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(about_the_table(), None);
+    wait_for("a follow-up", || {
+        clock.advance(60 * SEC);
+        about_the_table().is_some()
+    });
+    let asked = about_the_table().unwrap();
+    assert!(asked.contains("It told them \"side: 1\"."), "{asked}");
+    (0..9).for_each(|_| busy.release());
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+    // The old daemon's thread ends with the test.
     gate.release();
 }
 
