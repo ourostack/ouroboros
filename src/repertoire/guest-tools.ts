@@ -76,9 +76,9 @@ export interface GuestCall {
   channel?: string
 }
 
-/** Why a guest's call to a tool they may use is refused, or null. */
 const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/u
 
+/** Why a guest's call to a tool they may use is refused, or null. */
 export function guestCallRefusal(name: string, args: Record<string, unknown>, turn: GuestCall): string | null {
   switch (name) {
     case "resolve_await":

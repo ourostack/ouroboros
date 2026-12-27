@@ -1350,7 +1350,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       const done = awaitFound ? null : readAwaitDoneDefinition(agentRoot, awaitName)
       if (done?.status === "expired" && done.condition) {
         const seen = done.last_observation_at_expiry
-        userContent = `await "${awaitName}" timed out before it was met, and is closed. it was waiting for: ${done.condition}\n${seen ? `last seen: ${seen}` : "nothing was ever seen."}\ni tell whoever asked, with surface.`
+        userContent = `await "${awaitName}" timed out before it was met, and is closed. it was waiting for: ${done.condition}\n${seen ? `last seen: ${seen}` : "nothing was ever seen."}\n${guest ? `i tell ${guest.name} (${guest.id}), who asked for it, with surface.` : `i tell whoever asked${done.filed_for_friend_id ? ` (${done.filed_for_friend_id})` : ""}, with surface.`}`
       } else if (!awaitFound || !condition) {
         userContent = `await "${awaitName}" could not be read (file not found or no condition). check awaiting/${awaitName}.md.`
       } else {

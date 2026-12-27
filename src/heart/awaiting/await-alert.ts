@@ -117,7 +117,8 @@ export async function deliverAwaitAlert(options: AwaitAlertOptions): Promise<Awa
     return { attempted: false, skipped: "no friend id" }
   }
 
-  const key = readNonEmpty(awaitFile.filed_from_key) ?? (awaitFile.request_id ? null : resolveAlertKey(agentRoot, friendId, channel))
+  // A live phone call keeps no session, so its key only marks where the await came from.
+  const key = readNonEmpty(awaitFile.filed_from_key) ?? (awaitFile.request_id ? null : resolveAlertKey(agentRoot, friendId, channel) ?? (channel === "voice" ? "call" : null))
   if (!key) {
     emitNervesEvent({
       level: "warn",

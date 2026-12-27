@@ -1459,6 +1459,16 @@ describe("surface tool", () => {
       expect(recordSurfaceAttempt).toHaveBeenLastCalledWith(expect.objectContaining({ reason: "answer", result: "sent", rawStatus: "unconfirmed" }))
     })
 
+    it("surfaceToolDefinition reaches the guest whose turn it is, without being told who", async () => {
+      const recordSurfaceAttempt = vi.fn()
+      mockSendTeamsOffTurn.mockResolvedValue({ delivered: false, forwardedTo: "mini-host" })
+      mockListSessionActivity.mockReturnValue([session("teams", "a:chat-1")])
+      const { surfaceToolDefinition } = await import("../../repertoire/tools-surface")
+      const said = await surfaceToolDefinition.handler({ content: "high tide" }, { delegatedOrigins: [], context: { friend: { id: "friend-1", name: "Maya", trustLevel: "friend" } }, habitSession: { recordSurfaceAttempt } } as any)
+      expect(said).not.toContain("specify who")
+      expect(recordSurfaceAttempt).toHaveBeenCalledWith(expect.objectContaining({ recipient: "friend-1", rawStatus: "forwarded" }))
+    })
+
     it("surfaceToolDefinition records forwarded outreach as sent in habit receipts", async () => {
       const recordSurfaceAttempt = vi.fn()
       mockSendTeamsOffTurn.mockResolvedValue({ delivered: false, forwardedTo: "mini-host" })

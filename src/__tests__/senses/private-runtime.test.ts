@@ -2465,7 +2465,16 @@ describe("private runtime", () => {
     for (const awaitName of ["tide", "tide-2"]) await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName, now: () => new Date("2026-03-06T12:00:00.000Z") })
     const said = mockHandleInboundTurn.mock.calls.map((call: any) => String(call[0].messages[0].content))
     expect(said[0]).toContain("it was waiting for: high tide\nlast seen: still low")
-    expect(said[1]).toContain("nothing was ever seen.")
+    expect(said[1]).toContain("nothing was ever seen.\ni tell whoever asked, with surface.")
+    fs.mkdirSync(path.join(agentRoot, "friends"), { recursive: true })
+    for (const [id, trustLevel] of [["maya", "friend"], ["ari", "family"]]) {
+      fs.writeFileSync(path.join(agentRoot, "friends", `${id}.json`), JSON.stringify({ id, name: "Maya", trustLevel }))
+      fs.writeFileSync(path.join(done, `for-${id}.md`), `---\ncondition: high tide\nstatus: expired\nfiled_for_friend_id: ${id}\n---\n`, "utf8")
+      await runApprovedPrivateRuntimeTurn({ reason: "await", awaitName: `for-${id}`, now: () => new Date("2026-03-06T12:00:00.000Z") })
+    }
+    const last = mockHandleInboundTurn.mock.calls.slice(-2).map((call: any) => String(call[0].messages[0].content))
+    expect(last[0]).toContain("i tell Maya (maya), who asked for it, with surface.")
+    expect(last[1]).toContain("i tell whoever asked (ari), with surface.")
   })
 
   it("does not hand an await tick the shared session's last assistant text as its checkpoint (one await's verdict must not become another's)", async () => {
