@@ -870,8 +870,6 @@ pub(crate) struct Watched {
     /// Older copies report card activity only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
     /// It can wake more than once.
     pub standing: bool,
     /// Kept there but doing no work now, so it covers nothing on the board. It is still told of,
@@ -882,6 +880,13 @@ pub(crate) struct Watched {
     pub paused: bool,
     #[serde(default)]
     pub created_at_ms: Option<u64>,
+    /// Missing while it has a wake to work on, which goes on past its expiry, and from a build
+    /// that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    /// Its expiry, wake or not. Missing from a build that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at_ms: Option<u64>,
     #[serde(default)]
     pub restart: Value,
 }
@@ -951,10 +956,11 @@ pub(crate) fn watched(
                 .map(str::to_owned)
                 .collect(),
             held: !live,
-            expires_at_ms: deadline(&monitor),
             standing: monitor.max_wakes > 1,
             paused: t.status == TASK_PAUSED,
             created_at_ms: t.created_at_ms,
+            expires_at_ms: deadline(&monitor),
+            ends_at_ms: Some(monitor.expires_at_ms),
             restart: redactor.redact_value(&restart(t, &monitor)),
         })
     })
