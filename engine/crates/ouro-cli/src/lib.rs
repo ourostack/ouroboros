@@ -970,6 +970,35 @@ const COMMANDS: &[Command] = &[
         example: "ouro-v2 mcp list --agent me",
     },
     Command {
+        name: "mcp updates",
+        aliases: &[],
+        summary: "Choose automatic updates or keep the exact version for one Friends MCP server. Automatic updates try a new release before switching",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "server",
+            description: "The server's name, as `ouro-v2 mcp list` shows it",
+            required: true,
+            rest: false,
+            listed_by: Some("mcp list"),
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag {
+                required: true,
+                ..Flag::enum_opt(
+                    "mode",
+                    &["auto", "pinned"],
+                    "auto follows published releases; pinned keeps the version in agent.json",
+                )
+            },
+        ],
+        refusals: &["agent_not_found", "bundle_unreadable", "mcp_updates_failed"],
+        example: "ouro-v2 mcp updates friends --mode auto --agent me",
+    },
+    Command {
         name: "mcp call",
         aliases: &[],
         summary: "Run one tool on one of the agent's MCP servers and print its answer; a tool that needs the person's approval is refused",
@@ -5711,6 +5740,7 @@ fn execute_for_bundle(
         "obligations" => memory_cli::obligations(p, &daemon, &agent)?,
         "sessions" => memory_cli::sessions(p, &daemon, &agent),
         "mcp list" => mcp_cli::list(&daemon, &agent),
+        "mcp updates" => mcp_cli::updates(p, &daemon, &agent),
         "mcp call" => mcp_cli::call(p, &daemon),
         "friction add" => memory_cli::friction_add(p, &daemon, &agent),
         "backup" => backup_cli::backup(p, &daemon, &agent)?,

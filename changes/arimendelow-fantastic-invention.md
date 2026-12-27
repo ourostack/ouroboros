@@ -1,0 +1,1 @@
+`ouro-v2 doctor` now shows which Friends MCP release is running, which is published, and why an update was held or failed. Use `ouro-v2 mcp updates friends --mode auto --agent me` to follow new releases or `--mode pinned` to keep the configured version. Existing exact versions stay put unless opted in. A failed start leaves the working server in place.
