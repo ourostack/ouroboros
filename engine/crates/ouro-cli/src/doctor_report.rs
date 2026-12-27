@@ -2232,8 +2232,6 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         out.extend(teams_bot_line(&data["copies"]));
     }
     out.extend(crate::copy_inventory::lines(data));
-    // A start record says more about the same machine.
-    let named = crate::copy_inventory::named(data);
     let remote = data["copies"]
         .as_array()
         .into_iter()
@@ -2241,7 +2239,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         .filter(|c| c["here"] != true && c["stopped"] != true && c["alive"] != true);
     for copy in remote
         .chain(data["silent_copies"].as_array().into_iter().flatten())
-        .filter(|c| c["machine"].is_null() || named.iter().all(|n| n["machine"] != c["machine"]))
+        .filter(|c| !crate::copy_inventory::told_of(data, c))
     {
         let machine = if copy["unreadable"] == true {
             text(&copy["machine"])
@@ -2254,10 +2252,15 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
             .map(ouro_arc::format_iso8601_utc)
             .map(|at| format!(", last heard from {at}"))
             .unwrap_or_default();
+        let gone = crate::copy_inventory::note_id(copy)
+            .map(|id| {
+                format!(". If that machine is gone for good: `ouro-v2 down --confirm-gone {id}`")
+            })
+            .unwrap_or_default();
         out.push(Line {
             unread: true,
             ..Line::green("quiet copy", format!(
-                "{machine} ({build}){seen}: not confirmed stopped. Run `ouro-v2 doctor` there, then `ouro-v2 down --bundle <path>` there for the intended copy"
+                "{machine} ({build}){seen}: not confirmed stopped. Run `ouro-v2 doctor` there, then `ouro-v2 down --bundle <path>` there for the intended copy{gone}"
             ))
         });
     }

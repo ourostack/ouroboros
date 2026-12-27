@@ -6,6 +6,7 @@ use crate::doctor_report::Line;
 use ouro_arc::format_iso8601_utc;
 use ouro_core::ouro_cli::shell_word;
 use ouro_core::turn::{local_host_id, local_machine_id, read_local_machine_name};
+use ouro_core::{Clock, SystemClock};
 use ouro_daemon::heart::copies::SILENT;
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, heart::launchd};
 use serde::{Deserialize, Serialize};
@@ -14,10 +15,12 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod shared;
-pub(crate) use shared::{confirm_gone, named};
+pub(crate) use shared::{confirm_gone, note_id, told_of};
 
 const TEST: &str = "state/test-copy";
 
@@ -107,9 +110,13 @@ pub(crate) fn belongs_to(root: &Path, desc: &DaemonDescriptor, health: &Value) -
                 .canonicalize()
                 .is_ok_and(|there| here == there)
         }),
-        None => launchd::daemons(&launchd::system, root, None)
-            .iter()
-            .any(|(pid, _)| *pid == desc.pid.to_string()),
+        // Windows has no `ps` to ask, so there the descriptor's word is all there is.
+        None => {
+            cfg!(windows)
+                || launchd::daemons(&launchd::system, root, Some(desc.pid))
+                    .iter()
+                    .any(|(pid, _)| *pid == desc.pid.to_string())
+        }
     }
 }
 
@@ -129,6 +136,13 @@ pub(crate) fn isolation_unconfirmed(root: &Path) -> bool {
 /// How long `up` waits to hear whether the start record reached the remote. The daemon already
 /// answers by then and keeps trying.
 const FIRST_WORD: Duration = Duration::from_secs(10);
+
+/// What a real copy says when this machine can't keep its record. It runs all the same.
+pub(crate) fn unrecorded(why: &io::Error) -> String {
+    format!(
+        "this machine couldn't keep a record of this copy, so doctor may not name it if it is forgotten ({why})"
+    )
+}
 
 fn unshared(why: &str) -> String {
     format!(
@@ -205,19 +219,21 @@ impl Start {
 
     pub(crate) fn register(daemon: &Daemon, test_copy: bool) -> io::Result<Running> {
         let bundle = daemon.bundle().root().canonicalize()?;
-        let old = previous(&bundle)?;
+        // The mark in the bundle says whether it is a test copy; a record can be of another bundle
+        // that was in this folder before, or damaged.
+        let old = previous(&bundle).ok().flatten();
         if test_copy {
             check_test_start(&bundle)?;
             if !is_test(&bundle)? {
                 fs::File::create_new(bundle.join(TEST))?;
             }
-        } else if is_test(&bundle)? || old.as_ref().is_some_and(|r| r.test_copy) {
+        } else if is_test(&bundle)? {
             return Err(io::Error::other(
                 "this is a test copy; start it with `ouro-v2 up --test-copy --bundle <path>`",
             ));
         }
         let mut record = Self::new(daemon, bundle, test_copy);
-        if let Some(old) = old {
+        if let Some(old) = old.filter(|old| old.test_copy == test_copy) {
             if !old.copy_id.is_empty() {
                 record.copy_id = old.copy_id;
             }
@@ -227,11 +243,14 @@ impl Start {
             }
         }
         record.sharing = shared::shares(&record);
+        // The last start's stop, which may be damaged.
+        let _ = fs::remove_file(file(&record.bundle)?.with_extension("stopped"));
         record.save()?;
         let mut running = Running {
             shared_ms: record.last_seen_ms,
             start: record,
             word: None,
+            ending: Arc::default(),
         };
         if running.start.sharing {
             running.share();
@@ -280,16 +299,39 @@ pub(crate) struct Running {
     start: Start,
     /// When the remote was last tried.
     shared_ms: u64,
-    /// The try under way. Never waited for: a remote that is slow or gone must not hold up a
-    /// start, a stop or an answer.
+    /// The try under way. Nothing waits for it: a slow or missing remote holds up no start and no
+    /// answer, and a stop ends the try.
     word: Option<std::thread::JoinHandle<std::result::Result<(), String>>>,
+    ending: Arc<AtomicBool>,
+}
+
+/// However the daemon ends short of a crash, also when it never got to serve.
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.ending.store(true, Ordering::SeqCst);
+        let now = SystemClock.now_ms();
+        match stop(
+            &self.start.bundle,
+            Some(self.start.pid),
+            now,
+            shared::PARTING,
+        ) {
+            Ok(stop) => {
+                if let Some(why) = stop.warning {
+                    eprintln!("copy stop: {why}");
+                }
+            }
+            Err(e) => eprintln!("copy stop: could not record it on this machine: {e}"),
+        }
+    }
 }
 
 impl Running {
     fn share(&mut self) {
         let bundle = self.start.bundle.clone();
+        let ending = Arc::clone(&self.ending);
         self.word = Some(std::thread::spawn(move || {
-            shared::publish(&bundle, shared::PATIENT)
+            shared::publish(&bundle, shared::PATIENT, ending)
         }));
     }
 
@@ -376,6 +418,22 @@ pub(crate) struct Stop {
 /// Only an observed shutdown or an explicit `down` can retire a start. The old daemon's
 /// shutdown can finish after its replacement has started.
 pub(crate) fn stopped(root: &Path, pid: Option<u32>, now: u64) -> io::Result<Stop> {
+    stop(root, pid, now, shared::BRIEF)
+}
+
+/// Whether a daemon may still run as `pid`, which another program can have by now.
+fn may_run(pid: u32) -> bool {
+    let program = || launchd::system("ps", &["-p", &pid.to_string(), "-o", "comm="]);
+    ouro_core::turn::is_os_pid_alive(pid)
+        && (cfg!(windows)
+            || program().map_or(true, |program| {
+                Path::new(program.trim())
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("ouro-v2"))
+            }))
+}
+
+fn stop(root: &Path, pid: Option<u32>, now: u64, limit: Duration) -> io::Result<Stop> {
     let Some(record) = previous(root)? else {
         return Ok(Stop::default());
     };
@@ -384,7 +442,7 @@ pub(crate) fn stopped(root: &Path, pid: Option<u32>, now: u64) -> io::Result<Sto
     }
     let confirmed = record.stopped_ms.is_none();
     if confirmed {
-        if pid.is_none() && ouro_core::turn::is_os_pid_alive(record.pid) {
+        if pid.is_none() && may_run(record.pid) {
             return Err(io::Error::other(format!(
                 "no daemon descriptor, but process {} still exists; check that process before confirming a stop",
                 record.pid
@@ -397,8 +455,14 @@ pub(crate) fn stopped(root: &Path, pid: Option<u32>, now: u64) -> io::Result<Sto
         )?;
     }
     // Also when the stop is known here already: the remote may not have it yet.
-    let warning = shared::publish(root, shared::BRIEF).err().map(|why| {
-        format!("Couldn't say so on the bundle's git remote, so doctor on another machine may still name this copy ({why}). `ouro-v2 down` tries again")
+    let told = shared::publish(root, limit, Arc::default());
+    let warning = told.err().map(|why| {
+        let next = if root.exists() {
+            "`ouro-v2 down` tries again"
+        } else {
+            "Doctor there prints the command that says it is gone"
+        };
+        format!("Couldn't say so on the bundle's git remote, so doctor on another machine may still name this copy ({why}). {next}")
     });
     Ok(Stop { confirmed, warning })
 }

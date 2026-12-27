@@ -426,6 +426,55 @@ fn a_gone_report_only_retires_the_exact_silent_observation() {
     assert_eq!(invalid["copies"], json!([]));
 }
 
+#[test]
+fn a_copy_whose_machine_keeps_no_records_or_a_test_s_still_starts_and_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    private_remote(dir.path());
+    let mut b = Machine::with_key(dir.path(), "odd", "odd", false);
+    let root = b.root();
+    let copies = b.home.join(".ouro-cli/copies");
+    let flags = ["--synthetic", "--sense-socket", "state/test.sock"];
+    let answers = || {
+        let client = ControlClient::from_descriptor(&read_descriptor(&root).unwrap());
+        let said = client.post_message("desk", &json!({"message":"hello"}));
+        assert_eq!(said.unwrap()["text"], "synthetic reply: hello");
+    };
+
+    // A file where the folder of records goes.
+    std::fs::write(&copies, "").unwrap();
+    b.start_with(&flags);
+    let up = run(&b.home, &root, &["up", "--synthetic"]);
+    assert_eq!(up["ok"], true, "{up}");
+    let warning = up["data"]["start_warning"].as_str().unwrap();
+    assert!(warning.contains("couldn't keep a record"), "{warning}");
+    answers();
+    run(&b.home, &root, &["down"]);
+    b.daemon.take().unwrap().wait().unwrap();
+    std::fs::remove_file(&copies).unwrap();
+
+    // The folder held a test copy before, whose record then broke.
+    b.start_with(&flags);
+    assert_eq!(run(&b.home, &root, &["down"])["ok"], true);
+    b.daemon.take().unwrap().wait().unwrap();
+    let records = std::fs::read_dir(&copies).unwrap().flatten();
+    let path = records
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    record["test_copy"] = json!(true);
+    for (was, stop) in [(record.to_string(), "[]"), ("{".into(), "{")] {
+        std::fs::write(&path, was).unwrap();
+        std::fs::write(path.with_extension("stopped"), stop).unwrap();
+        b.start_with(&flags);
+        let up = run(&b.home, &root, &["up", "--synthetic"]);
+        assert_eq!(up["data"]["start_warning"], Value::Null, "{up}");
+        answers();
+        assert_eq!(run(&b.home, &root, &["down"])["ok"], true);
+        b.daemon.take().unwrap().wait().unwrap();
+    }
+}
+
 fn run(home: &Path, bundle: &Path, args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
         .args(args)

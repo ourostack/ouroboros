@@ -2448,12 +2448,13 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     if let Some((desc, client)) = running {
         let warning = match copy_inventory::Start::observed(&daemon, &desc, &client, test_copy) {
             Ok(warning) => warning,
-            Err(e) => return refused(Box::new(failure(
+            Err(e) if test_copy => return refused(Box::new(failure(
                 "up",
                 "inventory_error",
                 format!("could not confirm the running copy: {e}"),
                 "check `ouro-v2 status` and `~/.ouro-cli/copies`; use a separate fresh clone for tests".into(),
             ))),
+            Err(e) => Some(copy_inventory::unrecorded(&e)),
         };
         let notice = warning
             .as_ref()
@@ -2520,7 +2521,12 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             }
         };
         let mut inventory = match copy_inventory::Start::register(&daemon, test_copy) {
-            Ok(record) => record,
+            Ok(record) => Some(record),
+            // The record only informs. An agent that can't keep one still answers people.
+            Err(e) if !test_copy => {
+                eprintln!("copy start: {}", copy_inventory::unrecorded(&e));
+                None
+            }
             Err(e) => return refused(Box::new(failure("up", "inventory_error",
                 format!("could not register this copy: {e}"),
                 "check `~/.ouro-cli/copies` and the bundle's state folder; use a fresh clone for `--test-copy`".into()))),
@@ -2542,8 +2548,11 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             drop(starting);
             while !server.is_stopped() {
                 std::thread::sleep(Duration::from_millis(50));
-                inventory.pulse(&daemon);
+                if let Some(inventory) = inventory.as_mut() {
+                    inventory.pulse(&daemon);
+                }
             }
+            drop(inventory);
             return stopped_up(&daemon, true);
         }
         let daemon = if uses_synthetic {
@@ -2683,7 +2692,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
             ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
-            inventory.pulse(&daemon);
+            if let Some(inventory) = inventory.as_mut() {
+                inventory.pulse(&daemon);
+            }
             let _ = daemon.flush_snapshots_if_due();
         }
         if let Some(mut srv) = sense_socket_server {
@@ -2696,6 +2707,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         syncing.stop();
         drop(beating);
         let _stopped = ouro_daemon::stop_foreground();
+        drop(inventory);
         return stopped_up(&daemon, false);
     }
 
@@ -2828,6 +2840,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             let warning = match copy_inventory::Start::observed(&daemon, &desc, &client, test_copy)
             {
                 Ok(warning) => warning,
+                Err(e) if !test_copy => Some(copy_inventory::unrecorded(&e)),
                 Err(e) => {
                     return refused(Box::new(failure(
                         "up",
@@ -3169,16 +3182,6 @@ fn unsaid(warning: Option<&str>) -> String {
 fn stopped_up(daemon: &Daemon, test_copy: bool) -> ExecResult {
     let agent = &daemon.bundle().agent.name;
     let kind = if test_copy { "test copy" } else { "daemon" };
-    match daemon.bundle().root().canonicalize().and_then(|root| {
-        copy_inventory::stopped(&root, Some(std::process::id()), daemon.clock().now_ms())
-    }) {
-        Ok(stop) => {
-            if let Some(why) = stop.warning {
-                eprintln!("{why}");
-            }
-        }
-        Err(e) => return stop_error("up", e),
-    }
     let mut out = OutcomeBuilder::done("up", format!("{kind} for `{agent}` stopped cleanly."));
     out.data = Some(json!({"agent": agent, "stopped": true, "test_copy": test_copy}));
     ExecResult::Outcome {
@@ -3212,18 +3215,8 @@ fn run_down(daemon: &Daemon, test_copy: bool) -> ExecResult {
         {
             Ok(health) if copy_inventory::belongs_to(root, desc, &health) => true,
             Ok(_) => return changed(),
-            Err(_) if still_runs(desc) => {
-                return refused(Box::new(failure(
-                    "down",
-                    "still_running",
-                    format!(
-                        "the daemon for `{agent}` is still running (pid {}), but didn't confirm its bundle",
-                        desc.pid
-                    ),
-                    "check `ouro-v2 status` and retry `ouro-v2 down` when it answers".into(),
-                )));
-            }
-            Err(_) => false,
+            // One too slow or frozen to answer is stopped all the same.
+            Err(_) => still_runs(desc),
         }
     } else {
         false
