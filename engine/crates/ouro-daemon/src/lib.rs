@@ -964,7 +964,7 @@ pub struct Daemon {
     /// Cancelled once the daemon starts to stop, so a turn waiting to start ends its wait.
     stopping: CancelToken,
     /// Whether stderr is a log ([`Self::log_provider_events`]).
-    logs_providers: AtomicBool,
+    logs_providers: Arc<AtomicBool>,
     /// The running turns whose process wasn't gone for certain when [`Self::interrupted_turns`]
     /// last looked, each with its session. `None` until it first does.
     in_doubt: Mutex<Option<BTreeMap<String, Value>>>,
@@ -2098,7 +2098,10 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         });
         let measured = Arc::clone(&state.last_prompt_tokens);
         let overflow = match self.send(request, session.as_deref(), cancel, &measured) {
-            Err(error) if is_context_overflow(&error) => error,
+            Err(error) if is_context_overflow(&error) => {
+                let sent = session.as_deref().unwrap_or(&request.messages);
+                request.explain_overflow(sent, error)
+            }
             other => {
                 let sent = session.as_deref().unwrap_or(&request.messages);
                 let first = state.dropped;
@@ -2133,10 +2136,28 @@ impl ModelExecutor for TrimmingExecutor<'_> {
             .attr("messages_before", trim.messages_before)
             .attr("messages_dropped", trim.messages_dropped),
         );
-        let sent = self.send(request, Some(&working), cancel, &measured);
+        let sent = self
+            .send(request, Some(&working), cancel, &measured)
+            .map_err(|error| request.explain_overflow(&working, error));
         let first = state.dropped;
         Self::note_refusal(&mut state, &working, stored, first, sent)
     }
+}
+
+/// `sink`, whose warnings also go to stderr, scrubbed, when stderr is a log (`logs`).
+pub(crate) fn log_sink(
+    sink: &Arc<surface_usage::LedgerSink>,
+    logs: &AtomicBool,
+    redactor: &Arc<SecretRedactor>,
+) -> Arc<dyn TelemetrySink> {
+    let sink = Arc::clone(sink) as Arc<dyn TelemetrySink>;
+    if !logs.load(Ordering::SeqCst) {
+        return sink;
+    }
+    Arc::new(RedactingSink::new(
+        EchoSink::stderr(sink, Level::Warn),
+        Arc::clone(redactor),
+    ))
 }
 
 fn report(key: &str, status: &str, text: &str) -> TurnReport {
@@ -2237,7 +2258,7 @@ impl Daemon {
             habit_runner_slot: HabitRunnerSlot::new(),
             serves: AtomicBool::new(false),
             stopping: CancelToken::new(),
-            logs_providers: AtomicBool::new(false),
+            logs_providers: Arc::default(),
             in_doubt: Mutex::default(),
             #[cfg(windows)]
             foreground_exits: ouro_sandbox::ForegroundExits::default(),
@@ -2572,21 +2593,15 @@ impl Daemon {
         Arc::clone(&self.sink) as Arc<dyn TelemetrySink>
     }
 
-    /// Writes every trim, and the waits, fallbacks and refusals of the lanes built from here on,
-    /// to stderr too, scrubbed. For a daemon, whose stderr is its log; in a chat it is the
-    /// person's terminal.
+    /// Writes every trim, the engine's warnings, and the waits, fallbacks and refusals of the
+    /// lanes built from here on, to stderr too, scrubbed. For a daemon, whose stderr is its log;
+    /// in a chat it is the person's terminal.
     pub fn log_provider_events(&self) {
         self.logs_providers.store(true, Ordering::SeqCst);
     }
 
     fn log_sink(&self) -> Arc<dyn TelemetrySink> {
-        if !self.logs_providers.load(Ordering::SeqCst) {
-            return self.telemetry_sink();
-        }
-        Arc::new(RedactingSink::new(
-            EchoSink::stderr(self.telemetry_sink(), Level::Warn),
-            self.redactor(),
-        ))
+        log_sink(&self.sink, &self.logs_providers, &self.redactor)
     }
 
     pub fn telemetry(&self) -> Vec<TelemetryEvent> {
@@ -2689,6 +2704,7 @@ impl Daemon {
             clock: Arc::clone(&self.clock),
             redactor: Arc::clone(&self.redactor),
             sink: Arc::clone(&self.sink),
+            logs: Arc::clone(&self.logs_providers),
             policy: self.policy.clone(),
             session_locks: Arc::clone(&self.session_locks),
             lanes: Arc::clone(&self.lanes),
@@ -4646,7 +4662,7 @@ impl Daemon {
             redactor: Arc::clone(&self.redactor),
             clock: Arc::clone(&self.clock),
             rng: Arc::new(OsRng),
-            telemetry: self.telemetry_sink(),
+            telemetry: self.log_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg,
@@ -6611,14 +6627,17 @@ impl Daemon {
                 outbound_record::TakenSends::of(&history),
             ),
         );
-        let deps = self.deps(
-            &looped,
-            active_tools.as_ref(),
-            &hooks,
-            &shared.arc,
-            &cancel,
-            &rng,
-        );
+        let deps = TurnDeps {
+            telemetry: log.as_ref(),
+            ..self.deps(
+                &looped,
+                active_tools.as_ref(),
+                &hooks,
+                &shared.arc,
+                &cancel,
+                &rng,
+            )
+        };
         // Trimming only drops messages from before the turn's own.
         let mine = own - trim.messages_dropped;
         let note_ran = |history: &[Message]| {
@@ -6908,7 +6927,7 @@ impl Daemon {
             redactor: Arc::clone(&self.redactor),
             clock: Arc::clone(&self.clock),
             rng: Arc::new(OsRng),
-            telemetry: self.telemetry_sink(),
+            telemetry: self.log_sink(),
             store: Arc::clone(&shared.arc),
             bundle_root: self.bundle().root().to_path_buf(),
             base: cfg_preview,
@@ -7193,14 +7212,17 @@ impl Daemon {
         } else {
             None
         };
-        let deps = self.deps(
-            &looped,
-            active_tools.as_ref(),
-            &hooks,
-            approvals.as_ref().unwrap_or(&shared.arc),
-            &cancel,
-            &rng,
-        );
+        let deps = TurnDeps {
+            telemetry: log.as_ref(),
+            ..self.deps(
+                &looped,
+                active_tools.as_ref(),
+                &hooks,
+                approvals.as_ref().unwrap_or(&shared.arc),
+                &cancel,
+                &rng,
+            )
+        };
         let view = proprioception::now_board::View {
             whole: self.steering.whole(&req.session),
             ..self.view(req, &shared.arc, &req.session)
