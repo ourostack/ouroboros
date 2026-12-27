@@ -3232,7 +3232,8 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     const { agent, rest } = extractAgentFlag(args.slice(1))
     const [sub, ...tail] = rest
     if (sub === "location") {
-      if (tail.length !== 1 || !tail[0]) throw new Error(usage)
+      // A flag such as --json is no place, and would be saved as one.
+      if (tail.length !== 1 || !tail[0] || tail[0].startsWith("-")) throw new Error(usage)
       return { kind: "presence.location", location: tail[0] }
     }
     const named = agent ? { agent } : {}

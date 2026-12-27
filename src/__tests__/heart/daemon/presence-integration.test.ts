@@ -300,7 +300,7 @@ describe("ouro presence", () => {
     expect(parseOuroCommand(["presence", "handoff", "teams", "mini", "--agent", "o"])).toEqual({ kind: "presence.handoff", agent: "o", sense: "teams", machine: "mini" })
     expect(parseOuroCommand(["presence", "status", "--agent", "o"])).toEqual({ kind: "presence.status", agent: "o" })
     expect(parseOuroCommand(["presence", "location", "office"])).toEqual({ kind: "presence.location", location: "office" })
-    for (const bad of [["presence"], ["presence", "status", "--agent"], ["presence", "location"], ["presence", "join", "--agent", "o", "--role"], ["presence", "join", "--agent", "o", "--bogus", "x"], ["presence", "handoff", "teams", "--agent", "o"], ["presence", "nope", "--agent", "o"]]) {
+    for (const bad of [["presence"], ["presence", "status", "--agent"], ["presence", "location"], ["presence", "location", "--json"], ["presence", "join", "--agent", "o", "--role"], ["presence", "join", "--agent", "o", "--bogus", "x"], ["presence", "handoff", "teams", "--agent", "o"], ["presence", "nope", "--agent", "o"]]) {
       expect(() => parseOuroCommand(bad)).toThrow("Usage: ouro presence")
     }
   })
@@ -318,7 +318,9 @@ describe("ouro presence", () => {
     // home (the laptop) is not on the roster, so a home-only daemon there may still run teams: refused.
     const handed = await runOuroCli(["presence", "handoff", "teams", "aris-mac-mini", "--agent", "o"], deps)
     expect(handed).toContain("machine_laptop may still run a daemon that only knows `home`")
-    expect(await runOuroCli(["presence", "location", "office"], deps)).toBe("this machine's location is now office")
+    expect(await runOuroCli(["presence", "location", "office"], deps)).toBe("this machine's location is now office. Only agents on v1 whose presence roster includes this machine read it; agents on ouro-v2 don't.")
+    expect(JSON.parse(fs.readFileSync(path.join(homeDir, ".ouro-cli", "presence.json"), "utf-8"))).toEqual({ enabled: true, location: "office" })
+    await expect(runOuroCli(["presence", "location", "--json"], deps)).rejects.toThrow("Usage: ouro presence")
     expect(JSON.parse(fs.readFileSync(path.join(homeDir, ".ouro-cli", "presence.json"), "utf-8"))).toEqual({ enabled: true, location: "office" })
   })
 

@@ -599,11 +599,16 @@ describe("commands that find the agent, and v1's own ones asked of an agent on o
     [["shepherd", "chat", "--agent", "slugger"], null],
     [["shepherd", "status", "--agent", "slugger"], null],
   ])("says why %j has nothing to do there, and starts nothing", async (args, next) => {
-    const { deps, run } = cli(home({ slugger: "v2" }), { runShepherdOperation: vi.fn(), startShepherdChat: vi.fn() })
+    const bundlesRoot = home({ slugger: "v2" })
+    const homeDir = path.dirname(bundlesRoot)
+    const { deps, run } = cli(bundlesRoot, { homeDir, runShepherdOperation: vi.fn(), startShepherdChat: vi.fn() })
     const error = await run(...args).then(() => null, (thrown: Error & { code?: string }) => thrown)
     expect(error).toMatchObject({ code: "runs-on-v2", message: expect.stringContaining("slugger runs on ouro-v2") })
     expect(error!.message).toContain(next ?? "Run: ouro msg --to slugger")
     for (const touched of [deps.sendCommand, deps.startDaemonProcess, deps.runV2Command, deps.runShepherdOperation, deps.startShepherdChat]) expect(touched).not.toHaveBeenCalled()
+    // No machine id, roster setting or home was written on the way.
+    expect(fs.readdirSync(homeDir)).toEqual(["AgentBundles"])
+    expect(fs.readdirSync(path.join(bundlesRoot, "slugger.ouro")).sort()).toEqual(["agent.json", "bundle-meta.json"])
   })
 
   it("serves the only agent's tools without its name, and never asks which on standard input", async () => {

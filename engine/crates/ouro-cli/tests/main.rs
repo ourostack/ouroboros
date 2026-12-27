@@ -17,6 +17,7 @@ mod doctor_self_healing;
 mod ends_on_panic;
 mod mcp_cli;
 mod memory_cli;
+mod no_roster;
 mod relative_bundle;
 mod run_turn_waits;
 mod slow_daemon;
