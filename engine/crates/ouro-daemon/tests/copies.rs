@@ -516,22 +516,30 @@ impl Copy {
             .count()
     }
 
-    fn asked(&self, what: &str) -> usize {
+    fn requests_with(&self, matches: impl Fn(&ouro_core::ContentBlock) -> bool) -> usize {
         let asked = self.model.asked.lock().unwrap();
         // The harness's turn context can quote an earlier answer, including its reply header.
-        let reply = format!("synthetic reply: {what}");
         asked
             .iter()
             .filter_map(|call| call.last.as_ref())
             .filter(|m| {
                 let skip = usize::from(ouro_mind::prompt::turn_context_of(m).is_some());
                 m.content.iter().skip(skip).any(|block| {
-                    matches!(block, ouro_core::ContentBlock::Text { text, .. }
-                        if !text.starts_with(ouro_mind::now::NEWS_PREFIX)
-                            && text.replace(&reply, "").contains(what))
+                    !matches!(block, ouro_core::ContentBlock::Text { text, .. }
+                        if text.starts_with(ouro_mind::now::NEWS_PREFIX))
+                        && matches(block)
                 })
             })
             .count()
+    }
+
+    fn asked(&self, what: &str) -> usize {
+        let reply = format!("synthetic reply: {what}");
+        self.requests_with(|block| match block {
+            ouro_core::ContentBlock::Text { text, .. } => text.replace(&reply, "").contains(what),
+            ouro_core::ContentBlock::ToolResult { content, .. } => content.contains(what),
+            _ => false,
+        })
     }
 
     /// A reminder made on this copy.
@@ -1304,8 +1312,14 @@ const COPIED: [&str; 6] = [
 
 /// How often each copy was asked to do `id`.
 fn ran(first: &Copy, copy: &Copy, id: &str) -> (usize, usize) {
-    let what = format!("remember {id}\"");
-    (first.asked(&what), copy.asked(&what))
+    let prompt = format!("remember {id}");
+    let runs = |machine: &Copy| {
+        machine.requests_with(|block| {
+            matches!(block, ouro_core::ContentBlock::Text { text, .. }
+                if text.lines().next_back() == Some(prompt.as_str()))
+        })
+    };
+    (runs(first), runs(copy))
 }
 
 #[test]
