@@ -216,8 +216,12 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
 
+      # Most of these tests wait for a clock, a retry or another process. At one per processor, the
+      # default, Linux's 4 processors sat mostly idle and this step took 20 minutes.
+      # 16: Claude 12-27, #3998, seven runs of the daemon's tests passed at 4 to 6 minutes, not 13; measured.
+      # macOS and Windows start processes more slowly and aren't measured yet.
       - name: Test
-        run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}
+        run: cargo test ${{ matrix.tests }} --locked ${{ matrix.os == 'ubuntu-latest' && '-- --test-threads=16' || matrix.only }}
 
       # It replaces the runner's own login keychain, so it goes last.
       - name: Set the login keychain aside, as macOS can at a restart
