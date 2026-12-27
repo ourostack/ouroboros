@@ -180,6 +180,8 @@ pub struct NowBoard {
     pub remote_unknown: bool,
     /// The standing watches that name no card, so may cover any in `work`.
     pub unnamed: Vec<String>,
+    /// These explain a deliberate gap in coverage, even without an open card.
+    pub paused_watches: Vec<(String, String)>,
     pub due: Vec<Due>,
     pub waiting: Vec<Waiting>,
     /// The people the board mentions, in their own time: `Sam: Sun 20 Dec 6:30am, morning, ...`.
@@ -209,7 +211,10 @@ impl NowBoard {
             && self.asked.is_empty()
             && self.untold.is_empty()
             && (!self.all_family
-                || (self.work.is_empty() && !self.cards_unknown && !self.work_unknown))
+                || (self.work.is_empty()
+                    && self.paused_watches.is_empty()
+                    && !self.cards_unknown
+                    && !self.work_unknown))
             && self.due.is_empty()
             && self.waiting.is_empty()
     }
@@ -340,6 +345,13 @@ impl NowBoard {
         if self.work_unknown {
             out.push("- work on open cards is unknown: I couldn't read all tasks, watches or sessions. Look before starting one.".into());
             return;
+        }
+        for (id, what) in &self.paused_watches {
+            out.push(format!(
+                "- watch {} is paused: \"{}\"",
+                clean(id),
+                gist(what)
+            ));
         }
         let (mut idle, live): (Vec<_>, Vec<_>) = self.work.iter().partition(|w| w.idle());
         out.extend(live.iter().map(|w| format!("- on {}", w.line())));

@@ -3992,6 +3992,19 @@ fn a_watch_is_listed_as_it_is_where_it_runs_and_cancelled_there_from_either_copy
         let as_it_is = (watching.clone(), mini.clone(), json!(false));
         assert_eq!(listed(copy, &kept), as_it_is, "{}", copy.machine);
     }
+    tool_on(&first, "tune_watch", json!({"id":kept, "status":"paused"})).unwrap();
+    w.pass(MINUTE, &up);
+    assert_eq!(
+        listed(&second, &kept),
+        (json!("paused"), mini.clone(), json!(false))
+    );
+    let refused = tool_on(
+        &second,
+        "tune_watch",
+        json!({"id":kept, "status":"watching"}),
+    )
+    .unwrap_err();
+    assert!(refused.contains("Run tune_watch there"), "{refused}");
     let cancel = |copy: &Copy, id: &str| {
         let (daemon, id) = (Arc::clone(&copy.daemon), id.to_string());
         std::thread::spawn(move || tool_by(&daemon, "cancel_scheduled_task", &json!({"id": id})))
@@ -4146,11 +4159,19 @@ fn a_watch_made_after_both_copies_exist_is_listed_and_cancelled_from_either() {
     // It is listed by what it is for.
     let watch = json!({"command": "sleep 600", "wake_on": "exit", "prompt": "The film is cut."});
     let made = tool_on(&first, "shell", watch).unwrap();
+    tool_on(
+        &first,
+        "tune_watch",
+        json!({"id":made["watch_id"], "status":"paused"}),
+    )
+    .unwrap();
     w.pass(MINUTE, &up);
     let list = tool_on(&second, "list_scheduled_tasks", json!({})).unwrap();
     let listed_as = list["scheduled_tasks"].as_array().unwrap().iter();
     let mut listed_as = listed_as.filter(|t| t["id"] == made["watch_id"]);
-    assert_eq!(listed_as.next().unwrap()["title"], "The film is cut.");
+    let task = listed_as.next().unwrap();
+    assert_eq!(task["title"], "The film is cut.");
+    assert_eq!(task["status"], "paused");
     cancelled_on(&w, &up, &second, made["watch_id"].as_str().unwrap()).unwrap();
 
     // An ordinary task has no job to speak of, and its machine is named whether or not a note

@@ -16,7 +16,7 @@
 //! policy when it was first started, run again under the policy alone. A job the agent or a
 //! person killed through its job tools ends its monitor quietly. A wake whose turn failed, or was
 //! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. While the daemon is
-//! paused, only the jobs of cancelled monitors are seen to.
+//! paused, only the jobs of cancelled or explicitly paused monitors are seen to.
 //! Everything a monitor knows is in `ouro.db`, and the job outlives a daemon restart, so a
 //! restarted daemon reads on from where the last one stopped.
 
@@ -25,7 +25,8 @@ use crate::heart::obligations;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
     ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
-    MonitorWake, ScheduledTask, TASK_WATCHING, WakeOn, bundle_db_path, format_iso8601_utc,
+    MonitorWake, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, bundle_db_path,
+    format_iso8601_utc,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -81,14 +82,9 @@ fn scan_all(daemon: &Daemon, now_ms: u64) -> crate::Result<Scan> {
     let state = daemon.ensure_state()?;
     let _scanning = scanning();
     let (arc, jobs) = (&*state.arc, &*state.jobs);
-    // One that was cancelled ends its job all the same.
-    let waits = |id: &str| {
-        let task = arc.get_scheduled_task(id).ok().flatten();
-        daemon.is_paused() && task.is_none_or(|t| t.body.status != "cancelled")
-    };
     for rec in arc.list(KIND_JOB_MONITORS)? {
         let stepped = match serde_json::from_value::<JobMonitor>(rec.body) {
-            Ok(monitor) if monitor.done || waits(&rec.id) => Ok(()),
+            Ok(monitor) if monitor.done => Ok(()),
             Ok(monitor) => step(
                 daemon,
                 arc,
@@ -129,6 +125,9 @@ fn step(
 ) -> Result<(), String> {
     let kept = monitor.clone();
     let Some(task_rec) = arc.get_scheduled_task(id).map_err(|e| e.to_string())? else {
+        if daemon.is_paused() {
+            return Ok(());
+        }
         // Its task was deleted: nothing is left to wake.
         end_job(jobs, &monitor.job_id)?;
         monitor.done = true;
@@ -139,11 +138,21 @@ fn step(
         // The machine that runs its job watches it.
         return Ok(());
     }
+    if task.status == TASK_PAUSED {
+        // The engine may have stopped after saving the pause but before stopping the job.
+        return stop_paused_job(jobs, &monitor);
+    }
     if task.status == "cancelled" {
         end_job(jobs, &monitor.job_id)?;
         monitor.done = true;
+        monitor.paused_from = None;
+        monitor.resume_job = false;
+    } else if daemon.is_paused() {
+        return Ok(());
     } else {
-        let caught_up = follow_job(daemon, jobs, &mut monitor, &task, now_ms);
+        // A final wake can still be queued. Losing its stopped job mustn't start it again.
+        let caught_up = monitor.wake.as_ref().is_some_and(|w| w.last)
+            || follow_job(daemon, jobs, &mut monitor, &task, now_ms);
         // The turn of the last wake has ended (any status but queued or running). One cut off
         // by a restart runs again, and so does a failed one with no chat to deliver to: a
         // reminder with a chat runs again on its own.
@@ -170,11 +179,14 @@ fn step(
             }
         }
         // An ended job's output is read to its end before it wakes, so no match is lost.
-        let ready = caught_up || monitor.ended.is_none();
+        let ready = caught_up || (monitor.ended.is_none() && !monitor.resume_job);
         if task.status == TASK_WATCHING && monitor.wake.is_none() && !monitor.done && ready {
             match next_wake(&mut monitor, now_ms) {
                 Some(mut wake) => {
                     let job = jobs.status(&monitor.job_id).ok();
+                    if wake.last {
+                        monitor.resume_job = false;
+                    }
                     if wake.last && job.as_ref().is_some_and(|j| j.status == JobStatus::Running) {
                         let _ = jobs.kill(&monitor.job_id);
                     }
@@ -213,8 +225,94 @@ fn step(
     if monitor == kept && task == task_rec.body {
         return Ok(());
     }
-    let task = (task != task_rec.body).then_some((task_rec.generation, &task));
-    save(arc, id, generation, &monitor, task).map_err(|e| e.to_string())
+    let started = kept.job_id != monitor.job_id;
+    if started && task.title == format!("Watch {}: wake {}", kept.job_id, task.schedule) {
+        task.title = format!("Watch {}: wake {}", monitor.job_id, task.schedule);
+    }
+    let task = (started || task != task_rec.body).then_some((task_rec.generation, &task));
+    if let Err(e) = save(arc, id, generation, &monitor, task) {
+        // Another process may have paused the watch while the command was starting.
+        if started {
+            end_job(jobs, &monitor.job_id)?;
+        }
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Keep the task's exact place: a completed turn can still have a standing watch.
+pub(super) fn pause(
+    jobs: &JobManager,
+    task: &mut ScheduledTask,
+    watch: &mut JobMonitor,
+) -> Result<(), String> {
+    if task.status == "running"
+        || (task.status == TASK_WATCHING
+            && watch.wake.is_some()
+            && starter_still_runs(jobs.store(), watch, task))
+    {
+        return Err(format!(
+            "Watch `{}` is already in a wake turn. Run tune_watch from a later turn after this one finishes.",
+            task.id
+        ));
+    }
+    if watch.wake_on != WakeOn::Event
+        && watch.ended.is_none()
+        && !watch.wake.as_ref().is_some_and(|w| w.last)
+        && !watch.resume_job
+    {
+        match jobs.status(&watch.job_id) {
+            Ok(job) if job.status == JobStatus::Killed => {
+                return Err(format!(
+                    "Watch `{}` was stopped. Set a new watch instead.",
+                    task.id
+                ));
+            }
+            Ok(job) if job.status == JobStatus::Exited && !jobs.ended_by_restart(&job) => {
+                watch.ended = Some(MonitorEnd {
+                    reason: "exited".into(),
+                    exit_code: job.exit_code,
+                });
+            }
+            Ok(_) | Err(JobError::Unknown(_)) => watch.resume_job = true,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    watch.paused_from = Some(WatchPosition {
+        status: std::mem::replace(&mut task.status, TASK_PAUSED.into()),
+        next_run_ms: task.next_run_ms.take(),
+    });
+    task.enabled = false;
+    Ok(())
+}
+
+pub(super) fn resume(
+    task: &mut ScheduledTask,
+    watch: &mut JobMonitor,
+    now_ms: u64,
+) -> Result<(), String> {
+    let position = watch.paused_from.take().ok_or(
+        "The watch's saved position is missing. Check list_scheduled_tasks before replacing it.",
+    )?;
+    task.status = position.status;
+    task.next_run_ms = position.next_run_ms;
+    task.enabled = matches!(task.status.as_str(), TASK_WATCHING | "active");
+    // Ordinary event lines have no timestamp. After expiry only previously confirmed matches
+    // can be attributed to this watch, not a backlog that may have arrived after the deadline.
+    if watch.wake_on == WakeOn::Event && now_ms >= watch.expires_at_ms {
+        watch.ended = Some(MonitorEnd {
+            reason: "expired".into(),
+            exit_code: None,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn stop_paused_job(jobs: &JobManager, monitor: &JobMonitor) -> Result<(), String> {
+    if monitor.wake_on != WakeOn::Event {
+        end_job(jobs, &monitor.job_id)?;
+    }
+    Ok(())
 }
 
 /// Reads the job's new output, and notes how it ended once it has: stopping it at its expiry,
@@ -228,6 +326,9 @@ fn follow_job(
     now_ms: u64,
 ) -> bool {
     if monitor.wake_on == WakeOn::Event {
+        if monitor.ended.is_some() {
+            return true;
+        }
         let log = ouro_arc::events_log_path(daemon.bundle().root());
         let set_ms = task.created_at_ms.unwrap_or_default();
         // An event from before the expiry may still be at the relay, as after sleep. This is read
@@ -244,7 +345,7 @@ fn follow_job(
             monitor.offset = 0;
         }
         let caught_up = read_lines(daemon, monitor, &log, true, now_ms, Some(set_ms));
-        if monitor.ended.is_none() && expired {
+        if caught_up && expired {
             monitor.ended = Some(MonitorEnd {
                 reason: "expired".into(),
                 exit_code: None,
@@ -281,6 +382,12 @@ fn follow_job(
         })
     };
     let restarted = job.as_ref().is_some_and(|j| jobs.ended_by_restart(j));
+    let resume = monitor.resume_job;
+    if resume && (!caught_up || (!monitor.matched.is_empty() && now_ms < monitor.expires_at_ms)) {
+        // Deliver buffered matches with their own job's tail. The last may finish the watch.
+        return caught_up;
+    }
+    monitor.resume_job = false;
     match job.as_ref().map(|j| (j.status, j.exit_code)) {
         Some((JobStatus::Running, _)) if now_ms >= monitor.expires_at_ms => {
             let _ = jobs.kill(&monitor.job_id);
@@ -288,24 +395,34 @@ fn follow_job(
         }
         Some((JobStatus::Running, _)) => {}
         Some((JobStatus::Exited, code)) if !restarted => monitor.ended = end("exited", code),
-        Some((JobStatus::Killed, _)) => monitor.ended = end("stopped", None),
-        Some((JobStatus::Exited | JobStatus::Dead, _)) | None => {
-            let relaunched = (monitor.relaunches < MAX_RELAUNCHES
+        Some((JobStatus::Killed, _)) if !resume => monitor.ended = end("stopped", None),
+        _ if resume && now_ms >= monitor.expires_at_ms => monitor.ended = end("expired", None),
+        Some((JobStatus::Exited | JobStatus::Dead | JobStatus::Killed, _)) | None => {
+            let relaunched = ((resume || monitor.relaunches < MAX_RELAUNCHES)
                 && now_ms < monitor.expires_at_ms)
                 .then(|| relaunch(daemon, monitor, task))
                 .flatten();
             match relaunched {
                 Some(job_id) => {
-                    daemon.telemetry_sink().emit(
+                    let event = if resume {
+                        TelemetryEvent::new("scheduler", "monitor_resumed", Level::Info, now_ms)
+                            .attr("previous_job_id", monitor.job_id.as_str())
+                    } else {
                         TelemetryEvent::new("scheduler", "monitor_relaunched", Level::Warn, now_ms)
-                            .attr("task_id", task.id.as_str())
                             .attr("vanished_job_id", monitor.job_id.as_str())
+                    };
+                    daemon.telemetry_sink().emit(
+                        event
+                            .attr("task_id", task.id.as_str())
                             .attr("job_id", job_id.as_str()),
                     );
                     monitor.job_id = job_id;
                     monitor.offset = 0;
-                    monitor.relaunches += 1;
+                    if !resume {
+                        monitor.relaunches += 1;
+                    }
                 }
+                None if resume => monitor.ended = end("resume_failed", None),
                 None => monitor.ended = end("crashed", None),
             }
         }
@@ -427,7 +544,7 @@ fn next_wake(monitor: &mut JobMonitor, now_ms: u64) -> Option<MonitorWake> {
 }
 
 /// Held while monitors are scanned or a wake is settled, so no two act on one monitor at once.
-fn scanning() -> MutexGuard<'static, ()> {
+pub(super) fn scanning() -> MutexGuard<'static, ()> {
     static SCANNING: Mutex<()> = Mutex::new(());
     SCANNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -607,7 +724,7 @@ impl Drop for OwnJobs<'_> {
 
 /// Keeps `monitor` (expected at `generation`) and, when given, its task (expected at its
 /// generation) in one transaction.
-fn save(
+pub(super) fn save(
     arc: &ArcStore,
     id: &str,
     generation: u64,
@@ -661,7 +778,7 @@ pub(crate) fn kept_by(
     let theirs = |machine: Option<String>| machine.filter(|m| elsewhere(Some(m)));
     theirs(task.machine_id.clone()).or_else(|| {
         let job = arc.get_job(&monitor.job_id).ok().flatten();
-        let copied = monitor.done && task.status == TASK_WATCHING;
+        let copied = monitor.done && matches!(task.status.as_str(), TASK_WATCHING | TASK_PAUSED);
         theirs(job.and_then(|j| j.machine_id))
             .or_else(|| copied.then(|| ANOTHER_MACHINE.to_string()))
     })
@@ -688,6 +805,8 @@ pub(crate) struct Watched {
     pub cards: Vec<String>,
     /// It can wake more than once.
     pub standing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 /// What each of `tasks` that is a watch this machine keeps is for.
@@ -711,6 +830,7 @@ pub(crate) fn watched(arc: &ArcStore, root: &Path, tasks: &[ScheduledTask]) -> V
             what: ouro_mind::now::gist(&t.prompt),
             cards,
             standing: monitor.max_wakes > 1,
+            paused: t.status == TASK_PAUSED,
         })
     })
     .collect()
@@ -728,6 +848,7 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
             format!("it exited{}", code.unwrap_or_default())
         }
         "expired" => "it expired, so it was stopped before its condition held".to_string(),
+        "resume_failed" => "its command couldn't restart unattended on resume; check the command and permissions before setting a new watch".into(),
         // `crashed`: a job stopped by hand never wakes.
         _ => format!(
             "its process vanished and could not be started again after {} tries",
@@ -789,7 +910,8 @@ fn still_watching(
         text.push('\n');
     } else {
         text.push_str(&format!(
-            "It keeps watching: {} of {} wakes used, until {}. To stop it, call \
+            "It keeps watching: {} of {} wakes used, until {}. To pause it later, use \
+             `tune_watch` with status `paused`. To stop it for good, call \
              `cancel_scheduled_task` with id `{task_id}`.\n",
             monitor.wakes,
             monitor.max_wakes,

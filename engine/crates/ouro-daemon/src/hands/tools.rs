@@ -2723,6 +2723,7 @@ pub fn build_base_tools_with_credentials(
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
     let mut schedule_tools = ScheduleTools::new(Arc::clone(&spec.store), Arc::clone(&spec.clock))
+        .with_jobs(Arc::clone(&jobs))
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
         .with_copies(Arc::clone(&spec.copies))
