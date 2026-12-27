@@ -524,7 +524,7 @@ export const COMMAND_REGISTRY: Record<string, CommandHelp & { category: CommandC
     description: "Interact with MCP servers",
     usage: "ouro mcp <subcommand>",
     example: "ouro mcp doctor --agent ouroboros",
-    subcommands: ["list", "call", "canary", "doctor"],
+    subcommands: ["list", "call", "updates", "canary", "doctor"],
   },
   "mcp-serve": {
     category: "System",
@@ -569,6 +569,11 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     description: "Record something that got in an ouro-v2 agent's way; repeats join the first report",
     usage: "ouro friction add --component <what> --severity low|medium|high|critical [--agent <name>] <what got in the way>",
     example: "ouro friction add --component desk:disk-floor --severity high the sweep held its lock",
+  },
+  "mcp updates": {
+    description: "Pin an ouro-v2 agent's Friends server to its version, or let it follow new releases",
+    usage: "ouro mcp updates <server> --mode <auto|pinned> [--agent <name>] [--json]",
+    example: "ouro mcp updates friends --mode pinned",
   },
   "db compact": {
     description: "Remove an ouro-v2 agent's old activity records for good and give the disk space back; keeps 30 days unless --retain-days says otherwise",
