@@ -152,8 +152,13 @@ fn peers(cfg: &mut ouro_sense_host::config::HostConfig) {
 }
 
 fn send_peer(rig: &Rig) -> Result<ouro_sense_host::host::PeerDelivery, String> {
-    rig.host
-        .send_peer_message("did:key:butler", None, "private test words", "same-key")
+    rig.host.send_peer_message(
+        "did:key:butler",
+        None,
+        "private test words",
+        "same-key",
+        None,
+    )
 }
 
 #[test]
@@ -203,7 +208,7 @@ fn busy_review_automatic_retries_leave_room_for_new_traffic_across_restart() {
     let client = connect_as(&rig, "a2a", peer.clone());
     for i in 0..59 {
         rig.host
-            .send_peer_message("did:key:butler", None, "note", &format!("k{i}"))
+            .send_peer_message("did:key:butler", None, "note", &format!("k{i}"), None)
             .unwrap();
     }
     client.shutdown();

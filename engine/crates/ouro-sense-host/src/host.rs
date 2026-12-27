@@ -3228,6 +3228,16 @@ impl Host {
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
         let sent = reply == TurnReply::Sent;
+        if matches!(
+            reply,
+            TurnReply::Text(_) | TurnReply::Silent | TurnReply::Failed { .. }
+        ) {
+            match self.peer_owns_reply(&ctx.job.key) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
         match reply {
             TurnReply::Deferred => {
                 if let Err(error) = self
@@ -3306,6 +3316,7 @@ impl Host {
                 ctx.refusal_settled = true;
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
+                    || self.peer_owns_reply(&ctx.job.key).unwrap_or(true)
                     || receipt
                     || (ctx.job.sense_id == "a2a" && ctx.job.params.transport_meta["peer"] != true)
                 {
@@ -5543,7 +5554,7 @@ impl Host {
             attachments,
             idempotency_key,
         )?;
-        match self.send_unprompted(&link, &params, false)? {
+        match self.send_unprompted(&link, &params, false, None)? {
             PeerDelivery::Delivered {
                 message_id,
                 replayed,
@@ -5799,6 +5810,7 @@ impl Host {
         link: &SenseLink,
         params: &OutboundParams,
         peer: bool,
+        turn: Option<&str>,
     ) -> Result<PeerDelivery, String> {
         let sense_id = link.sense_id.as_str();
         let idempotency_key = params.idempotency_key.as_str();
@@ -5870,6 +5882,11 @@ impl Host {
             }
             SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
         };
+        if let Some(turn) = turn {
+            store
+                .bind_peer_send(turn, idempotency_key)
+                .map_err(|e| format!("could not bind peer send to its turn; not sent: {e}"))?;
+        }
         self.emit(
             "outbound_attempted",
             Level::Info,
@@ -6515,10 +6532,35 @@ impl Host {
         }
         // A message that joined a turn was answered by that turn's answer. A handed one is
         // settled on what the answer said.
-        let joined = self.inner.store.joined_turn(&job.key).ok().flatten();
+        let joined = match self.inner.store.joined_turn(&job.key) {
+            Ok(joined) => joined,
+            Err(e) => {
+                self.alert("turn_join_unreadable", &job.key, &e.to_string());
+                return false;
+            }
+        };
         let joined = joined.filter(|_| !job.is_handed());
         let turn = joined.unwrap_or_else(|| job.key.clone());
-        if self.answered(&job.key) || self.answered(&turn) {
+        let Ok(owned) = self.peer_owns_reply(&turn) else {
+            return false;
+        };
+        let mut answered = owned || self.answered(&job.key) || self.answered(&turn);
+        if !answered && turn != job.key {
+            // Older tool sends have no peer binding. Only a saved receipt from the
+            // exact reader, session and destination can settle its joined message.
+            let p = &job.params;
+            let session = session_of(&conv_key(&p.transport, &p.conversation_id), p);
+            if let Some(to) = self.reply_to(&job, &session) {
+                answered = match self.inner.runner.already_sent(&session, &turn, &to) {
+                    Ok(sent) => sent,
+                    Err(e) => {
+                        self.alert("turn_receipt_unreadable", &turn, &e);
+                        return false;
+                    }
+                };
+            }
+        }
+        if answered {
             let completed = self.inner.store.complete_turn(&job.key).is_ok();
             self.emit(
                 "turn_already_answered",
@@ -6711,6 +6753,7 @@ impl Host {
                 .get_side_effect(&format!("rest:{}", t.inbound_key))
                 .is_ok_and(|row| row.is_some_and(|r| r.receipt.is_some()))
             && !self.answered(&t.inbound_key)
+            && !self.peer_owns_reply(&t.inbound_key).unwrap_or(true)
             && !self.has_unresolved_approval_outbound(&t.inbound_key)
     }
 

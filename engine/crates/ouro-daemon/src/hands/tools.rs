@@ -1301,14 +1301,29 @@ impl DaemonTools {
         }
         let recorder = self.recorder();
         let result = if made_here && sense == receipts::PEERS && attachments.is_empty() {
-            recorder.send_peer(
-                &host,
+            let turn = host.mailbox_turn(cancel).or_else(|| {
+                let own = self.steering.as_ref()?.own();
+                let running = own.get(&ctx.session_id)?;
+                running.key.clone().filter(|_| {
+                    running.transport == "scheduler" && running.token.shares_mailbox(cancel)
+                })
+            });
+            host.send_peer_message(
                 conversation_id,
                 to.in_reply_to,
                 goes,
                 &idempotency_key,
-                Some(&ctx.session_id),
+                turn.as_deref(),
             )
+            .and_then(|delivery| {
+                recorder.record_peer(
+                    &host,
+                    delivery,
+                    goes,
+                    &idempotency_key,
+                    Some(&ctx.session_id),
+                )
+            })
         } else {
             recorder
                 .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {

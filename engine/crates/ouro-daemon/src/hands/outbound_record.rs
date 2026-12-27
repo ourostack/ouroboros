@@ -272,16 +272,15 @@ impl OutboundRecorder {
     }
 
     /// A queued message has neither a receipt nor a place in the destination's history yet.
-    pub(crate) fn send_peer(
+    pub(crate) fn record_peer(
         &self,
         host: &Host,
-        conversation: &str,
-        in_reply_to: Option<&str>,
+        delivery: PeerDelivery,
         text: &str,
         key: &str,
         current_session: Option<&str>,
     ) -> Result<Delivery, String> {
-        match host.send_peer_message(conversation, in_reply_to, text, key)? {
+        match delivery {
             PeerDelivery::Retrying { until_ms } => {
                 let until = ouro_arc::format_iso8601_utc(until_ms);
                 Ok(Delivery::Retrying(json!({
