@@ -5824,6 +5824,12 @@ describe("provider CLI command execution", () => {
         expect(redactCliArgs(["clone", typed]).join(" ")).not.toContain("misplaced")
         expect(gateCommandArgs(["clone", typed])).toMatchObject({ kind: "refuse", message: expect.not.stringContaining("misplaced") })
       }
+      for (const command of [["vault", "status"], ["vault", "item", "list"], ["vault", "item", "status"]]) {
+        expect(gateCommandArgs([...command, "--no-such-flag"])).toMatchObject({ kind: "refuse", message: expect.stringContaining("--no-such-flag") })
+        for (const typed of [["--secert-stdin=misplaced"], ["--secret-stdn", "--misplaced"], ["--stdin:misplaced"]]) {
+          expect(gateCommandArgs([...command, ...typed])).toMatchObject({ kind: "refuse", message: expect.not.stringContaining("misplaced") })
+        }
+      }
       expect(gateCommandArgs(["clone", "--brnch=main"])).toMatchObject({ kind: "refuse", message: expect.stringContaining("--brnch=\u2026") })
     })
 
