@@ -4,6 +4,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { registerGlobalLogSink, type LogEvent } from "../../nerves"
+import * as atomicFile from "../../heart/atomic-file"
 import {
   __testHooks,
   clearPendingSync,
@@ -26,7 +27,7 @@ import {
 import { readBundleSyncHealth } from "../../heart/sync-health"
 import { tryAcquireSyncLockSync, type SyncLockHandle } from "../../heart/sync-lock"
 import { claimPending, getPrivateRuntimePendingDir } from "../../mind/pending"
-import { checkBundleSyncHealth, readBundleSyncFailure, syncNoticeDir } from "../../heart/sync-health"
+import { checkBundleSyncHealth, readBundleSyncFailure, repeatsPushFailure, syncNoticeDir } from "../../heart/sync-health"
 
 // Real git throughout. The scenarios the M1c brief names live in
 // sync-integrate.test.ts; this file covers the edges: failure records, the
@@ -406,6 +407,30 @@ esac
     expect(pending(bundle)).toMatchObject({ repairRef: restore.repairRef, error: restore.error })
   })
 
+  it("delivers both notices when the failure first qualifies at recovery and the cursor is unavailable", async () => {
+    const { bundle, restartAndPush, check, read } = fakePush()
+    write(bundle, "state/pending-sync.json", JSON.stringify({
+      classification: "repair_restore_incomplete", repairRef: "refs/ouro-sync/repair/kept", error: "restore incomplete",
+    }))
+    write(bundle, "network", "")
+    await restartAndPush()
+    await restartAndPush()
+    const failure = readBundleSyncFailure(bundle)!
+    expect.soft(repeatsPushFailure("git fetch failed: Connection refused", failure)).toBe(true)
+    expect(repeatsPushFailure("git fetch failed: Could not resolve host: other.invalid", failure)).toBe(false)
+    expect(read()).toEqual([])
+    vi.setSystemTime(Date.now() + 60 * 60_000)
+    const cursor = path.join(bundle, "state", "bundle-sync-notice.json")
+    fs.mkdirSync(cursor)
+    write(bundle, "accepted", "")
+    expect(await restartAndPush()).toEqual({ ok: true })
+    expect(pending(bundle)).not.toHaveProperty("push")
+    fs.rmdirSync(cursor)
+    check()
+    check()
+    expect(read()).toEqual([expect.stringMatching(/1 h.*couldn't reach/), expect.stringContaining("pushes recovered")])
+  })
+
   it("counts only failed pushes, not earlier local commit failures, for the notice and its age", async () => {
     const { bundle, restartAndPush, check, read } = fakePush()
     const firstFailedAt = "2026-12-25T08:12:00.000Z"
@@ -561,6 +586,31 @@ esac
     expect(await push()).toEqual({ ok: true })
     queueBundleSyncNotices([{ agent: AGENT, enabled: true, gitInitialized: true, remoteUrl: remote, failure: readBundleSyncFailure(bundle)! }], root)
     expect(readSyncNotices(bundle)).toEqual([])
+  })
+
+  it("keeps a successful push successful and retries saving the restore record on a clean turn", async () => {
+    const { bundle, remote } = bundleWithRemote()
+    const repairRef = "refs/ouro-sync/repair/kept"
+    write(bundle, "state/pending-sync.json", JSON.stringify({
+      classification: "repair_restore_incomplete", repairRef, error: "restore incomplete",
+      push: { firstFailedAt: new Date().toISOString(), consecutiveFailures: 2, cause: "key" },
+    }))
+    write(bundle, "notes.md", "pushed\n")
+    const save = atomicFile.writeJsonAtomicSync
+    const blocked = vi.spyOn(atomicFile, "writeJsonAtomicSync").mockImplementation((file, value, options) => {
+      if (file === pendingSyncPath(bundle)) throw new Error("disk full")
+      save(file, value, options)
+    })
+    try {
+      expect(await settled(postTurnPush(bundle, CONFIG))).toEqual({ ok: true })
+    } finally {
+      blocked.mockRestore()
+    }
+    expect(git(remote, ["--git-dir", remote, "show", "main:notes.md"])).toBe("pushed")
+    expect(await settled(postTurnPush(bundle, CONFIG))).toEqual({ ok: true })
+    expect(pending(bundle)).toMatchObject({ repairRef })
+    expect(pending(bundle)).not.toHaveProperty("push")
+    expect(readSyncNotices(bundle)).toEqual([expect.stringContaining("SSH key"), expect.stringContaining("pushes recovered")])
   })
 
   it("announces no recovery when a conflict clears while pushes still fail", async () => {

@@ -192,7 +192,7 @@ describe("pipeline integration — full UX/AX scenarios", () => {
 
   it.each([
     "interrupted", "prompt fallback", "hidden failures", "repeated crash", "daemonless CLI", "stale socket", "heartbeat",
-    "due before health", "due after skipped pull", "matching DNS failures",
+    "due before health", "due after skipped pull", "matching DNS failures", "incomplete restore",
   ])("private bundle sync notice delivery: %s", async (scenario) => {
     const bundlesRoot = path.dirname(agentRoot)
     const pendingDir = getPrivateRuntimePendingDir(getAgentName(), agentRoot)
@@ -231,7 +231,7 @@ describe("pipeline integration — full UX/AX scenarios", () => {
         async streamTurn({ messages }) {
           const prompt = messages.find((message) => message.role === "system")?.content
           if (typeof prompt !== "string") throw new Error("missing system prompt")
-          requests.push(prompt.split("\n").filter((line) => /bundle sync:|2 h 14 min|publickey|SSH key|pending sync from a prior turn|could not resolve host|couldn't reach the remote/i.test(line)))
+          requests.push(prompt.split("\n").filter((line) => /bundle sync:|2 h 14 min|publickey|SSH key|pending sync from a prior turn|could not resolve host|couldn't reach the remote|refs\/ouro-sync\/repair/i.test(line)))
           if (outcome === "aborted" || requests.length > 1) {
             controller.abort()
             throw new Error("interrupted")
@@ -263,6 +263,22 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     }
     try {
       vi.setSystemTime(now)
+      if (scenario === "incomplete restore") {
+        const repairRef = "refs/ouro-sync/repair/kept"
+        fs.writeFileSync(pendingSync, JSON.stringify({
+          classification: "repair_restore_incomplete", error: `edits in ${repairRef}`, repairRef,
+          failedAt: new Date(now).toISOString(), push: { firstFailedAt, consecutiveFailures: 2, cause: "key" },
+        }))
+        pull.mockResolvedValue({ ok: false, error: "git fetch failed: Permission denied (publickey)." })
+        const first = await turn("rested")
+        expect(first.join("\n")).toContain(repairRef)
+        expect(first.join("\n")).not.toContain("publickey")
+        expect(first.filter((line) => line.includes("SSH key"))).toHaveLength(1)
+        const next = await turn("rested")
+        expect(next.join("\n")).toContain(repairRef)
+        expect(next.join("\n")).not.toMatch(/publickey|SSH key/)
+        return
+      }
       if (scenario.startsWith("due ") || scenario === "matching DNS failures") {
         const start = now - 16 * 60_000
         const reason = "Could not resolve host: fake.invalid"
