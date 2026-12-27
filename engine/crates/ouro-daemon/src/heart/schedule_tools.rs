@@ -6,7 +6,7 @@
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
-use crate::heart::scheduler::{resolve_habit_trust, will_run_as_guest};
+use crate::heart::scheduler::{manual_habit_trust, will_run_as_guest};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
     extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
@@ -869,8 +869,7 @@ impl ScheduleTools {
             .get_record(KIND_HABITS, id)
             .map_err(|e| e.to_string())?
         {
-            let habit_trust =
-                resolve_habit_trust(&rec.body).map_err(|e| format!("habit `{id}`: {e}"))?;
+            let habit_trust = manual_habit_trust(&rec)?;
             if habit_trust > ctx.trust {
                 return Err(format!(
                     "habit `{id}` runs with {} trust, more than this {}-trust turn has, so it can't \
@@ -966,7 +965,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "run_habit_now",
-                "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it.",
+                "Run one habit (the stem of `habits/<id>.md`) now as its own turn, record a receipt in `habit_receipts` and return it. A paused habit can run this way; a cancelled one can't.",
                 json!({
                     "type": "object",
                     "required": ["id"],

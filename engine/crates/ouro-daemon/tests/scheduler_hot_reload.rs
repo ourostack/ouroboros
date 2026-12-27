@@ -443,7 +443,7 @@ fn every_agent_reviews_its_surfaces_weekly_unless_its_bundle_says_otherwise() {
 /// What doctor says of the heartbeat, and the message and repair of each habit that can't run.
 fn doctor_habits(daemon: &Daemon) -> (String, Vec<(String, String)>) {
     let report = daemon.doctor();
-    let faults = report["diagnostics"]
+    let faults: Vec<_> = report["diagnostics"]
         .as_array()
         .unwrap()
         .iter()
@@ -455,8 +455,83 @@ fn doctor_habits(daemon: &Daemon) -> (String, Vec<(String, String)>) {
             (text("message"), text("repair"))
         })
         .collect();
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "habits_can_run")
+        .unwrap();
+    assert_eq!(check["ok"], faults.is_empty(), "{faults:?}");
     let says = report["heartbeat"].as_str().unwrap_or_default();
     (says.to_string(), faults)
+}
+
+#[test]
+fn doctor_leaves_cancelled_daily_habits_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    let habits = [("checkin", "cancelled"), ("heartbeat", "canceled")];
+    for (id, status) in habits {
+        write_file(
+            &root,
+            &format!("habits/{id}.md"),
+            &habit(status, "daily", CHECKIN),
+        );
+    }
+    let (clock, daemon) = open(&root, at("2026-12-10T08:00:00Z"));
+    let store = daemon.arc_store().unwrap();
+    let (says, faults) = doctor_habits(&daemon);
+    assert!(faults.is_empty(), "{faults:?}");
+    assert!(says.is_empty(), "{says}");
+
+    let model = Recorder::new();
+    clock.advance(24 * 60 * MINUTE_MS);
+    let report = scheduler_for(&daemon, &model).tick();
+    assert!(
+        report.habits_ran.is_empty() && report.errors.is_empty(),
+        "{report:?}"
+    );
+    for (id, status) in habits {
+        let rec = store.get_record(KIND_HABITS, id).unwrap().unwrap();
+        assert_eq!(extract_habit_status(&rec.body), status);
+        assert_eq!(store.habit_due(&rec, clock.now_ms()).next_ms, None);
+        let err = run_habit_now_on_daemon(&daemon, model.clone(), id).unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(store.latest_habit_receipt(id).unwrap().is_none());
+    }
+    assert_eq!(model.count(), 0);
+}
+
+#[test]
+fn doctor_reports_a_bad_status_without_suggesting_a_cancelled_habit_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path());
+    for (id, marker) in [
+        ("checkin", "cancelledAt: 2026-12-09T08:00:00Z"),
+        ("heartbeat", "cancelledReason: No longer needed"),
+    ] {
+        let text = format!("---\ncadence: daily\nstatus: actve\n{marker}\n---\nCheck in.\n");
+        write_file(&root, &format!("habits/{id}.md"), &text);
+    }
+    let (_, daemon) = open(&root, at("2026-12-11T08:00:00Z"));
+    let model = Recorder::new();
+    assert!(scheduler_for(&daemon, &model).tick().habits_ran.is_empty());
+    assert_eq!(model.count(), 0);
+    let (says, faults) = doctor_habits(&daemon);
+    assert!(says.is_empty(), "{says}");
+    assert_eq!(faults.len(), 2, "{faults:?}");
+    for (message, fix) in faults {
+        assert!(
+            message.contains("`status: actve` isn't a status"),
+            "{message}"
+        );
+        assert!(fix.contains("line 3 of habits/"), "{fix}");
+        assert!(
+            fix.contains("`cancelled`") && !fix.contains("active"),
+            "{fix}"
+        );
+        assert!(fix.contains("Family trust"), "{fix}");
+    }
 }
 
 #[test]
@@ -586,7 +661,10 @@ fn doctor_names_each_habit_that_cannot_run_and_the_line_to_change() {
     assert_eq!(faults.len(), want.len(), "{faults:?}");
     for ((says, fix), (want_says, want_fix)) in faults.iter().zip(&want) {
         assert_eq!(says, want_says);
-        assert!(fix.starts_with(want_fix), "{fix}");
+        assert!(
+            fix.contains(want_fix) && fix.contains("Family trust"),
+            "{fix}"
+        );
     }
 
     // Fixed, doctor has nothing left to name, even before the daemon reads the files again.
