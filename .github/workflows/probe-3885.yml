@@ -23,7 +23,7 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache/restore@v4
         with: { path: "~/.cargo/registry\n~/.cargo/git\nengine/target", key: none, restore-keys: rust-v2-ubuntu-latest- }
-      - run: cargo test -p ouro-daemon --locked --test main --no-fail-fast proactive_send::handed_sends
+      - run: cargo test -p ouro-daemon --locked --test ouro-daemon --no-fail-fast proactive_send::handed_sends
       - if: ${{ !cancelled() && matrix.with != 'fault' }}
         run: cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings
       - if: ${{ !cancelled() && matrix.with != 'fault' }}
