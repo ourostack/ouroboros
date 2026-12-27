@@ -6761,7 +6761,12 @@ impl Daemon {
         looped.annotate(&mut report);
         // The loop's own history keeps every message of the turn, trimmed or not.
         let own = own - trim.messages_dropped;
-        report.delivered = deliveries(history.get(own..).unwrap_or_default());
+        let messages = history.get(own..).unwrap_or_default();
+        report.delivered = if req.session.starts_with("imessage:") {
+            resume::delivered(messages, key)
+        } else {
+            deliveries(messages)
+        };
         report.rest = rest.decision(&hooks);
         report.undelivered_guidance = undelivered;
         Ok(self.finish(&cfg, report))

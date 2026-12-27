@@ -576,6 +576,21 @@ impl ArcStore {
         })
     }
 
+    /// Remember the answering turn independently of the checkpointed tool step.
+    /// A reused call ID may retrieve an earlier receipt but cannot take ownership.
+    pub fn bind_imessage_turn(&self, turn: &str, send: &str) -> Result<()> {
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs(key, body)
+                 SELECT 'send-turn:' || ?1, json_quote(?2)
+                 WHERE NOT EXISTS (SELECT 1 FROM side_effect_journal WHERE idempotency_key = ?1)
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body",
+                params![send, turn],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn bound_send(&self, call: &str) -> Result<Option<String>> {
         self.read_transaction(|tx| {
             let saved: Option<String> = tx

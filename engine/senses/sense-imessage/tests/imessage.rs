@@ -1650,6 +1650,68 @@ fn a_message_in_parts_says_which_did_not_go_out() {
     assert_eq!(send().unwrap().external_message_id, "part-1");
 }
 
+/// Messages fails the first part and takes the second, then refuses the first again.
+#[test]
+fn a_part_refused_again_does_not_hide_the_one_that_went() {
+    use ouro_sense_sdk::SenseHandler;
+    let chat = "iMessage;-;+15550199";
+    let accepted = |guid: &str| {
+        let body = json!({"status": 200, "data": {"guid": guid}});
+        ScriptedReply::Status(200, body.to_string())
+    };
+    let refused = |key: &str| {
+        let body = json!({"status": 500, "error": {"message": "Message failed to send!"},
+            "data": {"guid": "g", "error": 22, "chatGuid": chat, "isFromMe": true, "isSent": false,
+                "tempGuid": format!("ouro:{key}:0")}});
+        ScriptedReply::Status(500, body.to_string())
+    };
+    let (bb, _) = start_scripted_bb(vec![
+        accepted("part-error-22"),
+        accepted("part-2"),
+        refused("k"),
+        accepted("part-1-again"),
+        refused("alone"),
+    ])
+    .unwrap();
+    let handler = sense_imessage::IMessageHandler::new(
+        Arc::new(
+            sense_imessage::BlueBubblesApi::new(sense_imessage::BlueBubblesConfig {
+                base_url: format!("http://{bb}"),
+                password: "pass".into(),
+                allow_loopback_http: true,
+                timeout: Duration::from_secs(5),
+            })
+            .unwrap(),
+        ),
+        sense_imessage::OutboundConfig::default(),
+        Arc::new(NullSink),
+        Arc::new(sense_imessage::ShutdownSignal::default()),
+    );
+    let text = format!("{}\n\n{}", "a".repeat(1_500), "b".repeat(1_500));
+    let mut two = stream_frame(OutboundKind::Message, "k", &text);
+    two.stream_id = None;
+    two.conversation_id = chat.into();
+    let failed = handler.outbound(two.clone()).unwrap_err();
+    assert!(failed.message.contains("Not sent: text 1"), "{failed:?}");
+
+    let again = handler.recover_outbound(two.clone()).unwrap_err();
+    assert_eq!(again.data, Some(json!({"partial": true})), "{again:?}");
+    assert!(
+        again.message.contains("Accepted: text 2. Not sent: text 1"),
+        "{again:?}"
+    );
+    assert_eq!(
+        handler.recover_outbound(two).unwrap().external_message_id,
+        "part-1-again"
+    );
+
+    let mut one = stream_frame(OutboundKind::Message, "alone", "hi");
+    one.stream_id = None;
+    one.conversation_id = chat.into();
+    let nothing = handler.outbound(one).unwrap_err();
+    assert_eq!(nothing.data, Some(json!({"nothing_sent": true})));
+}
+
 #[test]
 fn a_late_verdict_counts_once_and_only_when_nothing_newer_got_through() {
     let health = sense_imessage::SendHealth::new();

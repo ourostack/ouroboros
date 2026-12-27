@@ -375,6 +375,30 @@ fn a_file_that_cannot_be_read_stops_the_send_before_anything_goes_out() {
 }
 
 #[test]
+fn a_file_refused_at_the_end_of_a_stream_does_not_hide_the_words_that_went() {
+    let bb = BlueBubbles::start();
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("staged.png");
+    std::fs::write(&photo, PNG).unwrap();
+    let gone = dir.path().join("gone.png");
+    let handler = bb.handler();
+    let stream = |kind, key: &str, files: &[(&str, &Path)]| {
+        let mut p = message_with(key, "Here it is", files);
+        p.kind = kind;
+        p.stream_id = Some("s".into());
+        handler.outbound(p)
+    };
+    stream(OutboundKind::StreamStart, "k-open", &[]).unwrap();
+    bb.uploads.lock().unwrap().push_back(500);
+    for (key, file) in [("k-gone", &gone), ("k-refused", &photo)] {
+        let err = stream(OutboundKind::StreamFinal, key, &[("a.png", file)]).unwrap_err();
+        assert_eq!(err.data, Some(json!({"partial": true})), "{err:?}");
+        assert!(!err.message.contains("nothing was sent"), "{err:?}");
+        assert!(err.message.contains("already sent"), "{err:?}");
+    }
+}
+
+#[test]
 fn an_upload_error_without_a_matching_rejection_does_not_release_another_post() {
     for status in [502, 503] {
         let bb = BlueBubbles::start();

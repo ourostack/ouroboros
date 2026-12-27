@@ -343,6 +343,7 @@ fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
     other.retry_with_same_key(key, 3).unwrap();
     assert!(store.retry_planned_attempt(key, generation, 4).is_err());
     assert!(!store.expire_attempt(key, generation, 4).unwrap());
+    assert!(store.record_attempt_refusal(key, generation, 4).is_err());
     assert!(
         store
             .record_attempt_receipt(key, generation, &late, 4)
@@ -353,6 +354,11 @@ fn an_expired_or_replaced_recovery_cannot_publish_a_late_receipt() {
         SideEffectStatus::Attempted
     );
     assert!(other.expire_attempt(key, generation + 1, 5).unwrap());
+    assert!(
+        store
+            .record_attempt_refusal(key, generation + 1, 6)
+            .is_err()
+    );
     assert!(
         store
             .record_attempt_receipt(key, generation + 1, &late, 6)

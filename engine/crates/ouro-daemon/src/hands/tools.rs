@@ -1315,6 +1315,19 @@ impl DaemonTools {
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                // An approval continuation may not have saved this step yet. Its
+                // cancellation fence still shares the answering turn's mailbox.
+                if sense == IMESSAGE_SENSE
+                    && made_here
+                    && ctx.subagent_depth == 0
+                    && let Some(turn) = host.mailbox_turn(cancel)
+                {
+                    host.store()
+                        .bind_imessage_turn(&turn, &idempotency_key)
+                        .map_err(|e| {
+                            format!("could not save the iMessage turn before sending: {e}")
+                        })?;
+                }
                 let (message_id, replayed) = host.send_proactive_with_receipt(
                     sense,
                     conversation_id,
@@ -2139,7 +2152,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "peek_session",
-                "Read what happened in a session, newest first, and whether a turn runs there now. One on another of your machines is read there (`on`; `also_on` lists more). `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived (naming its chat rechecks it); `not_sent` reached nobody; `received` came in, `by` whom; `rested` is why you said nothing; guidance is `steer_pending`, `steer_delivered` (read) or `steer_undelivered` (never). `since`, `until` and `limit` have no maximum; `older` calls the next page. To pass one on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
+                "Read a session newest first and see if a turn is running. `on` names the machine; `also_on` lists others. `kind`: `sent` is yours, `by` which session; `unconfirmed` may have arrived. Name the chat to recheck unconfirmed iMessages up to 10 minutes old without resending. `not_sent` reached nobody; `received` came in, `by` whom; `rested` says why you stayed silent. Guidance: `steer_pending`, `steer_delivered` (read), `steer_undelivered` (never). `since`, `until`, `limit` have no maximum; `older` gets the next page. To pass on verbatim, pipe `ouro-v2 sessions --message <id>`. Family trust.",
                 json!({
                     "type": "object",
                     "properties": {

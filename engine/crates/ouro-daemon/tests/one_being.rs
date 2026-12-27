@@ -1687,6 +1687,82 @@ fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serd
 }
 
 #[test]
+fn an_interrupted_imessage_warns_both_peek_and_the_next_turn_without_a_reconnect() {
+    use ouro_daemon::build_sense_host;
+    use ouro_mind::LaneName;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let clock = Arc::new(ManualClock::new(T1430));
+    let key = "tool:send_message:trip:call:map";
+    let text = "Meet at the west gate.";
+    let before = Daemon::open(&root).unwrap().with_clock(clock.clone());
+    inbound(&before, "ask", GROUP, SAM, Some("Book club"), "Where?");
+    clock.advance(MIN);
+    let payload = json!({
+        "nonce": "", "seq": 0, "idempotency_key": key, "kind": "message",
+        "transport": "imessage", "conversation_id": GROUP, "text": text, "attachments": []
+    });
+    let digest = Sha256::digest(ouro_sense_sdk::canonical_json(&payload));
+    before
+        .arc_store()
+        .unwrap()
+        .begin_side_effect_with_payload(
+            &SideEffectAttempt {
+                idempotency_key: key,
+                action: "sense.outbound",
+                digest: &format!("{digest:x}"),
+                supports_idempotency: true,
+                can_reconcile: false,
+            },
+            &payload,
+            None,
+            clock.now_ms(),
+        )
+        .unwrap();
+    drop(before);
+
+    // The interrupted call resumes before the sense has come back.
+    clock.advance(11 * MIN);
+    let d = Arc::new(Daemon::open(&root).unwrap().with_clock(clock));
+    let host = build_sense_host(
+        d.clone(),
+        Arc::new(SyntheticModel),
+        LaneName::Outward,
+        vec![],
+    )
+    .unwrap();
+    assert!(
+        host.wait_for_imessage_recovery(key, &CancelToken::new())
+            .unwrap()
+    );
+    d.attach_sense_host(host.clone());
+    let chat = format!("imessage:{GROUP}");
+    let peek = call(&d, "cli", "peek_session", json!({"session": chat}));
+    let model = Recording(Mutex::new(Vec::new()));
+    let mut req = TurnRequest::new(&chat, "Which gate?");
+    req.transport = Some("imessage".into());
+    req.trust = Trust::Family;
+    d.run_turn(&req, &model).unwrap();
+    let shown = turn_context(&model.0.lock().unwrap()[0]);
+    eprintln!("peek_session: {peek}\nnext turn: {shown}");
+    assert_eq!(peek["newest_first"][0]["kind"], "unconfirmed", "{peek}");
+    let warning = peek["newest_first"][0]["text"].as_str().unwrap();
+    assert!(warning.contains(text) && shown.contains(warning), "{shown}");
+    assert!(shown.contains("Do not resend") && !shown.contains(key));
+    assert!(
+        host.store()
+            .get_side_effect(key)
+            .unwrap()
+            .unwrap()
+            .receipt
+            .is_none()
+    );
+    host.shutdown();
+}
+
+#[test]
 fn peek_reads_any_window_by_time_id_count_and_page() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
