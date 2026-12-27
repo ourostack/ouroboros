@@ -44,7 +44,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -1991,12 +1991,16 @@ struct BotService {
     server: Loopback,
     /// Each message with the id the connector gave it.
     chat: Arc<Mutex<Vec<(String, Reply)>>>,
+    /// Text can already be visible before the final message activity.
+    previews: Arc<AtomicUsize>,
 }
 
 impl BotService {
     fn start(clock: Arc<ManualClock>, overlap: Arc<Overlap>) -> Self {
         let chat: Arc<Mutex<Vec<(String, Reply)>>> = Arc::default();
         let kept = Arc::clone(&chat);
+        let previews = Arc::new(AtomicUsize::new(0));
+        let shown = Arc::clone(&previews);
         let server = serve(Arc::new(
             move |method: &str, path: &str, activity: Value| {
                 let conversation = path.strip_prefix("/v3/conversations/");
@@ -2015,6 +2019,9 @@ impl BotService {
                     return json!({"id": edited});
                 }
                 if activity["type"] != "message" {
+                    if !text.is_empty() {
+                        shown.fetch_add(1, SeqCst);
+                    }
                     return json!({"id": "typing"});
                 }
                 overlap.hold();
@@ -2031,7 +2038,11 @@ impl BotService {
                 json!({"id": id})
             },
         ));
-        Self { server, chat }
+        Self {
+            server,
+            chat,
+            previews,
+        }
     }
 }
 
@@ -2519,6 +2530,8 @@ fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_while_the_other_c
 enum Notes {
     /// The first copy's note says it answered the message.
     SayAnswered,
+    /// The other copy can't open the note.
+    Unreadable,
     /// The git remote is out of reach, so no note gets through.
     RemoteAway,
     /// The first copy stopped before any note of the answer went out.
@@ -2526,13 +2539,20 @@ enum Notes {
 }
 
 /// The same Teams or A2A message reaches a second copy if a delivery is retried after the bot
-/// was pointed at another machine, or a peer tries it again at the agent's new address. The
-/// copies never look for Teams or A2A messages in each other's notes, so the second copy
-/// answers it too, whatever the notes say: the person and the peer each get two answers.
+/// was pointed at another machine, or a peer tries it again at the agent's new address.
 #[test]
-fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_the_notes_say() {
-    for notes in [Notes::SayAnswered, Notes::RemoteAway, Notes::FirstStopped] {
+fn a_teams_or_a2a_retry_gets_a_second_answer_only_without_a_readable_answer_note() {
+    for notes in [
+        Notes::SayAnswered,
+        Notes::Unreadable,
+        Notes::RemoteAway,
+        Notes::FirstStopped,
+    ] {
         let w = World::new();
+        if notes == Notes::Unreadable {
+            let other = format!("{}A=", "B".repeat(42));
+            std::fs::write(w.root("studio").join("state/copies.key"), other).unwrap();
+        }
         let (a, b) = (w.start("mini"), w.start("studio"));
         let mut reach = w.reach(&[&a, &b]);
         w.pass(3 * MINUTE, &[&a, &b]);
@@ -2549,33 +2569,129 @@ fn a_teams_or_a2a_message_that_reaches_both_copies_is_answered_by_both_whatever_
         assert!(a.host.wait_idle(Duration::from_secs(30)), "{notes:?}");
         assert_eq!(by(&reach.teams()), ["mini"], "{notes:?}");
         assert_eq!(by(&reach.peer().0), ["mini"], "{notes:?}");
-        match notes {
-            Notes::SayAnswered => {
-                w.pass(2 * MINUTE, &[&a, &b]);
-                for id in [&teams, &a2a] {
-                    let turn = turn_for(&a, id).unwrap();
-                    assert!(
-                        b.copies.done(&turn),
-                        "the studio read that the mini answered {id}"
-                    );
-                }
-            }
-            Notes::RemoteAway => w.pass(2 * MINUTE, &[&a, &b]),
-            Notes::FirstStopped => {
-                reach.stop("mini");
-                drop(a);
-            }
+        let turns = [&teams, &a2a].map(|id| turn_for(&a, id).unwrap());
+        if notes == Notes::FirstStopped {
+            reach.stop("mini");
+            drop(a);
+        } else if notes == Notes::Unreadable {
+            // They think they're alone, so allow even a lone copy time to publish.
+            w.clock.advance(15 * MINUTE);
+            a.copies.beat();
+            b.copies.beat();
+            let place = w.place("studio", "studio", "host-studio");
+            let seen = report_at(&place, now_ms());
+            assert!(
+                seen.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|note| note["machine"] == "mini" && note["unreadable"] == true)
+            );
+        } else {
+            w.pass(2 * MINUTE, &[&a, &b]);
+        }
+        for turn in &turns {
+            assert_eq!(
+                b.copies.done(turn),
+                notes == Notes::SayAnswered,
+                "{notes:?}"
+            );
         }
         assert_eq!(reach.teams_to(&b, &message, w.clock.now_ms()), teams);
         assert_eq!(reach.a2a_to(&b, &sealed), a2a);
         assert!(b.host.wait_idle(Duration::from_secs(30)), "{notes:?}");
         let (chat, (took, refused)) = (reach.teams(), reach.peer());
-        assert_eq!(by(&chat), ["mini", "studio"], "{notes:?}");
-        assert_eq!(by(&took), ["mini", "studio"], "{notes:?}");
+        let expected: &[&str] = if notes == Notes::SayAnswered {
+            &["mini"]
+        } else {
+            &["mini", "studio"]
+        };
+        assert_eq!(by(&chat), expected, "{notes:?}");
+        assert_eq!(by(&took), expected, "{notes:?}");
         assert!(chat.iter().all(|r| r.from == BOT), "{chat:?}");
         assert!(took.iter().all(|r| r.from == reach.agent.did), "{took:?}");
         assert!(refused.is_empty(), "{notes:?}: {refused:?}");
+        if notes == Notes::SayAnswered {
+            assert_eq!((b.asked("question one"), b.asked("question two")), (0, 0));
+            // The same words with a new activity id, and the same peer's next message.
+            let mut next = message;
+            next.id = Some("next".into());
+            assert_ne!(reach.teams_to(&b, &next, w.clock.now_ms()), teams);
+            assert_ne!(reach.a2a_to(&b, &reach.peer_message("next")), a2a);
+            assert!(b.host.wait_idle(Duration::from_secs(30)));
+            assert_eq!(by(&reach.teams()), ["mini", "studio"]);
+            assert_eq!(by(&reach.peer().0), ["mini", "studio"]);
+        }
     }
+}
+
+#[test]
+fn a_teams_answer_to_the_first_message_does_not_silence_the_rest_of_a_burst() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let reach = w.reach(&[&a, &b]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let first = reach.teams_message("one");
+    let mut next = reach.teams_message("two");
+    next.conversation = first.conversation.clone();
+    let now = w.clock.now_ms();
+    let id = reach.teams_to(&a, &first, now);
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    let busy = w.hang_next();
+    assert_eq!(reach.teams_to(&b, &first, now), id);
+    reach.teams_to(&b, &next, now);
+    wait_for("both questions in one turn", || b.asked("question two") > 0);
+    w.clock.advance(1);
+    a.copies.beat();
+    b.copies.beat();
+    assert!(b.copies.done(&turn_for(&a, &id).unwrap()));
+    busy.store(false, SeqCst);
+    assert!(b.host.wait_idle(Duration::from_secs(30)));
+    let chat = reach.teams();
+    assert_eq!(by(&chat), ["mini", "studio"]);
+    assert!(chat[1].text.contains("question two"), "{chat:?}");
+}
+
+#[test]
+fn a_teams_or_a2a_answer_read_while_the_model_is_busy_stops_even_the_first_words() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let reach = w.reach(&[&a, &b]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let message = reach.teams_message("one");
+    let sealed = reach.peer_message("question two");
+    let teams_busy = w.hang_next();
+    let teams = reach.teams_to(&a, &message, w.clock.now_ms());
+    wait_for("Teams model", || w.hang.lock().unwrap().is_none());
+    let peer_busy = w.hang_next();
+    let a2a = reach.a2a_to(&a, &sealed);
+    wait_for("A2A model", || w.hang.lock().unwrap().is_none());
+    w.clock.advance(1);
+    a.copies.beat();
+    b.copies.beat();
+    // A running turn is not an answer. A retry can reach and be answered by the studio.
+    assert_eq!(reach.teams_to(&b, &message, w.clock.now_ms()), teams);
+    assert_eq!(reach.a2a_to(&b, &sealed), a2a);
+    assert!(b.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(by(&reach.teams()), ["studio"]);
+    assert_eq!(by(&reach.peer().0), ["studio"]);
+    let previews = reach.bots.previews.load(SeqCst);
+    assert!(previews > 0, "Teams showed the studio's first words");
+    w.clock.advance(1);
+    b.copies.beat();
+    a.copies.beat();
+    for id in [&teams, &a2a] {
+        assert!(a.copies.done(&turn_for(&b, id).unwrap()));
+    }
+    // Even a status reply beside the slow Teams turn would be a second reply.
+    w.pass_for_chats_while_busy(MINUTE, &[&a, &b]);
+    teams_busy.store(false, SeqCst);
+    peer_busy.store(false, SeqCst);
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(reach.bots.previews.load(SeqCst), previews);
+    assert_eq!(by(&reach.teams()), ["studio"]);
+    let (took, refused) = reach.peer();
+    assert_eq!(by(&took), ["studio"]);
+    assert!(refused.is_empty(), "{refused:?}");
 }
 
 /// Only the copy a Teams message reached knows of it. While that copy is stuck on the answer, no
@@ -2831,17 +2947,17 @@ fn a_text_cut_off_by_a_restart_is_answered_once_when_the_other_copy_has_imessage
     assert_eq!(restarted_while_answering_a_text(true, false).1, 1);
 }
 
+fn wait_for(what: &str, ready: impl Fn() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(std::time::Instant::now() < until, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 mod reconnect {
     use super::*;
     use ouro_sense_host::host::Say;
-
-    fn wait_for(what: &str, ready: impl Fn() -> bool) {
-        let until = std::time::Instant::now() + Duration::from_secs(30);
-        while !ready() {
-            assert!(std::time::Instant::now() < until, "{what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
 
     fn without_imessage(w: &World) -> Copy {
         let mut studio = w.start("studio");
@@ -3811,8 +3927,7 @@ fn until_answered(copies: &[&Copy]) {
 /// Without the git remote the copies can't tell each other what they did. The first in line
 /// answers a message both copies hear at once, and the other answers it again once the first has
 /// been silent for 3 minutes: the person gets two answers. This is iMessage through a recording
-/// sense (the real one needs a Mac's Messages database); Teams and A2A never read the notes, so
-/// the remote doesn't change what they do (see the test above).
+/// sense (the real one needs a Mac's Messages database); Teams and A2A don't wait in line.
 #[test]
 fn with_the_remote_out_of_reach_a_message_both_copies_hear_is_answered_by_both() {
     let w = World::new();
@@ -3836,7 +3951,7 @@ fn with_the_remote_out_of_reach_a_message_both_copies_hear_is_answered_by_both()
 /// A copy that answers and stops before any note of it reaches the remote leaves the others no
 /// word of the answer, so the next in line answers it again: the person gets two answers. Here
 /// no note goes out between the message and the stop. Like the test above, this is iMessage
-/// through a recording sense; Teams and A2A never read the notes.
+/// through a recording sense.
 #[test]
 fn an_answer_sent_just_before_its_copy_stops_is_given_again_by_the_other_copy() {
     let w = World::new();
