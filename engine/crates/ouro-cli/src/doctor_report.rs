@@ -557,7 +557,7 @@ pub(super) const LOGIN_AT_BOOT: &str = "login_keychain_at_restart";
 
 fn login_line(retained: bool) -> Line {
     let says = if retained {
-        "macOS auto-login opened and kept the original login keychain at the last restart"
+        "the login at the last restart opened and kept the original login keychain"
     } else {
         "macOS auto-login: the login keychain's status at the last restart is unknown"
     };
@@ -2592,7 +2592,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 // An older peer's file dates don't establish either outcome.
                 Some("custody_login_password_unverified") => login_line(false),
                 Some(LOGIN_REPLACED) => Line {
-                    problem: Some(LOGIN_AT_BOOT.into()),
+                    problem: Some(format!(
+                        "{LOGIN_AT_BOOT} {}",
+                        data["login_keychain_replaced_at"]
+                    )),
                     ..Line::red("custody", d)
                 },
                 _ => Line::red("custody", d),
