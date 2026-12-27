@@ -62,15 +62,15 @@ describe("ouro self-update: execution", () => {
     expect(deps.setExitCode).not.toHaveBeenCalled()
   })
 
-  it("sets a failing exit code for failed passes and notes a pending reload", async () => {
+  it.each(["rolled-back", "check-timed-out"] as const)("exits 1 for %s and notes a pending reload", async (outcome) => {
     const deps = makeDeps({
-      runSelfUpdate: vi.fn(async () => ({ outcome: "rolled-back" as const, summary: "rolled back" })),
+      runSelfUpdate: vi.fn(async () => ({ outcome, summary: "staying on a" })),
       ensureUpdaterAgent: vi.fn(() => "written-reload-pending" as const),
     })
 
     const result = await runOuroCli(["self-update", "--unattended"], deps)
 
-    expect(result).toBe("self-update: rolled-back: rolled back\nunattended updater: refreshed; reloads on the next interactive run")
+    expect(result).toBe(`self-update: ${outcome}: staying on a\nunattended updater: refreshed; reloads on the next interactive run`)
     expect(deps.setExitCode).toHaveBeenCalledWith(1)
   })
 
