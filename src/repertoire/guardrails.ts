@@ -493,6 +493,7 @@ export const OURO_CLI_TRUST_MANIFEST: Record<string, TrustLevel> = {
   "friction add": "friend",
   "db compact": "friend",
   "migrate-arc": "friend",
+  "mcp updates": "friend",
   "connect-messages": "friend",
 }
 

@@ -83,6 +83,7 @@ describe("commands ouro-v2 does", () => {
     [["friction", "add", "--component", "c", "--severity", "low", "it", "stuck"], "friction add"],
     [["db", "compact", "--retain-days", "9"], "db compact"],
     [["migrate-arc", "--export"], "migrate-arc"],
+    [["mcp", "updates", "friends", "--mode", "pinned"], "mcp updates"],
   ])("passes %j on with the only v2 agent's bundle and prints nothing itself", async (args, name) => {
     const bundlesRoot = home({ butler: "v1", slugger: "v2" })
     const { deps, run } = cli(bundlesRoot)
@@ -104,6 +105,17 @@ describe("commands ouro-v2 does", () => {
     const { deps, run } = cli(bundlesRoot)
     await run(...args)
     expect(deps.runV2Command).toHaveBeenCalledWith("sessions", ["sessions", "--json", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
+  })
+
+  it.each([
+    [["mcp", "--agent", "slugger", "updates", "friends", "--mode", "auto"]],
+    [["mcp", "updates", "friends", "--mode", "auto", "--agent", "slugger"]],
+    [["--agent", "slugger", "mcp", "updates", "friends", "--mode", "auto"]],
+  ])("changes how one agent's server updates for %j", async (args) => {
+    const bundlesRoot = home({ slugger: "v2", other: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    await run(...args)
+    expect(deps.runV2Command).toHaveBeenCalledWith("mcp updates", ["mcp", "updates", "friends", "--mode", "auto", "--bundle", path.join(bundlesRoot, "slugger.ouro")])
   })
 
   it("leaves a line that names its own bundle as typed", async () => {

@@ -455,6 +455,7 @@ export function usage(): string {
     "  ouro mailbox handle set <person> <handle> [--agent <name>]",
     "  ouro mcp list",
     "  ouro mcp call <server> <tool> [--args '{...}']",
+    "  ouro mcp updates <server> --mode <auto|pinned> [--agent <name>] [--json]",
     "  ouro mcp doctor [--agent <name>] [--json]",
     "  ouro mcp canary [--agent <name>] [--json]",
     "  ouro mcp-serve [--agent <name>] [--friend <id>]",
@@ -2188,6 +2189,7 @@ function parseMcpCommand(args: string[]): OuroCliCommand {
 
   // Only ouro-v2 has a machine-readable answer; an agent on v1 gets the text.
   const json = rest.some((word, at) => word === "--json" && rest[at - 1] !== "--args") ? { json: true } : {}
+  if (sub === "updates") return { ...parseV2Command("mcp updates", ["mcp", "updates", ...rest]), ...(agent ? { agent } : {}) }
   if (sub === "list") return { kind: "mcp.list", ...(agent ? { agent } : {}), ...json }
 
   if (sub === "call") {
