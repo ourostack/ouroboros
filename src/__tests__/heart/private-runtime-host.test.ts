@@ -213,6 +213,7 @@ describe("a private runtime inside the daemon", () => {
   })
 
   it("stops a job whose stray error left it unfinished, and exits as crashed so a new worker takes the next one", async () => {
+    const timers = vi.spyOn(globalThis, "setTimeout")
     let reason: unknown
     const restartDaemon = vi.fn()
     runPrivateRuntimeTurn.mockImplementation(({ signal }: { signal: AbortSignal }) => new Promise((_resolve, reject) => {
@@ -231,6 +232,9 @@ describe("a private runtime inside the daemon", () => {
     expect(results).toEqual([expect.objectContaining({ dispatchId: "one", ok: false }), expect.objectContaining({ dispatchId: "two", ok: false })])
     expect(runPrivateRuntimeTurn).toHaveBeenCalledOnce()
     expect(fs.existsSync(markFile())).toBe(false) // the daemon lived
+    const giveUp = timers.mock.calls.find(([, ms]) => ms === 30_000)![0] as () => void
+    giveUp()
+    timers.mockRestore()
     expect(restartDaemon).not.toHaveBeenCalled()
   })
 
