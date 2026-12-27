@@ -1596,7 +1596,7 @@ pub fn resume_turn_durable_with_liveness(
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
-                        bindings: Some(&checkpoint.tool_bindings),
+                        bindings: checkpoint.bindings(),
                         assistant_message: history.last(),
                         assistant_message_id,
                         assistant_message_index,
@@ -6694,7 +6694,7 @@ fn process_calls(
     let changed = |call: &ToolCall| {
         let original = bindings?;
         (original.get(&call.name) != binding(&call.name)).then(|| format!(
-            "`{}` did not run: its server changed while approval was pending. Check the available tools and request the call again.",
+            "`{}` did not run: its server was removed or its settings changed while approval was pending. Check the available tools and request the call again.",
             call.name
         ))
     };

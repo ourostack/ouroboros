@@ -508,11 +508,14 @@ fn approval_covers_the_destinations_of_unfinished_siblings() {
         vec![],
     );
     let legacy = checkpoint.digest.clone();
+    assert_eq!(checkpoint.recompute_digest(), legacy);
+    assert_eq!(checkpoint.bindings(), None);
     checkpoint
         .tool_bindings
         .insert("sibling".into(), "original".into());
     checkpoint.digest = checkpoint.recompute_digest();
     assert_ne!(checkpoint.digest, legacy);
+    assert!(checkpoint.bindings().is_some());
     let answer = ApprovalAnswer {
         checkpoint_id: checkpoint.id.clone(),
         digest: checkpoint.digest.clone(),
