@@ -3216,6 +3216,12 @@ def scenario_i(ctx: Context) -> ScenarioResult:
     return r
 
 
+def _train_world(label: str, ctx: Context) -> World:
+    # Carry the run settings, not a shared Desk preload. J and L supply their own pinned copy.
+    isolated = Context(ctx.bin_dir, ctx.keep_artifacts, ctx.edit_stall_s, ctx.artifacts_dir)
+    return World(label, isolated)
+
+
 def _with_train_skills(w: World) -> None:
     """Desk and a named plugin, synthetic copies at the pin this build reads, never a live fetch."""
     pin = json.loads((ENGINE_DIR / "crates/ouro-daemon/desk.lock.json").read_text())
@@ -3258,7 +3264,7 @@ def scenario_j(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("J", TITLES["J"])
     m1, a1 = "Which platform does the 8:15 train leave from?", "The 8:15 leaves from platform 4."
     m2, a2 = "Is it running on time today?", "Yes, the 8:15 is running on time today."
-    with World("J", ctx) as w:
+    with _train_world("J", ctx) as w:
         _with_train_skills(w)
         w.model.add_rule("platform", when_user_ends_with(m1), Reply(text=a1))
         w.model.add_rule("on-time", when_user_ends_with(m2), Reply(text=a2))
@@ -3526,7 +3532,7 @@ def scenario_l(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("L", TITLES["L"])
     m1, a1 = "Which platform does the 7:40 to the coast leave from?", "Platform 2, on time."
     m2, a2 = "And the 9:10 back?", "Platform 5 for the 9:10 back."
-    with World("L", ctx) as w:
+    with _train_world("L", ctx) as w:
         _with_train_skills(w)
         w.model.add_rule("out", when_user_ends_with(m1), Reply(text=a1))
         w.model.add_rule("back", when_user_ends_with(m2), Reply(text=a2))
