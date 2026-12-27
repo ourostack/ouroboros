@@ -604,14 +604,14 @@ impl VoiceHandler {
             .speech_over
             .wait_while(lock(&self.calls), |calls| {
                 calls.get(call_id).is_some_and(|c| {
-                    let count = c.floor.barge_in_count();
+                    let count = c.floor.speech_starts();
                     *talked_over.get_or_insert(count) == count
                         && c.floor.active_response_id().is_some()
                 })
             })
             .unwrap_or_else(PoisonError::into_inner);
         let call = calls.get(call_id).ok_or_else(|| self.gone(call_id))?;
-        if talked_over == Some(call.floor.barge_in_count()) {
+        if talked_over == Some(call.floor.speech_starts()) {
             Ok(())
         } else {
             Err(still_open("they were talking"))
@@ -619,18 +619,19 @@ impl VoiceHandler {
     }
 
     /// Hangs up once the caller has heard everything being said to them, `last_words` included.
-    /// If they talk over it, the line stays open: they may not be done.
+    /// If they start talking meanwhile, over it or in the silence after it, the line stays open:
+    /// they may not be done.
     fn hang_up(
         &self,
         call_id: &str,
         last_words: Option<&str>,
         why: &str,
     ) -> Result<Value, RpcError> {
-        let interruptions = || {
+        let speech_starts = || {
             let calls = lock(&self.calls);
-            calls.get(call_id).map(|c| c.floor.barge_in_count())
+            calls.get(call_id).map(|c| c.floor.speech_starts())
         };
-        let before = interruptions();
+        let before = speech_starts();
         self.until_heard(call_id)?;
         if let Some(words) = last_words {
             let id = format!("last:{call_id}:{}", now_ms());
@@ -649,7 +650,7 @@ impl VoiceHandler {
         // playing while Twilio hangs up.
         let _dispatch = loop {
             let dispatch = lock(&turn);
-            if before.is_some() && interruptions().is_some_and(|now| Some(now) != before) {
+            if before.is_some() && speech_starts().is_some_and(|now| Some(now) != before) {
                 return Err(still_open("they were talking"));
             }
             let quiet = |c: &ActiveCallState| c.floor.active_response_id().is_none();

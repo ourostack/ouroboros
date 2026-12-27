@@ -151,7 +151,7 @@ pub struct VoiceFloorController {
     /// What the caller is saying, from when they start until it is transcribed.
     caller_item: Option<String>,
     consecutive_transcription_failures: u32,
-    barge_in_count: u64,
+    speech_starts: u64,
 }
 
 impl VoiceFloorController {
@@ -168,7 +168,7 @@ impl VoiceFloorController {
             pending_response_id: None,
             caller_item: None,
             consecutive_transcription_failures: 0,
-            barge_in_count: 0,
+            speech_starts: 0,
         }
     }
 
@@ -192,8 +192,9 @@ impl VoiceFloorController {
         self.active_response_id.as_deref()
     }
 
-    pub fn barge_in_count(&self) -> u64 {
-        self.barge_in_count
+    /// How many times the caller has started talking, over a reply or into silence.
+    pub fn speech_starts(&self) -> u64 {
+        self.speech_starts
     }
 
     /// The Twilio Media Streams `clear` frame that flushes audio already queued for the caller,
@@ -276,13 +277,13 @@ impl VoiceFloorController {
         }
         self.caller_item = Some(item_id.into());
         self.owner = VoiceFloorOwner::Caller;
+        self.speech_starts += 1;
         let interrupted_response = self
             .active_response_id
             .take()
             .or_else(|| self.pending_response_id.take());
         if interrupted_response.is_some() {
             self.phase = VoiceFloorPhase::Interrupted;
-            self.barge_in_count += 1;
             Some(self.build_barge_in_cancel(interrupted_response))
         } else {
             self.phase = VoiceFloorPhase::CallerSpeaking;

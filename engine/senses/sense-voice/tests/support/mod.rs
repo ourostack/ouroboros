@@ -43,7 +43,7 @@ pub struct RecordingCallControl {
     events: Mutex<Vec<String>>,
     fail_next_speech: Mutex<Option<RpcError>>,
     fail_next_hangup: Mutex<Option<RpcError>>,
-    hold_next_speech: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    hold_next_speech: Mutex<Option<(Sender<String>, Receiver<()>)>>,
 }
 
 impl RecordingCallControl {
@@ -82,9 +82,9 @@ impl RecordingCallControl {
         *lock(&self.fail_next_hangup) = Some(err);
     }
 
-    /// Holds the next `speak` before it reaches the model: `.0` hears that it got there, and
+    /// Holds the next `speak` before it reaches the model: `.0` hears its id once it got there, and
     /// sending on `.1` lets it go.
-    pub fn hold_next_speech(&self) -> (Receiver<()>, Sender<()>) {
+    pub fn hold_next_speech(&self) -> (Receiver<String>, Sender<()>) {
         let (there, reached) = channel();
         let (go, wait) = channel();
         *lock(&self.hold_next_speech) = Some((there, wait));
@@ -116,7 +116,7 @@ impl CallControlSink for RecordingCallControl {
         }
         let held = lock(&self.hold_next_speech).take();
         if let Some((there, wait)) = held {
-            there.send(()).unwrap();
+            there.send(response_id.into()).unwrap();
             wait.recv().unwrap();
         }
         lock(&self.playback).push(Playback {
