@@ -1569,7 +1569,7 @@ def friend_message(guid: str, text: str) -> Dict[str, Any]:
 def shared_pin(guid: str) -> Dict[str, Any]:
     """A Find My app bubble. Only its archive contains the coordinates."""
     data = friend_message(guid, "\ufffc")
-    share = b'{"initialLocation":{"latitude":12.3456,"longitude":-23.4567}}'
+    share = b'{"initialLocation":{"latitude":12.3456,"longitude":-65.4321}}'
     zipper = zlib.compressobj(wbits=-15)
     zipped = base64.urlsafe_b64encode(zipper.compress(share) + zipper.flush()).decode().rstrip("=")
     url = f"https://example.test/pin?FindMyMessagePayloadZippedDataKey={zipped}"
@@ -5402,7 +5402,7 @@ def scenario_aa(ctx: Context) -> ScenarioResult:
 def scenario_ab(ctx: Context) -> ScenarioResult:
     r = ScenarioResult("AB", TITLES["AB"])
     zone = "Asia/Kathmandu"
-    pin = "[shared location: 12.3456,-23.4567]"
+    pin = "[shared location: 12.3456,-65.4321]"
     link = "Let's meet here: https://example.test/garden"
     correction = "Change of plan: https://example.test/museum"
     answers = ["I see your pin.", "See you at the garden.", "The museum it is."]

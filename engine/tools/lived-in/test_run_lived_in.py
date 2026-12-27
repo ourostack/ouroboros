@@ -670,7 +670,7 @@ class HelperTests(unittest.TestCase):
         url = archive[1]["URL"]["NS.relative"]
         encoded = url.split("FindMyMessagePayloadZippedDataKey=")[1]
         location = json.loads(zlib.decompress(base64.urlsafe_b64decode(encoded + "==="), -15))
-        self.assertEqual(location["initialLocation"], {"latitude": 12.3456, "longitude": -23.4567})
+        self.assertEqual(location["initialLocation"], {"latitude": 12.3456, "longitude": -65.4321})
 
     def test_synthetic_png_is_a_valid_png(self) -> None:
         png = li.synthetic_png(4, 3)
