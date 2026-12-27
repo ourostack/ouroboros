@@ -10001,6 +10001,11 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
 
   // ── mcp subcommands and desk for an agent on ouro-v2 ──
   if (command.kind === "mcp.list" || command.kind === "mcp.call" || command.kind === "desk") {
+    // Orca takes no environment for an agent it launches, so a coding session there finds its turn by its pane.
+    if (process.env.OURO_TURN === undefined && command.kind !== "mcp.list") {
+      const turn = (await import("../../repertoire/coding/orca-turn")).orcaPaneTurn(deps.bundlesRoot ?? getAgentBundlesRoot())
+      if (turn !== undefined) process.env.OURO_TURN = turn
+    }
     const agent = await v2AgentForMcp(command, deps)
     if (agent) return mcpFromV2(agent, command, deps)
   }
