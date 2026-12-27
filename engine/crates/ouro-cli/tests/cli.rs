@@ -1768,6 +1768,7 @@ fn models_says_why_it_cannot_list_and_which_lane_to_name() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod first_up {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use std::os::unix::fs::PermissionsExt;
 
     const NAME: &str = "ouro-9b68fdec-439f-4e3e-b443-f829b08f5753";
@@ -1795,7 +1796,13 @@ mod first_up {
             write(
                 &root,
                 "state/first-backup.json",
-                &json!({"name":NAME,"files":[".gitignore","agent.json","bundle-meta.json","psyche/SOUL.md"]}).to_string(),
+                &json!({"name":NAME,"attempt":"fixture","files":{
+                    ".gitignore":STANDARD.encode("state/\ndesk/.state/\n"),
+                    "agent.json":STANDARD.encode(std::fs::read(root.join("agent.json")).unwrap()),
+                    "bundle-meta.json":STANDARD.encode(r#"{"engine":"rust-v2"}"#),
+                    "psyche/SOUL.md":STANDARD.encode("Remember me.")
+                }})
+                .to_string(),
             );
             write(&root, "desk/.state/index", "machine only");
             write(&root, ".env", "local only");
@@ -1834,6 +1841,7 @@ mod first_up {
                 "launchctl",
                 r#"case "$1 $2" in
               print\ */bot.*) test -f "$HOME/${2##*/}.loaded";;
+              print-disabled*) if [ -f "$HOME/disabled" ]; then echo '"bot.ouro.v2.Ada" => disabled'; fi;;
               bootstrap*) label=${3##*/}; label=${label%.plist}
                 echo "$label" >> "$HOME/changes"; : > "$HOME/$label.loaded"
                 if [ "$label" = bot.ouro.v2.Ada ]; then /bin/cp "$HOME/descriptor" "$B/state/daemon.json"; fi;;
@@ -1845,13 +1853,13 @@ mod first_up {
                 r#"case "$2" in
               daemon-reload) echo reload >> "$HOME/changes";;
               is-enabled) test -f "$HOME/$3.enabled";;
-              is-active) test -f "$HOME/$3.active";;
+              is-active) test ! -f "$HOME/no-manager"; test -f "$HOME/$3.active";;
               show) if [ "$3" = --property=Version ]; then echo 255; exit; fi
-                unit="$HOME/.config/systemd/user/ouro-v2-Ada.service"; test -f "$unit"; echo "$unit";;
+                unit="$HOME/.config/systemd/user/$5"; test -f "$unit"; echo "$unit";;
               enable) name=${4:-$3}; echo "$name" >> "$HOME/changes"; : > "$HOME/$name.enabled"
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
               start) : > "$HOME/$3.active"; echo start >> "$HOME/changes"
-                if [ "$3" = ouro-v2-Ada.service ]; then /bin/cp "$HOME/descriptor" "$B/state/daemon.json"; fi;;
+                if [ "$3" = ouro-v2-daemon-Ada.service ]; then /bin/cp "$HOME/descriptor" "$B/state/daemon.json"; fi;;
               stop) echo "$3" > "$HOME/stopped";;
               *) exit 1;;
             esac"#,
@@ -1869,7 +1877,7 @@ mod first_up {
                 r#"case "$*" in
               "api --hostname github.com user") test ! -f "$HOME/offline"
                 if [ -f "$HOME/switched" ]; then echo '{"login":"bob","id":43}'; else echo '{"login":"alice","id":42}'; fi;;
-              "api --hostname github.com user/repos -f name=$NAME -F private=true")
+              "api --hostname github.com user/repos -f name=$NAME -F private=true -f description=Ouro backup fixture")
                 test ! -d "$HOME/copy.git"; /usr/bin/git init -q --bare "$HOME/copy.git"
                 echo create >> "$HOME/changes"; /bin/cat "$HOME/repo";;
               "api --hostname github.com repos/alice/$NAME") test -d "$HOME/copy.git"; /bin/cat "$HOME/repo";;
@@ -1894,7 +1902,7 @@ mod first_up {
                 self.home.path(),
                 "repo",
                 &json!({
-                    "id":77,"owner":{"id":42},"full_name":format!("alice/{NAME}"),
+                    "id":77,"owner":{"id":42},"full_name":format!("alice/{NAME}"),"description":"Ouro backup fixture",
                     "visibility":visibility,"private":visibility!="public"
                 })
                 .to_string(),
@@ -1910,9 +1918,8 @@ mod first_up {
                 .env("B", &self.root)
                 .env("NAME", NAME)
                 .env("GIT_ALLOW_PROTOCOL", "file")
+                .current_dir(h)
                 .arg(verb)
-                .arg("--bundle")
-                .arg(&self.root)
                 .arg("--json")
                 .stdin(Stdio::null())
                 .output()
@@ -1958,18 +1965,20 @@ mod first_up {
             assert_eq!(job["KeepAlive"], true);
             assert!(h.join("bot.ouro.v2.Ada.minder.loaded").exists());
         } else {
-            let unit = h.join(".config/systemd/user/ouro-v2-Ada.service");
+            let unit = h.join(".config/systemd/user/ouro-v2-daemon-Ada.service");
             let text = std::fs::read_to_string(unit).unwrap();
             assert!(
                 text.contains(" up --foreground --bundle ") && text.contains("Restart=on-failure")
             );
-            assert!(h.join("linger").exists() && h.join("ouro-v2-Ada.service.enabled").exists());
+            assert!(
+                h.join("linger").exists() && h.join("ouro-v2-daemon-Ada.service.enabled").exists()
+            );
             assert!(h.join("ouro-v2-minder-Ada.timer.active").exists());
             std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
             m.cli("down");
             assert_eq!(
                 std::fs::read_to_string(h.join("stopped")).unwrap().trim(),
-                "ouro-v2-Ada.service"
+                "ouro-v2-daemon-Ada.service"
             );
         }
     }
@@ -1982,6 +1991,7 @@ mod first_up {
         let first = m.changes();
         let again = m.cli("up");
         assert_eq!(again["data"]["already_running"], true);
+        assert_eq!(again["data"]["first_backup"]["previously_verified"], true);
         assert_eq!(m.changes(), first);
         let loaded = h.join(if cfg!(target_os = "macos") {
             "bot.ouro.v2.Ada.minder.loaded"
@@ -1994,10 +2004,99 @@ mod first_up {
         assert_eq!(m.changes().lines().filter(|l| *l == "push").count(), 1);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn down_with_a_file_but_no_service_still_works() {
+        let m = Machine::new();
+        let h = m.home.path();
+        write(h, "offline", "");
+        write(
+            h,
+            ".config/systemd/user/ouro-v2-minder-Ada.service",
+            "another service",
+        );
+        let up = m.cli("up");
+        assert!(up.to_string().contains("not a minder job"), "{up}");
+        write(h, "no-manager", "");
+        std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
+        assert!(m.cli("down")["data"]["systemd_unit"].is_null());
+        assert!(!h.join("stopped").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disabled_daemon_job_does_not_promise_startup() {
+        let m = Machine::new();
+        let h = m.home.path();
+        write(h, "offline", "");
+        write(h, "disabled", "");
+        std::fs::copy(h.join("descriptor"), m.root.join("state/daemon.json")).unwrap();
+        let up = m.cli("up");
+        assert!(up.to_string().contains("launchctl enable"), "{up}");
+        assert!(!up.to_string().contains("for the next login"));
+    }
+
+    #[test]
+    fn a_hatchling_name_with_spaces_gets_both_jobs() {
+        let m = Machine::new();
+        let h = m.home.path();
+        write(h, "offline", "");
+        let ada = h.join("AgentBundles/Ada Lovelace.ouro");
+        std::fs::rename(&m.root, &ada).unwrap();
+        write(
+            &ada,
+            "agent.json",
+            r#"{"name":"Ada Lovelace","desk":false,"outward":{"provider":"anthropic","model":"m"},"inner":{"provider":"anthropic","model":"m"}}"#,
+        );
+        std::fs::copy(h.join("descriptor"), ada.join("state/daemon.json")).unwrap();
+        let up = m.cli("up");
+        assert!(up.to_string().contains("--agent 'Ada Lovelace'"), "{up}");
+        if cfg!(target_os = "linux") {
+            assert!(
+                h.join(r"ouro-v2-daemon-Ada\x20Lovelace.service.enabled")
+                    .exists()
+            );
+            assert!(
+                h.join(r"ouro-v2-minder-Ada\x20Lovelace.timer.active")
+                    .exists()
+            );
+        } else {
+            assert!(
+                h.join("Library/LaunchAgents/bot.ouro.v2.Ada Lovelace.plist")
+                    .exists()
+            );
+            assert!(h.join("bot.ouro.v2.Ada Lovelace.minder.loaded").exists());
+        }
+    }
+
+    #[test]
+    fn up_finishes_installing_a_daemon_job_left_on_disk() {
+        let m = Machine::new();
+        let h = m.home.path();
+        write(h, "offline", "");
+        m.cli("up");
+        std::fs::rename(m.root.join("state/daemon.json"), h.join("old")).unwrap();
+        let unloaded = if cfg!(target_os = "macos") {
+            "bot.ouro.v2.Ada.loaded"
+        } else {
+            std::fs::rename(
+                h.join("ouro-v2-daemon-Ada.service.active"),
+                h.join("inactive"),
+            )
+            .unwrap();
+            "ouro-v2-daemon-Ada.service.enabled"
+        };
+        std::fs::rename(h.join(unloaded), h.join("not-loaded")).unwrap();
+        let up = m.cli("up");
+        assert_eq!(up["data"]["already_running"], false, "{up}");
+        assert!(h.join(unloaded).exists() && m.root.join("state/daemon.json").exists());
+    }
+
     #[test]
     fn a_new_agent_has_a_backup_before_its_first_goodbye() {
         let m = Machine::new();
         let h = m.home.path();
+        write(&m.root, "psyche/SOUL.md", "Private edits after hatch.");
         let up = m.cli("up");
         assert!(up.to_string().contains(&format!("alice/{NAME}")), "{up}");
         let files = Command::new("/usr/bin/git")
@@ -2010,6 +2109,12 @@ mod first_up {
             ".gitignore\nagent.json\nbundle-meta.json\npsyche/SOUL.md\n"
         );
         assert!(!m.root.join(".git").exists());
+        let saved = Command::new("/usr/bin/git")
+            .current_dir(h.join("copy.git"))
+            .args(["show", "main:psyche/SOUL.md"])
+            .output()
+            .unwrap();
+        assert_eq!(saved.stdout, b"Remember me.");
     }
 
     #[test]
@@ -2019,6 +2124,25 @@ mod first_up {
             m.visibility(visibility);
             let up = m.cli("up");
             assert!(up.to_string().contains("not private"), "{up}");
+            assert!(!m.changes().contains("push"));
+        }
+
+        #[test]
+        fn a_private_repository_we_did_not_create_is_left_alone() {
+            let m = Machine::new();
+            let h = m.home.path();
+            std::fs::create_dir(h.join("copy.git")).unwrap();
+            write(
+                h,
+                "repo",
+                &json!({
+                    "id":77,"owner":{"id":42},"full_name":format!("alice/{NAME}"),
+                    "visibility":"private","private":true,"description":"not ours"
+                })
+                .to_string(),
+            );
+            let up = m.cli("up");
+            assert!(up.to_string().contains("different repository"), "{up}");
             assert!(!m.changes().contains("push"));
         }
     }
@@ -2061,7 +2185,7 @@ mod first_up {
         let file = if cfg!(target_os = "macos") {
             "Library/LaunchAgents/bot.ouro.v2.Ada.plist"
         } else {
-            ".config/systemd/user/ouro-v2-Ada.service"
+            ".config/systemd/user/ouro-v2-daemon-Ada.service"
         };
         write(h, file, "a job for another agent");
         let up = m.cli("up");

@@ -456,7 +456,7 @@ impl Host for Here<'_> {
 /// `up` asks only for an agent kept where agents live, never a throwaway or synthetic one.
 pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
     if !crate::startup::valid_name(agent) {
-        return " No startup jobs: use an agent name with letters, digits, dots, dashes or underscores.".into();
+        return " No startup jobs: use an agent name with letters, digits, spaces, dots, dashes or underscores.".into();
     }
     let (Some(home), Ok(exe)) = (crate::user_home_dir(), std::env::current_exe()) else {
         return String::new();
@@ -510,25 +510,26 @@ pub(crate) fn keep(
             let at = args.iter().position(|a| a == "--bundle")?;
             args.get(at + 1).map(PathBuf::from)
         });
+        let exists = plist.try_exists().map_err(|e| io(&plist, e))?;
+        if exists
+            && (theirs.is_none()
+                || !same
+                    .as_ref()
+                    .is_some_and(|a| a.get(1).is_some_and(|arg| arg == "mind")))
+        {
+            return Err(format!("{} is not a minder job", plist.display()));
+        }
         not_anothers(&label, theirs, bundle)?;
         if same.is_some_and(|same| json!(same) == args) && service.loaded(run) {
             return Ok(None);
         }
         let job = json!({"Label": label, "ProgramArguments": args, "StartInterval": 60,
             "RunAtLoad": true, "StandardOutPath": log, "StandardErrorPath": log});
-        let source = bundle.join("state/minder-job.json");
-        std::fs::create_dir_all(plist.parent().unwrap_or(home)).map_err(|e| io(&plist, e))?;
-        std::fs::write(&source, job.to_string()).map_err(|e| io(&source, e))?;
-        let converted = run(
-            "plutil",
-            &["-convert", "xml1", "-o", &path, &source.to_string_lossy()],
-        );
-        let _ = std::fs::remove_file(&source);
-        converted?;
+        crate::startup::write_job(&plist, &job.to_string(), Some(run), exists)?;
         service.reload(run, Duration::from_millis(200))?;
         return Ok(Some(format!("{said} ({label})")));
     }
-    let name = format!("ouro-v2-minder-{agent}");
+    let name = format!("ouro-v2-minder-{}", crate::startup::unit_agent(agent));
     let units = home.join(".config/systemd/user");
     // systemd stops all a job started when the job ends, and `mind` may have started the daemon.
     let service = format!(
@@ -543,12 +544,24 @@ pub(crate) fn keep(
         (format!("{name}.service"), service),
         (format!("{name}.timer"), timer),
     ];
-    let theirs = std::fs::read_to_string(units.join(format!("{name}.service"))).ok();
-    let theirs = theirs.and_then(|text| {
-        let (_, rest) = text.split_once(" mind --bundle \"")?;
-        rest.split_once("\"\n").map(|(path, _)| path.into())
-    });
-    not_anothers(&format!("{name}.timer"), theirs, bundle)?;
+    let service = units.join(&files[0].0);
+    let exists = service.try_exists().map_err(|e| io(&service, e))?;
+    if exists {
+        let text = std::fs::read_to_string(&service).map_err(|e| e.to_string())?;
+        let theirs = text
+            .split_once(" mind --bundle \"")
+            .and_then(|(_, rest)| rest.strip_suffix("\"\n"))
+            .ok_or_else(|| format!("{} is not a minder job", service.display()))?;
+        if theirs != crate::startup::unit_path(bundle)? {
+            not_anothers(&format!("{name}.timer"), Some(theirs.into()), bundle)?;
+        }
+    }
+    let timer_file = units.join(&files[1].0);
+    if timer_file.try_exists().map_err(|e| e.to_string())?
+        && std::fs::read_to_string(&timer_file).map_err(|e| e.to_string())? != files[1].1
+    {
+        return Err(format!("{} has different settings", timer_file.display()));
+    }
     let written = |(file, text): &(String, String)| {
         std::fs::read_to_string(units.join(file)).is_ok_and(|now| now == *text)
     };
@@ -559,10 +572,9 @@ pub(crate) fn keep(
     {
         return Ok(None);
     }
-    std::fs::create_dir_all(&units).map_err(|e| io(&units, e))?;
-    for (file, text) in &files {
+    for (file, text) in files.iter().filter(|f| !written(f)) {
         let path = units.join(file);
-        std::fs::write(&path, text).map_err(|e| io(&path, e))?;
+        crate::startup::write_job(&path, text, None, exists && path == service)?;
     }
     run("systemctl", &["--user", "daemon-reload"])?;
     run("systemctl", &["--user", "enable", "--now", &timer])?;

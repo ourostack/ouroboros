@@ -2431,9 +2431,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     };
     let finish = || {
         let minder = minded();
-        let backup = managed
-            .then(|| first_backup::for_up(&root, &agent))
-            .flatten();
+        let backup = managed.then(|| first_backup::for_up(&root)).flatten();
         let said = backup.as_ref().map_or("", |b| b.message.as_str());
         (format!("{startup_message}{minder}{said}"), backup)
     };
@@ -3099,7 +3097,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         Ok(unit) => unit,
         Err(problem) => {
             let fix = format!(
-                "check `systemctl --user status ouro-v2-{agent}.service`, then retry `ouro-v2 down --agent {agent}`"
+                "check `systemctl --user status`, then retry `ouro-v2 down {}`",
+                shortest_name(root)
             );
             return refused(Box::new(failure("down", "stop_failed", problem, fix)));
         }
