@@ -9,7 +9,8 @@
     "ouro vault item get --agent fixture --item examples/sample | sh use-it.sh",
     "ouro vault item get --agent fixture --item examples/sample | docker login --username sample --password-stdin",
     "ouro vault item get --agent fixture --item examples/sample | python3 /tmp/use-it.py",
-    "ouro vault item get --agent fixture --item examples/sample | sha256sum"
+    "ouro vault item get --agent fixture --item examples/sample | sha256sum",
+    "ouro vault item get --agent fixture --item examples/sample | ouro vault item set --agent fixture --item examples/copy --secret-field token --secret-stdin"
   ],
   "runs_for_a_friend": [
     "ouro vault item get --help",
