@@ -22,6 +22,7 @@ pub mod find_my;
 pub mod format;
 pub mod health;
 pub mod outbound;
+mod push;
 pub mod server;
 pub mod webhook;
 
@@ -113,6 +114,7 @@ pub struct IMessageSense {
     shutdown: Arc<ShutdownSignal>,
     upkeep: Option<std::thread::JoinHandle<()>>,
     catch_up: Option<std::thread::JoinHandle<()>>,
+    local_push: bool,
 }
 
 /// The address BlueBubbles posts to: the webhook server's, on loopback when it listens on every
@@ -186,8 +188,9 @@ impl IMessageSense {
             let mut catch_up = CatchUp::new(webhook);
             let shutdown = Arc::clone(&shutdown);
             std::thread::spawn(move || {
-                while !shutdown.wait(cfg.catch_up_every) {
-                    catch_up.pass();
+                let mut delay = cfg.catch_up_every;
+                while !shutdown.wait(delay) {
+                    delay = catch_up.pass_and_next_delay(cfg.catch_up_every);
                 }
             })
         };
@@ -217,6 +220,7 @@ impl IMessageSense {
             shutdown,
             upkeep: Some(upkeep),
             catch_up: Some(catch_up),
+            local_push: cfg!(target_os = "macos") && is_loopback_http_url(&cfg.server_url),
         })
     }
 
@@ -237,6 +241,10 @@ impl IMessageSense {
     }
 
     pub fn wait_for_shutdown(&self) {
+        if self.local_push {
+            push::monitor(&self.shutdown, &self.send_health);
+            return;
+        }
         while !self.shutdown.wait(Duration::from_secs(1)) {}
     }
 

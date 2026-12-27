@@ -521,6 +521,38 @@ impl Rig {
 }
 
 #[test]
+fn a_text_visible_after_45_seconds_gets_a_second_look_before_the_minute_is_up() {
+    let rows: Rows = Arc::default();
+    let bb = QueryServer::new(&rows, true);
+    let host = Arc::new(Host::default());
+    let dir = tempfile::tempdir().unwrap();
+    let now = ouro_sense_sdk::now_ms();
+    std::fs::write(
+        dir.path().join("catch-up.json"),
+        json!({"next_row":0, "since_ms":now-120_000}).to_string(),
+    )
+    .unwrap();
+    let mut rig = sense(bb.addr, &host, dir.path());
+    let interval = Duration::from_secs(10);
+    for _ in 0..4 {
+        assert_eq!(rig.catch_up.pass_and_next_delay(interval), interval);
+        assert!(host.texts().is_empty());
+    }
+    // Sent just after a poll. Messages first has it at 45s; the next poll sees it at 50s.
+    let late = row(1, -50_000, "still there?");
+    rows.lock().unwrap().push(late.clone());
+    let wait = rig.catch_up.pass_and_next_delay(interval);
+    assert!(host.texts().is_empty(), "wait for a second sighting");
+    assert!(wait > Duration::ZERO && Duration::from_secs(50) + wait < Duration::from_secs(60));
+    assert_eq!(rig.catch_up.pass_and_next_delay(interval), interval);
+    assert_eq!(host.texts(), ["still there?"]);
+    assert_eq!(rig.post(&late), 200);
+    rig.catch_up.pass();
+    assert_eq!(host.texts(), ["still there?"]);
+    assert_eq!(rig.logged("inbound_caught_up"), 1);
+}
+
+#[test]
 fn a_captioned_photo_bluebubbles_never_announced_reaches_the_host_once() {
     let rows: Rows = Arc::default();
     rows.lock().unwrap().push(row(10, -5_000, "before"));

@@ -16,10 +16,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// How many rows behind the first unhandled one each pass looks again: Messages links a row to
 /// its chat after writing it, and BlueBubbles lists it only then.
 const LOOK_BACK: u64 = 50;
+
+// BlueBubbles' 30 s posting window above. For rows outside it, allow another second for
+// Messages to finish linking parts. #3791, 2026-12-27: provisional, to leave room in the minute.
+const POST_WINDOW_MS: u64 = 30_000;
+const CONFIRM_AFTER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Place {
@@ -56,6 +62,11 @@ impl CatchUp {
     }
 
     pub fn pass(&mut self) {
+        self.pass_and_next_delay(Duration::ZERO);
+    }
+
+    /// The normal poll period, except for the second sighting of a delayed arrival.
+    pub fn pass_and_next_delay(&mut self, interval: Duration) -> Duration {
         let outcome = self.try_pass();
         if let Err(error) = &outcome
             && !self.failing
@@ -63,9 +74,14 @@ impl CatchUp {
             self.log("catch_up_failed", Level::Warn, "error", json!(error));
         }
         self.failing = outcome.is_err();
+        if matches!(outcome, Ok(true)) {
+            interval.min(CONFIRM_AFTER)
+        } else {
+            interval
+        }
     }
 
-    fn try_pass(&mut self) -> Result<(), String> {
+    fn try_pass(&mut self) -> Result<bool, String> {
         let place = match self.place.clone() {
             Some(place) => place,
             None => self.start()?,
@@ -87,8 +103,17 @@ impl CatchUp {
         );
         self.handled.retain(|id| *id >= from);
         let mut refused = false;
+        let mut confirm_soon = false;
+        let now = now_ms();
         for (id, message) in &rows {
-            if !self.noted.contains(id) || self.handled.contains(id) {
+            if self.handled.contains(id) {
+                continue;
+            }
+            if !self.noted.contains(id) {
+                confirm_soon |= message["isFromMe"] == false
+                    && message["dateCreated"].as_u64().is_some_and(|sent| {
+                        sent >= place.since_ms && now.saturating_sub(sent) > POST_WINDOW_MS
+                    });
                 continue;
             }
             if message["dateCreated"].as_u64() >= Some(place.since_ms) {
@@ -130,7 +155,7 @@ impl CatchUp {
             self.file.save(&place).map_err(|e| e.to_string())?;
             self.place = Some(place);
         }
-        Ok(())
+        Ok(confirm_soon && !refused)
     }
 
     /// Where the last run stopped. The first run starts after the newest message, and so does a

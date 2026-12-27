@@ -45,6 +45,7 @@ pub mod codes {
     pub const TURN_REFUSED: &str = "turn_refused";
     /// iMessages reached the agent long after they were sent.
     pub const IMESSAGE_ARRIVED_LATE: &str = "imessage_arrived_late";
+    pub const IMESSAGE_PUSH_RETRYING: &str = "imessage_push_retrying";
     /// `state/ouro.db` exists but could not be read.
     pub const RUNTIME_STATE_UNREADABLE: &str = "runtime_state_unreadable";
 }
@@ -56,6 +57,8 @@ pub const SELF_HEALING_SCHEMA: &str = "ouro.self_healing.v1";
 
 const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_DIAGNOSTIC_CHARS: usize = 256;
+/// The rolling week requested in #3791 on 2026-12-26, separate from the daily failure window.
+const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 /// Habits the repeated-failure warning names one by one before it counts the rest.
 const MAX_NAMED_HABITS: usize = 5;
 /// How many recently failed turns `doctor` and `status` show.
@@ -84,6 +87,17 @@ pub struct WebhookRejection {
     pub at_ms: u64,
 }
 
+/// Only the result crosses the sense boundary. Neither endpoints nor process ids belong here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApplePush {
+    Receiving,
+    Quiet,
+    Retrying,
+    #[serde(other)]
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IMessageHealthSnapshot {
     pub ok: bool,
@@ -100,6 +114,8 @@ pub struct IMessageHealthSnapshot {
     /// Set while nothing since then (a failure or the sense's start) shows iMessage works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unproven_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_push: Option<ApplePush>,
     #[serde(default)]
     pub rejected_webhooks: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +141,7 @@ impl IMessageHealthReport {
             "last_success_ms": self.snapshot.last_success_ms,
             "last_inbound_ms": self.snapshot.last_inbound_ms,
             "unproven_since_ms": self.snapshot.unproven_since_ms,
+            "apple_push": self.snapshot.apple_push,
             "rejected_webhooks": self.snapshot.rejected_webhooks,
             "last_webhook_rejection": self.snapshot.last_webhook_rejection,
         })
@@ -380,6 +397,7 @@ fn redact_snapshot(
         last_success_ms: snap.last_success_ms,
         last_inbound_ms: snap.last_inbound_ms,
         unproven_since_ms: snap.unproven_since_ms,
+        apple_push: snap.apple_push,
         rejected_webhooks: snap.rejected_webhooks,
         last_webhook_rejection,
     }
@@ -387,6 +405,15 @@ fn redact_snapshot(
 
 fn diagnostics_from_imessage_health(snap: &IMessageHealthSnapshot) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
+    if snap.apple_push == Some(ApplePush::Retrying) {
+        diagnostics.push(Diagnostic::new(
+            Severity::Warning,
+            codes::IMESSAGE_PUSH_RETRYING,
+            "This Mac keeps resending data on an Apple push connection without receiving any. Texts may be waiting even though BlueBubbles answers",
+            RepairActor::AgentRunnable,
+            "Ouro cannot reconnect Apple's push service. Check this Mac's connection to Apple and run `ouro-v2 doctor` again",
+        ));
+    }
     if snap.rejected_webhooks > 0 {
         let message = match &snap.last_webhook_rejection {
             Some(rej) => format!(
@@ -617,10 +644,18 @@ pub struct RuntimeCounters {
     pub refused_turns: u64,
     pub sends: SendCounters,
     pub texts: ArrivedTexts,
+    pub imessage_week: Option<TextWeek>,
     /// Active habits at or past the failure-streak threshold, longest streak first.
     pub failing_habits: Vec<HabitStreak>,
     /// Why the database could not be read, when `state_db` is `Unreadable`.
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextWeek {
+    pub total: u64,
+    pub late: u64,
+    pub handed_over: u64,
 }
 
 /// Reads the runtime counters from `db_path` through a read-only connection. A missing database
@@ -699,9 +734,8 @@ fn read_counters(
 
     if has("inbound_journal") {
         let since = now_ms.saturating_sub(thresholds.recent_failure_window_ms);
-        if let Some(row) =
-            run_query(db, &arrived_texts_sql(since, thresholds.late_text_after_ms))?.first()
-        {
+        let sql = arrived_texts_sql(since, now_ms, thresholds.late_text_after_ms);
+        if let Some(row) = run_query(db, &sql)?.first() {
             out.texts = ArrivedTexts {
                 total: count(row, "total"),
                 late: count(row, "late"),
@@ -710,9 +744,14 @@ fn read_counters(
                 handed_over: count(row, "handed_over"),
                 elsewhere: None,
             };
+            out.imessage_week = Some(TextWeek {
+                total: count(row, "week_total"),
+                late: count(row, "week_late"),
+                handed_over: count(row, "week_handed_over"),
+            });
         }
         if out.texts.late > 0 && has("arc_records") {
-            let sql = shown_elsewhere_sql(since, thresholds.late_text_after_ms);
+            let sql = shown_elsewhere_sql(since, now_ms, thresholds.late_text_after_ms);
             out.texts.elsewhere = run_query(db, &sql)?.first().and_then(|row| {
                 Some(ShownElsewhere {
                     count: count(row, "timed"),
@@ -891,32 +930,40 @@ const A_TEXT: &str = "transport = 'imessage' \
 
 /// How late iMessages received since `since_ms` came in, and how many of them another machine
 /// handed over, which say nothing of how late the text itself is.
-fn arrived_texts_sql(since_ms: u64, late_after_ms: u64) -> String {
+fn arrived_texts_sql(since_ms: u64, now_ms: u64, late_after_ms: u64) -> String {
+    let week = now_ms.saturating_sub(WEEK_MS);
+    let start = since_ms.min(week);
     format!(
-        "SELECT COUNT(*) - COUNT(brought_by) AS total, COUNT(brought_by) AS handed_over, \
-           COUNT(late_ms) AS late, MAX(late_ms) AS longest_wait_ms, \
-           MAX(CASE WHEN late_ms IS NOT NULL THEN received_at_ms END) AS last_late_ms \
+        "SELECT COUNT(*) FILTER (WHERE received_at_ms >= {since_ms} AND brought_by IS NULL) AS total, \
+           COUNT(brought_by) FILTER (WHERE received_at_ms >= {since_ms}) AS handed_over, \
+           COUNT(late_ms) FILTER (WHERE received_at_ms >= {since_ms}) AS late, \
+           MAX(late_ms) FILTER (WHERE received_at_ms >= {since_ms}) AS longest_wait_ms, \
+           MAX(received_at_ms) FILTER (WHERE received_at_ms >= {since_ms} AND late_ms IS NOT NULL) AS last_late_ms, \
+           COUNT(*) FILTER (WHERE received_at_ms >= {week} AND brought_by IS NULL) AS week_total, \
+           COUNT(brought_by) FILTER (WHERE received_at_ms >= {week}) AS week_handed_over, \
+           COUNT(late_ms) FILTER (WHERE received_at_ms >= {week}) AS week_late \
          FROM (SELECT received_at_ms, brought_by, \
              CASE WHEN received_at_ms - sent_at > {late_after_ms} AND brought_by IS NULL \
              THEN received_at_ms - sent_at END AS late_ms \
            FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at, \
                json_extract(payload, '$.params.transport_meta.brought_by') AS brought_by \
-             FROM inbound_journal WHERE received_at_ms >= {since_ms} AND {A_TEXT}) \
-           WHERE sent_at > 0)"
+             FROM inbound_journal WHERE received_at_ms BETWEEN {start} AND {now_ms} AND {A_TEXT}) \
+           WHERE typeof(sent_at) = 'integer' AND sent_at > 0)"
     )
 }
 
 /// Of the late iMessages, how many another machine timed too, and the slowest of them here.
-fn shown_elsewhere_sql(since_ms: u64, late_after_ms: u64) -> String {
+fn shown_elsewhere_sql(since_ms: u64, now_ms: u64, late_after_ms: u64) -> String {
     format!(
         "SELECT COUNT(*) OVER () AS timed, received_at_ms - sent_at AS wait_here_ms, \
            MAX(json_extract(s.body, '$.shown_ms') - json_extract(s.body, '$.sent_ms'), 0) \
              AS wait_there_ms, json_extract(s.body, '$.on') AS machine \
          FROM (SELECT received_at_ms, json_extract(payload, '$.params.sent_at') AS sent_at, \
              json_extract(payload, '$.params.transport_meta.message_id') AS message_id \
-           FROM inbound_journal WHERE received_at_ms >= {since_ms} AND {A_TEXT}) \
+           FROM inbound_journal WHERE received_at_ms BETWEEN {since_ms} AND {now_ms} AND {A_TEXT} \
+             AND json_extract(payload, '$.params.transport_meta.brought_by') IS NULL) \
          JOIN arc_records s ON s.kind = '{KIND_SHOWN_ELSEWHERE}' AND s.id = message_id \
-         WHERE sent_at > 0 AND received_at_ms - sent_at > {late_after_ms} \
+         WHERE typeof(sent_at) = 'integer' AND sent_at > 0 AND received_at_ms - sent_at > {late_after_ms} \
          ORDER BY wait_here_ms DESC LIMIT 1"
     )
 }
@@ -1190,6 +1237,7 @@ pub struct IMessageLive {
     pub rejected_webhooks: u64,
     pub consecutive_send_failures: u32,
     pub unproven_since_ms: Option<u64>,
+    pub apple_push: Option<ApplePush>,
 }
 
 impl IMessageLive {
@@ -1199,6 +1247,7 @@ impl IMessageLive {
             rejected_webhooks: snapshot.rejected_webhooks,
             consecutive_send_failures: snapshot.consecutive_send_failures,
             unproven_since_ms: snapshot.unproven_since_ms,
+            apple_push: snapshot.apple_push,
         }
     }
 }
@@ -1311,6 +1360,9 @@ impl SelfHealingScorecard {
                 "{} failed iMessage send(s) in a row",
                 imessage.map_or(0, |c| c.consecutive_send_failures)
             ),
+            codes::IMESSAGE_PUSH_RETRYING => {
+                "Apple push connection retrying without incoming data".into()
+            }
             sense_codes::DAEMON_NOT_RUNNING => "daemon not running".into(),
             sense_codes::SENSE_PAUSED => format!("{} paused", senses()),
             sense_codes::SENSE_DISCONNECTED => format!("{} not connected", senses()),
@@ -1369,6 +1421,10 @@ impl SelfHealingScorecard {
                     "wait_there_ms": e.wait_there_ms,
                 })),
             },
+            "imessage_week": runtime.imessage_week.as_ref().map(|week| json!({
+                "count": week.late, "of": week.total, "handed_over": week.handed_over,
+                "window_ms": WEEK_MS, "late_after_ms": self.thresholds.late_text_after_ms,
+            })),
             "unresolved_outbound_sends": {
                 "count": runtime.sends.unresolved,
                 "stuck": runtime.sends.stuck,
@@ -1390,7 +1446,11 @@ impl SelfHealingScorecard {
             "consecutive_send_failures": imessage.map(|c| c.consecutive_send_failures),
             "senses": senses,
             "imessage_probe": self.imessage.to_json(|c| {
-                json!({"ok": c.ok, "unproven_for_ms": age(c.unproven_since_ms)})
+                let mut probe = json!({"ok": c.ok, "unproven_for_ms": age(c.unproven_since_ms)});
+                if let Some(push) = c.apple_push {
+                    probe["apple_push"] = json!(push);
+                }
+                probe
             }),
             "breaches": self.breaches.iter().map(|b| b.code.as_str()).collect::<Vec<_>>(),
         })
@@ -1716,6 +1776,28 @@ mod tests {
         assert_eq!(report.snapshot.rejected_webhooks, 0);
         assert_eq!(report.snapshot.consecutive_send_failures, 0);
         assert!(report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn a_responsive_bluebubbles_does_not_hide_a_retrying_push_connection() {
+        for state in ["quiet", "unavailable", "retrying", "receiving"] {
+            let body = json!({
+                "ok": true, "consecutive_send_failures": 0, "rejected_webhooks": 0,
+                "last_inbound_ms": 2_000, "apple_push": state
+            });
+            let (url, handle) = spawn_mock_health_server(200, "OK", body.to_string());
+            let snap = probe_imessage_health(&url, Duration::from_secs(2)).unwrap();
+            handle.join().unwrap();
+            let report = build_report(url, snap, &SecretRedactor::new());
+            if state == "retrying" {
+                assert_eq!(report.diagnostics.len(), 1);
+                assert_eq!(report.diagnostics[0].code, "imessage_push_retrying");
+                assert_eq!(report.diagnostics[0].severity, Severity::Warning);
+            } else {
+                assert!(report.diagnostics.is_empty(), "{state}");
+            }
+            assert_eq!(report.to_json()["apple_push"], state);
+        }
     }
 
     #[test]
@@ -2186,6 +2268,48 @@ mod tests {
     }
 
     #[test]
+    fn a_week_counts_local_arrivals_once_even_when_today_had_no_delays() {
+        let dir = tempfile::tempdir().unwrap();
+        write_bundle(dir.path(), json!({"cli": {"enabled": true}}));
+        let daemon = Daemon::open(dir.path())
+            .unwrap()
+            .with_clock(std::sync::Arc::new(ouro_core::ManualClock::new(NOW)));
+        let week = 7 * 24 * 60 * MIN;
+        let arc = daemon.arc_store().unwrap();
+        for (key, at, wait, meta) in [
+            ("outside", NOW - week - 1, 2 * MIN, json!({})),
+            ("caught up", NOW - week, MIN + 1, json!({})),
+            ("at limit", NOW, MIN, json!({})),
+            ("future arrival", NOW + 1, 2 * MIN, json!({})),
+            (
+                "handover",
+                NOW - MIN,
+                2 * MIN,
+                json!({"brought_by":"studio"}),
+            ),
+            ("edit", NOW, 2 * MIN, json!({"edited":true})),
+            ("tapback", NOW, 2 * MIN, json!({"reaction":{"name":"love"}})),
+        ] {
+            let event = ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: key,
+                payload: &json!({"params":{"sent_at":at-wait, "transport_meta":meta}}),
+            };
+            arc.record_inbound(&event, at).unwrap();
+            arc.record_inbound(&event, at).unwrap();
+        }
+        let mut doctor = daemon.doctor();
+        extend_doctor(&daemon, None, &mut doctor);
+        let expected =
+            json!({"count":1, "of":2, "handed_over":1, "window_ms":week, "late_after_ms":MIN});
+        assert_eq!(doctor["self_healing"]["imessage_week"], expected);
+        let status = self_healing_scorecard(&daemon, None).to_json();
+        assert_eq!(status["imessage_week"], expected);
+        assert_eq!(status["late_imessages"]["count"], 0);
+        assert_eq!(status["late_imessages"]["of"], 1);
+    }
+
+    #[test]
     fn imessages_another_mac_handed_over_are_counted_apart_from_the_late_ones() {
         let dir = tempfile::tempdir().unwrap();
         write_bundle(dir.path(), json!({"cli": {"enabled": true}}));
@@ -2403,6 +2527,7 @@ mod tests {
             rejected_webhooks: 0,
             consecutive_send_failures: 0,
             unproven_since_ms: Some(NOW - 5 * MIN),
+            apple_push: None,
         });
         let scorecard = SelfHealingScorecard::new(
             NOW,
