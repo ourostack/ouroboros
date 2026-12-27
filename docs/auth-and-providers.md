@@ -121,7 +121,9 @@ Benches last until the provider's `Retry-After`, otherwise an hour for spent cre
 
 This is not silent. Every switch is an `engine.provider_fallback` nerves event, every bench is `engine.provider_cooldown`, every answered turn records the provider that served it as `engine.provider_served`, and the move back is `engine.provider_fallback_recovered`. The owner gets one plain notice when a backup takes over (Telegram, or the private runtime queue when Telegram is absent), at most once a day. It promises a return only for a throttle or an outage: for spent credit or a rejected key it says that nobody knows yet whether that provider comes back. When every entry failed and spent credit or a rejected key is among the reasons, the owner gets one notice a day that nothing can answer (`engine.provider_chain_failed`); it needs no model. The friend-facing "switch to <provider>" text appears only when every entry in the chain failed.
 
-Without `providerFallback`, nothing falls back automatically.
+The daemon's start-up check follows the same chain. When a main provider fails it with an error turns fall back on, the daemon asks the rest of the chain and starts if one answers; its health names the provider that failed, why, and the backup, and the main provider is asked again every hour. When nothing answers, the daemon still stays up, because turns that can't be answered are what tell the owner; the container's healthcheck fails meanwhile and the daemon keeps asking.
+
+Without `providerFallback`, nothing falls back automatically, and a main provider that fails its start-up check stops the daemon from starting.
 
 ### Reply gate in group chats
 

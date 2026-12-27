@@ -644,18 +644,20 @@ async function checkAgentProviderHealth(
   bundlesRoot: string,
   deps: OuroCliDeps,
   onProgress?: (message: string) => void,
-  options: Pick<LiveConfigCheckDeps, "providerPingOptions" | "recordReadiness"> = {},
+  options: Pick<LiveConfigCheckDeps, "providerPingOptions" | "recordReadiness" | "tryBackups"> = {},
 ): ReturnType<typeof checkAgentConfigWithProviderHealth> {
   const liveDeps: LiveConfigCheckDeps = {}
   if (deps.homeDir) liveDeps.homeDir = deps.homeDir
   if (onProgress) liveDeps.onProgress = onProgress
   if (options.providerPingOptions) liveDeps.providerPingOptions = options.providerPingOptions
   if (options.recordReadiness !== undefined) liveDeps.recordReadiness = options.recordReadiness
+  if (options.tryBackups) liveDeps.tryBackups = true
   if (
     liveDeps.homeDir ||
     liveDeps.onProgress ||
     liveDeps.providerPingOptions ||
-    liveDeps.recordReadiness !== undefined
+    liveDeps.recordReadiness !== undefined ||
+    liveDeps.tryBackups
   ) {
     return checkAgentConfigWithProviderHealth(agentName, bundlesRoot, liveDeps)
   }
@@ -1673,7 +1675,11 @@ async function checkProviderHealthBeforeChat(
   deps: OuroCliDeps,
 ): Promise<{ ok: true } | { ok: false; output: string }> {
   const bundlesRoot = deps.bundlesRoot ?? getAgentBundlesRoot()
-  const result = await checkAgentProviderHealth(agentName, bundlesRoot, deps)
+  const result = await checkAgentProviderHealth(agentName, bundlesRoot, deps, undefined, { tryBackups: true })
+  if (result.backup) {
+    deps.writeStdout(`${result.error}\n      answering on the backup: ${result.backup.provider} / ${result.backup.model}`)
+    return { ok: true }
+  }
   if (!result.ok) {
     const output = `${result.error}\n${result.fix ? `      fix:   ${result.fix}` : ""}`
     deps.writeStdout(output)

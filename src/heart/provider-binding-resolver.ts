@@ -65,6 +65,8 @@ export interface EffectiveProviderReadiness {
   checkedAt?: string
   error?: string
   attempts?: number
+  /** The fallback answering in this lane's place. */
+  backup?: { provider: AgentProvider; model: string }
 }
 
 export interface EffectiveProviderBinding {
@@ -253,6 +255,7 @@ function resolveReadiness(
         checkedAt: cached.checkedAt,
         ...(cached.error ? { error: cached.error } : {}),
         ...(cached.attempts !== undefined ? { attempts: cached.attempts } : {}),
+        ...(cached.backup ? { backup: cached.backup } : {}),
       }
     }
   }
