@@ -163,6 +163,51 @@ fn a_busy_side_turn_counts_towards_capacity_and_hands_its_slot_to_a_waiting_chat
 }
 
 #[test]
+fn a_stuck_chat_gets_its_side_turn_even_when_every_slot_is_busy() {
+    let gate = Arc::new(Gate::default());
+    let side = Arc::new(Gate::default());
+    let (held, beside) = (gate.clone(), side.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == "chat-dm:c1" {
+            held.pass();
+            return TurnReply::Silent;
+        }
+        if req.session_id == SIDE {
+            beside.pass();
+            return TurnReply::Silent;
+        }
+        TurnReply::Text(req.text.clone())
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |cfg| {
+        cfg.max_queued_turns = 1;
+        cfg.settle_ms = 0;
+    });
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    client
+        .send_inbound(&inbound("chat-dm", "c1", "alice-ext", "a", "first"))
+        .unwrap();
+    gate.wait_reached(1);
+    client
+        .send_inbound(&inbound("chat-dm", "c2", "bob-ext", "b", "second"))
+        .unwrap();
+    clock.advance(30 * SEC);
+    side.wait_reached(1);
+    side.release();
+    wait_for("the side turn to end", || {
+        rig.host.intake_snapshot()["running"] == 1
+    });
+    // The stuck turn still has the only slot, so the side turn had none to hand on.
+    assert_eq!(rig.host.intake_snapshot()["waiting"], 1);
+    assert!(rec.texts().is_empty());
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(rec.texts(), ["second"]);
+    client.shutdown();
+}
+
+#[test]
 fn a_side_strand_answers_after_30_seconds_of_silence() {
     let gate = Arc::new(Gate::default());
     let chat = Chat::stuck(&gate);

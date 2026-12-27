@@ -351,7 +351,11 @@ impl Conversations {
         self.waiting.insert(ck, conv);
     }
 
-    fn next(&mut self, now: u64) -> Option<(String, Job)> {
+    /// The chat that takes a slot just given back, if one is free: side turns run over the limit.
+    fn next(&mut self, limit: usize, now: u64) -> Option<(String, Job)> {
+        if self.full(limit) {
+            return None;
+        }
         let Some(ck) = self.order.pop_front() else {
             self.full_since_ms = None;
             self.refused = 0;
@@ -699,6 +703,10 @@ struct Inner {
     health: Mutex<HashMap<String, HealthReport>>,
     convs: Mutex<Conversations>,
     active_keys: Mutex<HashSet<String>>,
+    /// Messages taken in from senders nobody has vouched for yet. Those in flight are limited.
+    strangers: Mutex<HashSet<String>>,
+    /// How many threads read the files of follow-ups, and the messages waiting for one.
+    readers: Mutex<(usize, VecDeque<(String, Job)>)>,
     queued: AtomicUsize,
     /// The agent's other copies, when it may have any.
     copies: OnceLock<Arc<dyn Copies>>,
@@ -937,6 +945,10 @@ fn short_reason(detail: &str, outage: bool) -> String {
 /// The longest reason a failure notice to the owner quotes.
 const SHORT_REASON_CHARS: usize = 80;
 
+fn inbound_key(sense_id: &str, p: &InboundParams) -> String {
+    format!("{sense_id}:{}:{}", p.transport, p.idempotency_key)
+}
+
 fn conv_key(transport: &str, conversation_id: &str) -> String {
     format!("{transport}:{conversation_id}")
 }
@@ -976,6 +988,8 @@ impl Host {
                 health: Mutex::new(HashMap::new()),
                 convs: Mutex::default(),
                 active_keys: Mutex::new(HashSet::new()),
+                strangers: Mutex::default(),
+                readers: Mutex::default(),
                 queued: AtomicUsize::new(0),
                 copies: OnceLock::new(),
                 held: Mutex::new(Vec::new()),
@@ -2326,27 +2340,51 @@ impl Host {
             .ok_or_else(|| RpcError::new(code::FORBIDDEN, "sense is not configured"))?;
         // The transport must be one the host bound to this plugin; nothing else is honoured.
         // A sense that checks its senders is asked once the turn starts, so here it may know them.
-        let may_vouch = || self.offers(sense_id, ActionName::PersonVouch);
+        let unproven = std::cell::Cell::new(false);
+        let may_vouch = || {
+            unproven.set(self.offers(sense_id, ActionName::PersonVouch));
+            unproven.get()
+        };
         let sender = identity::bind_inbound(binding, self.inner.friends.as_ref(), &p, may_vouch)
             .map_err(|e| RpcError::new(code::FORBIDDEN, e.to_string()))?;
-        if sender.friend_trust == Trust::Stranger {
-            let mut convs = lock(&self.inner.convs);
-            if convs.full(self.inner.config.max_queued_turns) {
-                convs.full_since_ms.get_or_insert_with(|| self.now());
-                convs.refused = convs.refused.saturating_add(1);
-                return Err(RpcError::new(code::BACKPRESSURE, "all turns busy"));
-            }
-        }
+        let unknown = sender.friend_trust == Trust::Stranger || unproven.get();
+        let marked = match unknown {
+            true => self.room_for_a_stranger(inbound_key(sense_id, &p))?,
+            false => None,
+        };
         let bound_approval =
             self.capture_approval_binding(&conv_key(&p.transport, &p.conversation_id));
-        let seq = self
-            .admit(sense_id, p, bound_approval)
-            .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
+        let seq = self.admit(sense_id, p, bound_approval);
+        // One that came before isn't in flight a second time.
+        if let Some(key) = marked.filter(|_| !matches!(seq, Ok(Some(_)))) {
+            lock(&self.inner.strangers).remove(&key);
+        }
+        let seq = seq.map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
         Ok(InboundAck {
             accepted: sender.friend_trust > Trust::Stranger,
             duplicate: seq.is_none(),
             seq,
         })
+    }
+
+    /// A known sender's message is always kept. Anyone can send the agent one, so those from people
+    /// it doesn't know are refused while every turn is busy, or while as many of theirs are in
+    /// flight as turns may run. Returns the key when this message is newly counted.
+    fn room_for_a_stranger(&self, key: String) -> Result<Option<String>, RpcError> {
+        let limit = self.inner.config.max_queued_turns;
+        let mut convs = lock(&self.inner.convs);
+        let active = lock(&self.inner.active_keys);
+        let mut strangers = lock(&self.inner.strangers);
+        let theirs = strangers.iter().filter(|k| active.contains(*k)).count();
+        let full = convs.full(limit);
+        if full {
+            convs.full_since_ms.get_or_insert_with(|| self.now());
+            convs.refused = convs.refused.saturating_add(1);
+        }
+        if full || theirs >= limit {
+            return Err(RpcError::new(code::BACKPRESSURE, "all turns busy"));
+        }
+        Ok(strangers.insert(key.clone()).then_some(key))
     }
 
     /// Journals an inbound item and, the first time, admits it to its conversation. Returns its
@@ -2357,7 +2395,7 @@ impl Host {
         p: InboundParams,
         bound_approval: Option<InboundApprovalBinding>,
     ) -> Result<Option<u64>, String> {
-        let key = format!("{sense_id}:{}:{}", p.transport, p.idempotency_key);
+        let key = inbound_key(sense_id, &p);
         let payload = json!({
             "sense_id": sense_id,
             "key": key,
@@ -2453,16 +2491,44 @@ impl Host {
         let Some(job) = start else {
             // It joins once its files are read; if the turn ends first, its own turn uses them.
             if let Some(job) = unread.filter(|_| follow_up) {
-                std::thread::spawn(move || {
-                    host.read_files(&job);
-                    let joined =
-                        (lock(&host.inner.convs).running.get_mut(&ck)).map_or(0, |c| c.join(&ck));
-                    host.emit_steered(&transport, joined);
-                });
+                self.read_behind(ck, job);
             }
             return;
         };
         std::thread::spawn(move || host.drain(ck, job));
+    }
+
+    /// Reads the files of a message that came behind a turn, then lets the turn take it in. No
+    /// more threads read at once than turns may run; the rest wait, oldest first.
+    fn read_behind(&self, ck: String, job: Job) {
+        {
+            let mut readers = lock(&self.inner.readers);
+            readers.1.push_back((ck, job));
+            if readers.0 >= self.inner.config.max_queued_turns.max(1) {
+                return;
+            }
+            readers.0 += 1;
+        }
+        let host = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                let (ck, job) = {
+                    let mut readers = lock(&host.inner.readers);
+                    let Some(next) = readers.1.pop_front() else {
+                        readers.0 -= 1;
+                        return;
+                    };
+                    next
+                };
+                if let Err(said) = ouro_core::panics::catch(|| host.read_files(&job)) {
+                    host.alert("file_reader_panicked", &job.key, &said);
+                    continue;
+                }
+                let joined =
+                    (lock(&host.inner.convs).running.get_mut(&ck)).map_or(0, |c| c.join(&ck));
+                host.emit_steered(&job.params.transport, joined);
+            }
+        });
     }
 
     fn drain(&self, ck: String, first: Job) {
@@ -2637,7 +2703,8 @@ impl Host {
                 conv.turn = Turn::new(&first, ck, now);
                 convs.wait(ck.to_string(), conv);
             }
-            (absorbed, convs.next(now), unseen)
+            let next = convs.next(self.inner.config.max_queued_turns, now);
+            (absorbed, next, unseen)
         };
         self.report_unseen(&unseen);
         (absorbed, following)
@@ -2646,6 +2713,7 @@ impl Host {
     /// Lets go of a job the worker held: it no longer counts as queued or running.
     fn release(&self, key: &str) {
         lock(&self.inner.active_keys).remove(key);
+        lock(&self.inner.strangers).remove(key);
         self.inner.queued.fetch_sub(1, Ordering::SeqCst);
         let (m, cv) = &self.inner.idle;
         let _g = lock(m);
