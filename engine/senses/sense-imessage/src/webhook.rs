@@ -244,7 +244,7 @@ impl Webhook {
                                 .join(sanitize_filename(&desc.guid, &name));
                             // Renamed into place: the host may be reading an earlier copy.
                             let part = path.with_extension(format!("{:?}", thread::current().id()));
-                            let written = ouro_core::private_files::write(&part, &bytes)
+                            let written = ouro_sense_sdk::private_files::write(&part, &bytes)
                                 .and_then(|()| std::fs::rename(&part, &path));
                             match written {
                                 Ok(()) => {

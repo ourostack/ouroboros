@@ -1718,7 +1718,6 @@ dependencies = [
  "macos-accessibility-client",
  "miniz_oxide",
  "ouro-chat-sense",
- "ouro-core",
  "ouro-sense-sdk",
  "rusqlite",
  "serde",

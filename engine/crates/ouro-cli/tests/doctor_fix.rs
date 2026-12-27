@@ -271,7 +271,8 @@ fn doctor_reports_what_fix_repairs_and_dry_run_plans_it_without_touching_disk() 
         let state = diagnostics(&report, "state_permissions_loose");
         assert_eq!(state.len(), 1, "{report}");
         assert_eq!(state[0]["severity"], "warning");
-        assert!(mentions(state[0], "state has mode 0755"), "{report}");
+        let message = state[0]["message"].as_str().unwrap();
+        assert!(message.starts_with("state has mode 0755,"), "{report}");
         let loose = diagnostics(&report, "sense_token_permissions_loose");
         assert_eq!(loose.len(), 2, "{report}");
         let token = loose

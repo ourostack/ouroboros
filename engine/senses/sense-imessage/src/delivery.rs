@@ -3,8 +3,7 @@
 
 use crate::api::{BlueBubblesApi, ReplyTarget};
 use crate::format::Bubble;
-use ouro_core::private_files;
-use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms};
+use ouro_sense_sdk::{DeliveryReceipt, OutboundParams, RpcError, code, now_ms, private_files};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

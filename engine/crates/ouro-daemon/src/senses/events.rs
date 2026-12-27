@@ -584,8 +584,8 @@ pub(crate) fn remember(
     seen: &impl serde::Serialize,
 ) -> std::io::Result<()> {
     let path = remembered_path(root, name);
-    std::fs::create_dir_all(path.parent().unwrap_or(root))?;
-    std::fs::write(path, serde_json::to_string(seen)?)
+    private_files::create_dir(path.parent().unwrap_or(root))?;
+    private_files::write(&path, serde_json::to_string(seen)?)
 }
 
 fn remembered_path(root: &Path, name: &str) -> PathBuf {
