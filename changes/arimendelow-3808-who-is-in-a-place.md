@@ -1,0 +1,1 @@
+The engine can now ask iMessage who is in a chat, as Messages on the agent's Mac has it then, and tell from what GitHub says of a repository whether it is public. An answer counts for a minute, and any place that cannot name everybody says that it is unknown. Nothing the agent shows or decides uses it yet.

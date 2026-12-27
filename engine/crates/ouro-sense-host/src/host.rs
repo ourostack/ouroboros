@@ -6559,6 +6559,11 @@ impl Host {
         }
     }
 
+    /// Drops what an action answered; an answer that comes later is ignored.
+    pub(crate) fn forget_action(&self, request_id: &str) {
+        lock(&self.inner.actions).remove(request_id);
+    }
+
     fn on_action_result(&self, sense_id: &str, result: ActionResult) {
         let mut actions = lock(&self.inner.actions);
         // Only the plugin the request went to may complete it.
