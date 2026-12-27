@@ -1795,7 +1795,7 @@ mod first_up {
             write(
                 &root,
                 "state/first-backup.json",
-                &json!({"name":NAME}).to_string(),
+                &json!({"name":NAME,"files":[".gitignore","agent.json","bundle-meta.json","psyche/SOUL.md"]}).to_string(),
             );
             write(&root, "desk/.state/index", "machine only");
             write(&root, ".env", "local only");
@@ -1846,7 +1846,7 @@ mod first_up {
               daemon-reload) echo reload >> "$HOME/changes";;
               is-enabled) test -f "$HOME/$3.enabled";;
               is-active) test -f "$HOME/$3.active";;
-              show) echo "$HOME/.config/systemd/user/ouro-v2-Ada.service";;
+              show) unit="$HOME/.config/systemd/user/ouro-v2-Ada.service"; test -f "$unit"; echo "$unit";;
               enable) name=${4:-$3}; echo "$name" >> "$HOME/changes"; : > "$HOME/$name.enabled"
                 if [ "$3" = --now ]; then : > "$HOME/$name.active"; fi;;
               start) : > "$HOME/$3.active"; echo start >> "$HOME/changes"

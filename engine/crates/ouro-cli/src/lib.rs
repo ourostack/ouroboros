@@ -23,6 +23,7 @@ mod doctor_infra;
 mod doctor_report;
 mod doctor_tell;
 mod doctor_tools;
+mod first_backup;
 mod flight_cli;
 mod launchd_check;
 mod mcp_cli;
@@ -37,6 +38,7 @@ mod restart_cli;
 mod sense_connect;
 mod serve;
 mod serve_v1;
+mod startup;
 mod sync;
 pub mod updater;
 
@@ -269,7 +271,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "up",
         aliases: &[],
-        summary: "Start ouro-daemon on loopback with bearer auth and verify /v1/health. Where a LaunchAgent runs this agent, launchd starts it, unless a flag asks for another setup",
+        summary: "Start the daemon and check its health. Plain up sets up automatic startup on Mac and Linux and backs up a new hatchling's files to a private repository on the signed-in GitHub account",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -307,7 +309,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "down",
         aliases: &[],
-        summary: "Stop a running ouro-daemon, write its continuity snapshots and keep it stopped until `up` or, where a LaunchAgent runs it, the next login. To start it again at once, use restart",
+        summary: "Stop the daemon until `up` or its next automatic start at login or boot. To start it again at once, use restart",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -2415,12 +2417,32 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             Err(silent) => return *silent,
         }
     };
-    if let Some((desc, _)) = running {
+    let custom = UP_SETUP.iter().any(|name| has(p, name));
+    let managed = !custom
+        && !has(p, "foreground")
+        && !uses_synthetic
+        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+            .iter()
+            .any(|folder| root.parent() == Some(folder.as_path()));
+    let (systemd_unit, startup_message) = if managed && startup::valid_name(&agent) {
+        startup::prepare(&agent, &root, running.is_some())
+    } else {
+        (None, String::new())
+    };
+    let finish = || {
         let minder = minded();
+        let backup = managed
+            .then(|| first_backup::for_up(&root, &agent))
+            .flatten();
+        let said = backup.as_ref().map_or("", |b| b.message.as_str());
+        (format!("{startup_message}{minder}{said}"), backup)
+    };
+    if let Some((desc, _)) = running {
+        let (how, backup) = finish();
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
-                "Daemon for `{agent}` is already running at http://{}.{minder}",
+                "Daemon for `{agent}` is already running at http://{}.{how}",
                 desc.addr
             ),
         );
@@ -2441,6 +2463,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             "url": desc.base_url(),
             "sense_socket": desc.sense_socket,
             "already_running": true,
+            "systemd_unit": systemd_unit,
+            "first_backup": backup,
         }));
         out.next = vec![
             next_step(
@@ -2456,7 +2480,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             text: format!(
                 "daemon {agent} already running at http://{}{}",
                 desc.addr,
-                after(minder.trim_end_matches('.'))
+                after(how.trim_end_matches('.'))
             ),
             outcome: Box::new(out),
         };
@@ -2697,7 +2721,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     // A LaunchAgent has its own arguments, so launchd starts only a daemon nothing else is asked of.
-    let by_launchd = if UP_SETUP.iter().any(|name| has(p, name)) {
+    let by_launchd = if custom || systemd_unit.is_some() {
         Ok(None)
     } else {
         launchd::start(
@@ -2718,7 +2742,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     let launch_agent = by_launchd.ok().flatten();
-    let spawned = if launch_agent.is_some() {
+    let spawned = if launch_agent.is_some() || systemd_unit.is_some() {
         Ok(())
     } else {
         let bg_args = build_background_up_args(p, &root, lane, forwarded_stdin.is_some());
@@ -2755,7 +2779,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
-            let how = format!("{how}{}", minded());
+            let (setup, backup) = finish();
+            let how = format!("{how}{setup}");
             let mut out = OutcomeBuilder::done(
                 "up",
                 format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
@@ -2778,6 +2803,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 "sense_socket": desc.sense_socket,
                 "already_running": false,
                 "launch_agent": launch_agent,
+                "systemd_unit": systemd_unit,
+                "first_backup": backup,
             }));
             out.next = vec![
                 next_step(
@@ -3068,6 +3095,15 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
     let agent = &daemon.bundle().agent.name;
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
+    let systemd_unit = match startup::stop(agent, root) {
+        Ok(unit) => unit,
+        Err(problem) => {
+            let fix = format!(
+                "check `systemctl --user status ouro-v2-{agent}.service`, then retry `ouro-v2 down --agent {agent}`"
+            );
+            return refused(Box::new(failure("down", "stop_failed", problem, fix)));
+        }
+    };
     // First, because launchd starts a daemon that only stops again within seconds.
     let unloaded = launchd::stop(
         &launchd::system,
@@ -3087,20 +3123,28 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         }
     };
     // launchd ends the daemon with a signal, which leaves its descriptor in place.
-    let by_launchd = answered && launch_agent.is_some();
-    let stays = launch_agent.as_ref().map_or_else(String::new, |label| {
+    let by_service = answered && (launch_agent.is_some() || systemd_unit.is_some());
+    let stays = if let Some(unit) = &systemd_unit {
+        format!(
+            " systemd ({unit}) won't start it until `{TOOL_NAME} up {}` or its next boot or login.",
+            shortest_name(root)
+        )
+    } else if let Some(label) = &launch_agent {
         format!(
             " launchd ({label}) won't start it until `{TOOL_NAME} up {}` or the next login.",
             shortest_name(root)
         )
-    });
+    } else {
+        String::new()
+    };
     let Some(desc) = read_descriptor(root) else {
         let mut out = OutcomeBuilder::done(
             "down",
             format!("Daemon for `{agent}` is not running.{stays}"),
         );
-        out.data =
-            Some(json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent}));
+        out.data = Some(
+            json!({"agent": agent, "was_running": answered, "launch_agent": launch_agent, "systemd_unit": systemd_unit}),
+        );
         out.next = vec![next_step(
             format!("{TOOL_NAME} up --bundle {} --json", root.display()),
             "start the daemon",
@@ -3113,7 +3157,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     let client = ControlClient::from_descriptor(&desc);
     let shut_ok = client.shutdown().is_ok();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while (shut_ok || !by_launchd) && Instant::now() < deadline && read_descriptor(root).is_some() {
+    while (shut_ok || !by_service) && Instant::now() < deadline && read_descriptor(root).is_some() {
         std::thread::sleep(Duration::from_millis(25));
     }
     // Without its record, nothing could find a daemon that still runs.
@@ -3129,7 +3173,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
         "down",
-        if shut_ok || by_launchd {
+        if shut_ok || by_service {
             format!(
                 "Stopped daemon for `{agent}` (pid {}) and flushed snapshots.{stays}",
                 desc.pid
@@ -3154,8 +3198,9 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     out.data = Some(json!({
         "agent": agent,
         "pid": desc.pid,
-        "was_running": shut_ok || by_launchd,
+        "was_running": shut_ok || by_service,
         "launch_agent": launch_agent,
+        "systemd_unit": systemd_unit,
     }));
     out.next = vec![next_step(
         format!("{TOOL_NAME} up --bundle {} --json", root.display()),
