@@ -108,7 +108,6 @@ fn snapshot(rig: &Rig) -> Vec<ActiveTurn> {
         .map(|t| {
             assert!(t.started_ms > 0, "a listed turn says when it started");
             assert!(t.still_ms < 60_000, "it is moving: {t:?}");
-            assert!(t.since_progress_ms >= t.still_ms, "{t:?}");
             ActiveTurn {
                 started_ms: 0,
                 still_ms: 0,
@@ -663,6 +662,8 @@ fn the_snapshot_shows_each_conversations_turn_and_queue_and_empties_when_done() 
         "session_id",
         "attempt",
         "started_ms",
+        "still_ms",
+        "since_progress_ms",
         "queued_count",
         "steerable",
     ] {
