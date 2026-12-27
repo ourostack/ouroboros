@@ -360,6 +360,8 @@ pub(crate) fn run(host: &dyn Host) -> Done {
             // And a permission or an app these two need.
             before.remove("whereabouts");
             before.remove("read_chat");
+            // This one goes when macOS clears its crash reports away.
+            before.remove(crate::doctor_report::MACOS_KILLS);
             (a, before)
         })
         .collect();
@@ -874,6 +876,9 @@ mod tests {
         by_hand: Cell<Option<&'static str>>,
         /// Whether the new build comes up running and green.
         good: bool,
+        /// What macOS has killed at each look at the new build, until launchd starts it again:
+        /// the "daemon", or the "senses" only.
+        killed: RefCell<Vec<&'static str>>,
         /// When someone runs `ouro-v2 down`: before the restart, or during it; or "by hand", before
         /// it and then `up --foreground`.
         down: Option<&'static str>,
@@ -895,6 +900,7 @@ mod tests {
                 installed: RefCell::new(OLD),
                 by_hand: Cell::new(None),
                 good,
+                killed: RefCell::default(),
                 down: None,
                 stopped: Cell::new(false),
                 state: RefCell::default(),
@@ -986,14 +992,33 @@ mod tests {
             self.stopped.get()
         }
         fn runs(&self, _: &Agent, commit: &str) -> bool {
+            let mut killed = self.killed.borrow_mut();
+            if *self.installed.borrow() != OLD && killed.first() == Some(&"daemon") {
+                killed.remove(0);
+                return false;
+            }
             commit == format!("commit-of-{}", self.installed.borrow())
         }
         fn lines(&self, _: &Agent) -> Option<Vec<(String, bool)>> {
             if let Some(hold) = self.hold_during_checks.take() {
                 *self.hold.borrow_mut() = Some(hold);
             }
-            let bad = *self.installed.borrow() != OLD && !self.good;
-            Some(vec![("lanes".into(), !bad), ("copies".into(), false)])
+            let new = *self.installed.borrow() != OLD;
+            let bad = new && !self.good;
+            let mut killed = self.killed.borrow_mut();
+            let senses_down = new && killed.first() == Some(&"senses");
+            if senses_down {
+                killed.remove(0);
+            }
+            let mut lines = vec![
+                ("lanes".into(), !bad),
+                ("teams".into(), !senses_down),
+                ("copies".into(), false),
+            ];
+            if !new {
+                lines.push((crate::doctor_report::MACOS_KILLS.into(), true));
+            }
+            Some(lines)
         }
         fn state(&self) -> State {
             self.state.borrow().clone()
@@ -1426,6 +1451,24 @@ mod tests {
         world.auto_update.set(false);
         assert_eq!(run(&world), Done::Held("slugger".into()));
         assert!(world.steps.borrow().is_empty());
+    }
+
+    /// macOS has killed the daemon and three senses seconds after their first start, and launchd
+    /// started them again (ourostack/ouroboros#4090).
+    #[test]
+    fn a_new_build_that_macos_kills_once_and_launchd_starts_again_stays() {
+        let mut world = World::new(true);
+        // The daemon is gone, then its senses are, then every line is as it was.
+        *world.killed.borrow_mut() = vec!["daemon", "senses"];
+        assert_eq!(run(&world), Done::Installed(NEW.into()));
+        assert_eq!(*world.installed.borrow(), NEW);
+        assert_eq!(world.steps.borrow().len(), 2, "{:?}", world.steps);
+        assert!(world.killed.borrow().is_empty(), "the job saw both");
+
+        // One that never comes back is still put back.
+        world = World::new(true);
+        *world.killed.borrow_mut() = vec!["daemon"; SETTLE_LOOKS as usize];
+        assert!(matches!(run(&world), Done::RolledBack { .. }));
     }
 
     #[test]
