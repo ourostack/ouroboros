@@ -437,3 +437,4 @@ Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in
 
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
+- `gh workflow run moments.yml --ref <branch> -f feedback=true -f rounds=10` compares three fictional corrections on v2-2.0.12 and the branch. `scoped_feedback.rs` scripts the save where available, checks the saved scope, then asks each configured model for its next action. Read each summary's proposals and replies: only the price line should change, the 4 pm text should ask for a decision by 5, and clarifying the pickup line should leave the mixer's name alone. No proposed edit or send runs. This measures the choice after the save, not whether the model initiates the save.
