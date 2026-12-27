@@ -350,13 +350,47 @@ fn one_answer_settles_nothing_and_a_wrong_verdict_is_corrected() {
     assert_eq!(said, [link(3), dark(8)]);
     assert_eq!(verdicts(&[None, UP, DOWN, UP, DOWN, UP]).0, [dark(5)]);
 
-    // A machine that can say it only now and then leaves nobody waiting.
-    let (said, seen) = verdicts(&[None, UP, None, UP, None, UP, None]);
-    assert_eq!(said, [dark(7)]);
+    // A slow machine that can say it only now and then is believed, and corrects a wrong verdict.
+    assert_eq!(verdicts(&[None, UP, None, UP, None, UP, None]).0, [link(4)]);
+    let slow = [vec![None, DOWN, DOWN], [UP, UP, None].repeat(4)].concat();
+    assert_eq!(verdicts(&slow).0, [dark(3), link(7)]);
+    // One that said its daemon was down, then that it runs, and then nothing, isn't said to be down.
+    let (said, seen) = verdicts(&[None, UP, UP, DOWN, DOWN, UP, UP, None, None, None, None]);
+    assert_eq!(said, [link(3), dark(10)]);
     assert!(!seen.daemon_down);
+
+    // However often the link dropped before, an outage behind it is told within minutes.
+    let drops = [[UP; 20], [None; 20]].concat().repeat(8);
+    for (gone, checks) in [(DOWN, 3), (None, 12)] {
+        let ends = [drops.clone(), vec![UP; 20]].concat();
+        let (said, _) = verdicts(&[ends.clone(), vec![gone; 20]].concat());
+        assert_eq!(said.last(), Some(&dark(ends.len() + checks)));
+    }
     // One that comes and goes for hours wakes the agent less and less.
     let comes_and_goes = [[UP; 3], [None; 3]].concat().repeat(40);
     assert_eq!(verdicts(&comes_and_goes).0.len(), 3);
+}
+
+/// Whatever a machine said before, a steady answer gets the right verdict within minutes.
+#[test]
+fn every_history_settles_on_the_right_verdict() {
+    const ANSWERS: [Option<bool>; 3] = [Some(true), Some(false), None];
+    let mut histories = vec![Vec::new()];
+    for _ in 0..7 {
+        let longer = histories.iter().flat_map(|h: &Vec<Option<bool>>| {
+            ANSWERS.map(|answer| h.iter().copied().chain([answer]).collect())
+        });
+        histories = longer.collect();
+    }
+    for history in histories {
+        for (steady, want) in ANSWERS.into_iter().zip(["link-broken", "dark", "dark"]) {
+            let checks = if steady == Some(false) { 3 } else { 12 };
+            let answers = [history.clone(), vec![steady; checks]].concat();
+            let (said, _) = verdicts(&answers);
+            let last = said.last().map(|(_, what)| what.as_str());
+            assert_eq!(last, Some(want), "{answers:?}: {said:?}");
+        }
+    }
 }
 
 #[test]
@@ -366,6 +400,37 @@ fn a_peer_already_dark_in_an_older_record_still_loads() {
     let mut look = || observe(&mut seen, &mini(), false, &|| Some(true), &idle);
     assert_eq!((look(), look()), (None, None));
     assert_eq!(look().unwrap(), "a2a Ouroboros link-broken aris-mac-mini");
+}
+
+/// Such a record doesn't name the agent, so its machine is asked by the name in the peers file.
+#[test]
+fn an_older_records_wrong_verdict_is_corrected_too() {
+    for (runs, want) in [
+        (true, vec!["a2a Slugger link-broken far-mac"]),
+        (false, vec![]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = json!([{"name": "Slugger", "did": "did:key:a", "url": "http://127.0.0.1:9"}]);
+        let daemon = a2a_daemon(dir.path(), listed);
+        let events = daemon.bundle().root().join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let old = json!({"Slugger": {"misses": 9, "dark": true, "machine": "far-mac"}});
+        std::fs::write(events.join("a2a-peers.json"), old.to_string()).unwrap();
+        let probe = |_: &Peer| Err("connection refused".to_string());
+        let there = |host: &str, agent: &str| {
+            assert_eq!((host, agent), ("far-mac", "Slugger"));
+            Some(runs)
+        };
+        let look = || check(&daemon, &probe, &there, &idle, &no_kvm, &no_doctor).unwrap();
+        let said: Vec<String> = (0..DARK_AFTER).flat_map(|_| look()).collect();
+        assert_eq!(said, want);
+        let kept = std::fs::read_to_string(events.join("a2a-peers.json")).unwrap();
+        let kept: Value = serde_json::from_str(&kept).unwrap();
+        assert_eq!(
+            kept["Slugger"]["daemon_down"], false,
+            "a guessed name proves no outage"
+        );
+    }
 }
 
 #[test]
@@ -382,18 +447,23 @@ fn a_running_peer_whose_sense_lost_its_daemon_is_mended_there() {
         assert!(!text.contains(wrong), "{wrong:?} in {text}");
     }
     // Told when the machine couldn't be asked; that its daemon runs is no second wake.
-    let mut seen = Seen {
-        misses: 5,
-        dark: true,
-        sense_alone: true,
-        ran: DARK_AFTER - 1,
-        ..Seen::default()
-    };
-    assert_eq!(
-        observe(&mut seen, &mini(), false, &|| Some(true), &idle),
-        None
-    );
-    assert!(seen.link_broken && !seen.dark);
+    // One told only that the fault can be on either side does hear it.
+    for (alone_at_first, news) in [(true, None), (false, Some("link-broken"))] {
+        let mut seen = Seen {
+            sense_alone: alone_at_first,
+            ..Seen::default()
+        };
+        for _ in 0..DARK_AFTER {
+            observe(&mut seen, &mini(), false, &|| None, &idle);
+        }
+        assert!(seen.dark);
+        seen.sense_alone = true;
+        let said: Vec<String> = (0..DARK_AFTER)
+            .filter_map(|_| observe(&mut seen, &mini(), false, &|| Some(true), &idle))
+            .collect();
+        assert_eq!(said.first().and_then(|l| l.split(' ').nth(2)), news);
+        assert!(seen.link_broken && !seen.dark);
+    }
 }
 
 #[test]

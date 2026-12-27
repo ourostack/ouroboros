@@ -75,6 +75,10 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Answers in a row that settle whether a peer's daemon runs, so one taken during a restart
 /// doesn't. Chosen with [`STATUS_TIMEOUT`], also a guess.
 const SETTLED: u32 = 2;
+/// How often the wait for silence, and for a dark peer to run again, doubles: up to 12 checks. The
+/// agent fixing ourostack/ouroboros#3824 chose it on 2026-12-27, a guess, so that an outage behind a
+/// link that keeps dropping is still told within minutes.
+const MOST_DOUBLINGS: u32 = 2;
 /// [`probe_card`]'s error for a card whose sense says that it can't reach its daemon.
 const SENSE_ALONE: &str = "its a2a sense answers there, and its daemon does not";
 /// When this machine's `ouro-v2 doctor --all --tell` last told the agent about each peer, by name.
@@ -108,14 +112,16 @@ pub struct Seen {
     /// How many checks it had missed when its machine last said its daemon runs.
     #[serde(default)]
     pub ran_at_miss: u32,
-    /// Checks in a row at which its machine said that its daemon runs.
+    /// Checks at which its machine said that its daemon runs, since it last said that none does or
+    /// the peer went dark. One at which it couldn't say doesn't count either way.
     #[serde(default)]
     pub ran: u32,
     /// Checks at which it said that none runs, since it last ran for [`DARK_AFTER`] in a row.
     #[serde(default)]
     pub down: u32,
     /// Times it went from dark to a broken link since its card last answered. Each doubles how long
-    /// the next change has to hold, so a machine that comes and goes doesn't wake the agent for ever.
+    /// silence, or a daemon that runs again, has to hold, up to [`MOST_DOUBLINGS`], so a machine
+    /// that comes and goes wakes the agent less. One that says its daemon is down isn't doubted.
     #[serde(default)]
     pub flips: u32,
     /// Its a2a sense answered the last check, without its daemon: the link works.
@@ -124,6 +130,9 @@ pub struct Seen {
     /// It is dark, and its machine said that its daemon doesn't run.
     #[serde(default)]
     pub daemon_down: bool,
+    /// It is dark, and the agent was told that its a2a sense lost its daemon.
+    #[serde(default)]
+    pub sense_told: bool,
     /// What was last read of its own doctor.
     #[serde(default)]
     pub doctor: Doctor,
@@ -405,6 +414,7 @@ pub fn observe(
         (seen.misses, seen.ran_at_miss, seen.ran) = (0, 0, 0);
         (seen.down, seen.flips) = (0, 0);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
+        seen.sense_told = false;
         return told.then(|| line("back")).flatten();
     }
     seen.misses = seen.misses.saturating_add(1);
@@ -420,22 +430,23 @@ pub fn observe(
             }
         }
         Some(false) => (seen.ran, seen.down) = (0, seen.down.saturating_add(1)),
-        None => seen.ran = 0,
+        None => {}
     }
     if seen.misses < DARK_AFTER {
         return None;
     }
     let shipping = |misses: u32| CHECK_EVERY * misses < READ_EVERY && upgrading(&peer.host);
-    let hold = DARK_AFTER << seen.flips.min(8);
+    let hold = DARK_AFTER << seen.flips.min(MOST_DOUBLINGS);
     // One that was down comes back daemon first, so its senses get time to follow.
     let up = if seen.dark { hold } else { SETTLED };
-    if seen.ran >= up {
+    if runs == Some(true) && seen.ran >= up {
         if seen.link_broken || shipping(seen.misses) {
             return None;
         }
         // Told already where to look, which the daemon's answer doesn't change.
-        let known = seen.dark && seen.fault() == Fault::Sense;
+        let known = seen.sense_told && seen.fault() == Fault::Sense;
         seen.flips += u32::from(seen.dark);
+        seen.sense_told = false;
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, true, false);
         return if known { None } else { line("link-broken") };
     }
@@ -448,7 +459,7 @@ pub fn observe(
     // A daemon that keeps crashing is caught running now and then, so how often it was down counts
     // too, and a peer nothing was said of yet isn't left in doubt for long.
     let (gone, waited) = if seen.link_broken {
-        (silent >= hold || seen.down >= hold, silent)
+        (silent >= hold || seen.down >= DARK_AFTER, silent)
     } else {
         let unsettled = seen.misses >= 2 * DARK_AFTER;
         (silent >= DARK_AFTER || down || unsettled, seen.misses)
@@ -456,7 +467,14 @@ pub fn observe(
     if runs == Some(true) || !gone || shipping(waited) {
         return None;
     }
+    // Only if that was the last it said: it may have run since, and then gone silent.
+    let down = down && seen.ran == 0;
     (seen.dark, seen.link_broken, seen.daemon_down) = (true, false, down);
+    seen.ran = 0;
+    if !down {
+        seen.down = 0;
+    }
+    seen.sense_told = seen.fault() == Fault::Sense;
     line("dark")
 }
 
@@ -605,6 +623,13 @@ pub fn dark_prompt(peer: &Peer, misses: u32, why: &str, fault: Fault, recovery: 
     )
 }
 
+/// `name` when it can be an agent's name in a command run over ssh.
+fn plain(name: &str) -> Option<String> {
+    let mut chars = name.chars();
+    let ok = !name.is_empty() && chars.all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
+    ok.then(|| name.to_string())
+}
+
 /// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
 /// those that flipped, wakes the agent for each that went dark or whose link broke (`runs` is
 /// [`daemon_there`], `upgrading` as in [`observe`], `kvm` as in [`recovery`]), cancels that wake if
@@ -631,11 +656,7 @@ pub fn check(
         if let Ok(card) = &result {
             let machine = card["metadata"]["ouro"]["machine"].as_str();
             seen.machine = machine.and_then(machine_name);
-            let plain = |n: &&str| {
-                let mut chars = n.chars();
-                !n.is_empty() && chars.all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
-            };
-            let agent = card["name"].as_str().filter(plain);
+            let agent = card["name"].as_str().filter(|n| plain(n).is_some());
             seen.agent = agent.map(str::to_string);
             let due = |at: Option<u64>| {
                 at.is_none_or(|at| now_ms.saturating_sub(at) >= READ_EVERY.as_millis() as u64)
@@ -663,8 +684,16 @@ pub fn check(
         seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
         let on = |host: &str| tailnet.get(host) != Some(&false) && upgrading(host);
         // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
+        // A record from before the agent was kept has only the name in the peers file, a guess, so
+        // only a daemon that runs by that name counts.
         let there = seen.machine.clone().zip(seen.agent.clone());
-        let daemon_runs = || there.as_ref().and_then(|(host, agent)| runs(host, agent));
+        let guess = seen.machine.clone().zip(plain(&peer.name));
+        let daemon_runs = || match &there {
+            Some((host, agent)) => runs(host, agent),
+            None => guess
+                .as_ref()
+                .and_then(|(host, name)| runs(host, name).filter(|up| *up)),
+        };
         let Some(line) = observe(seen, &peer, result.is_ok(), &daemon_runs, &on) else {
             continue;
         };
