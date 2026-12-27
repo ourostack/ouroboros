@@ -533,14 +533,14 @@ const COMMANDS: &[Command] = &[
                 "check",
                 "Check whether a credential is configured without exposing it",
             ),
-            Flag::bool_opt("delete", "Remove the stored credential for this provider"),
+            Flag::bool_opt("delete", "Remove a local credential or a second Copilot sign-in, not a shared vault credential"),
             Flag::bool_opt(
                 "second",
                 "With github-copilot: act on the agent's second sign-in, which it uses while GitHub refuses the first. Use one from another app or account, so that one cancelled approval can't end both",
             ),
             Flag::bool_opt(
                 "from-vault",
-                "Replace this machine's github-copilot credential with the one in the agent's vault",
+                "Use the provider credential now in the agent's vault on this machine",
             ),
             CRED_STDIN,
             CRED_FILE,
@@ -3437,7 +3437,7 @@ fn auth_from_vault(
             named(provider),
             memory_cli::shell_word(&root.display().to_string())
         );
-        return if matches!(provider, "github-copilot" | SECOND_COPILOT) {
+        return if ouro_daemon::credentials::vault_provider(provider).is_some() {
             auth_refused(
                 "this agent has no vault to read: `agent.json` names none, or its folder isn't in `~/AgentBundles`".into(),
                 store,
@@ -3445,9 +3445,7 @@ fn auth_from_vault(
             )
         } else {
             auth_refused(
-                format!(
-                    "`--from-vault` reads only github-copilot's credential, not `{provider}`'s"
-                ),
+                format!("`--from-vault` doesn't support `{provider}`"),
                 store,
                 "agent-runnable",
             )
@@ -3552,6 +3550,30 @@ fn run_auth(
     }
 
     if has(p, "delete") {
+        // Don't remove a local copy only to restore it on the very next lookup. The shared
+        // provider item belongs to `ouro` too; only the second Copilot sign-in is v2's alone.
+        if provider != SECOND_COPILOT
+            && !creds.vault_connected()
+            && creds.vault_reads_provider(provider)
+        {
+            let why = match creds.provider_has_vault_copy(provider) {
+                Ok(false) => None,
+                Ok(true) => Some("the agent's vault would supply it again".to_owned()),
+                Err(error) => Some(format!("couldn't check the agent's vault: {error}")),
+            };
+            if let Some(why) = why {
+                return auth_refused(
+                    format!(
+                        "`{provider}` is unchanged: {why}. `--delete` can't remove a shared vault copy"
+                    ),
+                    format!(
+                        "to replace it, run `{TOOL_NAME} auth --provider {named} --credential-stdin --bundle {}`",
+                        memory_cli::shell_word(&root.display().to_string())
+                    ),
+                    "agent-runnable",
+                );
+            }
+        }
         let deleted = creds.delete(provider);
         // The keychain's own refusal isn't in that answer.
         let kept = || creds.status(provider, false).configured;
@@ -3641,8 +3663,12 @@ fn run_auth(
         }
         return match creds.store(provider, secret) {
             Ok(source) => {
-                let backup = creds.save_to_provider_vault(provider, secret);
+                let backup = match source {
+                    CredentialSource::Keychain => creds.save_to_provider_vault(provider, secret),
+                    _ => None,
+                };
                 let (said, vault) = match &backup {
+                    None if source == CredentialSource::Vault => (String::new(), json!("saved")),
                     None => (String::new(), Value::Null),
                     Some(Ok(())) => (
                         ", and saved a copy in the agent's vault".to_string(),
@@ -3708,6 +3734,13 @@ fn run_auth(
                             CredentialError::Invalid { .. } if provider == SECOND_COPILOT => {
                                 "give it a token from another app or account".into()
                             }
+                            CredentialError::Backend {
+                                backend: "vaultwarden",
+                                ..
+                            } => format!(
+                                "run `{TOOL_NAME} doctor --probe --bundle {}` to check the agent's vault, then retry the save",
+                                memory_cli::shell_word(&root.display().to_string())
+                            ),
                             _ => format!(
                                 "configure an agent vault or unlock the OS keychain, or pass `--credential-stdin` to `{TOOL_NAME} run-turn`"
                             ),
@@ -6842,16 +6875,178 @@ mod tests {
             panic!("{raw:?} parses")
         };
         let mut stdin = Cursor::new(stdin.to_string());
-        let ExecResult::Outcome { outcome, .. } = run_auth(&parsed, creds, root, "ada", &mut stdin)
+        let ExecResult::Outcome { outcome, text } =
+            run_auth(&parsed, creds, root, "ada", &mut stdin)
         else {
             panic!("auth answers with an outcome")
         };
-        json!({"data": outcome.data, "error": outcome.error, "next": outcome.next})
+        let out = render_outcome(&outcome, text, false);
+        let mut answer = outcome.to_json();
+        answer["text"] = json!(format!("{}{}", out.stdout, out.stderr));
+        answer["exit"] = json!(out.exit);
+        answer
     }
 
     fn keychain_only() -> CredentialManager {
         CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
             .with_keychain(Arc::new(ouro_daemon::MemoryKeychain::new()))
+    }
+
+    struct WindowsVaultOnly;
+
+    impl ouro_daemon::KeychainBackend for WindowsVaultOnly {
+        fn stores_providers(&self) -> bool {
+            false
+        }
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            panic!("Windows reads the vault directly")
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            panic!("Windows keeps no local provider copy")
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            panic!("no local provider copy")
+        }
+        fn backend_name(&self) -> &'static str {
+            "none"
+        }
+    }
+
+    #[test]
+    fn windows_auth_saves_once_and_a_fresh_copy_reads_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ouro_vault::stand_in::StandIn::start("fixture@example.invalid", "stand-in");
+        let vault = server.vault(dir.path(), "ada");
+        let windows = || {
+            keychain_only()
+                .with_keychain(Arc::new(WindowsVaultOnly))
+                .with_agent_vault(vault.clone())
+        };
+        for (provider, value) in [
+            ("anthropic", "dummy-key"),
+            ("github-copilot", "dummy-token"),
+        ] {
+            let creds = windows();
+            assert!(!creds.provider_has_vault_copy(provider).unwrap());
+            let before = server.asked("/api/ciphers");
+            let saved = if provider == "anthropic" {
+                let file = dir.path().join("fixture-input");
+                std::fs::write(&file, value).unwrap();
+                auth(
+                    &creds,
+                    dir.path(),
+                    &[provider, "--credential-file", file.to_str().unwrap()],
+                    "",
+                )
+            } else {
+                auth(&creds, dir.path(), &[provider, "--credential-stdin"], value)
+            };
+            assert_eq!(saved["exit"], EXIT_DONE);
+            assert_eq!(saved["data"]["source"], "vault");
+            assert_eq!(saved["data"]["vault"], "saved");
+            assert_eq!(server.asked("/api/ciphers"), before + 1);
+            assert!(creds.provider_has_vault_copy(provider).unwrap());
+            let fresh = windows();
+            let checked = auth(&fresh, dir.path(), &[provider, "--check"], "");
+            assert_eq!(checked["data"]["source"], "vault");
+            assert_eq!(checked["data"]["vault_configured"], true);
+            let found = fresh
+                .resolve(provider, &CredentialLookup::default())
+                .unwrap();
+            assert!(found.secret.contains(value));
+            let taken = auth(&fresh, dir.path(), &[provider, "--from-vault"], "");
+            assert_eq!(taken["data"]["source"], "vault");
+            let refused = auth(&fresh, dir.path(), &[provider, "--delete"], "");
+            assert_eq!(refused["exit"], EXIT_ERROR);
+            assert!(refused["text"].as_str().unwrap().contains("unchanged"));
+            assert_eq!(server.asked("/api/ciphers"), before + 1);
+            for answer in [saved, checked, taken, refused] {
+                assert!(!answer.to_string().contains(value));
+                assert!(!answer["text"].as_str().unwrap().contains("keychain"));
+            }
+        }
+    }
+
+    #[test]
+    fn windows_auth_never_claims_or_caches_an_unconfirmed_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ouro_vault::stand_in::StandIn::start("fixture@example.invalid", "stand-in");
+        let bare = || keychain_only().with_keychain(Arc::new(WindowsVaultOnly));
+        let vault = server.vault(dir.path(), "ada");
+        let failed = |creds: CredentialManager, why: &str| {
+            let args = ["minimax", "--credential-stdin"];
+            let answer = auth(&creds, dir.path(), &args, "dummy-refused");
+            assert_eq!(answer["exit"], EXIT_ERROR);
+            assert_ne!(answer["data"]["stored"], true);
+            assert_eq!(answer["error"]["code"], "credential_error");
+            assert!(answer["text"].as_str().unwrap().contains(why));
+            assert!(!answer.to_string().contains("dummy-refused"));
+            assert!(creds.held_providers().is_empty());
+        };
+        failed(bare(), "no writable agent vault");
+        for (status, why) in [(403, "HTTP 403"), (200, "reading providers/minimax back")] {
+            server.account().instead =
+                vec![("/api/ciphers", status, json!({"message":"dummy-refused"}))];
+            failed(bare().with_agent_vault(vault.clone()), why);
+        }
+        assert!(vault.provider_api_key("minimax").unwrap().is_none());
+    }
+
+    #[test]
+    fn api_key_auth_recovers_each_provider_and_reports_a_local_only_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ouro_vault::stand_in::StandIn::start("fixture@example.invalid", "stand-in");
+        let vault = server.vault(dir.path(), "ada");
+        let local = || keychain_only().with_agent_vault(vault.clone());
+        let creds = local();
+        for provider in [
+            "anthropic",
+            "openai-codex",
+            "minimax",
+            "openai",
+            "openai-compat",
+        ] {
+            let key = format!("dummy-{provider}");
+            let saved = auth(&creds, dir.path(), &[provider, "--credential-stdin"], &key);
+            assert_eq!(saved["data"]["source"], "keychain");
+            assert_eq!(saved["data"]["vault"], "saved");
+            assert!(!saved.to_string().contains(&key));
+            let empty = local();
+            let lookup = || {
+                empty
+                    .resolve(provider, &CredentialLookup::default())
+                    .unwrap()
+            };
+            assert_eq!(lookup().source, CredentialSource::Vault);
+            empty.forget(provider);
+            assert_eq!(lookup().source, CredentialSource::Keychain);
+            assert_eq!(lookup().secret.as_str(), key);
+            vault
+                .save_provider_api_key(provider, "dummy-replacement")
+                .unwrap();
+            let taken = auth(&empty, dir.path(), &[provider, "--from-vault"], "");
+            assert_eq!(taken["data"]["from"], "vault");
+            assert_eq!(lookup().secret.as_str(), "dummy-replacement");
+        }
+        server.account().instead = vec![("/api/ciphers", 403, json!({"message":"dummy-local"}))];
+        let answer = auth(
+            &creds,
+            dir.path(),
+            &["anthropic", "--credential-stdin"],
+            "dummy-local",
+        );
+        assert_eq!(answer["exit"], EXIT_DONE);
+        assert_eq!(answer["data"]["source"], "keychain");
+        assert_eq!(answer["data"]["vault"], "not-saved");
+        assert!(answer["text"].as_str().unwrap().contains("couldn't save"));
+        assert!(!answer.to_string().contains("dummy-local"));
+        server.account().instead = vec![("/api/sync", 403, json!({}))];
+        let failed = auth(&creds, dir.path(), &["anthropic", "--from-vault"], "");
+        assert_eq!(failed["exit"], EXIT_ERROR);
+        let retained = creds
+            .resolve("anthropic", &CredentialLookup::default())
+            .unwrap();
+        assert_eq!(retained.secret.as_str(), "dummy-local");
     }
 
     #[cfg(target_os = "linux")]
@@ -7085,8 +7280,8 @@ mod tests {
         assert!(locked.contains("the vault is locked"), "{locked}");
         let none = refused(&keychain_only(), &take);
         assert!(none.contains("no vault to read"), "{none}");
-        let other = refused(&creds, &["anthropic", "--from-vault"]);
-        assert!(other.contains("only github-copilot"), "{other}");
+        let other = refused(&creds, &["unsupported", "--from-vault"]);
+        assert!(other.contains("doesn't support"), "{other}");
         let both = refused(&creds, &["github-copilot", "--from-vault", "--delete"]);
         assert!(both.contains("--delete"), "{both}");
         assert!(creds.status("github-copilot", false).configured);

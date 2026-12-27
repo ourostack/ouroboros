@@ -348,7 +348,7 @@ fn auth_saves_a_copilot_copy_in_the_vault_and_says_when_it_could_not() {
         [r#"{"token":"gho_synthetic_given"}"#]
     );
     assert_eq!(
-        manager.save_to_provider_vault("anthropic", "sk-synthetic"),
+        manager.save_to_provider_vault("unsupported", "synthetic"),
         None
     );
 
