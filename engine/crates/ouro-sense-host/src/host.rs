@@ -249,6 +249,13 @@ impl Job {
             && self.params.attachments.is_empty()
     }
 
+    /// Whether it answers an approval card, which only the copy that asked can act on.
+    fn answers_card(&self) -> bool {
+        let blocks = &self.params.content_blocks;
+        matches!(self.bound_approval, IngressApprovalContext::Open(_))
+            || (blocks.iter()).any(|b| matches!(b, ContentBlock::ApprovalAnswer { .. }))
+    }
+
     /// Whether the running turn can take it now: it steers, and its files are read.
     fn ready(&self) -> bool {
         self.steer.is_some() && self.files.iter().all(|file| file.get().is_some())
@@ -3059,6 +3066,7 @@ impl Host {
         }
         // Teams can buffer the start of a stream before it shows any words.
         if !stream.shown && self.answered_batch(ctx.job) {
+            self.end_stream(ctx, stream.id.take());
             return;
         }
         let kind = if stream.id.is_none() {
@@ -3085,7 +3093,7 @@ impl Host {
             return;
         }
         if !stream.shown && self.answered_batch(ctx.job) {
-            *stream = StreamState::default();
+            self.end_stream(ctx, std::mem::take(stream).id);
             return;
         }
         let said = std::mem::take(stream);
@@ -3096,6 +3104,14 @@ impl Host {
             let p = &ctx.job.params;
             self.turn_spoke(&conv_key(&p.transport, &p.conversation_id));
             self.typing(ctx.link, p, TypingState::Start);
+        }
+    }
+
+    /// Ends a stream another copy's answer made needless. Its sense may still hold words it
+    /// couldn't show yet, and would show them later.
+    fn end_stream(&self, ctx: &Ctx<'_>, stream_id: Option<String>) {
+        if stream_id.is_some() {
+            let _ = self.send_outbound_unjournaled(ctx, OutboundKind::StreamFinal, stream_id, "");
         }
     }
 
@@ -3239,15 +3255,14 @@ impl Host {
                 self.deliver(ctx, kind, stream_id, &t, None)
             }
             TurnReply::Silent | TurnReply::Sent => {
-                if let (Some(id), Some(started)) = (stream_id, stream)
-                    && (started.shown || !self.answered_batch(ctx.job))
-                {
+                if let (Some(id), Some(started)) = (stream_id, stream) {
+                    let peer_answered = !started.shown && self.answered_batch(ctx.job);
                     // Finish the display only. A failed edit must never resend it as a message.
                     let _ = self.send_outbound_unjournaled(
                         ctx,
                         OutboundKind::StreamFinal,
                         Some(id),
-                        &started.buffer,
+                        if peer_answered { "" } else { &started.buffer },
                     );
                 }
                 if sent {
@@ -3265,6 +3280,7 @@ impl Host {
             }
             TurnReply::NeedsApproval(prompt) => {
                 if ctx.sent == 0 && self.answered_elsewhere(ctx.job) {
+                    self.end_stream(ctx, stream_id);
                     return true;
                 }
                 let ui = approval_card(&prompt, &self.asked_arguments(&prompt));
@@ -4796,6 +4812,7 @@ impl Host {
     ) -> bool {
         ctx.sent += 1;
         if ctx.sent == 1 && self.answered_elsewhere(ctx.job) {
+            self.end_stream(ctx, stream_id);
             return true;
         }
         let key = answer_key(&ctx.job.key, ctx.sent);

@@ -932,6 +932,7 @@ impl Copies {
             call: 0,
             limit_ms: 0,
             went_out: None,
+            arrived: None,
         }));
         let here = (self.here)();
         for turn in turns.iter_mut().filter(|t| t.state == "running") {
@@ -1814,7 +1815,9 @@ impl OtherCopies for Copies {
     }
 
     fn answered(&self, key: &str) -> bool {
-        lock(&self.state).any_says(key, |t| t.state == "done" && t.went_out != Some(false))
+        lock(&self.state).any_says(key, |t| {
+            t.state == "done" && t.arrived.unwrap_or(t.went_out != Some(false))
+        })
     }
 
     fn given(&self, key: &str) -> Say {
