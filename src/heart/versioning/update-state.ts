@@ -156,6 +156,7 @@ export function formatUpdateStatusLine(
       break
     default:
       line = `Updates: needs attention: ${state.outcome} ${age} on ${version}${state.latestVersion ? ` (latest ${state.latestVersion})` : ""}: ${state.detail ?? "no detail"}`
+      if (state.outcome === "check-timed-out") line += `; retry: \`${retryUpdate(state)}\``
   }
   if (state.noticeError) line += state.notifiedAgent
     ? `; note queued for ${state.notifiedAgent}, wake failed: ${state.noticeError}; retrying the wake next pass`
