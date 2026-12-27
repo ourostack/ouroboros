@@ -168,9 +168,9 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
       const key = `self-update:${agent}:${since}:attempt:`
       const ledger = privateTurnLedgerPath(agent, { bundlesRoot })
       const queued = pendingMessageOncePath(pending(agent), notice(since))
-      // Execution is claimed before the session lease. A timed-out turn must also have taken the note.
+      // Execution is claimed before the session lease. The worker may take the note after its dispatch times out.
       const started = () => !fs.existsSync(queued) && readPrivateTurnLedger(ledger).some(row =>
-        row.executable && row.triggerSource === "self-update" && row.idempotencyKey === `${key}${attempt}`
+        row.executable && row.triggerSource === "self-update" && row.idempotencyKey.startsWith(key)
         && fs.existsSync(privateTurnExecutionPath(ledger, row.receiptId)))
       if (started()) return
       try {

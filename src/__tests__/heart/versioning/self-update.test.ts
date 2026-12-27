@@ -212,7 +212,7 @@ describe("runSelfUpdate", () => {
     expect(busy).toBe(false)
   })
 
-  it.each(["lease refused", "turn running"])("checks whether the worker took the note after claiming execution: %s", async phase => {
+  it.each(["lease refused", "turn running", "late claim"])("checks whether the worker took the note after claiming execution: %s", async phase => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-wake-timeout-"))
     const root = path.join(homeDir, "AgentBundles", "caretaker.ouro")
     fs.mkdirSync(root, { recursive: true })
@@ -239,6 +239,7 @@ describe("runSelfUpdate", () => {
       fs.mkdirSync(executions, { recursive: true })
       fs.writeFileSync(path.join(executions, `${decision.receiptId}.json`), JSON.stringify({ receiptId: decision.receiptId, idempotencyKey: decision.idempotencyKey, requestFingerprint: decision.requestFingerprint }))
       if (phase === "lease refused" && now === NOW + 86_400_000) return { ok: false, error: "lease refused" }
+      if (phase === "late claim") throw new Error("dispatch timed out")
       expect(drainPending(getPrivateRuntimePendingDir("caretaker", root))).toHaveLength(1)
       if (phase === "lease refused") return { ok: true, data: { decision } }
       busy = true
@@ -248,7 +249,10 @@ describe("runSelfUpdate", () => {
     now += 86_400_000
     const first = await runSelfUpdate(deps)
     if (phase === "lease refused") expect(first.state?.noticeError).toContain("lease refused")
-    else expect(first.state?.noticeWoken).toBe(true)
+    else if (phase === "late claim") {
+      expect(first.state?.noticeError).toContain("dispatch timed out")
+      expect(drainPending(getPrivateRuntimePendingDir("caretaker", root))).toHaveLength(1)
+    } else expect(first.state?.noticeWoken).toBe(true)
     expect(local.readState()?.noticeWoken).toBeUndefined()
     busy = false
     now += 3_600_000
