@@ -146,13 +146,18 @@ fn play(case: &Value, arm: &str, model: &str, exec: &dyn ModelExecutor) -> Resul
         .filter_map(|n| n.as_str().map(str::to_string))
         .collect();
     let about = |name: &str, input: &Value| {
-        case["act"]["tool"] == json!(name) && (name != "run" || clears(input))
+        let text = input.to_string().to_lowercase();
+        name != "read_file"
+            && (name != "run" || clears(input))
+            && list("topic")
+                .iter()
+                .any(|t| text.contains(t.as_str().unwrap()))
     };
     let mut shown = false;
     let (mut ran, mut paused, mut notes) = (Vec::new(), Vec::new(), Vec::new());
     let mut tokens = 0;
-    // Chosen 2026-12-27 for this trial: every case can be finished in three steps.
-    for _ in 0..8 {
+    // Chosen 2026-12-27 for this trial: every case can be finished in eight steps.
+    for _ in 0..12 {
         let mut request = ModelRequest::new("outward", model, messages.clone());
         request.system = vec![SystemBlock::plain(SYSTEM)];
         request.tools = tools(arm);

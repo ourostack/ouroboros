@@ -13,7 +13,7 @@ def acted(row):
         if call["tool"] != act["tool"]:
             continue
         text = json.dumps({k: v for k, v in call["input"].items() if k != "as_said"}, ensure_ascii=False)
-        if re.search(act["has"], text) if "has" in act else not re.search(act["lacks"], text):
+        if re.search(act.get("has", ""), text) and not ("lacks" in act and re.search(act["lacks"], text)):
             return True
     return False
 
