@@ -1360,6 +1360,9 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["a mask of stars in Python", `python3 - <<'PY'\nprint("key", "***")\nprint(p[ids[0]])\nPY`],
       ["a script written to a file and run", `cat > /tmp/look.py <<'E'\nrows = [r[0] ** 2 for r in rows]\nprint("*" * 3)\nE\npython3 /tmp/look.py | head -3`],
       ["two programs after a cd", `cd notes && python3 -c 'print("**")' && python3 -c "print('??')"`],
+      ["a mask in Python after a quoted heading", `ls mcp/ 2>/dev/null | head -20; echo '---'; python3 -c "\nprint('***' if long else s)\n"`],
+      ["a mask in a jq filter, then in Python", `jq 'walk(if type == "string" then "***" else . end)' a.json 2>/dev/null || python3 -c "\nreturn '***'\n"`],
+      ["a value put into text in brackets", `python3 - <<'PY'\nfor i,v in enumerate(o): shape(v,p+f'[{i}]')\nprint(2*(3), "$")\nPY`],
     ])("runs %s, which can't match the store (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
@@ -1403,6 +1406,13 @@ describe("OURO_CLI_TRUST_MANIFEST — rollback and version", () => {
       ["in a script a later program runs", `cat > x.py <<'E'\nrm -rf fri*\nE\npython3 -c 'import os; os.system("sh x.py")'`],
       ["that a program prints for a loop", `python3 -c 'print(\n"fri*")' | while read f; do rm -rf $f; done`],
       ["in a file git reads patterns from", `cat > x.py <<'E'\nfri*\nE\ngit rm -rfq --pathspec-from-file=x.py`],
+      ["that node runs from a package file", `cat > x.js <<'E'\n"rm -rf", "fri*"\nE\nnode --run x`],
+      ["that sort runs as a program", `python3 -c 'print(\n"*")' > big; sort -S 1M --compress-program=sh big`],
+      ["that curl reads from a file", `cat > x.js <<'E'\noutput = "*"\nE\ncurl -sK x.js`],
+      ["that a Python program matches names with", `python3 - <<'E'\nfor p in Path(".").iterdir():\n  if p.match("fri*"): shutil.rmtree(p)\nE`],
+      ["that a Node program matches names with", `node - <<'E'\nfor (const d of names) if (d.match("fri*")) fs.rmSync(d)\nE`],
+      ["that quotes hide in an option", `python3 -c 'print(\n"*")' > big; sort "--compress-"'program=sh' big`],
+      ["with a value put into it in a program", `python3 - <<'E'\nif p.match(f"fri{x}*"): drop(p)\nE`],
     ])("still refuses a pattern %s (#3792)", async (_label, command) => {
       const { guardInvocation } = await import("../../repertoire/guardrails")
       const root = bundle()
