@@ -381,7 +381,10 @@ fn a_line_monitor_that_matched_never_says_nothing_did_until_it_ends_without_anot
     assert!(!matched.contains("No line matched"), "{matched}");
     w.touch("go");
     assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
-    assert_eq!(w.scheduler.tick().monitors_fired, vec![id.clone()]);
+    w.clock.advance(1_000);
+    let second = w.scheduler.tick();
+    assert_eq!(second.monitors_fired, vec![id.clone()]);
+    assert_eq!(second.tasks_ran, vec![id.clone()]);
     let ended = w.model.all().pop().unwrap();
     assert!(
         ended.contains("No line matched `hit` since it last woke you"),
