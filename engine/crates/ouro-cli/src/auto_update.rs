@@ -529,12 +529,56 @@ fn waiting(installed: Option<&str>, state: &State) -> Option<String> {
     ))
 }
 
-/// Doctor's `update` line for an agent whose `autoUpdate` is `on`, on an install whose build is
-/// `installed` (its tag) and is on `hold` when someone went back to it, from what the job kept in
-/// `state`.
+/// With no hourly job, only a fresh release lookup can tell whether this install is current.
+fn manual_line(installed: Option<&str>) -> Line {
+    let off = |what: String| {
+        Line::green(
+            "update",
+            format!("`autoUpdate` is off in agent.json; {what}"),
+        )
+    };
+    let notice = |what| Line {
+        unread: true,
+        ..off(what)
+    };
+    let Some(installed) = installed
+        .filter(|tag| updater::validate_tag(tag).is_ok() && updater::parse_version(tag).is_some())
+    else {
+        return notice("can't compare this install without a verified v2 release tag".into());
+    };
+    let unknown = || {
+        notice(format!(
+            "{installed} is installed; couldn't check GitHub for a newer release with `gh`. Doctor will try again next time"
+        ))
+    };
+    let Some(release) = updater::release_for_doctor() else {
+        return unknown();
+    };
+    let latest = &release.tag_name;
+    if updater::validate_tag(latest).is_err() {
+        return unknown();
+    }
+    match updater::compare_versions(installed, latest) {
+        Some(std::cmp::Ordering::Less) => {
+            let available = match release.published_at {
+                Some(when) => format!("has been available since {when}"),
+                None => "is available (publication date unknown)".into(),
+            };
+            notice(format!("{installed} is behind; {latest} {available}"))
+        }
+        Some(std::cmp::Ordering::Equal) => off(format!("{installed} is current")),
+        Some(std::cmp::Ordering::Greater) => off(format!(
+            "{installed} is newer than the latest published release, {latest}"
+        )),
+        None => unknown(),
+    }
+}
+
+/// Doctor's `update` line. A rollback that still needs attention takes precedence over
+/// checking for newer releases, even when automatic updates have since been turned off.
 pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Option<&Hold>) -> Line {
     let green = |says: &str| Line::green("update", says.to_string());
-    if !cfg!(target_os = "macos") {
+    if on && !cfg!(target_os = "macos") {
         return green(&format!(
             "updates only by hand here, since automatic updates run under macOS launchd: run `{TOOL_NAME} update`"
         ));
@@ -544,7 +588,8 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
     }
     // A rollback is news while its build is installed; one it could not check, until another
     // build is.
-    if let Some(failed) = &state.failed
+    if cfg!(target_os = "macos")
+        && let Some(failed) = &state.failed
         && (installed == Some(failed.from.as_str())
             || (!failed.rolled_back && installed == Some(failed.tag.as_str())))
     {
@@ -555,10 +600,16 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                     "the automatic update to {} failed at {when} ({}), so {} was put back",
                     failed.tag, failed.why, failed.from
                 ),
-                format!(
-                    "a newer release installs at the next lull; `{TOOL_NAME} update --version {}` tries this one again",
-                    failed.tag
-                ),
+                if on {
+                    format!(
+                        "a newer release installs at the next lull; `{TOOL_NAME} update --version {}` tries this one again",
+                        failed.tag
+                    )
+                } else {
+                    format!(
+                        "`autoUpdate` is off; run `{TOOL_NAME} update --check` to check for a newer release"
+                    )
+                },
             )
         } else {
             (
@@ -585,7 +636,7 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
             .map(|says| green(&says))
             .unwrap_or_else(|| green("installs a newer release by itself at a lull"))
     } else {
-        green("`autoUpdate` is off in agent.json, so this install updates only by hand")
+        manual_line(installed)
     }
 }
 
@@ -1677,6 +1728,9 @@ mod tests {
                 "{}",
                 red.says
             );
+            let manual = line(false, Some(OLD), &state, None);
+            assert!(!manual.ok && manual.says == red.says);
+            assert!(manual.fix.unwrap().contains("`autoUpdate` is off"));
             // Once another build is installed, the line is about that one.
             assert!(line(true, Some("v2-alpha.49"), &state, None).ok);
         } else {
@@ -1830,11 +1884,15 @@ mod tests {
     fn the_line_says_what_this_install_does() {
         let state = State::default();
         let on = line(true, Some(OLD), &state, None);
-        let off = line(false, Some(OLD), &state, None);
-        assert!(on.ok && off.ok);
+        let off = line(false, None, &state, None);
+        assert!(on.ok && off.ok && off.unread);
+        assert!(
+            off.says.contains("without a verified v2 release tag"),
+            "{}",
+            off.says
+        );
         if cfg!(target_os = "macos") {
             assert!(on.says.contains("at a lull"), "{}", on.says);
-            assert!(off.says.contains("`autoUpdate` is off"), "{}", off.says);
         } else {
             assert!(on.says.contains("only by hand"), "{}", on.says);
         }
