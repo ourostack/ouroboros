@@ -99,6 +99,26 @@ fn a_lost_keychain_copy_comes_back_from_the_vault_and_is_put_back() {
 }
 
 #[test]
+fn both_copilot_names_share_one_reload() {
+    let held = Arc::new(Mutex::new("gho_synthetic_old"));
+    let read = held.clone();
+    let manager = CredentialManager::new("reloader", Arc::new(SecretRedactor::new()))
+        .with_keychain(Arc::new(MemoryKeychain::new()))
+        .with_provider_vault(Arc::new(move |_: &str| {
+            let token = *read.lock().unwrap();
+            Ok(Some(json!({"token": token}).to_string().into()))
+        }));
+    assert!(manager.provider_has_vault_copy("github-copilot").unwrap());
+    *held.lock().unwrap() = "gho_synthetic_new";
+    // Nothing is kept here yet, so this lookup can only have asked the vault again.
+    manager.forget("copilot");
+    let found = manager
+        .resolve("copilot", &CredentialLookup::default())
+        .unwrap();
+    assert!(found.secret.contains("gho_synthetic_new"));
+}
+
+#[test]
 fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
     let held = Arc::new(Mutex::new(Ok(Some("gho_synthetic_old"))));
     let read = held.clone();
@@ -121,14 +141,20 @@ fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
     // Signed in again elsewhere: the copy here and the vault answer from a moment ago are old.
     *held.lock().unwrap() = Ok(Some("gho_synthetic_new"));
     assert!(kept().contains("gho_synthetic_old"));
-    manager.store_from_provider_vault("github-copilot").unwrap();
+    manager
+        .store_from_provider_vault("github-copilot", false)
+        .unwrap();
     assert!(kept().contains("gho_synthetic_new"));
 
     // Nothing to take leaves this machine's copy as it was. Windows keeps none beside the vault's.
     #[cfg(not(windows))]
     for nothing in [Ok(None), Err("the vault is locked".to_string())] {
         *held.lock().unwrap() = nothing;
-        assert!(manager.store_from_provider_vault("github-copilot").is_err());
+        assert!(
+            manager
+                .store_from_provider_vault("github-copilot", false)
+                .is_err()
+        );
         assert!(kept().contains("gho_synthetic_new"));
     }
 
@@ -142,7 +168,9 @@ fn this_machine_takes_the_vaults_copy_and_leaves_the_vault_alone() {
             )
             .unwrap();
         *held.lock().unwrap() = Ok(Some("gho_synthetic_newest"));
-        manager.store_from_provider_vault("github-copilot").unwrap();
+        manager
+            .store_from_provider_vault("github-copilot", false)
+            .unwrap();
         assert!(kept().contains("gho_synthetic_newest"));
         assert!(kept().contains(r#""integration_id":"mine""#));
     }
@@ -178,7 +206,7 @@ fn the_vaults_copy_is_used_where_the_keychain_cannot_be_written() {
             }))
     };
     assert!(matches!(
-        manager(Ok(None)).store_from_provider_vault("github-copilot"),
+        manager(Ok(None)).store_from_provider_vault("github-copilot", false),
         Ok(CredentialSource::Vault)
     ));
     // The daemon, a process of its own, finds the same one.
@@ -190,7 +218,7 @@ fn the_vaults_copy_is_used_where_the_keychain_cannot_be_written() {
     for older in [Ok(Some("gho_synthetic_old")), Err("the keychain is locked")] {
         assert!(
             manager(older)
-                .store_from_provider_vault("github-copilot")
+                .store_from_provider_vault("github-copilot", false)
                 .is_err()
         );
     }
