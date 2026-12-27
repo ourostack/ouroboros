@@ -69,7 +69,7 @@ network() {
 }
 
 github_repo() {
-  local prefix='^((https|ssh)://([^/@]+@)?(ssh\.)?github\.com(:[0-9]+)?/|git@github\.com:)'
+  local prefix='^((https?|git|ssh|git\+ssh|ssh\+git)://([^/@]+@)?(ssh\.)?github\.com(:[0-9]+)?/|([^/@:]+@)?github\.com:)'
   local path
   shopt -s nocasematch
   [[ "$1" =~ $prefix ]] || return 1
@@ -96,8 +96,10 @@ else
     repo=$(github_repo "$remote") || stop "${remote_only:+--remote-only: }expected a GitHub repository at origin. Nothing dispatched."
   fi
 fi
-run='' ref='' owned='' dispatching='' errors='' sleeper=''
-index=$(mktemp "${TMPDIR:-/tmp}/cargo-run.XXXXXXXXXX") || stop "couldn't create a temporary index."
+run='' ref='' owned='' dispatching='' sleeper=''
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/cargo-run.XXXXXXXXXX") || stop "couldn't create a temporary directory."
+index=$scratch/index
+errors=$scratch/errors
 
 same_target() {
   if [ -n "$private" ]; then
@@ -111,7 +113,7 @@ same_target() {
 # receive-pack, which checks it again under the ref lock. Add to existing
 # hooks for this command only; older Git ignores hook config, so check first.
 push_ref() {
-  local name=${index##*/} check
+  local name=${scratch##*/} check
   local -a config
   # Git appends the remote name and URL as arguments to the trailing colon.
   check="read -r src new dst old &&
@@ -168,14 +170,14 @@ finish() {
     fi
   fi
   if [ -n "$ref" ] && ! retire_ref && [ "$status" = 0 ]; then status=1; fi
-  rm -f "$index"
-  [ -z "$errors" ] || rm -f "$errors"
+  rm -f "$index" "$errors"
+  rmdir "$scratch" || say "couldn't remove $scratch."
   exit "$status"
 }
 trap 'finish "$?"' EXIT
 trap 'exit 130' INT TERM HUP
 if [ -n "$remote_only" ]; then
-  errors=$(mktemp "${TMPDIR:-/tmp}/cargo-errors.XXXXXXXXXX") || stop "couldn't create a file for GitHub errors."
+  : >"$errors" || stop "couldn't create a file for GitHub errors."
 fi
 
 run_commit() {
@@ -186,7 +188,7 @@ run_commit() {
 
 # The worktree as a commit of its own; the branch and the index stay as they are.
 # Git uses the index timestamp to detect same-size edits made in the same tick.
-source_index=$(git rev-parse --git-path index) && cp "$source_index" "$index" && touch -r "$source_index" "$index" ||
+source_index=$(git rev-parse --git-path index) && cp -p "$source_index" "$index" ||
   stop "couldn't copy this worktree's index."
 new=$(git -C "$root" ls-files --others --exclude-standard -- engine)
 tree=$(export GIT_INDEX_FILE=$index; git -C "$root" add -u && git -C "$root" add -A -- engine && git write-tree) ||
@@ -215,7 +217,7 @@ elif [ "$(tr '[:upper:]' '[:lower:]' <<< "$repo")" = ourostack/ouroboros ]; then
 else
   say "Sending your worktree, including uncommitted changes, to $repo. If it's public, anyone can still read the commit after we delete the temporary ref."
 fi
-ref=refs/run/${index##*/}
+ref=refs/run/${scratch##*/}
 # Only a successful new-ref receipt proves ownership, never readback alone.
 push_ref "$zero" "$owner" | awk -F '\t' -v pair="$owner:$ref" '$1 == "*" && $2 == pair {created=1} END {exit !created}' ||
   stop "couldn't confirm creation of $ref on $repo. Nothing dispatched."
