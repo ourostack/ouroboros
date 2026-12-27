@@ -635,6 +635,75 @@ fn stalled_first(wait_for_second: bool) {
 }
 
 #[test]
+fn an_unconfirmed_imessage_tool_send_is_not_echoed_as_final_text() {
+    let active = Arc::new(Mutex::new(None::<ouro_sense_host::host::Host>));
+    let sender = Arc::clone(&active);
+    let runner = FnRunner::new(move |_, _| {
+        let result = sender.lock().unwrap().take().unwrap().send_proactive(
+            "imessage",
+            "room",
+            ANSWER,
+            "tool:send_message:imessage:room:call:digest",
+        );
+        assert!(result.unwrap_err().contains("Do not resend"));
+        TurnReply::Text(ANSWER.into())
+    });
+    let rig = rig_with_friends(
+        runner,
+        |c| {
+            c.senses[0] = ouro_sense_host::config::SenseBinding::new(
+                "imessage",
+                "tok-imessage",
+                vec![ouro_sense_host::config::TransportBinding {
+                    transport: "imessage".into(),
+                    trust_ceiling: ouro_core::exec::Trust::Friend,
+                }],
+                true,
+            );
+        },
+        vec![friend(
+            "sam",
+            ouro_core::exec::Trust::Friend,
+            "imessage",
+            "sam-ext",
+        )],
+    );
+    *active.lock().unwrap() = Some(rig.host.clone());
+    let phone = Scripted::new(|p, _| {
+        let mut error = RpcError::new(code::TERMINAL, "gateway returned 400");
+        if p.text == "refused" {
+            error.data = Some(serde_json::json!({"nothing_sent":true}));
+        }
+        Err(error)
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    client
+        .send_inbound(&inbound("imessage", "room", "sam-ext", "question", "When?"))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(phone.whole(OutboundKind::Message), 1);
+    let uncertain = rig.store.checked_sends("imessage:room").unwrap();
+    assert_eq!(uncertain.len(), 1);
+    assert!(uncertain[0].message_id.is_none());
+    let rejected = rig
+        .host
+        .send_proactive("imessage", "room", "refused", "refusal")
+        .unwrap_err();
+    assert!(rejected.contains("refused") && !rejected.contains("unconfirmed"));
+    assert_eq!(
+        rig.store
+            .get_side_effect("refusal")
+            .unwrap()
+            .unwrap()
+            .status,
+        SideEffectStatus::Cleared
+    );
+    assert_eq!(rig.store.checked_sends("imessage:room").unwrap(), uncertain);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
 fn an_imessage_sender_without_recovery_never_gets_a_normal_replay() {
     for reconnect in [true, false] {
         let rig = rig_with(streaming_runner(Arc::default()), |c| {

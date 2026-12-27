@@ -3018,6 +3018,29 @@ impl Host {
         stream: Option<StreamState>,
     ) -> bool {
         let stream_id = stream.as_ref().and_then(|s| s.id.clone());
+        // A tool error does not count as a successful reply. It must not make
+        // the same turn's final text a second copy of an uncertain caption.
+        let reply = if let TurnReply::Text(text) = &reply
+            && ctx.job.sense_id == "imessage"
+            && let Some(since) = self.on_turn(&ctx.job.key, |turn| turn.started_ms)
+            && self
+                .recent_sends(
+                    &format!(
+                        "j.status = 'unknown' AND instr(j.idempotency_key, {}) = 1",
+                        sql_text(&format!("tool:send_message:{ck}:"))
+                    ),
+                    "imessage",
+                    &ctx.job.params.conversation_id,
+                    since,
+                    DEFAULT_QUERY_MAX_ROWS,
+                )
+                .iter()
+                .any(|(_, attempted)| attempted.trim() == text.trim())
+        {
+            TurnReply::Silent
+        } else {
+            reply
+        };
         let sent = reply == TurnReply::Sent;
         match reply {
             TurnReply::Deferred => {
