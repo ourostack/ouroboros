@@ -1,3 +1,5 @@
 One long conversation no longer shuts out other people. Messages from known senders are saved even when every turn is busy. Follow-ups can join a running turn, and chats waiting for a turn get a turn each in order.
 
 `ouro-v2 doctor` distinguishes a busy daemon from a broken A2A connection, names long-running chats with messages behind them, and clears temporary pressure when room returns without waiting for a new message.
+
+When a peer explicitly refuses a whole direct A2A message as busy, `send_message` and the Control API report that it is queued, not delivered. The daemon retries with the same key across restarts until the deadline, then notifies the agent privately if delivery failed. A timeout does not authorize another send.

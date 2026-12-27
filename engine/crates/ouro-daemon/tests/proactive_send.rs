@@ -1020,6 +1020,121 @@ fn a_delivered_send_message_whose_history_cannot_be_saved_says_so() {
 }
 
 #[test]
+fn busy_peer_send_message_reports_waiting_and_only_records_a_real_receipt() {
+    use ouro_daemon::nerves::sense_checks::check_senses;
+    use ouro_sense_sdk::code;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Default)]
+    struct Peer {
+        ready: AtomicBool,
+        messages: Outbox,
+    }
+    impl SenseHandler for Peer {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            if !self.ready.load(Ordering::SeqCst) {
+                return Err(RpcError {
+                    code: code::RETRYABLE,
+                    message: "peer is busy".into(),
+                    data: Some(
+                        json!({"verdict":"refused","peer_code":code::BACKPRESSURE,"whole_message":true}),
+                    ),
+                });
+            }
+            self.messages.outbound(p)
+        }
+    }
+
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Peer::default());
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let call = json!({"sense":"a2a", "conversation_id": PEER, "text":"synthetic note"});
+    let mut req = TurnRequest::new("cli:owner", &format!("/tool send_message {call}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("synthetic-turn".into());
+    let report = world
+        .daemon
+        .run_turn_arc(&req, world.model.clone())
+        .unwrap();
+    let text = report
+        .text
+        .strip_prefix("synthetic: tool result: ")
+        .unwrap();
+    let answer: Value = serde_json::from_str(text).unwrap_or_else(|_| panic!("{text}"));
+    assert_eq!(answer["delivered"], false);
+    assert_eq!(answer["queued"], true);
+    assert!(answer["retry_until"].is_string() && answer.get("message_id").is_none());
+    assert!(peer.messages.sent().is_empty());
+    let doctor = || {
+        let live = world.daemon.senses_snapshot(Some(&host));
+        check_senses(&world.daemon, Some(&live))
+            .into_iter()
+            .find(|v| v.sense == "a2a")
+            .unwrap()
+    };
+    let v = doctor();
+    assert!(
+        v.ok() && v.says.contains("busy") && v.says.contains("Biscuit"),
+        "{v:?}"
+    );
+    assert!(!v.says.contains("synthetic note"));
+    peer.ready.store(true, Ordering::SeqCst);
+    assert_eq!(peer.messages.wait_for(1).len(), 1);
+    host.shutdown();
+    assert_eq!(
+        world.records(&format!("a2a:{PEER}")),
+        ["[you sent this via send_message] synthetic note"]
+    );
+    assert!(host.busy_peers().unwrap().is_empty());
+    plugin.shutdown();
+}
+
+#[test]
+fn busy_peer_control_api_returns_the_same_wait_not_a_delivery() {
+    struct Busy(AtomicUsize);
+    impl SenseHandler for Busy {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(RpcError {
+                code: ouro_sense_sdk::code::RETRYABLE,
+                message: "busy".into(),
+                data: Some(json!({"verdict":"refused","peer_code":-32012,"whole_message":true})),
+            })
+        }
+    }
+    let world = World::new();
+    let host = world.daemon.sense_host().unwrap();
+    let (_, token) = ensure_sense_token(&world.root, "a2a").unwrap();
+    let peer = Arc::new(Busy(AtomicUsize::new(0)));
+    let plugin = connect(&host, "a2a", &token, peer.clone());
+    let server = ControlServer::start(
+        world.daemon.clone(),
+        world.model.clone(),
+        Some(host.clone()),
+        ControlConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            write_descriptor: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = server.client();
+    let body =
+        json!({"conversation_id":PEER, "text":"synthetic", "idempotency_key":"same-api-key"});
+    let (status, pending) = client.post("/v1/senses/a2a/send", &body).unwrap();
+    assert_eq!(status, 202);
+    assert_eq!(pending["delivered"], false);
+    assert_eq!(pending["queued"], true);
+    assert_eq!(pending["idempotency_key"], "same-api-key");
+    assert_eq!(client.send_sense_message("a2a", &body).unwrap(), pending);
+    assert_eq!(peer.0.load(Ordering::SeqCst), 1);
+    plugin.shutdown();
+    host.shutdown();
+}
+
+#[test]
 fn a_control_api_send_is_recorded_once_even_when_the_request_is_retried() {
     let (world, _) = World::at_send_time();
     let server = ControlServer::start(

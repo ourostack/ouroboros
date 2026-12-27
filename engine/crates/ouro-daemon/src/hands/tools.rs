@@ -21,7 +21,9 @@ use crate::credentials::{CredentialLookup, CredentialManager, SECOND_COPILOT};
 use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
-use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
+use crate::hands::outbound_record::{
+    Delivery, OutboundRecorder, Sent, SessionRecord, note_read, sent_text,
+};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools};
@@ -1297,34 +1299,49 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
-        let sent = self
-            .recorder()
-            .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    sense,
-                    conversation_id,
-                    to.in_reply_to,
-                    goes,
-                    &attachments,
-                    &idempotency_key,
-                )?;
-                Ok(Sent {
-                    message_id,
-                    replayed,
-                    said: sent_text(text, &attachments),
+        let recorder = self.recorder();
+        let result = if made_here && sense == receipts::PEERS && attachments.is_empty() {
+            recorder.send_peer(
+                &host,
+                conversation_id,
+                to.in_reply_to,
+                goes,
+                &idempotency_key,
+                Some(&ctx.session_id),
+            )
+        } else {
+            recorder
+                .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                    let (message_id, replayed) = host.send_proactive_with_receipt(
+                        sense,
+                        conversation_id,
+                        to.in_reply_to,
+                        goes,
+                        &attachments,
+                        &idempotency_key,
+                    )?;
+                    Ok(Sent {
+                        message_id,
+                        replayed,
+                        said: sent_text(text, &attachments),
+                    })
                 })
-            })
-            .map_err(|error| {
-                // Only when it certainly didn't go out: "carry on another way" after a send that
-                // may have would send it twice.
-                let never_tried = !host.is_connected(sense)
-                    && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
-                if never_tried {
-                    harness_gap(error)
-                } else {
-                    error
-                }
-            })?;
+                .map(Delivery::Sent)
+        };
+        let sent = match result.map_err(|error| {
+            // Only when it certainly didn't go out: "carry on another way" after a send that
+            // may have would send it twice.
+            let never_tried = !host.is_connected(sense)
+                && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
+            if never_tried {
+                harness_gap(error)
+            } else {
+                error
+            }
+        })? {
+            Delivery::Retrying(wait) => return Ok(wait.to_string()),
+            Delivery::Sent(sent) => sent,
+        };
         if !sent.replayed
             && sent.record == SessionRecord::SkippedCurrentSession
             && !text.trim().is_empty()
