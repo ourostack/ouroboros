@@ -141,7 +141,7 @@ Ouroboros v2 must boot any existing v1 `~/AgentBundles/<agent>.ouro/` directory 
 ### Credential contract (unchanged from v1)
 
 - One Bitwarden/Vaultwarden vault per agent holds all raw secrets (`providers/<provider>`, `runtime/config`, `runtime/machines/<machine-id>/config`, and freeform credential items). There is no machine-wide secret pool.
-- Unlock material is machine-local cache only, stored in macOS Keychain, Windows DPAPI, or Linux Secret Service (plaintext fallback only by explicit human choice with non-echoing confirmation and minimum strength rules).
+- Unlock material is machine-local cache only, stored in macOS Keychain, Windows DPAPI, or Linux Secret Service, or in a file sealed to the machine on Linux without one (plaintext fallback only by explicit human choice with non-echoing confirmation and minimum strength rules).
 - `ouro-daemon` loads vault secrets into process memory at startup, auth, unlock, or `ouro provider refresh` and never writes an on-disk credential cache or queries the remote vault per model request.
 - Machine-scoped state (daemon socket, crash tombstones, launcher metadata) lives under `~/.ouro-cli/`.
 

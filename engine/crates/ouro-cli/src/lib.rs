@@ -532,6 +532,10 @@ const COMMANDS: &[Command] = &[
                 "check",
                 "Check whether a credential is configured without exposing it",
             ),
+            Flag::bool_opt(
+                "can-keep",
+                "Check that this machine can keep a credential, by storing and removing a made-up one. Needs no agent",
+            ),
             Flag::bool_opt("delete", "Remove the stored credential for this provider"),
             Flag::bool_opt(
                 "second",
@@ -3519,6 +3523,38 @@ fn named(provider: &str) -> &str {
     }
 }
 
+fn auth_can_keep(keychain: &dyn ouro_daemon::KeychainBackend) -> ExecResult {
+    match ouro_daemon::credentials::can_keep(keychain) {
+        Ok(place) => {
+            let said = format!(
+                "This machine can keep a credential ({}).",
+                place_in_words(place)
+            );
+            let mut out = OutcomeBuilder::done("auth", said.clone());
+            out.data = Some(json!({"can_keep": true, "source": place.as_str()}));
+            ExecResult::Outcome {
+                outcome: Box::new(out),
+                text: said,
+            }
+        }
+        Err(why) => auth_refused(
+            format!("this machine can't keep a credential: {why}"),
+            "fix what that says, then run this again".into(),
+            "human-required",
+        ),
+    }
+}
+
+/// A place a credential was stored, as a person reads it.
+fn place_in_words(place: CredentialSource) -> &'static str {
+    match place {
+        CredentialSource::SealedFile => {
+            "a file sealed to this machine and user, because no keyring took it"
+        }
+        place => place.as_str(),
+    }
+}
+
 fn run_auth(
     p: &Parsed,
     creds: &CredentialManager,
@@ -3556,6 +3592,29 @@ fn run_auth(
 
     if has(p, "delete") {
         let deleted = creds.delete(provider);
+        // The second sign-in leaves the vault first, so nothing else was touched when that fails.
+        let in_vault = provider == SECOND_COPILOT
+            && matches!(
+                &deleted,
+                Err(CredentialError::Backend {
+                    backend: "vaultwarden",
+                    ..
+                })
+            );
+        if let Err(e) = &deleted
+            && !in_vault
+        {
+            // Part of it may be gone, so a running daemon looks again.
+            let told = ToldDaemon::tell(root, provider);
+            return auth_refused(
+                format!(
+                    "the credential for `{named}` may still be on this machine: {e}.{}",
+                    told.said
+                ),
+                "fix what that says and run this again, unless it says nothing is left".into(),
+                "agent-runnable",
+            );
+        }
         // The keychain's own refusal isn't in that answer.
         let kept = || creds.status(provider, false).configured;
         let why = deleted.map_or_else(
@@ -3661,7 +3720,7 @@ fn run_auth(
                     "auth",
                     format!(
                         "Stored credential for `{provider}` in {}{said}.{}",
-                        source.as_str(),
+                        place_in_words(source),
                         told.said
                     ),
                 );
@@ -3690,7 +3749,7 @@ fn run_auth(
                 ExecResult::Outcome {
                     text: format!(
                         "auth {provider}: stored in {}{said}{}",
-                        source.as_str(),
+                        place_in_words(source),
                         after(&told.said)
                     ),
                     outcome: Box::new(out),
@@ -3742,6 +3801,8 @@ fn run_auth(
                 "Credential for `{provider}` is configured (source: {}).",
                 status.source.map_or("unknown", CredentialSource::as_str)
             )
+        } else if let Some(why) = &status.problem {
+            format!("The credential for `{provider}` can't be read: {why}")
         } else {
             format!("No credential configured for `{provider}`.")
         },
@@ -3759,10 +3820,10 @@ fn run_auth(
     ExecResult::Outcome {
         text: format!(
             "auth {provider}: {}",
-            if status.configured {
-                "configured"
-            } else {
-                "missing"
+            match &status.problem {
+                Some(why) => format!("can't be read: {why}"),
+                None if status.configured => "configured".into(),
+                None => "missing".into(),
             }
         ),
         outcome: Box::new(out),
@@ -4765,6 +4826,28 @@ fn execute(
     // The agent isn't there yet: the answers say which one to make.
     if p.command == "hatch" {
         return Ok(hatch::run(p));
+    }
+    // Asked before an agent is made, so there is no bundle yet.
+    if p.command == "auth" && has(p, "can-keep") {
+        if let Some(other) = [
+            "check",
+            "delete",
+            "from-vault",
+            "credential-stdin",
+            "credential-file",
+        ]
+        .into_iter()
+        .find(|other| has(p, other) || flag(p, other).is_some())
+        {
+            return Ok(auth_refused(
+                format!(
+                    "`--can-keep` only asks about this machine, and `--{other}` does something with a credential"
+                ),
+                "pass one of them".into(),
+                "agent-runnable",
+            ));
+        }
+        return Ok(auth_can_keep(&ouro_daemon::OsKeychain));
     }
 
     let bundle_dir = match resolve_bundle_dir(p) {
@@ -7116,6 +7199,50 @@ mod tests {
         let refused = auth(&creds, dir.path(), &["anthropic", "--second"], "");
         let problem = refused["error"]["problem"].as_str().unwrap();
         assert!(problem.contains("only github-copilot"), "{problem}");
+    }
+
+    /// Keeps what it is given, and can't be asked to remove it.
+    struct WontDelete(ouro_daemon::MemoryKeychain);
+
+    impl ouro_daemon::KeychainBackend for WontDelete {
+        fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+            self.0.get(service, account)
+        }
+
+        fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), String> {
+            self.0.set(service, account, secret)
+        }
+
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("the keyring didn't answer".into())
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "wont-delete"
+        }
+    }
+
+    #[test]
+    fn a_second_sign_in_gone_from_the_vault_is_not_called_still_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let removed = Arc::clone(&gone);
+        let creds =
+            CredentialManager::new("ada", Arc::new(ouro_core::redact::SecretRedactor::new()))
+                .with_keychain(Arc::new(WontDelete(ouro_daemon::MemoryKeychain::new())))
+                .with_provider_vault_save(Arc::new(move |_: &str, secret: Option<&str>| {
+                    removed.store(secret.is_none(), std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }));
+        let args = ["github-copilot", "--second", "--delete"];
+        let out = auth(&creds, dir.path(), &args, "");
+        let problem = out["error"]["problem"].as_str().unwrap();
+        assert!(gone.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            problem.contains("`github-copilot --second` may still be on this machine")
+                && problem.contains("the keyring didn't answer"),
+            "{problem}"
+        );
     }
 
     #[test]

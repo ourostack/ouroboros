@@ -13,6 +13,9 @@ pub mod friends_living;
 pub mod hands;
 pub mod heart;
 pub mod installation;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod linux_keyring;
 pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;

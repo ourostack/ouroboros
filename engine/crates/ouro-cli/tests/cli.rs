@@ -53,6 +53,52 @@ fn json_of(out: &Output) -> Value {
     serde_json::from_str(text.trim()).unwrap()
 }
 
+/// A home of its own and no `secret-tool`: what a new person's Linux server or WSL has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_machine_with_no_keyring_keeps_a_key_and_a_fresh_process_finds_it() {
+    let home = tempfile::tempdir().unwrap();
+    let root = bundle(home.path(), "anthropic");
+    let b = root.to_str().unwrap();
+    let ouro = |args: &[&str], stdin: &str| {
+        let key = home.path().join("key");
+        std::fs::write(&key, stdin).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+            .args(args)
+            .arg("--json")
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .stdin(std::fs::File::open(key).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains("sk-made-up"), "{text}");
+        text
+    };
+    let auth = ["auth", "--provider", "anthropic"];
+    let sealed = home.path().join(".ouro-cli/vault-unlock-sealed");
+    let files = || std::fs::read_dir(&sealed).unwrap().count();
+
+    let can = ouro(&[&auth[..], &["--can-keep"]].concat(), "");
+    assert!(can.contains("sealed-file"), "{can}");
+    assert_eq!(files(), 0, "the made-up one is gone again");
+
+    let on = [&auth[..], &["--bundle", b]].concat();
+    let stored = ouro(&[&on[..], &["--credential-stdin"]].concat(), "sk-made-up");
+    assert!(stored.contains("sealed to this machine"), "{stored}");
+    let checked = ouro(&[&on[..], &["--check"]].concat(), "");
+    assert!(checked.contains("sealed-file"), "{checked}");
+    ouro(&[&on[..], &["--delete"]].concat(), "");
+    assert_eq!(files(), 0);
+
+    ouro(&[&on[..], &["--credential-stdin"]].concat(), "sk-made-up");
+    let file = std::fs::read_dir(&sealed).unwrap().next().unwrap();
+    std::fs::write(file.unwrap().path(), "{}").unwrap();
+    let checked = ouro(&[&on[..], &["--check"]].concat(), "");
+    assert!(checked.contains("can't be read"), "{checked}");
+}
+
 #[test]
 fn help_json_describes_every_command_with_flags_effects_and_refusals() {
     let out = call(&["help", "--json"]);
