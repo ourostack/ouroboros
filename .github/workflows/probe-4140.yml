@@ -1,0 +1,13 @@
+name: probe-4140
+on: { push: { branches: ['probe/tcc-4140'] } }
+permissions: { contents: read }
+jobs:
+  probe:
+    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-26] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sw_vers; csrutil status; id; launchctl managername
+          for s in ungranted move copy clone link unlink; do echo "=== $s"; bash probe-4140/run.sh $s; done
