@@ -17,6 +17,11 @@ pub enum PeerDelivery {
     Retrying { until_ms: u64 },
 }
 
+pub struct PeerSender<'a> {
+    pub session: &'a str,
+    pub turn: Option<&'a str>,
+}
+
 impl Host {
     /// The remote limit is shared by all messages from this address. Count first sends,
     /// but only delay retries. Keep the rolling window across daemon restarts.
@@ -87,13 +92,13 @@ impl Host {
         in_reply_to: Option<&str>,
         text: &str,
         key: &str,
-        turn: Option<&str>,
+        sender: Option<PeerSender<'_>>,
     ) -> Result<PeerDelivery, String> {
         let (link, params) = self.prepare_proactive("a2a", peer, in_reply_to, text, &[], key)?;
         if params.transport != "a2a" {
             return Err("the A2A sense is not bound to the peer transport".into());
         }
-        self.send_unprompted(&link, &params, true, turn)
+        self.send_unprompted(&link, &params, true, sender)
     }
 
     /// A pending or uncertain tool write owns the reply as well. It is not a receipt,
@@ -208,6 +213,7 @@ impl Host {
         attempt: u32,
         until_ms: u64,
         reply: bool,
+        from_session: Option<String>,
     ) -> Result<PeerDelivery, String> {
         let now = self.now();
         let delays = &self.inner.config.outbound_retry_ms;
@@ -224,6 +230,7 @@ impl Host {
             due_ms: now.saturating_add(delay),
             until_ms,
             reply,
+            from_session,
         };
         let approval = reply && !self.plain_answer(&wait.key);
         let mut check = self.peer_notice(&wait.digest, params, false, approval, until_ms);
@@ -338,7 +345,14 @@ impl Host {
         let attempt = wait.attempt + 1;
         if self.now() >= wait.until_ms || !current() {
             // Commit itself took the remaining time. No bytes went out on this attempt.
-            self.defer_peer(&params, wait.digest, attempt, wait.until_ms, wait.reply)?;
+            self.defer_peer(
+                &params,
+                wait.digest,
+                attempt,
+                wait.until_ms,
+                wait.reply,
+                wait.from_session,
+            )?;
             return Ok(false);
         }
         match self.request_journaled(&link, key, &params, approval.clone(), Some(attempt)) {
@@ -369,12 +383,20 @@ impl Host {
                         key,
                         &receipt_message_id(&receipt, key),
                         &params.text,
+                        wait.from_session.as_deref(),
                     );
                 }
                 Ok(true)
             }
             Err(LinkError::Rejected(e)) if e.is_whole_peer_busy() => {
-                self.defer_peer(&params, wait.digest, attempt, wait.until_ms, wait.reply)?;
+                self.defer_peer(
+                    &params,
+                    wait.digest,
+                    attempt,
+                    wait.until_ms,
+                    wait.reply,
+                    wait.from_session,
+                )?;
                 Ok(false)
             }
             Err(_) => {

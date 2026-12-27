@@ -4,6 +4,7 @@
 
 use crate::common::*;
 use ouro_arc::{SideEffectAttempt, SideEffectStatus, TurnStatus};
+use ouro_sense_host::host::PeerSender;
 use ouro_sense_host::runner::TurnReply;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::*;
@@ -207,7 +208,10 @@ fn boundary_progress_covers_what_was_read_then_not_a_later_saved_question() {
             None,
             "progress",
             "tool:send_message:progress",
-            Some(reader),
+            Some(PeerSender {
+                session: "a2a:did:key:butler",
+                turn: Some(reader),
+            }),
         )
         .unwrap();
     rig.host.turn_wrote("a2a:did:key:butler");
@@ -291,7 +295,10 @@ fn boundary_owed_recovery_tool_owns_its_queued_reply() {
             None,
             "recovery",
             "tool:send_message:owed",
-            Some(&owed),
+            Some(PeerSender {
+                session: "a2a:did:key:butler",
+                turn: Some(&owed),
+            }),
         )
         .unwrap();
     gate.release();

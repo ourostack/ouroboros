@@ -66,7 +66,7 @@ use ouro_providers::{
 };
 use ouro_sandbox::{Sandbox, SandboxSpec};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
-use ouro_sense_host::host::Host;
+use ouro_sense_host::host::{Host, PeerSender};
 use ouro_sense_host::media::{OutboundFile, OutboundMedia};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::steer::ActiveTurn;
@@ -1313,7 +1313,10 @@ impl DaemonTools {
                 to.in_reply_to,
                 goes,
                 &idempotency_key,
-                turn.as_deref(),
+                Some(PeerSender {
+                    session: &ctx.session_id,
+                    turn: turn.as_deref(),
+                }),
             )
             .and_then(|delivery| {
                 recorder.record_peer(
