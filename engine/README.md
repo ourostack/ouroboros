@@ -171,6 +171,7 @@ After `up` reports a sense socket, `status --json` keeps that path in `data.sens
 | `credential_store` | The sign-in can't be read yet, as while the vault is locked after a restart. |
 | `bundle` | The bundle has a mistake that stops every turn. |
 | `not_running` | No daemon runs here. |
+| `test_copy` | It is a test copy, which answers no one. |
 
 The first two also give `provider`, `why`, `for_ms` and `last_ms_ago`. Reading the status asks no model. A pause doesn't change it, since a paused agent still replies.
 
@@ -398,7 +399,17 @@ What a piece of work gets depends on how it reaches the copies:
 
 **What has been checked.** `cargo test -p ouro-daemon --test ouro-daemon copies::` runs synthetic copies on one machine and counts what each receiver gets: Teams through sense-teams' own adapter and a loopback Bot Framework connector, A2A through sense-a2a itself and a loopback peer, and iMessage through a recording sense. The remote-out-of-reach and stopped-before-its-note cases are checked for iMessage. For Teams and A2A they are checked with a message delivered to both copies, which both answered there, as they did with the notes fine. Mail, real machines, a real bot and a real peer are unchecked.
 
-The copies tell each other what they did in small encrypted notes on the bundle's git remote, under `refs/ouro/copies/`. `ouro-v2 doctor` reads them and lists each copy and when it was last seen.
+The copies tell each other what they did in small encrypted notes on the bundle's git remote, under `refs/ouro/copies/`. `ouro-v2 doctor` reads them and lists each copy and when it was last seen. A week of silence takes a copy out of coordination, not out of doctor. A stopped note or removal of its ref ends that warning. Older notes can lack a build.
+
+**A copy that writes no notes is still seen from other machines.** When it starts, before the bundle syncs, a copy leaves a start record on the bundle's git remote, over whatever that remote uses (SSH, HTTPS or a folder), under `refs/ouro/starts/<machine>/<copy>`. It needs no shared key, and a stuck merge can't stop it. The record holds the machine's id and name, the build, when the copy started, when it was last heard from and whether it stopped. It isn't encrypted: whoever can read that remote can already read the whole bundle. A running copy renews it every 15 minutes, and a copy stopped with `down` or by a signal says so in it. After a crash or a kill it goes silent instead. With `sync` off, or for a test copy, nothing is written.
+
+If the remote refuses the record or can't be reached, `up` says so and why (`data.start_warning`), the copy answers all the same, and it tries again every minute. When `down` can't say the stop there it says that too (`data.stop_warning`), and another `down` tries again.
+
+`ouro-v2 doctor` on any machine names each copy with a record that hasn't stopped, unless the copy's notes already show it alive, and how to stop it. After 45 minutes without word it calls the copy silent, and keeps naming it. If that machine is gone for good, run the `ouro-v2 down --confirm-gone <record>` doctor prints. That stops nothing: it leaves a record of its own under `refs/ouro/gone/` saying which machine said so and when, and doctor names the copy again if it is heard from later. A record only informs. No copy waits for one or counts it as cover (`data.copy_starts`).
+
+**To stop a copy**, run `ouro-v2 doctor --agent <agent>` as its user on the machine it runs on. `up` records each bundle folder separately in `~/.ouro-cli/copies/` before taking work, even without sync or a key. It keeps only the latest start per folder: machine, build, last contact and any confirmed stop. `doctor --json` shows `data.local_copies` and `data.silent_copies` separately from the notes used to judge cover. A crash or stale heartbeat is not a stop. Run the exact `ouro-v2 down --bundle <path>` it prints to stop that copy or confirm it is gone. When note exchange or bundle sync fails, doctor says since when. Real copies keep answering; they may miss work or answer twice.
+
+**To try startup and shutdown without reaching anyone**, use `ouro-v2 up --test-copy --bundle <fresh-clone>`. The mark in `state/test-copy` survives a stop. Use `status`, `doctor` and `down` with that bundle, and `--test-copy` again on its next start. The test daemon opens no sense socket, runs no turns or scheduled work, and shares neither files nor notes. `--synthetic` alone just selects a model: it does **not** isolate a copy.
 
 **If a copy's machine goes down** in the middle of a habit or scheduled task, another copy finishes that run within 4 minutes of the lost copy's last note, when the run itself takes moments; a longer run adds its own length. The 4 minutes are 3 without word from the lost copy, up to 30 seconds to read its last note and up to 30 seconds to the next scheduler tick. A copy that has heard the lost one is on the run starts it only after 3 minutes with no word of progress; one that never heard (the lost copy, alone until then, went down before it noticed company) starts it once it has settled. When the lost machine comes back, it doesn't run it again. `cargo test -p ouro-sim host_lost` and the lived-in gate's scenario V check this.
 
