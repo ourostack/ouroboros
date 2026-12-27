@@ -26,7 +26,7 @@ interface ToolLoopRecord {
 
 export interface ToolLoopState {
   history: ToolLoopRecord[]
-  /** Every call made this turn, so one that repeats a call from long ago is still known as a repeat. A message counts by who gets it. */
+  /** Every call that worked this turn, so one that repeats a call from long ago is still known as a repeat. A message counts by who gets it. */
   askedHashes: Set<string>
   /** Every result each tool gave this turn. */
   outcomeHashes: Set<string>
@@ -203,7 +203,7 @@ export function createToolLoopState(): ToolLoopState {
 /** What makes a message a new one: who gets it. Another wording for the same person is not. */
 const ADDRESSED_BY: Record<string, readonly string[]> = {
   send_message: ["friendId", "channel", "key"],
-  surface: ["delegationId", "friendId", "channel"],
+  surface: ["delegationId", "friendId", "channel", "imagePath"],
   teams_send_message: ["user_id", "tenant_id"],
   // Every report goes to the same engineers.
   report_failure: [],
@@ -211,6 +211,8 @@ const ADDRESSED_BY: Record<string, readonly string[]> = {
 
 function askedFor(toolName: string, args: Record<string, string>): Record<string, unknown> {
   const addressed = ADDRESSED_BY[toolName]
+  // How long it waited first doesn't make a shell command another command.
+  if (toolName === "shell") return { toolName, command: String(args.command).replace(/\bsleep\s+[\d.]+[smhd]?\s*(?:;|&&)?\s*/g, "") }
   return addressed ? { toolName, to: addressed.map((name) => args[name] ?? "") } : normalizeArgs(toolName, args)
 }
 
@@ -237,7 +239,8 @@ export function recordToolOutcome(
   const newOutcome = !state.outcomeHashes.has(outcomeKey)
   const somethingNew = newOutcome || (newCall && changesState)
   if (success) state.nothingNew = somethingNew ? 0 : state.nothingNew + 1
-  state.askedHashes.add(askedHash)
+  // A retry after a failed try is still to be done.
+  if (success) state.askedHashes.add(askedHash)
   state.outcomeHashes.add(outcomeKey)
   state.history.push({
     toolName,

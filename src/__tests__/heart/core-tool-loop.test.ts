@@ -2366,6 +2366,17 @@ describe("runAgent tool loop guard", () => {
       expect((mockCreate.mock.calls.at(-1)![0].tools ?? []).map((tool: any) => tool.function?.name ?? tool.name)).toEqual(["settle"])
     })
 
+    it.each([
+      ["came with the settle", () => reportCall("r1", { summary: "stuck" }, [{ index: 1, id: "s1", function: { name: "settle", arguments: JSON.stringify({ answer: "early", intent: "complete" }) } }])],
+      ["was missing a field", () => reportCall("r1", {})],
+      ["threw", () => reportCall("r1", { summary: "offline" })],
+    ])("lets the wrap-up step try its report again when the first %s", async (_name, first) => {
+      const execTool = vi.fn(async (_tool: string, args: any) => { if (args.summary === "offline") throw new Error("offline"); return "filed" })
+      const result = await stuckThen([probeCall("over", "same"), first(), reportCall("r2", { summary: "again" }), settleCall("filed it")], execTool)
+      expect(result.completion?.answer).toBe("filed it")
+      expect(reportsIn(execTool).at(-1)![1]).toEqual({ summary: "again" })
+    })
+
     it("does not take a run of real shell changes that all answer the same for a loop", async () => {
       const { runAgent } = await import("../../heart/core")
       const shell = { type: "function", function: { name: "shell", description: "shell", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } } }

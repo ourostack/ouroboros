@@ -565,6 +565,8 @@ export const STEP_BUDGET_EXTENSION = 4
  * says that a report or a message went when it did not.
  */
 const DELIVERY_TOOLS = new Set(["report_failure", "speak", "surface", "send_message", "send_file", "mail_send", "teams_send_message"])
+/** 3: the butler-sanctuary lane, 2026-12-27, room for a mixed step and a badly filled-in try before the good one; guess, not measured. */
+const WRAP_UP_REPORT_TRIES = 3
 const DELIVERIES_ONLY = "not executed: the step budget for this turn is used up, so only a report or a message still goes through. send that alone, without other calls beside it, or finish the turn."
 
 const STEP_BUDGET_REPORT_INSTRUCTION = "the step budget for this turn is used up: the last few steps brought nothing new. do not call any more work tools; none of the tool calls in your last message were executed. call settle now with a short progress report: what is done (with evidence from tool results above), what is still in flight, and what you will do next. say you can continue where you left off when the conversation resumes."
@@ -2067,8 +2069,9 @@ async function runCountedTurn(
   let deliverySteps = 0;
   // The one tool a turn may call after its step budget is used up: settle for conversations, rest for private turns.
   let stepReportTool: "settle" | "rest" = "settle";
-  // That last call may first file a failure report, once: a turn that got stuck often has one to file.
-  let filedInWrapUp = false;
+  // Before that last call the agent may file a failure report: a turn that got stuck often has one to file.
+  let wrapUpReportTries = 0;
+  const mayReportInWrapUp = () => wrapUpReportTries < WRAP_UP_REPORT_TRIES
   // A pre-dispatch contract check may reject the same call twice in a turn; after that it is advisory, so a check no call can satisfy never traps the turn.
   const requiredDispatchRejectionCounts = new Map<string, number>();
   const budgetExhausted = (): boolean => {
@@ -2374,7 +2377,7 @@ async function runCountedTurn(
     )
     const forcingHistoricalEffect = forcedHistoricalToolNames.size > 0
     const activeTools = stepReportIteration !== null
-      ? candidateActiveTools.filter((tool) => tool.function.name === stepReportTool || (tool.function.name === "report_failure" && !filedInWrapUp))
+      ? candidateActiveTools.filter((tool) => tool.function.name === stepReportTool || (tool.function.name === "report_failure" && mayReportInWrapUp()))
       : forcingHistoricalEffect
       ? candidateActiveTools.filter((tool) => forcedHistoricalToolNames.has(tool.function.name))
       : candidateActiveTools
@@ -2582,18 +2585,20 @@ async function runCountedTurn(
       }
 
       const result = attempt.value;
+      let reportNotAlone = false
       servedByProvider = true;
       nextAttemptControls = [];
       providerIterations += 1
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
       if (stepReportIteration !== null) {
         // The progress-report call is the last one: it must settle (or rest), or the turn errors.
-        const onlyCall = result.toolCalls.length === 1 ? result.toolCalls[0].name : null
-        if (onlyCall === "report_failure" && !filedInWrapUp) {
-          filedInWrapUp = true
+        const reports = mayReportInWrapUp() && result.toolCalls.some((call) => call.name === "report_failure")
+        if (reports) {
+          wrapUpReportTries += 1
           stepReportIteration = providerIterations + 1
+          reportNotAlone = result.toolCalls.length > 1
         }
-        const settledReport = onlyCall === stepReportTool || onlyCall === "report_failure"
+        const settledReport = reports || (result.toolCalls.length === 1 && result.toolCalls[0].name === stepReportTool)
         if (providerIterations > stepReportIteration || (result.toolCalls.length > 0 && !settledReport)) {
           throw new Error(`provider iteration limit exhausted at response ${providerIterations} before the progress report settled`)
         }
@@ -2673,6 +2678,12 @@ async function runCountedTurn(
         streamCallbackBuffer?.discard();
         queueRequiredCorrection(msg, `settle was not delivered: its arguments did not parse (${result.settleFinalization.errorCode}). Call settle again with valid JSON arguments.`, "after an unparseable settle");
         continue;
+      }
+      if (reportNotAlone) {
+        streamCallbackBuffer?.discard()
+        rejectToolBatch(msg, result.toolCalls.map(() => `not executed: call report_failure alone, then ${stepReportTool} in the next step.`))
+        callbacks.onClearText?.()
+        continue
       }
       const settlingNow = result.toolCalls.length === 1 && (result.toolCalls[0].name === "settle" || result.toolCalls[0].name === "rest")
       const usedUp = stepReportIteration === null && result.toolCalls.length > 0 && !settlingNow && budgetExhausted()
@@ -3824,6 +3835,7 @@ async function runCountedTurn(
           // The card calls every shell command a change; one that plainly only reads is a lookup.
           const bringsChange = changesState && !(tc.name === "shell" && shellCommandOnlyReads(String(args.command)))
           if (recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, bringsChange)) lastProgressIteration = providerIterations
+          if (success && stepReportIteration !== null && tc.name === "report_failure") wrapUpReportTries = WRAP_UP_REPORT_TRIES
           const modelResult = withBudgetNote(fittedResult, isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });
           providerRuntime.appendToolOutput(tc.id, modelResult);

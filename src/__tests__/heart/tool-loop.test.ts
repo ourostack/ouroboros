@@ -189,6 +189,25 @@ describe("tool loop guard", () => {
     for (let count = 0; count < 200; count++) expect(recordToolOutcome(state, "mark_done", { item: String(count) }, "ok", true, true)).toBe(true)
   })
 
+  it("counts a retry that works after a failed try as progress", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+
+    const state = createToolLoopState()
+    for (let item = 0; item < 20; item++) {
+      expect(recordToolOutcome(state, "mark_done", { item: String(item) }, "busy", false)).toBe(false)
+      expect(recordToolOutcome(state, "mark_done", { item: String(item) }, "done", true)).toBe(true)
+    }
+  })
+
+  it("sees one shell command behind different waits, and different photos to one friend", async () => {
+    const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
+
+    const state = createToolLoopState()
+    const wait = (command: string) => recordToolOutcome(state, "shell", { command }, "queued", true)
+    expect([wait("sleep 5; gh run view 1"), wait("sleep 10s && gh run view 1"), wait("gh run view 1"), wait("gh run view 2")]).toEqual([true, false, false, true])
+    for (let photo = 0; photo < 20; photo++) expect(recordToolOutcome(state, "surface", { friendId: "sam", imagePath: `/photos/${photo}.jpg` }, "sent", true)).toBe(true)
+  })
+
   it("counts a message as progress once for each person it goes to, whatever it says", async () => {
     const { createToolLoopState, recordToolOutcome } = await import("../../heart/tool-loop")
 
