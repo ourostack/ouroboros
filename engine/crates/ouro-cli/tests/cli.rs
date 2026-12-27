@@ -423,6 +423,70 @@ fn status_counts_jobs_on_v7_without_adding_a_machine_column() {
 }
 
 #[test]
+fn late_pause_cannot_undo_a_resume() {
+    late_sense_action("pause", "resume");
+}
+
+#[test]
+fn late_resume_cannot_undo_a_pause() {
+    late_sense_action("resume", "pause");
+}
+
+fn late_sense_action(first: &str, last: &str) {
+    use ouro_daemon::{Daemon, SyntheticModel};
+    use ouro_mind::LaneName;
+    use std::time::Duration;
+    use tiny_http::{Response, Server};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let daemon = Daemon::open(&root).unwrap();
+    daemon.set_paused(first == "pause").unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let desc = json!({"pid": std::process::id(), "addr": server.server_addr().to_string(),
+        "token": "t", "agent": "synthetic", "started_at_ms": 1});
+    write(&root, "state/daemon.json", &desc.to_string());
+    let ask = |action: &str| {
+        call(&[
+            "senses",
+            "--bundle",
+            root.to_str().unwrap(),
+            &format!("--{action}"),
+            "--json",
+        ])
+    };
+
+    // Answer the health check, take the request, then lose the reply and go silent.
+    let input: Value = std::thread::scope(|scope| {
+        scope.spawn(|| ask(first));
+        let next = || {
+            server
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap()
+        };
+        let health = next();
+        assert_eq!(health.url(), "/v1/health");
+        health
+            .respond(Response::from_string(r#"{"ok":true}"#))
+            .unwrap();
+        let mut request = next();
+        assert_eq!(request.url(), format!("/v1/actions/{first}"));
+        let input = serde_json::from_reader(request.as_reader()).unwrap();
+        request.respond(Response::empty(503)).unwrap();
+        input
+    });
+    let newer = json_of(&ask(last));
+    let paused = last == "pause";
+    assert_eq!(newer["data"]["paused"], paused, "{newer}");
+    assert_eq!(daemon.is_paused(), paused);
+
+    let late = daemon.execute_action(first, &input, None, &SyntheticModel, LaneName::Outward);
+    assert_eq!(daemon.is_paused(), paused, "{late:?}");
+    assert!(late.is_err(), "{late:?}");
+}
+
+#[test]
 fn status_of_live_daemon_does_not_wait_for_another_writer() {
     use ouro_daemon::heart::copies::{Copies, Here, Place};
     use ouro_daemon::{ControlConfig, ControlServer, Daemon, SyntheticModel};

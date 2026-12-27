@@ -2644,6 +2644,18 @@ impl ControlClient {
     }
 
     pub fn action(&self, name: &str, body: &Value) -> std::result::Result<Value, String> {
+        // A frozen daemon may not read this until another command has saved the opposite choice.
+        let mut stamped;
+        let body = if matches!(name, "pause" | "resume")
+            && body.is_object()
+            && body.get("requested_at_ms").is_none()
+        {
+            stamped = body.clone();
+            stamped["requested_at_ms"] = json!(ouro_core::Clock::now_ms(&ouro_core::SystemClock));
+            &stamped
+        } else {
+            body
+        };
         expect_200(self.post_turn(
             &format!("/v1/actions/{}", percent_encode_segment(name)),
             body,

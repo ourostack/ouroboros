@@ -4186,7 +4186,25 @@ impl Daemon {
         match action {
             "pause" | "resume" => {
                 let paused = action == "pause";
-                self.set_paused(paused)?;
+                if let Some(requested) = input.get("requested_at_ms") {
+                    let requested = requested.as_u64().ok_or_else(|| {
+                        DaemonError::InvalidActionInput(
+                            "`requested_at_ms` must be a non-negative integer".into(),
+                        )
+                    })?;
+                    // Never let a client's clock put the flag in the future.
+                    if !self.arc_store()?.set_flag_if_newer(
+                        PAUSE_CONTROL_FLAG,
+                        paused,
+                        requested.min(self.clock.now_ms()),
+                    )? {
+                        return Err(DaemonError::ControlApi(format!(
+                            "a later choice superseded this {action}; check `ouro-v2 senses --json`"
+                        )));
+                    }
+                } else {
+                    self.set_paused(paused)?;
+                }
                 if let Some(h) = sense_host.cloned().or_else(|| self.sense_host()) {
                     h.notify_pause(paused);
                 }
