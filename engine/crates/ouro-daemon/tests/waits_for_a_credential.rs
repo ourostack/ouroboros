@@ -547,6 +547,10 @@ fn message(key: &str) -> Value {
 }
 
 fn repaired_while_waiting(name: &str, missing: Option<&str>) {
+    repaired_beside("revoked-spare", name, missing);
+}
+
+fn repaired_beside(spare: &str, name: &str, missing: Option<&str>) {
     let clock = Arc::new(ManualClock::new(SystemClock.now_ms()));
     let r = Revoked::with_clock(clock.clone());
     if missing == Some("github-copilot") {
@@ -555,7 +559,7 @@ fn repaired_while_waiting(name: &str, missing: Option<&str>) {
             .unwrap();
     }
     if missing != Some(SECOND_COPILOT) {
-        r.store_as(SECOND_COPILOT, "revoked-spare");
+        r.store_as(SECOND_COPILOT, spare);
     }
     let server = serve(&r.w);
     let client = server.client();
@@ -564,13 +568,7 @@ fn repaired_while_waiting(name: &str, missing: Option<&str>) {
         assert_eq!(waiting(&r.w.daemon, 3)["refused"], true);
         assert_eq!(r.turn(MESSAGE), Some((TurnStatus::Running, 1, None)));
         if missing != Some(SECOND_COPILOT) {
-            assert!(
-                r.asked
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|q| q.contains("revoked-spare"))
-            );
+            assert!(r.asked.lock().unwrap().iter().any(|q| q.contains(spare)));
         }
         if missing == Some("github-copilot") {
             let replacement = json!({"token": WORKS, "base_url": r.url}).to_string();
@@ -615,6 +613,11 @@ fn a_waiting_turn_notices_a_replaced_sign_in_without_being_told() {
 #[test]
 fn a_waiting_turn_notices_a_replaced_second_sign_in_without_being_told() {
     repaired_while_waiting(SECOND_COPILOT, None);
+}
+
+#[test]
+fn a_waiting_turn_notices_a_replaced_second_sign_in_that_was_only_out_of_quota() {
+    repaired_beside("out-of-quota-spare", SECOND_COPILOT, None);
 }
 
 #[test]
