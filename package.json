@@ -1,7 +1,7 @@
 {
   "name": "@ouro.bot/cli",
   "version": "0.1.0-alpha.1400",
-  "description": "Ouroboros, the agent harness: agents with durable memory that live where you talk (terminal, Teams, iMessage, mail, voice) and use real tools. Start with npx ouro.bot@latest.",
+  "description": "Ouroboros, the agent harness: agents with durable memory that live where you talk (terminal, Teams, iMessage, mail, voice) and use real tools. New here? Install v2 first: https://github.com/ourostack/ouroboros#install-v2",
   "homepage": "https://ouroboros.bot/",
   "engines": {
     "node": ">=22.12.0"
