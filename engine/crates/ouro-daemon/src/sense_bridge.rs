@@ -325,6 +325,12 @@ impl DaemonTurnRunner {
 }
 
 impl TurnRunner for DaemonTurnRunner {
+    fn recover_silent(&self, host: &Host, sense: &str, cancel: std::sync::mpsc::Receiver<()>) {
+        if cfg!(target_os = "macos") {
+            crate::heart::launchd::recover_silent(&self.daemon, host, sense, cancel);
+        }
+    }
+
     #[cfg(windows)]
     fn wait_for_foreground(&self, session: &str) -> bool {
         if let Err(error) = self

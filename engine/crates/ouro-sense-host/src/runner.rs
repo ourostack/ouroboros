@@ -266,6 +266,10 @@ pub struct Beside {
 /// still queued on the token when the runner returns is the host's to settle; a runner leaves it
 /// there.
 pub trait TurnRunner: Send + Sync {
+    /// Runs on the expired heartbeat watch, never on ordinary disconnect. A successful
+    /// handshake for this sense, or shutdown, disconnects `cancel` even during backoff.
+    fn recover_silent(&self, _host: &Host, _sense: &str, _cancel: std::sync::mpsc::Receiver<()>) {}
+
     /// Waits for the old Windows foreground tree before taking another attempt.
     /// False only when the server is shutting down.
     #[cfg(windows)]
