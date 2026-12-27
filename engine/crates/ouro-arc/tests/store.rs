@@ -507,6 +507,7 @@ fn day_from_ms_is_utc_calendar() {
 #[test]
 fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
     use std::sync::{Arc, Barrier};
+    use std::time::Instant;
 
     const THREADS: usize = 8;
     const ROUNDS: usize = 8;
@@ -535,13 +536,18 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
                     ouro_arc::SCHEMA_VERSION,
                     "round {round} thread {idx} schema version mismatch ({context})"
                 );
-                store
-                    .put_record("cares", &format!("care-{idx}"), &json!({"idx": idx}))
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "round {round} thread {idx} failed to write after open: {e} ({context})"
-                        )
-                    });
+                let id = format!("care-{idx}");
+                let body = json!({"idx": idx});
+                // This call includes SQLite's own busy wait, not just time holding the lock.
+                let started = Instant::now();
+                let write = store.put_record("cares", &id, &body);
+                let context = format!(
+                    "first_write_us={}, {context}",
+                    started.elapsed().as_micros()
+                );
+                write.unwrap_or_else(|e| {
+                    panic!("round {round} thread {idx} failed to write after open: {e} ({context})")
+                });
                 format!("round {round} thread {idx} opened fresh db: {context}")
             }));
         }
