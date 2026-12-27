@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::mem::size_of_val;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -130,7 +130,7 @@ pub(super) struct Bundle {
 
 impl Bundle {
     pub(super) fn open(root: &Path, change: bool) -> io::Result<Self> {
-        let path = crate::paths::still_real(root).map_err(io::Error::other)?;
+        let path = real_directory(root)?;
         if path.extension().is_none_or(|s| s != "ouro") || !path.join("agent.json").is_file() {
             return Err(io::Error::other(
                 "expected a real .ouro bundle with agent.json",
@@ -344,6 +344,35 @@ impl Bundle {
         }
         Ok(())
     }
+}
+
+/// Expand DOS aliases such as RUNNER~1 before comparing with the resolved path. Resolving
+/// the input first would also accept junctions and symlinks.
+pub(super) fn real_directory(root: &Path) -> io::Result<PathBuf> {
+    let mut short: Vec<_> = root.as_os_str().encode_wide().collect();
+    if short.contains(&0) || !root.is_absolute() {
+        return Err(io::Error::other("expected an absolute Windows bundle path"));
+    }
+    short.push(0);
+    // SAFETY: the first call returns the buffer size including the terminator. The
+    // second returns the length without it, or a new required size if the name changed.
+    #[allow(unsafe_code)]
+    let long = unsafe {
+        let size = GetLongPathNameW(short.as_ptr(), null_mut(), 0);
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u16; size as usize];
+        let n = GetLongPathNameW(short.as_ptr(), buf.as_mut_ptr(), size);
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n >= size {
+            return Err(io::Error::other("bundle path changed while opening it"));
+        }
+        PathBuf::from(OsString::from_wide(&buf[..n as usize]))
+    };
+    crate::paths::still_real(&long).map_err(io::Error::other)
 }
 
 pub fn windows_shell_status(root: &Path) -> io::Result<WindowsShellStatus> {

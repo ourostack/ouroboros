@@ -213,12 +213,7 @@ jobs:
 
       - name: Run the default-trust shell in a disposable AppContainer
         if: matrix.os == 'windows-latest' && matrix.part == 'rest'
-        run: |
-          cargo test --locked -p ouro-sandbox --lib windows_shell -- --ignored
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p ouro-hands --test ouro-hands windows_friend_shell -- --ignored
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p ouro-cli --test ouro-cli windows_shell_doctor -- --ignored
+        run: cargo test --locked --no-fail-fast -p ouro-sandbox -p ouro-hands -p ouro-cli windows_shell -- --ignored
 
       - name: Test
         run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}

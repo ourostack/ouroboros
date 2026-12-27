@@ -159,7 +159,7 @@ fn spec() -> SandboxSpec {
 #[cfg(windows)]
 #[test]
 #[ignore = "changes a disposable AppContainer profile on the Windows CI runner"]
-fn windows_friend_shell() {
+fn windows_shell_friend() {
     use ouro_sandbox::{install_windows_shell, uninstall_windows_shell, windows_shell_status};
     use std::net::TcpListener;
 

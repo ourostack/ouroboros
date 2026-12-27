@@ -186,10 +186,12 @@ pub(crate) struct Root {
 #[cfg(windows)]
 impl Root {
     pub fn new(root: &std::path::Path) -> Self {
-        let pinned = crate::paths::still_real(root).and_then(|path| {
-            let id = crate::windows_file(&path).map_err(|e| unavailable(&e.to_string()))?;
-            Ok((path, id))
-        });
+        let pinned = crate::appcontainer::real_directory(root)
+            .map_err(|e| unavailable(&e.to_string()))
+            .and_then(|path| {
+                let id = crate::windows_file(&path).map_err(|e| unavailable(&e.to_string()))?;
+                Ok((path, id))
+            });
         Self {
             pinned,
             checked: std::sync::OnceLock::new(),
@@ -285,7 +287,8 @@ pub(crate) fn prepare(
     spec: &SandboxSpec,
     cmd: &CommandSpec,
 ) -> Result<Launch, SandboxError> {
-    let cwd = crate::paths::still_real(&cmd.cwd)?;
+    let cwd =
+        crate::appcontainer::real_directory(&cmd.cwd).map_err(|e| unavailable(&e.to_string()))?;
     let [flag, text] = cmd.args.as_slice() else {
         return Err(unavailable("expected cmd /C <command>"));
     };
