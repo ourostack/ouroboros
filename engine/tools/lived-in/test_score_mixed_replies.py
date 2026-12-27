@@ -103,3 +103,8 @@ class ComparisonTests(unittest.TestCase):
             invalid = subprocess.run(command, text=True, capture_output=True)
             self.assertEqual(invalid.returncode, 2)
             self.assertIn("keyed by case name", invalid.stderr)
+            main.write_text('{"thread_then_plain": [')
+            truncated = subprocess.run(command, text=True, capture_output=True)
+            self.assertEqual(truncated.returncode, 2)
+            self.assertIn(str(main), truncated.stderr)
+            self.assertIn("line 1", truncated.stderr)
