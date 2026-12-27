@@ -2,6 +2,7 @@ import * as fs from "fs/promises"
 import * as os from "os"
 import * as path from "path"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript } from "../../../senses/voice"
 import * as nerves from "../../../nerves/runtime"
 import { PendingVoiceCalls, mintVoiceCallToken, newVoiceCallNonce } from "../../../senses/voice/call-auth"
@@ -64,10 +65,11 @@ async function fixture(overrides: Partial<TwilioPhoneBridgeOptions> = {}) {
     ...overrides,
   } as unknown as TwilioPhoneBridgeOptions
   const bridge = createTwilioPhoneBridge(options)
+  const actions = () => requests.map(({ url }) => url.split("/").at(-1))
   let hook = 0
   return {
-    options, pending, requests, outputDir, bridge,
-    actions: () => requests.map(({ url }) => url.split("/").at(-1)),
+    options, pending, requests, outputDir, bridge, actions,
+    waitForAccept: () => waitForVoice(() => expect(actions()).toContain("accept")),
     async twilio(route: string, params: Record<string, string>) {
       return bridge.handle({
         method: "POST", path: route, body: new URLSearchParams(params).toString(),
@@ -101,7 +103,7 @@ function refusals(spy: ReturnType<typeof vi.spyOn>): string[] {
     .map((event) => event.meta?.reason ?? "")
 }
 
-describe("authenticated OpenAI SIP calls", () => {
+describe("authenticated OpenAI SIP calls", voiceTestOptions, () => {
   it("dials the SIP URI with the agent, CallSid and token and no identity headers", async () => {
     const f = await fixture()
     const response = await f.twilio("/voice/twilio/incoming", { CallSid: "CAsip", From: CALLER, To: LINE })
@@ -118,7 +120,7 @@ describe("authenticated OpenAI SIP calls", () => {
     const response = await f.webhook("call_ok", [...headers, { name: "X-Ouro-Friend-Id", value: "forged" }, { name: "X-Ouro-From", value: "+15550000000" }])
 
     expect(response.statusCode).toBe(200)
-    await vi.waitFor(() => expect(f.actions()).toContain("accept"))
+    await f.waitForAccept()
     const accept = JSON.parse(f.requests.find(({ url }) => url.endsWith("/accept"))!.body) as { instructions: string }
     expect(accept.instructions).toContain("friendId=ari")
     expect(accept.instructions).not.toContain("forged")
@@ -131,7 +133,7 @@ describe("authenticated OpenAI SIP calls", () => {
     const headers = headersFromDial((await f.twilio("/voice/twilio/incoming", { CallSid: "CAstranger", From: "+15550009999", To: LINE })).body)
     await f.webhook("call_stranger", headers)
 
-    await vi.waitFor(() => expect(f.actions()).toContain("accept"))
+    await f.waitForAccept()
     const accept = JSON.parse(f.requests.find(({ url }) => url.endsWith("/accept"))!.body) as { instructions: string }
     expect(accept.instructions).not.toContain("friendId=ari,")
     await settle()
@@ -146,7 +148,7 @@ describe("authenticated OpenAI SIP calls", () => {
     const headers = headersFromDial((await f.twilio("/voice/twilio/outgoing/out-sip", { CallSid: "CAsipout", To: CALLER, From: LINE })).body)
     await f.webhook("call_out", [...headers, { name: "X-Ouro-Friend-Id", value: "forged" }])
 
-    await vi.waitFor(() => expect(f.actions()).toContain("accept"))
+    await f.waitForAccept()
     const accept = JSON.parse(f.requests.find(({ url }) => url.endsWith("/accept"))!.body) as { instructions: string }
     expect(accept.instructions).toContain("friendId=ari")
     expect(accept.instructions).not.toContain("forged")
@@ -167,7 +169,7 @@ describe("authenticated OpenAI SIP calls", () => {
     const headers = headersFromDial((await f.twilio("/voice/twilio/outgoing/out-legacy", { CallSid: "CAsiplegacy", To: CALLER, From: LINE })).body)
     await f.webhook("call_legacy", headers)
 
-    await vi.waitFor(() => expect(f.actions()).toContain("accept"))
+    await f.waitForAccept()
     const accept = JSON.parse(f.requests.find(({ url }) => url.endsWith("/accept"))!.body) as { instructions: string }
     expect(accept.instructions).not.toContain("friendId=legacy")
     // The dialed number belongs to Ari's record, so whoever answers resolves as Ari.
@@ -185,7 +187,7 @@ describe("authenticated OpenAI SIP calls", () => {
     const headers = headersFromDial((await f.twilio("/voice/twilio/outgoing/out-other", { CallSid: "CAsipother", To: other, From: LINE })).body)
     await f.webhook("call_other", headers)
 
-    await vi.waitFor(() => expect(f.actions()).toContain("accept"))
+    await f.waitForAccept()
     const accept = JSON.parse(f.requests.find(({ url }) => url.endsWith("/accept"))!.body) as { instructions: string }
     expect(accept.instructions).not.toContain("friendId=ari")
     expect(accept.instructions).toContain(other)
@@ -231,7 +233,7 @@ describe("authenticated OpenAI SIP calls", () => {
     const f = await fixture()
     const headers = headersFromDial((await f.twilio("/voice/twilio/incoming", { CallSid: "CAonce", From: CALLER, To: LINE })).body)
     await f.webhook("call_first", headers)
-    await vi.waitFor(() => expect(f.actions()).toContain("accept"))
+    await f.waitForAccept()
     await f.webhook("call_second", headers)
 
     expect(f.actions().filter((action) => action === "reject")).toHaveLength(1)
@@ -254,7 +256,7 @@ describe("authenticated OpenAI SIP calls", () => {
     const events = vi.spyOn(nerves, "emitNervesEvent")
     const headers = headersFromDial((await f.twilio("/voice/twilio/incoming", { CallSid: "CAdupe", From: CALLER, To: LINE })).body)
     await f.webhook("call_dupe", headers, "wh_same")
-    await vi.waitFor(() => expect(f.actions()).toContain("accept"))
+    await f.waitForAccept()
     const before = f.requests.length
 
     expect((await f.webhook("call_dupe", headers, "wh_other")).statusCode).toBe(200)

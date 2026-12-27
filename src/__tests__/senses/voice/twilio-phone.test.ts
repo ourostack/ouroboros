@@ -5,6 +5,7 @@ import * as crypto from "node:crypto"
 import { WebSocket } from "ws"
 import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { describe, expect, it, vi } from "vitest"
+import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript, closeTwilioPhoneBridgeServer } from "../../../senses/voice"
 import { loadSession } from "../../../mind/context"
 import * as mcp from "../../../repertoire/mcp-manager"
@@ -1035,7 +1036,7 @@ describe("turn-owned realtime selection", () => {
   }, 15_000)
 })
 
-describe("Twilio phone voice bridge", () => {
+describe("Twilio phone voice bridge", voiceTestOptions, () => {
   it("normalizes transport webhook paths for single-agent and agent-scoped routes", () => {
     expect(normalizeTwilioPhoneBasePath()).toBe("/voice/twilio")
     expect(normalizeTwilioPhoneBasePath("voice/agents/slugger/twilio/")).toBe("/voice/agents/slugger/twilio")
@@ -1699,7 +1700,7 @@ describe("Twilio phone voice bridge", () => {
         type: "response.output_audio_transcript.done",
         transcript: "Hi, Ari.",
       }))
-      await vi.waitFor(async () => {
+      await waitForVoice(async () => {
         await fs.access(path.join(agentRoot, "state", "sessions", "ari", "voice", "twilio-phone-ari-via-15557654321.json"))
         const saved = loadSession(path.join(agentRoot, "state", "sessions", "ari", "voice", "twilio-phone-ari-via-15557654321.json"))
         expect(saved?.messages.some((message) => message.role === "user" && message.content === "hello there")).toBe(true)
@@ -2013,7 +2014,7 @@ describe("Twilio phone voice bridge", () => {
       openai.openaiSockets[0]!.send(JSON.stringify({
         type: "conversation.item.input_audio_transcription.completed", item_id: "item-menu", transcript: "Please leave a message after the tone.",
       }))
-      await vi.waitFor(() => expect(voiceUtterances(outputDir).get("sip-call_machine-item-menu")).not.toBeNull())
+      await waitForVoice(() => expect(voiceUtterances(outputDir).get("sip-call_machine-item-menu")).not.toBeNull())
 
       const amd = await bridge.handle({
         method: "POST",
@@ -2027,7 +2028,7 @@ describe("Twilio phone voice bridge", () => {
       expect(saved.status).toBe("voicemail")
       expect(saved.answeredBy).toBe("machine_start")
       expect(saved.transportCallSid).toBe("CATWILIOMACHINE")
-      await vi.waitFor(() => expect(voiceUtterances(outputDir).outcome("sip-call_machine-item-menu")).toMatchObject({
+      await waitForVoice(() => expect(voiceUtterances(outputDir).outcome("sip-call_machine-item-menu")).toMatchObject({
         outcome: "silent", detail: "a voicemail or fax machine answered the call, so it was ended",
       }))
     } finally {
@@ -2065,7 +2066,7 @@ describe("Twilio phone voice bridge", () => {
       const messages = collectSocketMessages(socket)
       await waitForSocketOpen(socket)
       sendSocketJson(socket, startFromTwiml(body, { streamSid: "MZ123", callSid: "CA123" }))
-      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2))
+      await waitForVoice(() => expect(messages.length).toBeGreaterThanOrEqual(2))
 
       expect(messages[0]).toEqual({
         event: "media",
@@ -2202,13 +2203,13 @@ describe("Twilio phone voice bridge", () => {
       expect(tools.some((tool) => tool.name === "voice_play_audio")).toBe(true)
       expect(tools.some((tool) => tool.name === "speak")).toBe(false)
 
-      await vi.waitFor(() => expect(twilioMessages.some((event) => event.event === "media")).toBe(true))
+      await waitForVoice(() => expect(twilioMessages.some((event) => event.event === "media")).toBe(true))
       expect(twilioMessages.find((event) => event.event === "media")).toEqual({
         event: "media",
         streamSid: "MZREALTIME",
         media: { payload: realtimeGreetingPayload },
       })
-      await vi.waitFor(() => expect(twilioMessages.some((event) => event.event === "mark")).toBe(true))
+      await waitForVoice(() => expect(twilioMessages.some((event) => event.event === "mark")).toBe(true))
       const playbackMark = twilioMessages.find((event) => event.event === "mark") as { mark?: { name?: string } }
       expect(playbackMark.mark?.name).toMatch(/^rt-/)
       sendSocketJson(socket, {
@@ -2218,9 +2219,9 @@ describe("Twilio phone voice bridge", () => {
       })
 
       for (let index = 0; index < 14; index += 1) sendMediaFrame(socket, 0x00)
-      await vi.waitFor(() => expect(openaiMessages.some((event) => event.type === "input_audio_buffer.append")).toBe(true))
-      await vi.waitFor(() => expect(twilioMessages.some((event) => event.event === "clear")).toBe(true))
-      await vi.waitFor(() => expect(openaiMessages.some((event) => event.type === "conversation.item.truncate")).toBe(true))
+      await waitForVoice(() => expect(openaiMessages.some((event) => event.type === "input_audio_buffer.append")).toBe(true))
+      await waitForVoice(() => expect(twilioMessages.some((event) => event.event === "clear")).toBe(true))
+      await waitForVoice(() => expect(openaiMessages.some((event) => event.type === "conversation.item.truncate")).toBe(true))
       expect(openaiMessages.find((event) => event.type === "conversation.item.truncate")).toMatchObject({
         type: "conversation.item.truncate",
         item_id: "item-greeting",
@@ -2235,10 +2236,10 @@ describe("Twilio phone voice bridge", () => {
         name: "voice_play_audio",
         arguments: JSON.stringify({ source: "tone", label: "test tone", durationMs: 80 }),
       }))
-      await vi.waitFor(() => {
+      await waitForVoice(() => {
         expect(twilioMessages.filter((event) => event.event === "media").length).toBeGreaterThan(mediaCountBeforeToolAudio)
       })
-      await vi.waitFor(() => {
+      await waitForVoice(() => {
         expect(openaiMessages.some((event) => {
           if (event.type !== "conversation.item.create") return false
           const item = event.item as { type?: string; output?: string } | undefined
@@ -2265,7 +2266,7 @@ describe("Twilio phone voice bridge", () => {
         type: "response.done",
         response: { id: "resp-tools" },
       }))
-      await vi.waitFor(() => {
+      await waitForVoice(() => {
         const outputs = openaiMessages.filter((event) => {
           if (event.type !== "conversation.item.create") return false
           const item = event.item as { type?: string; call_id?: string } | undefined
@@ -2273,7 +2274,7 @@ describe("Twilio phone voice bridge", () => {
         })
         expect(outputs).toHaveLength(2)
       })
-      await vi.waitFor(() => {
+      await waitForVoice(() => {
         // With the floor-control runtime gate, any tool follow-ups that were
         // delayed while the caller still owned the floor flush together after
         // the coordinated resp-tools follow-up releases the gate. Assert at
@@ -2481,10 +2482,10 @@ describe("Twilio phone voice bridge", () => {
         }))
 
       await vi.waitFor(() => expect(openaiMessages.some((event) => event.type === "session.update")).toBe(true), { timeout: 10_000 })
-      await vi.waitFor(() => expect(twilioMessages.some((event) =>
+      await waitForVoice(() => expect(twilioMessages.some((event) =>
         event.event === "media" && (event as { media?: { payload?: string } }).media?.payload === realtimeGreetingPayload,
       )).toBe(true))
-      await vi.waitFor(() => expect(twilioMessages.some((event) =>
+      await waitForVoice(() => expect(twilioMessages.some((event) =>
         event.event === "media" && (event as { media?: { payload?: string } }).media?.payload !== realtimeGreetingPayload,
       )).toBe(true))
     } finally {
@@ -2856,7 +2857,7 @@ describe("Twilio phone voice bridge", () => {
             GreetingJobId: "twilio-CAOUT2-outbound-connected",
           },
         }))
-      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2))
+      await waitForVoice(() => expect(messages.length).toBeGreaterThanOrEqual(2))
       expect(messages[0]).toEqual({
         event: "media",
         streamSid: "MZ123",
@@ -2985,7 +2986,7 @@ describe("Twilio phone voice bridge", () => {
           callSid: "CA123",
           customParameters: { From: "+15551234567", To: "+15557654321" },
         }))
-      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2))
+      await waitForVoice(() => expect(messages.length).toBeGreaterThanOrEqual(2))
       const media = messages[0]
       const mark = messages[1]
 
@@ -3146,7 +3147,7 @@ describe("Twilio phone voice bridge", () => {
           callSid: "CAEND",
           customParameters: { From: "+15551234567", To: "+15557654321" },
         }))
-      await vi.waitFor(() => expect(messages.length).toBeGreaterThanOrEqual(2))
+      await waitForVoice(() => expect(messages.length).toBeGreaterThanOrEqual(2))
 
       const media = messages[0]
       expect(media).toEqual({
@@ -3321,7 +3322,7 @@ describe("Twilio phone voice bridge", () => {
             OutboundId: "out-menu",
           },
         }))
-      await vi.waitFor(() => expect(options.runSenseTurn).toHaveBeenCalledTimes(1))
+      await waitForVoice(() => expect(options.runSenseTurn).toHaveBeenCalledTimes(1))
       vi.mocked(options.runSenseTurn).mockClear()
 
       for (let index = 0; index < 8; index += 1) sendMediaFrame(socket, 0x00)
@@ -3381,7 +3382,7 @@ describe("Twilio phone voice bridge", () => {
             OutboundId: "out-async-machine",
           },
         }))
-      await vi.waitFor(() => expect(options.runSenseTurn).toHaveBeenCalledTimes(1))
+      await waitForVoice(() => expect(options.runSenseTurn).toHaveBeenCalledTimes(1))
       vi.mocked(options.runSenseTurn).mockClear()
       const end = vi.spyOn(TwilioMediaStreamSession.prototype, "end")
 
@@ -4018,7 +4019,7 @@ describe("Twilio phone voice bridge", () => {
         return response
       })
 
-      await vi.waitFor(() => expect(emitFirstChunk).toBeDefined())
+      await waitForVoice(() => expect(emitFirstChunk).toBeDefined())
       expect(answered).toBe(false)
       emitFirstChunk?.()
       const response = await responsePromise

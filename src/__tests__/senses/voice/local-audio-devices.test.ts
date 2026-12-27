@@ -5,6 +5,7 @@ import * as path from "path"
 import { EventEmitter } from "events"
 import { PassThrough } from "stream"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import type { VoiceAudioRoutingInspection } from "../../../senses/voice/audio-routing"
 import {
   LocalAudioDevices,
@@ -117,7 +118,7 @@ describe("ffmpeg playback", () => {
   })
 })
 
-describe("LocalAudioDevices", () => {
+describe("LocalAudioDevices", voiceTestOptions, () => {
   function make(extra: { killGroup?: (pid: number, signal: NodeJS.Signals) => boolean; inspectProcess?: (pid: number) => ProcessInfo | null; pids?: Array<number | undefined>; soxPath?: string; playbackCommand?: string } = {}) {
     const { spawner, children, calls } = makeSpawner(extra.pids)
     const killed: Array<{ pid: number; signal: string }> = []
@@ -151,7 +152,7 @@ describe("LocalAudioDevices", () => {
     // The pid file lists the pids at once, without waiting for ps...
     expect(fs.readFileSync(pidFile, "utf8")).toBe("1001\t\n1002\t\n")
     // ...and gains the start times when the non-blocking ps lookups answer.
-    await vi.waitFor(() => expect(fs.readFileSync(pidFile, "utf8").trim().split("\n")).toEqual(["1001\tstart-1001", "1002\tstart-1002"]))
+    await waitForVoice(() => expect(fs.readFileSync(pidFile, "utf8").trim().split("\n")).toEqual(["1001\tstart-1001", "1002\tstart-1002"]))
   })
 
   it("does not recreate the pid file when the devices stopped before ps answered", async () => {
@@ -166,7 +167,7 @@ describe("LocalAudioDevices", () => {
     const { devices, children, pidFile } = make()
     devices.start()
     children[0]!.emit("exit", 0, null)
-    await vi.waitFor(() => expect(fs.readFileSync(pidFile, "utf8")).toBe("1002\tstart-1002\n"))
+    await waitForVoice(() => expect(fs.readFileSync(pidFile, "utf8")).toBe("1002\tstart-1002\n"))
     const gone = make()
     gone.devices.start()
     fs.rmSync(path.dirname(gone.pidFile), { recursive: true, force: true })
@@ -190,7 +191,7 @@ describe("LocalAudioDevices", () => {
   it("uses a custom sox path and tolerates missing pids and stdio", async () => {
     const { devices, children, pidFile } = make({ pids: [undefined, 77], soxPath: "/opt/sox" })
     devices.start()
-    await vi.waitFor(() => expect(fs.readFileSync(pidFile, "utf8").trim()).toBe("77\tstart-77"))
+    await waitForVoice(() => expect(fs.readFileSync(pidFile, "utf8").trim()).toBe("77\tstart-77"))
     expect(children).toHaveLength(2)
   })
 
