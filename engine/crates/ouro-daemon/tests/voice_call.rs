@@ -3,7 +3,10 @@
 //! the tool over a real sense host with a fake voice plugin connected to it.
 
 use ouro_arc::{SideEffectStatus, TurnStatus};
-use ouro_core::{ModelExecutor, Trust};
+use ouro_core::{
+    CancelToken, ContentBlock as ModelBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StopReason, Trust,
+};
 use ouro_daemon::nerves::sense_checks::check_senses;
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest, build_sense_host, ensure_sense_token};
 use ouro_mind::LaneName;
@@ -32,6 +35,8 @@ fn write(root: &Path, rel: &str, text: &str) {
 struct Phone {
     asked: Mutex<Vec<Value>>,
     answer: Mutex<Result<Value, RpcError>>,
+    /// What it answers instead when asked to hang up without a word.
+    wordless: Mutex<Option<Value>>,
     refusal: Mutex<RpcError>,
 }
 
@@ -42,7 +47,9 @@ impl SenseHandler for Phone {
 
     fn execute_action(&self, req: &ActionRequest) -> ActionResult {
         self.asked.lock().unwrap().push(req.args.clone());
-        match self.answer.lock().unwrap().clone() {
+        let wordless =
+            (self.wordless.lock().unwrap().clone()).filter(|_| req.args["last_words"] == "");
+        match wordless.map_or_else(|| self.answer.lock().unwrap().clone(), Ok) {
             Ok(v) => ActionResult::ok(&req.request_id, v),
             Err(e) => ActionResult::error(&req.request_id, e),
         }
@@ -84,6 +91,10 @@ struct World {
 impl World {
     /// A daemon whose voice sense declares `actions`.
     fn new(actions: &[ActionName]) -> World {
+        World::with_model(actions, Arc::new(SyntheticModel))
+    }
+
+    fn with_model(actions: &[ActionName], model: Arc<dyn ModelExecutor>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("companion.ouro");
         write(&root, ".gitignore", "state/\n");
@@ -100,13 +111,13 @@ impl World {
         );
         write(&root, "psyche/SOUL.md", "Helpful, truthful, reversible.");
         let daemon = Arc::new(Daemon::open(&root).unwrap());
-        let model: Arc<dyn ModelExecutor> = Arc::new(SyntheticModel);
         let host = build_sense_host(Arc::clone(&daemon), model, LaneName::Outward, vec![]).unwrap();
         daemon.attach_sense_host(host.clone());
         let (_, token) = ensure_sense_token(&root, "voice").unwrap();
         let phone = Arc::new(Phone {
             asked: Mutex::new(Vec::new()),
             answer: Mutex::new(Ok(json!({}))),
+            wordless: Mutex::new(None),
             refusal: Mutex::new(RpcError::new(code::UNSUPPORTED, "not in this test")),
         });
         let actions = actions.iter().map(|a| a.as_str().to_string()).collect();
@@ -291,8 +302,28 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
     assert_eq!(asked[0]["call_id"], "CA1");
     assert_eq!(asked[0]["last_words"], "Thanks, bye!");
 
-    let quiet = r#"/tool rest {"reason":"said goodbye already.","hang_up":""}"#;
+    let quiet = r#"/tool rest {"reason":"said goodbye already.","hang_up_silently":true}"#;
     assert!(last("CA2", quiet).1.ends_with("already; you hung up"));
+    assert_eq!(w.asked()[1]["last_words"], "");
+    // Last words are heard, whatever else is filled in.
+    let both = r#"/tool rest {"reason":"done","hang_up":"Bye!","hang_up_silently":true}"#;
+    assert!(last("CA2b", both).1.contains("they heard your last words"));
+    assert_eq!(w.asked()[2]["last_words"], "Bye!");
+
+    // Some models fill every field, and a call cut off can't be taken back.
+    for blank in [
+        json!({"hang_up": ""}),
+        json!({"hang_up": "  ", "hang_up_silently": false}),
+        json!({"hang_up": null, "hang_up_silently": null}),
+        json!({"hang_up": "", "hang_up_silently": "", "react": "", "react_to": ""}),
+    ] {
+        let mut input = blank.clone();
+        input["reason"] = json!("listening");
+        let (error, said) = last("CA7", &format!("/tool rest {input}"));
+        assert!(!error, "{said}");
+        assert!(said.ends_with("listening; you didn't hang up"), "{said}");
+        assert_eq!(w.asked().len(), 3, "{blank}");
+    }
 
     // They hung up first: nothing went wrong.
     w.answers(Err(RpcError::call_ended()));
@@ -307,8 +338,14 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
     let (error, said) = last("CA4", bye);
     assert!(error);
     assert!(said.starts_with("Twilio is down. To hear them"), "{said}");
+    assert!(said.contains("hang_up_silently: true"), "{said}");
+    // The next turn starts afresh, so its words are tried.
+    last("CA4", both);
+    assert_eq!(w.asked().last().unwrap()["last_words"], "Bye!");
     let (error, said) = last("CA5", r#"/tool rest {"reason":"bye","hang_up":true}"#);
     assert!(error && said.contains("last words"), "{said}");
+    let (error, said) = last("CA5", r#"/tool rest {"hang_up_silently":"soon"}"#);
+    assert!(error && said.contains("true or false"), "{said}");
 
     // Off a call there is nothing to hang up.
     let w = World::new(&[]);
@@ -392,4 +429,31 @@ fn only_family_may_call_and_only_through_a_sense_that_can() {
     assert!(error);
     assert!(text.contains("can't place calls right now"), "{text}");
     assert!(unconfigured.asked().is_empty());
+}
+
+/// Fills in both fields every time, whatever it is told.
+struct FillsBoth;
+
+impl ModelExecutor for FillsBoth {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let input = json!({"reason": "bye", "hang_up": "Bye!", "hang_up_silently": true});
+        let events = vec![
+            ModelEvent::Block(ModelBlock::tool_use("bye", "rest", input)),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ];
+        Ok(Box::new(events.into_iter().map(Ok)))
+    }
+}
+
+#[test]
+fn an_agent_that_gives_last_words_too_can_still_end_a_call_they_cannot_be_spoken_on() {
+    let w = World::with_model(&[ActionName::VoiceEndCall], Arc::new(FillsBoth));
+    w.answers(Err(RpcError::new(code::RETRYABLE, "The voice broke off")));
+    *w.phone.wordless.lock().unwrap() = Some(json!({"ended": true}));
+    let results = w.on_call("CA1", "Bye!");
+    assert!(results[0].0, "{results:?}");
+    assert!(results[1].1.ends_with("bye; you hung up"), "{results:?}");
+    let asked = w.asked();
+    let words: Vec<_> = asked.iter().map(|a| &a["last_words"]).collect();
+    assert_eq!(words, ["Bye!", ""]);
 }

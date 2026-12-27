@@ -107,6 +107,16 @@ fn text<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// A timing field, unless it is empty: some models fill every field, with `""` or 0 in the ones
+/// they don't use, and neither is a time.
+fn given<'a>(input: &'a Value, key: &str) -> Option<&'a Value> {
+    input.get(key).filter(|v| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        v => v.as_u64() != Some(0),
+    })
+}
+
 impl ScheduleTools {
     pub fn new(store: Arc<ArcStore>, clock: Arc<dyn Clock>) -> Self {
         Self {
@@ -212,7 +222,7 @@ impl ScheduleTools {
     ) -> Result<String, String> {
         if ["run_at", "in_minutes", "every_minutes", "cron"]
             .iter()
-            .any(|key| input.get(*key).is_some_and(|v| !v.is_null()))
+            .any(|key| given(input, key).is_some())
         {
             return Err("`on_event` wakes you when an event matches; leave out the timing".into());
         }
@@ -251,21 +261,17 @@ impl ScheduleTools {
         }
 
         let run_at = text(input, "run_at");
-        let in_minutes_val = input
-            .get("in_minutes")
-            .or_else(|| input.get("delay_minutes"));
-        let every_minutes_val = input.get("every_minutes");
+        let in_minutes_val = given(input, "in_minutes").or_else(|| given(input, "delay_minutes"));
+        let every_minutes_val = given(input, "every_minutes");
         let cron_str = text(input, "cron");
 
-        let has_in_minutes = in_minutes_val.is_some_and(|v| !v.is_null());
-        let has_every_minutes = every_minutes_val.is_some_and(|v| !v.is_null());
         let selectors = usize::from(run_at.is_some())
-            + usize::from(has_in_minutes)
-            + usize::from(has_every_minutes)
+            + usize::from(in_minutes_val.is_some())
+            + usize::from(every_minutes_val.is_some())
             + usize::from(cron_str.is_some());
         if selectors != 1 {
             return Err(
-                "pass exactly one of `run_at`, `in_minutes`, `every_minutes`, or `cron`".into(),
+                "pass exactly one of `run_at`, `in_minutes`, `every_minutes`, or `cron`; minutes start at 1".into(),
             );
         }
 
@@ -310,7 +316,7 @@ impl ScheduleTools {
                 ));
             }
             (format_iso8601_utc(run_at_ms), run_at_ms, true)
-        } else if let Some(v) = in_minutes_val.filter(|v| !v.is_null()) {
+        } else if let Some(v) = in_minutes_val {
             let mins = v
                 .as_u64()
                 .filter(|m| *m >= 1 && *m <= MAX_MINUTES_SCHEDULE)
@@ -321,7 +327,7 @@ impl ScheduleTools {
                 .checked_add(mins * MS_PER_MINUTE)
                 .ok_or_else(|| "scheduled timestamp overflow".to_string())?;
             (format_iso8601_utc(run_at_ms), run_at_ms, true)
-        } else if let Some(v) = every_minutes_val.filter(|v| !v.is_null()) {
+        } else if let Some(v) = every_minutes_val {
             let mins = v
                 .as_u64()
                 .filter(|m| *m >= 1 && *m <= MAX_MINUTES_SCHEDULE)
@@ -759,30 +765,19 @@ impl ScheduleTools {
             .as_ref()
             .ok_or_else(|| "this runtime has no bundle to edit habits in".to_string())?;
         let path = root.join("habits").join(format!("{id}.md"));
-        let text = std::fs::read_to_string(&path)
-            .ok()
-            .or_else(|| self.write_out_builtin_habit(id, &path))
-            .ok_or_else(|| {
-                let known: Vec<String> = self
-                    .store
-                    .list(KIND_HABITS)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|r| r.id)
-                    .collect();
-                format!(
-                    "no habit `{id}` (habits/{id}.md); your habits: {}",
-                    known.join(", ")
-                )
-            })?;
         let mut changes: Vec<(&str, String)> = Vec::new();
         for key in ["cadence", "after_activity", "status", "machine"] {
             let Some(v) = input.get(key) else { continue };
             let v = v
                 .as_str()
                 .ok_or_else(|| format!("`{key}` must be a string"))?
-                .trim()
-                .to_string();
+                .trim();
+            // Some models fill every field, so a blank one changes nothing.
+            let v = match (key, v) {
+                (_, "") => continue,
+                ("cadence" | "after_activity" | "machine", "none") => String::new(),
+                (_, v) => v.to_string(),
+            };
             match key {
                 "cadence" if !v.is_empty() => {
                     ScheduleExpr::parse(&v).map_err(|e| {
@@ -813,9 +808,27 @@ impl ScheduleTools {
         }
         if changes.is_empty() {
             return Err(
-                "pass at least one of `cadence`, `after_activity`, `status` or `machine`".into(),
+                "pass at least one of `cadence`, `after_activity`, `status` or `machine`; `none` drops \
+                 any but `status`"
+                    .into(),
             );
         }
+        let text = std::fs::read_to_string(&path)
+            .ok()
+            .or_else(|| self.write_out_builtin_habit(id, &path))
+            .ok_or_else(|| {
+                let known: Vec<String> = self
+                    .store
+                    .list(KIND_HABITS)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect();
+                format!(
+                    "no habit `{id}` (habits/{id}.md); your habits: {}",
+                    known.join(", ")
+                )
+            })?;
         let updated = set_frontmatter(&text, &changes)
             .ok_or_else(|| format!("habits/{id}.md has no `---` frontmatter to change"))?;
         std::fs::write(&path, updated).map_err(|e| format!("cannot write habits/{id}.md: {e}"))?;
@@ -950,16 +963,16 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; pass \"\" to drop a rhythm. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; `none` drops a rhythm, and a blank one is left as it is. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
                     "properties": {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
-                        "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). \"\" drops it."},
-                        "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. \"\" drops it."},
+                        "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). `none` drops it."},
+                        "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. `none` drops it."},
                         "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."},
-                        "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. \"\" lets any copy run it."}
+                        "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. `none` lets any copy run it."}
                     }
                 }),
             )

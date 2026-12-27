@@ -837,9 +837,13 @@ impl DaemonTools {
         let sender = required_str(input, "sender")?;
         // The mail service keeps one with every decision.
         let reason = match &input["reason"] {
-            Value::Null => "No reason given.",
-            _ => required_str(input, "reason")?,
+            Value::Null => "",
+            Value::String(reason) => reason.trim(),
+            _ => return Err("`reason` must be a string".into()),
         };
+        let reason = Some(reason)
+            .filter(|reason| !reason.is_empty())
+            .unwrap_or("No reason given.");
         let (action, next) = match required_str(input, "decision")? {
             "let_in" => (
                 "allow",

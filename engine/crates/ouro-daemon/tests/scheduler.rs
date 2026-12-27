@@ -204,7 +204,7 @@ impl ModelExecutor for ReminderDeliveryModel {
     }
 }
 
-fn last_tool_result_for_session(root: &Path, session: &str) -> (String, bool) {
+pub fn last_tool_result_for_session(root: &Path, session: &str) -> (String, bool) {
     let path = root
         .join("state")
         .join("sessions")
@@ -1748,7 +1748,7 @@ fn the_agent_tunes_its_own_habits_rhythm() {
         "2026-12-10T08:05:00Z",
     ] {
         let (raw, _) = tune(
-            json!({"id": "heartbeat", "status": "active", "cadence": ""}),
+            json!({"id": "heartbeat", "status": "active", "cadence": "none", "after_activity": ""}),
             Trust::Family,
         );
         let out: Value = serde_json::from_str(&raw).unwrap();
@@ -1782,7 +1782,12 @@ fn the_agent_tunes_its_own_habits_rhythm() {
     let heartbeat = habits.iter().find(|h| h["id"] == "heartbeat").unwrap();
     let name = ouro_core::turn::read_local_machine_name().unwrap_or_else(|| here.clone());
     assert_eq!(heartbeat["machine"], json!(name));
-    let (raw, _) = tune(json!({"id": "heartbeat", "machine": ""}), Trust::Family);
+    let (raw, err) = tune(
+        json!({"id": "heartbeat", "cadence": "", "machine": ""}),
+        Trust::Family,
+    );
+    assert!(err && raw.contains("`none` drops"), "{raw}");
+    let (raw, _) = tune(json!({"id": "heartbeat", "machine": "none"}), Trust::Family);
     assert!(!raw.contains(&here), "{raw}");
 
     let (raw, err) = tune(

@@ -15,6 +15,7 @@ use ouro_sense_host::runner::ReplyTo;
 use ouro_sense_sdk::ActionName;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -38,6 +39,8 @@ pub(crate) struct Rest {
     reply: Option<ReplyTo>,
     /// The phone call this turn is on. Whoever is on the line, the agent may leave it.
     call: Option<ReplyTo>,
+    /// Whether last words already failed to end it this turn.
+    words_failed: AtomicBool,
     owed: Mutex<Vec<Owed>>,
     has_copies: bool,
     decision: OnceLock<RestDecision>,
@@ -272,6 +275,7 @@ impl Rest {
             host: None,
             reply: None,
             call: None,
+            words_failed: AtomicBool::new(false),
             owed: Mutex::default(),
             has_copies: false,
             decision: OnceLock::new(),
@@ -402,7 +406,7 @@ impl Rest {
         rest
     }
 
-    /// Ends the call after `last_words`. An error leaves the line open, or in doubt.
+    /// Ends the call after `last_words`, if there are any. An error leaves the line open, or in doubt.
     fn hang_up(&self, last_words: &str) -> Result<&'static str, String> {
         let (Some(call), Some(host)) = (&self.call, &self.host) else {
             return Err("You're not on a phone call, so there's nothing to hang up.".into());
@@ -412,9 +416,14 @@ impl Rest {
             Ok(true) if words.is_empty() => Ok("; you hung up"),
             Ok(true) => Ok("; they heard your last words, then you hung up"),
             Ok(false) => Ok("; they had already hung up"),
-            Err(e) => Err(format!(
-                "{e}. To hear them, rest without hang_up. To try again, give hang_up your last words, or leave it empty to say nothing more."
-            )),
+            Err(e) => {
+                if !words.is_empty() {
+                    self.words_failed.store(true, Ordering::SeqCst);
+                }
+                Err(format!(
+                    "{e}. To hear them, rest without hanging up. To try your last words again, give hang_up alone. To hang up without them, pass hang_up_silently: true."
+                ))
+            }
         }
     }
 
@@ -438,6 +447,9 @@ impl Rest {
     }
 }
 
+/// What `rest` takes. The last two are only for a phone call.
+const FIELDS: [&str; 5] = ["reason", "react", "react_to", "hang_up", "hang_up_silently"];
+
 impl ToolExecutor for Rest {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let mut args = json!({"type":"object","additionalProperties":false,
@@ -451,9 +463,10 @@ impl ToolExecutor for Rest {
         );
         if self.call.is_some() {
             about.push_str(
-                " On this phone call, rest without hang_up keeps the line open and listens.",
+                " On this phone call, rest keeps the line open and listens, unless you hang up.",
             );
-            args["properties"]["hang_up"] = json!({"type":"string","description":"Ends this phone call. Give your last words, such as your goodbye: they hear all of it, then the line drops. A goodbye sent as a reply leaves the line open. Empty hangs up without another word, even while they talk."});
+            args["properties"]["hang_up"] = json!({"type":"string","description":"Ends this phone call. Give your last words, such as your goodbye: they hear all of it, then the line drops. A goodbye sent as a reply leaves the line open. Left out or blank, you stay on the line."});
+            args["properties"]["hang_up_silently"] = json!({"type":"boolean","description":"true hangs up without another word, once they've heard what you're already saying; if they talk over that, the line stays open. For when your last words can't be spoken, or you've already said goodbye. Given with hang_up, your last words are tried first."});
         }
         vec![ToolDescriptor::new("rest", about, args).with_effect(
             if self.reply.is_some() {
@@ -467,12 +480,13 @@ impl ToolExecutor for Rest {
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
         let reason = call.input["reason"].as_str().unwrap_or_default();
-        if call.input.as_object().is_some_and(|args| {
-            args.keys()
-                .any(|k| !matches!(k.as_str(), "reason" | "react" | "react_to" | "hang_up"))
-        }) {
+        if call
+            .input
+            .as_object()
+            .is_some_and(|args| args.keys().any(|k| !FIELDS.contains(&k.as_str())))
+        {
             return ToolOutcome::error(
-                "Use only reason, react, react_to and, on a phone call, hang_up.",
+                "Use only reason, react, react_to and, on a phone call, hang_up and hang_up_silently.",
             );
         }
         let reason = self
@@ -503,14 +517,28 @@ impl ToolExecutor for Rest {
                 }
             }
         }
-        if let Some(value) = call.input.get("hang_up") {
-            let Some(last_words) = value.as_str() else {
-                return ToolOutcome::error("Give hang_up your last words, or an empty string.");
-            };
-            match self.hang_up(last_words) {
+        let last_words = match &call.input["hang_up"] {
+            Value::Null => "",
+            Value::String(words) => words.trim(),
+            _ => return ToolOutcome::error("Give hang_up your last words, as text."),
+        };
+        let silently = match &call.input["hang_up_silently"] {
+            Value::Null => false,
+            Value::Bool(silently) => *silently,
+            Value::String(blank) if blank.trim().is_empty() => false,
+            _ => return ToolOutcome::error("hang_up_silently is true or false."),
+        };
+        // Some models fill every field, and a call cut off can't be taken back: a blank `hang_up`
+        // isn't one.
+        if !last_words.is_empty() || silently {
+            // With both, the words are said, unless that has already failed.
+            let give_up = silently && self.words_failed.load(Ordering::SeqCst);
+            match self.hang_up(if give_up { "" } else { last_words }) {
                 Ok(how) => result.push_str(how),
                 Err(e) => return ToolOutcome::error(e),
             }
+        } else if self.call.is_some() {
+            result.push_str("; you didn't hang up");
         }
         let owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
         for (reply, line) in reminders(&owed, &self.redactor, false) {
