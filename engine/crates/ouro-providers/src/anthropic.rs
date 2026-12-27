@@ -598,6 +598,9 @@ fn map_stop(reason: &str) -> StopReason {
 
 impl Decoder for AnthropicDecoder {
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
+        if ev.is_done() {
+            return self.on_eof();
+        }
         let v = parse_json(&ev.data)?;
         let kind = v["type"].as_str().or(ev.event.as_deref()).unwrap_or("");
         let index = v["index"].as_u64().unwrap_or(0);
@@ -681,7 +684,11 @@ impl Decoder for AnthropicDecoder {
                 _ => {}
             },
             "message_delta" => {
-                if let Some(r) = v["delta"]["stop_reason"].as_str() {
+                if let Some(r) = v["delta"]["stop_reason"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
                     if let Some(error) = crate::wire::refusal(r, &v["delta"]) {
                         return Err(error);
                     }

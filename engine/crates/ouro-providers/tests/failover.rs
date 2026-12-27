@@ -355,7 +355,9 @@ fn mid_stream_outage_after_tool_use_does_not_fail_over() {
 fn mid_stream_non_outage_error_does_not_fail_over() {
     let a = Scripted::new(vec![Ok(vec![
         Ok(ModelEvent::TextDelta("start".into())),
-        Err(ModelError::Invalid("malformed stream event".into())),
+        Err(ModelError::Invalid(
+            "tool `read` arguments are not JSON".into(),
+        )),
     ])]);
     let b = Scripted::new(vec![Scripted::ok("never")]);
     let (c, _) = chain(vec![entry("primary", "m1", &a), entry("backup", "m2", &b)]);

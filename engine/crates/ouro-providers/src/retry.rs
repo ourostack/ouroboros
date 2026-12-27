@@ -4,10 +4,13 @@
 //! credential, a request too large for the context window or a spent quota is returned at
 //! once. Time, sleep and randomness are injected: tests never sleep.
 
+use crate::failover::continuation_request;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    CancelToken, Clock, ManualClock, ModelError, ModelExecutor, ModelRequest, ModelStream, Rng,
+    CancelToken, Clock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, Rng,
 };
+use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -149,7 +152,9 @@ impl RetryPolicy {
     ) -> Option<u64> {
         let backoff = self.backoff_ms(retries_done.saturating_add(1), jitter);
         let wait = retry_after_hint_ms(error).unwrap_or(0).max(backoff);
-        (is_retryable(error) && waited_ms.saturating_add(wait) <= self.max_wait_ms).then_some(wait)
+        // A zero backoff would never spend the budget on a persistently broken stream.
+        (is_retryable(error) && wait > 0 && wait <= self.max_wait_ms.saturating_sub(waited_ms))
+            .then_some(wait)
     }
 }
 
@@ -184,14 +189,12 @@ fn gave_up(error: ModelError, retries: u32, elapsed_ms: u64) -> ModelError {
     ))
 }
 
-/// Retries a lane's start failures under a [`RetryPolicy`]. The first event is pulled
-/// before returning, so an outage reported inside the stream before any output (an
-/// `overloaded_error` event, a connection dropped before the first token) is retried like an
-/// HTTP error. Once output has flowed, an error is returned to the caller; failing over
-/// mid-stream is [`crate::FailoverChain`]'s job. It goes around a chain, not inside one: a
-/// fallback that can answer does so at once, and all the lane's models share one waiting budget.
+/// Retries a lane under one [`RetryPolicy`] budget, including interruptions after text has
+/// streamed but before a tool call is released. It goes around a [`crate::FailoverChain`],
+/// not inside one: a fallback that can answer does so before the lane waits.
 /// Every retry and every give-up on a retryable error is reported to the telemetry sink
 /// (`provider_retry`, `provider_retry_gave_up`).
+#[derive(Clone)]
 pub struct RetryingExecutor {
     inner: Arc<dyn ModelExecutor>,
     policy: RetryPolicy,
@@ -249,43 +252,122 @@ impl ModelExecutor for RetryingExecutor {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        let started = self.clock.now_ms();
-        let (mut retries, mut waited) = (0u32, 0u64);
+        let mut stream = RetryingStream {
+            executor: self.clone(),
+            request: request.clone(),
+            cancel: cancel.clone(),
+            started: self.clock.now_ms(),
+            retries: 0,
+            waited: 0,
+            current: None,
+            emitted_text: String::new(),
+            released_tool: false,
+        };
+        stream.open()?;
+        Ok(Box::new(stream))
+    }
+}
+
+struct RetryingStream {
+    executor: RetryingExecutor,
+    request: ModelRequest,
+    cancel: CancelToken,
+    started: u64,
+    retries: u32,
+    waited: u64,
+    current: Option<ModelStream>,
+    emitted_text: String,
+    released_tool: bool,
+}
+
+impl RetryingStream {
+    fn open(&mut self) -> Result<(), ModelError> {
+        let continuation = (!self.emitted_text.is_empty())
+            .then(|| continuation_request(&self.request, &self.emitted_text));
         loop {
-            if cancel.is_cancelled() {
+            if self.cancel.is_cancelled() {
                 return Err(ModelError::Cancelled);
             }
-            let error = match self.inner.complete(request, cancel).and_then(prime_stream) {
-                Ok(stream) => return Ok(stream),
-                Err(e @ ModelError::Unreachable(_)) if !self.retry_connections => return Err(e),
-                Err(e) => e,
-            };
-            let now = self.clock.now_ms();
-            let Some(wait_ms) = self.policy.wait_ms(&error, retries, waited, self.jitter()) else {
-                if !is_retryable(&error) {
-                    return Err(error);
+            let request = continuation.as_ref().unwrap_or(&self.request);
+            match self
+                .executor
+                .inner
+                .complete(request, &self.cancel)
+                .and_then(prime_stream)
+            {
+                Ok(stream) => {
+                    self.current = Some(stream);
+                    return Ok(());
                 }
-                let elapsed = now.saturating_sub(started);
-                self.sink.emit(
-                    TelemetryEvent::new("providers", "provider_retry_gave_up", Level::Warn, now)
-                        .attr("model", request.model.as_str())
-                        .attr("retries", u64::from(retries))
-                        .attr("elapsed_ms", elapsed)
-                        .attr("error", error_kind(&error)),
-                );
-                return Err(gave_up(error, retries, elapsed));
-            };
-            retries += 1;
-            waited += wait_ms;
-            self.sink.emit(
-                TelemetryEvent::new("providers", "provider_retry", Level::Warn, now)
-                    .attr("model", request.model.as_str())
-                    .attr("attempt", u64::from(retries))
-                    .attr("wait_ms", wait_ms)
+                Err(error) => self.wait(error)?,
+            }
+        }
+    }
+
+    fn wait(&mut self, error: ModelError) -> Result<(), ModelError> {
+        let exec = &self.executor;
+        if !is_retryable(&error)
+            || (!exec.retry_connections && matches!(error, ModelError::Unreachable(_)))
+        {
+            return Err(error);
+        }
+        let now = exec.clock.now_ms();
+        let Some(wait_ms) = exec
+            .policy
+            .wait_ms(&error, self.retries, self.waited, exec.jitter())
+        else {
+            let elapsed = now.saturating_sub(self.started);
+            exec.sink.emit(
+                TelemetryEvent::new("providers", "provider_retry_gave_up", Level::Warn, now)
+                    .attr("model", self.request.model.as_str())
+                    .attr("retries", u64::from(self.retries))
+                    .attr("elapsed_ms", elapsed)
                     .attr("error", error_kind(&error)),
             );
-            if !self.sleeper.sleep(wait_ms, cancel) {
-                return Err(ModelError::Cancelled);
+            return Err(gave_up(error, self.retries, elapsed));
+        };
+        self.retries += 1;
+        self.waited += wait_ms;
+        exec.sink.emit(
+            TelemetryEvent::new("providers", "provider_retry", Level::Warn, now)
+                .attr("model", self.request.model.as_str())
+                .attr("attempt", u64::from(self.retries))
+                .attr("wait_ms", wait_ms)
+                .attr("error", error_kind(&error)),
+        );
+        if !exec.sleeper.sleep(wait_ms, &self.cancel) {
+            return Err(ModelError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for RetryingStream {
+    type Item = Result<ModelEvent, ModelError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.current.as_mut()?.next()? {
+                Ok(event) => {
+                    match &event {
+                        ModelEvent::TextDelta(text) => self.emitted_text.push_str(text),
+                        ModelEvent::Block(ContentBlock::ToolUse { .. }) => {
+                            self.released_tool = true
+                        }
+                        ModelEvent::Stop(_) => self.current = None,
+                        _ => {}
+                    }
+                    return Some(Ok(event));
+                }
+                Err(error) => {
+                    self.current = None;
+                    if self.released_tool {
+                        return Some(Err(error));
+                    }
+                    if let Err(error) = self.wait(error).and_then(|()| self.open()) {
+                        return Some(Err(error));
+                    }
+                }
             }
         }
     }

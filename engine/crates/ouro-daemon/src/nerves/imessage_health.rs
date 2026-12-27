@@ -1056,8 +1056,18 @@ pub fn runtime_diagnostics(
         ));
     }
     if let Some(latest) = counters.failed_turns.latest.first() {
+        let cause = latest
+            .error
+            .strip_prefix("turn failed: ")
+            .unwrap_or(&latest.error);
         let fix = if latest.error.starts_with(STOOD_STILL) {
             "find out why that step hung (the session's history ends with it) and fix that; the agent was told where the turn had got to, so it can finish what still matters. The daemon needs nothing".into()
+        } else if cause.starts_with("provider unavailable: malformed stream event")
+            || cause.starts_with("provider unavailable: stream ended")
+            || cause.starts_with("provider unavailable: stream read failed")
+            || cause.starts_with("invalid request or response: malformed stream event")
+        {
+            "The provider's reply was interrupted. No local change is needed. Check what is still owed and resume unfinished work when the provider recovers. Don't repeat actions that already ran.".into()
         } else {
             format!(
                 "fix what the error names (for a model the provider does not offer, `ouro-v2 doctor --bundle {root}` lists the ones it does and `ouro use` picks one). The daemon needs no restart: it reads the change at its next turn. A chat's message stays owed, and the next turn in that chat answers it with its own; don't ask the person to send it again"
@@ -1903,6 +1913,44 @@ mod tests {
     const MIN: u64 = 60_000;
     const PLANTED: &str = "PLANTED-PRIVATE-TEXT";
     const TURN_ERROR: &str = "HTTP 400: The requested model is not supported.";
+
+    #[test]
+    fn doctor_points_to_the_provider_for_interrupted_streams_including_old_failures() {
+        for error in [
+            "turn failed: invalid request or response: malformed stream event: expected value at line 1 column 2",
+            "turn failed: provider unavailable: malformed stream event (text, 15 bytes); gave up after 2 tries over 1 s",
+            "provider unavailable: stream ended before message_stop",
+            "provider unavailable: stream ended mid-event",
+            "turn failed: provider unavailable: stream read failed: connection reset",
+        ] {
+            let counters = RuntimeCounters {
+                failed_turns: FailedTurns {
+                    count: 1,
+                    latest: vec![TurnFailure {
+                        inbound_key: "test".into(),
+                        status: "abandoned".into(),
+                        attempts: 1,
+                        started_ms: Some(NOW),
+                        error: error.into(),
+                    }],
+                },
+                ..RuntimeCounters::default()
+            };
+            let diagnostics = runtime_diagnostics(
+                &counters,
+                Path::new("test.ouro"),
+                NOW,
+                &SelfHealingThresholds::default(),
+                &SecretRedactor::new(),
+            );
+            let repair = &diagnostics[0].repair;
+            assert!(
+                repair.contains("provider") && repair.contains("owed"),
+                "{repair}"
+            );
+            assert!(!repair.contains("fix what") && !repair.contains("ouro use"));
+        }
+    }
 
     fn sense_turn(arc: &ouro_arc::ArcStore, key: &str, received_ms: u64) {
         let payload = json!({"sense_id": "imessage", "key": key, "params": {"text": PLANTED}});
