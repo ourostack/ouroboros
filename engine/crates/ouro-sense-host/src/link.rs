@@ -3,7 +3,9 @@
 //! writer lock, so ordering on the wire is the order of sequence numbers.
 
 use ouro_sense_sdk::transport::FrameWriter;
-use ouro_sense_sdk::{Capabilities, Frame, HostMeta, Limits, RpcError};
+use ouro_sense_sdk::{
+    Capabilities, DeliveryReceipt, Frame, HostMeta, Limits, OutboundParams, RpcError, code, method,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -26,12 +28,42 @@ pub enum LinkError {
     Rejected(RpcError),
 }
 
+impl LinkError {
+    pub(crate) fn imessage_refused(&self) -> bool {
+        matches!(self, Self::Rejected(r)
+            if r.data.as_ref().is_some_and(|d| d["not_sent"] == true)
+                || (r.code == code::TERMINAL && !r.data.as_ref().is_some_and(|d| d["partial"] == true)))
+    }
+}
+
 struct Writer {
     out: FrameWriter,
     seq: u64,
 }
 
 type OnOkHook = Box<dyn FnOnce(&Value) + Send>;
+
+/// The first text (or file) is primary. There can be more text bubbles,
+/// but never fewer permanent message IDs than files plus a caption.
+pub(crate) fn checked_receipt(params: &OutboundParams, value: Value) -> Result<Value, LinkError> {
+    let invalid = || {
+        LinkError::Rejected(RpcError::new(
+            code::UNCONFIRMED,
+            "incomplete iMessage receipt",
+        ))
+    };
+    let receipt: DeliveryReceipt = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    let mut ids = std::collections::HashSet::new();
+    for id in std::iter::once(&receipt.external_message_id).chain(&receipt.other_message_ids) {
+        if id.trim().is_empty() || id.trim() != id || id.starts_with("ouro:") || !ids.insert(id) {
+            return Err(invalid());
+        }
+    }
+    if ids.len() < params.attachments.len() + usize::from(!params.text.trim().is_empty()) {
+        return Err(invalid());
+    }
+    Ok(value)
+}
 
 struct PendingRequest {
     tx: Sender<Result<Value, RpcError>>,
@@ -149,7 +181,17 @@ impl SenseLink {
         params: &impl Serialize,
         timeout: Duration,
     ) -> Result<Value, LinkError> {
-        self.request_inner(method, params, timeout, None)
+        self.request_inner(method, params, timeout, None, None)
+    }
+
+    /// Keep the original response address live while checking the receipt. The
+    /// SDK processes frames in order, so even an older sense can answer late.
+    pub(crate) fn send_imessage(
+        &self,
+        params: &OutboundParams,
+        timeout: Duration,
+    ) -> Result<Value, LinkError> {
+        self.request_inner(method::OUTBOUND, params, timeout, None, Some(params))
     }
 
     /// Sends a request like [`Self::request`], running `on_ok` synchronously on the connection
@@ -162,7 +204,7 @@ impl SenseLink {
         timeout: Duration,
         on_ok: impl FnOnce(&Value) + Send + 'static,
     ) -> Result<Value, LinkError> {
-        self.request_inner(method, params, timeout, Some(Box::new(on_ok)))
+        self.request_inner(method, params, timeout, Some(Box::new(on_ok)), None)
     }
 
     fn request_inner(
@@ -171,6 +213,7 @@ impl SenseLink {
         params: &impl Serialize,
         timeout: Duration,
         on_ok: Option<OnOkHook>,
+        check: Option<&OutboundParams>,
     ) -> Result<Value, LinkError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
@@ -190,9 +233,34 @@ impl SenseLink {
         }
         match rx.recv_timeout(timeout) {
             Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) if check.is_some() => {
+                let error = LinkError::Rejected(e);
+                if error.imessage_refused() {
+                    return Err(error);
+                }
+                // The sense's HTTP request can itself have timed out after a post.
+                self.request(method::OUTBOUND_RECEIPT, params, timeout)
+                    .and_then(|v| checked_receipt(check.expect("checked above"), v))
+                    .map_err(|_| error)
+            }
             Ok(Err(e)) => Err(LinkError::Rejected(e)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                let checked = check.map(|p| {
+                    self.request(method::OUTBOUND_RECEIPT, p, timeout)
+                        .and_then(|v| checked_receipt(p, v))
+                });
                 lock(&self.pending).remove(&id);
+                if let (Some(p), Some(checked)) = (check, checked) {
+                    return match (rx.try_recv(), checked) {
+                        (_, Ok(v)) => Ok(v),
+                        (Ok(Ok(v)), _) => checked_receipt(p, v),
+                        (Ok(Err(e)), _) => Err(LinkError::Rejected(e)),
+                        (_, Err(LinkError::Rejected(e))) if e.code == code::UNCONFIRMED => {
+                            Err(LinkError::Rejected(e))
+                        }
+                        _ => Err(LinkError::Timeout),
+                    };
+                }
                 Err(LinkError::Timeout)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(LinkError::Disconnected),

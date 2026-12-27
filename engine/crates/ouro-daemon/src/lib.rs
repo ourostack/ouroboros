@@ -6261,6 +6261,37 @@ impl Daemon {
         } else {
             self.turn_evidence(req)
         };
+        // A send the caller couldn't confirm has no "you sent" record. Read its
+        // one journal entry here, including a receipt found after that call ended.
+        if req.session.starts_with("imessage:") {
+            let sends = match self.sense_host() {
+                Some(host) => host.check_imessage_sends(&req.session)?,
+                None => shared.arc.checked_sends(&req.session)?,
+            };
+            for send in sends.iter().rev() {
+                let at = format_utc_iso8601(send.at_ms);
+                let from = proprioception::now_board::sender_of(&send.key).unwrap_or("the harness");
+                let status = match &send.message_id {
+                    Some(id) => format!("now confirmed (message {id})"),
+                    None => format!(
+                        "delivery unconfirmed. {}",
+                        ouro_sense_host::host::CHECK_IMESSAGE
+                    ),
+                };
+                let line = self.redactor.redact(&format!(
+                    "[iMessage here from {from} at {at}: {status}] {}",
+                    send.text
+                ));
+                let line = neutralize_turn_context_tags(&line);
+                if !history
+                    .iter()
+                    .filter_map(turn_context_of)
+                    .any(|text| text.contains(line.as_ref()))
+                {
+                    push_line(&mut evidence, &line);
+                }
+            }
+        }
         let view = self.view(req, &shared.arc, &req.session);
         let now_ms = self.clock.now_ms();
         // The board and the topic lookup share one reading of the desk for the whole turn.

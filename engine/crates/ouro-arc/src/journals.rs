@@ -1461,16 +1461,29 @@ impl ArcStore {
     /// recovery detects a digest mismatch between `side_effect_journal` and its stored
     /// payload) so subsequent restarts never schedule a same-key retry for it.
     pub fn quarantine_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
-        self.quarantine_attempt(key, None, now_ms).map(|_| ())
+        self.quarantine_attempt(key, None, now_ms, None).map(|_| ())
+    }
+
+    /// Keep the reason beside the attempt, never in `receipt`: even a partial
+    /// success there would count as proof of the whole send throughout the host.
+    pub fn unconfirmed_send(&self, key: &str, detail: &str, now_ms: u64) -> Result<()> {
+        self.quarantine_attempt(key, None, now_ms, Some(detail))
+            .map(|_| ())
     }
 
     /// The waiter may have read an earlier attempt on another connection. Only
     /// expire that attempt; a newer one must get its own chance to settle.
     pub fn expire_attempt(&self, key: &str, attempt: u32, now_ms: u64) -> Result<bool> {
-        self.quarantine_attempt(key, Some(attempt), now_ms)
+        self.quarantine_attempt(key, Some(attempt), now_ms, None)
     }
 
-    fn quarantine_attempt(&self, key: &str, attempt: Option<u32>, now_ms: u64) -> Result<bool> {
+    fn quarantine_attempt(
+        &self,
+        key: &str,
+        attempt: Option<u32>,
+        now_ms: u64,
+        detail: Option<&str>,
+    ) -> Result<bool> {
         self.transaction(|tx| {
             let rec = require_side_effect(tx, key)?;
             if attempt
@@ -1481,6 +1494,13 @@ impl ArcStore {
             match rec.status {
                 SideEffectStatus::Unknown => Ok(true),
                 SideEffectStatus::Attempted => {
+                    if let Some(detail) = detail {
+                        tx.conn().execute(
+                            "INSERT INTO runtime_blobs(key,body) VALUES ('send-check:' || ?1,json_quote(?2)) \
+                             ON CONFLICT(key) DO UPDATE SET body=excluded.body",
+                            params![key, detail],
+                        )?;
+                    }
                     set_side_effect(tx, key, SideEffectStatus::Unknown, None, now_ms)?;
                     flight(
                         tx,

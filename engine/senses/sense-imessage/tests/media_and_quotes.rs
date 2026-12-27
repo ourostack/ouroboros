@@ -407,6 +407,12 @@ fn a_retry_after_a_failed_upload_sends_only_what_did_not_go_out() {
     bb.uploads.lock().unwrap().extend([200, 500]);
     assert!(handler.outbound(message.clone()).is_err());
     assert_eq!((bb.uploads_of("a.png"), bb.uploads_of("b.png")), (1, 1));
+    // A receipt check, unlike crash recovery, cannot retry the refused file or start the caption.
+    let before = bb.calls().len();
+    let partial = handler.outbound_receipt(message.clone()).unwrap_err();
+    assert_eq!(partial.code, code::UNCONFIRMED);
+    assert!(partial.message.contains("Accepted: file 1"));
+    assert_eq!(bb.calls().len(), before);
     assert!(
         !bb.calls()
             .iter()
