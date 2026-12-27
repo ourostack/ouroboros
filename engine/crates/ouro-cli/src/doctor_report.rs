@@ -2372,6 +2372,9 @@ fn silent_model(d: &Value) -> Option<String> {
     model.map(|model| format!("{model} can't answer"))
 }
 
+/// The line for programs macOS killed as they started.
+pub(crate) const MACOS_KILLS: &str = "macos_kills";
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -2527,6 +2530,8 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
 
     out.extend(desk_line(&data["desk"]));
     out.extend(macos_line(&data["macos"]));
+    let kills = data["macos_kills"].as_str();
+    out.extend(kills.map(|says| Line::green(MACOS_KILLS, says)));
     out.extend(mcp_lines(&data["mcp"]));
     let custody = |d: &Value| text(&d["code"]).starts_with("custody_");
     out.extend(
@@ -3453,6 +3458,15 @@ for line in sys.stdin:
         let (ok, actor, fix) = line(json!("lost"), "0.1.0").unwrap();
         assert_eq!((ok, actor.as_str()), (false, "agent-runnable"));
         assert!(fix.contains("ouro-v2 update --version"), "{fix}");
+    }
+
+    #[test]
+    fn a_kill_by_macos_has_a_green_line_of_its_own() {
+        let kills = "macOS's code-signing check killed ouro-v2 since this Mac started";
+        let data = json!({"macos": {"full_disk_access": "granted"}, "macos_kills": kills});
+        let said = lines(&data).into_iter().find(|l| l.area == MACOS_KILLS);
+        let said = said.map(|l| (l.ok, l.says));
+        assert_eq!(said, Some((true, kills.to_string())));
     }
 
     #[test]
