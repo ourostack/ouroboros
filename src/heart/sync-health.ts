@@ -211,6 +211,11 @@ export function pushReason(push: PushStreak): string {
   return `${PUSH_REASONS.unknown}${code}. While it is pending, ouro status shows the first line.`
 }
 
+/** Advisory files live below the private inbox, never among the work files that trigger a heartbeat. */
+export function syncNoticeDir(pendingDir: string): string {
+  return path.join(pendingDir, "bundle-sync")
+}
+
 /**
  * Daemon health check over the managed agents' bundle sync rows. Bundles with
  * sync disabled are ignored. Sync trouble is a warning, never critical: the

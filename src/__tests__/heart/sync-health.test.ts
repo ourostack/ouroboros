@@ -13,9 +13,10 @@ import {
   parseBundleSyncSkippedFiles,
   readBundleSyncHealth,
   summarizeSyncError,
+  syncNoticeDir,
   type BundleSyncHealthRow,
 } from "../../heart/sync-health"
-import { queueBundleSyncNotices, syncNoticeDir } from "../../heart/sync-notices"
+import { queueBundleSyncNotices } from "../../heart/sync"
 
 function makeBundles(records: Record<string, { pending?: unknown; skipped?: unknown }>): string {
   const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sync-health-"))
@@ -281,7 +282,7 @@ describe("checkBundleSyncHealth", () => {
       expect(check(down).status).toBe("warn")
       fs.unlinkSync(pending)
       vi.resetModules()
-      const restarted = await import("../../heart/sync-notices")
+      const restarted = await import("../../heart/sync")
       restarted.queueBundleSyncNotices([down], root)
       const [file] = fs.readdirSync(pending)
       fs.renameSync(path.join(pending, file), path.join(pending, `${file}.claimed`))
@@ -294,7 +295,7 @@ describe("checkBundleSyncHealth", () => {
       restarted.queueBundleSyncNotices([row], root)
       fs.rmdirSync(blocked)
       vi.resetModules()
-      const again = await import("../../heart/sync-notices")
+      const again = await import("../../heart/sync")
       again.queueBundleSyncNotices([row], root)
       expect(read()).toEqual([expect.stringContaining("recovered")])
       again.queueBundleSyncNotices([row], root)
