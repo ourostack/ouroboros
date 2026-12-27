@@ -117,7 +117,9 @@ pub(crate) trait Host {
 pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
     let (now, mut state, look) = (host.now_ms(), host.state(), host.look());
     let did = |said, failed| Some(Did { said, failed });
-    if let Some(owed) = state.owed.take()
+    // One stopped while it waits for a disk or the network can take a while to go.
+    let going = look.silent.is_some().then_some(look.started);
+    if let Some(owed) = state.owed.take_if(|owed| Some(owed.started) != going)
         && owed.started == look.gone
     {
         // It was stopped here, and not by anyone who wants it to stay so.
@@ -218,7 +220,7 @@ fn bring_back(
     }
     if let Err(why) = host.start(&owed) {
         return Err(format!(
-            "{said}process {pid} was stopped, and {why}; the next look tries again"
+            "{said}process {pid} was stopped, and {why}; the next look goes on with it"
         ));
     }
     state.owed = None;
@@ -403,16 +405,17 @@ impl Host for Here<'_> {
         // Frozen, it can't stop itself; turns go on from their last saved step.
         (self.run)("kill", &["-KILL", &pid.to_string()])?;
         let gone = || crate::nobody_listens(&desc.addr);
-        restart_cli::wait(Duration::from_secs(10), self.pause, gone);
+        let limit = Duration::from_secs(10).min(self.comes_back);
+        restart_cli::wait(limit, self.pause, gone);
         Ok(())
     }
 
     fn start(&self, owed: &Owed) -> Result<(), String> {
         let (run, bundle) = (self.run, self.bundle);
+        let agent = read_descriptor(bundle).map(|desc| desc.agent);
+        let agent = agent.ok_or("someone has taken it down meanwhile")?;
         let who = match &owed.starter {
             Starter::Launchd => {
-                let agent = read_descriptor(bundle).map(|desc| desc.agent);
-                let agent = agent.ok_or("another daemon has taken its place")?;
                 let started = launchd::start(run, &self.agents, &agent, bundle, self.pause)
                     .map_err(|e| format!("launchd didn't start it again: {e}"))?;
                 started.ok_or("no LaunchAgent runs it any more")?;
@@ -727,6 +730,8 @@ mod tests {
         launchd: bool,
         /// Whether `up` starts one that answers.
         revive: Cell<bool>,
+        /// Whether it is still there after a kill, as one waiting for a disk is.
+        lingers: Cell<bool>,
     }
 
     const WELL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
@@ -747,6 +752,7 @@ mod tests {
                 unit: None,
                 launchd: false,
                 revive: Cell::new(false),
+                lingers: Cell::new(false),
             };
             agent.start(7);
             agent
@@ -811,7 +817,9 @@ mod tests {
                     Ok(String::new())
                 }
                 ("kill", _) => {
-                    self.listener.borrow_mut().take();
+                    if !self.lingers.get() {
+                        self.listener.borrow_mut().take();
+                    }
                     self.ran
                         .borrow_mut()
                         .push(format!("{program} {}", args.join(" ")));
@@ -1041,6 +1049,27 @@ mod tests {
         );
         assert_eq!(agent.state().froze.len(), 1);
         assert_eq!(agent.look(), None);
+    }
+
+    #[test]
+    fn a_daemon_slow_to_die_is_still_brought_back() {
+        let mut agent = Agent::new(Some(PLAIN));
+        agent.up = Err("one still runs");
+        agent.lingers.set(true);
+        agent.look();
+        agent.look();
+        assert!(agent.look().unwrap().failed);
+        // It holds its port for one more look, and then it is gone.
+        let said = agent.look().unwrap().said;
+        assert!(said.starts_with("frozen at look 1 of 3"), "{said}");
+        agent.listener.borrow_mut().take();
+        agent.up = Ok(());
+        agent.revive.set(true);
+        let said = agent.look().unwrap();
+        assert!(
+            !said.failed && said.said.contains("a new daemon answers now"),
+            "{said:?}"
+        );
     }
 
     #[test]

@@ -3613,7 +3613,7 @@ fn suggested_install(p: &Parsed, current: &str, latest: &str) -> String {
 
 /// Restarts each agent here that would start from the build in `dir` but still runs another one,
 /// once per agent for its daemon and senses together, and says so in `out` and `text`.
-/// Restarts the agents that run an older build than the one in `dir`, all `but` one.
+/// `but` is an agent the caller restarts itself.
 fn restart_onto(dir: &Path, but: Option<&Path>, out: &mut OutcomeBuilder, text: &mut String) {
     let home = env_agent_home().or_else(|| user_home_dir().map(|h| h.join("AgentBundles")));
     restart_in(home, dir, but, out, text);
