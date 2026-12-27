@@ -311,9 +311,10 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
     let daemon = daemon.with_clock(clock.clone());
     let model = PrefixCaptureModel::new();
 
-    // Turn 1: Day 1, cli, Alex (Family)
+    // Every turn is a guest's: they share one prefix, and Family's holds more of the psyche.
+    // Turn 1: Day 1, cli, Alex (Friend)
     let mut r1 = TurnRequest::new("cache-sess", "Good morning.");
-    r1.trust = Trust::Family;
+    r1.trust = Trust::Friend;
     r1.transport = Some("cli".into());
     r1.sender_name = Some("Alex Synthetic".into());
     r1.friend_id = Some("friend-alex".into());
@@ -419,7 +420,7 @@ pub fn eval_prompt_cache_prefix_stability_across_turns() -> EvalCaseReport {
         && v0.contains("2026-12-01T")
         && v0.contains("sense: cli")
         && v0.contains("Alex Synthetic")
-        && v0.contains("trust: Family")
+        && v0.contains("trust: Friend")
         && v1.contains("2026-12-02T")
         && v1.contains("sense: teams")
         && v1.contains("Sam Synthetic")

@@ -12,7 +12,7 @@
 
 use super::now_board::View;
 use super::peer_board::{boards, both, is_agent};
-use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms};
+use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms, without_forgotten};
 use ouro_core::redact::SecretRedactor;
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
@@ -55,13 +55,16 @@ pub(super) fn own(bundle_root: &Path, friends: &[FriendRecord], now_ms: u64) -> 
         (!is_agent(friend)).then_some(first)
     };
     let files = std::fs::read_dir(bundle_root.join("friends/_impressions"));
-    let mut limits: Vec<Limit> = files
+    let kept: Vec<Value> = files
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|file| std::fs::read(file.path()).ok())
         .filter_map(|raw| serde_json::from_slice::<Vec<Value>>(&raw).ok())
         .flatten()
+        .collect();
+    let mut limits: Vec<Limit> = without_forgotten(kept)
+        .into_iter()
         .filter(|i| i["kind"] == "limit" && i["basis"] == "stated")
         .filter(|i| ms(i["validFrom"].as_str()).is_none_or(|from| from <= now_ms))
         .filter(|i| ms(i["validUntil"].as_str()).is_none_or(|until| now_ms < until))

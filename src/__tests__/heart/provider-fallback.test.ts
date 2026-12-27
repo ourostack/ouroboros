@@ -16,6 +16,7 @@ import {
   fallsBackOn,
   firstReadyChainIndex,
   nextReadyChainIndex,
+  noteProviderChainFailed,
   noteProviderServed,
   providerCooldownUntil,
   providerEntryCoolingDown,
@@ -162,6 +163,49 @@ describe("provider fallback chain", () => {
     noteProviderServed({ ...owner, lane: "outward", chain, index: 1, now: NOW + 25 * 60 * 60_000 })
     expect(notices).toHaveLength(2)
     expect(notices[1].text).toContain("a provider problem")
+  })
+
+  it("says what is known about the way back, and promises a return only when waiting can bring one", () => {
+    emitTestEvent("way back")
+    const told = (classification: "usage-limit" | "auth-failure" | "server-error"): string => {
+      resetProviderFallbackState()
+      const notices: string[] = []
+      setProviderFallbackOwnerNotifier((_root, _agent, notice) => { notices.push(notice.text) })
+      coolDownProviderEntry(OPUS, classification, new Error("x"), NOW)
+      noteProviderServed({ agentName: "a", agentRoot: "/a", lane: "outward", chain: [OPUS, MINIMAX], index: 1, now: NOW + 1 })
+      return notices[0]
+    }
+    expect(told("usage-limit")).toContain("I can't see whether Claude will get more credit.")
+    expect(told("auth-failure")).toContain("until Claude accepts the key again or gets a new one")
+    for (const text of [told("usage-limit"), told("auth-failure")]) expect(text).not.toMatch(/nothing for you to do|once it recovers/i)
+    expect(told("server-error")).toContain("Nothing for you to do: I'll move back by myself once it recovers.")
+  })
+
+  it("tells the owner once a day that nothing can answer when credit or a key is why", () => {
+    emitTestEvent("chain failed")
+    const notices: Array<{ noticeId: string; text: string }> = []
+    setProviderFallbackOwnerNotifier((_root, _agent, notice) => { notices.push(notice) })
+    const input = { agentName: "a", agentRoot: "/a", chain: [OPUS, SONNET, MINIMAX] }
+
+    // Outages pass by themselves.
+    coolDownProviderEntry(MINIMAX, "server-error", new Error("503"), NOW)
+    noteProviderChainFailed({ ...input, now: NOW + 1 })
+    expect(notices).toEqual([])
+
+    coolDownProviderEntry(OPUS, "usage-limit", new Error("credit"), NOW)
+    noteProviderChainFailed({ ...input, now: NOW + 2 })
+    noteProviderChainFailed({ ...input, now: NOW + 3 })
+    expect(notices).toEqual([{
+      noticeId: `provider-chain-failed:a:${NOW + 2}`,
+      text: "I can't answer anyone right now: Claude is out of credit or over its usage limit, and MiniMax is having an outage. I keep trying, and I answer again as soon as one of them does.",
+    }])
+
+    const later = NOW + 25 * 60 * 60_000
+    coolDownProviderEntry(OPUS, "usage-limit", new Error("credit"), later)
+    noteProviderChainFailed({ ...input, now: later })
+    expect(notices).toHaveLength(2)
+    noteProviderChainFailed({ agentName: "b", agentRoot: "/b", chain: [MINIMAX] })
+    expect(notices).toHaveLength(2)
   })
 
   it("uses the shared owner notice path by default", async () => {

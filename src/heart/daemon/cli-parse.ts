@@ -3214,9 +3214,9 @@ export function parseOuroCommand(args: string[]): OuroCliCommand {
     const force = rest.includes("--force")
     const words = rest.filter((arg) => arg !== "--force")
     const [word] = words
-    // `ouro` releases are numbered 0.1.0-alpha.N and ouro-v2's v2-alpha.N, so the version says which program goes back.
+    // `ouro` releases are numbered 0.1.0-alpha.N and ouro-v2's v2-2.0.N, so the version says which program goes back.
     const version = word && /^(v2-.+|\d+\.\d+\.\d+(-[\w.-]+)?)$/.test(word) ? word : undefined
-    if (words.length > 1 || (word && !version)) throw new Error("Usage: ouro rollback [<version>] [--force], with a version such as 0.1.0-alpha.250 for ouro or v2-alpha.70 for ouro-v2")
+    if (words.length > 1 || (word && !version)) throw new Error("Usage: ouro rollback [<version>] [--force], with a version such as 0.1.0-alpha.250 for ouro or v2-2.0.1 for ouro-v2")
     return { kind: "rollback", ...(version ? { version } : {}), ...(force ? { force: true } : {}) }
   }
   if (head === "version") {

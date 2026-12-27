@@ -475,8 +475,15 @@ fn a_message_answers_one_message_inline_only_when_the_agent_names_it() {
         call("Yes, Friday.", json!({"in_reply_to": "msg-6"})),
     )
     .receipt();
+    // Some models fill every field, so a blank one names no message.
+    w.forget("owner");
+    w.send("owner", call("See you there.", json!({"in_reply_to": " "})))
+        .receipt();
     let targets: Vec<Option<String>> = w.sent().into_iter().map(|p| p.in_reply_to).collect();
-    assert_eq!(targets, [None, Some("msg-5".into()), Some("msg-6".into())]);
+    assert_eq!(
+        targets,
+        [None, Some("msg-5".into()), Some("msg-6".into()), None]
+    );
 
     let refusal = w.send("owner", call("hm", json!({"in_reply_to": 7})));
     assert!(

@@ -340,6 +340,7 @@ fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_
     second.transport = Some("imessage".into());
     second.sender_name = Some("Sam Synthetic".into());
     second.friend_id = Some("friend-sam".into());
+    second.trust = Trust::Family;
     assert_completed(&d.run_turn(&second, model.as_ref()).unwrap());
 
     let calls = model.requests(Call::Loop);
@@ -394,7 +395,7 @@ fn system_stays_byte_identical_across_turns_and_turn_evidence_rides_on_the_user_
         "time_utc: 2026-01-01T00:01:00Z",
         "sense: imessage",
         "sender: Sam Synthetic (friend_id: friend-sam)",
-        "trust: Friend",
+        "trust: Family",
     ] {
         assert!(
             evidence2.contains(line),
@@ -1353,6 +1354,25 @@ fn poison_refusing_model() -> Arc<Scripted> {
         }
         reply("All set.", Usage::default())
     })
+}
+
+#[test]
+fn a_guests_refusal_names_the_item_though_the_guest_was_sent_less_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({}));
+    let asked = Message::user_text("Here is the POISON block.");
+    let evidence = "sender: Alex Synthetic (friend_id: friend-alex)\ntrust: Family\nBOARD";
+    let stored = [
+        ouro_mind::prompt::attach_turn_context(&asked, evidence),
+        Message::assistant_text("Noted."),
+    ];
+    seed_history(&root, "ledger", &stored);
+    let (d, _) = daemon(&root);
+    let mut guest = turn("ledger", "Batch 8?", "k1");
+    guest.trust = Trust::Friend;
+    let refused = d.run_turn(&guest, poison_refusing_model().as_ref());
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("[stored history item 0]"), "{refused}");
 }
 
 #[test]

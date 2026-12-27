@@ -668,6 +668,17 @@ function configuredProviderSignal(
     )
   }
 
+  if (lane.readiness.status === "failed" && lane.readiness.backup) {
+    const { backup } = lane.readiness
+    return providerSignal(
+      visibility,
+      lane.lane,
+      "watch",
+      `${lane.lane} is answering on its backup, ${backup.provider} / ${backup.model}, because ${lane.provider} failed its live check${lane.readiness.error ? `: ${lane.readiness.error}` : ""}`,
+      repair("agent-runnable", "provider-live-check", "Turns work on the backup. Check whether the main provider answers again.", providerCheckCommand(visibility.agentName, lane.lane)),
+      { provider: lane.provider, model: lane.model, readinessStatus: lane.readiness.status, checkedAt: lane.readiness.checkedAt ?? null, backupProvider: backup.provider, backupModel: backup.model },
+    )
+  }
   if (lane.readiness.status === "failed") {
     return providerSignal(
       visibility,
