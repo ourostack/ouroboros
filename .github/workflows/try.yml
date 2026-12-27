@@ -1,0 +1,42 @@
+name: try-4150
+on: push
+permissions:
+  contents: read
+env:
+  TAG: v2-2.0.10
+  CLI: latest
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: bash new-person.sh "$TAG" "$CLI"
+  wsl2:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ubuntu in WSL2
+        run: |
+          $env:WSL_UTF8 = 1
+          wsl --version
+          wsl --set-default-version 2
+          wsl --install -d Ubuntu-24.04 --no-launch --web-download
+          ubuntu2404.exe install --root
+          wsl -l -v
+      - name: Add a person and Node.js
+        run: |
+          wsl -d Ubuntu-24.04 -u root -- bash -c "useradd -m -s /bin/bash sam && curl -fsSL https://nodejs.org/dist/v22.12.0/node-v22.12.0-linux-x64.tar.xz | tar xJ -C /usr/local --strip-components=1 && uname -r && node --version"
+      - name: The new person's steps
+        run: |
+          $here = (wsl -d Ubuntu-24.04 -- wslpath -a ($PWD.Path -replace '\\','/')).Trim()
+          wsl -d Ubuntu-24.04 -u root -- bash -c "tr -d '\r' < '$here/new-person.sh' > /home/sam/new-person.sh && chown sam /home/sam/new-person.sh"
+          wsl -d Ubuntu-24.04 -u sam --cd /home/sam -- bash -l new-person.sh $env:TAG $env:CLI
+          exit $LASTEXITCODE
