@@ -322,4 +322,4 @@ cargo run --release --locked -p ouro-eval -- bench --iterations 7 --settle-ms 50
 
 Cross-platform release archives (macOS `arm64`/`x86_64`, Linux `x86_64`/`aarch64`, Windows `x86_64`) are packaged deterministically with [`tools/package-release.py`](tools/package-release.py) and published with `SHA256SUMS.txt` and SLSA build provenance via [`.github/workflows/rust-v2-release.yml`](../.github/workflows/rust-v2-release.yml).
 
-Each merge to `main` that changes the engine's source is released by that workflow as the next `v2-X.Y.Z`. Merges that land while a release is running share the next one. Never push a `v2-*` tag by hand: it releases nothing, and the numbering skips past it.
+Each merge to `main` that changes the engine's source is released by that workflow as the next `v2-X.Y.Z`. Merges that land while a release is running share the next one. Never push a `v2-*` tag by hand: it releases nothing, and the numbering skips past it. To withdraw a release, delete the release but keep its tag, so its number isn't used again.
