@@ -1,0 +1,2 @@
+- An agent on Windows keeps its model credential on that computer, encrypted so that only the same Windows account can open it. `ouro-v2 auth --credential-stdin` works there, and so does `ouro-v2 hatch`, which sets up an agent for somebody.
+- `ouro-v2 hatch` puts an older credential back when saving the new one fails, and says so when the new one replaced it.
