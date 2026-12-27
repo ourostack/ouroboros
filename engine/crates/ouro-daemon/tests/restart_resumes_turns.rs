@@ -101,6 +101,21 @@ impl ToolExecutor for NoteTool {
     }
 }
 
+/// A [`NoteTool`] whose calls do their work and then never return.
+struct HungSign(NoteTool, Arc<Stuck>);
+
+impl ToolExecutor for HungSign {
+    fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.0.descriptors()
+    }
+
+    fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        let done = self.0.execute(call, ctx);
+        self.1.stay();
+        done
+    }
+}
+
 /// Calls `note` once, then replies.
 struct NoteModel(Arc<Stuck>, Mutex<Vec<Vec<Message>>>);
 
@@ -2971,6 +2986,36 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
         1,
         "what they approved ran once: {notes}"
     );
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// What came of the tool isn't known, so the model is told that and the tool isn't run again.
+#[test]
+fn an_approved_tool_that_never_returns_is_not_run_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let model = Scene::new(vec![Act::Call("sign", json!({})), Act::Say(REPLY)]);
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let hands = Arc::new(HungSign(
+        NoteTool(root.join("notes.txt"), Arc::new(Stuck(None))),
+        stuck,
+    ));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    let sent = || outbox.0.lock().unwrap().clone();
+    say(&sense, "m1", "note it", NOON);
+    until("a card", &root, || sent().len() == 1);
+    assert!(host.wait_idle(PATIENCE));
+    say(&sense, "m2", "approve", NOON);
+    until("a reply", &root, || sent().len() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(sent()[1..], [REPLY]);
+    let asked = model.asked();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1].contains("interrupted"), "{}", asked[1]);
+    let notes = std::fs::read_to_string(root.join("notes.txt")).unwrap();
+    assert_eq!(notes.lines().count(), 1, "{notes}");
     sense.shutdown();
     host.shutdown();
 }
