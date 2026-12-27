@@ -30,7 +30,7 @@ use ouro_sense_host::runner::{
     ApprovalDecision, ApprovalPrompt, Beside, FrictionNote, ReplyTo, ResumeReply, TurnReply,
     TurnRequest as SenseTurnRequest, TurnRunner,
 };
-use ouro_sense_host::transcribe::Whisper;
+pub use ouro_sense_host::transcribe::{Transcriber, Whisper};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
