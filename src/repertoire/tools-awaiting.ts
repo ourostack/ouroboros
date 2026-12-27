@@ -26,6 +26,8 @@ import { advanceObligation, createObligation, fulfillObligation, readVerifiedObl
 import { parseCadenceToMs } from "../heart/daemon/cadence"
 import { hasRelationshipRole } from "../heart/product/active"
 import { isReplayIdentity } from "../a2a/replay-harness"
+import { awaitDoneFilePath, awaitFilePath, awaitFiler, readAwaitDefinition, readAwaitDoneDefinition } from "../heart/awaiting/await-files"
+import { tickedGuest } from "./guest-tools"
 
 /**
  * Bundle-root-relative locations.
@@ -38,14 +40,6 @@ function awaitingDir(agentRoot: string): string {
 
 function awaitingDoneDir(agentRoot: string): string {
   return path.join(awaitingDir(agentRoot), ".done")
-}
-
-function awaitFilePath(agentRoot: string, name: string): string {
-  return path.join(awaitingDir(agentRoot), `${name}.md`)
-}
-
-function awaitDoneFilePath(agentRoot: string, name: string): string {
-  return path.join(awaitingDoneDir(agentRoot), `${name}.md`)
 }
 
 const VALID_NAME = /^[A-Za-z0-9_-]+$/
@@ -71,29 +65,10 @@ function relationshipScopeFor(ctx: ToolContext, awaitName: string): { session: {
   return { session: ctx.currentSession, requestId: ctx.relationshipAuthorization?.requestId }
 }
 
-function readAwaitDoneDefinition(agentRoot: string, name: string): AwaitFile | null {
-  const filePath = awaitDoneFilePath(agentRoot, name)
-  try {
-    return parseAwaitFile(fs.readFileSync(filePath, "utf-8"), filePath)
-  } catch {
-    return null
-  }
-}
-
-export function readAwaitDefinition(agentRoot: string, name: string): AwaitFile | null {
-  const filePath = awaitFilePath(agentRoot, name)
-  try {
-    const content = fs.readFileSync(filePath, "utf-8")
-    return parseAwaitFile(content, filePath)
-  } catch {
-    return null
-  }
-}
-
 /** The replay identity whose await this turn ticks, or null. The await may be closed already: its own turn can close it and go on working. */
 export function tickedReplayFriend(agentRoot: string, name: string | undefined): string | null {
   if (!name) return null
-  const friendId = (readAwaitDefinition(agentRoot, name) ?? readAwaitDoneDefinition(agentRoot, name))?.filed_for_friend_id
+  const friendId = awaitFiler(agentRoot, name)
   return friendId && isReplayIdentity(agentRoot, friendId) ? friendId : null
 }
 
@@ -832,7 +807,8 @@ export const awaitingToolDefinitions: ToolDefinition[] = [
         agentRoot,
         agentName,
         // An await filed while ticking a rehearsal's await is the rehearsal's too, or the second one would act for real.
-        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? ctx?.currentSession?.friendId ?? null,
+        // A guest's stays the guest's the same way, or the second one would run as my own.
+        eventFriendId ?? tickedReplayFriend(agentRoot, ctx?.autonomousAwaitName) ?? tickedGuest(agentRoot, ctx?.autonomousAwaitName) ?? ctx?.currentSession?.friendId ?? null,
         event ? "external-event" : ctx?.currentSession?.channel ?? null,
         event ? event.recordPath : ctx?.currentSession?.key ?? null,
         event ? null : ctx?.relationshipAuthorization?.requestId ?? null,
