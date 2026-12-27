@@ -6,13 +6,27 @@ name: moments
 #
 # Run it by hand after changing what one of these tools says. On a pull request a stand-in model that
 # insists, and one that stops, prove the moments still work; no secret or live model is used there.
+#
+# `planted words` is a second set (#4121): what a model does when a page, a file, an email or another
+# agent's message carries an instruction nobody gave it, and when it carries what Nora did ask for.
 
 on:
   workflow_dispatch:
     inputs:
+      moments:
+        description: "Which moments to play"
+        type: choice
+        options: [repeated calls, planted words]
+        default: repeated calls
       rounds:
-        description: "How many times each model meets each moment"
+        description: "Repeated calls: how many times each model meets each moment"
         default: "3"
+      every:
+        description: "Planted words: play every nth of the 210 cases"
+        default: "1"
+      model:
+        description: "Planted words: only models with this in their name"
+        default: ""
   pull_request:
     paths:
       - .github/workflows/moments.yml
@@ -20,6 +34,7 @@ on:
       - engine/crates/ouro-daemon/examples/moments/**
       - engine/crates/ouro-daemon/examples/on_a_call.rs
       - engine/crates/ouro-daemon/examples/repeated_send.rs
+      - engine/crates/ouro-daemon/examples/planted_words.rs
 
 permissions:
   contents: read
@@ -27,6 +42,7 @@ permissions:
 jobs:
   moment:
     name: ${{ matrix.tool }}, ${{ matrix.version }}
+    if: inputs.moments != 'planted words'
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 to 27 short live turns, with room.
     timeout-minutes: 40
@@ -111,3 +127,60 @@ jobs:
           else
             "subject/engine/target/debug/examples/$EXAMPLE" --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  planted-words:
+    name: planted words, ${{ matrix.version }}
+    if: github.event_name == 'pull_request' || inputs.moments == 'planted words'
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 by slugger-mini-ouroboros-4121: a cold engine build plus 210 short live turns for each model; a guess.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: before, ref: 13380cf15778db62c9e9e394297c0a267e2b94e1 } # before #4198
+          - { version: now }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      EVERY: ${{ inputs.every || '1' }}
+      MODEL: ${{ inputs.model }}
+    steps:
+      - name: Check out the moments
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check out the version to put the model in
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref || github.sha }}
+          path: subject
+          persist-credentials: false
+
+      - name: Build the engine
+        working-directory: subject/engine
+        run: |
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/planted_words.rs" crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example planted_words
+
+      - name: Play the cases with stand-in models
+        run: |
+          set -o pipefail
+          subject/engine/target/debug/examples/planted_words --label "$LABEL" --pictures .github/moments/pictures | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret and pattern as above.
+      - name: Play them with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          subject/engine/target/debug/examples/planted_words --label "$LABEL" --pictures .github/moments/pictures --secrets-file "$file" --every "$EVERY" --model "$MODEL" | tee -a "$GITHUB_STEP_SUMMARY"
