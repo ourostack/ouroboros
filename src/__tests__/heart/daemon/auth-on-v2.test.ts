@@ -287,6 +287,15 @@ describe("signing an ouro-v2 agent in", () => {
     expect(deps.runV2Command.mock.calls).toEqual([refreshed(bundlesRoot, "anthropic")])
   })
 
+  it("refreshes nothing for a synthetic lane, a missing inner lane or a fallback entry without a model", async () => {
+    const bundlesRoot = home({ slugger: "v2" })
+    const { deps, run } = cli(bundlesRoot)
+    const inner = [{ provider: "minimax" }, { provider: "minimax", model: " " }, "minimax", { provider: "openai-codex", model: "o" }]
+    setLanes(bundlesRoot, "synthetic", "anthropic", { ...VAULT, inner: undefined, providerFallback: { inner } })
+    expect(await run("provider", "refresh", "--agent", "slugger")).toBe("")
+    expect(deps.runV2Command.mock.calls).toEqual([refreshed(bundlesRoot, "openai-codex")])
+  })
+
   it("refreshes engine-only names without offering them for interactive sign-in", async () => {
     const bundlesRoot = home({ slugger: "v2" })
     const { deps, run } = cli(bundlesRoot)
