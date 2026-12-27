@@ -222,7 +222,7 @@ struct Restart<'a> {
     /// How many turns it is running, or `None` when it is up and won't say.
     turns: &'a dyn Fn() -> Option<usize>,
     /// Fetches what the new daemon needs, within a limit.
-    prepare: &'a dyn Fn(),
+    prepare: &'a dyn Fn() -> Result<(), String>,
     /// Stops a daemon launchd does not run.
     stop_leftover: &'a dyn Fn(),
     /// Runs a plain `up` with these flags too, which starts the daemon or, with `--check`, says
@@ -349,7 +349,7 @@ impl Restart<'_> {
         // This is the new build, so the Desk it pins may not be here yet. The old daemon serves
         // while it downloads; with none answering, nobody should wait for that.
         if (self.started)() > 0 {
-            (self.prepare)();
+            (self.prepare)().map_err(|why| (format!("nothing was stopped: {why}"), refused()))?;
         }
         let gone = service.unload(self.run, self.pause);
         // With the job still loaded, launchd may run a daemon of its own, and starts it again.
@@ -477,7 +477,9 @@ impl Restart<'_> {
         let again = format!("`ouro stop --agent {agent}`, then `ouro up --agent {agent}`");
         // The old daemon serves while what the new one needs downloads, and another restart may
         // replace it meanwhile.
-        (self.prepare)();
+        if let Err(why) = (self.prepare)() {
+            return self.failed(format!("nothing was stopped: {why}"), refused());
+        }
         if (self.started)() > old {
             return self.reload_senses();
         }
@@ -612,7 +614,7 @@ mod tests {
                     self.started.set(if self.works { 200 } else { 100 });
                     Ok(())
                 },
-                prepare: &|| self.calls.borrow_mut().push("launchctl (desk)".into()),
+                prepare: &|| self.run("launchctl", &["(desk)"]).map(drop),
                 stop_leftover: &|| self.calls.borrow_mut().push("launchctl (leftover)".into()),
                 up: &|more| {
                     self.run("up", more)?;
@@ -707,6 +709,21 @@ mod tests {
 
         let why = problem(&by_hand(false, &plain).with(|here| here.ask()));
         assert!(why.contains("from before still runs"), "{why}");
+    }
+
+    #[test]
+    fn unfinished_desk_setup_leaves_the_old_daemon_running() {
+        for mac in [Mac::new(true), by_hand(true, "--foreground")] {
+            let mac = mac.failing("launchctl (desk)", 1);
+            let why = problem(&mac.with(|here| here.replace(100)));
+            assert!(why.contains("nothing was stopped"), "{why}");
+            let calls = mac.calls.borrow();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| c.contains("bootout") || c.contains("(leftover)"))
+            );
+        }
     }
 
     #[test]

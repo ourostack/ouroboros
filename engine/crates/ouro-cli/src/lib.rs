@@ -68,7 +68,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -2499,7 +2499,17 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let daemon = if uses_synthetic {
             daemon
         } else {
-            prepare_desk(&daemon, DESK_AT_START);
+            if let Err(why) = prepare_desk(&daemon, DESK_AT_START) {
+                return refused(Box::new(failure(
+                    "up",
+                    "desk_startup_error",
+                    why,
+                    format!(
+                        "check the connection to GitHub and run `{TOOL_NAME} up --bundle {} --foreground`",
+                        root.display()
+                    ),
+                )));
+            }
             daemon.with_desk(user_home_dir())
         };
         #[cfg(windows)]
@@ -3881,24 +3891,25 @@ fn read_bundle_manifest_meta(bundle_dir: &Path) -> Option<(Option<String>, bool)
     Some((name, is_library))
 }
 
-/// How long a starting daemon waits for Node and its Desk.
-const DESK_AT_START: Duration = Duration::from_secs(10);
-/// How long `up` waits for the daemon it started: those, then 15 seconds to start.
-const UP_ANSWERS: Duration = DESK_AT_START.saturating_add(Duration::from_secs(15));
+/// 10 s: Copilot 2026-12-27, keep the old wait for Node, which only runs servers; derived.
+const NODE_AT_START: Duration = Duration::from_secs(10);
+/// 60 s: Copilot 2026-12-27, give a cold `up` the same deadline as a restart; derived.
+const UP_ANSWERS: Duration = restart_cli::COMES_BACK;
+/// 45 s: Copilot 2026-12-27, reserve the usual 15 seconds for the rest of startup; derived.
+const DESK_AT_START: Duration = UP_ANSWERS.saturating_sub(Duration::from_secs(15));
 
-/// Gets Node, which Desk and many tool servers run on, if this computer lacks it, makes the agent's
-/// own desk, and fetches the Desk this build pins and the plugins the agent names, before a daemon starts. The daemon starts without
-/// them when that takes longer than `limit` or fails. Node is tried until it comes, and the servers
-/// that wait for it then start; Desk's own servers get it if it isn't there when they start.
-fn prepare_desk(daemon: &Daemon, limit: Duration) {
+/// Fetch the pinned Desk and named plugins before `with_desk` takes the first skill snapshot.
+/// An offline agent can still start after a failed fetch, but not partway through a slow one.
+fn prepare_desk(daemon: &Daemon, limit: Duration) -> Result<(), String> {
     /// As long as a voice note's or a video's tools wait (`MediaPolicy::set_up_retry`).
     const TRY_AGAIN: Duration = Duration::from_secs(60);
     let home = user_home_dir();
     let agent = &daemon.bundle().agent;
     let (desk, plugins) = (agent.desk, agent.plugins.clone());
     let own = daemon.bundle().root().join("desk");
-    let (done, fetched) = std::sync::mpsc::channel();
-    let node_done = done.clone();
+    let (node_done, node) = mpsc::channel();
+    let (done, fetched) = mpsc::channel();
+    let start = Instant::now();
     std::thread::spawn(move || {
         let tools = ouro_core::tools::Tools::of_this_computer();
         while tools.can_get("node") {
@@ -3921,24 +3932,49 @@ fn prepare_desk(daemon: &Daemon, limit: Duration) {
             desk::fetch(&home, desk, &plugins)
         }));
     });
-    let until = Instant::now() + limit;
-    // Node and Desk, whichever comes first.
-    let both =
-        [(); 2].map(|()| fetched.recv_timeout(until.saturating_duration_since(Instant::now())));
-    let why = both.into_iter().find_map(|got| match got {
-        Ok(got) => got.err(),
-        Err(_) => Some("the download is slow and goes on in the background".into()),
-    });
-    let Some(why) = why else { return };
-    daemon.telemetry_sink().emit(
-        ouro_core::telemetry::TelemetryEvent::new(
-            "daemon",
-            "desk_not_ready",
-            ouro_core::telemetry::Level::Warn,
-            daemon.clock().now_ms(),
-        )
-        .attr("error", why),
-    );
+    finish_desk(node, fetched, start, limit, |why| {
+        daemon.telemetry_sink().emit(
+            ouro_core::telemetry::TelemetryEvent::new(
+                "daemon",
+                "desk_not_ready",
+                ouro_core::telemetry::Level::Warn,
+                daemon.clock().now_ms(),
+            )
+            .attr("error", why),
+        );
+    })
+}
+
+fn finish_desk(
+    node: mpsc::Receiver<Result<(), String>>,
+    fetched: mpsc::Receiver<Result<(), String>>,
+    start: Instant,
+    limit: Duration,
+    mut warn: impl FnMut(String),
+) -> Result<(), String> {
+    match node.recv_timeout(NODE_AT_START.min(limit).saturating_sub(start.elapsed())) {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => warn(why),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            warn("Node is still downloading in the background".into());
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            warn("Node setup stopped without reporting a result".into());
+        }
+    }
+    match fetched.recv_timeout(limit.saturating_sub(start.elapsed())) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(why)) => {
+            warn(why);
+            Ok(())
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err("Desk and plugin setup did not finish before the startup deadline".into())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Desk and plugin setup stopped without reporting a result".into())
+        }
+    }
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
@@ -6522,6 +6558,55 @@ fn record_cli_use(p: &Parsed, exit: i32) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_cannot_admit_a_turn_while_desk_is_still_loading() {
+        let (node_done, node) = mpsc::channel();
+        let (_held, fetched) = mpsc::channel();
+        node_done.send(Err("Node unavailable".into())).unwrap();
+        node_done.send(Ok(())).unwrap();
+        let mut warnings = Vec::new();
+        let result = finish_desk(node, fetched, Instant::now(), Duration::ZERO, |why| {
+            warnings.push(why);
+        });
+        assert_eq!(warnings, ["Node unavailable"]);
+        assert!(result.unwrap_err().contains("deadline"));
+    }
+
+    #[test]
+    fn lost_setup_workers_are_not_reported_as_a_successful_fetch() {
+        let (_, node) = mpsc::channel();
+        let (_, fetched) = mpsc::channel();
+        let mut warnings = Vec::new();
+        let result = finish_desk(node, fetched, Instant::now(), DESK_AT_START, |why| {
+            warnings.push(why);
+        });
+        assert!(warnings[0].contains("Node setup stopped"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("Desk and plugin setup stopped")
+        );
+    }
+
+    #[test]
+    fn desk_can_arrive_after_nodes_deadline_and_a_finished_failure_allows_offline_work() {
+        for result in [Ok(()), Err("offline".to_string())] {
+            let (_held, node) = mpsc::channel();
+            let (done, fetched) = mpsc::channel();
+            let mut warnings = Vec::new();
+            let start = Instant::now() - NODE_AT_START;
+            finish_desk(node, fetched, start, DESK_AT_START, |why| {
+                if warnings.is_empty() {
+                    done.send(result.clone()).unwrap();
+                }
+                warnings.push(why);
+            })
+            .unwrap();
+            assert!(warnings[0].contains("Node"));
+            assert_eq!(warnings.get(1), result.as_ref().err());
+        }
+    }
 
     #[test]
     fn an_update_names_an_agent_whose_daemon_did_not_answer() {
