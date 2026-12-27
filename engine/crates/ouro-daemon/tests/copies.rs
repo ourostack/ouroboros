@@ -2714,19 +2714,23 @@ fn each_teams_or_a2a_message_is_answered_once_where_it_arrived_while_the_other_c
 
     let mut w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
-    let (overlap, pending) = mpsc::channel();
+    let (overlap, answers) = mpsc::channel();
     w.overlap = Some(overlap);
     let reach = w.reach(&[&a, &b]);
-    // Drop the receiver before the senses join their workers, even on an assertion failure.
-    let answers = pending;
     w.pass(3 * MINUTE, &[&a, &b]);
     let sealed = reach.peer_message("question two");
-    let teams = reach.teams_to(&a, &reach.teams_message("one"), w.clock.now_ms());
-    let a2a = reach.a2a_to(&b, &sealed);
-
-    together(&answers, [TeamsHost, A2aHost], ANSWER_WAIT).expect("only one host could send");
-    together(&answers, [TeamsChat, A2aPeer], ANSWER_WAIT).expect("only one post arrived");
-    drop(answers);
+    // An answer can reach the host's writer before the inbound acknowledgement on that same
+    // connection. Neither submission may block the other or the release of the answers.
+    let (teams, a2a) = std::thread::scope(|scope| {
+        let teams =
+            scope.spawn(|| reach.teams_to(&a, &reach.teams_message("one"), w.clock.now_ms()));
+        let a2a = scope.spawn(|| reach.a2a_to(&b, &sealed));
+        together(&answers, [TeamsHost, A2aHost], ANSWER_WAIT).expect("only one host could send");
+        together(&answers, [TeamsChat, A2aPeer], ANSWER_WAIT).expect("only one post arrived");
+        // Also dropped on panic, before the scope joins either sender.
+        drop(answers);
+        (teams.join().unwrap(), a2a.join().unwrap())
+    });
     for copy in [&a, &b] {
         assert!(copy.host.wait_idle(ANSWER_WAIT), "{}", copy.machine);
     }
