@@ -212,6 +212,14 @@ impl IMessageHandler {
         self
     }
 
+    /// Opens the delivery log before anyone waits on a text: creating it is most of a first
+    /// send's disk waits (#3691). A failure is logged here, and the first send tries again.
+    pub(crate) fn open_delivery_book(&self) {
+        if let Err(e) = self.delivery_book(&mut lock(&self.deliveries)) {
+            self.emit("delivery_log_not_open", Level::Warn, &e.message);
+        }
+    }
+
     fn delivery_book<'a>(&self, book: &'a mut Option<Book>) -> Result<&'a Book, RpcError> {
         match book {
             Some(open) => Ok(open),
@@ -1429,6 +1437,39 @@ mod tests {
             code::UNCONFIRMED
         );
         assert_eq!(lock(&sent).len(), 2);
+    }
+
+    #[test]
+    fn the_delivery_book_is_open_from_the_start_and_flushes_every_commit() {
+        use crate::{IMessageConfig, IMessageSense};
+        use ouro_sense_sdk::{Limits, MemorySink, testing::MockHost};
+        use std::path::Path;
+
+        let (url, _sent) = bluebubbles();
+        let dir = tempfile::tempdir().unwrap();
+        let telemetry = Arc::new(MemorySink::default());
+        let start = |dir: &Path| {
+            let cfg = IMessageConfig::new("127.0.0.1:0", &url, "pass", "hook", dir.into());
+            let (_host, connector) = MockHost::new("tok", Limits::default(), true);
+            let sink = Arc::clone(&telemetry) as Arc<dyn TelemetrySink>;
+            IMessageSense::start(cfg, "tok", Arc::new(connector), sink).unwrap()
+        };
+        let not_open = || telemetry.names().contains(&"delivery_log_not_open".into());
+
+        let sense = start(dir.path());
+        assert!(!not_open());
+        assert!(Book::open(Some(dir.path())).is_err(), "it is held already");
+        sense.stop();
+
+        let other = tempfile::tempdir().unwrap();
+        let book = Book::open(Some(other.path())).unwrap();
+        // A write-ahead log that is flushed at every commit: 2 is FULL.
+        assert_eq!(book.durability(), ("wal".into(), 2));
+
+        let broken = tempfile::tempdir().unwrap();
+        std::fs::write(broken.path().join("deliveries.db"), b"not a database").unwrap();
+        start(broken.path()).stop();
+        assert!(not_open(), "{:?}", telemetry.names());
     }
 
     #[test]
