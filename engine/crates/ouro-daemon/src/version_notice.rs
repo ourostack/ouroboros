@@ -253,7 +253,7 @@ mod tests {
         };
         assert_eq!(
             notice("v2-alpha.9", "v2-2.0.0", log()),
-            "Ouroboros updated from v2-alpha.9 to v2-2.0.0.\n- A lost reply is retried.\n- New search tool."
+            "Ouroboros updated from v2-alpha.9 to v2-2.0.0.\n- A lost reply is retried.\n- New search tool.\n- Third item."
         );
         assert_eq!(
             notice("v2-2.0.1", "v2-2.0.0", log()),
