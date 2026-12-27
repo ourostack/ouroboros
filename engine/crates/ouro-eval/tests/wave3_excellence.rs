@@ -13,7 +13,6 @@
 //! 5. `read_file`, `grep` and `edit_file` page, search and explain a miss the way agents used to
 //!    Claude Code and Pi expect.
 
-use ouro_core::outside::unmarked;
 use ouro_core::telemetry::TelemetryEvent;
 use ouro_core::{
     CancelToken, ContentBlock, Effect, ManualClock, Message, ModelError, ModelEvent, ModelExecutor,
@@ -220,7 +219,7 @@ fn results(message: &Message) -> Vec<(String, String, bool)> {
                 ..
             } => Some((
                 tool_use_id.clone(),
-                unmarked(content).to_string(),
+                ouro_core::outside::unmarked(content).to_string(),
                 *is_error,
             )),
             _ => None,

@@ -263,7 +263,9 @@ fn words_a_sense_brings_from_outside_are_marked_with_who_sent_them() {
     let rig = rig_with_friends(
         FnRunner::new(move |req, _| {
             h.lock().unwrap().push(req.text.clone());
-            if req.clean_context || !req.text.contains("Kit's order") {
+            // The notice's turn quotes the email that never got its answer.
+            let opened = req.text.contains("Kit's order") && !req.text.contains("A new sender");
+            if req.clean_context || !opened {
                 return TurnReply::Silent;
             }
             g.pass();
@@ -344,8 +346,11 @@ fn words_a_sense_brings_from_outside_are_marked_with_who_sent_them() {
         ),
         "{asked}"
     );
+    let (owed, own) = notice.rsplit_once("</outside>").unwrap();
+    let quoted = open.replace("<outside", "  > <outside") + "  > Kit's order\n";
+    assert!(owed.contains(&quoted), "{notice}");
     assert!(
-        notice.contains("A new sender") && !notice.contains("<outside"),
+        own.contains("A new sender") && !own.contains("<outside"),
         "{notice}"
     );
     assert!(
