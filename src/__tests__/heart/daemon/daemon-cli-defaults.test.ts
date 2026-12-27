@@ -1894,7 +1894,10 @@ describe("daemon CLI default dependency branches", () => {
       getAgentDaemonLoggingConfigPath: () => "/tmp/AgentBundles/slugger.ouro/state/daemon/logging.json",
     }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent: vi.fn() }))
-    vi.doMock("fs", () => ({ readdirSync: vi.fn(() => []), readFileSync: vi.fn(), existsSync: vi.fn(() => false), unlinkSync: vi.fn() }))
+    vi.doMock("fs", () => ({
+      readdirSync: vi.fn(() => []), readFileSync: vi.fn(), existsSync: vi.fn(() => false), unlinkSync: vi.fn(),
+      readlinkSync: vi.fn(() => { throw Object.assign(new Error("no CurrentVersion link"), { code: "ENOENT" }) }),
+    }))
 
     const { createDefaultOuroCliDeps, runOuroCli } = await import("../../../heart/daemon/daemon-cli")
     const deps = createDefaultOuroCliDeps("/tmp/daemon.sock")
