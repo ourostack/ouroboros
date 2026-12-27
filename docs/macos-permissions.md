@@ -14,6 +14,8 @@ macOS asks before a program reaches some of the owner's data. Grant the permissi
 
 macOS remembers a grant by who signed the program and the identifier it was signed with. Every release after v2-alpha.68 signs `ouro-v2` as `bot.ouro.ouro-v2` and each sense as `bot.ouro.sense-<name>`, with Ouro's Developer ID (team 743GT2AJ24), so a grant given to one release holds for the next.
 
+Jobs that are still running when an update lands keep their permissions too. The update that first installs this fix is still done by the older updater, so jobs running during that one lose theirs; start them again.
+
 - **Coming from v2-alpha.68 or older:** those builds were unsigned, so grant once more after the first signed release. Remove the old `ouro-v2` entry before you add the new one.
 - **A build made on the Mac** (`ouro-v2 update --from-main`) isn't signed and gets none of the release's grants. They are back once a release is installed again.
 

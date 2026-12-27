@@ -1,6 +1,6 @@
 //! The build before the installed one, and `ouro-v2 rollback`, which goes back to it.
 //!
-//! Every install that replaces a build moves it to [`folder`], inside the install's own folder, so
+//! Every install that replaces a build keeps it in [`folder`], inside the install's own folder, so
 //! two installs on one machine never mix. Going back to an older build, with `rollback` or with
 //! `update --version`, also leaves a [`Hold`] there: the hourly job ([`crate::auto_update`])
 //! installs nothing until it runs out. The next build someone installs ends it, because each
