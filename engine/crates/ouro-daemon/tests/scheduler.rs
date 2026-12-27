@@ -560,6 +560,57 @@ fn due_task(id: &str, at: u64, one_shot: bool) -> ScheduledTask {
     }
 }
 
+/// Can't be reached until `back`.
+struct ModelOut {
+    inner: RecordingModel,
+    back: std::sync::atomic::AtomicBool,
+}
+
+impl ModelExecutor for ModelOut {
+    fn complete(&self, r: &ModelRequest, c: &CancelToken) -> Result<ModelStream, ModelError> {
+        if self.back.load(Ordering::SeqCst) {
+            return self.inner.complete(r, c);
+        }
+        Err(ModelError::Unavailable("down for now".into()))
+    }
+}
+
+/// What such a task has to tell reaches no one else, so an outage longer than its three tries
+/// must not end it.
+#[test]
+fn a_one_shot_that_tells_no_one_waits_out_a_model_that_cannot_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = make_bundle(dir.path(), "outage", json!({}));
+    let start = parse_iso8601_utc_ms("2026-12-10T00:00:00Z").unwrap();
+    let clock = Arc::new(ManualClock::new(start));
+    let daemon = Arc::new(Daemon::open(&root).unwrap().with_clock(clock.clone()));
+    let store = daemon.arc_store().unwrap();
+    store
+        .create_scheduled_task(&due_task("wake", start, true))
+        .unwrap();
+    let model = Arc::new(ModelOut {
+        inner: RecordingModel::new(),
+        back: false.into(),
+    });
+    let executor = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let scheduler = BackgroundScheduler::new(daemon, executor, SchedulerConfig::default());
+    let task = || store.get_scheduled_task("wake").unwrap().unwrap().body;
+    let mut waits = Vec::new();
+    for _ in 0..6 {
+        assert_eq!(scheduler.tick().tasks_ran, ["wake"]);
+        let task = task();
+        assert_eq!(task.status, "active", "given up on after {waits:?}");
+        let wait_ms = task.next_run_ms.unwrap() - ouro_core::Clock::now_ms(&*clock);
+        waits.push(wait_ms / 60_000);
+        clock.advance(wait_ms);
+    }
+    assert_eq!(waits, [1, 5, 5, 5, 5, 5]);
+    model.back.store(true, Ordering::SeqCst);
+    assert_eq!(scheduler.tick().tasks_ran, ["wake"]);
+    assert_eq!(task().status, "completed");
+    assert_eq!(model.inner.count(), 1);
+}
+
 const HEARTBEAT: &str =
     "---\ntitle: Heartbeat\ncadence: 2h\nstatus: active\n---\nSweep the lanes.\n";
 
