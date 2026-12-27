@@ -3650,6 +3650,89 @@ fn tapback_from(copy: &Copy, input: &Value) -> JoinHandle<ouro_core::ToolOutcome
 }
 
 #[test]
+fn an_unsupported_tapback_does_not_cost_the_person_the_text() {
+    let w = World::new();
+    let copy = w.start("mini");
+    let mut input = json!({"sense":"imessage","conversation_id":"chat-ari","react":"heart","react_to":"photo","text":"At seven."});
+    let sent = tapback_from(&copy, &input).join().unwrap();
+    assert!(!sent.is_error, "{}", sent.content);
+    let receipt: Value = serde_json::from_str(&sent.content).unwrap();
+    println!("send_message: {receipt}");
+    assert_eq!(receipt["delivered"], true);
+    assert_eq!(receipt["message_id"], "sent");
+    assert_eq!(receipt["reacted"], false);
+    assert!(
+        receipt["reaction_error"]
+            .as_str()
+            .unwrap()
+            .contains("does not support reactions")
+    );
+    input["text"] = Value::Null;
+    let refused = tapback_from(&copy, &input).join().unwrap();
+    assert!(refused.is_error && refused.content.contains("does not support reactions"));
+    assert_eq!(*copy.sent.lock().unwrap(), ["At seven."]);
+}
+
+#[test]
+fn a_tapback_receipt_cannot_be_relabelled_for_a_different_chat() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let input = json!({"sense":"teams","conversation_id":"room-a","text":"At seven.","react":"heart","react_to":"photo"});
+    let local = tapback_from(&first, &input).join().unwrap();
+    assert!(!local.is_error, "{}", local.content);
+    let key = first
+        .store
+        .list_side_effects(None)
+        .unwrap()
+        .into_iter()
+        .find(|r| {
+            r.idempotency_key
+                .starts_with("tool:send_message:session-1:")
+        })
+        .unwrap()
+        .idempotency_key;
+    let forward = |copy: &Copy, request: Value| {
+        let copies = Arc::clone(&copy.copies);
+        let key = key.clone();
+        until_sent(
+            &w,
+            &[&first, &second],
+            std::thread::spawn(move || {
+                copies.send_through_another(
+                    For::SendMessage,
+                    "session-1",
+                    Trust::Family,
+                    &key,
+                    &request,
+                    &[],
+                    &CancelToken::new(),
+                )
+            }),
+        )
+    };
+    for field in ["conversation_id", "react_to", "react", "text"] {
+        let mut changed = input.clone();
+        changed[field] = json!("different");
+        let result = forward(&second, changed);
+        assert!(result.is_err(), "reused key, changed {field}: {result:?}");
+    }
+    let no_tap = json!({"sense":"teams","conversation_id":"room-b","text":"At seven."});
+    assert!(forward(&second, no_tap).is_err());
+    for copy in [&second, &second, &first] {
+        let same = forward(copy, input.clone()).unwrap();
+        let receipt: Value = serde_json::from_str(&same).unwrap();
+        assert_eq!(receipt["conversation_id"], "room-a");
+        assert_eq!(receipt["delivered"], true);
+        assert_eq!(receipt["reacted"], true);
+        let mut changed = input.clone();
+        changed["conversation_id"] = json!("room-b");
+        let error = forward(copy, changed).unwrap_err();
+        println!("Changed destination: {}; original: {receipt}", error.why);
+        assert!(!error.why.contains("delivered"));
+    }
+    assert_eq!(*teams.sent.lock().unwrap(), ["At seven.", "heart on photo"]);
+}
+
+#[test]
 fn a_tapback_made_before_takeover_is_not_toggled_by_the_other_copy() {
     let (w, first, second, teams) = teams_on_the_first();
     let mut input =

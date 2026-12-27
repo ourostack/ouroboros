@@ -212,6 +212,23 @@ pub(crate) const TAPBACK_UNCONFIRMED: &str =
 const TAPBACK_BINDING: &str = "tapback:";
 
 impl Tapback<'_> {
+    // A retry that omits the tapback must not be mistaken for a plain text call.
+    pub(crate) const KEY_SUFFIX: &str = ".tapback";
+
+    /// The copy receiving a send sees file identities, not the original paths.
+    fn request(&self, to: &Destination<'_>, text: &str, files: &[(&str, &str)]) -> String {
+        json!([
+            to.sense,
+            to.conversation_id,
+            to.in_reply_to,
+            text,
+            files,
+            self.name,
+            self.target
+        ])
+        .to_string()
+    }
+
     // The copy that takes over a call knows its forwarding id, not the original session's
     // action key. Use that same id even when the originating machine can send locally.
     fn action(&self, dispatch: &str) -> String {
@@ -245,6 +262,37 @@ impl Tapback<'_> {
         }
     }
 
+    /// The text queue owns the words and their deadline, never the tapback.
+    pub(crate) fn complete(&self, input: &Value, result: String) -> Result<String, String> {
+        let mut receipt: Value = serde_json::from_str(&result).map_err(|e| {
+            format!("Invalid send receipt ({e}); check the chat before sending again.")
+        })?;
+        if !receipt.is_object() {
+            return Err("Invalid send receipt; check the chat before sending again.".into());
+        }
+        if receipt["queued"] != true {
+            let to = destination(input)?;
+            let went = destination(&receipt)?;
+            if to.sense != went.sense
+                || to.conversation_id != went.conversation_id
+                || receipt["reacted"].is_boolean()
+                    && (receipt["react"] != self.name || receipt["react_to"] != self.target)
+            {
+                return Err("This receipt belongs to another message or reaction. Check the chat before sending again.".into());
+            }
+        }
+        if receipt["reacted"].is_boolean() {
+            return Ok(result);
+        }
+        let why = if receipt["queued"] == true {
+            "This peer does not support reactions. Only the text is queued."
+        } else {
+            TAPBACK_UNCONFIRMED
+        };
+        self.note(&mut receipt, Err(why.into()));
+        Ok(receipt.to_string())
+    }
+
     pub(crate) fn replay(&self, receipt: &mut Value, confirmed: bool) {
         receipt["replayed"] = json!(true);
         self.note(
@@ -254,6 +302,28 @@ impl Tapback<'_> {
                 .ok_or_else(|| TAPBACK_UNCONFIRMED.into()),
         );
     }
+}
+
+#[test]
+fn a_queued_peer_text_keeps_its_deadline_and_does_not_queue_the_tapback() -> Result<(), String> {
+    let input = json!({"sense":"a2a","conversation_id":"peer","react":"heart","react_to":"photo"});
+    let tap = tapback(&input)?.ok_or("missing tapback")?;
+    let waiting = json!({"queued":true,"delivered":false,"retry_until":"2026-12-27T12:30:00Z","detail":"Don't resend."});
+    let result = tap.complete(&input, waiting.to_string())?;
+    println!("send_message: {result}");
+    let receipt: Value = serde_json::from_str(&result).map_err(|e| e.to_string())?;
+    for (key, value) in waiting.as_object().ok_or("missing fields")? {
+        assert_eq!(receipt[key], *value);
+    }
+    assert_eq!(receipt["reacted"], false);
+    assert_eq!(receipt["react_to"], "photo");
+    assert!(
+        receipt["reaction_error"]
+            .as_str()
+            .is_some_and(|s| s.contains("does not support reactions"))
+    );
+    assert!(receipt.get("message_id").is_none());
+    Ok(())
 }
 
 fn infer_session_sense(session_id: &str) -> String {
@@ -1244,6 +1314,22 @@ impl DaemonTools {
         cancel: &CancelToken,
     ) -> Result<String, String> {
         ctx.needs_friend("send_message")?;
+        let tap = tapback(input)?;
+        let result = self.dispatch_message(input, call_id, ctx, cancel, tap.as_ref())?;
+        match tap {
+            Some(tap) => tap.complete(input, result),
+            None => Ok(result),
+        }
+    }
+
+    fn dispatch_message(
+        &self,
+        input: &Value,
+        call_id: &str,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+        tap: Option<&Tapback<'_>>,
+    ) -> Result<String, String> {
         let to = destination(input)?;
         let (sense, conversation_id) = (to.sense, to.conversation_id);
         let text = match &input["text"] {
@@ -1254,7 +1340,6 @@ impl DaemonTools {
         let files = outbound_files(&input["attachments"])?;
         let message = ouro_core::waiting::sends_message(input);
         let action = action_id(ctx, call_id);
-        let tap = tapback(input)?;
         if !files.is_empty() && ctx.trust < Trust::Family {
             return Err(format!(
                 "`send_message` attachments read files on this machine, which needs Family trust; \
@@ -1269,11 +1354,20 @@ impl DaemonTools {
                 .prepare_attachments(&files)
                 .map_err(|e| e.to_string())?
         };
-        let idempotency_key = match (message, &tap) {
-            (true, _) => self.send_message_key(&ctx.session_id, action, &to, text, &attachments),
-            (false, Some(tap)) => {
-                let content = json!([sense, conversation_id, tap.target, tap.name]);
-                self.call_key("react", &ctx.session_id, action, &content.to_string())
+        let idempotency_key = match (message, tap) {
+            (true, None) => self.send_message_key(&ctx.session_id, action, &to, text, &attachments),
+            (_, Some(tap)) => {
+                let files: Vec<_> = attachments
+                    .iter()
+                    .map(|f| (f.sha256.as_str(), f.name.as_str()))
+                    .collect();
+                let tool = if message { "send_message" } else { "react" };
+                self.call_key(
+                    tool,
+                    &ctx.session_id,
+                    action,
+                    &tap.request(&to, text, &files),
+                ) + Tapback::KEY_SUFFIX
             }
             (false, None) => {
                 return Err("Give `text`, `attachments`, or `react` with `react_to`.".into());
@@ -1303,7 +1397,7 @@ impl DaemonTools {
         // Only after the text went out or was handed over. A tapback failure must not
         // turn that receipt into a failed send and invite a second copy of the text.
         let finish = |host: &Host, mut receipt: Value| -> Result<String, String> {
-            if let Some(tap) = &tap {
+            if let Some(tap) = tap {
                 let dispatch = if made_here {
                     Copies::call_id(&ctx.session_id, &idempotency_key)
                 } else {
@@ -2481,6 +2575,22 @@ pub(crate) fn phone_key(session_id: &str, call_id: &str, input: &Value) -> Strin
 /// The key `send_message` call `call_id` sends under, its files being those `input` names by what
 /// they hold. `None` when `input` names no destination.
 pub(crate) fn sent_key(session_id: &str, call_id: &str, input: &Value) -> Option<String> {
+    if let Some(tap) = tapback(input).ok()? {
+        let files = input["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| Some((f["sha256"].as_str()?, f["name"].as_str()?)))
+            .collect::<Option<Vec<_>>>()?;
+        let text = input["text"].as_str().unwrap_or_default();
+        let content = tap.request(&destination(input).ok()?, text, &files);
+        let tool = if ouro_core::waiting::sends_message(input) {
+            "send_message"
+        } else {
+            "react"
+        };
+        return Some(retry_key(tool, session_id, call_id.trim(), &content) + Tapback::KEY_SUFFIX);
+    }
     let mut content = sent_content(
         &destination(input).ok()?,
         input["text"].as_str().unwrap_or_default(),

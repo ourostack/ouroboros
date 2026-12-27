@@ -14,7 +14,7 @@
 
 use super::*;
 use crate::hands::tools::{
-    TAPBACK_UNCONFIRMED, destination, phone_key, said_receipt, sent_key, tapback,
+    TAPBACK_UNCONFIRMED, Tapback, destination, phone_key, said_receipt, sent_key, tapback,
 };
 use crate::heart::monitors::ANOTHER_MACHINE;
 use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
@@ -227,6 +227,22 @@ fn wants_files(tool: For, input: &Value) -> bool {
 /// `session` as another machine knows it, never taken for one of its own.
 fn abroad(session: &str) -> String {
     format!("{session} on another machine")
+}
+
+/// Reaction-bearing sends are always keyed by the tool. Check the entire request before
+/// reading a cached answer or asking another machine to make the call.
+fn check_tapback_key(session: &str, key: &str, input: &Value) -> Result<(), String> {
+    let marked = (key.starts_with("tool:send_message:") || key.starts_with("tool:react:"))
+        && key.ends_with(Tapback::KEY_SUFFIX);
+    if tapback(input)?.is_none() && !marked {
+        return Ok(());
+    }
+    let action = key.rsplit(':').nth(1);
+    let expected = action.and_then(|id| sent_key(session, id, input));
+    if expected.as_deref() != Some(key) {
+        return Err("This key does not match this message and reaction. Check the original request before sending again.".into());
+    }
+    Ok(())
 }
 
 /// Why there is no receipt.
@@ -533,6 +549,12 @@ impl Copies {
         files: &[OutboundMedia],
         cancel: &CancelToken,
     ) -> Result<String, NoReceipt> {
+        if tool == For::SendMessage {
+            check_tapback_key(session, key, input).map_err(|why| NoReceipt {
+                why,
+                never_sent: false,
+            })?;
+        }
         let going_up = FILES_LIMIT * u32::from(!files.is_empty());
         let _within = cancel.within(going_up + Duration::from_millis(WAIT) + GIT_LIMIT);
         let sent = self.store.get_side_effect(key).ok().flatten();
@@ -1221,7 +1243,7 @@ impl Copies {
         if let Some(row) = primary
             && row.action == SENT_ELSEWHERE
         {
-            return Some(Ok(row.receipt.as_ref()?.to_string()));
+            return Some(tap.complete(input, row.receipt.as_ref()?.to_string()));
         }
         let confirmed = match tap.confirmed(&self.store, dispatch) {
             Ok(status) => status,
@@ -1249,6 +1271,15 @@ impl Copies {
     ) -> Option<Result<String, String>> {
         if call.tool.is_safe_again() {
             return None;
+        }
+        if call.tool == For::SendMessage {
+            let session = call
+                .session
+                .strip_suffix(" on another machine")
+                .unwrap_or(&call.session);
+            if let Err(why) = check_tapback_key(session, &call.key, &call.input) {
+                return Some(Err(why));
+            }
         }
         let unsure = || Err("it was tried here before, and nothing says how it ended".into());
         if call.tool == For::SendMessage

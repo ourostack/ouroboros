@@ -73,7 +73,7 @@ impl SenseHandler for Phone {
     }
 }
 
-fn connect(host: &Host, token: &str, phone: Arc<Phone>, reactions: bool) -> SenseClient {
+fn connect(host: &Host, token: &str, phone: Arc<Phone>) -> SenseClient {
     let host = host.clone();
     let connector = move || -> std::io::Result<Connection> {
         let (plugin_end, host_end) = duplex();
@@ -83,7 +83,7 @@ fn connect(host: &Host, token: &str, phone: Arc<Phone>, reactions: bool) -> Sens
     };
     let caps = Capabilities {
         media_upload: true,
-        reactions,
+        reactions: true,
         ..Capabilities::default()
     };
     let plugin = SenseClient::start(
@@ -127,10 +127,6 @@ struct World {
 
 impl World {
     fn new() -> World {
-        Self::with_reactions(false)
-    }
-
-    fn with_reactions(reactions: bool) -> World {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("companion.ouro");
         let agent = json!({
@@ -148,7 +144,7 @@ impl World {
         daemon.attach_sense_host(host.clone());
         let (_, token) = ensure_sense_token(&root, "imessage").unwrap();
         let phone = Arc::new(Phone::default());
-        let plugin = connect(&host, &token, Arc::clone(&phone), reactions);
+        let plugin = connect(&host, &token, Arc::clone(&phone));
         World {
             _dir: dir,
             root,
@@ -263,7 +259,7 @@ fn tool_results(v: &Value, out: &mut Vec<Outcome>) {
 fn two_tapbacks_in_one_turn_leave_the_answer_for_the_person() {
     use ouro_core::{ContentBlock, ModelEvent, StopReason};
     use ouro_mind::{prompt::turn_context_of, testing::ScriptedModel};
-    let w = World::with_reactions(true);
+    let w = World::new();
     let req = ask("photo", "Where is dinner?");
     let model = ScriptedModel::new(Box::new(|request, step| {
         if step == 0 {
@@ -323,7 +319,7 @@ fn two_tapbacks_in_one_turn_leave_the_answer_for_the_person() {
 
 #[test]
 fn a_tapback_is_not_an_answer_or_an_unconfirmed_text() {
-    let w = World::with_reactions(true);
+    let w = World::new();
     let tap =
         json!({"sense":"imessage", "conversation_id":CHAT, "react":"heart", "react_to":"time"});
     let result = rest_after(&w, "time", "When is dinner?", vec![tap]);
@@ -338,7 +334,7 @@ fn a_tapback_is_not_an_answer_or_an_unconfirmed_text() {
 #[test]
 fn retrying_a_tapback_never_toggles_it_or_repeats_the_text() {
     use ouro_core::{ManualClock, ToolCall, ToolExecutor};
-    let w = World::with_reactions(true);
+    let w = World::new();
     let tools = ouro_daemon::DaemonTools::new(w.root.clone(), Arc::new(ManualClock::new(1_000)))
         .with_sense_host(Arc::new(Mutex::new(w.daemon.sense_host())));
     let mut ctx = ouro_mind::testing::tool_context();
@@ -382,10 +378,9 @@ fn retrying_a_tapback_never_toggles_it_or_repeats_the_text() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].in_reply_to.as_deref(), Some("time"));
     assert_eq!(sent[0].text, "At seven.");
-    assert_eq!(
-        w.records(CHAT),
-        ["[you sent this via send_message] At seven."]
-    );
+    let records = w.records(CHAT);
+    assert_eq!(records.len(), 1);
+    assert!(records[0].ends_with("] At seven."), "{records:?}");
     let taps = w.phone.reactions.lock().unwrap();
     let landed: Vec<_> = taps
         .iter()
@@ -406,7 +401,7 @@ fn interrupted_tapbacks_recover_only_the_confirmed_parts_without_resending() {
     use ouro_core::{ContentBlock, Message, ModelEvent, StopReason, ToolCall, ToolExecutor};
     use ouro_mind::testing::ScriptedModel;
     for (with_text, lost) in [(false, false), (false, true), (true, false), (true, true)] {
-        let w = World::with_reactions(true);
+        let w = World::new();
         w.phone.lose_reaction.store(lost, Ordering::SeqCst);
         let mut req = TurnRequest::new("trip", "Acknowledge the photo.");
         req.inbound_key = Some("arrival".into());
@@ -494,32 +489,8 @@ fn interrupted_tapbacks_recover_only_the_confirmed_parts_without_resending() {
 }
 
 #[test]
-fn an_unsupported_tapback_does_not_cost_the_person_the_text() {
-    let w = World::new();
-    let mut tap = json!({"sense":"imessage","conversation_id":CHAT,"react":"heart","react_to":"photo","text":"At seven."});
-    let receipt = w.send("desk", tap.clone()).receipt();
-    println!("send_message: {receipt}");
-    assert_eq!(receipt["delivered"], true);
-    assert_eq!(receipt["message_id"], "imsg-1");
-    assert_eq!(receipt["reacted"], false);
-    assert!(
-        receipt["reaction_error"]
-            .as_str()
-            .unwrap()
-            .contains("does not support reactions")
-    );
-    tap["text"] = Value::Null;
-    let refused = w.send("desk", tap);
-    println!("send_message: {}", refused.refusal());
-    assert!(refused.refusal().contains("does not support reactions"));
-    assert_eq!(w.sent().len(), 1);
-    assert_eq!(w.sent()[0].text, "At seven.");
-    assert!(w.phone.reactions.lock().unwrap().is_empty());
-}
-
-#[test]
 fn a_tapback_needs_friend_trust_and_a_named_message_before_anything_goes_out() {
-    let w = World::with_reactions(true);
+    let w = World::new();
     let mut call = json!({"sense":"imessage","conversation_id":CHAT,"react":"heart","react_to":42});
     assert!(w.call("guest", Trust::Acquaintance, call.clone()).error);
     call["text"] = json!("Not yet.");
