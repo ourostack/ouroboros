@@ -1753,7 +1753,7 @@ impl Host {
     /// Whether hearing `m` takes something this computer is still getting.
     fn no_ear_yet(&self, m: &StagedMedia) -> bool {
         let transcriber = self.inner.config.media.transcriber.as_ref();
-        spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
+        spoken(&m.mime).is_some() && transcriber.is_some_and(|t| t.needs_setup())
     }
 
     /// While what opens a file is still being set up, its message goes ahead without what is in
@@ -1862,7 +1862,13 @@ impl Host {
                 // while downloading, and the last caller drops the result so a failure can retry.
                 let attempt = lock(&self.inner.files).speech_attempt();
                 attempt
-                    .get_or_init(|| if ear.ready() { Ok(()) } else { ear.set_up() })
+                    .get_or_init(|| {
+                        if ear.needs_setup() {
+                            ear.set_up()
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .clone()
             });
             let why = sees.and(hears).err().unwrap_or_default();
@@ -1872,6 +1878,9 @@ impl Host {
             }
             if why != said {
                 self.emit("files_not_ready", Level::Warn, &[("error", json!(why))]);
+            }
+            if !see && !self.no_ear_yet(&m) {
+                continue;
             }
             std::thread::sleep(media.set_up_retry);
         }

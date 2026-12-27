@@ -26,6 +26,11 @@ pub trait Transcriber: Send + Sync + fmt::Debug {
         true
     }
 
+    /// Only defer a note for something setup can fix. Manual repairs belong in its turn.
+    fn needs_setup(&self) -> bool {
+        !self.ready()
+    }
+
     /// Gets what is missing, or says why it can't.
     fn set_up(&self) -> Result<(), String> {
         Ok(())
@@ -68,8 +73,64 @@ pub struct Whisper {
     pub model_dirs: Vec<PathBuf>,
     pub model: Download,
     pub tools: Tools,
+}
+
+#[cfg(unix)]
+#[derive(PartialEq, Eq)]
+struct ModelStamp {
+    digest: String,
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified: std::time::SystemTime,
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+impl ModelStamp {
+    fn read(path: &Path, digest: &str) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.metadata().ok()?;
+        // Same-size rewrites can share a timestamp until this second ends.
+        let now = std::time::UNIX_EPOCH.elapsed().ok()?;
+        if i128::from(meta.ctime()) >= i128::from(now.as_secs()) {
+            return None;
+        }
+        Some(Self {
+            digest: digest.into(),
+            device: meta.dev(),
+            inode: meta.ino(),
+            bytes: meta.len(),
+            modified: meta.modified().ok()?,
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+fn checked_model(model: &Download, path: &Path) -> bool {
     #[cfg(unix)]
-    verified: std::sync::OnceLock<(String, std::fs::Metadata)>,
+    if let Some(stamp) = ModelStamp::read(path, &model.sha256) {
+        use std::sync::{Arc, Mutex, OnceLock};
+        // One shared model per process, including Doctor's concurrent fleet members.
+        // Only exchange the entry under the guard, never read a file under it.
+        type Check = Arc<OnceLock<bool>>;
+        static LAST: Mutex<Option<(ModelStamp, Check)>> = Mutex::new(None);
+        let check = {
+            let mut last = LAST
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*last {
+                Some((old, check)) if *old == stamp => check.clone(),
+                _ => {
+                    let check = Check::default();
+                    *last = Some((stamp, check.clone()));
+                    check
+                }
+            }
+        };
+        return *check.get_or_init(|| model.matches_digest(path));
+    }
+    model.matches_digest(path)
 }
 
 impl Whisper {
@@ -83,8 +144,6 @@ impl Whisper {
                 sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2".into(),
             },
             tools: Tools::of_this_computer(),
-            #[cfg(unix)]
-            verified: std::sync::OnceLock::new(),
         }
     }
 
@@ -104,9 +163,11 @@ impl Whisper {
     }
 
     fn find(&self) -> Result<WhisperCpp, Missing> {
-        let found = WhisperCpp::discover_in(&self.model_dirs, &self.tools.dirs)?;
-        self.check_model(&found.model)?;
-        Ok(found)
+        let model = find_model(&self.model_dirs);
+        if let Some(path) = &model {
+            self.check_model(path)?;
+        }
+        WhisperCpp::with_model(&self.model_dirs, &self.tools.dirs, model)
     }
 
     fn check_model(&self, path: &Path) -> Result<(), Missing> {
@@ -114,43 +175,19 @@ impl Whisper {
         if self.download_path().as_deref() != Some(path) {
             return Ok(());
         }
-        #[cfg(unix)]
-        let current = path.metadata().ok().filter(|meta| {
-            use std::os::unix::fs::MetadataExt;
-            // Two same-size rewrites can share a filesystem timestamp. Only remember a
-            // checksum once the file's change-time second has already ended.
-            std::time::UNIX_EPOCH
-                .elapsed()
-                .is_ok_and(|now| i128::from(meta.ctime()) < i128::from(now.as_secs()))
-        });
-        #[cfg(unix)]
-        if let (Some(meta), Some((sha, old))) = (&current, self.verified.get()) {
-            use std::os::unix::fs::MetadataExt;
-            if sha == &self.model.sha256
-                && meta.dev() == old.dev()
-                && meta.ino() == old.ino()
-                && meta.len() == old.len()
-                && meta.modified().ok() == old.modified().ok()
-                && meta.ctime() == old.ctime()
-                && meta.ctime_nsec() == old.ctime_nsec()
-            {
-                return Ok(());
-            }
-        }
-        if !self.model.matches_digest(path) {
+        if !checked_model(&self.model, path) {
             return Err(Missing::InvalidModel(path.display().to_string()));
-        }
-        #[cfg(unix)]
-        if let Some(meta) = current {
-            let _ = self.verified.set((self.model.sha256.clone(), meta));
         }
         Ok(())
     }
 
     // A saved voice note can be read directly, without the inbound host's setup step.
     fn get(&self) -> Result<WhisperCpp, String> {
-        self.tools.get("whisper-cli")?;
-        let found = self.find();
+        let mut found = self.find();
+        if let Err(Missing::WhisperCli) = found {
+            self.tools.get("whisper-cli")?;
+            found = self.find();
+        }
         if let Err(Missing::Model(_)) = found
             && let Some(path) = self.download_path()
         {
@@ -171,6 +208,14 @@ impl Transcriber for Whisper {
             Err(Missing::WhisperCli) => !self.tools.can_get("whisper-cli"),
             Err(Missing::Model(_) | Missing::InvalidModel(_)) => false,
             Ok(_) | Err(Missing::Converter) => true,
+        }
+    }
+
+    fn needs_setup(&self) -> bool {
+        match self.find() {
+            Err(Missing::WhisperCli) => self.tools.can_get("whisper-cli"),
+            Err(Missing::Model(_)) => true,
+            Ok(_) | Err(Missing::Converter | Missing::InvalidModel(_)) => false,
         }
     }
 
@@ -207,12 +252,20 @@ impl WhisperCpp {
     /// Finds `whisper-cli` and a converter in `tool_dirs` and a model in the first of `model_dirs`
     /// holding one, or says which is missing.
     pub fn discover_in(model_dirs: &[PathBuf], tool_dirs: &[PathBuf]) -> Result<Self, Missing> {
+        Self::with_model(model_dirs, tool_dirs, find_model(model_dirs))
+    }
+
+    fn with_model(
+        model_dirs: &[PathBuf],
+        tool_dirs: &[PathBuf],
+        model: Option<PathBuf>,
+    ) -> Result<Self, Missing> {
         let find = |name: &str| tool_dirs.iter().map(|d| d.join(name)).find(|p| p.is_file());
         let whisper_cli = find("whisper-cli").ok_or(Missing::WhisperCli)?;
         let converter = find("ffmpeg")
             .or_else(|| find("afconvert"))
             .ok_or(Missing::Converter)?;
-        let model = find_model(model_dirs).ok_or_else(|| {
+        let model = model.ok_or_else(|| {
             let dirs: Vec<String> = model_dirs.iter().map(|d| d.display().to_string()).collect();
             Missing::Model(dirs.join(" or "))
         })?;

@@ -167,19 +167,76 @@ impl Download {
                 .then_some(())
                 .ok_or_else(|| format!("{} does not match its expected checksum", to.display()));
         }
-        let got = self.download_shared(to, executable);
-        // A concurrent download can have succeeded even if ours failed.
-        Self::note(
-            to,
-            got.or_else(|why| self.matches_digest(to).then_some(()).ok_or(why)),
-        )
+        // Check again after parking: a peer can publish between the failure and the rename.
+        let result = self
+            .download_shared(to, executable)
+            .or_else(|why| self.matches_digest(to).then_some(()).ok_or(why));
+        if result.is_ok() {
+            // A competing writer can exit after we looked for resumable bytes. Only finish
+            // this download's own abandoned stages, never legacy .part files or live writers.
+            for (path, id) in self.stopped(to) {
+                if let Ok(stage) = self.claim(&path, std::process::id(), Some(&id)) {
+                    drop(stage);
+                }
+            }
+        }
+        Self::note(to, result)
     }
 
     fn writer_prefix(&self) -> String {
-        format!("{}.part-ouro-", self.sha256)
+        format!("{}.part-ouro2-", self.sha256)
     }
 
-    fn writers(&self, to: &Path) -> impl Iterator<Item = (u32, PathBuf)> + use<> {
+    // A name alone cannot establish ownership: a link or a replacement must not be adopted.
+    fn identity(path: &Path) -> Option<String> {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (meta.nlink() == 1).then(|| format!("{}-{}", meta.dev(), meta.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let birth = meta
+                .created()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?;
+            Some(birth.as_nanos().to_string())
+        }
+    }
+
+    // Reserve a unique destination. Only one peer can rename a stopped stage into its own.
+    // PID zero is a parked transfer with no writer, including a stopped executable download.
+    fn claim(
+        &self,
+        path: &Path,
+        pid: u32,
+        expected: Option<&str>,
+    ) -> std::io::Result<tempfile::TempPath> {
+        let id = Self::identity(path).ok_or(std::io::ErrorKind::NotFound)?;
+        if expected.is_some_and(|old| old != id) {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let stage = tempfile::Builder::new()
+            .prefix(&format!("{}{pid}-{id}-", self.writer_prefix()))
+            .tempfile_in(path.parent().unwrap_or(path))?
+            .into_temp_path();
+        std::fs::rename(path, &stage)?;
+        if Self::identity(&stage).as_ref() != Some(&id) {
+            // A different file landed at the source during the rename. Never consume it.
+            if let Err(e) = stage.persist_noclobber(path) {
+                e.path.keep().map_err(|e| e.error)?;
+            }
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        Ok(stage)
+    }
+
+    fn writers(&self, to: &Path) -> impl Iterator<Item = (u32, PathBuf, String)> + use<> {
         let prefix = self.writer_prefix();
         to.parent()
             .and_then(|dir| std::fs::read_dir(dir).ok())
@@ -188,13 +245,21 @@ impl Download {
             .filter_map(Result::ok)
             .filter_map(move |entry| {
                 let name = entry.file_name();
-                let (pid, nonce) = name.to_str()?.strip_prefix(&prefix)?.split_once('-')?;
+                let (pid, rest) = name.to_str()?.strip_prefix(&prefix)?.split_once('-')?;
+                let (id, nonce) = rest.rsplit_once('-')?;
                 if nonce.is_empty() || !nonce.bytes().all(|c| c.is_ascii_alphanumeric()) {
                     return None;
                 }
                 let pid = pid.parse::<u32>().ok()?;
-                (pid != 0 && entry.file_type().ok()?.is_file()).then(|| (pid, entry.path()))
+                let path = entry.path();
+                (Self::identity(&path)? == id).then(|| (pid, path, id.to_owned()))
             })
+    }
+
+    fn stopped(&self, to: &Path) -> impl Iterator<Item = (PathBuf, String)> + use<> {
+        self.writers(to).filter_map(|(pid, path, id)| {
+            (!crate::turn::is_os_pid_alive(pid)).then_some((path, id))
+        })
     }
 
     fn download_shared(&self, to: &Path, executable: bool) -> Result<(), String> {
@@ -202,34 +267,20 @@ impl Download {
         let name = to.file_name().unwrap_or_default().to_string_lossy();
         let io = |e: std::io::Error| format!("could not download {name}: {e}");
         std::fs::create_dir_all(dir).map_err(io)?;
-        let pending = tempfile::Builder::new()
-            .prefix(&format!("{}{}-", self.writer_prefix(), std::process::id()))
-            .tempfile_in(dir)
-            .map_err(io)?
-            .into_temp_path();
         // The daemon, not curl, owns the descriptor. After a crash, one new writer can
         // claim those bytes by rename. An older CLI downloader may still own its plain .part.
-        let crashed = self
-            .writers(to)
-            .filter_map(|(pid, path)| (!crate::turn::is_os_pid_alive(pid)).then_some(path));
-        let paused = (!executable).then(|| self.part(to));
-        for path in paused.into_iter().chain(crashed) {
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
-            };
-            if !meta.is_file() {
-                continue;
-            }
-            #[cfg(unix)]
-            if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-                continue;
-            }
-            match std::fs::rename(path, &pending) {
-                Ok(()) => break,
+        let pid = std::process::id();
+        for (path, id) in self.stopped(to) {
+            match self.claim(&path, pid, Some(&id)) {
+                Ok(stage) => return self.download_to(to, Some(stage), executable),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(io(e)),
             }
         }
+        let seed = tempfile::NamedTempFile::new_in(dir)
+            .map_err(io)?
+            .into_temp_path();
+        let pending = self.claim(&seed, pid, None).map_err(io)?;
         self.download_to(to, Some(pending), executable)
     }
 
@@ -252,7 +303,7 @@ impl Download {
     pub fn waiting_shared(&self, to: &Path) -> Waiting {
         let writers = self
             .writers(to)
-            .filter_map(|(pid, path)| crate::turn::is_os_pid_alive(pid).then_some(path));
+            .filter_map(|(pid, path, _)| crate::turn::is_os_pid_alive(pid).then_some(path));
         Self::progress(to, writers)
     }
 
@@ -331,14 +382,12 @@ impl Download {
             drop(file);
             if !out.status.success() {
                 if let Some(pending) = pending
-                    && !executable
-                    && !self
-                        .writers(to)
-                        .any(|(pid, other)| other != part && crate::turn::is_os_pid_alive(pid))
                     && !to.is_file()
                     && part.metadata().is_ok_and(|m| m.len() > 0)
                 {
-                    let _ = pending.persist_noclobber(self.part(to));
+                    self.claim(&pending, 0, None)
+                        .and_then(|p| p.keep().map_err(|e| e.error))
+                        .map_err(io)?;
                 }
                 return Err(fail(String::from_utf8_lossy(&out.stderr).trim().into()));
             }
@@ -413,7 +462,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_dead_writers_partial_can_resume_a_shared_download() {
+    fn only_closed_owned_stages_can_be_resumed_or_retired() {
         let dir = tempfile::tempdir().unwrap();
         let model = Download {
             url: "file:///offline".into(),
@@ -421,27 +470,57 @@ mod tests {
         };
         let mut writer = Command::new("true").spawn().unwrap();
         assert!(writer.wait().unwrap().success());
-        let part = |pid| {
-            dir.path()
-                .join(format!("{}{pid}-fixture", model.writer_prefix()))
+        let part = |pid, bytes| {
+            let seed = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            std::fs::write(&seed, bytes).unwrap();
+            model.claim(&seed, pid, None).unwrap().keep().unwrap()
         };
-        let live = part(std::process::id());
-        let dead = part(writer.id());
+        let live = part(std::process::id(), "working");
+        let dead = part(writer.id(), "complete");
+        let replaced = part(0, "earlier attempt");
+        let old = dir.path().join("preserved");
+        std::fs::rename(&replaced, &old).unwrap();
+        std::fs::write(&replaced, "replacement").unwrap();
         let user = dir.path().join("my model");
-        std::fs::write(&live, "working").unwrap();
         std::fs::write(&user, "private").unwrap();
-        std::os::unix::fs::symlink(
-            &user,
-            dead.with_extension(format!("part-ouro-{}-link", writer.id())),
-        )
-        .unwrap();
-        std::fs::write(&dead, "complete").unwrap();
+        let link = part(0, "link placeholder");
+        std::fs::rename(&link, dir.path().join("placeholder")).unwrap();
+        std::os::unix::fs::symlink(&user, &link).unwrap();
+        let linked = part(0, "more than one name");
+        std::fs::hard_link(&linked, dir.path().join("other link")).unwrap();
         let to = dir.path().join("model.bin");
         model.fetch_shared(&to).unwrap();
         assert_eq!(std::fs::read(to).unwrap(), b"complete");
         assert!(!dead.exists());
         assert_eq!(std::fs::read(live).unwrap(), b"working");
+        assert_eq!(std::fs::read(replaced).unwrap(), b"replacement");
+        assert!(link.is_symlink());
+        assert!(linked.exists());
         assert_eq!(std::fs::read(user).unwrap(), b"private");
+    }
+
+    #[test]
+    fn a_parked_cli_resumes_without_touching_an_old_downloaders_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote");
+        // Only a range beginning after "first" can produce the expected digest.
+        std::fs::write(&remote, "xxxxx second").unwrap();
+        let cli = Download {
+            url: format!("file://{}", remote.display()),
+            sha256: format!("{:x}", Sha256::digest(b"first second")),
+        };
+        let to = dir.path().join("whisper-cli");
+        let old = cli.part(&to);
+        std::fs::write(&old, "unowned").unwrap();
+        let seed = dir.path().join("seed");
+        std::fs::write(&seed, "first").unwrap();
+        let parked = cli.claim(&seed, 0, None).unwrap().keep().unwrap();
+        cli.fetch_isolated(&to, true).unwrap();
+        assert_eq!(std::fs::read(to).unwrap(), b"first second");
+        assert_eq!(std::fs::read(old).unwrap(), b"unowned");
+        assert!(!parked.exists());
     }
 
     #[test]
