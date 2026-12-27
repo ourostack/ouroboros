@@ -3429,7 +3429,7 @@ impl Host {
                     })
                     .transpose();
                 let reason = ouro_core::ModelError::refusal_category(&reason).unwrap_or("refusal");
-                let (mut joined, notes): (Vec<String>, _) = lock(&self.inner.convs)
+                let (mut joined, notes, session): (Vec<String>, _, _) = lock(&self.inner.convs)
                     .get(ck)
                     .map(|c| {
                         (
@@ -3440,9 +3440,10 @@ impl Host {
                                 .map(|j| j.key.clone())
                                 .collect(),
                             c.turn.notes.clone(),
+                            c.turn.session_id.clone(),
                         )
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| (Vec::new(), Default::default(), ctx.session_id.clone()));
                 if ctx.job.key != key {
                     joined.push(ctx.job.key.clone());
                 }
@@ -3453,6 +3454,7 @@ impl Host {
                     return false;
                 }
                 ctx.refusal_settled = true;
+                self.inner.runner.refusal_settled(&session);
                 // A send already confirmed in this chat must not acquire a second answer.
                 if already_sent
                     || receipt
