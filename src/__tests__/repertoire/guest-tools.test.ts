@@ -40,8 +40,8 @@ describe("a guest's turn", () => {
     // A new tool stays out of this list until someone decides a guest may have it.
     const own = (name: string) => !/^(?:ado|graph)_/u.test(name)
     expect(menu("teams", person(trustLevel)).filter(own).sort()).toEqual([
-      "await_condition", "cancel_await", "describe_image", "fetch_url", "find_tools", "flight_search", "geocode_search", "list_recent_attachments",
-      "materialize_attachment", "observe", "report_failure", "resolve_await", "save_friend_note", "send_message", "settle", "travel_advisory", "weather_lookup", "web_search",
+      "await_condition", "cancel_await", "describe_image", "fetch_url", "flight_search", "geocode_search", "list_recent_attachments",
+      "materialize_attachment", "observe", "report_failure", "resolve_await", "save_friend_note", "send_message", "settle", "speak", "travel_advisory", "weather_lookup", "web_search",
     ])
   })
 
