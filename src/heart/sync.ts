@@ -74,8 +74,8 @@ export interface PendingSyncRecord {
   consecutiveFailures?: number
   /** Only failed pushes, including refused push preflights. Local errors don't advance this clock. */
   push?: PushStreak
-  /** A successful remote attempt ended this streak while the restore still needs attention. */
-  recoveredPush?: PushStreak & { recoveredAt: number }
+  /** Completed streaks awaiting notice delivery while the restore still needs attention. */
+  recoveredPushes?: Array<PushStreak & { recoveredAt: number }>
   /** A `refs/ouro-sync/repair/*` ref holding work this record is about. Never pruned while named here. */
   repairRef?: string
 }
@@ -588,7 +588,7 @@ function writePendingSync(
     ...(push ? { push } : {}),
     ...(repairRef === undefined ? {} : { repairRef }),
   }
-  writeJsonAtomicSync(pendingSyncPath(agentRoot), keepRestore ? { ...pending, push, recoveredPush: undefined } : record)
+  writeJsonAtomicSync(pendingSyncPath(agentRoot), keepRestore ? { ...pending, push } : record)
   if (push) reconcileSyncNotices(agentRoot, "writer", true)
 }
 
@@ -633,7 +633,9 @@ function settlePendingSync(agentRoot: string, remoteSucceeded = false): void {
     if (remoteSucceeded && push) {
       // Keep both edges until notice delivery can catch up, even if its cursor is temporarily unreadable.
       try {
-        writeJsonAtomicSync(pendingSyncPath(agentRoot), { ...pending, push: undefined, recoveredPush: { ...push, recoveredAt: Date.now() } })
+        const awaiting = Array.isArray(pending.recoveredPushes) ? pending.recoveredPushes : []
+        const recoveredPushes = [...awaiting, { ...push, recoveredAt: Date.now() }]
+        writeJsonAtomicSync(pendingSyncPath(agentRoot), { ...pending, push: undefined, recoveredPushes })
       } catch (error) {
         emitNervesEvent({
           level: "warn", component: "heart", event: "heart.sync_push_settlement_failed",
@@ -1852,8 +1854,8 @@ function notifyBundleSync(agentRoot: string, record: Record<string, unknown> | n
   const interrupted = readCursor(staged)
   let last = interrupted ? publish(interrupted) : readCursor(cursor)
   const now = Date.now()
-  const queue = (since: number | null, content: string) => {
-    const next = { since, timestamp: Math.max(now, (last?.timestamp ?? 0) + 1) }
+  const queue = (since: number | null, content: string, at: number) => {
+    const next = { since, timestamp: Math.max(at, (last?.timestamp ?? 0) + 1) }
     writeJsonAtomicSync(staged, {
       ...PRIVATE_RUNTIME_PENDING, ...next, from: "bundle sync", content,
     } satisfies PendingMessage & SyncNoticeCursor)
@@ -1869,32 +1871,40 @@ function notifyBundleSync(agentRoot: string, record: Record<string, unknown> | n
     // derived from the existing outage policy. A repeated key refusal needs an access check, not a longer wait.
     if (streak.consecutiveFailures < 2 || (streak.cause !== "key" && at - start < OUTAGE_NOTICE_THRESHOLD_MS)) return
     const elapsed = at - start < 60_000 ? "less than a minute" : formatOutageDuration(at - start)
-    queue(start, `At ${new Date(at).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(start).toISOString()}). ${pushReason(streak, !restore)}`)
+    queue(start, `At ${new Date(at).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(start).toISOString()}). ${pushReason(streak, !restore)}`, at)
+  }
+  const recover = (start: number, at: number) => {
+    const began = new Date(start).toISOString()
+    if (fs.existsSync(path.join(state, "sync-first-push-held.json"))) {
+      queue(null, "The remote check recovered. My first bundle push is still waiting for approval.", at)
+    } else if (restore) {
+      queue(null, `My bundle pushes recovered from the failure that began at ${began}. The file restore is still incomplete.`, at)
+    } else {
+      queue(null, `My bundle sync recovered from the failure that began at ${began}.`, at)
+    }
+  }
+  // Finish any interrupted deliveries before considering a newer push failure.
+  if (restore && hasRemote && Array.isArray(record?.recoveredPushes)) {
+    for (const entry of record.recoveredPushes) {
+      const ended = parsePushStreak(entry)
+      const at = asRecord(entry)?.recoveredAt
+      if (!ended || typeof at !== "number" || at > now) continue
+      if (last?.since === null && last.timestamp >= at) continue
+      const start = Date.parse(ended.firstFailedAt)
+      if (last && last.since !== null && last.since > start) continue
+      warn(ended, at)
+      if (last?.since === start) recover(start, at)
+    }
+    writeJsonAtomicSync(pendingSyncPath(agentRoot), { ...record, recoveredPushes: undefined })
   }
   const push = pushStreak(failure)
-  if (failure && !push) {
-    if (!restore || !hasRemote) return
-    const recovered = asRecord(record?.recoveredPush)
-    const ended = parsePushStreak(recovered)
-    const at = recovered?.recoveredAt
-    if (!ended || typeof at !== "number" || at > now) return
-    if (last?.since === null && last.timestamp >= at) return
-    if (!last || last.since === null) warn(ended, at)
-    if (Date.parse(ended.firstFailedAt) !== last?.since) return
-  }
+  if (failure && !push) return
   const since = push ? Date.parse(push.firstFailedAt) : null
   if (since !== null && (!Number.isFinite(since) || since > now)) return
   if (last && last.since !== null && last.since !== since) {
     // An unreadable record, missing checkout or disconnected remote is not evidence of recovery.
     if (!hasRemote || (!failure && fs.statSync(path.join(state, "pending-sync.json"), { throwIfNoEntry: false }))) return
-    const began = new Date(last.since).toISOString()
-    if (fs.existsSync(path.join(state, "sync-first-push-held.json"))) {
-      queue(null, "The remote check recovered. My first bundle push is still waiting for approval.")
-    } else if (restore) {
-      queue(null, `My bundle pushes recovered from the failure that began at ${began}. The file restore is still incomplete.`)
-    } else {
-      queue(null, `My bundle sync recovered from the failure that began at ${began}.`)
-    }
+    recover(last.since, now)
   }
   if (push) warn(push, now)
 }
