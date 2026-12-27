@@ -76,10 +76,49 @@ fn windows_shell_doctor() {
     );
     let installed = change("install");
     let during = call(&["doctor", "--bundle", path, "--json"]);
+    let turn = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args([
+            "run-turn",
+            "--synthetic",
+            "--bundle",
+            path,
+            "--session",
+            "confined",
+            "--message",
+            r#"/tool shell {"command":"echo default-turn"}"#,
+            "--json",
+        ])
+        .output();
     let removed = change("uninstall");
     let after = call(&["doctor", "--bundle", path, "--json"]);
+    let plain = call(&["doctor", "--bundle", path]);
+    assert!(
+        plain
+            .stdout
+            .contains("AppContainer profile missing, bundle access entry missing"),
+        "{}",
+        plain.stdout
+    );
     assert_eq!(installed.exit, EXIT_DONE, "{}", installed.stderr);
     assert_eq!(removed.exit, EXIT_DONE, "{}", removed.stderr);
+    let turn = turn.unwrap();
+    assert!(turn.status.success(), "{turn:?}");
+    let history: Vec<Value> = serde_json::from_slice(
+        &std::fs::read(root.join("state/sessions/confined.history.json")).unwrap(),
+    )
+    .unwrap();
+    let result = history
+        .iter()
+        .flat_map(|msg| msg["content"].as_array().into_iter().flatten())
+        .find(|block| block["type"] == "tool_result")
+        .unwrap();
+    let body: Value = serde_json::from_str(result["content"].as_str().unwrap())
+        .unwrap_or_else(|_| panic!("{result}"));
+    assert_eq!(body["stdout"].as_str().unwrap().trim(), "default-turn");
+    assert!(
+        body["sandbox"].as_str().unwrap().starts_with("windows:"),
+        "{body}"
+    );
     for (out, expected) in [(during, true), (after, false)] {
         let data = &json_of(&out)["data"];
         let status = &data["sandbox"]["windows"];
@@ -89,12 +128,17 @@ fn windows_shell_doctor() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|l| l["area"] == "shell")
-            .unwrap();
+            .find(|l| l["area"] == "shell");
+        if !expected {
+            assert!(line.is_none(), "{line:?}");
+            continue;
+        }
+        let line = line.unwrap();
         let says = line["says"].as_str().unwrap();
-        let word = if expected { "present" } else { "missing" };
+        assert_eq!(line["ok"], expected, "{line}");
+        assert_eq!(line["unread"], false, "{line}");
         assert!(
-            says.contains(&format!("profile {word}")) && says.contains(&format!("entry {word}")),
+            says.contains("profile present") && says.contains("entry present"),
             "{line}"
         );
     }

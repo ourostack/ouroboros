@@ -212,6 +212,12 @@ fn windows_friend_shell() {
             );
             body
         };
+        let cwd = run("cd");
+        assert_eq!(cwd["exit_code"], 0, "{cwd}");
+        assert_eq!(
+            Path::new(cwd["stdout"].as_str().unwrap().trim()),
+            ouro_sandbox::canonical(&root).unwrap()
+        );
         let ok = run("echo confined & hostname");
         assert_eq!(ok["exit_code"], 0, "{ok}");
         assert!(ok["stdout"].as_str().unwrap().contains("confined"), "{ok}");
@@ -220,15 +226,18 @@ fn windows_friend_shell() {
             (r"state\private", "daemon-only"),
             ("agent.json", "{}"),
         ] {
-            let read = run(&format!("type {file}"));
-            assert_ne!(read["exit_code"], 0, "{read}");
-            assert!(
-                !read["stdout"].as_str().unwrap().contains(contents),
-                "{read}"
-            );
-            let write = run(&format!("echo changed>{file}"));
-            assert_ne!(write["exit_code"], 0, "{write}");
-            assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), contents);
+            let absolute = ouro_sandbox::canonical(&root.join(file)).unwrap();
+            for path in [Path::new(file), &absolute] {
+                let read = run(&format!("type \"{}\"", path.display()));
+                assert_eq!(read["exit_code"], 1, "{read}");
+                assert!(
+                    !read["stdout"].as_str().unwrap().contains(contents),
+                    "{read}"
+                );
+                let write = run(&format!("echo changed>\"{}\"", path.display()));
+                assert_eq!(write["exit_code"], 1, "{write}");
+                assert_eq!(std::fs::read_to_string(&absolute).unwrap(), contents);
+            }
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -241,6 +250,7 @@ fn windows_friend_shell() {
         );
         let background = friend("echo changed>state\\private", true);
         assert!(background.is_error && background.content.contains("sandbox unavailable"));
+        assert!(!root.join("jobs").exists());
     }));
     uninstall_windows_shell(&root).unwrap();
     let status = windows_shell_status(&root).unwrap();

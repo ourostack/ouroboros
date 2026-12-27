@@ -177,6 +177,14 @@ impl JobManager {
         cwd: &Path,
         session: &str,
     ) -> Result<String, JobError> {
+        #[cfg(windows)]
+        if !spec.unsandboxed
+            && self.sandbox.select(spec)?.backend == ouro_sandbox::BackendKind::Windows
+        {
+            return Err(SandboxError::Unavailable {
+                missing: vec!["Windows AppContainer commands must run in the foreground; omit background and wake_on".into()],
+            }.into());
+        }
         let id = format!("job-{}", random_hex(&OsRng, 6));
         let job_dir = self.dir.join(&id);
         let log = job_dir.join("out.log");

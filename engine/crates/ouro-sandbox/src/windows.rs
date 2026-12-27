@@ -210,7 +210,7 @@ impl Root {
             .and_then(|bundle| bundle.verify())
             .map_err(|e| unavailable(&e.to_string()))?;
         if self.checked.get().is_none() {
-            network_canary(root)?;
+            canary(root)?;
             let _ = self.checked.set(());
         }
         Ok(())
@@ -238,28 +238,35 @@ impl Root {
 }
 
 #[cfg(windows)]
-fn network_canary(root: &std::path::Path) -> Result<(), SandboxError> {
+fn canary(root: &std::path::Path) -> Result<(), SandboxError> {
     use std::net::TcpListener;
+    // This change, 2026-12-27: loopback should fail immediately. Allow 3 s for curl and
+    // 10 s overall for a cold process start; a timeout is not proof of denial.
+    let spec = SandboxSpec::locked_down("Windows isolation check").timeout_ms(10_000);
+    let run = |text: &str| {
+        let launch = prepare(root, &spec, &CommandSpec::new("cmd", &["/C", text], root))?;
+        crate::exec::run(
+            launch,
+            false,
+            &spec.limits,
+            &ouro_core::CancelToken::new(),
+            None,
+        )
+    };
+    // `ver` never consumes stdin. Redirection must not be able to open even the known
+    // existing bundle manifest, and no file contents are printed or copied.
+    let read = run("ver <agent.json")?;
+    if read.exit_code != Some(1) || read.timed_out {
+        return Err(unavailable(
+            "could not confirm denial of bundle file access",
+        ));
+    }
     let error = |e: io::Error| unavailable(&format!("cannot check network isolation: {e}"));
     let listener = TcpListener::bind("127.0.0.1:0").map_err(error)?;
     listener.set_nonblocking(true).map_err(error)?;
     let addr = listener.local_addr().map_err(error)?;
-    // This change, 2026-12-27: loopback should fail immediately. Allow 3 s for curl and
-    // 10 s overall for a cold process start; a timeout is not proof of denial.
     let command = format!(r#"%SystemRoot%\System32\curl.exe -q --max-time 3 http://{addr}/"#);
-    let spec = SandboxSpec::locked_down("Windows network check").timeout_ms(10_000);
-    let launch = prepare(
-        root,
-        &spec,
-        &CommandSpec::new("cmd", &["/C", &command], root),
-    )?;
-    let result = crate::exec::run(
-        launch,
-        false,
-        &spec.limits,
-        &ouro_core::CancelToken::new(),
-        None,
-    )?;
+    let result = run(&command)?;
     if result.exit_code != Some(7)
         || result.timed_out
         || !matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)

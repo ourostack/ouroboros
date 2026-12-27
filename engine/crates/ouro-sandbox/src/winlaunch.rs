@@ -56,9 +56,11 @@ impl AsHandle for Suspended {
 }
 
 impl Suspended {
+    pub(super) fn verify(&self) -> io::Result<()> {
+        self.bundle.verify()
+    }
+
     pub(super) fn resume(self) -> io::Result<(Process, PipeReader, PipeReader)> {
-        // The observer can take time to start. Recheck while the child still cannot run.
-        self.bundle.verify()?;
         // SAFETY: the primary thread is owned and suspended. On failure the caller drops
         // the job, which has contained this process since CreateProcessW.
         #[allow(unsafe_code)]

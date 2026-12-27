@@ -381,9 +381,9 @@ pub fn install_windows_shell(root: &Path) -> io::Result<WindowsShellStatus> {
 pub fn uninstall_windows_shell(root: &Path) -> io::Result<WindowsShellStatus> {
     let bundle = Bundle::open(root, true)?;
     bundle.entry(Some(false))?;
-    if bundle.profile()? {
-        bundle.set_profile(false)?;
-    }
+    // Userenv also removes registry storage when the directory has gone. Deleting an
+    // absent profile succeeds.
+    bundle.set_profile(false)?;
     let after = bundle.status()?;
     if after.profile || after.entry {
         return Err(io::Error::other(
@@ -402,8 +402,18 @@ fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("fixture.ouro");
-    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
     std::fs::write(root.join("agent.json"), "{}").unwrap();
+    let entries = |path: &Path| {
+        let out = std::process::Command::new("icacls.exe")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    let before = entries(&root);
+    let state = entries(&root.join("state"));
     let sandbox = Sandbox::for_bundle(&root);
     let run = || {
         sandbox.run(
@@ -416,6 +426,8 @@ fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
     let bundle = Bundle::open(&root, true).unwrap();
     install_windows_shell(&root).unwrap();
     let test = std::panic::catch_unwind(|| {
+        assert_ne!(entries(&root), before);
+        assert_eq!(entries(&root.join("state")), state);
         assert_eq!(run().unwrap().stdout.trim(), "ran");
         bundle.entry(Some(false)).unwrap();
         assert!(bundle.profile().unwrap());
@@ -426,6 +438,9 @@ fn windows_shell_revoking_either_prerequisite_stops_an_existing_sandbox() {
         assert!(matches!(run(), Err(SandboxError::Unavailable { .. })));
     });
     uninstall_windows_shell(&root).unwrap();
+    uninstall_windows_shell(&root).unwrap();
+    assert_eq!(entries(&root), before);
+    assert_eq!(entries(&root.join("state")), state);
     if let Err(error) = test {
         std::panic::resume_unwind(error);
     }

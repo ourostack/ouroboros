@@ -211,9 +211,6 @@ jobs:
         if: ${{ !startsWith(matrix.part, 'daemon') }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Test
-        run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}
-
       - name: Run the default-trust shell in a disposable AppContainer
         if: matrix.os == 'windows-latest' && matrix.part == 'rest'
         run: |
@@ -222,6 +219,9 @@ jobs:
           cargo test --locked -p ouro-hands --test ouro-hands windows_friend_shell -- --ignored
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p ouro-cli --test ouro-cli windows_shell_doctor -- --ignored
+
+      - name: Test
+        run: cargo test ${{ matrix.tests }} --locked ${{ matrix.only }}
 
       # It replaces the runner's own login keychain, so it goes last.
       - name: Set the login keychain aside, as macOS can at a restart

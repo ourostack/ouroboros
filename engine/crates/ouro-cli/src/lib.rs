@@ -4837,6 +4837,16 @@ fn execute_for_bundle(
             let ok = red == 0;
             let summary = doctor_report::headline(&lines);
             let text = doctor_report::render(&agent, &lines).join("\n");
+            #[cfg(windows)]
+            let text = if data["sandbox"]["windows"]["profile"] == false
+                && data["sandbox"]["windows"]["entry"] == false
+            {
+                format!(
+                    "{text}\n  shell: AppContainer profile missing, bundle access entry missing. To install both, run `ouro-v2 doctor --bundle <path> --windows-shell install`."
+                )
+            } else {
+                text
+            };
             let text = if repairs > 0 {
                 format!(
                     "{text}\n  {} ready: `{TOOL_NAME} doctor --fix --dry-run` lists them, `{TOOL_NAME} doctor --fix` makes them",

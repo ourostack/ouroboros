@@ -143,10 +143,17 @@ impl Foreground {
                 .map_err(|e| SandboxError::Spawn(e.to_string()))?;
         #[cfg(windows)]
         prepared(&suspended);
+        // The observer can take time to start. Recheck access while still suspended,
+        // before the final cancellation and deadline check at the launch lock.
+        #[cfg(windows)]
+        let verified = match &suspended {
+            Prepared::Confined(child) => child.verify(),
+            Prepared::Ordinary(_) => Ok(()),
+        };
         // A slow observer must not hold the process-wide shutdown lock.
         let mut running = running();
         #[cfg(windows)]
-        if _cancel.is_cancelled() || std::time::Instant::now() >= deadline {
+        if verified.is_err() || _cancel.is_cancelled() || std::time::Instant::now() >= deadline {
             drop(running);
             // No thread has been resumed. Drop both the suspended process and
             // its kill-on-close job before retiring the never-started command.
@@ -156,6 +163,9 @@ impl Foreground {
                 observer
                     .abandon_before_resume()
                     .map_err(|e| SandboxError::Spawn(e.to_string()))?;
+            }
+            if let Err(e) = verified {
+                return Err(crate::windows::unavailable(&e.to_string()));
             }
             let reason = if _cancel.is_cancelled() {
                 "cancelled before foreground launch"
