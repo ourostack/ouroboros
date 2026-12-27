@@ -2574,12 +2574,7 @@ impl Daemon {
         let extensions = Arc::new(BundleExtensions::load(bundle.root(), Vec::new()));
         let credentials = CredentialManager::new(bundle.agent.name.clone(), Arc::clone(&redactor));
         let credentials = match ouro_vault::AgentVault::of(bundle.root()) {
-            Some(vault) => {
-                let (read, save) = credentials::provider_vault(vault);
-                credentials
-                    .with_provider_vault(read)
-                    .with_provider_vault_save(save)
-            }
+            Some(vault) => credentials.with_agent_vault(vault),
             None => credentials,
         };
         let credentials = Arc::new(credentials);

@@ -57,9 +57,20 @@ pub enum CredentialError {
     },
     #[error("invalid credential for `{provider}`: {detail}")]
     Invalid { provider: String, detail: String },
+    #[error(
+        "this machine holds a different `{provider}` API key from the one in the agent's vault"
+    )]
+    Differs { provider: String },
 }
 
+/// How [`CredentialError::Backend`] names the agent's own vault.
+const AGENT_VAULT: &str = "vaultwarden";
+
 impl CredentialError {
+    fn is_unread_vault(&self) -> bool {
+        matches!(self, Self::Backend { backend, .. } if *backend == AGENT_VAULT)
+    }
+
     /// The backend trait carries string errors. Only the Mac save adapter's own diagnostics
     /// need a more specific repair than the existing credential-store guidance.
     pub fn macos_save_repair(&self) -> Option<(&str, &'static str)> {
@@ -232,15 +243,26 @@ pub(crate) fn is_copilot(provider: &str) -> bool {
     matches!(provider, "github-copilot" | "copilot")
 }
 
-/// The Copilot credentials in an agent's own vault, read, saved and removed with this machine's
-/// saved unlock. It is how a machine whose keychain lost v2's copy gets it back.
-pub(crate) fn provider_vault(
-    vault: AgentVault,
-) -> (Arc<ProviderVaultReader>, Arc<ProviderVaultSaver>) {
+/// The vault item for a v2 model provider. Other credentials, including tool keys, stay local.
+pub fn vault_provider(provider: &str) -> Option<&str> {
+    match provider {
+        "github-copilot" | "copilot" => Some("github-copilot"),
+        SECOND_COPILOT => Some(SECOND_COPILOT),
+        _ if ouro_vault::takes_api_key(provider) => Some(provider),
+        _ => None,
+    }
+}
+
+/// Provider credentials in an agent's own vault, using this machine's saved unlock.
+fn provider_vault(vault: AgentVault) -> (Arc<ProviderVaultReader>, Arc<ProviderVaultSaver>) {
     // 30 s: a first vault sync takes seconds (Ari's agents, 2026-12-23).
     const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     let keep = vault.clone();
     let read = move |name: &str| {
+        if ouro_vault::takes_api_key(name) {
+            let provider = name.to_owned();
+            return Ok(vault.within(WAIT, move |v| v.provider_api_key(&provider))?);
+        }
         let item = CredentialManager::item_path(name);
         let Some(text) = vault.within(WAIT, move |v| v.copilot_credential(&item))? else {
             return Ok(None);
@@ -250,11 +272,14 @@ pub(crate) fn provider_vault(
         Ok(Some(text))
     };
     let save = move |name: &str, secret: Option<&str>| {
-        let item = CredentialManager::item_path(name);
+        let name = name.to_owned();
         let secret = secret.map(|secret| Zeroizing::new(secret.to_owned()));
         Ok(keep.within(WAIT, move |v| match &secret {
-            Some(secret) => v.save_copilot_credential(&item, secret),
-            None => v.remove(&item),
+            Some(secret) if ouro_vault::takes_api_key(&name) => {
+                v.save_provider_api_key(&name, secret)
+            }
+            Some(secret) => v.save_copilot_credential(&CredentialManager::item_path(&name), secret),
+            None => v.remove(&CredentialManager::item_path(&name)),
         })?)
     };
     (Arc::new(read), Arc::new(save))
@@ -303,7 +328,7 @@ fn a_retry_reads_the_supported_vault_afresh_without_writing_back_a_stale_answer(
     assert!(!credentials.take_repair(SECOND_COPILOT, before, found, false));
     assert!(credentials.held_providers().is_empty());
     assert!(look(before, 60_000).is_none(), "it was replaced since");
-    let other = credentials.look_in_vault("anthropic", 0, minute, 0);
+    let other = credentials.look_in_vault("unsupported", 0, minute, 0);
     assert!(other.is_none());
     let news = |now_ms| credentials.unread_is_news(SECOND_COPILOT, minute, now_ms);
     assert_eq!([news(0), news(59_999), news(60_000)], [true, false, true]);
@@ -340,6 +365,38 @@ fn a_retry_never_takes_a_keychain_that_cannot_be_read_for_an_empty_one() {
     assert!(matches!(retry(), Err(CredentialError::Backend { .. })));
     keychain.1.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(retry().unwrap().unwrap().secret.as_str(), "repaired");
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_retry_reads_an_api_key_from_the_vault_and_writes_nothing() {
+    let keychain = Arc::new(MemoryKeychain::new());
+    let credentials = Arc::new(
+        CredentialManager::new("test", Arc::new(SecretRedactor::new()))
+            .with_keychain(keychain.clone())
+            .with_provider_vault(Arc::new(|name| {
+                assert_eq!(name, "anthropic");
+                Ok(Some("sk-synthetic".to_string().into()))
+            })),
+    );
+    assert!(
+        credentials
+            .read_kept("anthropic", crate::providers::LOOK_AGAIN)
+            .unwrap()
+            .is_none()
+    );
+    let as_of = credentials.times_forgotten("anthropic");
+    let look = credentials
+        .look_in_vault("anthropic", as_of, Duration::from_secs(60), 0)
+        .unwrap();
+    while look.answer().is_none() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let found = look.answer().unwrap().clone().unwrap().unwrap();
+    assert_eq!(found.as_str(), "sk-synthetic");
+    let kept = keychain.get("ouroboros-v2.test", "providers/anthropic");
+    assert!(kept.unwrap().is_none());
 }
 
 #[cfg(test)]
@@ -1006,7 +1063,7 @@ type ProviderVaultRead = Result<Option<Zeroizing<String>>, String>;
 
 pub(crate) fn vault_unread(detail: String) -> CredentialError {
     CredentialError::Backend {
-        backend: "vaultwarden",
+        backend: AGENT_VAULT,
         detail,
     }
 }
@@ -1206,7 +1263,13 @@ impl CredentialManager {
         self
     }
 
-    /// How [`Self::save_to_provider_vault`] puts a Copilot credential in the agent's vault.
+    pub fn with_agent_vault(self, vault: AgentVault) -> Self {
+        let (read, save) = provider_vault(vault);
+        self.with_provider_vault(read)
+            .with_provider_vault_save(save)
+    }
+
+    /// How [`Self::save_to_provider_vault`] puts a provider credential in the agent's vault.
     pub fn with_provider_vault_save(mut self, save: Arc<ProviderVaultSaver>) -> Self {
         self.provider_vault_save = Some(save);
         self
@@ -1395,22 +1458,49 @@ impl CredentialManager {
                 source: CredentialSource::Memory,
             });
         }
-        let mut found = self.read_stored(provider, lookup)?;
+        let stored = match self.provider_vault_secret(provider)? {
+            Some(secret) => Ok(ResolvedCredential {
+                secret,
+                source: CredentialSource::Vault,
+            }),
+            None => self.read_stored(provider),
+        };
+        let mut found = match stored {
+            Ok(found) => found,
+            Err(unread) => {
+                let Some(mut found) = Self::from_env(provider, lookup) else {
+                    return Err(unread);
+                };
+                // The vault may hold a newer one, so the next lookup asks it again.
+                if unread.is_unread_vault() {
+                    found.secret = self.protect_secret(&found.secret);
+                    return Ok(found);
+                }
+                found
+            }
+        };
         found.secret = self.cache_secret(provider, &found.secret, Some(as_of));
         Ok(found)
     }
 
-    fn read_stored(
-        &self,
-        provider: &str,
-        lookup: &CredentialLookup,
-    ) -> Result<ResolvedCredential, CredentialError> {
-        if let Some(val) = self.provider_vault_secret(provider)? {
-            return Ok(ResolvedCredential {
-                secret: val,
-                source: CredentialSource::Vault,
-            });
+    fn from_env(provider: &str, lookup: &CredentialLookup) -> Option<ResolvedCredential> {
+        if !lookup.allow_env_fallback {
+            return None;
         }
+        provider_env_keys(provider).iter().find_map(|key| {
+            let found = match &lookup.env_override {
+                Some(map) => map.get(key).cloned(),
+                None => std::env::var(key).ok(),
+            };
+            let secret = Zeroizing::new(found?);
+            (!secret.trim().is_empty()).then_some(ResolvedCredential {
+                secret,
+                source: CredentialSource::Env,
+            })
+        })
+    }
+
+    fn read_stored(&self, provider: &str) -> Result<ResolvedCredential, CredentialError> {
         let item = Self::item_path(provider);
         let keychain = || self.keychain.get(&self.service_name(), &item);
         let keychain_error = match keychain() {
@@ -1453,22 +1543,6 @@ impl CredentialManager {
                 secret: val,
                 source: CredentialSource::Vault,
             });
-        }
-        if lookup.allow_env_fallback {
-            for key in provider_env_keys(provider) {
-                let found = match &lookup.env_override {
-                    Some(map) => map.get(&key).cloned(),
-                    None => std::env::var(&key).ok(),
-                };
-                if let Some(val) = found
-                    && !val.trim().is_empty()
-                {
-                    return Ok(ResolvedCredential {
-                        secret: Zeroizing::new(val),
-                        source: CredentialSource::Env,
-                    });
-                }
-            }
         }
         Err(keychain_error.unwrap_or_else(|| CredentialError::Missing {
             provider: provider.into(),
@@ -1531,14 +1605,14 @@ impl CredentialManager {
         every: Duration,
         now_ms: u64,
     ) -> Option<Arc<VaultLook>> {
-        if self.provider_vault.is_none()
-            || !matches!(provider, "github-copilot" | SECOND_COPILOT)
-            || self.times_forgotten(provider) != as_of
-        {
+        let name = vault_provider(provider)?.to_owned();
+        if self.provider_vault.is_none() || self.times_forgotten(provider) != as_of {
             return None;
         }
+        // Looks and the vault's answers are kept under its own name for the credential.
+        let as_of = self.times_forgotten(&name);
         let mut looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(look) = looks.get(provider)
+        if let Some(look) = looks.get(&name)
             && look.as_of == as_of
             && (look.answer().is_none() || look.began.within(every, now_ms))
         {
@@ -1549,8 +1623,8 @@ impl CredentialManager {
             as_of,
             answer: OnceLock::new(),
         });
-        looks.insert(provider.into(), Arc::clone(&look));
-        let (creds, name, reading) = (Arc::clone(self), provider.to_string(), Arc::clone(&look));
+        looks.insert(name.clone(), Arc::clone(&look));
+        let (creds, reading) = (Arc::clone(self), Arc::clone(&look));
         std::thread::spawn(move || {
             let read = std::panic::AssertUnwindSafe(|| match &creds.provider_vault {
                 Some(vault) => vault.get_afresh(&name, as_of, every),
@@ -1566,9 +1640,10 @@ impl CredentialManager {
 
     /// The look in the vault that turns took for `provider`'s credential as it is now.
     pub(crate) fn vault_look(&self, provider: &str) -> Option<Arc<VaultLook>> {
+        let name = vault_provider(provider)?;
         let looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
-        let look = looks.get(provider)?;
-        (look.as_of == self.times_forgotten(provider)).then(|| Arc::clone(look))
+        let look = looks.get(name)?;
+        (look.as_of == self.times_forgotten(name)).then(|| Arc::clone(look))
     }
 
     /// Whether to say that `provider`'s credential can't be read. The turns waiting for it say so
@@ -1667,17 +1742,16 @@ impl CredentialManager {
 
     pub fn vault_reads_provider(&self, provider: &str) -> bool {
         self.vault_connected()
-            || (matches!(provider, "github-copilot" | SECOND_COPILOT)
-                && self.provider_vault.is_some())
+            || (vault_provider(provider).is_some() && self.provider_vault.is_some())
     }
 
     fn read_provider_vault(
         &self,
         provider: &str,
     ) -> Result<Option<Zeroizing<String>>, CredentialError> {
-        match (&self.provider_vault, provider) {
-            (Some(vault), "github-copilot" | SECOND_COPILOT) => vault
-                .get(provider, self.times_forgotten(provider))
+        match (&self.provider_vault, vault_provider(provider)) {
+            (Some(vault), Some(name)) => vault
+                .get(name, self.times_forgotten(name))
                 .map_err(vault_unread),
             _ => Ok(None),
         }
@@ -1693,11 +1767,7 @@ impl CredentialManager {
             Some(secret) => Ok(Some(secret)),
             None => {
                 let kept = self.read_provider_vault(provider)?;
-                // A Windows copy uses the vault's as it is.
-                Ok(kept.map(|secret| match cfg!(windows) {
-                    true => secret,
-                    false => self.with_kept_integration(provider, secret),
-                }))
+                Ok(kept.map(|secret| self.with_kept_integration(provider, secret)))
             }
         }
     }
@@ -1768,14 +1838,10 @@ impl CredentialManager {
         secret: &str,
     ) -> Option<Result<(), String>> {
         let save = self.provider_vault_save.as_ref()?;
-        if self.vault.is_some() || !(is_copilot(provider) || provider == SECOND_COPILOT) {
+        if self.vault.is_some() {
             return None;
         }
-        let name = if is_copilot(provider) {
-            "github-copilot"
-        } else {
-            provider
-        };
+        let name = vault_provider(provider)?;
         let saved = save(name, Some(secret.trim()));
         if saved.is_ok() {
             self.vault_answer_is_old(name);
@@ -1800,7 +1866,7 @@ impl CredentialManager {
             && provider == SECOND_COPILOT
         {
             save(provider, None).map_err(|detail| CredentialError::Backend {
-                backend: "vaultwarden",
+                backend: AGENT_VAULT,
                 detail,
             })?;
             self.vault_answer_is_old(provider);
@@ -1833,10 +1899,13 @@ impl CredentialManager {
     }
 
     /// Replaces this machine's copy of `provider`'s credential with the one the agent's vault holds
-    /// now. The vault keeps its own record as it is.
+    /// now. The vault keeps its own record as it is. An API key here that differs may be the newer
+    /// one, saved while the vault couldn't be written, and nothing else holds it: only `replace`
+    /// lets the vault's take its place.
     pub fn store_from_provider_vault(
         &self,
         provider: &str,
+        replace: bool,
     ) -> Result<CredentialSource, CredentialError> {
         self.forget(provider);
         if let Some(secret) = self.provider_vault_secret(provider)? {
@@ -1848,6 +1917,23 @@ impl CredentialManager {
                 provider: provider.into(),
             });
         };
+        if !replace && ouro_vault::takes_api_key(provider) {
+            let here = self
+                .keychain
+                .get(&self.service_name(), &Self::item_path(provider))
+                .map_err(|detail| CredentialError::Backend {
+                    backend: self.keychain.backend_name(),
+                    detail: format!(
+                        "the key kept here can't be compared with the vault's (`--replace` takes the vault's without comparing): {detail}"
+                    ),
+                })?
+                .map(Zeroizing::new);
+            if here.is_some_and(|here| !here.trim().is_empty() && here.trim() != secret.trim()) {
+                return Err(CredentialError::Differs {
+                    provider: provider.into(),
+                });
+            }
+        }
         let secret = self.with_kept_integration(provider, secret);
         self.store(provider, &secret).or_else(|refused| {
             if refused.macos_save_repair().is_some() {
@@ -1875,7 +1961,7 @@ impl CredentialManager {
         provider: &str,
         secret: Zeroizing<String>,
     ) -> Zeroizing<String> {
-        if provider == SECOND_COPILOT {
+        if !is_copilot(provider) {
             return secret;
         }
         let object = |text: &str| serde_json::from_str::<serde_json::Map<String, Value>>(text).ok();
@@ -1909,7 +1995,12 @@ impl CredentialManager {
     fn replaced(&self, provider: &str) {
         self.standings().remove(provider);
         // Under the lock, so nothing read before this is remembered after it.
-        *self.counts().entry(provider.into()).or_default() += 1;
+        let mut counts = self.counts();
+        *counts.entry(provider.into()).or_default() += 1;
+        // `copilot` and `github-copilot` share one vault answer, kept under the vault's name.
+        if let Some(name) = vault_provider(provider).filter(|name| *name != provider) {
+            *counts.entry(name.into()).or_default() += 1;
+        }
     }
 
     pub(crate) fn times_forgotten(&self, provider: &str) -> u64 {
