@@ -78,14 +78,21 @@ impl DeskRecord {
             .collect()
     }
 
+    /// Refuses a name [`Self::append`] can't write to.
+    pub fn check_name(name: &str) -> Result<(), DeskError> {
+        let plain =
+            !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':', '\0']);
+        if plain {
+            Ok(())
+        } else {
+            Err(DeskError::InvalidName(name.to_string()))
+        }
+    }
+
     /// Appends `text` (newline-terminated) to the named file, creating it if needed.
     /// A name without an extension gets `.md`. Existing content is never rewritten.
     pub fn append(&self, kind: DeskKind, name: &str, text: &str) -> Result<PathBuf, DeskError> {
-        let plain =
-            !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':', '\0']);
-        if !plain {
-            return Err(DeskError::InvalidName(name.to_string()));
-        }
+        Self::check_name(name)?;
         let file = if name.contains('.') {
             name.to_string()
         } else {
