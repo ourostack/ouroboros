@@ -258,7 +258,7 @@ fn cancelling_a_turn_stops_the_shell_command_it_is_running() {
     };
     assert!(*is_error, "{content}");
     assert_eq!(
-        serde_json::from_str::<Value>(content).unwrap()["cancelled"],
+        serde_json::from_str::<Value>(ouro_core::outside::unmarked(content)).unwrap()["cancelled"],
         true
     );
 }

@@ -2,6 +2,7 @@
 //! so no crate imports upward.
 
 use crate::message::{ContentBlock, Message, SILENT_REPLY, ToolDescriptor};
+use crate::outside::Words;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1302,6 +1303,9 @@ pub struct ToolOutcome {
     pub is_error: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub media: Vec<ContentBlock>,
+    /// Whose words `content` holds. The turn loop marks those from outside.
+    #[serde(default, skip_serializing_if = "Words::is_unsaid")]
+    pub words: Words,
 }
 
 impl ToolOutcome {
@@ -1310,6 +1314,7 @@ impl ToolOutcome {
             content: content.into(),
             is_error: false,
             media: Vec::new(),
+            words: Words::Unsaid,
         }
     }
 
@@ -1318,15 +1323,24 @@ impl ToolOutcome {
             content: content.into(),
             is_error: false,
             media,
+            words: Words::Unsaid,
         }
     }
 
+    /// What went wrong, in the tool's own words.
     pub fn error(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             is_error: true,
             media: Vec::new(),
+            words: Words::Own,
         }
+    }
+
+    /// Says whose words it holds.
+    pub fn with_words(mut self, words: Words) -> Self {
+        self.words = words;
+        self
     }
 }
 

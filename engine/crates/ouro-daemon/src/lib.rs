@@ -6062,7 +6062,7 @@ impl Daemon {
 
     /// The sections of the system prompt a conversation turn of `trust` gets and their sizes in
     /// bytes, as `ax usage` names them: each psyche file it is shown, the instructions, the skills
-    /// and the turn-context contract.
+    /// and the contracts for outside words and turn context.
     pub fn prompt_sections(&self, trust: Trust) -> Vec<(String, usize)> {
         let mut sections: Vec<(String, usize)> = self
             .bundle()
@@ -6071,6 +6071,10 @@ impl Daemon {
             .collect();
         sections.push(("instructions".into(), self.instructions.len()));
         sections.push(("skills".into(), self.extensions().skills.for_prompt().len()));
+        sections.push((
+            "outside-words".into(),
+            ouro_core::outside::OUTSIDE_CONTRACT.len(),
+        ));
         sections.push((
             "turn-context".into(),
             ouro_mind::prompt::TURN_CONTEXT_CONTRACT.len(),
@@ -9694,7 +9698,13 @@ mod skill_usage_tests {
             .collect();
         assert_eq!(
             names,
-            ["psyche/SOUL.md", "instructions", "skills", "turn-context"]
+            [
+                "psyche/SOUL.md",
+                "instructions",
+                "skills",
+                "outside-words",
+                "turn-context"
+            ]
         );
         std::fs::write(root.join("psyche/TACIT.md"), "Mine alone.").unwrap();
         let daemon = Daemon::open(&root).unwrap();
