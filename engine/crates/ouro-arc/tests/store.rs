@@ -375,14 +375,33 @@ fn concurrent_open_on_fresh_database_never_fails_with_database_is_locked() {
             eprintln!("{}", reports.join("\n"));
             std::panic::resume_unwind(failure);
         }
-        let verify = ArcStore::open(&db).unwrap();
-        assert_eq!(verify.list("cares").unwrap().len(), THREADS);
-        let raw = Connection::open(&db).unwrap();
-        let mode: String = raw
-            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(mode.to_ascii_lowercase(), "wal");
+        verify_open_round(&db, THREADS, &reports);
     }
+}
+
+fn verify_open_round(db: &std::path::Path, threads: usize, reports: &[String]) {
+    let verify = || -> ouro_arc::Result<()> {
+        let store = ArcStore::open(db)?;
+        let count = store.list("cares")?.len();
+        assert_eq!(count, threads, "{}", reports.join("\n"));
+        let raw = Connection::open(db)?;
+        let mode: String = raw.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "wal", "{}", reports.join("\n"));
+        Ok(())
+    };
+    if let Err(err) = verify() {
+        panic!("failed to verify fresh db: {err}\n{}", reports.join("\n"));
+    }
+}
+
+#[test]
+#[should_panic(expected = "migration_write_locks=1")]
+fn a_missing_record_keeps_the_opener_timing_in_the_failure() {
+    let b = bundle();
+    let db = bundle_db_path(b.path());
+    let (store, report) = ArcStore::open_with_setup_report(&db);
+    drop(store.unwrap());
+    verify_open_round(&db, 1, &[report]);
 }
 
 #[test]
