@@ -31,6 +31,8 @@ export type Hold = {
   take(): boolean
   /** Whether a call was refused because the hold's own credit reservation ran out (the estimate was too low). */
   cutShort(): boolean
+  /** Whether a call was refused because every call the hold reserved was used. */
+  outOfCalls(): boolean
   /** The most credits one call has cost on this hold. */
   maxCall(): number
   /** After the call: charges its credits from the usage it reported, or its reserved worst case when it reported none. */
@@ -113,6 +115,7 @@ export function createBudgetLedger(caps: Caps, options: LedgerOptions = {}): Bud
       let taken = 0
       let open = true
       let cut = false
+      let ranOut = false
       let maxCall = 0
       const unhold = (meter: keyof Cost, amount: number): void => {
         const back = Math.min(amount, remaining[meter])
@@ -122,7 +125,11 @@ export function createBudgetLedger(caps: Caps, options: LedgerOptions = {}): Bud
       emitNervesEvent({ component: "eval", event: "eval.budget_reserved", message: "reserved a session's worst-case model spend", meta: { label, ...total } })
       return {
         take() {
-          if (!open || taken >= worst.calls || halted()) return false
+          if (!open || halted()) return false
+          if (taken >= worst.calls) {
+            ranOut = true
+            return false
+          }
           if (worst.perCall.credits > 0 && round(mine.credits + worst.perCall.credits) > total.credits) {
             cut = true
             emitNervesEvent({ component: "eval", level: "warn", event: "eval.budget_cut_short", message: "refused a call past its session's credit reservation", meta: { label, spent: mine.credits } })
@@ -143,6 +150,7 @@ export function createBudgetLedger(caps: Caps, options: LedgerOptions = {}): Bud
           charge("credits", credits)
         },
         cutShort: () => cut,
+        outOfCalls: () => ranOut,
         maxCall: () => maxCall,
         release() {
           open = false

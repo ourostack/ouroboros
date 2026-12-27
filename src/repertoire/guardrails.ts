@@ -188,7 +188,7 @@ const SHELL_FOLDER_PATHLIKE: Record<"psyche" | "friends", RegExp> = {
   psyche: /[\w.~/-]*(?:\/psyche(?:\/[\w.*-]*|(?![\w.-]))|psyche\/[\w.*-]*)/g,
   friends: /[\w.~/-]*(?:\/friends(?:\/[\w.*-]*|(?![\w.-]))|friends\/[\w.*-]*)/g,
 }
-const PSYCHE_SHELL_READERS = new Set(["cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "ls", "stat", "file", "diff", "cmp", "sha256sum", "shasum", "md5sum", "cd", "pwd", "echo", "printf", "true", "jq", "uniq", "cut", "tr", "nl", "column", "tree", "basename", "dirname", "realpath", "readlink", "od", "xxd", "less", "more"])
+const PSYCHE_SHELL_READERS = new Set(["cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc", "ls", "stat", "file", "diff", "cmp", "sha256sum", "shasum", "md5sum", "cd", "pwd", "echo", "printf", "true", "jq", "uniq", "cut", "tr", "nl", "column", "tree", "basename", "dirname", "realpath", "readlink", "od", "xxd", "less", "more", "sleep"])
 /** find reads unless it runs, deletes or prints into a file. */
 const FIND_ACTIONS = /^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$/
 const PSYCHE_SHELL_GIT_READS = new Set(["log", "show", "diff", "status", "blame"])
@@ -272,7 +272,7 @@ function shellPsycheRefusal(command: string, context: GuardContext): string | nu
 }
 
 /** Whether every part of the command plainly reads: no output into a file, no tee and no substitution. */
-function shellCommandOnlyReads(command: string): boolean {
+export function shellCommandOnlyReads(command: string): boolean {
   // Output into a file (a numbered stream into /dev/null or another stream aside), a substitution or a tee can write.
   const streams = command.replace(/\d>(?:&\d|\s*\/dev\/null)/g, "")
   const writesOut = /(?:^|[^0-9&>])>|&>|>>|\btee\b/.test(streams)

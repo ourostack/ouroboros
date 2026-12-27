@@ -6,7 +6,6 @@ export type ToolLoopDetectorKind =
   | "generic_repeat"
   | "known_poll_no_progress"
   | "ping_pong"
-  | "global_circuit_breaker"
 
 export type ToolLoopDetection =
   | { stuck: false }
@@ -27,13 +26,20 @@ interface ToolLoopRecord {
 
 export interface ToolLoopState {
   history: ToolLoopRecord[]
+  /** Every call that worked this turn, so one that repeats a call from long ago is still known as a repeat. A message counts by who gets it. */
+  askedHashes: Set<string>
+  /** Every result each tool gave this turn. */
+  outcomeHashes: Set<string>
+  /** New lookups in a row that gave an answer their tool had already given this turn. */
+  nothingNew: number
 }
 
 export const TOOL_LOOP_HISTORY_LIMIT = 30
 export const POLL_NO_PROGRESS_LIMIT = 3
 export const GENERIC_REPEAT_LIMIT = 4
 export const PING_PONG_WINDOW = 6
-export const GLOBAL_CIRCUIT_BREAKER_LIMIT = 24
+/** 50: lane butler-sanctuary 2026-12-27, the Rust engine's own number for calls in a row that bring nothing new; guess, not measured. */
+export const NOTHING_NEW_LIMIT = 50
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -191,59 +197,71 @@ function detectPingPong(history: ToolLoopRecord[], toolName: string, callHash: s
 }
 
 export function createToolLoopState(): ToolLoopState {
-  return { history: [] }
+  return { history: [], askedHashes: new Set(), outcomeHashes: new Set(), nothingNew: 0 }
 }
 
+/** What makes a message a new one: who gets it. Another wording for the same person is not. */
+const ADDRESSED_BY: Record<string, readonly string[]> = {
+  send_message: ["friendId", "channel", "key"],
+  surface: ["delegationId", "friendId", "channel", "imagePath"],
+  teams_send_message: ["user_id", "tenant_id"],
+  // Every report goes to the same engineers.
+  report_failure: [],
+}
+
+function askedFor(toolName: string, args: Record<string, string>): Record<string, unknown> {
+  const addressed = ADDRESSED_BY[toolName]
+  // How long it waited first doesn't make a shell command another command.
+  if (toolName === "shell") return { toolName, command: String(args.command).replace(/\bsleep\s+[\d.]+[smhd]?\s*(?:;|&&)?\s*/g, "") }
+  return addressed ? { toolName, to: addressed.map((name) => args[name] ?? "") } : normalizeArgs(toolName, args)
+}
+
+/**
+ * Records a finished call. Returns whether it got the turn somewhere, which is what lets a turn go on:
+ * - an answer its tool had not given this turn does, even to a repeated call (the next page, a job further along);
+ * - so does a new call that changes something;
+ * - a new lookup with an old answer (a search that finds nothing again) does until NOTHING_NEW_LIMIT of them come in a row;
+ * - a failed call, and one that repeats both an earlier call and an earlier result, does not.
+ */
 export function recordToolOutcome(
   state: ToolLoopState,
   toolName: string,
   args: Record<string, string>,
   result: string,
   success: boolean,
-): void {
+  changesState = true,
+): boolean {
+  const callHash = digest(normalizeArgs(toolName, args))
+  const outcomeHash = digest(normalizeOutcome(result, success))
+  const outcomeKey = `${toolName}:${outcomeHash}`
+  const askedHash = digest(askedFor(toolName, args))
+  const newCall = !state.askedHashes.has(askedHash)
+  const newOutcome = !state.outcomeHashes.has(outcomeKey)
+  const somethingNew = newOutcome || (newCall && changesState)
+  if (success) state.nothingNew = somethingNew ? 0 : state.nothingNew + 1
+  // A retry after a failed try is still to be done.
+  if (success) state.askedHashes.add(askedHash)
+  state.outcomeHashes.add(outcomeKey)
   state.history.push({
     toolName,
-    callHash: digest(normalizeArgs(toolName, args)),
-    outcomeHash: digest(normalizeOutcome(result, success)),
+    callHash,
+    outcomeHash,
     isKnownPoll: isKnownPollTool(toolName, args),
   })
 
   if (state.history.length > TOOL_LOOP_HISTORY_LIMIT) {
     state.history.splice(0, state.history.length - TOOL_LOOP_HISTORY_LIMIT)
   }
+  // The wording of a receipt says nothing, so a message to someone already written to is never progress.
+  if (!success || toolName in ADDRESSED_BY && !newCall) return false
+  return somethingNew || (newCall && state.nothingNew <= NOTHING_NEW_LIMIT)
 }
-
-/** True when this exact call (tool name + canonicalized arguments) was already recorded this turn. */
-export function hasRecordedToolCall(
-  state: ToolLoopState,
-  toolName: string,
-  args: Record<string, string>,
-): boolean {
-  const callHash = digest(normalizeArgs(toolName, args))
-  return state.history.some((record) => record.toolName === toolName && record.callHash === callHash)
-}
-
-// Tools that must never be blocked by the circuit breaker.
-// settle = end the turn, surface = deliver results outward.
-// ponder = continue thinking (private runtime) or hand off to private runtime (outer).
-// rest = end private runtime turn (added in Unit 8b).
-// Blocking these traps the agent: it can think all it wants but can never speak or stop.
-const CIRCUIT_BREAKER_EXEMPT = new Set(["settle", "surface", "ponder", "rest", "external_event_disposition"])
 
 export function detectToolLoop(
   state: ToolLoopState,
   toolName: string,
   args: Record<string, string>,
 ): ToolLoopDetection {
-  if (state.history.length >= GLOBAL_CIRCUIT_BREAKER_LIMIT && !CIRCUIT_BREAKER_EXEMPT.has(toolName)) {
-    return emitDetection(
-      "global_circuit_breaker",
-      toolName,
-      state.history.length,
-      `this turn has already made ${state.history.length} tool calls. stop thrashing, use the current evidence, and either change approach or answer truthfully with the best grounded status.`,
-    )
-  }
-
   const callHash = digest(normalizeArgs(toolName, args))
   const trailing = countTrailingRepeats(state.history, toolName, callHash)
 
