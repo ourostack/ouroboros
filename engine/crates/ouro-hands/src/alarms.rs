@@ -38,34 +38,48 @@ pub struct Names<'a> {
 }
 
 /// The GitHub items that `gh pr` and `gh issue` commands in `text` name as a number and a `-R`.
+/// Each command ends where the shell ends it, so a loop's `sleep 60` is no pull request.
+#[allow(clippy::expect_used)] // A fixed expression exercised by the tool tests.
 fn gh_items(text: &str) -> Vec<String> {
-    let words: Vec<&str> = text
-        .split(|c: char| c.is_whitespace() || "\"'`();|&".contains(c))
-        .filter(|w| !w.is_empty())
-        .collect();
+    static REPO: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:https://)?github\.com/)?([a-z0-9][a-z0-9-]*/[a-z0-9_.-]+)$")
+            .expect("GitHub repository pattern")
+    });
     let mut items = Vec::new();
-    for call in words.split(|w| *w == "gh" || w.ends_with("/gh")).skip(1) {
-        if !matches!(call.first(), Some(&"pr" | &"issue")) {
-            continue;
-        }
-        let (mut repo, mut number, mut before) = (None, None, "");
-        for word in call {
-            if matches!(before, "-R" | "--repo") {
-                repo = Some(*word);
-            } else if let Some(given) = word.strip_prefix("--repo=") {
-                repo = Some(given);
-            } else if number.is_none()
-                && !matches!(before, "-i" | "--interval" | "-L" | "--limit")
-                && word.bytes().all(|b| b.is_ascii_digit())
-            {
-                number = Some(*word);
+    for command in text.split(['\n', ';', '|', '&', '(', ')', '`']) {
+        let words = command.split_whitespace();
+        let mut words = words
+            .map(|w| {
+                w.trim_matches(['"', '\''])
+                    .trim_end_matches(['.', ',', ':'])
+            })
+            .skip_while(|w| *w != "gh" && !w.ends_with("/gh"))
+            .skip(1);
+        let (mut kind, mut verb, mut repo, mut number) = (None, None, None, None);
+        while let Some(word) = words.next() {
+            match word {
+                "-R" | "--repo" => repo = words.next(),
+                "-i" | "--interval" | "-L" | "--limit" => {
+                    words.next();
+                }
+                _ if word.starts_with("--repo=") => repo = word.strip_prefix("--repo="),
+                _ if word.starts_with('-') => {}
+                _ if kind.is_none() => kind = Some(word),
+                _ if verb.is_none() => verb = Some(word),
+                _ if number.is_none()
+                    && !word.is_empty()
+                    && word.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    number = Some(word);
+                }
+                _ => {}
             }
-            before = *word;
         }
-        if let (Some(repo), Some(number)) = (repo, number) {
-            let repo = repo.trim_start_matches("https://");
-            let repo = repo.trim_start_matches("github.com/").to_ascii_lowercase();
-            items.push(format!("{repo}#{number}"));
+        if let (Some("pr" | "issue"), Some(verb), Some(repo), Some(number)) =
+            (kind, verb, repo.and_then(|r| REPO.captures(r)), number)
+            && !matches!(verb, "list" | "status" | "create")
+        {
+            items.push(format!("{}#{number}", repo[1].to_ascii_lowercase()));
         }
     }
     items
@@ -77,14 +91,14 @@ impl Names<'_> {
     #[allow(clippy::expect_used)] // Fixed expressions exercised by the tool tests.
     fn in_alarm(&self, task: &ScheduledTask, watch: Option<&JobMonitor>) -> BTreeSet<String> {
         static ITEM: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?i)^(?:(?:https?://)?(?:api\.)?github\.com/)?(?:repos/)?([a-z0-9-]+/[a-z0-9_.-]+)(?:#|/pulls?/|/issues/)([0-9]+)(?:[/#?].*)?$")
+            Regex::new(r"(?i)^(?:(?:https?://)?(?:api\.)?github\.com/)?(?:/?repos/)?([a-z0-9-]+/[a-z0-9_.-]+)(?:#|/pulls?/|/issues/)([0-9]+)(?:[/#?].*)?$")
                 .expect("GitHub item pattern")
         });
         // `boats/dock PR 42`, `issue #7 in boats/dock` and an event's `boats/dock#(42|43)`.
         static SAID: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?ix)
                 \b([a-z0-9-]+/[a-z0-9_.-]+) \s+ (?:pr|pull\ request|pull|issue) \s+ \#?([0-9]+)\b
-                | \b(?:pr|pull\ request|pull|issue) \s+ \#?([0-9]+) \s+ (?:on|in|of) \s+ ([a-z0-9-]+/[a-z0-9_.-]*[a-z0-9_-])
+                | \b(?:pr|pull\ request|pull|issue) \s+ \#?([0-9]+) \s+ (?:(?:on|in|of) \s+ | \() ([a-z0-9-]+/[a-z0-9_.-]*[a-z0-9_-])
                 | \b([a-z0-9-]+/[a-z0-9_.-]+) \#\( ([0-9|]+) \)")
             .expect("GitHub item in words")
         });

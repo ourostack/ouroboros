@@ -539,7 +539,11 @@ mod related_alarms {
             "Run `gh pr checks 42 -R boats/dock --watch`",
             "gh pr checks --interval 30 42 --repo=boats/dock",
             "until gh pr view --repo https://github.com/boats/dock 42; do sleep 60; done",
+            "gh -R boats/dock pr view 42",
+            "Run gh pr checks 42 -R boats/dock, then go on.",
             "gh api repos/boats/dock/pulls/42",
+            "gh api /repos/boats/dock/pulls/42",
+            "PR 42 (boats/dock)",
             "PR #42 on boats/dock.",
             "boats/dock pull request 42",
         ] {
@@ -552,12 +556,23 @@ mod related_alarms {
             "title":"Merged", "prompt":"Go on.", "on_event":"boats/dock#(41|42) .*merged"
         });
         let event = call(&tools, &ctx, "schedule_task", event);
-        assert_eq!(event["related_alarms"].as_array().unwrap().len(), 7);
+        assert_eq!(event["related_alarms"].as_array().unwrap().len(), 11);
         for other in [
             "gh pr checks --interval 42 7 -R boats/dock",
             "gh run watch 42 -R boats/dock",
             "gh pr view 42",
             "PR 42 on boats/pier",
+            "REPO=boats/dock; gh pr view 42 -R \"$REPO\"",
+            "REPO=boats/pier; gh pr view 42 -R \"$REPO\"",
+        ] {
+            assert!(set(other).get("related_alarms").is_none(), "{other}");
+        }
+        set("boats/dock#60 boats/dock#0 boats/dock#1");
+        for other in [
+            "while true; do gh pr list -R boats/dock; sleep 60; done",
+            "for pr in $all; do gh pr checks $pr -R boats/dock\nsleep 60; done",
+            "until [ $(gh pr list -R boats/dock --json number | wc -l) -gt 0 ]; do sleep 60; done",
+            "gh pr checks $pr -R boats/dock 2>&1 | tee log",
         ] {
             assert!(set(other).get("related_alarms").is_none(), "{other}");
         }
@@ -592,6 +607,18 @@ mod related_alarms {
         store
             .cas_update(KIND_SCHEDULED_TASKS, &task.id, task.generation, &body)
             .unwrap();
+        // One that has run, or was cancelled, wakes nobody.
+        for (title, status) in [("Over", "completed"), ("Stopped", "cancelled")] {
+            let input = json!({"title":title, "prompt":"Check boats/dock#7", "in_minutes":5});
+            let over = call(&tools, &ctx, "schedule_task", input);
+            let id = over["task"]["id"].as_str().unwrap();
+            let task = store.get_scheduled_task(id).unwrap().unwrap();
+            let mut body = json!(task.body);
+            (body["status"], body["enabled"]) = (json!(status), json!(false));
+            store
+                .cas_update(KIND_SCHEDULED_TASKS, id, task.generation, &body)
+                .unwrap();
+        }
         let reply = set("Again", 0);
         let related = reply["related_alarms"].as_array().unwrap();
         let order: Vec<_> = related.iter().map(|a| a["purpose"].as_str()).collect();
