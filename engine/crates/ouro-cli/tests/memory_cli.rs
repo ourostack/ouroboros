@@ -2047,6 +2047,7 @@ fn peer_board_says_what_each_agent_gets_and_what_stays_off() {
         out.stdout
     };
     assert!(shown().contains("no agent in Family gets a board"));
+    assert!(!bundle_db_path(&root).exists());
 
     let peer = json!({"id": "biscuit", "name": "Biscuit", "kind": "agent", "trustLevel": "family",
         "externalIds": [{"provider": "a2a", "externalId": "did:key:z6MkPeer"}]});
@@ -2079,4 +2080,37 @@ fn peer_board_says_what_each_agent_gets_and_what_stays_off() {
     );
     keep_off(json!("job/"));
     assert!(shown().contains("everything is kept off"));
+}
+
+#[test]
+fn peer_board_leaves_job_recovery_to_live_startup() {
+    use ouro_arc::{JobStatus, NewJob};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let store = ArcStore::open_bundle(&root).unwrap();
+    let id = "job-offline";
+    store
+        .register_job(&NewJob {
+            job_id: id.into(),
+            pid: u32::MAX,
+            pgid: None,
+            start_time_ns: 1,
+            command: "exit 7".into(),
+            sandbox_profile: "test".into(),
+            log_path: "out.log".into(),
+        })
+        .unwrap();
+    write(&root, "state/jobs/job-offline/exit", "7");
+    let before = store.get_job(id).unwrap().unwrap();
+
+    let (out, _) = call_json(&["peer-board", "--bundle", root.to_str().unwrap()]);
+    assert_eq!(out.exit, EXIT_DONE);
+    assert_eq!(store.get_job(id).unwrap().unwrap(), before);
+
+    let live = ouro_daemon::Daemon::open(&root)
+        .unwrap()
+        .with_machine("here");
+    let job = live.arc_store().unwrap().get_job(id).unwrap().unwrap();
+    assert_eq!((job.status, job.exit_code), (JobStatus::Exited, Some(7)));
 }

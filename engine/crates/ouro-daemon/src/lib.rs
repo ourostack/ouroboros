@@ -2359,7 +2359,7 @@ impl Daemon {
     pub fn peer_board(&self) -> Value {
         let bundle = self.bundle();
         let hours = bundle.agent.context.now_board_hours;
-        let arc = self.arc_store().ok();
+        let arc = self.report_store().ok().flatten();
         let now = self.clock.now_ms();
         peer_board::made(bundle.root(), arc.as_ref(), hours, now, &self.redactor)
     }
