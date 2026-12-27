@@ -1,0 +1,184 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
+import { OuroDaemon } from "../../../heart/daemon/daemon"
+import { cadenceDueSinceMs, evaluateCadenceDue } from "../../../heart/daemon/cadence"
+import { buildHabitPrivateWakeCommand } from "../../../heart/daemon/habit-private-wake"
+import { PrivateRuntimeDispatchTimeoutError } from "../../../heart/daemon/process-manager"
+import { readHabitLastRun, writeHabitLastRun } from "../../../heart/habits/habit-runtime-state"
+import type { HabitRunTrigger } from "../../../arc/flight-recorder"
+
+const CADENCE = "0 9 * * *"
+const at = (hour: number, minute: number, day = 9): number => new Date(2026, 6, day, hour, minute).getTime()
+
+describe("a habit run cut off by a stop or a crash", () => {
+  let bundlesRoot: string
+  let agentRoot: string
+
+  beforeEach(() => {
+    bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "habit-lost-run-"))
+    agentRoot = path.join(bundlesRoot, "slugger.ouro")
+    habit(CADENCE)
+    writeHabitLastRun(agentRoot, "brief", new Date(at(9, 2, 8)).toISOString())
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    fs.rmSync(bundlesRoot, { recursive: true, force: true })
+  })
+
+  function habit(cadence: string): void {
+    fs.mkdirSync(path.join(agentRoot, "habits"), { recursive: true })
+    fs.writeFileSync(path.join(agentRoot, "habits", "brief.md"), `---\ntitle: brief\ncadence: ${cadence}\nstatus: active\n---\n\nSend the brief.`)
+  }
+
+  /** A daemon that has just started, whose worker answers each run with `run`. */
+  function daemon(run: () => Promise<void>, worker: { status: string; startedAt: string } = { status: "running", startedAt: "worker-1" }) {
+    const dispatchToAgent = vi.fn(run)
+    const created = new OuroDaemon({
+      socketPath: path.join(bundlesRoot, "daemon.sock"),
+      bundlesRoot,
+      processManager: {
+        listAgentSnapshots: () => [{ name: "slugger", channel: "private-runtime", ...worker }],
+        startAgent: async () => undefined,
+        dispatchToAgent,
+      },
+      scheduler: { listJobs: () => [], triggerJob: async () => ({ ok: true, message: "" }) },
+      healthMonitor: { runChecks: async () => [] },
+      router: { send: async () => ({ id: "m", queuedAt: "" }), pollInbox: () => [] },
+      externalEventRoot: null,
+      privateRuntimePolicyDeps: {
+        resolveProviderLane: () => ({ lane: "inner", provider: "minimax", model: "m", source: "agent.json", credentialRevision: "r" }),
+      },
+    } as never)
+    return {
+      dispatchToAgent,
+      worker,
+      send: (command: Parameters<OuroDaemon["handleCommand"]>[0]) => created.handleCommand(command),
+      /** What the scheduler's overdue check, or launchd, sends at `ms`. */
+      async wake(ms: number, trigger: HabitRunTrigger = "overdue"): Promise<unknown> {
+        vi.useFakeTimers({ toFake: ["Date"], now: ms })
+        const cadence = fs.readFileSync(path.join(agentRoot, "habits", "brief.md"), "utf-8").match(/cadence: (.*)/)![1]
+        if (trigger !== "overdue") return created.handleCommand({ kind: "habit.poke", agent: "slugger", habitName: "brief", trigger })
+        const due = evaluateCadenceDue(cadence, readHabitLastRun(agentRoot, "brief"), ms)
+        if (!due?.due) return "not due"
+        return created.handleCommand(buildHabitPrivateWakeCommand({
+          agent: "slugger", habitName: "brief", trigger, sourceRef: { kind: "daemon-entry", id: "habit-scheduler" }, occurrenceId: due.occurrenceId!,
+        }))
+      },
+    }
+  }
+
+  const cutOff = async (): Promise<void> => { throw new Error("Managed agent 'slugger' disconnected") }
+  const neverAnswers = (): Promise<void> => new Promise(() => undefined)
+  const endsWell = async (): Promise<void> => writeHabitLastRun(agentRoot, "brief", new Date().toISOString())
+
+  it("runs again the same day after a restart, once, and not after it ended well", async () => {
+    void daemon(neverAnswers).wake(at(9, 1))
+    await vi.waitFor(() => expect(fs.readFileSync(path.join(agentRoot, "state", "private-runtime", "decisions.jsonl"), "utf-8")).toContain("fixed-daily"))
+
+    const restarted = daemon(endsWell)
+    await expect(restarted.wake(at(9, 10))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+    expect(restarted.dispatchToAgent).toHaveBeenCalledWith("slugger", expect.objectContaining({ type: "habit", habitName: "brief", trigger: "overdue" }))
+    await expect(restarted.wake(at(9, 15))).resolves.toBe("not due")
+    await expect(restarted.wake(at(9, 1, 10))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+    expect(restarted.dispatchToAgent).toHaveBeenCalledTimes(2)
+  })
+
+  it("isn't tried a third time that day when the second run is cut off too, and is due as usual the next day", async () => {
+    await expect(daemon(cutOff).wake(at(9, 1))).rejects.toThrow("disconnected")
+    await expect(daemon(cutOff).wake(at(9, 10))).rejects.toThrow("disconnected")
+    const third = daemon(endsWell)
+    await expect(third.wake(at(9, 20))).resolves.toMatchObject({ message: expect.stringContaining("duplicate") })
+    expect(third.dispatchToAgent).not.toHaveBeenCalled()
+    await expect(third.wake(at(9, 1, 10))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+  })
+
+  it("counts launchd's run as the first, so the overdue check's run is the only other one", async () => {
+    await expect(daemon(cutOff).wake(at(9, 0), "launchd")).rejects.toThrow("disconnected")
+    await expect(daemon(cutOff).wake(at(9, 5))).rejects.toThrow("disconnected")
+    const third = daemon(endsWell)
+    await expect(third.wake(at(9, 10))).resolves.toMatchObject({ message: expect.stringContaining("duplicate") })
+    expect(third.dispatchToAgent).not.toHaveBeenCalled()
+  })
+
+  it("runs again when only its worker died, and leaves a run alone while it is going or once it ended", async () => {
+    const crashed = daemon(cutOff)
+    await expect(crashed.wake(at(9, 1))).rejects.toThrow("disconnected")
+    crashed.dispatchToAgent.mockImplementation(neverAnswers)
+    void crashed.wake(at(9, 6))
+    await vi.waitFor(() => expect(crashed.dispatchToAgent).toHaveBeenCalledTimes(2))
+    await expect(crashed.wake(at(9, 11))).resolves.toMatchObject({ message: expect.stringContaining("still going") })
+
+    fs.rmSync(path.join(agentRoot, "state", "private-runtime"), { recursive: true })
+    const going = daemon(neverAnswers)
+    void going.wake(at(9, 1))
+    await vi.waitFor(() => expect(going.dispatchToAgent).toHaveBeenCalledTimes(1))
+    await expect(going.wake(at(9, 6))).resolves.toMatchObject({ message: expect.stringContaining("still going") })
+    expect(going.dispatchToAgent).toHaveBeenCalledTimes(1)
+  })
+
+  it("waits for a run that was slow to answer until its worker is gone", async () => {
+    const slow = daemon(async () => { throw new PrivateRuntimeDispatchTimeoutError("timed out") })
+    await expect(slow.wake(at(9, 1))).rejects.toThrow("timed out")
+    await expect(slow.wake(at(9, 10))).resolves.toMatchObject({ message: expect.stringContaining("still going") })
+    slow.worker.status = "stopped"
+    slow.dispatchToAgent.mockImplementation(endsWell)
+    await expect(slow.wake(at(9, 15))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+  })
+
+  it.each(["launchd", "manual"] as const)("never follows a %s run that is still going with a second one", async (trigger) => {
+    if (trigger === "manual") await expect(daemon(cutOff).wake(at(9, 1))).rejects.toThrow("disconnected")
+    let finish!: () => void
+    const running = daemon(() => new Promise((resolve) => { finish = resolve }))
+    const first = running.wake(at(9, 5), trigger)
+    await vi.waitFor(() => expect(running.dispatchToAgent).toHaveBeenCalledTimes(1))
+    await expect(running.wake(at(9, 10))).resolves.toMatchObject({ message: expect.stringContaining("still going") })
+    vi.setSystemTime(at(9, 12))
+    await endsWell()
+    finish()
+    await first
+    await expect(running.wake(at(9, 15))).resolves.toBe("not due")
+    expect(running.dispatchToAgent).toHaveBeenCalledTimes(1)
+  })
+
+  it("runs the next day after a slow run that finished without its answer being heard", async () => {
+    const slow = daemon(async () => { throw new PrivateRuntimeDispatchTimeoutError("timed out") })
+    await expect(slow.wake(at(9, 1))).rejects.toThrow("timed out")
+    vi.setSystemTime(at(9, 20))
+    await endsWell()
+    slow.dispatchToAgent.mockImplementation(endsWell)
+    await expect(slow.wake(at(9, 1, 10))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+  })
+
+  it("isn't repeated when it ended but couldn't be recorded as done", async () => {
+    const unrecorded = daemon(async () => undefined)
+    await unrecorded.wake(at(9, 1))
+    await expect(unrecorded.wake(at(9, 6))).resolves.toMatchObject({ message: expect.stringContaining("duplicate") })
+    expect(unrecorded.dispatchToAgent).toHaveBeenCalledTimes(1)
+  })
+
+  it("doesn't run again when the habit was done by hand since the check that sent the wake", async () => {
+    await expect(daemon(cutOff).wake(at(9, 1))).rejects.toThrow("disconnected")
+    const restarted = daemon(endsWell)
+    const late = buildHabitPrivateWakeCommand({
+      agent: "slugger", habitName: "brief", trigger: "overdue", sourceRef: { kind: "daemon-entry", id: "habit-scheduler" },
+      occurrenceId: evaluateCadenceDue(CADENCE, readHabitLastRun(agentRoot, "brief"), at(9, 1))!.occurrenceId!,
+    })
+    await restarted.wake(at(9, 9), "manual")
+    expect(restarted.dispatchToAgent).toHaveBeenCalledTimes(1)
+    await expect(restarted.send(late)).resolves.toMatchObject({ message: expect.stringContaining("duplicate") })
+    expect(restarted.dispatchToAgent).toHaveBeenCalledTimes(1)
+  })
+
+  it("measures an interval habit from its last completed run", async () => {
+    habit("1d")
+    const lastRun = new Date(at(9, 2, 8)).toISOString()
+    expect(cadenceDueSinceMs("1d", lastRun, at(9, 3))).toBe(Date.parse(lastRun))
+    expect(cadenceDueSinceMs("1d", null, at(9, 3))).toBe(0)
+    expect(cadenceDueSinceMs(CADENCE, lastRun, at(9, 3))).toBe(at(9, 0))
+    await expect(daemon(cutOff).wake(at(9, 3))).rejects.toThrow("disconnected")
+    await expect(daemon(endsWell).wake(at(9, 10))).resolves.toMatchObject({ message: "woke private runtime for slugger" })
+  })
+})

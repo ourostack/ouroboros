@@ -166,6 +166,13 @@ export function cadenceRetrySuffix(raw: unknown, lastRun: string | null, nowMs: 
   return missedIntervals >= 1 ? `:retry:${missedIntervals}` : ""
 }
 
+/** When the occurrence that `evaluateCadenceDue` calls due began: today's fixed time, or the last completed run. */
+export function cadenceDueSinceMs(raw: unknown, lastRun: string | null, nowMs: number): number {
+  const fixed = parseFixedDailyCron(raw)
+  if (fixed) return previousFixedDailyOccurrence(fixed, nowMs).getTime()
+  return lastRun === null ? 0 : Date.parse(lastRun)
+}
+
 export function evaluateCadenceDue(raw: unknown, lastRun: string | null, nowMs: number): CadenceDueState | null {
   const intervalMs = parseCadenceToMs(raw)
   if (intervalMs !== null) {
