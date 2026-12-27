@@ -768,6 +768,8 @@ pub(crate) struct Line {
     /// there. Such a line that is `ok` prints as `unproven`, not `green`.
     /// With a `problem` too, a line that is `ok` says that only for the problem.
     pub unread: bool,
+    /// When what a green line rests on ended, if that was before it was read.
+    pub as_of_ms: Option<u64>,
     pub owner: Option<crate::doctor_fleet::Owner>,
 }
 
@@ -2324,7 +2326,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                 actor: update["actor"].as_str().map(str::to_string),
                 problem: update["problem"].as_str().map(str::to_string),
                 unread: update["unread"] == true,
-                owner: None,
+                ..Line::default()
             });
         }
     }

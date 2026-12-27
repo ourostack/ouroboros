@@ -6,24 +6,65 @@ use serde_json::{Value, json};
 use std::process::Command;
 
 /// Asks GitHub through `gh api <path> --jq <jq>`.
-pub(crate) type Github<'a> = &'a dyn Fn(&str, &str) -> Result<String, String>;
+pub(crate) type Github<'a> = &'a dyn Fn(&str, &str) -> Result<String, NoAnswer>;
+
+/// Why GitHub gave no answer, in a few words. None of these says how the thing asked about is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoAnswer {
+    /// GitHub knows no such thing, or this sign-in may not see it.
+    Missing(String),
+    /// `gh` isn't here, or its sign-in is refused: someone has to fix that.
+    NoAccess(String),
+    /// A rate limit, a fault at GitHub or no network: it clears by itself.
+    NotNow(String),
+}
+
+impl NoAnswer {
+    /// Reads what `gh api` printed on stderr when it failed.
+    pub(crate) fn read(stderr: &str) -> Self {
+        let line = stderr.lines().find(|l| !l.trim().is_empty());
+        let line = line.unwrap_or("`gh` failed and didn't say why").trim();
+        let line = line.strip_prefix("gh: ").unwrap_or(line);
+        // A rate limit goes on about the account and how to reach support.
+        let mut why = line.split(". ").next().unwrap_or(line).to_string();
+        let status = line.rsplit_once("(HTTP ").map(|(_, s)| s);
+        let status = status.or(line.strip_prefix("HTTP ")).unwrap_or_default();
+        let status = status.get(..3).unwrap_or_default();
+        if !why.contains(status) {
+            why += &format!(" (HTTP {status})");
+        }
+        let limited = line.to_lowercase().contains("rate limit");
+        match status {
+            "404" => Self::Missing(why),
+            "401" => Self::NoAccess(why),
+            "403" if !limited => Self::NoAccess(why),
+            _ if stderr.contains("gh auth login") => Self::NoAccess(why),
+            _ => Self::NotNow(why),
+        }
+    }
+
+    pub(crate) fn why(&self) -> &str {
+        let (Self::Missing(why) | Self::NoAccess(why) | Self::NotNow(why)) = self;
+        why
+    }
+}
 
 const REPO: &str = crate::updater::DEFAULT_REPO;
 
 /// Runs `gh api`.
-pub(crate) fn gh_api(path: &str, jq: &str) -> Result<String, String> {
+pub(crate) fn gh_api(path: &str, jq: &str) -> Result<String, NoAnswer> {
     let mut gh = Command::new("gh");
     gh.env("PATH", ouro_core::exec::tool_path())
         .args(["api", path, "--jq", jq]);
     ouro_core::exec::find_program(&mut gh);
-    let out = gh.output().map_err(|e| format!("couldn't run `gh`: {e}"))?;
-    let said = if out.status.success() {
-        Ok(out.stdout)
+    let out = gh
+        .output()
+        .map_err(|e| NoAnswer::NoAccess(format!("couldn't run `gh`: {e}")))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
-        Err(out.stderr)
-    };
-    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim().to_string();
-    said.map(text).map_err(text)
+        Err(NoAnswer::read(&String::from_utf8_lossy(&out.stderr)))
+    }
 }
 
 /// Each running binary and its commit: this `ouro-v2` and, from the daemon's `status`, the daemon
@@ -195,7 +236,8 @@ pub(crate) fn report(status: Option<&Value>, github: Option<Github>) -> Value {
     let issues = sense_issues(status, &running, &mut says);
     out["sense_issues"] = json!(issues);
     out["says"] = json!(says);
-    let off_main = daemon["on_main"] == false && !out["main"].is_string();
+    // Whether a branch build carries the release is GitHub's to say, when it was asked.
+    let off_main = daemon["on_main"] == false && !out["main"].is_string() && out["unread"] != true;
     if out["ok"] == true && (behind || unknown || off_main || !issues.is_empty()) {
         out["ok"] = json!(false);
         out["actor"] = json!("agent-runnable");
@@ -234,7 +276,7 @@ fn names(bins: &[String]) -> (String, bool) {
 
 /// The `build` entry of the report. Without `github` it lists the commits; with it, each commit
 /// is compared with main and the newest v2 release: red when one is neither on main nor contains
-/// that release, or doesn't say its commit.
+/// that release, or doesn't say its commit, and `unread` when GitHub didn't answer for one.
 pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> Value {
     let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
     for (bin, commit) in running {
@@ -265,13 +307,15 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
     let main = gh(&format!("repos/{REPO}/commits/main"), ".sha");
     let tag = gh(
         &format!("repos/{REPO}/releases?per_page=30"),
-        r#"[.[] | select(.tag_name | startswith("v2-"))][0].tag_name"#,
+        r#"[.[] | select(.tag_name | startswith("v2-"))][0].tag_name // empty"#,
     );
+    let unread = |why: &str| json!({"ok": true, "unread": true, "says": format!("{}; not compared with main: {why}", plain()), "running": listed});
     let (main, tag) = match (main, tag) {
-        (Ok(m), Ok(t)) => (m, t),
-        (Err(e), _) | (_, Err(e)) => {
-            return json!({"ok": true, "unread": true, "says": format!("{}; not compared with main: {e}", plain()), "running": listed});
+        (Ok(_), Ok(t)) if t.is_empty() => {
+            return unread("GitHub's newest 30 releases hold no v2 release");
         }
+        (Ok(m), Ok(t)) => (m, t),
+        (Err(e), _) | (_, Err(e)) => return unread(e.why()),
     };
     let compare = |base: &str, head: &str| {
         gh(
@@ -280,7 +324,7 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
         )
     };
     let mut said = Vec::new();
-    let mut red = false;
+    let (mut red, mut unread) = (false, false);
     for (commit, bins) in &groups {
         let (who, one) = names(bins);
         let (runs, says) = if one {
@@ -298,23 +342,34 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
             continue;
         }
         let to_main = compare(commit, &main);
-        let (status, behind) = match to_main.as_deref().map(|s| s.split_once(' ')) {
-            Ok(Some((s, n))) => (s.to_string(), n.parse::<u64>().unwrap_or(0)),
-            _ => ("unknown".into(), 0),
-        };
-        if matches!(status.as_str(), "identical" | "ahead") {
+        let (status, behind) = to_main
+            .as_deref()
+            .ok()
+            .and_then(|s| s.split_once(' '))
+            .map_or(("", 0), |(s, n)| (s, n.parse::<u64>().unwrap_or(0)));
+        if matches!(status, "identical" | "ahead") {
             said.push(match behind {
                 0 => format!("{who} {runs} {c}, main's head"),
                 n => format!("{who} {runs} {c}, on main, {n} commit(s) behind"),
             });
             continue;
         }
-        let has_tag = compare(&tag, commit)
+        let to_tag = compare(&tag, commit);
+        let has_tag = to_tag
+            .as_deref()
             .is_ok_and(|s| s.starts_with("identical ") || s.starts_with("ahead "));
+        // A commit GitHub doesn't know is an answer: it isn't on main.
+        let unasked = [&to_main, &to_tag].into_iter().find_map(|r| match r {
+            Err(NoAnswer::Missing(_)) | Ok(_) => None,
+            Err(e) => Some(e.why()),
+        });
         if has_tag {
             said.push(format!(
                 "{who} {runs} {c}, a branch build that contains {tag}"
             ));
+        } else if let Some(why) = unasked {
+            unread = true;
+            said.push(format!("{who} {runs} {c}, not compared with main: {why}"));
         } else {
             red = true;
             said.push(format!(
@@ -322,7 +377,7 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
             ));
         }
     }
-    let mut out = json!({"ok": !red, "says": said.join("; "), "running": listed, "main": main, "release": tag});
+    let mut out = json!({"ok": !red, "unread": unread, "says": said.join("; "), "running": listed, "main": main, "release": tag});
     if red {
         out["fix"] = json!(format!(
             "install main {}: {SOURCE_REPAIR}, or for a published release {RELEASE_REPAIR}",
@@ -360,7 +415,7 @@ mod tests {
     const BRANCH: &str = "3333333333333333333333333333333333333333";
     const STRAY: &str = "4444444444444444444444444444444444444444";
 
-    fn github(path: &str, _jq: &str) -> Result<String, String> {
+    fn github(path: &str, _jq: &str) -> Result<String, NoAnswer> {
         let compare = path.rsplit_once("compare/").map(|(_, c)| c);
         Ok(match (path, compare) {
             (p, _) if p.ends_with("commits/main") => MAIN.into(),
@@ -369,7 +424,7 @@ mod tests {
             (_, Some(c)) if c == format!("{OLD}...{MAIN}") => "ahead 12".into(),
             (_, Some(c)) if c == format!("v2-alpha.21...{BRANCH}") => "ahead 2".into(),
             (_, Some(_)) => "diverged 3".into(),
-            _ => return Err("HTTP 404: Not Found".into()),
+            _ => return Err(NoAnswer::read("gh: Not Found (HTTP 404)")),
         })
     }
 
@@ -460,7 +515,7 @@ mod tests {
             v["says"],
             "ouro-v2 runs 111111111; daemon runs unknown (`ouro-v2 doctor --probe` compares them with main)"
         );
-        let unreachable = |_: &str, _: &str| -> Result<String, String> { Err("offline".into()) };
+        let unreachable = |_: &str, _: &str| Err(NoAnswer::NotNow("offline".into()));
         let v = verdict(&run(&[("ouro-v2", MAIN)]), Some(&unreachable));
         assert_eq!(v["ok"], true);
         assert_eq!(v["unread"], true, "an earlier fault has not cleared");
@@ -470,6 +525,94 @@ mod tests {
                 .unwrap()
                 .ends_with("not compared with main: offline")
         );
+    }
+
+    #[test]
+    fn a_comparison_github_did_not_finish_recommends_no_reinstall() {
+        let limited = || NoAnswer::read("gh: API rate limit exceeded for user ID 1. (HTTP 403)");
+        let status = json!({"engine": {"commit": BRANCH, "on_main": false},
+            "installed_engine": {"commit": BRANCH, "on_main": false}});
+        // GitHub stops answering at the first question, at main's comparison or at the release's.
+        for refused in ["commits/main", &format!("...{MAIN}"), "compare/v2-"] {
+            let github = |path: &str, jq: &str| match path.contains(refused) {
+                true => Err(limited()),
+                false => github(path, jq),
+            };
+            let running = run(&[("daemon", BRANCH)]);
+            let v = verdict(&running, Some(&github));
+            if refused.starts_with("...") {
+                // The release's own comparison was enough.
+                assert_eq!(
+                    (&v["ok"], &v["unread"]),
+                    (&json!(true), &json!(false)),
+                    "{v}"
+                );
+                continue;
+            }
+            assert_eq!(
+                (&v["ok"], &v["unread"]),
+                (&json!(true), &json!(true)),
+                "{v}"
+            );
+            assert!(v["fix"].is_null(), "{v}");
+            let says = v["says"].as_str().unwrap_or_default();
+            assert!(
+                says.contains("not compared with main: API rate limit"),
+                "{v}"
+            );
+        }
+        // Nor does the daemon's own word that its build wasn't on main.
+        let refused = |_: &str, _: &str| Err(limited());
+        let v = report(Some(&status), Some(&refused));
+        assert_eq!(v["ok"], true, "{v}");
+        // One that GitHub doesn't know at all was never pushed: that is an answer.
+        let unknown = |path: &str, jq: &str| match path.contains("compare/") {
+            true => Err(NoAnswer::read("gh: Not Found (HTTP 404)")),
+            false => github(path, jq),
+        };
+        assert_eq!(
+            verdict(&run(&[("daemon", STRAY)]), Some(&unknown))["ok"],
+            false
+        );
+    }
+
+    #[test]
+    fn what_gh_prints_says_whether_the_fault_clears_by_itself() {
+        use NoAnswer::{Missing, NoAccess, NotNow};
+        for (stderr, read) in [
+            (
+                "gh: API rate limit exceeded for user ID 1. If you reach out to GitHub Support for help, please include the request ID A:B. (HTTP 403)\n",
+                NotNow("API rate limit exceeded for user ID 1 (HTTP 403)".into()),
+            ),
+            (
+                "gh: You have exceeded a secondary rate limit (HTTP 429)",
+                NotNow("You have exceeded a secondary rate limit (HTTP 429)".into()),
+            ),
+            ("gh: HTTP 503", NotNow("HTTP 503".into())),
+            (
+                "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+                NotNow("error connecting to api.github.com".into()),
+            ),
+            ("", NotNow("`gh` failed and didn't say why".into())),
+            (
+                "gh: Not Found (HTTP 404)",
+                Missing("Not Found (HTTP 404)".into()),
+            ),
+            (
+                "gh: Bad credentials (HTTP 401)\nTry authenticating with:  gh auth login",
+                NoAccess("Bad credentials (HTTP 401)".into()),
+            ),
+            (
+                "gh: Resource not accessible by personal access token (HTTP 403)",
+                NoAccess("Resource not accessible by personal access token (HTTP 403)".into()),
+            ),
+            (
+                "To get started with GitHub CLI, please run:  gh auth login",
+                NoAccess("To get started with GitHub CLI, please run:  gh auth login".into()),
+            ),
+        ] {
+            assert_eq!(NoAnswer::read(stderr), read);
+        }
     }
 
     #[test]
