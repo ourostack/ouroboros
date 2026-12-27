@@ -259,7 +259,7 @@ fn token(relay: &Relay) -> Result<String, String> {
 }
 
 /// Asks the relay for the events after `after`, holding up to `wait_seconds` for one.
-fn ask(relay: &Relay, after: u64, wait_seconds: u64) -> Result<Value, String> {
+fn ask(relay: &Relay, after: u64, wait_seconds: u64, timeout: Duration) -> Result<Value, String> {
     let token = token(relay)?;
     let url = format!(
         "{}/v1/events/{}?after={after}&wait={wait_seconds}",
@@ -267,12 +267,75 @@ fn ask(relay: &Relay, after: u64, wait_seconds: u64) -> Result<Value, String> {
     );
     ureq::get(&url)
         .set("Authorization", &format!("Bearer {token}"))
-        .timeout(Duration::from_secs(wait_seconds + 15))
+        .timeout(timeout)
         .call()
         .map_err(|e| format!("event relay: {e}"))?
         .into_string()
         .map_err(|e| format!("event relay: {e}"))
         .and_then(|text| serde_json::from_str(&text).map_err(|e| format!("event relay: {e}")))
+}
+
+const RELAY_SOURCES: [&str; 3] = ["github", "appstore", "desk"];
+
+fn leading_source(pattern: &str) -> Option<&'static str> {
+    let head = pattern
+        .strip_prefix('^')
+        .or_else(|| pattern.strip_prefix(r"\A"))
+        .unwrap_or(pattern);
+    RELAY_SOURCES.into_iter().find(|name| {
+        head.strip_prefix(name).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(' ')
+                || rest.starts_with(r"\s")
+                || rest.starts_with(r"\b")
+        })
+    })
+}
+
+/// A literal leading source shared by every branch, not a word in the subject.
+pub(crate) fn relay_source(pattern: &str) -> Option<&'static str> {
+    if pattern.contains('|')
+        && let regex_syntax::ast::Ast::Alternation(ref branches) =
+            regex_syntax::ast::parse::Parser::new()
+                .parse(pattern)
+                .ok()?
+    {
+        let mut sources = branches.asts.iter().map(|branch| {
+            let span = branch.span();
+            leading_source(&pattern[span.start.offset..span.end.offset])
+        });
+        let source = sources.next()??;
+        return sources.all(|s| s == Some(source)).then_some(source);
+    }
+    leading_source(pattern)
+}
+
+pub(crate) fn configured(relay: &Relay, source: &str) -> Result<bool, &'static str> {
+    // The relay accepts up to Number.MAX_SAFE_INTEGER (worker.ts, 2026-12-27). Asking after
+    // that sequence with no wait avoids fetching payloads and never advances our real cursor.
+    const AFTER_ALL: u64 = 9_007_199_254_740_991;
+    // Watch setup, 2026-12-27: allow a round trip but don't stall a turn on a sick relay; estimate.
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    let reply = ask(relay, AFTER_ALL, 0, TIMEOUT).map_err(|_| "the relay check failed")?;
+    // `configured` is the registration's complete source list. Until the relay also returns
+    // it on pulls, events and cursor alone say nothing about which sources are wired.
+    let Some(list) = reply.get("configured") else {
+        return Err("the relay didn't report its configured sources");
+    };
+    let invalid = "the relay's source report was unreadable";
+    let names = list.as_array().ok_or(invalid)?;
+    if reply
+        .get("agent")
+        .is_some_and(|agent| agent != &relay.agent)
+        || reply["cursor"].as_u64() != Some(AFTER_ALL)
+        || !reply["events"].is_array()
+        || !names
+            .iter()
+            .all(|name| name.as_str().is_some_and(|s| RELAY_SOURCES.contains(&s)))
+    {
+        return Err(invalid);
+    }
+    Ok(names.iter().any(|name| name == source))
 }
 
 /// What this machine keeps about the relay: its cursor, and when it last heard it or failed to.
@@ -412,7 +475,12 @@ pub fn pull(daemon: &Daemon, relay: &Relay, wait_seconds: u64) -> Result<usize, 
         })
         .unwrap_or_default();
     let asked_ms = daemon.clock().now_ms();
-    let body = ask(relay, after, wait_seconds)?;
+    let body = ask(
+        relay,
+        after,
+        wait_seconds,
+        Duration::from_secs(wait_seconds + 15),
+    )?;
     let now_ms = daemon.clock().now_ms();
     let events = body["events"].as_array().cloned().unwrap_or_default();
     let fresh: Vec<&Value> = events

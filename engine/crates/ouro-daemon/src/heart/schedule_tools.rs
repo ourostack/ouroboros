@@ -7,6 +7,7 @@ use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
 use crate::heart::scheduler::{resolve_habit_trust, will_run_as_guest};
+use crate::senses::events::{self, Relay};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
     extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
@@ -87,6 +88,7 @@ pub struct ScheduleTools {
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
     runner: HabitRunnerSlot,
     bundle_root: Option<std::path::PathBuf>,
+    event_relay: Option<Relay>,
     copies: CopiesSlot,
 }
 
@@ -116,6 +118,7 @@ impl ScheduleTools {
             on_arc_write: None,
             runner: HabitRunnerSlot::new(),
             bundle_root: None,
+            event_relay: None,
             copies: CopiesSlot::default(),
         }
     }
@@ -129,6 +132,11 @@ impl ScheduleTools {
     /// The bundle whose `habits/*.md` files `tune_habit` edits.
     pub fn with_bundle_root(mut self, root: std::path::PathBuf) -> Self {
         self.bundle_root = Some(root);
+        self
+    }
+
+    pub(crate) fn with_event_relay(mut self, relay: Option<Relay>) -> Self {
+        self.event_relay = relay;
         self
     }
 
@@ -221,11 +229,60 @@ impl ScheduleTools {
             .as_deref()
             .and_then(|root| std::fs::metadata(ouro_arc::events_log_path(root)).ok())
             .map_or(0, |m| m.len());
-        let payload = watch.register_event(&self.store, ctx, self.clock.now_ms(), offset)?;
+        let mut payload = watch.register_event(&self.store, ctx, self.clock.now_ms(), offset)?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
+        if let Some(pattern) = text(input, "on_event") {
+            self.report_source(pattern, &mut payload);
+        }
         Ok(self.scrub(&payload))
+    }
+
+    /// A local `ouro event submit` adapter can still feed the watch without a relay.
+    fn report_source(&self, pattern: &str, payload: &mut Value) {
+        let Some(source) = events::relay_source(pattern) else {
+            return;
+        };
+        let reason = match self
+            .event_relay
+            .as_ref()
+            .map(|r| events::configured(r, source))
+        {
+            Some(Ok(true)) => {
+                if source == "github"
+                    && let Value::String(note) = &mut payload["note"]
+                {
+                    note.push_str(" The relay accepts GitHub events for this agent, but can't confirm which repositories send them. If you need certainty, poll the repository directly with `shell` and `wake_on: line`.");
+                }
+                return;
+            }
+            Some(Err(why)) => format!("I couldn't verify `{source}` for this agent: {why}."),
+            Some(Ok(false)) => format!(
+                "The relay doesn't accept `{source}` for this agent. This watch won't fire on relayed `{source}` events."
+            ),
+            None => format!(
+                "This agent has no event relay. This watch won't fire on relayed `{source}` events."
+            ),
+        };
+        let mut warning = format!(
+            "{reason} Use `shell` with `wake_on: line` and a `match` regex. Poll the source directly, not the events log, and print a matching line only for the changes you need."
+        );
+        if source == "github" && !pattern.contains('|') {
+            if pattern.ends_with(" pull_request closed")
+                || pattern.ends_with(" pull_request closed merged")
+            {
+                let state = if pattern.ends_with(" merged") {
+                    "^MERGED$"
+                } else {
+                    "^(CLOSED|MERGED)$"
+                };
+                warning.push_str(&format!(" For one PR, poll `gh pr view NUMBER -R OWNER/REPO --json state --jq .state` with a sleep between checks and `match: {state}`."));
+            } else if pattern.contains(" issue_comment") {
+                warning.push_str(" To catch edits, compare `updated_at` for existing comment IDs as well as looking for new ones.");
+            }
+        }
+        payload["warning"] = json!(warning);
     }
 
     /// Whether `ctx`'s turn may see `task`: a guest's turn, only what its own chat scheduled.
@@ -916,7 +973,7 @@ impl ToolExecutor for ScheduleTools {
                         "time_zone": {"type": "string", "description": "Optional: read `run_at` and `cron` as local time here: an IANA zone (`Europe/London`) or a friend's id or name for their time (\"9am Sam's time\" is `run_at: \"9am\", time_zone: \"Sam\"`). `run_at` is then `HH:MM` or `9am` (next occurrence) or `2026-12-21T09:00`."},
                         "target_sense": {"type": "string", "description": "Optional connected sense id (for example `teams`, `imessage`, `mail`) paired with `target_conversation_id` for proactive delivery."},
                         "target_conversation_id": {"type": "string", "description": "Optional destination conversation, chat, or peer id paired with `target_sense`."},
-                        "on_event": {"type": "string", "description": "Wake with a model turn on each event that matches this regex, for events that each need a decision. To filter further or pass events on, have a `shell` wake_on: line script follow the same lines (`tail -n0 -F state/events/events.log`) and print only what needs you. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering; you are woken for that anyway). An event this machine heard late, as after sleep, ends in `(late, from <time>)`; your regex isn't matched against that, and events from before you set this don't wake you. Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
+                        "on_event": {"type": "string", "description": "Wake with a model turn on each event that matches this regex, for events that each need a decision. Examples depend on which sources and repositories send events to this agent. If setup warns about a source, use a `shell` wake_on: line script to poll it directly. To filter events you already receive, follow `tail -n0 -F state/events/events.log` and print only what needs you. Each event is one line, `<source> <subject> <what happened>`: `github ourostack/ouroboros#2857 check_suite completed success`, `github ourostack/ouroboros#2857 pull_request closed merged`, `appstore Anyhoo appStoreVersionAppVersionStateUpdated IN_REVIEW -> READY_FOR_DISTRIBUTION`, `tailscale aris-mac-mini online`, `a2a Ouroboros dark aris-mac-mini` (an A2A peer stopped answering; you are woken for that anyway). An event this machine heard late, as after sleep, ends in `(late, from <time>)`; your regex isn't matched against that, and events from before you set this don't wake you. Wakes once unless max_wakes says more; expires_in_minutes defaults to a day, and you hear if nothing matched by then."},
                         "max_wakes": {"type": "integer", "minimum": 1, "description": "With on_event: how many matching events wake you before it stops (default 1)."},
                         "expires_in_minutes": {"type": "integer", "minimum": 1, "description": "With on_event: when to stop watching (default 1440)."},
                         "debounce_seconds": {"type": "integer", "minimum": 0, "description": "With on_event: gather events this close together into one wake."}

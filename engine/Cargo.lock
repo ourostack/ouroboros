@@ -1110,6 +1110,7 @@ dependencies = [
  "ouro-sense-sdk",
  "ouro-vault",
  "regex",
+ "regex-syntax",
  "rusqlite",
  "sense-a2a",
  "sense-imessage",
