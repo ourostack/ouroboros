@@ -658,6 +658,7 @@ mod tests {
                 cancel: CancelToken::new(),
                 idle: None,
                 record: json!({"id": "sub-mem"}),
+                source: Source::default(),
                 result: None,
                 saved: false,
             },
