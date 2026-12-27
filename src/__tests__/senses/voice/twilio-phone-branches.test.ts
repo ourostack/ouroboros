@@ -3,6 +3,7 @@ import * as path from "path"
 import { WebSocket } from "ws"
 import { closeWebSocketServer, loopbackWebSocketServer } from "../../test-helpers/loopback-websocket-server"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript } from "../../../senses/voice"
 import * as nerves from "../../../nerves/runtime"
 import type { VoiceCallIdentity } from "../../../senses/voice/call-auth"
@@ -404,7 +405,7 @@ function media(byte: number, extra: Record<string, unknown> = {}): string {
   return JSON.stringify({ event: "media", media: { payload: Buffer.alloc(160, byte).toString("base64") }, ...extra })
 }
 
-describe("cascade media stream session edges", () => {
+describe("cascade media stream session edges", voiceTestOptions, () => {
   const identity = (overrides: Partial<VoiceCallIdentity> = {}): VoiceCallIdentity => ({
     callSid: "CAedge", agentName: "slugger", direction: "inbound", from: CALLER, to: LINE, engine: "cascade", ...overrides,
   })
@@ -416,7 +417,7 @@ describe("cascade media stream session edges", () => {
     session.attach()
     session.handleRawMessage("123")
     session.handleRawMessage(start("CAedge", {}))
-    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
 
     session.handleRawMessage(JSON.stringify({ event: "media", media: {} }))
     session.handleRawMessage(JSON.stringify({ event: "media", media: { payload: "=" } }))
@@ -448,7 +449,7 @@ describe("cascade media stream session edges", () => {
     const turns = f.runSenseTurn.mock.calls.length
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0x00))
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0xff))
-    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turns))
+    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turns))
     expect(fake.sent.some((raw) => raw.includes('"clear"'))).toBe(false)
   })
 
@@ -522,7 +523,7 @@ describe("cascade media stream session edges", () => {
       const session = new TwilioMediaStreamSession(fake.socket, identity({ direction: "outbound", outboundId: "out-1", friendId, callSid: `CAout${friendId ? "bad" : "none"}` }), f.options, new TwilioAudioStreamJobStore())
       session.attach()
       session.handleRawMessage(start(`CAout${friendId ? "bad" : "none"}`, {}))
-      await vi.waitFor(() => expect(mediaStarts(events).some((started) => started.sessionKey.includes("configured-friend"))).toBe(true))
+      await waitForVoice(() => expect(mediaStarts(events).some((started) => started.sessionKey.includes("configured-friend"))).toBe(true))
       events.mockRestore()
     }
   })
@@ -563,7 +564,7 @@ describe("cascade media stream session edges", () => {
       await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true), { timeout: 10_000 })
       for (let i = 0; i < 3; i += 1) session.handleRawMessage(media(0x00))
       for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0xff))
-      await vi.waitFor(() => expect(fake.state.open).toBe(false))
+      await waitForVoice(() => expect(fake.state.open).toBe(false))
     }
   })
 
@@ -581,12 +582,12 @@ describe("cascade media stream session edges", () => {
     const turns = f.runSenseTurn.mock.calls.length
     for (let i = 0; i < 3; i += 1) session.handleRawMessage(media(0x00))
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(media(0xff))
-    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turns))
+    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turns))
     expect((f.runSenseTurn.mock.calls.at(-1)![0] as { userMessage?: string }).userMessage).toContain("interruption")
   })
 })
 
-describe("OpenAI Realtime media stream session over a VoiceSessionSocket", () => {
+describe("OpenAI Realtime media stream session over a VoiceSessionSocket", voiceTestOptions, () => {
   async function realtime(identityOverrides: Partial<VoiceCallIdentity> = {}) {
     const f = await fixture()
     const openaiSockets: WebSocket[] = []
@@ -628,7 +629,7 @@ describe("OpenAI Realtime media stream session over a VoiceSessionSocket", () =>
     const events = vi.spyOn(nerves, "emitNervesEvent")
     session.handleRawMessage("not json")
     fake.handlers.message!(start("CArt", {}) as never)
-    await vi.waitFor(() => expect(openaiSockets).toHaveLength(1))
+    await waitForVoice(() => expect(openaiSockets).toHaveLength(1))
     session.handleRawMessage(start("CArt", {}))
     session.handleRawMessage(JSON.stringify({ event: "media", media: { payload: Buffer.alloc(160, 0xff).toString("base64") } }))
     session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: "unknown" } }))
@@ -655,7 +656,7 @@ describe("OpenAI Realtime media stream session over a VoiceSessionSocket", () =>
     }
     await expect(internals.playPreparedAudio({ source: "tone", label: "x", toneHz: 440, durationMs: 40 })).rejects.toThrow("not ready")
     fake.handlers.message!(start("CArt", {}) as never)
-    await vi.waitFor(() => expect(openaiSockets).toHaveLength(1))
+    await waitForVoice(() => expect(openaiSockets).toHaveLength(1))
     await settle(100)
     internals.appendTranscript("user", "   ")
 

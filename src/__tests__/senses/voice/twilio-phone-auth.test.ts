@@ -2,6 +2,7 @@ import type * as net from "node:net"
 import { FriendResolver } from "@ouro.bot/friends"
 import { WebSocket } from "ws"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { voiceTestOptions, waitForVoice } from "./voice-waits"
 import { buildVoiceTranscript } from "../../../senses/voice"
 import * as nerves from "../../../nerves/runtime"
 import { type VoiceCallIdentity } from "../../../senses/voice/call-auth"
@@ -17,7 +18,7 @@ import {
 
 afterEach(cleanupFixtures)
 
-describe("authenticated Media Stream starts", () => {
+describe("authenticated Media Stream starts", voiceTestOptions, () => {
   it("mints a token into the TwiML and leaves identity parameters out", async () => {
     const f = await fixture()
     const response = await f.post("/voice/twilio/incoming", { CallSid: "CAtwiml", From: CALLER, To: LINE, FriendId: "evil" })
@@ -59,7 +60,7 @@ describe("authenticated Media Stream starts", () => {
       OuroToken: tokenFrom(twiml), From: "+15559990000", To: "+15558880000", FriendId: "evil",
       Direction: "outbound", Remote: "+15557770000", Line: "+15556660000", InitialAudio: "AAAA", GreetingJobId: "forged",
     }))
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
 
     const { sessionKey } = mediaStarts(events)[0]!
     expect(sessionKey).toMatch(/^twilio-phone-[0-9a-f-]{36}-via-15557654321$/)
@@ -76,7 +77,7 @@ describe("authenticated Media Stream starts", () => {
     const token = tokenFrom(twiml)
     const first = await f.connect()
     first.send(start("CAreuse", { OuroToken: token }))
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
 
     const second = await f.connect()
     second.send(start("CAreuse", { OuroToken: token }))
@@ -133,9 +134,9 @@ describe("authenticated Media Stream starts", () => {
     const nonce = record(f.pending, "CAengine", { engine: "cascade" })
     const socket = await f.connect("?engine=openai-realtime")
     socket.send(start("CAengine", { OuroToken: mint({ callSid: "CAengine", nonce }) }))
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
     // The cascade session greets through the turn pipeline; a Realtime session would have dialed OpenAI.
-    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalled())
+    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalled())
     socket.close()
   })
 
@@ -146,7 +147,7 @@ describe("authenticated Media Stream starts", () => {
     const nonceB = record(f.pending, "CAsecond")
     const socket = await f.connect()
     socket.send(start("CAfirst", { OuroToken: mint({ callSid: "CAfirst", nonce: nonceA }) }))
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
     socket.send(start("CAsecond", { OuroToken: mint({ callSid: "CAsecond", nonce: nonceB }) }))
     await settle()
 
@@ -163,7 +164,7 @@ describe("authenticated Media Stream starts", () => {
     const nonceA = record(f.pending, "CAdup")
     const first = await f.connect()
     first.send(start("CAdup", { OuroToken: mint({ callSid: "CAdup", nonce: nonceA }) }))
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
 
     const nonceB = record(f.pending, "CAdup")
     const second = await f.connect()
@@ -198,7 +199,7 @@ describe("authenticated Media Stream starts", () => {
 
     expect(rejections(events)).toContain("duplicate_call")
     release()
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
     await settle(300)
     first.close()
     await closed(first)
@@ -253,7 +254,7 @@ describe("authenticated Media Stream starts", () => {
 
     const first = await f.connect()
     first.send(start("CAdouble", { OuroToken: tokenB }))
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
     const second = await f.connect()
     second.send(start("CAdouble", { OuroToken: tokenA }))
     await closed(second)
@@ -294,7 +295,7 @@ describe("authenticated Media Stream starts", () => {
     const twiml = (await f.post("/voice/twilio/outgoing/out-1", { CallSid: "CAout", To: CALLER, From: LINE })).body
     const socket = await f.connect()
     socket.send(start("CAout", { OuroToken: tokenFrom(twiml), FriendId: "evil", OutboundId: "other" }))
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
 
     expect(mediaStarts(events)[0]!.sessionKey).toContain("job-friend")
     expect(mediaStarts(events)[0]!.sessionKey).not.toContain("evil")
@@ -307,14 +308,14 @@ describe("authenticated Media Stream starts", () => {
     const twiml = (await media.post("/voice/twilio/incoming", { CallSid: "CAdefault", From: "+15550001111", To: LINE })).body
     const socket = await media.connect()
     socket.send(start("CAdefault", { OuroToken: tokenFrom(twiml) }))
-    await vi.waitFor(() => expect(mediaStarts(events)).toHaveLength(1))
+    await waitForVoice(() => expect(mediaStarts(events)).toHaveLength(1))
     expect(mediaStarts(events)[0]!.sessionKey).not.toContain("-ari-")
     expect((media.runSenseTurn.mock.calls[0]![0] as { friendId: string }).friendId).not.toBe("ari")
     socket.close()
 
     const legacy = await fixture({ defaultFriendId: "ari", transportMode: "record-play" })
     await legacy.post("/voice/twilio/incoming", { CallSid: "CAlegacy", From: "+15550002222", To: LINE })
-    await vi.waitFor(() => expect(legacy.runSenseTurn).toHaveBeenCalled())
+    await waitForVoice(() => expect(legacy.runSenseTurn).toHaveBeenCalled())
     expect((legacy.runSenseTurn.mock.calls[0]![0] as { friendId: string }).friendId).not.toBe("ari")
 
     const recording = await fixture({ defaultFriendId: "ari", transportMode: "record-play" })
@@ -334,7 +335,7 @@ describe("authenticated Media Stream starts", () => {
   })
 })
 
-describe("media stream session over a VoiceSessionSocket", () => {
+describe("media stream session over a VoiceSessionSocket", voiceTestOptions, () => {
   function fakeSocket() {
     const handlers: { message?: (raw: never) => void; close?: () => void; error?: (error: Error) => void } = {}
     const sent: string[] = []
@@ -357,7 +358,7 @@ describe("media stream session over a VoiceSessionSocket", () => {
 
     const startJson = start("CAlocal", {})
     fake.handlers.message!(startJson as never)
-    await vi.waitFor(() => expect(f.runSenseTurn).toHaveBeenCalledTimes(1))
+    await waitForVoice(() => expect(f.runSenseTurn).toHaveBeenCalledTimes(1))
     // A repeat start is ignored whatever shape it arrives in.
     session.handleRawMessage(Buffer.from(startJson))
     session.handleRawMessage([Buffer.from(startJson.slice(0, 10)), Buffer.from(startJson.slice(10))])
@@ -365,7 +366,7 @@ describe("media stream session over a VoiceSessionSocket", () => {
     await settle()
     expect(f.runSenseTurn).toHaveBeenCalledTimes(1)
 
-    await vi.waitFor(() => expect(fake.sent.length).toBeGreaterThan(0))
+    await waitForVoice(() => expect(fake.sent.length).toBeGreaterThan(0))
     expect(fake.isOpen()).toBe(true)
     fake.handlers.error!(new Error("socket broke"))
     fake.handlers.close!()
@@ -388,7 +389,7 @@ describe("media stream session over a VoiceSessionSocket", () => {
     fake.handlers.message!(start("CAflow", {}) as never)
 
     const sentEvents = () => fake.sent.map((raw) => JSON.parse(raw) as { event: string; mark?: { name: string } })
-    await vi.waitFor(() => expect(sentEvents().some((event) => event.event === "mark")).toBe(true))
+    await waitForVoice(() => expect(sentEvents().some((event) => event.event === "mark")).toBe(true))
     expect(lifecycle.onIdentityChange).toHaveBeenCalledWith(session, { callSid: "CAflow", outboundId: "" })
 
     // The caller talks over the greeting: playback is cleared and the speech becomes a turn.
@@ -396,8 +397,8 @@ describe("media stream session over a VoiceSessionSocket", () => {
     for (let i = 0; i < 3; i += 1) session.handleRawMessage(frame(0x00))
     expect(sentEvents().some((event) => event.event === "clear")).toBe(true)
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(frame(0xff))
-    await vi.waitFor(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turnsBefore))
-    await vi.waitFor(() => expect(sentEvents().filter((event) => event.event === "mark").length).toBeGreaterThan(1))
+    await waitForVoice(() => expect(f.runSenseTurn.mock.calls.length).toBeGreaterThan(turnsBefore))
+    await waitForVoice(() => expect(sentEvents().filter((event) => event.event === "mark").length).toBeGreaterThan(1))
 
     const mark = sentEvents().filter((event) => event.event === "mark").at(-1)!.mark!.name
     session.handleRawMessage(JSON.stringify({ event: "mark", mark: { name: mark } }))
@@ -419,11 +420,11 @@ describe("media stream session over a VoiceSessionSocket", () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity, f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAvm", {}))
-    await vi.waitFor(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true))
+    await waitForVoice(() => expect(fake.sent.some((raw) => raw.includes('"mark"'))).toBe(true))
 
     for (let i = 0; i < 3; i += 1) session.handleRawMessage(frame(0x00))
     for (let i = 0; i < 4; i += 1) session.handleRawMessage(frame(0xff))
-    await vi.waitFor(() => expect(fake.isOpen()).toBe(false))
+    await waitForVoice(() => expect(fake.isOpen()).toBe(false))
   })
 
   it("ends the session when the call directory cannot be created", async () => {
@@ -435,7 +436,7 @@ describe("media stream session over a VoiceSessionSocket", () => {
     const session = new TwilioMediaStreamSession(fake.socket, identity, f.options, new TwilioAudioStreamJobStore())
     session.attach()
     session.handleRawMessage(start("CAbroken", {}))
-    await vi.waitFor(() => expect(events.mock.calls.some(([event]) => (event as { event: string }).event === "senses.voice_twilio_media_start_error")).toBe(true))
+    await waitForVoice(() => expect(events.mock.calls.some(([event]) => (event as { event: string }).event === "senses.voice_twilio_media_start_error")).toBe(true))
     expect(fake.isOpen()).toBe(false)
   })
 })
