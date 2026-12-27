@@ -3253,7 +3253,7 @@ export class OuroDaemon {
           if (!mcpManager) {
             return { ok: true, data: [], message: "no MCP servers configured" }
           }
-          return { ok: true, data: mcpManager.entries.map(({ server, tools, pluginId }) => ({ server, tools, pluginId })) }
+          return { ok: true, data: mcpManager.entries.map(({ server, tools, pluginId, missing }) => ({ server, tools, pluginId, ...(missing ? { missing } : {}) })) }
         })
       }
       case "mcp.call": {

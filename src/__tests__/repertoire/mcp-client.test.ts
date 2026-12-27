@@ -230,6 +230,19 @@ describe("McpClient", () => {
       expect(tools[1].name).toBe("tool2")
     })
 
+    it.each([
+      ["has no tools when it has no tools/list method", { code: -32601, message: "Method not found" }, []],
+      ["fails when tools/list fails", { code: -32000, message: "not ready" }, "not ready"],
+    ])("a server %s", async (_what, error, outcome) => {
+      const { McpClient } = await getMcpClient()
+      const client = await connectClient(McpClient, mockProc)
+      const listing = client.listTools()
+      await tick()
+      sendResponse(mockProc, { jsonrpc: "2.0", id: lastStdinRequest(mockProc).id, error })
+      if (typeof outcome === "string") await expect(listing).rejects.toThrow(outcome)
+      else expect(await listing).toEqual(outcome)
+    })
+
     it("returns cached tools on subsequent calls", async () => {
       const { McpClient } = await getMcpClient()
       const client = await connectClient(McpClient, mockProc)

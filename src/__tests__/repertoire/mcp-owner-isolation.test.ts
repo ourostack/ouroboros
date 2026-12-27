@@ -780,7 +780,7 @@ describe("owned MCP lifecycle", () => {
     })
     const a = await viewFor()
 
-    expect(a.entries).toEqual([])
+    expect(a.entries).toEqual([expect.objectContaining({ server: "shared", tools: [], missing: { state: "failed", reason: "one of its secrets couldn't be read" } })])
     expect((await viewFor(B)).entries).toEqual(b.entries)
     expect(clients[0].shutdown).not.toHaveBeenCalled()
     expect(events).toContainEqual(expect.objectContaining({

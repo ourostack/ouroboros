@@ -132,6 +132,19 @@ describe("daemon mcp command handlers", () => {
     expect(result.message).toContain("no MCP servers configured")
   })
 
+  it("mcp.list passes on why a server isn't up", async () => {
+    const missing = { state: "starting", reason: "it took too long to start" }
+    const view = mockView({}, [{ server: "ado", tools: [] }])
+    vi.doMock("../../../repertoire/mcp-manager", () => ({
+      getSharedMcpManager: vi.fn().mockResolvedValue({ ...view, entries: view.entries.map((entry) => ({ ...entry, missing })) }),
+      shutdownSharedMcpManager: vi.fn(),
+    }))
+    const { OuroDaemon } = await import("../../../heart/daemon/daemon")
+    const daemon = new OuroDaemon(makeDaemonOptions(tmpSocketPath("daemon-mcp-missing")) as any)
+    const result = await daemon.handleCommand({ kind: "mcp.list" } as any)
+    expect(result.data).toEqual([{ server: "ado", tools: [], missing }])
+  })
+
   it("mcp.call invokes tool via shared MCP manager", async () => {
     const mockManager = {
       callTool: vi.fn().mockResolvedValue({

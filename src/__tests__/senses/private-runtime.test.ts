@@ -2840,6 +2840,7 @@ describe("private runtime", () => {
       const runOptions = mockHandleInboundTurn.mock.calls[0][0].runAgentOptions
       expect(mockGetToolsForChannel.mock.calls.at(-1)![4]).toBe(manager)
       expect(runOptions.tools.map((tool: any) => tool.function.name)).toEqual(["await_condition", "resolve_await", ...media])
+      expect(runOptions.lateServersJoinTools).toBe(true)
       expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames.filter((name: string) => name.startsWith("media_"))).toEqual(media)
       expect(runOptions.toolContext.relationshipAuthorization.advertisedToolNames).not.toContain("media_fill_missing")
     })

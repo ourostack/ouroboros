@@ -10,7 +10,7 @@ import { FIND_TOOLS_NAME, buildToolCatalog, formatFindToolsReply, formatLoadedDo
 import { isGuest } from "../repertoire/guest-tools";
 import { findToolsSkillNote } from "../repertoire/skill-search";
 import { declaredTools } from "../repertoire/skill-summaries";
-import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition } from "../repertoire/tools";
+import { APPROVAL_UNAVAILABLE_REJECTION, classifyApprovalForInvocation, executeTool, preflightToolCall, summarizeArgs, buildToolResultSummary, selectToolsForChannel, reduceToolSelection, ToolSelectionError, riskProfileForToolName, resolveToolDefinition, turnAdmitsTool } from "../repertoire/tools";
 import type { HabitSessionToolContext, ToolContext, ToolResultImage, ToolSelection } from "../repertoire/tools-base";
 import { withCode } from "../repertoire/tools-base";
 import { FLOW_TOOL_REFUSALS, SETTLE_CHECK_BACK_CADENCE } from "../repertoire/tools-flow";
@@ -75,6 +75,7 @@ import {
 import { buildSystem, flattenSystemPrompt } from "../mind/prompt";
 import type { SystemPrompt } from "../mind/prompt";
 import type { McpTurnView } from "../repertoire/mcp-manager";
+import { TurnToolServers } from "./turn-tool-servers";
 import type { Channel } from "../mind/prompt";
 import { createKeptNotesJudge, injectKeptNotes } from "./kept-notes";
 import { extractProviderErrorDetails, summarizeProviderError } from "./providers/error-classification";
@@ -524,6 +525,8 @@ export interface RunAgentOptions {
   isFollowUpWaiting?: () => boolean;
   setMustResolveBeforeHandoff?: (value: boolean) => void;
   tools?: OpenAI.ChatCompletionFunctionTool[];
+  /** `tools` is everything the turn's relationship allows, so tools it allows from a server that starts late join it too. */
+  lateServersJoinTools?: boolean;
   /** Hard provider and execution boundary for turns that may not use any tool, including terminal helpers. */
   hardDisableTools?: boolean;
   execTool?: (name: string, args: Record<string, string>, ctx?: ToolContext) => Promise<string>;
@@ -2289,11 +2292,15 @@ async function runCountedTurn(
     !selected.engine.some((engine) => engine.function.name === tool.function.name)
     && (channel !== "inner" || !["send_message", "surface"].includes(tool.function.name)
       || selected.ordinary.some((definition) => definition.tool.function.name === tool.function.name)))
+  const channelCapabilities = channel ? getChannelCapabilities(channel) : undefined
+  // A caller that hands the turn its own tool list has already chosen the menu, so a late server adds to it only when it says so.
+  const toolServers = new TurnToolServers(options?.mcpManager, (fits) =>
+    !options?.hardDisableTools && (options?.tools === undefined || options.lateServersJoinTools === true) && turnAdmitsTool(fits, channelCapabilities, options?.toolContext))
   const selectCurrentTools = (): ToolSelection => {
     if (options?.hardDisableTools) return Object.freeze({ ordinary: Object.freeze([]), engine: Object.freeze([]) })
     const selected = selectToolsForChannel(
-      channel ? getChannelCapabilities(channel) : undefined, toolPreferences, currentContext,
-      providerRuntime.capabilities, options?.mcpManager, providerRuntime.model,
+      channelCapabilities, toolPreferences, currentContext,
+      providerRuntime.capabilities, toolServers.view, providerRuntime.model,
       { ...options?.toolContext, ...(options?.habitSession ? { habitSession: options.habitSession } : {}) },
     )
     const ordinary = options?.tools !== undefined && !options.toolContext?.relationshipAuthorization
@@ -2309,29 +2316,34 @@ async function runCountedTurn(
       engine: selected.engine,
     })
   }
-  let toolSelection = selectCurrentTools()
   const relationship = options?.toolContext?.relationshipAuthorization
-  if (!options?.hardDisableTools && options?.tools !== undefined) {
-    if (relationship) {
-      toolSelection = reduceToolSelection(toolSelection, options.tools)
+  const relationshipToolNames = relationship?.advertisedToolNames
+  const offerTools = (begun: boolean) => {
+    let selection = selectCurrentTools()
+    if (!options?.hardDisableTools && options?.tools !== undefined && relationship) {
+      const callers = new Set(options.tools.map((tool) => tool.function.name))
+      // The caller's list was checked word for word when the turn began. A product may have reworded a tool since, which must not end the turn.
+      selection = reduceToolSelection(selection, !begun ? options.tools
+        : selection.ordinary.filter((definition) => toolServers.joinedLate(definition.mcpServer) || callers.has(definition.tool.function.name)).map((definition) => definition.tool))
+    }
+    const unbound = !options?.hardDisableTools && !relationship && options?.tools
+      ? filterTrustedTools(options.tools, selection)
+      : selection.ordinary.map((definition) => definition.tool)
+    return {
+      selection,
+      base: bindCurrentIngressEvidenceLocator(
+        relationshipToolNames ? unbound.filter((tool) => relationshipToolNames.includes(tool.function.name)) : unbound,
+        options?.toolContext?.currentIngressEvidence,
+      ),
+      definitions: new Map(selection.ordinary.map((definition) => [definition.tool.function.name, definition])),
     }
   }
-  const unboundBaseTools = !options?.hardDisableTools && !relationship && options?.tools
-    ? filterTrustedTools(options.tools, toolSelection)
-    : toolSelection.ordinary.map((definition) => definition.tool)
-  const relationshipToolNames = options?.toolContext?.relationshipAuthorization?.advertisedToolNames
-  const relationshipScopedTools = relationshipToolNames
-    ? unboundBaseTools.filter((tool) => relationshipToolNames.includes(tool.function.name))
-    : unboundBaseTools
-  const baseTools = bindCurrentIngressEvidenceLocator(
-    relationshipScopedTools,
-    options?.toolContext?.currentIngressEvidence,
-  )
+  let { selection: toolSelection, base: baseTools, definitions: ordinaryDefinitionsByName } = offerTools(false)
   // Augment tool context with reasoning effort controls from provider
   const baseToolContext: ToolContext = options?.toolContext
     ?? { signin: async () => undefined, ...(turnOrientationFrame ? { orientationFrame: turnOrientationFrame } : {}) }
   const habitSession = options?.habitSession ?? baseToolContext?.habitSession
-  const augmentedToolContext: ToolContext = {
+  const augmentedToolContext: ToolContext & { toolSelection: ToolSelection } = {
         ...baseToolContext,
         supportedReasoningEfforts: providerRuntime.supportedReasoningEfforts,
         setReasoningEffort: (level: string) => { currentReasoningEffort = level; },
@@ -2355,8 +2367,15 @@ async function runCountedTurn(
   providerRuntime.resetTurnState(messages);
 
   const loadedDeferredTools: string[] = []
-  const ordinaryDefinitionsByName = new Map(toolSelection.ordinary.map((definition) => [definition.tool.function.name, definition]))
+  // A server that came up after the turn began brings its tools into it.
+  const takeUpLateTools = (): void => {
+    ({ selection: toolSelection, base: baseTools, definitions: ordinaryDefinitionsByName } = offerTools(true))
+    augmentedToolContext.toolSelection = toolSelection
+  }
+  let toolServerNoteSent = false
     while (!done) {
+    if (toolServers.refresh()) takeUpLateTools()
+    if (await toolServers.waitFor(requiredToolCallNames, signal)) takeUpLateTools()
     // Channel-based tool filtering:
     // - Private runtime: exclude send_message (delivery via surface), observe (no one to observe)
     // - All outward channels (1:1, group, reaction): observe available
@@ -2395,7 +2414,7 @@ async function runCountedTurn(
     turnTally.offer(candidateActiveTools, deferralPool, ordinaryDefinitionsByName)
     budgetNoteToolNames = candidateToolNames
     const unadvertisedRequiredTool = requiredToolCallNames.find((name) => !candidateToolNames.has(name))
-    if (unadvertisedRequiredTool) {
+    if (unadvertisedRequiredTool && !signal?.aborted) {
       emitNervesEvent({ level: "error", component: "engine", event: "engine.required_tool_unadvertised", message: "required tool is not advertised for the active channel", meta: { toolName: unadvertisedRequiredTool, channel: String(channel) } })
       throw new Error(`required tool is not advertised for this channel: ${unadvertisedRequiredTool}`)
     }
@@ -2462,7 +2481,10 @@ async function runCountedTurn(
         : message)
       const currentTurnStart = (): number => currentUserMessage ? Math.max(0, attemptMessages.indexOf(currentUserMessage)) : 0
       if (replayedReasoningDropped) attemptMessages = dropReplayedReasoning(attemptMessages, currentTurnStart())
-      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped) providerRuntime.resetTurnState(attemptMessages)
+      // Sent with each request while it holds and never kept, so the history has no stale word about a server.
+      const toolServerNote = toolServers.note(ordinaryDefinitionsByName)
+      if (toolServerNote) attemptMessages.push({ role: "user", content: toolServerNote })
+      if (rejectedAttempt.length > 0 || canonicalBudget.status !== "within_budget" || replayedReasoningDropped || toolServerNote || toolServerNoteSent) providerRuntime.resetTurnState(attemptMessages)
       const turnCallbackBufferRef: { current: HabitCallbackBuffer | null } = { current: null };
       const callProviderTurn = async (): Promise<TurnResult> => {
         callbacks.onModelStart();
@@ -2615,6 +2637,8 @@ async function runCountedTurn(
 
       const result = attempt.value;
       servedAt = Date.now();
+      toolServerNoteSent = toolServerNote !== null
+      toolServers.told()
       nextAttemptControls = [];
       providerIterations += 1
       turnTally.step(result.usage, providerRuntime.id, providerRuntime.model)
@@ -2930,19 +2954,41 @@ async function runCountedTurn(
           : []
         // Not advertised means not yet loaded, so each is new to the loaded list.
         for (const tool of calledHeldBack) loadedDeferredTools.push(tool.function.name)
-        const callableTools = [...activeTools, ...calledHeldBack]
+        // A call to a missing server's tool waits for that server's next start, and runs if it brings the tool.
+        const offeredNames = new Set([...activeToolNames, ...deferralPool.map((tool) => tool.function.name)])
+        const missingServerFor = (name: string) => offeredNames.has(name) || resolveToolDefinition(name) ? undefined : toolServers.serverFor(name)
+        const lateNames = activeTools === candidateActiveTools ? result.toolCalls.map((call) => call.name).filter((name) => missingServerFor(name)) : []
+        const calledLate: OpenAI.ChatCompletionFunctionTool[] = []
+        if (lateNames.length > 0) {
+          if (await toolServers.waitFor(lateNames, signal)) {
+            takeUpLateTools()
+            calledLate.push(...baseTools.filter((tool) => lateNames.includes(tool.function.name)))
+            for (const tool of calledLate) loadedDeferredTools.push(tool.function.name)
+          }
+          if (signal?.aborted) {
+            streamCallbackBuffer?.discard()
+            continue
+          }
+        }
+        const callableTools = [...activeTools, ...calledHeldBack, ...calledLate]
         const callableToolNames = new Set(callableTools.map((tool) => tool.function.name))
         const validatedCalls = validateToolCallBatchAtProductionBoundary(result.toolCalls, callableTools)
         const invalidCall = validatedCalls.find((entry) => "error" in entry)
         if (invalidCall) {
           streamCallbackBuffer?.discard()
           const unadvertisedCall = validatedCalls.find((entry) => !callableToolNames.has(entry.call.name))
+          const waitsForServer = validatedCalls.some((entry) => missingServerFor(entry.call.name))
           const rejections: string[] = []
           for (const entry of validatedCalls) {
             const detail = "error" in entry ? entry.error : "another call in this batch had invalid arguments"
             const advertised = callableToolNames.has(entry.call.name)
             const note = refusedCallReplayNote(entry.call, callableToolNames)
-            const rejection = unadvertisedCall
+            const missingServer = missingServerFor(entry.call.name)
+            const rejection = missingServer
+              ? withCode(`${toolServers.refusal(missingServer)}${note}`, "server-not-up")
+              : waitsForServer && advertised
+              ? `not run: another call beside it needs a tool server that isn't up. Call this one again on its own.${note}`
+              : unadvertisedCall
               ? withCode(`rejected: ${advertised ? "another tool in this batch" : "this tool"} was not advertised for this channel; no handler was executed.${note}`, "unknown-tool")
               : withCode(`invalid tool arguments: ${detail}${note}`, "invalid-arguments")
             rejections.push(rejection)

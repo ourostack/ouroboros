@@ -1657,7 +1657,7 @@ export async function runPrivateRuntimeTurn(options?: RunPrivateRuntimeTurnOptio
       mcpManager,
       ...(options?.externalEvent
         ? { tools: externalEventToolsResolved }
-        : relationshipAwaitToolsResolved !== undefined ? { tools: relationshipAwaitToolsResolved }
+        : relationshipAwaitToolsResolved !== undefined ? { tools: relationshipAwaitToolsResolved, lateServersJoinTools: true }
         : noSendTools !== undefined ? { tools: noSendTools } : {}),
       toolContext: {
         signin: async () => undefined,

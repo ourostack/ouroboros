@@ -40,6 +40,8 @@ interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown }
 }
 
+/** JSON-RPC's own code for a method the server doesn't have. */
+const METHOD_NOT_FOUND = -32601
 const MCP_PROTOCOL_VERSION = "2024-11-05"
 // Covers a server's start too: Desk's took more than 10 s on a small, busy machine, and giving up there leaves the turn without its tools.
 const DEFAULT_REQUEST_TIMEOUT = 30_000
@@ -148,7 +150,11 @@ export class McpClient {
         params.cursor = cursor
       }
 
-      const result = await this.sendRequest("tools/list", params) as {
+      const result = await this.sendRequest("tools/list", params).catch((error: unknown) => {
+        // A server with only prompts or resources has no such method. It is up, and has no tools.
+        if ((error as { code?: unknown }).code === METHOD_NOT_FOUND) return { tools: [] }
+        throw error
+      }) as {
         tools: McpToolInfo[]
         nextCursor?: string
       }
@@ -337,7 +343,7 @@ export class McpClient {
     }
 
     if (response.error) {
-      pending.reject(new Error(response.error.message))
+      pending.reject(Object.assign(new Error(response.error.message), { code: response.error.code }))
     } else {
       pending.resolve(response.result)
     }
