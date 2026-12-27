@@ -1,0 +1,33 @@
+name: probe-3953
+on: { push: { branches: ["probe/3953-**"] } }
+permissions: { contents: read }
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 22, cache: npm }
+      - run: bash scripts/ci-install.sh
+      - run: npx tsc --noEmit
+      - run: npm run lint
+        if: always()
+      - run: npx vitest run src/__tests__/a2a src/__tests__/heart/core-tool-loop.test.ts src/__tests__/heart/daemon/daemon-cli-a2a.test.ts src/__tests__/repertoire src/__tests__/docs
+        if: always()
+  slow-answers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy: { fail-fast: false, matrix: { node: [22, 24, 26] } }
+    steps:
+      - uses: actions/checkout@v6
+        with: { path: new, fetch-depth: 0 }
+      - uses: actions/checkout@v6
+        with: { path: old, ref: main }
+      - uses: actions/setup-node@v6
+        with: { node-version: "${{ matrix.node }}" }
+      - run: cd new && bash scripts/ci-install.sh && bash .github/scripts/fetch-desk.sh && npm run build
+      - run: cd old && bash scripts/ci-install.sh && bash .github/scripts/fetch-desk.sh && npm run build
+      - run: node new/.github/probe/run.cjs
+        env: { OLD: "${{ github.workspace }}/old", NEW: "${{ github.workspace }}/new", ONLY_NEW: "${{ matrix.node != 22 && '1' || '' }}" }
