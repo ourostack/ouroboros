@@ -4515,7 +4515,7 @@ describe("Teams adapter - session persistence", () => {
       isGroupChat: teams.teamsIsGroupChat(conversationType),
     })
     expect(fs.readFileSync(target, "utf8")).toBe(allowed ? "I keep answers brief." : "I give long answers.")
-    expect(toolResult).toContain(allowed ? "psyche edit: I changed psyche/IDENTITY.md." : "that file is part of me")
+    expect(toolResult).toContain(allowed ? "psyche edit: I changed psyche/IDENTITY.md." : trustLevel === "family" ? "that file is part of me" : "edit_file is only for my family")
   })
 
   it("loads session for conversation on each message", async () => {

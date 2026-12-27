@@ -542,7 +542,7 @@ describe("turn-owned realtime selection", () => {
     const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "ouro-voice-boundaries-"))
     const definition = voiceToolDefinitions.find(({ tool }) => tool.function.name === "voice_end_call")!
     const { description, parameters } = definition.tool.function
-    const handler = vi.spyOn(resolveToolDefinition("read_file")!, "handler")
+    const handler = vi.spyOn(resolveToolDefinition("web_search")!, "handler").mockResolvedValue("native voice context")
     vi.spyOn(mcp, "getSharedMcpManager").mockResolvedValue(null)
     let fixture: Awaited<ReturnType<typeof startToolSelectionVoice>> | undefined
     try {
@@ -563,7 +563,9 @@ describe("turn-owned realtime selection", () => {
       fixture.send({ type: "input_audio_buffer.speech_stopped" })
       const target = path.join(fixture.owner.agentRoot, "native.txt")
       await fs.writeFile(target, "native voice context")
-      expect(await fixture.call("read_file", { path: target }, "read", undefined, "coordinated-read")).toContain("native voice context")
+      // An unknown caller is a guest, so the call gets no tool that reads this machine.
+      expect(await fixture.call("read_file", { path: target }, "read-refused")).toMatch(/not advertised|only for my family/i)
+      expect(await fixture.call("web_search", { query: "tides" }, "read", undefined, "coordinated-read")).toContain("native voice context")
       expect(handler).toHaveBeenCalledOnce()
       const context = handler.mock.calls[0]![1]!
       expect(context).toMatchObject(fixture.owner)

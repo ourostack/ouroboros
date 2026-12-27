@@ -101,6 +101,8 @@ describe("a guest's turn", () => {
     for (const voiceAudioSource of ["file", "url"]) {
       expect(await execTool("send_message", { friendId: "maya", channel: "voice", content: "hi", voiceAudioSource }, ctx(guest))).toContain("only my family can have me play a file or a link")
     }
+    expect(guestCallRefusal("voice_play_audio", { source: "file", path: "/etc/hosts" }, { friend: guest })).toContain("a tone is fine")
+    expect(guestCallRefusal("voice_play_audio", { source: "tone" }, { friend: guest })).toBeNull()
     expect(guestCallRefusal("send_message", { friendId: "maya", channel: "teams", content: "hi" }, { friend: guest })).toBeNull()
   })
 })
