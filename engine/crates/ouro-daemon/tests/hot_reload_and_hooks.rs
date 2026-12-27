@@ -465,6 +465,10 @@ fn a_repaired_pin_lockfile_or_plugin_works_from_the_next_turn_without_a_restart(
     // A plugin that loaded stays when a file in its folder changes under it.
     write(&plugin, "note.txt", "left by a hook");
     assert_eq!(turn(), fine);
+    // A half-saved lockfile doesn't switch it off either.
+    write(&root, "plugins.lock.json", "{");
+    let (works, why) = turn();
+    assert!(works && !why.contains("fake-1"), "{why}");
     // Once the pins are read again it doesn't match, and putting the folder right is enough, even
     // beside an edit to agent.json that can't be used.
     lock(&"2".repeat(64));
