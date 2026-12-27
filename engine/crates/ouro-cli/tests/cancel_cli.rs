@@ -282,11 +282,19 @@ fn cancel_with_reply(reply: &str, early: bool, exit: i32) -> Value {
     let listener = listen(&root);
     let stdout = dir.path().join("stdout");
     let stderr = dir.path().join("stderr");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ouro-v2"));
+    command.env_clear();
+    #[cfg(windows)]
+    command.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").expect("Windows system directory"),
+    );
+    let mut child = command
         .env("HOME", dir.path())
         .env("USERPROFILE", dir.path())
         .env("TMPDIR", dir.path())
+        .env("TEMP", dir.path())
+        .env("TMP", dir.path())
         .current_dir(dir.path())
         .args(["cancel", "--bundle"])
         .arg(&root)
@@ -325,8 +333,8 @@ fn cancel_with_reply(reply: &str, early: bool, exit: i32) -> Value {
     }
     let stderr = std::fs::read_to_string(stderr).unwrap();
     assert!(stderr.is_empty(), "{stderr}");
-    assert_eq!(cancels, 1, "the daemon must get the operation once");
     let v: Value = serde_json::from_slice(&std::fs::read(stdout).unwrap()).unwrap();
+    assert_eq!(cancels, 1, "the daemon must get the operation once: {v}");
     assert_eq!(status.code(), Some(exit), "{v}");
     assert!(validate_outcome(&v).is_empty(), "{v}");
     if exit == EXIT_ERROR {
@@ -370,11 +378,14 @@ fn cancel_reports_an_early_refusal_even_when_the_peer_leaves_the_request_unread(
 #[test]
 fn cancel_reports_an_incomplete_reply_instead_of_claiming_the_turn_ended() {
     // Even valid JSON is not an answer if the promised last byte never came.
-    cancel_with_reply(
+    let failed = cancel_with_reply(
         "HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"cancelled\":true}",
         false,
         EXIT_ERROR,
     );
+    let problem = failed["error"]["problem"].as_str().unwrap();
+    assert!(problem.contains("read the daemon's reply"), "{failed}");
+    assert!(!problem.starts_with("HTTP "), "{failed}");
 }
 
 #[test]
