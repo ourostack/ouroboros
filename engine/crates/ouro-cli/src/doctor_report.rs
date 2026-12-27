@@ -255,7 +255,8 @@ pub(super) fn report_with(
                 server["stderr_tail"] = json!(tail);
             }
         }
-        data["mcp"] = json!({"servers": servers});
+        data["mcp"] =
+            json!({"servers": servers, "target": crate::shortest_name(daemon.bundle().root())});
         if probe && let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
             // Null when the daemon couldn't be asked.
             data["mcp"]["sign_ins"] = client.mcp_sign_ins().unwrap_or_default();
@@ -1801,6 +1802,62 @@ fn is_desk_server(server: &Value) -> bool {
     name == "desk" || name.starts_with("desk-")
 }
 
+/// Connection health and update health are separate: retaining a good connection doesn't
+/// mean the published fix is running, or that the daemon binary needs rolling back.
+fn package_line(server: &Value, target: &str) -> Option<Line> {
+    let package = server.get("package")?;
+    let name = text(&server["name"]);
+    let running = match (server["status"].as_str(), package["running"].as_str()) {
+        (Some("connected"), Some(version)) => format!("running {version}"),
+        (Some("connected"), None) => "running version unknown".into(),
+        _ => "not connected".into(),
+    };
+    let published = package["published"].as_str().unwrap_or("unknown");
+    let mut line = Line::green("mcp", format!("`{name}`: {running}, published {published}"));
+    line.unread = package["published"].is_null() || package["running"].is_null();
+    let behind = package["behind"] == true;
+    match package["mode"].as_str() {
+        Some("pinned") => line.says.push_str("; pinned"),
+        Some("held") => {
+            line.says.push_str("; exact version held");
+            if behind {
+                line.unread = true;
+                line.says.push_str(&format!(
+                    ". To opt in: `ouro-v2 mcp updates {} --mode auto {target}`",
+                    shell_word(&name)
+                ));
+            }
+        }
+        Some("paused") => line
+            .says
+            .push_str("; automatic updates paused in agent.json"),
+        Some("auto")
+            if behind && package["rollback"].is_null() && package["check_error"].is_null() =>
+        {
+            line.unread = true;
+            line.says.push_str("; automatic update pending until idle");
+        }
+        Some("auto") => {}
+        _ => {
+            line.unread = true;
+            line.says
+                .push_str("; invalid autoUpdate setting, updates held");
+        }
+    }
+    if let Some(why) = package["rollback"]["why"].as_str() {
+        let version = text(&package["rollback"]["version"]);
+        line.unread = true;
+        line.says.push_str(&format!(
+            "; kept the previous version after {version} failed: {why}; retries hourly"
+        ));
+    }
+    if let Some(why) = package["check_error"].as_str() {
+        line.unread = true;
+        line.says.push_str(&format!("; {why}"));
+    }
+    Some(line)
+}
+
 /// The `mcp` lines for the running daemon's MCP servers other than Desk's, which `desk` covers:
 /// one red line per server that isn't running and won't come back on a call, saying when Ouro
 /// tries again, and per server that says it is signed out, or one green line. None without a
@@ -1809,7 +1866,10 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
     let Some(servers) = mcp["servers"].as_array() else {
         return Vec::new();
     };
-    let servers: Vec<&Value> = servers.iter().filter(|s| !is_desk_server(s)).collect();
+    let servers: Vec<&Value> = servers
+        .iter()
+        .filter(|s| s.get("package").is_some() || !is_desk_server(s))
+        .collect();
     if servers.is_empty() {
         return Vec::new();
     }
@@ -1892,6 +1952,8 @@ fn mcp_lines(mcp: &Value) -> Vec<Line> {
         out.push(Line::green("mcp", says));
     }
     out[0].unread = unread;
+    let target = mcp["target"].as_str().unwrap_or("--agent <agent>");
+    out.extend(servers.iter().filter_map(|s| package_line(s, target)));
     out.extend(unsaid);
     out
 }
@@ -2603,6 +2665,188 @@ mod tests {
         let outside = dir.path().join("agent.json");
         std::fs::write(&outside, "secret").unwrap();
         assert_eq!(stderr_tail(&kept, &outside), None, "only the kept files");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_connected_mcp_server_must_show_whether_the_published_fix_is_running() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::{fs, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ada.ouro");
+        fs::create_dir_all(root.join("psyche")).unwrap();
+        fs::write(root.join("psyche/SOUL.md"), "Keep promises.").unwrap();
+        let npx = root.join("npx");
+        // The real Friends handshake reports 0.1.0 even on alpha.58. Ask the tool
+        // separately which release is serving the call, not just what Doctor claims.
+        fs::write(
+            &npx,
+            r#"#!/usr/bin/python3 -ISB
+import json, sys
+assert sys.argv[1] == '-y' and sys.argv[3:] == ['--dir', 'friends']
+version = sys.argv[2].split('@')[-1]
+with open('starts', 'a') as log: print(version, file=log)
+if version.endswith('.59'):
+    print('private diagnostic', file=sys.stderr)
+    sys.exit(3)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    result = {
+        'initialize': {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
+            'serverInfo': {'name': 'friends-mcp-server', 'version': '0.1.0'}},
+        'tools/list': {'tools': [{'name': 'release', 'inputSchema': {'type': 'object'}}]},
+        'tools/call': {'content': [{'type': 'text', 'text': version}]},
+    }[req['method']]
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&npx, fs::Permissions::from_mode(0o700)).unwrap();
+        let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+        let entry = json!({"command":"npx", "args":["-y","@ouro.bot/friends@0.1.0-alpha.57","--dir","friends"],
+            "env":{"PATH":root}, "sampling":true});
+        let mut pin = entry.clone();
+        pin["autoUpdate"] = json!(false);
+        let config = json!({"name":"ada","outward":lane,"inner":lane,"desk":false,
+            "mcpServers":{"friends":entry,"desk-fixed":pin}});
+        let file = root.join("agent.json");
+        fs::write(&file, config.to_string()).unwrap();
+        let daemon = Daemon::open(&root).unwrap();
+        let tools = daemon.mcp_tools();
+        let report = || {
+            let mut mcp = daemon.status().unwrap()["mcp_servers"].clone();
+            mcp["target"] = json!(crate::shortest_name(&root));
+            let printed = render("ada", &mcp_lines(&mcp)).join("\n");
+            println!("{printed}");
+            printed
+        };
+        let check = |version: &str, idle: &dyn Fn() -> bool| {
+            let registry = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let port = registry.server_addr().to_ip().unwrap().port();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let request = registry
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(request.url(), "/@ouro.bot%2ffriends/latest");
+                    let release = json!({"name":"@ouro.bot/friends", "version":version});
+                    request
+                        .respond(tiny_http::Response::from_string(release.to_string()))
+                        .unwrap();
+                });
+                tools.check_updates_on_loopback(Some(port), idle);
+            });
+        };
+        let release = |name| tools.call(name, "release", json!({})).unwrap().unwrap();
+        let current = || tools.status_snapshot()["servers"][1].clone();
+        let old = "0.1.0-alpha.57";
+        let new = "0.1.0-alpha.58";
+        check(new, &|| true);
+        assert!(current()["package"]["running"].is_null());
+        assert!(!root.join("starts").exists(), "a check is not a first turn");
+        assert_eq!(release("friends"), old);
+        let before = report();
+        assert!(before.contains("2 of 2 servers connected"));
+        assert!(before.contains(
+            "`friends`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; exact version held"
+        ));
+        assert!(before.contains(&format!(
+            "ouro-v2 mcp updates friends --mode auto --bundle {}",
+            root.display()
+        )));
+        assert!(
+            before
+                .contains("`desk-fixed`: running 0.1.0-alpha.57, published 0.1.0-alpha.58; pinned")
+        );
+
+        let args = [
+            "mcp",
+            "updates",
+            "friends",
+            "--mode",
+            "auto",
+            "--bundle",
+            root.to_str().unwrap(),
+        ];
+        let picked = crate::run(&args.map(String::from), &mut std::io::empty());
+        assert_eq!(picked.exit, 0, "{}", picked.stderr);
+        assert!(picked.stdout.contains("Automatic updates on"));
+        assert_eq!(current()["package"]["mode"], "auto");
+        check(new, &|| false);
+        assert_eq!(release("friends"), old);
+        assert!(report().contains("automatic update pending"));
+        let first = current()["pid"].clone();
+        tools.check_updates_on_loopback(None, || true);
+        assert_eq!(release("friends"), new);
+        assert_eq!(release("desk-fixed"), old);
+        let good = current()["pid"].clone();
+        assert_ne!(first, good);
+        assert!(report().contains("`friends`: running 0.1.0-alpha.58, published 0.1.0-alpha.58"));
+        let saved = fs::read_to_string(&file).unwrap();
+        let mut expected = config;
+        expected["mcpServers"]["friends"]["autoUpdate"] = json!(true);
+        expected["mcpServers"]["friends"]["args"][1] = json!("@ouro.bot/friends@0.1.0-alpha.58");
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), expected);
+
+        let idle = std::cell::Cell::new(true);
+        check("0.1.0-alpha.59", &|| idle.replace(false));
+        let after = report();
+        assert!(after.contains("nothing red, 1 unproven"));
+        assert!(after.contains("running 0.1.0-alpha.58, published 0.1.0-alpha.59"));
+        assert!(after.contains("kept the previous version after 0.1.0-alpha.59 failed: the server process exited during startup"), "{after}");
+        assert!(!after.contains("private diagnostic"));
+        assert_eq!(release("friends"), new);
+        assert_eq!(current()["pid"], good);
+        assert_eq!(fs::read_to_string(&file).unwrap(), saved);
+        check("0.1.0-alpha.9", &|| true);
+        check("invalid", &|| true);
+        assert!(report().contains("published unknown"));
+        assert_eq!(
+            fs::read_to_string(root.join("starts"))
+                .unwrap()
+                .lines()
+                .count(),
+            4
+        );
+        assert_eq!(
+            Daemon::open(&root)
+                .unwrap()
+                .mcp_tools()
+                .call("friends", "release", json!({}))
+                .unwrap()
+                .unwrap(),
+            new
+        );
+        expected["autoUpdate"] = json!(false);
+        fs::write(&file, expected.to_string()).unwrap();
+        check("0.1.0-alpha.60", &|| true);
+        assert_eq!(current()["package"]["mode"], "paused");
+        assert_eq!(release("friends"), new);
+        expected["autoUpdate"] = json!(true);
+        fs::write(&file, expected.to_string()).unwrap();
+        let idle = std::cell::Cell::new(true);
+        check("0.1.0-alpha.60", &|| {
+            if !idle.replace(false) {
+                ouro_daemon::hands::mcp_client::set_updates(&root, "friends", false).unwrap();
+            }
+            true
+        });
+        assert_eq!(current()["package"]["mode"], "pinned");
+        assert_eq!(current()["pid"], good);
+        assert_eq!(release("friends"), new);
+        expected["mcpServers"]["friends"]["autoUpdate"] = json!(false);
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&file).unwrap()).unwrap(),
+            expected
+        );
+        // A changed file is not evidence about the connected process.
+        expected["mcpServers"]["friends"]["args"][1] = json!("@ouro.bot/friends@0.1.0-alpha.60");
+        fs::write(&file, expected.to_string()).unwrap();
+        assert_eq!(current()["package"]["running"], new);
+        assert_eq!(release("friends"), new);
     }
 
     #[test]

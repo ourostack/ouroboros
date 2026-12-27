@@ -684,7 +684,20 @@ impl BackgroundScheduler {
         const EVERY_MS: u64 = 60 * 60 * 1000;
         let now_ms = self.daemon.clock().now_ms();
         let last = self.swept_at_ms.load(Ordering::SeqCst);
-        if last != 0 && now_ms.saturating_sub(last) < EVERY_MS {
+        let hourly = last == 0 || now_ms.saturating_sub(last) >= EVERY_MS;
+        // Look up the release hourly. A server that was busy or still cold can switch on
+        // a later idle tick, without another network lookup or blocking a turn.
+        if self.daemon.mcp_tools().update_due(hourly)
+            && (hourly || self.daemon.active_turns(None).is_empty())
+        {
+            let daemon = Arc::clone(&self.daemon);
+            std::thread::spawn(move || {
+                daemon
+                    .mcp_tools()
+                    .check_updates(hourly, || daemon.active_turns(None).is_empty());
+            });
+        }
+        if !hourly {
             return;
         }
         self.swept_at_ms.store(now_ms.max(1), Ordering::SeqCst);
