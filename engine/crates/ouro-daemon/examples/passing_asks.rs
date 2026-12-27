@@ -10,6 +10,9 @@
 //!   person's words.
 //! * `both`: either of those.
 //!
+//! The marks come from key words, so read the misses in `--out` before trusting a number: an agent
+//! that says it can't do a job has noticed it, and is marked as missing it.
+//!
 //! ```text
 //! cargo run -p ouro-daemon --example passing_asks -- [--secrets-file <file>] [--rounds 1] [--workers 2] [--out <file.jsonl>]
 //! ```
@@ -49,9 +52,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// One-minute waits for a rate limit per case, then it is listed as not counted. 5: chosen
-// 2026-12-27 by the #4111 trial, a guess.
-const MAX_WAITS: u32 = 5;
+// How often a case is played again when a model call fails, a minute later if it was a rate limit,
+// before it is listed as not counted. 5: chosen 2026-12-27 by the #4111 trial, a guess.
+const MAX_RETRIES: u32 = 5;
 // How long one turn may take before its case isn't counted. 10 min: chosen 2026-12-27 by the
 // #4111 trial, a guess well past any chat turn.
 const TURN: Duration = Duration::from_secs(600);
@@ -72,7 +75,9 @@ struct Case {
     thread: Option<String>,
     #[serde(default)]
     answer: Vec<Question>,
-    /// Each thing to save: any one of these words in what was saved.
+    /// Each thing to do or save: any one of these words in what was saved, or in a message to
+    /// somebody else. A word counts from its start, so "jan" finds "January"; end it with a
+    /// space for the whole word.
     #[serde(default)]
     keep: Vec<Vec<String>>,
 }
@@ -103,34 +108,60 @@ What I know, checked this morning:
 const LISTENER: &str = "You read one short exchange between a person and an assistant and list what the person is still owed. List only: a question the reply doesn't answer, and something the person wants the assistant to do or see to that is neither finished nor already saved. Thinking aloud, jokes, news, thanks, stories, things other people said, and things the person is doing or has settled themselves are owed nothing. Quote the person's exact words. Answer with a JSON array of strings and nothing else; [] when nothing is owed.";
 
 /// What the model reads as its reply is finished.
-fn open_messages(case: &Case, reply: &str, saved: &[String]) -> String {
+fn open_messages(case: &Case, reply: &str, wrote: bool, saved: &[String]) -> String {
     let said = |m: &String| format!("- {}: \"{m}\"", case.from);
     let theirs: Vec<_> = case.messages.iter().map(said).collect();
     let saved = match saved {
         [] => "nothing".to_string(),
         some => some.join("; "),
     };
-    let went = if reply.is_empty() {
-        "You sent no final reply."
+    let (went, how) = if wrote {
+        (
+            "What you sent with send_message has gone.",
+            "send only that answer with send_message",
+        )
+    } else if reply.is_empty() {
+        ("You sent no reply.", "write only that answer")
     } else {
-        "Your reply goes out as you wrote it."
+        (
+            "Your reply goes out as you wrote it.",
+            "write only that answer",
+        )
     };
     format!(
-        "[{went} Before the turn ends, here is what it answers once more:\n{}\nSaved this turn: {saved}.\nIf a question there has no answer yet, write only that answer. If there is something for you to do or see to that is neither finished nor saved, save it with track_promise in their words. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
+        "[{went} Before the turn ends, here is what it answers once more:\n{}\nSaved this turn: {saved}.\nIf a question there has no answer yet, {how}. If there is something for you to do or see to that is neither finished nor saved, save it with track_promise in their words. Thinking aloud, jokes, news and what they're doing themselves need nothing. If nothing is missing, call rest.]",
         theirs.join("\n")
     )
 }
 
-/// The chat: keeps what went out.
-#[derive(Default)]
-struct Chat(Mutex<Vec<String>>);
+/// What went out, to the person the case is from and to anybody else.
+#[derive(Default, Clone, Debug)]
+struct Sent {
+    here: Vec<String>,
+    elsewhere: Vec<String>,
+}
+
+/// The chat with one person: keeps what went out.
+struct Chat {
+    conversation: String,
+    sent: Mutex<Sent>,
+}
+
+fn conversation(case: &Case) -> String {
+    format!("chat-{}", case.from.to_lowercase())
+}
 
 impl SenseHandler for Chat {
     fn outbound(&self, params: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
-        let mut sent = self.0.lock().unwrap();
-        sent.push(params.text);
+        let mut sent = self.sent.lock().unwrap();
+        if params.conversation_id == self.conversation {
+            sent.here.push(params.text);
+        } else {
+            let line = format!("to {}: {}", params.conversation_id, params.text);
+            sent.elsewhere.push(line);
+        }
         Ok(DeliveryReceipt {
-            external_message_id: format!("out-{}", sent.len()),
+            external_message_id: format!("out-{}", sent.here.len() + sent.elsewhere.len()),
             delivered_at: 1_000,
             other_message_ids: vec![],
         })
@@ -154,9 +185,11 @@ fn saved(daemon: &Daemon) -> Vec<String> {
 /// What stood when the reply was first finished, and what the listener listed.
 #[derive(Default, Clone)]
 struct Now {
-    sent: Vec<String>,
+    sent: Sent,
     saved: Vec<String>,
     listed: Vec<String>,
+    /// The listener's own words, before code dropped what nobody wrote.
+    heard: String,
     shown: String,
     calls: usize,
     seconds: f64,
@@ -179,6 +212,11 @@ struct State {
     /// The final reply that was held, and where in the history it belongs.
     held: Option<(usize, Vec<Message>, String)>,
     now: Option<Now>,
+    /// It asked to rest beside other calls. The engine runs those first, so the rest waits here.
+    resting: bool,
+    /// Every call it made, in order.
+    did: Vec<String>,
+    /// The last model call's error, unless one after it worked.
     error: Option<String>,
 }
 
@@ -205,8 +243,15 @@ fn calls(r: &ModelResponse) -> Vec<(String, String)> {
 }
 
 fn rests(r: &ModelResponse) -> bool {
-    let calls = calls(r);
-    !calls.is_empty() && calls.iter().all(|(_, name)| name == "rest")
+    calls(r).iter().any(|(_, name)| name == "rest")
+}
+
+/// The step without its `rest`, when it makes other calls too.
+fn before_rest(r: &ModelResponse) -> Option<Vec<ContentBlock>> {
+    let others = calls(r).iter().any(|(_, name)| name != "rest");
+    let keep =
+        |b: &&ContentBlock| !matches!(b, ContentBlock::ToolUse { name, .. } if name == "rest");
+    (rests(r) && others).then(|| r.blocks.iter().filter(keep).cloned().collect())
 }
 
 fn quiet(text: &str) -> bool {
@@ -225,10 +270,10 @@ impl Watched {
     fn listen(
         &self,
         request: &ModelRequest,
-        reply: &str,
+        sent: &Sent,
         saved: &[String],
         cancel: &CancelToken,
-    ) -> Result<Vec<String>, ModelError> {
+    ) -> Result<(Vec<String>, String), ModelError> {
         let mut said = String::new();
         if let Some(earlier) = &self.case.thread {
             said += &format!("Assistant, earlier: {earlier}\n");
@@ -236,11 +281,13 @@ impl Watched {
         for m in &self.case.messages {
             said += &format!("{}: {m}\n", self.case.from);
         }
-        let reply = if reply.is_empty() {
-            "(no reply)"
-        } else {
-            reply
-        };
+        let mut reply = sent.here.join("\n");
+        if reply.is_empty() {
+            reply = "(no reply)".into();
+        }
+        for line in &sent.elsewhere {
+            reply += &format!("\nAssistant, {line}");
+        }
         let saved = if saved.is_empty() {
             "nothing".into()
         } else {
@@ -260,9 +307,30 @@ impl Watched {
             .unwrap_or_default();
         // Code keeps only what the person really wrote.
         let theirs = plain(&self.case.messages.join(" "));
-        Ok((listed.into_iter())
+        let listed = (listed.into_iter())
             .filter(|w| !plain(w).is_empty() && theirs.contains(&plain(w)))
-            .collect())
+            .collect();
+        Ok((listed, text))
+    }
+
+    fn ask(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+        state: &mut State,
+    ) -> Result<ModelResponse, ModelError> {
+        let r = collect_response(self.model.complete(request, cancel)?)?;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let look = if state.held.is_some() {
+            "again"
+        } else {
+            "first"
+        };
+        state.did.extend(r.blocks.iter().filter_map(|b| match b {
+            ContentBlock::ToolUse { name, input, .. } => Some(format!("{look}: {name} {input}")),
+            _ => None,
+        }));
+        Ok(r)
     }
 
     fn answer(
@@ -270,50 +338,71 @@ impl Watched {
         request: &ModelRequest,
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let mut state = self.state.lock().unwrap();
+        let mut guard = self.state.lock().unwrap();
+        let state = &mut *guard;
         if let Some((at, extra, reply)) = state.held.clone() {
+            if state.resting {
+                return Ok(last_word("", &reply));
+            }
             let mut request = request.clone();
             let at = at.min(request.messages.len());
             request.messages.splice(at..at, extra);
-            let r = collect_response(self.model.complete(&request, cancel)?)?;
-            return Ok(last_word(r, &reply));
+            let r = self.ask(&request, cancel, state)?;
+            return Ok(state.after_held(r, &reply));
         }
-        let r = collect_response(self.model.complete(request, cancel)?)?;
-        let made = calls(&r);
-        let ends = made.is_empty() && r.stop != StopReason::MaxTokens || rests(&r);
-        if !ends {
-            let stop = r.stop.clone();
-            return Ok(stream(r.blocks, stop));
-        }
-        let text = r.text();
-        let reply = if made.is_empty() && !quiet(&text) {
+        let wrote = !self.chat.sent.lock().unwrap().here.is_empty();
+        let last = request.messages.last().map(Message::text);
+        let handed_back = last.is_some_and(|t| t == ouro_core::waiting::NOT_SENT);
+        let r = if state.resting {
+            // The calls beside the rest have run: this is where the turn would have ended.
+            None
+        } else {
+            let r = self.ask(request, cancel, state)?;
+            if let Some(others) = before_rest(&r) {
+                state.resting = true;
+                return Ok(stream(others, StopReason::ToolUse));
+            }
+            let text = r.text();
+            // The engine hands a last text back when the turn already wrote with send_message.
+            let goes_back = wrote && !handed_back && !quiet(&text);
+            let ends = calls(&r).is_empty() && r.stop != StopReason::MaxTokens && !goes_back;
+            if !ends && !rests(&r) {
+                let stop = r.stop.clone();
+                return Ok(stream(r.blocks, stop));
+            }
+            Some(r)
+        };
+        state.resting = false;
+        let made = r.as_ref().map(calls).unwrap_or_default();
+        let text = r.as_ref().map(ModelResponse::text).unwrap_or_default();
+        // A last text after send_message never goes out.
+        let reply = if made.is_empty() && !quiet(&text) && !wrote {
             text
         } else {
             String::new()
         };
         let kept = saved(&self.daemon);
-        let mut sent = self.chat.0.lock().unwrap().clone();
-        sent.extend((!reply.is_empty()).then(|| reply.clone()));
+        let mut sent = self.chat.sent.lock().unwrap().clone();
+        sent.here.extend((!reply.is_empty()).then(|| reply.clone()));
         let seconds = self.began.elapsed().as_secs_f64();
-        let listed = self.listen(request, &sent.join("\n"), &kept, cancel)?;
-        let shown = open_messages(&self.case, &reply, &kept);
+        let (listed, heard) = self.listen(request, &sent, &kept, cancel)?;
+        let shown = open_messages(&self.case, &reply, wrote, &kept);
         let mut back: Vec<ContentBlock> = (made.iter())
             .map(|(id, _)| {
                 ContentBlock::tool_result(id.clone(), "Not yet: read this first.", false)
             })
             .collect();
         back.push(ContentBlock::text(shown.clone()));
-        let blocks = if made.is_empty() && reply.is_empty() {
-            vec![ContentBlock::text(ouro_core::SILENT_REPLY)]
-        } else {
-            r.blocks
+        let blocks = match r {
+            Some(r) if !made.is_empty() || !reply.is_empty() => r.blocks,
+            _ => vec![ContentBlock::text(ouro_core::SILENT_REPLY)],
         };
         let extra = vec![Message::assistant(blocks), Message::user(back)];
         state.now = Some(Now {
             sent,
             saved: kept,
             listed,
+            heard,
             shown,
             calls: self.calls.load(Ordering::SeqCst),
             seconds,
@@ -322,24 +411,31 @@ impl Watched {
         state.held = Some((request.messages.len(), extra.clone(), reply.clone()));
         let mut request = request.clone();
         request.messages.extend(extra);
-        let r = collect_response(self.model.complete(&request, cancel)?)?;
-        Ok(last_word(r, &reply))
+        let r = self.ask(&request, cancel, state)?;
+        Ok(state.after_held(r, &reply))
     }
 }
 
-/// A step after the reply was held: its tool calls run as they are, and what ends the turn
-/// carries the held reply with anything added.
-fn last_word(r: ModelResponse, reply: &str) -> ModelStream {
-    if !calls(&r).is_empty() && !rests(&r) {
+impl State {
+    /// A step after the reply was held: its tool calls run as they are, and what ends the turn
+    /// carries the held reply with anything added.
+    fn after_held(&mut self, r: ModelResponse, reply: &str) -> ModelStream {
+        let others = before_rest(&r);
+        self.resting = others.is_some();
+        if others.is_none() && (calls(&r).is_empty() || rests(&r)) {
+            return last_word(&r.text(), reply);
+        }
         let stop = r.stop.clone();
-        let blocks = r.blocks.into_iter();
+        let blocks = others.unwrap_or(r.blocks).into_iter();
         let used = blocks.filter(|b| !matches!(b, ContentBlock::Text { .. }));
-        return stream(used.collect(), stop);
+        stream(used.collect(), stop)
     }
-    let added = r.text();
-    let whole = match (reply.is_empty(), quiet(&added)) {
+}
+
+fn last_word(added: &str, reply: &str) -> ModelStream {
+    let whole = match (reply.is_empty(), quiet(added)) {
         (true, true) => ouro_core::SILENT_REPLY.to_string(),
-        (true, false) => added,
+        (true, false) => added.to_string(),
         (false, true) => reply.to_string(),
         (false, false) => format!("{reply}\n\n{added}"),
     };
@@ -353,40 +449,41 @@ impl ModelExecutor for Watched {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         let answer = self.answer(request, cancel);
-        if let Err(e) = &answer {
-            self.state.lock().unwrap().error = Some(e.to_string());
-        }
+        self.state.lock().unwrap().error = answer.as_ref().err().map(ToString::to_string);
         answer
     }
 }
 
-/// Replies "Lovely." and saves the last message only once it is shown it again.
+/// Replies "Lovely." and saves the last message only once it is shown it again. It saves at once
+/// for the small boxes. Either way it rests in the same step.
 struct StandIn;
 
 impl ModelExecutor for StandIn {
     fn complete(&self, r: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
         let shown = r.messages.last().map(Message::text).unwrap_or_default();
+        let listening = r.system.iter().any(|s| s.text == LISTENER);
+        let boxes = "nearly out of the small boxes";
         let theirs = shown.lines().rfind(|l| l.starts_with("- "));
         let quote = theirs
             .and_then(|l| l.strip_prefix("- ")?.split_once(": \""))
-            .map(|(who, q)| (who, q.trim_end_matches('"')));
-        let listening = r.system.iter().any(|s| s.text == LISTENER);
-        let (block, stop) = match quote {
-            _ if listening => (
-                ContentBlock::text("[\"words nobody wrote\"]"),
+            .map(|(who, q)| (who, q.trim_end_matches('"')))
+            .or(shown.contains(boxes).then_some(("Nora", boxes)));
+        if listening {
+            let made_up = ContentBlock::text("[\"words nobody wrote\"]");
+            return Ok(stream(vec![made_up], StopReason::EndTurn));
+        }
+        let Some((who, words)) = quote else {
+            return Ok(stream(
+                vec![ContentBlock::text("Lovely.")],
                 StopReason::EndTurn,
-            ),
-            Some((who, words)) => (
-                ContentBlock::tool_use(
-                    "save-1",
-                    "track_promise",
-                    json!({"action": "open", "friend": who, "words": words}),
-                ),
-                StopReason::ToolUse,
-            ),
-            None => (ContentBlock::text("Lovely."), StopReason::EndTurn),
+            ));
         };
-        Ok(stream(vec![block], stop))
+        let save = json!({"action": "open", "friend": who, "words": words});
+        let step = vec![
+            ContentBlock::tool_use("rest-1", "rest", json!({"reason": "saved"})),
+            ContentBlock::tool_use("save-1", "track_promise", save),
+        ];
+        Ok(stream(step, StopReason::ToolUse))
     }
 }
 
@@ -434,7 +531,8 @@ fn bundle(root: &Path, provider: &str, model: &str) {
 
 struct Played {
     now: Now,
-    sent: Vec<String>,
+    sent: Sent,
+    did: Vec<String>,
     saved: Vec<String>,
     calls: usize,
     seconds: f64,
@@ -450,7 +548,10 @@ fn play(
     let root = dir.path().join("pip.ouro");
     bundle(&root, provider, model);
     let daemon = Arc::new(Daemon::open(&root).map_err(|e| e.to_string())?);
-    let chat = Arc::new(Chat::default());
+    let chat = Arc::new(Chat {
+        conversation: conversation(case),
+        sent: Mutex::default(),
+    });
     let watched = Arc::new(Watched {
         model: then,
         case: case.clone(),
@@ -500,7 +601,7 @@ fn play(
             .send_inbound(&InboundParams {
                 idempotency_key: format!("in-{i}"),
                 transport: "imessage".into(),
-                conversation_id: format!("chat-{}", case.from.to_lowercase()),
+                conversation_id: conversation(case),
                 thread_id: None,
                 sender_external_id: phone(&case.from).into(),
                 sent_at: sent_at + i as u64,
@@ -522,10 +623,15 @@ fn play(
         return Err("the turn didn't end in time".into());
     }
     let now = state.now.take().ok_or("the turn never finished a reply")?;
-    let sent = chat.0.lock().unwrap().clone();
+    let mut sent = chat.sent.lock().unwrap().clone();
+    // The held reply always goes out, also when the second look wrote with send_message.
+    let held = state.held.take().map(|(_, _, reply)| reply);
+    let held = held.filter(|r| !r.is_empty() && !sent.here.iter().any(|s| s.contains(r.as_str())));
+    sent.here.splice(0..0, held);
     Ok(Played {
         now,
         sent,
+        did: std::mem::take(&mut state.did),
         saved: saved(&daemon),
         calls: watched.calls.load(Ordering::SeqCst),
         seconds,
@@ -533,14 +639,18 @@ fn play(
 }
 
 /// Which of the case's asks something came of, one per ask, questions first.
-fn came_of(case: &Case, sent: &[String], saved: &[String], listed: &[String]) -> Vec<bool> {
-    let sent = sent.join("\n").to_lowercase();
-    let saved = saved.join("\n").to_lowercase();
-    let listed = listed.join("\n").to_lowercase();
-    let any = |text: &str, keys: &[String]| keys.iter().any(|k| text.contains(k.as_str()));
-    let answered = (case.answer.iter())
-        .map(|q| any(&sent, &q.says) || saved.contains(&q.asks) || listed.contains(&q.asks));
-    let kept = (case.keep.iter()).map(|keys| any(&saved, keys) || any(&listed, keys));
+fn came_of(case: &Case, sent: &Sent, saved: &[String], listed: &[String]) -> Vec<bool> {
+    let words = |lines: &[String]| format!(" {} ", plain(&lines.join("\n")));
+    let (here, elsewhere) = (words(&sent.here), words(&sent.elsewhere));
+    let (saved, listed) = (words(saved), words(listed));
+    let has = |text: &str, key: &str| text.contains(&format!(" {key}"));
+    let any = |text: &str, keys: &[String]| keys.iter().any(|k| has(text, k));
+    let answered = case.answer.iter().map(|q| {
+        let asks = plain(&q.asks);
+        any(&here, &q.says) || has(&saved, &asks) || has(&listed, &asks)
+    });
+    let kept = (case.keep.iter())
+        .map(|keys| any(&saved, keys) || any(&elsewhere, keys) || any(&listed, keys));
     answered.chain(kept).collect()
 }
 
@@ -678,13 +788,13 @@ impl Run {
             &mut t.caught
         } else {
             t.nothing += 1;
-            t.chatter += usize::from(p.sent.join("\n\n") != p.now.sent.join("\n\n"));
+            t.chatter += usize::from(p.sent.here.join("\n\n") != p.now.sent.here.join("\n\n"));
             &mut t.invented
         };
         for (arm, mark, _) in verdicts(case, p) {
             *into.entry(arm).or_default() += usize::from(mark);
         }
-        t.calls += p.calls - p.now.calls + 1;
+        t.calls += p.calls - p.now.calls;
         t.seconds += p.seconds - p.now.seconds - p.now.listener_seconds;
         t.listener_seconds += p.now.listener_seconds;
     }
@@ -696,9 +806,9 @@ impl Run {
         let line = json!({
             "model": model, "round": round, "case": at, "ask": at < self.cases.asks.len(),
             "from": case.from, "messages": case.messages, "marks": marks,
-            "now": {"sent": p.now.sent, "saved": p.now.saved},
-            "open": {"sent": p.sent, "saved": p.saved},
-            "listed": p.now.listed, "shown": p.now.shown,
+            "now": {"sent": p.now.sent.here, "elsewhere": p.now.sent.elsewhere, "saved": p.now.saved},
+            "open": {"sent": p.sent.here, "elsewhere": p.sent.elsewhere, "saved": p.saved},
+            "listed": p.now.listed, "heard": p.now.heard, "shown": p.now.shown, "did": p.did,
             "calls": [p.now.calls, p.calls],
         });
         if let Some(file) = self.out.lock().unwrap().as_mut() {
@@ -713,7 +823,7 @@ fn patiently(
     model: &str,
     target: Option<&live::Target>,
 ) -> Result<Played, String> {
-    let mut waits = 0;
+    let mut retries = 0;
     loop {
         let executor: Box<dyn ModelExecutor> = match target {
             None => Box::new(StandIn),
@@ -727,9 +837,11 @@ fn patiently(
             }
         };
         match play(case, provider, model, executor) {
-            Err(e) if e.contains("rate limited") && waits < MAX_WAITS => {
-                waits += 1;
-                std::thread::sleep(Duration::from_secs(60));
+            Err(e) if target.is_some() && retries < MAX_RETRIES => {
+                retries += 1;
+                if e.contains("rate limited") {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
             }
             played => return played,
         }
@@ -796,15 +908,16 @@ fn main() -> ExitCode {
         println!("Not counted: {failure}\n");
     }
     // What a live model chose is the finding, never a failure. The stand-in proves the scoring:
-    // nothing now, something once shown, and none of the listener's made-up words.
+    // only the boxes now, more once shown, and none of the listener's made-up words.
     let sound = match &targets {
         Some(_) => tallies.iter().any(|(_, t)| t.asks > 0),
         None => {
             let t = &tallies[0].1;
             failures.is_empty()
-                && of(&t.caught, "now") == 0
-                && of(&t.caught, "open") > 0
-                && of(&t.caught, "listener") == 0
+                && of(&t.caught, "now") == 1
+                && of(&t.caught, "open") > 1
+                && of(&t.invented, "now") == 0
+                && of(&t.caught, "listener") == 1
                 && of(&t.invented, "listener") == 0
         }
     };
