@@ -1,17 +1,51 @@
 //! One change of running engine, on one admitted turn of this bundle.
 
-use crate::{Daemon, ENGINE_VERSION, push_line};
+use crate::{Daemon, ENGINE_VERSION, push_line, resume};
 use ouro_arc::ArcStore;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
+use ouro_core::{ContentBlock, Message};
 use ouro_mind::now::gist;
+use ouro_mind::prompt::{render_turn_context, turn_context_of};
 use serde::Deserialize;
 use std::fs::{File, TryLockError};
 use std::io::{self, BufReader};
 
+pub(super) struct Claim {
+    _lock: File,
+    before: Option<String>,
+}
+
+impl Claim {
+    /// Guidance can checkpoint the opening before the first model call. Keep the guidance,
+    /// but save the notice only with the first assistant step and its receipt.
+    pub(super) fn for_save(
+        &self,
+        saved: &mut [Message],
+        key: &str,
+        answered: bool,
+    ) -> Option<&'static str> {
+        if answered {
+            return Some(ENGINE_VERSION);
+        }
+        if let Some(opening) = saved.iter_mut().rfind(|m| resume::turn_key(m) == Some(key))
+            && turn_context_of(opening).is_some()
+        {
+            if let Some(before) = &self.before {
+                if let ContentBlock::Text { text, .. } = &mut opening.content[0] {
+                    text.clone_from(before);
+                }
+            } else {
+                opening.content.remove(0);
+            }
+        }
+        None
+    }
+}
+
 impl Daemon {
     /// Keep the claim until the first saved assistant step. Other sessions go on without
     /// waiting; dropping the file (including on process exit) releases an uncommitted claim.
-    pub(super) fn version_notice(&self, arc: &ArcStore, evidence: &mut String) -> Option<File> {
+    pub(super) fn version_notice(&self, arc: &ArcStore, evidence: &mut String) -> Option<Claim> {
         let (lock, previous) = match claim(arc) {
             Ok(change) => change?,
             Err(error) => {
@@ -43,8 +77,12 @@ impl Daemon {
             }
         };
         let text = notice(&previous, ENGINE_VERSION, log);
+        let before = render_turn_context(evidence);
         push_line(evidence, &self.redactor.redact(&text));
-        Some(lock)
+        Some(Claim {
+            _lock: lock,
+            before,
+        })
     }
 }
 
@@ -103,6 +141,10 @@ enum Stage {
 // The engine's short v2-alpha.N tags precede numbered releases. Unordered build
 // labels get a neutral "changed" rather than an invented direction.
 fn release(tag: &str) -> Option<([u64; 3], Stage)> {
+    // The npm harness's 0.1.0-alpha.N line has its own counter, unrelated to v2-alpha.N.
+    if tag.trim_start_matches('v').starts_with("0.1.0-alpha.") {
+        return None;
+    }
     let tag = tag
         .strip_prefix("v2-")
         .or_else(|| tag.strip_prefix('v'))
@@ -208,6 +250,10 @@ mod tests {
         assert_eq!(
             notice("v2-dryrun", "v2-alpha.10", log()),
             "Ouroboros changed from v2-dryrun to v2-alpha.10."
+        );
+        assert_eq!(
+            notice("0.1.0-alpha.1814", "v2-alpha.75", log()),
+            "Ouroboros changed from 0.1.0-alpha.1814 to v2-alpha.75."
         );
     }
 }
