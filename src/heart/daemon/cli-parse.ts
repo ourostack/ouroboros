@@ -329,7 +329,7 @@ export function usage(): string {
     "  ouro vault config status [--agent <name>] [--scope agent|machine|all]",
     "  ouro vault copies-key [--agent <name>] [--new]",
     "  ouro vault share [--agent <name>] --item <path>",
-    "  ouro vault item set [--agent <name>] --item <path> --secret-field <name> [--public-field <key=value>] [--note <text>]",
+    "  ouro vault item set [--agent <name>] --item <path> --secret-field <name> [--secret-stdin] [--public-field <key=value>] [--note <text>]",
     "  ouro vault item status [--agent <name>] --item <path>",
     "  ouro vault item list [--agent <name>] [--prefix <path-prefix>]",
     "  ouro vault ops porkbun set [--agent <name>] --account <account>",
@@ -1157,6 +1157,16 @@ function parseVaultItemCommand(args: string[]): OuroCliCommand {
     throw new Error("Usage: ouro vault item set|status|list [--agent <name>] --item <path>")
   }
 
+  const secretStdin = args.includes("--secret-stdin")
+  if (secretStdin) {
+    if (action !== "set" || args.indexOf("--secret-stdin") !== args.lastIndexOf("--secret-stdin")) {
+      throw new Error("Use --secret-stdin once on ouro vault item set.")
+    }
+    // The other flags all take values. Don't let a missing one swallow the opt-in or become the destination.
+    if (args.some((arg, i) => arg.startsWith("--") && arg !== "--secret-stdin" && args[i + 1]?.startsWith("--"))) {
+      throw new Error("With --secret-stdin, supply a value for each other flag. Run ouro vault item set --help.")
+    }
+  }
   const { agent, rest } = extractAgentFlag(args.slice(1))
   let item: string | undefined
   let prefix: string | undefined
@@ -1167,7 +1177,9 @@ function parseVaultItemCommand(args: string[]): OuroCliCommand {
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]
+    if (token === "--secret-stdin") continue
     if (token === "--item") {
+      if (secretStdin && item) throw new Error("--secret-stdin requires exactly one --item <path>.")
       item = normalizeVaultItemName(rest[i + 1])
       i += 1
       continue
@@ -1221,6 +1233,9 @@ function parseVaultItemCommand(args: string[]): OuroCliCommand {
   if (action === "status") {
     return { kind: "vault.item.status", ...(agent ? { agent } : {}), item }
   }
+  if (secretStdin && (template || prefix || secretFields.length !== 1 || publicFields.some((field) => field.split("=", 1)[0].trim() === secretFields[0]))) {
+    throw new Error("--secret-stdin requires one --secret-field <name>, separate from any public fields. Omit --template and --prefix.")
+  }
   if (!template && secretFields.length === 0) {
     throw new Error("ouro vault item set requires --secret-field or --template")
   }
@@ -1229,6 +1244,7 @@ function parseVaultItemCommand(args: string[]): OuroCliCommand {
     ...(agent ? { agent } : {}),
     item,
     ...(template ? { template } : {}),
+    ...(secretStdin ? { secretStdin } : {}),
     ...(secretFields.length > 0 ? { secretFields } : {}),
     ...(publicFields.length > 0 ? { publicFields } : {}),
     ...(note !== undefined ? { note } : {}),

@@ -304,11 +304,19 @@ Everything else lives outside that item.
 Use freeform vault items when an agent or human needs to store a credential or secret without teaching Ouro a new capability:
 
 ```bash
-ouro vault item set --agent <agent> --item <path> --secret-field <name> [--public-field <key=value>] [--note <text>]
+ouro vault item set --agent <agent> --item <path> --secret-field <name> [--secret-stdin] [--public-field <key=value>] [--note <text>]
 ouro vault item set --agent <agent> --item <path> --template porkbun-api
 ouro vault item status --agent <agent> --item <path>
 ouro vault item list --agent <agent> [--prefix <path-prefix>]
 ```
+
+By default, `set` asks for each secret at a hidden terminal prompt. To store a key directly from another command, have that command write only the key to stdout and close the pipe:
+
+```bash
+generate-key | ouro vault item set --agent slugger --item ops/service --secret-field secret --secret-stdin
+```
+
+`--secret-stdin` takes no argument. Use it with exactly one `--secret-field`, no template, and a non-terminal input. Ouro reads through EOF (up to 64 KiB of UTF-8 text, no NUL bytes), removes one final LF or CRLF, preserves other whitespace and rejects blank input. The usual vault access checks and item replacement behavior apply. Keep secrets out of arguments, including public fields and notes.
 
 Templates are convenience only. A template may shape hidden prompts and field names, but it does not create a new credential species. `--template porkbun-api` stores an ordinary vault item with hidden `apiKey` and `secretApiKey` fields.
 
@@ -654,7 +662,7 @@ ouro vault recover --agent <agent> --from <json> [--from <json> ...]
 ouro vault config set --agent <agent> --key <field>
 ouro vault config set --agent <agent> --key <field> --scope machine
 ouro vault config status --agent <agent> [--scope agent|machine|all]
-ouro vault item set --agent <agent> --item <path> --secret-field <field> [--public-field <key=value>] [--note <text>]
+ouro vault item set --agent <agent> --item <path> --secret-field <field> [--secret-stdin] [--public-field <key=value>] [--note <text>]
 ouro vault item set --agent <agent> --item <path> --template porkbun-api
 ouro vault item status --agent <agent> --item <path>
 ouro vault item list --agent <agent> [--prefix <path-prefix>]

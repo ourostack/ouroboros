@@ -1,0 +1,1 @@
+`ouro vault item set --secret-field <name> --secret-stdin` can now store a key directly from a pipe without a terminal, command-line value or temporary file. Omit `--secret-stdin` to keep using hidden prompts.

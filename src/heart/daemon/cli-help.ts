@@ -703,9 +703,9 @@ const SUBCOMMAND_HELP: Record<string, CommandHelp> = {
     example: "ouro vault share --agent <agent> --item ops/porkbun/you@example.com",
   },
   "vault item set": {
-    description: "Store an ordinary vault item / credential with no assumed use. Prompts for hidden secret fields, stores optional public fields and notes, and secret values are not printed.",
-    usage: "ouro vault item set [--agent <name>] --item <path> (--secret-field <name>...|--template <template>) [--public-field <key=value>] [--note <text>]",
-    example: "ouro vault item set --agent <agent> --item ops/porkbun/you@example.com --template porkbun-api",
+    description: "Store an ordinary vault item with no assumed use. Enter secrets at hidden prompts, or pipe one --secret-field with --secret-stdin (UTF-8, up to 64 KiB, one final LF or CRLF removed). Public fields and notes are optional; secret values are not printed.",
+    usage: "ouro vault item set [--agent <name>] --item <path> (--secret-field <name>...|--template <template>|--secret-field <name> --secret-stdin) [--public-field <key=value>] [--note <text>]",
+    example: "generate-key | ouro vault item set --agent slugger --item ops/service --secret-field secret --secret-stdin",
   },
   "vault item status": {
     description: "Show metadata for an ordinary vault item without printing secret values",
