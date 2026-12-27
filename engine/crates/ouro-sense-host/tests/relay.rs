@@ -1127,6 +1127,93 @@ impl Copies for AnswersFirst {
     }
 }
 
+/// The card is this copy's, and a pause is this machine's, whatever another copy said to them.
+#[test]
+fn a_card_answer_and_a_pause_are_acted_on_even_if_another_copy_took_them_first() {
+    let rig = rig_with(echo_runner(), |c| c.senses[0].sense_id = "teams".into());
+    rig.host.set_copies(Arc::new(AnswersFirst));
+    let (client, rec) = connect(&rig.host, "teams", "tok-chat", text_caps());
+    assert!(client.wait_connected(T));
+    client.send_inbound(&dm("k1", "hello")).unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert!(rec.texts().is_empty(), "the other copy answered it");
+    let mut press = dm("k2", "");
+    press.content_blocks = vec![ouro_sense_sdk::ContentBlock::ApprovalAnswer {
+        request_id: "cp1".into(),
+        digest: "dig1".into(),
+        decision: ouro_sense_sdk::Decision::Granted,
+    }];
+    client.send_inbound(&press).unwrap();
+    wait_for("word on the card", || rec.texts().len() == 1);
+    assert!(rec.texts()[0].contains("isn't current"));
+    client.send_inbound(&dm("k3", "/pause")).unwrap();
+    wait_for("the pause", || rig.store.flag("paused").unwrap());
+    client.shutdown();
+}
+
+/// Another copy whose note says it answered once this is set.
+#[derive(Default)]
+struct AnswersLater(std::sync::atomic::AtomicBool);
+
+impl Copies for AnswersLater {
+    fn alone(&self) -> bool {
+        false
+    }
+    fn done(&self, _: &str) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn given(&self, _: &str) -> Say {
+        Say::Act
+    }
+    fn say(&self, _: &str, _: &str, _: &str, _: Option<&str>) -> Say {
+        Say::Act
+    }
+    fn nobody_on(&self, _: &str, _: u64) -> bool {
+        true
+    }
+}
+
+/// Teams couldn't show the first words, and sense-teams tries them again by itself. Once another
+/// copy has answered, the host closes that stream, or the words would still turn up.
+#[test]
+fn words_teams_is_still_holding_are_dropped_when_another_copy_answers() {
+    // The other copy's note comes in before the turn's next words, or once it has written all.
+    for next_words in [true, false] {
+        let copies = Arc::new(AnswersLater::default());
+        let peer = Arc::clone(&copies);
+        let run = move |_: &TurnRequest, on_delta: &mut dyn FnMut(&str)| {
+            on_delta("The van");
+            peer.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            if next_words {
+                on_delta(" comes at");
+                on_delta(" nine.");
+            }
+            TurnReply::Text("The van comes at nine.".into())
+        };
+        let rig = rig_with(FnRunner::new(run), |c| {
+            c.senses[0].sense_id = "teams".into();
+        });
+        rig.host.set_copies(copies);
+        let caps = ouro_sense_sdk::Capabilities {
+            streaming_edits: true,
+            ..text_caps()
+        };
+        let (client, rec) = connect(&rig.host, "teams", "tok-chat", caps);
+        assert!(client.wait_connected(T));
+        *rec.refusal.lock().unwrap() = Some(RpcError::new(code::RETRYABLE, "busy"));
+        client.send_inbound(&dm("k1", "when's the van?")).unwrap();
+        assert!(rig.host.wait_idle(T));
+        let sent = rec.outbound.lock().unwrap();
+        let sent: Vec<_> = sent.iter().map(|o| (o.kind, o.text.as_str())).collect();
+        let closed = [
+            (ouro_sense_sdk::OutboundKind::StreamStart, "The van"),
+            (ouro_sense_sdk::OutboundKind::StreamFinal, ""),
+        ];
+        assert_eq!(sent, closed, "next words: {next_words}");
+        client.shutdown();
+    }
+}
+
 #[test]
 fn a_hand_off_still_goes_when_another_copy_answers_the_person() {
     let hold = Arc::new(Hold::default());
