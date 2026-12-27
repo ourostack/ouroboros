@@ -242,19 +242,71 @@ fn lock_place<'a>(line: &'a str, file: &str, pid: u32, byte: i64) -> Option<&'a 
     .then_some(place)
 }
 
+/// Whether `child` has ended, without reaping it: until it is reaped its pid, which is also its
+/// group's id, can't be given to another process.
 #[cfg(unix)]
-pub fn kill_group(pid: u32) {
-    let Ok(pid) = i32::try_from(pid) else { return };
-    if pid <= 1 {
-        return;
+pub(crate) fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: `waitid` writes only the `siginfo_t` it is given, which is plain C data that may be
+    // all zeroes and stays so while the child runs.
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        if libc::waitid(libc::P_PID, child.id(), &mut info, flags) == 0 {
+            return Ok(info.si_pid() != 0);
+        }
     }
+    Err(std::io::Error::last_os_error())
+}
+
+/// Sends `signal` to the process group `pid` leads. A group with nothing left to signal is fine.
+#[cfg(unix)]
+pub(crate) fn signal_group(pid: u32, signal: i32) -> std::io::Result<()> {
+    let Ok(pid @ 2..) = i32::try_from(pid) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
     // SAFETY: `kill` takes plain integers and no pointers; a negative pid signals the process
     // group, and pid <= 1 is excluded above so this can never signal every process.
     #[allow(unsafe_code)]
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
-        libc::kill(pid, libc::SIGKILL);
+    if unsafe { libc::kill(-pid, signal) } == 0 {
+        return Ok(());
     }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ESRCH) => Ok(()),
+        // macOS also says this of a group whose processes have all ended but aren't reaped.
+        #[cfg(target_os = "macos")]
+        Some(libc::EPERM) if !group_runs(pid) => Ok(()),
+        _ => Err(e),
+    }
+}
+
+/// Whether any process of the group still runs, whoever owns it.
+#[cfg(target_os = "macos")]
+fn group_runs(group: i32) -> bool {
+    /// `PROC_PIDT_SHORTBSDINFO` (<sys/proc_info.h>): answers for any user's process, and for none
+    /// that has ended.
+    const SHORT_INFO: libc::c_int = 13;
+    let mut pids = [0 as libc::pid_t; 1024];
+    let mut info = [0u8; 64];
+    // SAFETY: each call writes at most the size it is given of the live buffer it points to.
+    #[allow(unsafe_code)]
+    unsafe {
+        let size = std::mem::size_of_val(&pids) as libc::c_int;
+        let found = libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size);
+        let Ok(found) = usize::try_from(found) else {
+            return true;
+        };
+        pids.iter().take(found).any(|pid| {
+            let buffer = info.as_mut_ptr().cast();
+            libc::proc_pidinfo(*pid, SHORT_INFO, 0, buffer, info.len() as libc::c_int) > 0
+        })
+    }
+}
+
+#[cfg(unix)]
+pub fn kill_group(pid: u32) {
+    let _ = signal_group(pid, libc::SIGKILL);
 }
 
 #[cfg(windows)]
