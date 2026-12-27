@@ -6,6 +6,8 @@ import * as path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 
 const shim = path.resolve(__dirname, "../../../engine/tools/cargo")
+const privateRepo = "ourostack/ouroboros-private-builds"
+const privateUrl = `https://github.com/${privateRepo}.git`
 const tempDirs: string[] = []
 const env = { ...process.env, GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }
 
@@ -43,7 +45,7 @@ function checkOwner(bare: string, owner: string, source: string) {
 // A clone whose origin is a local folder, a `gh` that answers as GitHub would, and a `rustup` that
 // says it was the one called. gh 2.97 and later refuse to print a log, which holds colour codes,
 // without --allow-escape-sequences, and older ones don't know that flag.
-function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] as string[], ghLogs = "refuses colours", dispatch = "ok" } = {}) {
+function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] as string[], ghLogs = "refuses colours", dispatch = "ok", privateBuild = false } = {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cargo-off-host-")))
   tempDirs.push(base)
   const bare = path.join(base, "origin.git")
@@ -66,11 +68,30 @@ function setUp({ workflowOnMain = true, code = 0, finishes = true, answers = [] 
   git(repo, "fetch", "-q", "origin")
 
   fs.mkdirSync(bin)
+  const builds = path.join(base, "builds.git")
+  const target = privateBuild ? builds : bare
+  if (privateBuild) {
+    git(base, "init", "-q", "--bare", builds)
+    requireCommitTips(bare)
+    requireCommitTips(builds)
+    fs.writeFileSync(path.join(base, "metadata"), JSON.stringify({ full_name: privateRepo, visibility: "private", fork: false }))
+    // Keep Git's URL checks real. Only the transport sees a local stand-in for GitHub.
+    fs.writeFileSync(path.join(bin, "git"), `#!/bin/bash
+export PATH="\${PATH#*:}"
+case " $* " in
+  *" push "*|*" ls-remote --refs "*)
+    echo "$*" >> "${base}/transfers"
+    exec git -c "url.${builds}.insteadOf=${privateUrl}" "$@" ;;
+  *) exec git "$@" ;;
+esac
+`, { mode: 0o755 })
+  }
   fs.writeFileSync(path.join(bin, "rustup"), `#!/bin/bash\necho local >> "${base}/calls"\necho "on this Mac: $*"\n`, { mode: 0o755 })
+  const workspace = privateBuild ? "/home/runner/work/ouroboros-private-builds/ouroboros-private-builds" : "/home/runner/work/w/w"
   const log = [
     '2026-12-22T19:00:00.0Z echo "@@cargo-begin $GITHUB_WORKSPACE"',
-    "2026-12-22T19:00:01.0Z @@cargo-begin /home/runner/work/w/w",
-    "2026-12-22T19:00:02.0Z error at /home/runner/work/w/w/engine/src/lib.rs",
+    `2026-12-22T19:00:01.0Z @@cargo-begin ${workspace}`,
+    `2026-12-22T19:00:02.0Z error at ${workspace}/engine/src/lib.rs`,
     ...(finishes ? [`2026-12-22T19:00:03.0Z @@cargo-end ${code}`] : []),
     "2026-12-22T19:00:04.0Z Post job cleanup.",
   ].join("\n")
@@ -89,6 +110,7 @@ exec "$@"
   fs.writeFileSync(
     path.join(bin, "gh"),
     `#!/bin/bash
+echo "\${GH_HOST:-github.com} $*" >> "${base}/api"
 record() {
   echo "$1 $(cat "${base}/clock") \${CALL_LIMIT:-unbounded}" >> "${base}/trace"
   if [ -f "${base}/$1.delay" ]; then
@@ -113,10 +135,11 @@ record() {
   fi
 }
 case "$*" in
+  "api repos/${privateRepo}") cat "${base}/metadata" ;;
   *dispatches*)
     echo dispatch >> "${base}/calls"
     cat > "${base}/request"
-    git --git-dir="${bare}" for-each-ref --format='%(refname)' refs/run > "${base}/refs"
+    git --git-dir="${target}" for-each-ref --format='%(refname)' refs/run > "${base}/refs"
     record dispatch
     case "${dispatch}" in
       move) git --git-dir="${bare}" update-ref "$(cat "${base}/refs")" refs/heads/main ;;
@@ -130,7 +153,7 @@ case "$*" in
         echo "$tip" >> "${base}/owners" ;;
       checkout)
         git init -q "${base}/runner" &&
-          git -C "${base}/runner" fetch -q --no-tags --depth=1 "${bare}" "$(jq -r .inputs.sha "${base}/request")" &&
+          git -C "${base}/runner" fetch -q --no-tags --depth=1 "${target}" "$(jq -r .inputs.sha "${base}/request")" &&
           git -C "${base}/runner" checkout -q --detach FETCH_HEAD || exit 1 ;;
       unknown) echo 7; exit 1 ;;
       missing) echo null; exit 0 ;;
@@ -204,7 +227,8 @@ esac
   const calls = () => fs.readFileSync(path.join(base, "calls"), "utf8").trim().split("\n").filter(Boolean)
   const trace = () => fs.readFileSync(path.join(base, "trace"), "utf8").trim().split("\n").filter(Boolean)
   const ref = () => fs.readFileSync(path.join(base, "refs"), "utf8").trim()
-  return { base, bare, repo, cargo, request, calls, ref, trace }
+  const api = () => fs.readFileSync(path.join(base, "api"), "utf8").trim().split("\n")
+  return { base, bare, builds, repo, cargo, request, calls, ref, trace, api }
 }
 
 // Each test starts dozens of git processes, which a busy Mac runs slowly.
@@ -224,7 +248,86 @@ describe("engine/tools/cargo", { timeout: 60_000 }, () => {
     expect(notice).toContain("uncommitted changes")
     expect(notice).toContain("public repository ourostack/ouroboros")
     expect(notice).toMatch(/anyone can still read the commit after/i)
+    expect(notice).toContain("cargo --private check")
     expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
+  })
+
+  it("checks out the private worktree and reads the result without sending anything to origin", () => {
+    const { base, bare, builds, repo, cargo, request, api } = setUp({ privateBuild: true, dispatch: "checkout", code: 101 })
+    git(repo, "config", `url.${bare}.pushInsteadOf`, privateUrl)
+    const before = [git(bare, "show-ref"), git(bare, "count-objects"), git(repo, "remote", "-v")]
+    fs.writeFileSync(path.join(repo, "engine/src/lib.rs"), "edited\n")
+    fs.writeFileSync(path.join(repo, "engine/src/new.rs"), "new\n")
+    const run = cargo(["--private", "test", "--", "--private"], undefined, { GH_HOST: "example.org" })
+    expect(run.status, run.stderr).toBe(101)
+    expect(run.stdout).toBe(`error at ${repo}/engine/src/lib.rs\n`)
+    expect(run.stderr).toContain(`private repository ${privateRepo}`)
+    expect(run.stderr).toContain(`https://github.com/${privateRepo}/actions/runs/7`)
+    expect(run.stderr).toContain("cargo --private on-macos test")
+    expect(request().inputs).toMatchObject({ args: '["test","--","--private"]', os: "ubuntu-latest", dir: "engine/", "sim-seed": "42" })
+    expect(git(path.join(base, "runner"), "rev-parse", "HEAD")).toBe(request().inputs.sha)
+    expect(git(builds, "show", `${request().inputs.sha}:engine/src/lib.rs`)).toBe("edited")
+    expect(git(builds, "show", `${request().inputs.sha}:engine/src/new.rs`)).toBe("new")
+    checkOwner(builds, fs.readFileSync(path.join(builds, "received"), "utf8").trim(), request().inputs.sha)
+    expect(git(builds, "for-each-ref", "refs/run")).toBe("")
+    expect(api().map((call) => call.match(/^github\.com api .*?(repos\/\S+)/)?.[1])).toEqual([
+      `repos/${privateRepo}`,
+      `repos/${privateRepo}/actions/workflows/cargo-off-host.yml/dispatches`,
+      `repos/${privateRepo}/actions/runs/7`,
+      `repos/${privateRepo}/actions/runs/7/jobs`,
+      `repos/${privateRepo}/actions/jobs/9/logs`,
+    ])
+    expect(fs.readFileSync(path.join(base, "transfers"), "utf8")).not.toMatch(/\borigin\b/)
+    expect(fs.existsSync(path.join(bare, "received"))).toBe(false)
+    expect([git(bare, "show-ref"), git(bare, "count-objects"), git(repo, "remote", "-v")]).toEqual(before)
+  })
+
+  it("keeps bounded dispatch, cancellation and cleanup private with --remote-only", () => {
+    const { base, bare, builds, cargo, request, calls, api } = setUp({ privateBuild: true, answers: ["queued"] })
+    fs.writeFileSync(path.join(base, "bin/sleep"), '#!/bin/bash\nkill -TERM "$PPID"\n')
+    const run = cargo(["--remote-only", "--private", "on-windows", "check"])
+    expect(run.status, run.stderr).toBe(130)
+    expect(request().inputs).toMatchObject({ args: '["check"]', os: "windows-latest" })
+    expect(calls()).toEqual(["dispatch", `cancel repos/${privateRepo}/actions/runs/7/cancel`])
+    for (const call of api()) expect(call).toContain(`repos/${privateRepo}`)
+    expect(git(builds, "for-each-ref", "refs/run")).toBe("")
+    expect(fs.existsSync(path.join(bare, "received"))).toBe(false)
+  })
+
+  it.each([
+    { full_name: privateRepo, visibility: "public", fork: false },
+    { full_name: "acme/widgets", visibility: "private", fork: false },
+    { full_name: privateRepo, visibility: "private", fork: true },
+    {},
+  ])("does not upload or fall back when GitHub cannot confirm the private destination: %j", (metadata) => {
+    const { base, cargo, calls } = setUp({ privateBuild: true })
+    fs.writeFileSync(path.join(base, "metadata"), JSON.stringify(metadata))
+    const run = cargo(["--private", "--remote-only", "check"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain(privateRepo)
+    expect(calls()).toEqual([])
+    expect(fs.existsSync(path.join(base, "transfers"))).toBe(false)
+  })
+
+  it("does not upload when Git redirects the private URL to origin", () => {
+    const { base, bare, cargo, calls, repo } = setUp({ privateBuild: true })
+    git(repo, "config", "--add", `url.${bare}.insteadOf`, privateUrl)
+    const run = cargo(["--private", "check"])
+    expect(run.status).toBe(1)
+    expect(run.stderr).toContain(privateRepo)
+    expect(calls()).toEqual([])
+    expect(fs.existsSync(path.join(base, "transfers"))).toBe(false)
+  })
+
+  it("never publishes a misplaced private request and leaves local runs alone", () => {
+    const { base, cargo, calls } = setUp()
+    const misplaced = cargo(["test", "--private"])
+    expect(misplaced.status).toBe(1)
+    expect(misplaced.stderr).toContain("Put --private before test")
+    expect(cargo(["--private", "on-host", "check"]).stdout).toBe("on this Mac: check\n")
+    expect(cargo(["--private", "--remote-only", "test", "--no-run"]).status).toBe(1)
+    expect(calls()).toEqual(["local"])
+    expect(fs.existsSync(path.join(base, "api"))).toBe(false)
   })
 
   it("never invokes local Cargo when --remote-only cannot use the runner", () => {
