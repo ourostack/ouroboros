@@ -10,6 +10,11 @@ name: moments
 on:
   workflow_dispatch:
     inputs:
+      scenario:
+        description: "Which comparison to run"
+        type: choice
+        options: [tools, board]
+        default: tools
       rounds:
         description: "How many times each model meets each moment"
         default: "3"
@@ -24,6 +29,7 @@ permissions:
 
 jobs:
   moment:
+    if: github.event_name == 'pull_request' || inputs.scenario == 'tools'
     name: ${{ matrix.tool }}, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 short live turns, with room.
@@ -104,3 +110,60 @@ jobs:
           else
             subject/engine/target/debug/examples/repeated_send --label "$LABEL" --insists "$INSISTS" --secrets-file "$file" --rounds "$ROUNDS"
           fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  board:
+    if: inputs.scenario == 'board'
+    name: Private board, ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 for #3499: allow a cold build and 40 CPU-only turns; estimate.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # #3656 was rebased: its last commit's parent already has the fix.
+          - { version: before, ref: 36b1f1e3a17bc687e4092d995fb6b0e13123a4f6 }
+          - { version: already-fixed-917e22438, ref: 917e224387fd03659cf87f182345b476aed13c99 }
+          - { version: v2-alpha.119, ref: de8a11f503cb6dea2f4b5d6b4c2fc264cd6477a3 }
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      LABEL: ${{ matrix.version }}
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.ref }}
+          path: subject
+          persist-credentials: false
+      - name: Check the board and app with a stand-in
+        working-directory: subject/engine
+        run: |
+          set -eo pipefail
+          git rev-parse HEAD
+          mkdir -p crates/ouro-daemon/examples
+          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/private_board.rs" crates/ouro-daemon/examples/
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example private_board
+          target/debug/examples/private_board "$LABEL" "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Give each turn to the same model on the runner
+        if: matrix.version != 'already-fixed-917e22438'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -eo pipefail
+          curl -fsSL --retry 3 https://github.com/ggml-org/llama.cpp/releases/download/b13735/llama-b13735-bin-ubuntu-x64.tar.gz -o cpu.tar.gz
+          echo '225f8bc8050b5a897390e2d686dff5c61603c1f830351d2c2563855ad09f9dd5  cpu.tar.gz' | sha256sum -c -
+          tar xzf cpu.tar.gz
+          curl -fsSL --retry 3 https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q4_K_M.gguf -o model.gguf
+          echo '7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5  model.gguf' | sha256sum -c -
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" LD_LIBRARY_PATH="$PWD/llama-b13735" \
+            llama-b13735/llama-server --offline --host 127.0.0.1 --port 8080 --parallel 1 \
+            --model model.gguf --alias Qwen3-4B --jinja --reasoning off >server.log 2>&1 &
+          pid=$!
+          trap 'if kill -0 "$pid" 2>/dev/null; then kill "$pid"; fi; wait "$pid" || test "$?" = 143' EXIT
+          curl -fsS --retry 15 --retry-connrefused --retry-delay 2 http://127.0.0.1:8080/health
+          kill -0 "$pid"
+          "$GITHUB_WORKSPACE/subject/engine/target/debug/examples/private_board" "$LABEL" "$ROUNDS" --live | tee -a "$GITHUB_STEP_SUMMARY"
