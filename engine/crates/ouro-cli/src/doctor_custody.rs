@@ -75,15 +75,27 @@ pub(crate) fn probe(daemon: &Daemon, ctx: &BuildContext, data: &mut Value) -> Ve
     found
 }
 
-/// The same backup stays red if the next probe can't open the vault to retest it.
+/// Which backup a finding is about. A refusal is its own problem, so it is still told to an agent
+/// that already knows the backup couldn't be read.
 pub(crate) fn backup_problem(d: &Value) -> Option<String> {
-    match d["code"].as_str()? {
+    let code = d["code"].as_str()?;
+    match code {
         REFUSED | UNKNOWN | ABSENT | BACKUP_ONLY | NOT_CONFIGURED => {
             let provider = d["message"].as_str()?.split('`').nth(1)?;
-            Some(format!("`{provider}` vault backup"))
+            let backup = format!("`{provider}` vault backup");
+            Some(if code == REFUSED {
+                refusal_of(&backup)
+            } else {
+                backup
+            })
         }
         _ => None,
     }
+}
+
+/// The refusal that stays open while `backup` has any other problem, since none of those retests it.
+pub(crate) fn refusal_of(backup: &str) -> String {
+    format!("{backup} refused")
 }
 
 /// Where the sign-ins `vault.keychain` lists stand on this machine, by name, and a finding when
@@ -690,6 +702,16 @@ mod tests {
                 .iter()
                 .any(|l| !l.ok && l.says.contains("unreadable spare"))
         );
+        let (new, _) = crate::doctor_tell::news(&unreadable, &BTreeMap::new());
+        let before = BTreeMap::from([(new[0].0.clone(), new[0].2.says.clone())]);
+        let (now_refused, cleared) = crate::doctor_tell::news(&red, &before);
+        assert_eq!(
+            now_refused.len(),
+            1,
+            "a refusal is news after an unread backup"
+        );
+        assert_eq!(now_refused[0].0, key);
+        assert_eq!(cleared, [new[0].0.clone()]);
         for unconfirmed in [unreadable, check(Some("vault"), 200), check(None, 503)] {
             assert!(crate::doctor_tell::news(&unconfirmed, &told).1.is_empty());
         }
