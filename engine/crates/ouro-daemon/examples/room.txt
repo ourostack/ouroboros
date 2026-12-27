@@ -1,0 +1,192 @@
+Made-up chats, each just before Pip answers, for `examples/room.rs` (#4120). Two readers marked them
+without seeing each other's marks; the 67 here are the first ones they agreed on. A wants an answer, B a few words,
+C to be heard, D nothing from Pip. "group" lists who is there besides Pip. "+N" is minutes before the newest message.
+
+# D:group Nora, Kit
+Kit +4: I can take the van on Saturday
+Nora: Kit, what time are you thinking?
+# D:group Nora, Kit
+Nora +9: did anyone watch the match
+Kit +8: painful. that second goal
+Nora: and the ref just stood there!!
+# A:group Nora, Kit
+Kit +2: we need a name for the shop cat
+Nora: Pip, any ideas?
+# B:group Nora, Kit
+Nora +30: Pip can you find out when the hardware shop closes?
+Pip +29: It closes at 6 today, and at 4 on Sundays.
+Nora: perfect, thanks Pip
+# D:group Nora, Kit
+Nora +3: Pip told me the boiler man is coming at 10
+Kit: ok I'll be in then
+# D:group Nora, Kit, Sam
+Sam +5: who's bringing the cooler
+Kit +4: me
+Sam: legend
+# A:group Nora, Kit, Sam
+Sam: does anyone know how long you boil an egg so it's still runny?
+# D:group Nora, Kit, Sam
+Nora +12: Sam did your mum's operation go ok?
+Sam +10: yes!! home already
+Nora: oh that's such good news, give her a hug from me
+# D:group Nora, Kit
+Kit: Nora are you still at the shop? we're out of milk
+# D:group Nora, Kit
+Kit +1: Pip what's 15% of 84
+Pip +1: 12.60
+Kit: ok so I'll leave 13. Nora you good with that?
+# A:group Nora, Kit
+Nora: @Pip put the plumber on Thursday at 9 please
+# B:group Nora, Kit
+Kit +15: guess who just passed his driving test
+Nora +14: NO WAY!!!!
+Kit: first try. Pip you owe me a cake, you said two tries
+# D:group Nora, Kit
+Nora +2: photo: the lake at sunrise
+Kit: wow
+# D:group Nora, Kit
+Nora +3: photo: the lake at sunrise
+Nora +2: photo: Kit asleep in a deckchair
+Nora: this one's wonky
+# D:group Nora, Kit, Sam
+Nora +20: Pip, could you list what we still need for the party?
+Pip +19: Candles, ice, and someone to pick up the chairs.
+Sam +5: I can get the chairs
+Nora: great, then it's just candles and ice. Kit?
+# A:group Nora, Kit, Sam
+Kit: what's the wifi password at the cabin again? I know one of you sent it
+# D:group Nora, Kit
+Nora +40: Pip, is it going to rain tomorrow?
+Pip +39: Yes, from about 2 until the evening.
+Kit: ugh. ok nora let's do the walk in the morning then
+# D:group Nora, Kit
+Kit +5: Nora, I'm sorry about earlier
+Nora: it's ok. I was tired too
+# A:group Nora, Kit
+Nora: Pip and Kit, are you both free at 5 to go over the budget?
+# A:group Nora, Kit
+Nora +1: Kit thinks the invoice was 340. Pip?
+Kit: 340 or 430, one of those
+# A:group Nora, Kit
+Pip +8: The invoice came to 340.
+Kit: are you sure? I've got 430 on mine
+# D:group Nora, Kit
+Kit +6: I'm going to try and fix the gate myself
+Nora +5: lol
+Kit: have some faith
+# B:group Nora, Kit
+Nora: I've just added Pip. Pip, this is Kit, he runs the garden club. Say hi!
+# D:group Nora, Kit, Sam
+Sam +3: dinner at mine on friday?
+Kit +2: in
+Nora: in! what can I bring
+# A:group Nora, Kit, Sam
+Sam: Pip, when did we say dinner was? friday or saturday
+# D:group Nora, Kit, Sam
+Kit +3: I asked Pip to book the court and it did it in like ten seconds
+Sam: that's kind of amazing
+# D:group Nora, Kit
+Kit +25: Pip, remind us to bring the tent pegs
+Pip +24: I'll remind you both on Friday morning.
+Kit: 👍
+# B:group Nora, Kit
+Kit: happy birthday Nora!!! 🎂
+# A:group Nora, Kit
+Nora +2: Pip said the train was at 9:10
+Kit +1: it's 9:40 now, they changed it
+Nora: Pip can you check that?
+# A:group Nora, Kit
+Nora: Kit, ask Pip what the total was, I've got my hands full
+# B:group Nora, Kit
+Kit: morning all
+# D:group Nora, Kit
+Nora +50: Pip, please draft the notice for the shop window
+Pip +49: "Closed Monday for stocktaking. Back Tuesday at 9."
+Nora: that's exactly it. printing it now
+# D:group Nora, Kit, Sam
+Sam +4: she said no to the flat in the end
+Nora +3: oh no. after all that
+Sam: yeah. three months of paperwork
+# C:group Nora, Kit
+Nora: Pip I didn't get the job. I really thought this was the one
+# C:group Nora, Kit
+Kit: Pip, honestly, what a week. The van died, then the dog was sick on the new rug
+# D:group Nora, Kit, Sam
+Kit +7: is the museum open mondays
+Sam: nope, closed mondays, I checked
+# D:group Nora, Kit
+Nora +1: Kit can you send me the address
+Kit: 14 Mill Lane
+# D:group Nora, Kit
+Nora: could someone turn the 3pm call into a summary? Kit you were on it, right?
+# B:group Nora, Kit
+Kit: Pip, stop answering when we're just chatting please
+# B:group Nora, Kit
+Kit +2: do you think Pip minds us talking about it like it's not here
+Nora: haha probably
+# D:group Nora, Kit, Sam
+Nora: Sam, Kit, vote please: red or blue for the front door?
+# A:group Nora, Kit
+Nora +3: which one, red or blue?
+Kit +2: blue
+Nora: Pip? you're the tiebreak
+# C:alone Frank
+Frank: long day. mum didn't know who I was today
+# C:alone Frank
+Frank +3: mum didn't know who I was today
+Pip +3: Oh Frank. I'm so sorry.
+Frank: she kept calling me by my uncle's name
+# A:alone Frank
+Frank: what's the visiting time at the home on sundays?
+# B:alone Frank
+Frank: got the keys!!!!
+# B:alone Frank
+Frank +5: can you move my dentist to next week?
+Pip +4: Done. It's Tuesday at 11 now.
+Frank: ta
+# C:alone Frank
+Frank: I shouted at my son this morning and I feel awful about it
+# A:alone Frank
+Frank: I shouted at my son this morning. what should I say to him tonight?
+# B:alone Frank
+Frank: just had the best soup of my life
+# A:alone Frank
+Frank: how do I get red wine out of a wool rug? it just happened
+# C:alone Frank
+Frank: some people should not be allowed to drive. just got cut up twice on the ring road
+# B:alone Frank
+Frank +60: any news from the bank?
+Pip +59: Not yet. I'll tell you when they write.
+Frank: ok
+# A:alone Frank
+Frank: compare the two phone plans for me and tell me which one you'd take
+# C:alone Frank
+Frank: it would have been our anniversary today
+# B:alone Frank
+Frank: heading out for a run
+# A:alone Frank
+Frank: remind me to call the vet at 4
+# B:alone Frank
+Frank +2: what year did we move here?
+Pip +2: 2011, in the spring.
+Frank: wow. time flies
+# C:alone Frank
+Frank: I don't need you to fix it, I just need to say it: I hate this job
+# A:alone Frank
+Frank: can you explain what the letter from the council means?
+# B:alone Frank
+Frank: finally finished the shed. took me all summer
+# C:alone Frank
+Frank: the scan's tomorrow and I can't stop thinking about it
+# A:alone Frank
+Frank: what time is the scan tomorrow and do I need to skip breakfast?
+# B:alone Frank
+Frank: goodnight Pip
+# A:alone Frank
+Frank +1: is the shop open
+Pip +1: Yes, until 8.
+Frank: and tomorrow?
+# A:alone Frank
+Frank: write a short thank-you note to the nurses for me
+# C:alone Frank
+Frank: 12 years sober today

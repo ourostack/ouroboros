@@ -33,14 +33,14 @@ const LIVE_WINDOW_MS: u64 = 60 * 60 * 1000;
 
 /// One message in the chat, in the order it was said.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Said {
-    from_agent: bool,
+pub(crate) struct Said {
+    pub(crate) from_agent: bool,
     has_send_header: bool,
-    who: String,
-    at_ms: Option<u64>,
+    pub(crate) who: String,
+    pub(crate) at_ms: Option<u64>,
     message_id: Option<String>,
     inbound_key: Option<String>,
-    text: String,
+    pub(crate) text: String,
 }
 
 /// The recent exchange in the chat whose turns run in `session` (`{sense}:{conversation_id}`),
@@ -137,6 +137,14 @@ fn chat_history(arc: &ArcStore, bundle_root: &Path, session: &str) -> Result<Vec
         }
     }
     Ok(Vec::new())
+}
+
+/// What was said in `room`, by `messages`: none of the agent's words that stayed out of the chat,
+/// whoever is reading.
+pub(crate) fn said_in(messages: &[Message], room: Option<&ReplyTo>) -> Vec<Said> {
+    let sends = TakenSends::of(messages);
+    let heard = heard_by(Trust::Stranger, room, messages, messages.len(), &sends);
+    plain_messages(&heard, None)
 }
 
 /// The last [`RECENT_INBOUND`] messages from others and [`RECENT_OUTBOUND`] from the agent in
@@ -465,7 +473,7 @@ fn without_notes(text: &str) -> String {
 
 /// Owed messages arrive quoted before the new message. They are listed separately from
 /// the journal and must never be attributed to the person who just spoke.
-fn spoken(text: &str) -> &str {
+pub(crate) fn spoken(text: &str) -> &str {
     if text.starts_with("[harness: recovery]") {
         return "";
     }
@@ -521,6 +529,22 @@ pub(crate) fn at_opening(
     questions_in(&said, group, agent, now).1
 }
 
+/// Whether `text`, on one line, opens with `name`, tags it or ends by asking it.
+pub(crate) fn addressed(text: &str, name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    let text = text.to_lowercase();
+    !name.is_empty()
+        && text.match_indices(&name).any(|(i, _)| {
+            let before = text[..i].trim();
+            let after = &text[i + name.len()..];
+            (before.is_empty()
+                || before.ends_with('@')
+                || before == "hey"
+                || (after == "?" && before.ends_with(',')))
+                && !after.starts_with(char::is_alphanumeric)
+        })
+}
+
 fn questions_in(
     said: &[Said],
     group: Option<&GroupChat>,
@@ -541,20 +565,7 @@ fn questions_in(
             !target.eq_ignore_ascii_case(&s.who) && (*target != "the room" || ask.who == s.who)
         });
         let text = one_line(&split_headings(&s.text).1);
-        let addressed = |name: &str| {
-            let name = name.trim().to_lowercase();
-            let text = text.to_lowercase();
-            !name.is_empty()
-                && text.match_indices(&name).any(|(i, _)| {
-                    let before = text[..i].trim();
-                    let after = &text[i + name.len()..];
-                    (before.is_empty()
-                        || before.ends_with('@')
-                        || before == "hey"
-                        || (after == "?" && before.ends_with(',')))
-                        && !after.starts_with(char::is_alphanumeric)
-                })
-        };
+        let addressed = |name: &str| addressed(&text, name);
         let target = if let Some(group) = group
             && !addressed(agent)
         {
@@ -670,7 +681,7 @@ fn evidence_of(block: &str) -> (Option<u64>, Option<String>, Option<String>) {
 
 /// `text` on one line, whitespace collapsed, look-alike harness tags made inert, and cut to
 /// [`RECENT_TEXT_CHARS`] characters.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let flat = neutralize_turn_context_tags(&flat).into_owned();
     if flat.chars().count() <= RECENT_TEXT_CHARS {
