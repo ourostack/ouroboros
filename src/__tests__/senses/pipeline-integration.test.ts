@@ -17,6 +17,7 @@ import { refreshContextLossSentinel } from "../../heart/context-loss-sentinel"
 import { listBundleSyncRows } from "../../heart/daemon/agent-discovery"
 import * as bundleState from "../../heart/bundle-state"
 import * as turnPacket from "../../heart/start-of-turn-packet"
+import * as turnContext from "../../heart/turn-context"
 import * as promptBuilder from "../../mind/prompt"
 import * as sync from "../../heart/sync"
 import { handleInboundTurn } from "../../senses/pipeline"
@@ -175,7 +176,7 @@ describe("pipeline integration — full UX/AX scenarios", () => {
     }
   })
 
-  it.each(["interrupted", "prompt fallback", "hidden failures", "daemonless CLI", "heartbeat"])("private bundle sync notice delivery: %s", async (scenario) => {
+  it.each(["interrupted", "prompt fallback", "hidden failures", "repeated crash", "daemonless CLI", "stale socket", "heartbeat"])("private bundle sync notice delivery: %s", async (scenario) => {
     const bundlesRoot = path.dirname(agentRoot)
     const pendingDir = getPrivateRuntimePendingDir(getAgentName(), agentRoot)
     const pendingSync = sync.pendingSyncPath(agentRoot)
@@ -258,11 +259,22 @@ describe("pipeline integration — full UX/AX scenarios", () => {
         expect(run).toHaveBeenCalledTimes(2)
         return
       }
-      if (scenario === "daemonless CLI") {
+      if (scenario === "daemonless CLI" || scenario === "stale socket") {
         pull.mockResolvedValue({ ok: false, error: "git fetch failed: Permission denied (publickey)." })
-        expect(await turn("settled")).toEqual([expect.stringMatching(/SSH key/)])
+        const build = turnContext.buildTurnContext
+        const socket = vi.spyOn(turnContext, "buildTurnContext").mockImplementationOnce(async (input) => ({
+          ...await build(input), daemonRunning: scenario === "stale socket",
+        }))
+        try { expect(await turn("settled")).toEqual([expect.stringMatching(/SSH key/)]) } finally { socket.mockRestore() }
       }
       expect(check().status).toBe("warn")
+      if (scenario === "repeated crash") {
+        const folder = path.join(pendingDir, "bundle-sync")
+        const file = path.join(folder, fs.readdirSync(folder)[0])
+        const message = JSON.parse(fs.readFileSync(file, "utf-8"))
+        fs.writeFileSync(file, JSON.stringify({ ...message, failedTries: 2 }))
+        fs.renameSync(file, `${file}.claimed`)
+      }
       if (scenario === "prompt fallback") {
         const build = vi.spyOn(promptBuilder, "buildSystem").mockRejectedValueOnce(new Error("failed prompt"))
         try { expect(await turn("rested")).toEqual([]) } finally { build.mockRestore() }

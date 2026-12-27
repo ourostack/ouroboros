@@ -17,16 +17,30 @@ import { writeJsonAtomicSync } from "./atomic-file"
 import { formatOutageDuration, OWNER_OUTAGE_THRESHOLD_MS } from "./daemon/owner-channel-outage"
 import { tryAcquireSyncLockSync } from "./sync-lock"
 
-export interface SyncFailureStreak {
+interface SyncFailureStreak {
   firstFailedAt: string
   consecutiveFailures: number
+}
+
+const PUSH_REASONS = {
+  key: "The remote refused my SSH key. I should check the deploy key's access; retrying alone won't restore it.",
+  advanced: "The remote branch moved ahead of mine.",
+  authentication: "The remote refused authentication.",
+  network: "I couldn't reach the remote.",
+  unknown: "Git reported an unrecognized push error",
+}
+
+export interface PushStreak extends SyncFailureStreak {
+  cause: keyof typeof PUSH_REASONS
+  preflight?: boolean
+  exitCode?: number
 }
 
 export interface BundleSyncFailure extends SyncFailureStreak {
   error: string
   classification: string
   lastFailedAt: string
-  push?: SyncFailureStreak
+  push?: PushStreak
 }
 
 export interface BundleSyncSkippedFile {
@@ -71,7 +85,7 @@ export function parseBundleSyncFailure(value: unknown): BundleSyncFailure | null
   const lastFailedAt = typeof record.failedAt === "string"
     ? record.failedAt
     : typeof record.lastFailedAt === "string" ? record.lastFailedAt : "unknown"
-  const push = asRecord(record.push)
+  const push = parsePushStreak(record.push)
   return {
     error: record.error,
     classification: typeof record.classification === "string" ? record.classification : "unknown",
@@ -80,8 +94,7 @@ export function parseBundleSyncFailure(value: unknown): BundleSyncFailure | null
     consecutiveFailures: typeof record.consecutiveFailures === "number" && record.consecutiveFailures > 0
       ? record.consecutiveFailures
       : 1,
-    ...(push && typeof push.firstFailedAt === "string" && typeof push.consecutiveFailures === "number"
-      ? { push: { firstFailedAt: push.firstFailedAt, consecutiveFailures: push.consecutiveFailures } } : {}),
+    ...(push ? { push } : {}),
   }
 }
 
@@ -146,12 +159,41 @@ export function isBundlePushFailure(failure: Pick<BundleSyncFailure, "classifica
 }
 
 // Never put arbitrary remote stderr (including URLs and remote-supplied instructions) in a private notice.
-export function pushReason(failure: BundleSyncFailure): string {
-  if (refusedSyncKey(failure.error)) return "The remote refused my SSH key. I should check the deploy key's access; retrying alone won't restore it."
-  if (failure.classification === "push_rejected") return "The remote branch moved ahead of mine."
-  if (failure.classification === "auth-failed" || /authentication failed/i.test(failure.error)) return "The remote refused authentication."
-  if (/timed out|could not resolve|connection refused|network is unreachable/i.test(failure.error)) return "I couldn't reach the remote."
-  return "Git couldn't push my changes. I can inspect the recorded Git error locally with ouro status."
+export function pushCause(error: string, classification: string): PushStreak["cause"] {
+  if (refusedSyncKey(error)) return "key"
+  if (classification === "push_rejected") return "advanced"
+  if (classification === "auth-failed" || /authentication failed/i.test(error)) return "authentication"
+  if (/timed out|could not resolve|connection refused|network is unreachable/i.test(error)) return "network"
+  return "unknown"
+}
+
+function parsePushStreak(value: unknown): PushStreak | undefined {
+  const push = asRecord(value)
+  if (!push || typeof push.firstFailedAt !== "string" || typeof push.consecutiveFailures !== "number") return
+  const cause = Object.keys(PUSH_REASONS).find((key): key is PushStreak["cause"] => key === push.cause)
+  if (!cause) return
+  return {
+    firstFailedAt: push.firstFailedAt, consecutiveFailures: push.consecutiveFailures, cause,
+    ...(push.preflight === true ? { preflight: true } : {}),
+    ...(typeof push.exitCode === "number" && Number.isInteger(push.exitCode) ? { exitCode: push.exitCode } : {}),
+  }
+}
+
+export function pushStreak(failure: BundleSyncFailure | null): PushStreak | undefined {
+  if (!failure) return
+  if (failure.push) return failure.push
+  if (!isBundlePushFailure(failure)) return
+  // A legacy pending push is the only evidence we have of its onset.
+  return {
+    firstFailedAt: failure.firstFailedAt, consecutiveFailures: failure.consecutiveFailures,
+    cause: pushCause(failure.error, failure.classification),
+  }
+}
+
+export function pushReason(push: PushStreak): string {
+  if (push.cause !== "unknown") return PUSH_REASONS[push.cause]
+  const code = push.exitCode === undefined ? "" : ` (exit code ${push.exitCode})`
+  return `${PUSH_REASONS.unknown}${code}. While it is pending, ouro status shows the first line.`
 }
 
 /** Advisory files live below the private inbox, never among the work files that trigger a heartbeat. */
@@ -197,22 +239,23 @@ function notifyBundleSync(agentRoot: string, failure: BundleSyncFailure | null, 
     last = publish(next)
   }
 
-  if (failure && !isBundlePushFailure(failure)) return
-  // Records from before push-specific counters used the overall sync streak.
-  const push = failure?.push ?? failure
+  const push = pushStreak(failure)
+  if (failure && !push) return
   const since = push ? Date.parse(push.firstFailedAt) : null
   if (since !== null && (!Number.isFinite(since) || since > now)) return
   if (last && last.since !== null && last.since !== since) {
     // An unreadable record, missing checkout or disconnected remote is not evidence of recovery.
     if (!hasRemote || (!failure && fs.statSync(path.join(state, "pending-sync.json"), { throwIfNoEntry: false }))) return
-    queue(null, `My bundle sync recovered from the failure that began at ${new Date(last.since).toISOString()}.`)
+    queue(null, fs.existsSync(path.join(state, "sync-first-push-held.json"))
+      ? "The remote check recovered. My first bundle push is still waiting for approval."
+      : `My bundle sync recovered from the failure that began at ${new Date(last.since).toISOString()}.`)
   }
   if (!failure || !push || since === null || last?.since === since) return
   // Two attempts and 15 min: Copilot 2026-12-27, give transient failures the owner outage grace period;
   // derived from the existing outage policy. A repeated key refusal needs an access check, not a longer wait.
-  if (push.consecutiveFailures < 2 || (!refusedSyncKey(failure.error) && now - since < OWNER_OUTAGE_THRESHOLD_MS)) return
+  if (push.consecutiveFailures < 2 || (push.cause !== "key" && now - since < OWNER_OUTAGE_THRESHOLD_MS)) return
   const elapsed = now - since < 60_000 ? "less than a minute" : formatOutageDuration(now - since)
-  queue(since, `At ${new Date(now).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(since).toISOString()}). ${pushReason(failure)}`)
+  queue(since, `At ${new Date(now).toISOString()} my bundle pushes had been failing for ${elapsed} (since ${new Date(since).toISOString()}). ${pushReason(push)}`)
 }
 
 /** Called under the sync writer's lock, or by a non-waiting health check for legacy records and retries. */
