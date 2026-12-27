@@ -1081,6 +1081,9 @@ function neverRan(text: string): string {
   return `${NEVER_RAN} ${text.replace(/^rejected: /, "")}`
 }
 
+/** Results the runtime writes when it stops a call before the tool runs. Saved history holds the unmarked forms too. */
+const NEVER_RAN_RESULT = /^(?:not run:|invalid tool arguments:|rejected: this tool was not advertised for this channel;|blocked: [\s\S]*\. No tool side effects from this assistant message were executed\.)/
+
 function requiredToolResultSucceeded(name: string, content: string, args: Record<string, string>, validate?: (name: string, result: string, args: Record<string, string>) => boolean): boolean {
   if (toolResultIndicatesFailure(content)) return false
   return validate?.(name, content, args) ?? true
@@ -1150,7 +1153,7 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
     if (message?.role !== "tool") continue
     const content = messageContentText(message.content)
     const effect = effectsByCallId.get(message.tool_call_id)
-    if (!effect || content.startsWith(NEVER_RAN)) continue
+    if (!effect || NEVER_RAN_RESULT.test(content)) continue
     // Older turns saved the guard's coded reason or the standing permission's JSON, sometimes with a budget note.
     if (/ \(code: guardrail-blocked\)(?:$|\n\n\[step budget\])/.test(content)
       || content.startsWith('{"ok":false,"error":{"code":"routine_action_denied",')) continue
