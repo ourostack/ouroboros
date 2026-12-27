@@ -19,8 +19,8 @@ use crate::proprioception::now_board::Labels;
 use crate::recent_exchange::harness_wrote;
 use crate::{Daemon, LaneExecutorRegistry};
 use ouro_arc::{
-    ArcStore, KIND_KEPT_WORDS, Mark, Moment, MomentKind, Record, Span, bundle_db_path, day_from_ms,
-    format_iso8601_utc,
+    ArcStore, KIND_KEPT_WORDS, Mark, Moment, MomentKind, Record, Span, Tx, bundle_db_path,
+    day_from_ms, format_iso8601_utc,
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
@@ -169,7 +169,14 @@ impl Progress {
     }
 
     fn save(&self, arc: &ArcStore) -> Answer<()> {
-        arc.put_record(KIND_DAILY_READ, MARK, &self.body())?;
+        Ok(arc.transaction(|tx| self.save_in(tx))?)
+    }
+
+    fn save_in(&self, tx: &Tx<'_>) -> ouro_arc::Result<()> {
+        match tx.get_record(KIND_DAILY_READ, MARK)? {
+            Some(mark) => tx.cas_update(KIND_DAILY_READ, MARK, mark.generation, &self.body())?,
+            None => tx.put_record(KIND_DAILY_READ, MARK, &self.body())?,
+        };
         Ok(())
     }
 
@@ -579,7 +586,7 @@ impl Daemon {
                     tx.put_record(KIND_KEPT_WORDS, id, body)?;
                 }
             }
-            tx.put_record(KIND_DAILY_READ, MARK, &progress.body())
+            progress.save_in(tx)
         });
         if let Err(e) = saved {
             progress.done.pop();
