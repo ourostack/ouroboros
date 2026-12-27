@@ -1,0 +1,1 @@
+When you write while the agent is busy, a slow reply now still reaches you within a minute. The agent answers from the side after 30 seconds of silence instead of 45. An answer that took 16 seconds to write and deliver used to arrive after about 63 seconds.
