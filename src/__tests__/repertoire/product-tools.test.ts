@@ -68,7 +68,8 @@ describe("a product's tools", () => {
     const words = "Reads what this house shares."
     const describe = (input: ProductToolSelectionInput) => {
       const core = input.core.find((definition) => definition.tool.function.name === "read_file")!
-      return [{ ...core, tool: { ...core.tool, function: { ...core.tool.function, description: words } } }]
+      // The rest of the copy is ignored: a product can't take a core tool's checks away.
+      return [core, { ...core, riskProfile: undefined, requiredCapability: "approval-continuation" as const, tool: { ...core.tool, function: { ...core.tool.function, description: words, parameters: {} } } }]
     }
     const load = (tools: NonNullable<OuroProduct["tools"]>) => loadProduct(PATH, () => ({ product: { seamVersion: PRODUCT_SEAM_VERSION, id: "example", agents: ["helper"], relationships, tools } }))
     const readFile = (selection: ReturnType<typeof select>) => selection.ordinary.filter((definition) => definition.tool.function.name === "read_file").map((definition) => definition.tool.function.description)
@@ -77,11 +78,17 @@ describe("a product's tools", () => {
     load({ definitions: [], relationshipScoped: true, select: describe })
     expect(readFile(select("inner"))).toEqual([words])
     expect(names(select("inner"))).toEqual(plain)
+    const registered = registeredToolDefinitions().find((definition) => definition.tool.function.name === "read_file")!
+    const offered = select("inner").ordinary.find((definition) => definition.tool.function.name === "read_file")!
+    expect({ ...offered, tool: registered.tool }).toEqual(registered)
+    expect(offered.tool.function.parameters).toEqual(registered.tool.function.parameters)
     const ctx = { signin: async () => undefined, agentName: "helper", agentRoot: "/bundles/helper.ouro",
       relationshipAuthorization: { profileId: "boss", authorizedContextScopes: [], advertisedToolNames: ["read_file"], authorizeTool: vi.fn(async () => ({ allowed: true as const, receiptId: "r", profileVersion: 1 })) } } as unknown as ToolContext
     ctx.toolSelection = select("telegram", ctx)
     expect(readFile(ctx.toolSelection)).toEqual([words])
-    expect(await executeTool("read_file", { path: "/bundles/helper.ouro/not-there" }, ctx)).not.toMatchObject({ kind: "rejected_before_handler" })
+    for (const context of [ctx, { ...ctx, selectCurrentTools: () => select("telegram", ctx) } as ToolContext]) {
+      expect(await executeTool("read_file", { path: "/bundles/helper.ouro/not-there" }, context)).not.toMatchObject({ kind: "rejected_before_handler" })
+    }
   })
 
   it("scope the agent's remote and relationship turns to a relationship when the product says so", () => {

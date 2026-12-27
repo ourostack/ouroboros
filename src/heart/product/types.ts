@@ -361,9 +361,9 @@ export interface ProductTools {
    * Tools for this turn's menu, before core's filters (chat-action channels, the relationship's advertised names, provider
    * capabilities). A turn scoped to a relationship starts with none, so this is its whole menu; any other turn keeps core's
    * own and gets these too. Return only registered definitions: from `input.core` or `input.mcp`, or one of `definitions`,
-   * or a copy of a core tool or your own with the same handler. A copy can say in its description what the tool reaches on
-   * this machine, and takes the place of the tool it copies. Return the same copy for the same state: a call whose tool has
-   * changed since it was offered is refused. Anything else stops the selection.
+   * or a copy of a core tool or your own with the same handler. Anything else stops the selection. A copy takes the place of
+   * the tool it copies. Of a core tool's copy only the description counts, so it can say what the tool reaches on this
+   * machine. Keep the words the same while that is the same: a call is refused when its tool changed after it was offered.
    */
   select?(input: ProductToolSelectionInput): readonly ToolDefinition[]
 }
