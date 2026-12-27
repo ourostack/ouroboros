@@ -1448,6 +1448,7 @@ const UNVERIFIED: &str = "installed release unverified; automatic update refused
 /// Which releases may replace the one installed.
 #[derive(Clone, Copy)]
 struct Wanted<'a> {
+    current: &'a str,
     /// Only ones before this.
     under: Option<&'a str>,
     /// None before this.
@@ -1457,9 +1458,11 @@ struct Wanted<'a> {
 
 impl Wanted<'_> {
     fn takes(&self, tag: &str) -> bool {
+        // Between a marked release and a newer one that failed lie ones where nobody tried the case.
+        let between = |failed: &str| is_newer(self.current, tag) && is_newer(tag, failed);
         self.under.is_none_or(|under| is_newer(tag, under))
             && self.from.is_none_or(|from| !is_newer(tag, from))
-            && !self.failed.iter().any(|one| one == tag)
+            && !self.failed.iter().any(|one| one == tag || between(one))
     }
 }
 
@@ -1549,6 +1552,7 @@ fn latest_release(
         from = Some(bad.works_on);
     }
     let any = Wanted {
+        current,
         under: None,
         from: from.as_deref(),
         failed,
@@ -2544,22 +2548,33 @@ mod tests {
         use crate::previous::fixture::{build, install};
         let target = current_target().unwrap();
         const SIX: &str = "> **Bad release.** Works on v2-2.0.5. Case: a chat is lost";
-        for (six, lands) in [("", "v2-2.0.7"), (SIX, "v2-2.0.5")] {
+        for (six, failed, lands) in [
+            ("", "v2-2.0.6", "v2-2.0.7"),
+            (SIX, "v2-2.0.6", "v2-2.0.5"),
+            // Nor to one between it and a newer one that failed, where nobody tried the case.
+            ("", "v2-2.0.9", "v2-2.0.6"),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             install(dir.path(), "v2-2.0.7");
-            let releases = [
+            let newer = [
+                ("v2-2.0.9", "", build("v2-2.0.9")),
+                ("v2-2.0.8", "", build("v2-2.0.8")),
+            ];
+            let older = [
                 ("v2-2.0.7", BAD, build("v2-2.0.7")),
                 ("v2-2.0.6", six, build("v2-2.0.6")),
                 ("v2-2.0.5", "", build("v2-2.0.5")),
                 ("v2-2.0.4", "", build("v2-2.0.4")),
             ];
+            let out = failed == "v2-2.0.9";
+            let releases: Vec<_> = newer.into_iter().filter(|_| out).chain(older).collect();
             let options = UpdateOptions {
                 current_version: "0.1.0".into(),
                 repo: DEFAULT_REPO.into(),
                 requested_version: None,
                 check_only: false,
                 older: false,
-                failed: vec!["v2-2.0.6".into()],
+                failed: vec![failed.into()],
                 install_dir: Some(dir.path().to_owned()),
                 target,
             };

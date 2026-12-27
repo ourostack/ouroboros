@@ -742,7 +742,16 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
                     "the automatic update to {} failed at {when}, and {} could not be seen running again: {}",
                     failed.tag, failed.from, failed.why
                 ),
-                format!("run {}", recovery(failed, installed)),
+                format!("run {}{}", recovery(failed, installed), {
+                    let marked = state.marked.as_ref();
+                    if installed != Some(failed.from.as_str())
+                        && marked.is_some_and(|bad| bad.tag == failed.from)
+                    {
+                        "; that release is marked bad, and installed by name it stays for 7 days"
+                    } else {
+                        ""
+                    }
+                }),
             )
         };
         let next = leaving
