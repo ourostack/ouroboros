@@ -24,6 +24,7 @@
 use crate::Daemon;
 use ouro_arc::{ArcStore, format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_core::telemetry::{Level, TelemetryEvent};
+use regex_syntax::hir::{Hir, HirKind, Look, literal::Extractor};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -308,29 +309,28 @@ fn github_repository(starts: &[regex_syntax::hir::literal::Literal]) -> Option<S
 
 /// `line` joins fields with one space. For prefix extraction only, `\s` and `\s+` at a
 /// field boundary therefore mean the same thing as a space. Optional separators don't.
-fn github_with_spaces(hir: regex_syntax::hir::Hir) -> Option<String> {
-    use regex_syntax::hir::{Hir, HirKind, literal::Extractor};
-    let HirKind::Concat(mut parts) = hir.into_kind() else {
-        return None;
-    };
-    let whitespace = regex_syntax::parse(r"\s").ok()?;
-    let space = Hir::literal([b' ']);
-    for part in &mut parts {
-        let unit = match part.kind() {
-            HirKind::Repetition(rep) if rep.min == 1 => rep.sub.as_ref(),
-            _ => &*part,
-        };
-        if unit == &whitespace || unit == &space {
-            *part = space.clone();
+fn joined_fields(hir: &Hir, whitespace: &Hir) -> Hir {
+    let join = |part: &Hir| joined_fields(part, whitespace);
+    match hir.kind() {
+        HirKind::Class(_) if hir == whitespace => Hir::literal([b' ']),
+        HirKind::Capture(group) => join(&group.sub),
+        HirKind::Concat(parts) => Hir::concat(parts.iter().map(join).collect()),
+        HirKind::Alternation(parts) => Hir::alternation(parts.iter().map(join).collect()),
+        HirKind::Repetition(rep) if rep.min == 1 => {
+            let unit = join(&rep.sub);
+            if unit == Hir::literal([b' ']) {
+                unit
+            } else {
+                Hir::repetition(rep.with(unit))
+            }
         }
+        _ => hir.clone(),
     }
-    github_repository(Extractor::new().extract(&Hir::concat(parts)).literals()?)
 }
 
 /// The relay source whose lines `pattern` is for: the one name that all it can match begins with.
 /// `desk` can also be a machine or a word in a subject, so it counts only at the line's start.
 pub(crate) fn relay_source(pattern: &str) -> Option<(&'static str, Option<String>)> {
-    use regex_syntax::hir::{Look, literal::Extractor};
     // Names are compared without case below. Spelled out, `(?i)` is too many literals to read.
     let hir = regex_syntax::parse(pattern.trim_start_matches("(?i)")).ok()?;
     let anchored = hir.properties().look_set_prefix().contains(Look::Start);
@@ -346,7 +346,10 @@ pub(crate) fn relay_source(pattern: &str) -> Option<(&'static str, Option<String
         return None;
     }
     let repository = if source == "github" {
-        github_repository(starts).or_else(|| github_with_spaces(hir))
+        github_repository(starts).or_else(|| {
+            let fields = joined_fields(&hir, &regex_syntax::parse(r"\s").ok()?);
+            github_repository(Extractor::new().extract(&fields).literals()?)
+        })
     } else {
         None
     };
