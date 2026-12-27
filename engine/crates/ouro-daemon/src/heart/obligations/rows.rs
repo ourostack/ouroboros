@@ -173,6 +173,7 @@ impl Cards {
             evidence: None,
             by: Vec::new(),
             needs_notice: false,
+            wait: None,
         };
         let page = self
             .0

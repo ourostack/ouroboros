@@ -14,7 +14,7 @@ use crate::hands::outbound_record::note_read;
 use crate::heart::copies::{Copies, same_chat};
 use crate::heart::monitors;
 use crate::heart::obligations::{
-    ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, rows::Cards, title, unkept,
+    ASKED, DUE_SOON_MS, PROMISE_KINDS, due_ms, rows::Cards, title, unkept, waits::Answers,
 };
 use crate::local_time;
 use crate::nerves::friction::{Backlog, accepted_by, offer_id, severity_rank};
@@ -139,7 +139,7 @@ impl View<'_> {
             })
             .collect();
         let (said, sent_sessions) = self.said(now_ms, true);
-        let (asked, since) = self.asked(&labels);
+        let (asked, since) = self.asked(&labels, now_ms);
         let mut board = NowBoard {
             working,
             asked,
@@ -257,8 +257,9 @@ impl View<'_> {
     /// What people asked for that is still open, oldest first: everyone's where only Family reads,
     /// else only what the person this turn answers asked. With it, the cards and tasks those are on
     /// and when the first was asked.
-    fn asked(&self, labels: &Labels<'_>) -> (Vec<Asked>, BTreeMap<String, u64>) {
+    fn asked(&self, labels: &Labels<'_>, now_ms: u64) -> (Vec<Asked>, BTreeMap<String, u64>) {
         let mut cards = Cards::default();
+        let answers = Answers::read(self.bundle_root);
         let mut asked: Vec<(Option<u64>, Asked)> = self
             .arc
             .list(KIND_OBLIGATIONS)
@@ -269,7 +270,10 @@ impl View<'_> {
                 let friend = r.body["origin"]["friendId"].as_str()?;
                 (self.whole || self.friend_id == Some(friend)).then(|| {
                     let steps = r.body["steps"].as_array().map_or(&[][..], Vec::as_slice);
-                    let left = cards.steps(self.bundle_root, &r.body);
+                    let mut left = cards.steps(self.bundle_root, &r.body);
+                    for row in left.iter_mut().filter_map(|step| step.row.as_mut()) {
+                        row.wait = answers.of(row, now_ms);
+                    }
                     let at = r.body["createdAt"].as_str();
                     let at = at.and_then(|at| ouro_arc::parse_iso8601_utc_ms(at).ok());
                     let asked = Asked {

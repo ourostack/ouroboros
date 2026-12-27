@@ -996,7 +996,7 @@ impl ToolExecutor for MemoryTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "track_promise",
-                "Track a promise with `friend`, `promise` and `due`. For a person's ask that outlasts this turn, `open` with their exact `words` and its `steps`. Use the card's row ids and run any returned `card_updates` through Desk. Check the actual result before marking a `step` done. The last step closes the ask; delivery alone never ticks a step. A delivered task closes a promise with no steps left. Tell them, then `close` with the true `outcome` and a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
+                "Track a promise with `friend`, `promise` and `due`. For a person's ask that outlasts this turn, `open` with their exact `words` and its `steps`. Use the card's row ids and run any returned `card_updates` through Desk. Check the actual result before marking a `step` done. The last step closes the ask; delivery alone never ticks a step. When a row waits for something, say so in its Evidence as `waits for owner/repo#12` (it closes, merged or not), `waits for owner/repo#12 to merge`, `waits for owner/repo#12 to be released in v2-*` (the pull request, and how its releases' tags start) or `waits for 2027-01-04`, and the now board says when it has happened. A delivered task closes a promise with no steps left. Tell them, then `close` with the true `outcome` and a `note` saying why. Close again to correct it. To move a date, close as `moot` and reopen. Needs Own or Family trust.",
                 json!({
                     "type": "object",
                     "required": ["action"],

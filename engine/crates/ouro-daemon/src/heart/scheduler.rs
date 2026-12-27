@@ -54,7 +54,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -684,6 +684,10 @@ pub struct BackgroundScheduler {
     waiting: [Mutex<Option<CredentialWait>>; 2],
     /// When the last `state/` sweep ran ([`crate::heart::upkeep`]), in ms; 0 before the first.
     swept_at_ms: AtomicU64,
+    /// Reads a GitHub REST path.
+    pub(crate) github: fn(&str) -> std::result::Result<String, String>,
+    /// Held while a check of the asks' waits runs: an older one must not write over a newer.
+    checking_waits: Arc<Mutex<()>>,
 }
 
 impl BackgroundScheduler {
@@ -712,6 +716,8 @@ impl BackgroundScheduler {
             reconciled: AtomicBool::new(false),
             waiting: Default::default(),
             swept_at_ms: AtomicU64::new(0),
+            github: crate::heart::notes::on_github,
+            checking_waits: Arc::default(),
         }
     }
 
@@ -816,7 +822,10 @@ impl BackgroundScheduler {
         let mut promises = crate::heart::obligations::Swept::default();
         if bundle_db_path(root).exists() {
             match self.daemon.arc_store() {
-                Ok(arc) => promises = crate::heart::obligations::sweep(&arc, root, now_ms),
+                Ok(arc) => {
+                    promises = crate::heart::obligations::sweep(&arc, root, now_ms);
+                    self.check_waits(&arc);
+                }
                 Err(e) => promises.fold_error = Some(e.to_string()),
             }
         }
@@ -842,6 +851,34 @@ impl BackgroundScheduler {
                     .attr("promises_folded", promises.folded as u64),
             );
         }
+    }
+
+    /// Asks GitHub about what the parts of open asks wait for, on a thread of its own: a slow answer
+    /// must not hold up what is due.
+    fn check_waits(&self, arc: &ArcStore) {
+        use crate::heart::obligations::waits;
+        let root = self.daemon.bundle().root().to_path_buf();
+        let (sink, now_ms) = (self.daemon.telemetry_sink(), self.daemon.clock().now_ms());
+        let failed = move |error: String| {
+            sink.emit(
+                TelemetryEvent::new("scheduler", "waits_not_kept", Level::Warn, now_ms)
+                    .attr("error", error),
+            );
+        };
+        let open = match waits::open(arc, &root) {
+            Ok(open) => open,
+            Err(e) => return failed(e.to_string()),
+        };
+        let (github, checking) = (self.github, self.checking_waits.clone());
+        std::thread::spawn(move || {
+            let _one = match checking.try_lock() {
+                Err(TryLockError::WouldBlock) => return,
+                held => held,
+            };
+            if let Err(e) = waits::check(&root, &open, &github) {
+                failed(e.to_string());
+            }
+        });
     }
 
     /// With `autoUpdate` on, starts the launchd job that installs a newer release at the next
