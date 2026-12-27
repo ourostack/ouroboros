@@ -516,7 +516,15 @@ impl Delivered {
 
     /// Whether this delivery went to `sense`'s conversation `conversation_id`.
     pub fn is_to(&self, sense: &str, conversation_id: &str) -> bool {
-        self.sense == sense.trim() && self.conversation_id == conversation_id.trim()
+        let conversation_id = if ouro_arc::split_thread(&self.sense, conversation_id)
+            .1
+            .is_some()
+        {
+            conversation_id
+        } else {
+            conversation_id.trim()
+        };
+        self.sense == sense.trim() && self.conversation_id == conversation_id
     }
 
     fn to_json(&self) -> Value {
@@ -6436,7 +6444,7 @@ impl Daemon {
         };
         let mut cfg = self.conversation_turn_config(req, model_name);
         if cut_off.is_some() {
-            resume::restore_imessage_calls(&history, key, &cfg);
+            resume::restore_send_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
             if let (Some(w), Some(wait)) = (&mut cfg.waiting, resume::waited(&history, key)) {
                 w.wait = wait;

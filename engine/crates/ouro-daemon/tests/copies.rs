@@ -2392,18 +2392,60 @@ fn a_tool_answer_in_the_peers_own_thread_is_the_only_answer() {
         friend.to_string(),
     )
     .unwrap();
-    let session = format!("a2a:{}#default", reach.peer.key.did);
+    let session = format!("a2a:{}#default ", reach.peer.key.did);
     let input = json!({"sense":"a2a", "conversation_id":session, "text":"Aye."});
     *w.tool.lock().unwrap() = Some(("send_message", input));
-    reach.a2a_to(&a, &reach.peer_message_in("Ready?", None, Some("default")));
+    reach.a2a_to(&a, &reach.peer_message_in("Ready?", None, Some("default ")));
     assert!(a.host.wait_idle(Duration::from_secs(30)));
     let (answers, _) = reach.peer();
     assert_eq!(answers.len(), 1, "{answers:?}");
     assert!(answers[0].text.starts_with("Aye."), "{answers:?}");
     assert_eq!(
         reach.peer.opened.lock().unwrap()[0]["conversationId"],
-        "default"
+        "default "
     );
+}
+
+#[test]
+fn a_threaded_send_cut_off_after_delivery_recovers_its_own_receipt() {
+    let w = World::new();
+    let a = w.start("mini");
+    let reach = w.reach(&[&a]);
+    let session = format!("a2a:{}#orders", reach.peer.key.did);
+    let input = json!({"sense":"a2a","conversation_id":session,"text":"Under way."});
+    let mut req = TurnRequest::new("cli:test", &format!("/tool send_message {input}"));
+    req.trust = Trust::Family;
+    req.inbound_key = Some("test:orders".into());
+    let run = || {
+        a.daemon
+            .run_turn_unjournaled(&req, &SyntheticModel, CancelToken::new())
+            .unwrap()
+    };
+    let first = run();
+    assert_eq!(first.delivered.len(), 1);
+    // Leave the real journal intact and restore the checkpoint before the tool returned.
+    let saved = a
+        .store
+        .session_history_blob_with_generation(&req.session)
+        .unwrap()
+        .unwrap();
+    let mut history: Vec<ouro_core::Message> = serde_json::from_str(&saved.body).unwrap();
+    let step = history
+        .iter()
+        .rposition(ouro_core::Message::has_tool_use)
+        .unwrap();
+    history.truncate(step + 1);
+    a.store
+        .put_session_history_blob_cas(
+            &req.session,
+            &serde_json::to_string(&history).unwrap(),
+            saved.generation,
+        )
+        .unwrap()
+        .unwrap();
+    let again = run();
+    assert_eq!(again.delivered, first.delivered);
+    assert_eq!(reach.peer().0.len(), 1);
 }
 
 #[cfg(unix)]

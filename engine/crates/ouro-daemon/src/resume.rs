@@ -90,7 +90,7 @@ pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waitin
     wait
 }
 
-pub(crate) fn restore_imessage_calls(
+pub(crate) fn restore_send_calls(
     history: &[Message],
     key: &str,
     cfg: &ouro_core::turn::TurnConfig,
@@ -104,9 +104,8 @@ pub(crate) fn restore_imessage_calls(
         if own && !message.proactive_outbound {
             for (_, name, input) in message.tool_uses() {
                 if name == "send_message"
-                    && input["sense"]
-                        .as_str()
-                        .is_some_and(|s| s.trim() == "imessage")
+                    && tools::destination(input)
+                        .is_ok_and(|to| to.sense == "imessage" || to.thread_id.is_some())
                 {
                     cause.remember_call(name, input);
                 }
@@ -162,6 +161,9 @@ pub(crate) fn interrupted_sends(
     let mut pending = Vec::new();
     for (id, name, input) in last.tool_uses() {
         if name == "send_message"
+            && input["sense"]
+                .as_str()
+                .is_some_and(|s| s.trim() == "imessage")
             && let Some(send) =
                 store.bound_send(&tools::send_binding(&req.session, key, step, id, input))?
         {

@@ -244,7 +244,9 @@ impl Host {
             // A side turn has had it: the turn that has it now sees it through.
             && !job.key.starts_with(BACK)
             && !(job.is_late_file() || job.is_control() || job.is_bare_reaction())
-            && self.reply_to(job, &session_of(ck, p)).is_some()
+            // A side turn's hand-off can address only the main session.
+            && session_of(ck, p) == ck
+            && self.reply_to(job, ck).is_some()
             && (!identity::is_group(&p.transport, &p.transport_meta) || self.is_for_me(p))
     }
 

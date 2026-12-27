@@ -135,6 +135,38 @@ fn a_side_strand_answers_after_45_seconds_of_silence() {
 }
 
 #[test]
+fn a_slow_thread_never_gets_a_side_answer_in_the_main_chat() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let caps = Capabilities {
+        threading: true,
+        ..typing()
+    };
+    let chat = Chat::new(caps, false, move |req, _| {
+        assert_eq!(
+            req.reply_to.as_ref().unwrap().arguments()["conversation_id"],
+            "chat:c1#private"
+        );
+        busy.pass();
+        TurnReply::Text("In the thread.".into())
+    });
+    let mut message = inbound("chat-dm", "c1", "alice-ext", "k1", "Is it ready?");
+    message.thread_id = Some("private".into());
+    chat.client.send_inbound(&message).unwrap();
+    gate.wait_reached(1);
+    chat.pass(60);
+    let asked = chat.asked();
+    let rec = chat.rec.clone();
+    chat.end(&gate);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(rec.texts(), ["In the thread."]);
+    assert_eq!(
+        rec.outbound.lock().unwrap()[0].thread_id.as_deref(),
+        Some("private")
+    );
+}
+
+#[test]
 fn a_word_from_the_busy_turn_stops_the_clock() {
     let gate = Arc::new(Gate::default());
     let chat = Chat::stuck(&gate);

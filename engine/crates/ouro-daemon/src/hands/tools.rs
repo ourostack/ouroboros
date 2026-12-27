@@ -1200,6 +1200,15 @@ impl DaemonTools {
         );
         // One made for another machine (see `Daemon::call_for_another`) goes no further.
         let made_here = ctx.action_key.as_deref() != Some(call_id);
+        let saved_step = made_here && ctx.subagent_depth == 0 && !ctx.approved;
+        if saved_step && to.thread_id.is_some() {
+            let store = self
+                .store
+                .as_ref()
+                .ok_or_else(|| harness_gap("the store is not open"))?;
+            bind_send_call(store, &ctx.session_id, call_id, input, &idempotency_key)
+                .map_err(|e| format!("could not save the threaded call before sending: {e}"))?;
+        }
         if let Some(copies) = self.copies.get().filter(|_| made_here) {
             // One a turn here was given to say is said here, though a restart starts the call over.
             let host = self.host();
@@ -1232,8 +1241,8 @@ impl DaemonTools {
             }
         }
         let host = self.connected_host(sense)?;
-        if sense == IMESSAGE_SENSE && made_here && ctx.subagent_depth == 0 && !ctx.approved {
-            bind_imessage_call(
+        if sense == IMESSAGE_SENSE && saved_step {
+            bind_send_call(
                 host.store(),
                 &ctx.session_id,
                 call_id,
@@ -2411,7 +2420,7 @@ pub(crate) fn send_binding(
     format!("{:x}", Sha256::digest(identity.as_bytes()))
 }
 
-fn bind_imessage_call(
+fn bind_send_call(
     store: &ArcStore,
     session: &str,
     id: &str,
@@ -2445,7 +2454,7 @@ fn bind_imessage_call(
     store.bind_send(&send_binding(session, turn, step, id, input), key)
 }
 
-/// The result of a call that went out before the turn was cut off. A saved iMessage
+/// The result of a call that went out before the turn was cut off. A saved iMessage or threaded
 /// step must have its own binding; never guess by re-reading the original file.
 pub(crate) fn sent_receipt(
     store: &ArcStore,
@@ -2488,7 +2497,13 @@ pub(crate) fn sent_receipt(
         }
         return Ok(record.receipt.map(|r| said_receipt(to, &r, Some(payload))));
     }
-    let Some(key) = sent_key(session_id, call_id, input) else {
+    let key = match step {
+        Some(step) if to.thread_id.is_some() => {
+            store.bound_send(&send_binding(session_id, turn, step, call_id, input))?
+        }
+        _ => sent_key(session_id, call_id, input),
+    };
+    let Some(key) = key else {
         return Ok(None);
     };
     let (record, sent) = store.get_side_effect_and_payload(&key)?;
@@ -2544,19 +2559,20 @@ pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {
         .ok_or_else(|| "`sense` (non-empty string) is required".to_string())?;
     let conversation_id = input["conversation_id"]
         .as_str()
-        .map(str::trim)
+        .map(str::trim_start)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "`conversation_id` (non-empty string) is required".to_string())?;
     // Only a session name gives `#` a meaning. A native chat id is opaque.
     let (conversation_id, thread_id) = conversation_id
         .strip_prefix(sense)
         .and_then(|rest| rest.strip_prefix(':'))
-        .map(str::trim)
+        .map(str::trim_start)
         .filter(|rest| !rest.is_empty())
         .map_or((conversation_id, None), |chat| {
             ouro_arc::split_thread(sense, chat)
         });
-    if conversation_id.trim().is_empty() || thread_id.is_some_and(|t| t.trim().is_empty()) {
+    let conversation_id = conversation_id.trim_end();
+    if conversation_id.is_empty() || thread_id.is_some_and(|t| t.trim().is_empty()) {
         return Err("Use a session id from `peek_session` or the bare conversation id.".into());
     }
     let in_reply_to = match &input["in_reply_to"] {
