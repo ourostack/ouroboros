@@ -6590,6 +6590,7 @@ impl Daemon {
         user_message.turn_clock = Some(ouro_core::TurnClock {
             shown_ms,
             friend_id: req.friend_id.clone(),
+            approval_id: None,
         });
         let budget = self.budget(&cfg.model);
         // The provider's measure of the last request, as v1 trims by, plus the new message;
