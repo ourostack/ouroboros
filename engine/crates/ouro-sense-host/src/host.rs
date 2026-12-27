@@ -1765,8 +1765,8 @@ impl Host {
         spoken(&m.mime).is_some() && transcriber.is_some_and(|t| !t.ready())
     }
 
-    /// Old AHP follow-ups kept the chat and item but not whether it was a turn or a
-    /// pending message. If both carried this file, the first in the queue claimed it.
+    /// Old AHP follow-ups kept the chat, item and mode, but not the original key. A
+    /// steering message can read its file ahead of a turn. Ties go in journal order.
     fn legacy_ahp_follow_up(&self, job: &Job, att: &AttachmentRef) -> ouro_arc::Result<bool> {
         let p = &job.params;
         let Some(item) = p.transport_meta["ahp"]["item_id"].as_str() else {
@@ -1782,7 +1782,9 @@ impl Host {
              AND original.idempotency_key IN (?4, ?5) \
              AND EXISTS (SELECT 1 FROM json_each(original.payload, '$.params.attachments') AS file \
                          WHERE json_extract(file.value, '$.handle') = ?6) \
-             ORDER BY original.seq LIMIT 1";
+             ORDER BY (json_extract(original.payload, '$.params.transport_meta.mode') = \
+                       json_extract(late.payload, '$.params.transport_meta.mode')) DESC, \
+                      original.seq LIMIT 1";
         let original = self.inner.store.find_payload(
             sql,
             &[
