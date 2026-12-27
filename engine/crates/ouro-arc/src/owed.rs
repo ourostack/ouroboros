@@ -14,7 +14,6 @@
 //! This is the one definition the sense host's replay, its recovery brief and the owner's turn
 //! context all read.
 
-use crate::backoff::set_flag;
 use crate::error::Result;
 use crate::store::ArcStore;
 use crate::util::to_i64;
@@ -113,6 +112,17 @@ WITH turns AS (
   FROM turn_attempts t
 )";
 
+/// Whether a part of the answer of the turn `t` (see [`TURNS_WITH_ANSWERER`]) may not have arrived.
+pub(crate) const LOST: &str = "\
+EXISTS (SELECT 1 FROM side_effect_journal j
+                 WHERE j.idempotency_key > 'out:' || t.answerer || ':'
+                 AND j.idempotency_key < 'out:' || t.answerer || ';'
+                 AND j.status = 'unknown'
+                 -- A stream that could not be finished is sent again whole, under its own key.
+                 AND NOT EXISTS (SELECT 1 FROM side_effect_journal w
+                                 WHERE w.idempotency_key = j.idempotency_key || ':whole'
+                                 AND (w.receipt IS NOT NULL OR w.status = 'attempted')))";
+
 /// Every turn received since `?1`, with what decides whether it is owed or answers what is.
 fn owed_sql() -> String {
     format!(
@@ -123,14 +133,7 @@ chat AS (
          i.payload, i.received_at_ms AS at, t.status, t.last_error, t.attempts, t.machine_id,
          EXISTS (SELECT 1 FROM control_flags f
                  WHERE f.name = 'owed-settled:' || i.idempotency_key AND f.value = 1) AS settled,
-         EXISTS (SELECT 1 FROM side_effect_journal j
-                 WHERE j.idempotency_key > 'out:' || t.answerer || ':'
-                 AND j.idempotency_key < 'out:' || t.answerer || ';'
-                 AND j.status = 'unknown'
-                 -- A stream that could not be finished is sent again whole, under its own key.
-                 AND NOT EXISTS (SELECT 1 FROM side_effect_journal w
-                                 WHERE w.idempotency_key = j.idempotency_key || ':whole'
-                                 AND (w.receipt IS NOT NULL OR w.status = 'attempted'))) AS lost,
+         {LOST} AS lost,
          EXISTS (SELECT 1 FROM side_effect_journal j
                  WHERE j.idempotency_key > 'out:' || t.answerer || ':'
                  AND j.idempotency_key < 'out:' || t.answerer || ';'
@@ -142,6 +145,9 @@ chat AS (
   WHERE i.received_at_ms >= ?1
   AND NOT EXISTS (SELECT 1 FROM control_flags f
                   WHERE f.name = 'turn-refused:' || i.idempotency_key AND f.value = 1)
+  -- Another copy answered it, but may not have seen what this chat was owed before it.
+  AND NOT EXISTS (SELECT 1 FROM control_flags f
+                  WHERE f.name = 'peer-answered:' || i.idempotency_key AND f.value = 1)
   -- A stopped approval answer is neither owed nor an answer to earlier debt.
   -- The stop belongs to this inbound, not to every message sharing its answerer.
   AND NOT EXISTS (SELECT 1 FROM side_effect_payloads p
@@ -151,10 +157,10 @@ chat AS (
 ),
 answered AS (
   SELECT tr, conv, max(seq) AS s FROM chat
-  WHERE (NOT lost AND replied)
-     OR ((settled OR (NOT lost AND status = 'completed' AND last_error IS NULL AND attempts > 0
-                      AND (words OR substr(k, 1, 5) = 'owed:')))
-         AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1))
+  WHERE settled OR (NOT lost AND (replied
+     OR (status = 'completed' AND last_error IS NULL AND attempts > 0
+         AND NOT EXISTS (SELECT 1 FROM control_flags f WHERE f.name = 'unanswered:' || k AND f.value = 1)
+         AND (words OR substr(k, 1, 5) = 'owed:'))))
   GROUP BY tr, conv
 )
 SELECT c.k, c.tr, c.conv, c.payload, c.at, CASE WHEN c.lost THEN ?2 ELSE c.last_error END, c.machine_id
@@ -309,13 +315,11 @@ impl ArcStore {
         self.set_flag(&format!("unanswered:{inbound_key}"), true, now_ms)
     }
 
-    /// A peer settled this message, including a failed attempt here. Unlike a reply
-    /// written here, it didn't see and can't settle this chat's earlier owed messages.
+    /// Another copy answered this message, whatever became of it here. That answer settles
+    /// nothing else in the chat, and is never told on as this copy's own
+    /// ([`crate::RecentTurn::state`]).
     pub fn mark_answered_elsewhere(&self, inbound_key: &str, now_ms: u64) -> Result<()> {
-        self.transaction(|tx| {
-            set_flag(tx, &settled_flag(inbound_key), true, now_ms)?;
-            set_flag(tx, &format!("unanswered:{inbound_key}"), true, now_ms)
-        })
+        self.set_flag(&format!("peer-answered:{inbound_key}"), true, now_ms)
     }
 
     /// Marks the failed turn `inbound_key` as settled by its recovery turn's answer.
@@ -343,6 +347,7 @@ impl ArcStore {
                  (name > 'joined:' AND name < 'joined;') \
                  OR (name > 'owed-settled:' AND name < 'owed-settled;') \
                  OR (name > 'unanswered:' AND name < 'unanswered;') \
+                 OR (name > 'peer-answered:' AND name < 'peer-answered;') \
                  OR (name > 'unsent:' AND name < 'unsent;'))",
                 params![before],
             )?)

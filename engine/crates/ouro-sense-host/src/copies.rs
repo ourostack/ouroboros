@@ -45,8 +45,8 @@ pub trait Copies: Send + Sync {
     }
     /// Whether another copy did the work `key`.
     fn done(&self, key: &str) -> bool;
-    /// Whether a repeat can be left unanswered. A finished turn whose answer certainly
-    /// never left its machine doesn't count.
+    /// Whether a repeat can be left unanswered: another copy's answer arrived, or it chose to
+    /// give none. An answer that may be lost doesn't count.
     fn answered(&self, key: &str) -> bool {
         self.done(key)
     }
@@ -62,6 +62,12 @@ pub trait Copies: Send + Sync {
     fn nobody_on(&self, key: &str, since_ms: u64) -> bool;
 }
 
+/// Whether each message of this sense comes to one machine, whose copy answers it, though a retry
+/// can bring it to another.
+fn answers_where_it_lands(sense_id: &str) -> bool {
+    matches!(sense_id, "teams" | "a2a")
+}
+
 impl Host {
     /// Tells this host about the agent's other copies.
     pub fn set_copies(&self, copies: Arc<dyn Copies>) {
@@ -71,9 +77,12 @@ impl Host {
     /// A retry needs no turn if a note already read settles this exact message. A replay
     /// of owed messages has its own check in `judge`: it can answer a whole chat.
     pub(super) fn answered_retry(&self, job: &Job) -> bool {
-        if !matches!(job.sense_id.as_str(), "teams" | "a2a")
+        // A card and a pause belong to one machine: no other copy can answer them for it.
+        if !answers_where_it_lands(&job.sense_id)
             || owed::is_owed_replay(&job.key)
             || job.is_handed()
+            || job.is_control()
+            || job.answers_card()
         {
             return false;
         }
@@ -98,6 +107,19 @@ impl Host {
             return;
         }
         self.note_answer_elsewhere(key);
+    }
+
+    /// Keeps every message `job`'s turn read from counting as answered by this copy.
+    fn mark_batch(&self, job: &Job) {
+        let chat = conv_key(&job.params.transport, &job.params.conversation_id);
+        let joined = self.on_conv(&chat, |conv| {
+            let read = conv.turn.read();
+            read.map(|other| other.key.clone()).collect::<Vec<_>>()
+        });
+        self.mark_peer_answer(&job.key);
+        for key in joined.unwrap_or_default() {
+            self.mark_peer_answer(&key);
+        }
     }
 
     pub(super) fn mark_peer_answer(&self, key: &str) {
@@ -173,6 +195,9 @@ impl Host {
                 if say == Say::Act {
                     self.start(job.clone());
                 } else {
+                    if answers_where_it_lands(&job.sense_id) {
+                        self.mark_peer_answer(&job.key);
+                    }
                     self.complete_elsewhere(&job.key);
                 }
                 lock(&self.inner.held).retain(|held| held.key != job.key);
@@ -195,7 +220,10 @@ impl Host {
             .owed_in_chat(&p.transport, &p.conversation_id, since);
         if let Ok(mut owed) = owed {
             owed.retain(|m| {
-                let done = copies.done(&m.inbound_key);
+                let done = match answers_where_it_lands(&job.sense_id) {
+                    true => copies.answered(&m.inbound_key),
+                    false => copies.done(&m.inbound_key),
+                };
                 if done {
                     let _ = self.inner.store.settle_owed(&m.inbound_key, self.now());
                 }
@@ -245,7 +273,7 @@ impl Host {
     /// makes an answer late or double, never lost.
     pub(super) fn answered_elsewhere(&self, job: &Job) -> bool {
         if self.answered_batch(job) {
-            self.mark_peer_answer(&job.key);
+            self.mark_batch(job);
             self.note_answer_elsewhere(&job.key);
             return true;
         }
