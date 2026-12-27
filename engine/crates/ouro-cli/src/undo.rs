@@ -687,7 +687,7 @@ pub(crate) fn command(bundle: &Path, undo: &str, what: &str, minutes: Option<&st
         return refuse(
             "unsupported_target",
             format!("`{TOOL_NAME} {NAME}` works only on macOS and Linux"),
-            "make the change while someone at the machine can put it back".into(),
+            "make the change only if something else can put it back while you are cut off".into(),
         );
     }
     let minutes = minutes.and_then(|m| m.parse().ok()).unwrap_or(MINUTES);
@@ -706,7 +706,7 @@ pub(crate) fn command(bundle: &Path, undo: &str, what: &str, minutes: Option<&st
         Ok(done) => done,
         Err(why) => {
             let fix = format!(
-                "clear what it names, then run `{TOOL_NAME} {NAME}` again; without it, make the change only while someone at the machine can put it back"
+                "clear what it names, then run `{TOOL_NAME} {NAME}` again; without it, make the change only if something else can put it back while you are cut off"
             );
             return refuse("undo_not_set", why, fix);
         }

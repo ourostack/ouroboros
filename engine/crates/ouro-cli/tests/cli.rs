@@ -1926,7 +1926,8 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
 #[test]
 fn the_undo_runs_with_the_daemon_dead() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
+    // A Mac's own temporary folder makes the daemon's socket path longer than macOS allows.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let home = dir.path().canonicalize().unwrap();
     let root = bundle(&home.join("AgentBundles"), "synthetic");
     let b = root.to_str().unwrap().to_owned();
