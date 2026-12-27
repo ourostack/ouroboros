@@ -291,8 +291,31 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
     assert_eq!(asked[0]["call_id"], "CA1");
     assert_eq!(asked[0]["last_words"], "Thanks, bye!");
 
-    let quiet = r#"/tool rest {"reason":"said goodbye already.","hang_up":""}"#;
+    let quiet = r#"/tool rest {"reason":"said goodbye already.","hang_up_silently":true}"#;
     assert!(last("CA2", quiet).1.ends_with("already; you hung up"));
+    assert_eq!(w.asked()[1]["last_words"], "");
+    // Last words are heard, whatever else is filled in.
+    let both = r#"/tool rest {"reason":"done","hang_up":"Bye!","hang_up_silently":true}"#;
+    assert!(last("CA2b", both).1.contains("they heard your last words"));
+    assert_eq!(w.asked()[2]["last_words"], "Bye!");
+
+    // Some models fill every field, and a call cut off can't be taken back.
+    for blank in [
+        json!({"hang_up": ""}),
+        json!({"hang_up": "  ", "hang_up_silently": false}),
+        json!({"hang_up": null, "hang_up_silently": null}),
+        json!({"hang_up": "", "hang_up_silently": "", "react": "", "react_to": ""}),
+    ] {
+        let mut input = blank.clone();
+        input["reason"] = json!("listening");
+        let (error, said) = last("CA7", &format!("/tool rest {input}"));
+        assert!(!error, "{said}");
+        assert!(
+            said.ends_with("listening; the line is still open"),
+            "{said}"
+        );
+        assert_eq!(w.asked().len(), 3, "{blank}");
+    }
 
     // They hung up first: nothing went wrong.
     w.answers(Err(RpcError::call_ended()));
@@ -307,8 +330,11 @@ fn on_a_call_the_agent_hangs_up_after_its_last_words_and_is_told_how_it_went() {
     let (error, said) = last("CA4", bye);
     assert!(error);
     assert!(said.starts_with("Twilio is down. To hear them"), "{said}");
+    assert!(said.contains("hang_up_silently: true"), "{said}");
     let (error, said) = last("CA5", r#"/tool rest {"reason":"bye","hang_up":true}"#);
     assert!(error && said.contains("last words"), "{said}");
+    let (error, said) = last("CA5", r#"/tool rest {"hang_up_silently":"soon"}"#);
+    assert!(error && said.contains("true or false"), "{said}");
 
     // Off a call there is nothing to hang up.
     let w = World::new(&[]);
