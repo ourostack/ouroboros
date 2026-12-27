@@ -953,6 +953,12 @@ fn a_hand_off_is_said_only_by_its_own_words() {
             "Open [https://x/a](https://x/b) first",
             false,
         ),
+        (
+            "See [it](https://x/aB) first",
+            "See [it](https://x/ab) first",
+            false,
+        ),
+        ("Ask sam@x first", "Ask [sam@x](https://x/b) first", false),
         ("See this one [...](https://x/a)", "See this one", false),
         // It may also open the message as the next of several.
         (
@@ -965,7 +971,13 @@ fn a_hand_off_is_said_only_by_its_own_words() {
             "Also, the flight is on time.",
             true,
         ),
+        ("The flight is on time", "and the flight is on time", true),
         ("The flight is on time", "And the flight is on time?", false),
+        (
+            "The flight is on time",
+            "I can't promise your bag made it\nand the flight is on time.",
+            false,
+        ),
         (
             "The flight is on time",
             "I'll ask, and the flight is on time.",
