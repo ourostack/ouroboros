@@ -311,33 +311,39 @@ const GLOB_MAY_GROW = /[`$]|[@?*+!]\(/
  * Whether a glob that starts in the agent's home could match a way into `folder`: the folder, a link to it or a link to the home.
  * `d[sonarr]`, left over from quoted code, can't, and `fri*` can. This asks what the glob matches and never whether the shell
  * would expand it, because no reading of the text answers that safely. A `[…]` counts as any character, and a `*` or `?` that
- * could mean more than it says (git's crosses folders) counts as matching.
+ * could mean more than it says (git's crosses folders) counts as matching. In a program (`isShell` false) nothing joins or expands
+ * it, and a `{…}` is a value put into text, so it counts as any text.
  */
-function globCouldMatch(word: string, home: string, folder: "psyche" | "friends", command: string, program: string): boolean {
+function globCouldMatch(word: string, home: string, folder: "psyche" | "friends", command: string, program: string, isShell = true): boolean {
   const parts = word.split("/")
   const rest = parts.slice(parts.findIndex((part) => SHELL_GLOB.test(part)))
-  if (/[*?]/.test(word) && (program === "git" || GLOB_MAY_GROW.test(command))) return true
-  if (word.includes("{") || rest.includes("..") || word.split("[").length !== word.split("]").length) return true
-  const pattern = new RegExp(`^${rest[0]!.replace(/\[[^\]]*\]|[*?.+]/g, (piece) => piece === "*" ? ".*" : piece === "." || piece === "+" ? `\\${piece}` : ".")}$`, "i")
+  if (isShell && /[*?]/.test(word) && (program === "git" || GLOB_MAY_GROW.test(command))) return true
+  if ((isShell && word.includes("{")) || rest.includes("..") || word.split("[").length !== word.split("]").length) return true
+  const pattern = new RegExp(`^${rest[0]!.replace(/\{[^}]*\}?|\[[^\]]*\]|[*?.+}]/g, (piece) => piece === "*" || /^[{}]/.test(piece) ? ".*" : piece === "." || piece === "+" ? `\\${piece}` : ".")}$`, "i")
   return fs.readdirSync(home).some((name) => pattern.test(name) && (insideAgentFolder(path.join(home, name), home, folder) || holdsAgentFolder(path.join(home, name), home)))
 }
 
-/** A stretch of shell with nothing in it that could open a quote, a comment, a here-document or a substitution, or match a file. */
-const PLAIN_SHELL = String.raw`(?:[\w./~:=,@%+-]|[ \t]|>|>&|&&|;|\n|\|)*`
+/** A stretch of shell with nothing in it that could open a comment, a here-document or a substitution, or match a file, and only simple quoted text. */
+const PLAIN_SHELL = String.raw`(?:[\w./~:=,@%+-]|[ \t]|>|>&|&&|;|\n|\||'[\w ./~:=,@%+&?()#-]*'|"[\w ./~:=,@%+&?()#-]*")*`
 const ONLY_PLAIN_SHELL = new RegExp(`^${PLAIN_SHELL}$`)
-/** Python or Node given its program as text, or that program written to a file of its own kind. */
+/** Python, Node or jq given its program as text, or that program written to a file of its own kind. */
 const CODE_HEREDOC = new RegExp(String.raw`^(${PLAIN_SHELL}(?:(?:python3?|node)(?:[ \t]+[\w./~-]+)*|cat[ \t]*>[ \t]*[\w./~-]+\.(?:py|js|cjs|mjs|ts)))[ \t]*<<[ \t]*(['"])(\w+)\2[ \t]*\n(?:([\s\S]*?)\n)??\3(?=\n|$)`)
-const CODE_ARGUMENT = new RegExp(String.raw`^(${PLAIN_SHELL}(?:python3?[ \t]+-c|node[ \t]+(?:-e|--eval)))[ \t]+(?:'([^']*)'|"([^"\\$` + "`" + String.raw`!]*)")(?=[\s;|&]|$)`)
+const CODE_ARGUMENT = new RegExp(String.raw`^(${PLAIN_SHELL}(?:python3?[ \t]+-c|node[ \t]+(?:-e|--eval)|jq(?:[ \t]+-\w+)*))[ \t]+(?:'([^']*)'|"([^"\\$` + "`" + String.raw`!]*)")(?=[\s;|&]|$)`)
 /** What turns text in a program into file patterns or shell commands. */
 const CODE_USES_PATTERNS = /glob|fnmatch|system|popen|spawn|exec|subprocess|child_process|eval|shell/i
 /** What may stand beside a program that is read as code: none of these runs its input or its arguments, or removes a file. */
 const BESIDE_PROGRAMS = new Set(["python", "python3", "node", "cd", "cat", "echo", "ls", "head", "tail", "grep", "wc", "sort", "uniq", "cut", "jq", "curl", "date", "sleep", "true"])
 
-/** A program handed to Python or Node, and the shell that ran before it. */
+/** Options that make a BESIDE_PROGRAMS command run a command itself, or read its addresses and options from a file. */
+const RUNS_BY_OPTION = /\s(?:--(?:run|comp|conf)|-\w*K)/
+/** A letter outside a class: `fri*` names something to match, while `??`, `***` and `[0]` in a program are operators, masks and indexes. */
+const namesSomething = (pattern: string) => /[a-z]/i.test(pattern.replace(/\[[^\]]*\]?/g, ""))
+
+/** A program handed to Python, Node or jq, and the shell that ran before it. */
 interface HandedProgram { before: string; text: string }
 
 /**
- * The command without the programs it hands to Python or Node, and those programs. The shell expands nothing inside a here-document
+ * The command without the programs it hands to Python, Node or jq, and those programs. The shell expands nothing inside a here-document
  * whose end marker is quoted or inside a quoted argument, so `a ?? b` and `'***'` there are code and never file patterns. It holds
  * only when the shell can read the command one way and nothing in it can run a program's text or output as shell: what is left has to
  * be plain, and every command in it one of BESIDE_PROGRAMS. Otherwise the whole command stays shell text, as it was.
@@ -350,10 +356,12 @@ function withoutPrograms(command: string): { shell: string; programs: HandedProg
     const argument = heredoc ? null : CODE_ARGUMENT.exec(shell)
     const found = heredoc ?? argument
     if (!found) break
-    programs.push({ before: found[1]!, text: heredoc ? heredoc[4] ?? "" : argument![2] ?? argument![3]! })
+    const program = heredoc ? heredoc[4] ?? "" : argument![2] ?? argument![3]!
+    // Python's f"…" and r'…' name what is inside the quotes, without the letter before them.
+    programs.push({ before: found[1]!, text: program.replace(/\b[bfru]{1,2}(?=['"])/gi, "") })
     shell = `${found[1]!}${shell.slice(found[0].length)}`
   }
-  const read = ONLY_PLAIN_SHELL.test(shell)
+  const read = ONLY_PLAIN_SHELL.test(shell) && !RUNS_BY_OPTION.test(shell.replace(/['"]/g, ""))
     && !programs.some(({ text }) => CODE_USES_PATTERNS.test(text))
     && shell.split(/&&|[;\n|]/).every((part) => !part.trim() || BESIDE_PROGRAMS.has(part.trim().split(/[ \t]+/)[0]!))
   return read ? { shell, programs } : { shell: command, programs: [] }
@@ -376,8 +384,8 @@ function shellReachesFriendsStore(command: string, agentRoot: string): StoreReac
     ?? programs.map(({ before, text }) => wordsReachFriendsStore(`${moves(before)}\n${text}`, agentRoot, false)).find((reach) => reach !== null) ?? null
 }
 
-/** `patterns` says whether the text's globs are file patterns, as the shell's are and a program's aren't. */
-function wordsReachFriendsStore(command: string, agentRoot: string, patterns: boolean): StoreReach | null {
+/** `isShell` says that the text is shell, where every glob is a file pattern; in a program only one that names something may be. */
+function wordsReachFriendsStore(command: string, agentRoot: string, isShell: boolean): StoreReach | null {
   const folder = "friends"
   const segments = command.split(PSYCHE_SHELL_SEPARATORS).map(shellWordsLoosely)
   const piped = segments.some((words) => programOf(words) === "xargs")
@@ -391,13 +399,13 @@ function wordsReachFriendsStore(command: string, agentRoot: string, patterns: bo
       if (program === "git" && /^(?:-m|--message|-F|--file)$/.test(words[index - 1] ?? "")) continue
       const word = shellHomeExpanded(raw)
       try {
-        if (patterns && !prose && isShellGlob(word)) {
+        if (!prose && isShellGlob(word) && (isShell || namesSomething(word))) {
           // The folder the glob starts in, before its first wildcard segment.
           const parts = word.split("/")
           const literal = parts.slice(0, parts.findIndex((part) => SHELL_GLOB.test(part))).join("/")
           const start = path.resolve(base, word.startsWith("/") && literal === "" ? "/" : literal || ".")
           const inHome = canonicalize(start) === canonicalize(path.resolve(agentRoot))
-          if (inHome ? globCouldMatch(word, agentRoot, folder, command, program) : holdsAgentFolder(start, agentRoot) || insideAgentFolder(start, agentRoot, folder)) return { word, how: "is a pattern that could match it" }
+          if (inHome ? globCouldMatch(word, agentRoot, folder, command, program, isShell) : holdsAgentFolder(start, agentRoot) || insideAgentFolder(start, agentRoot, folder)) return { word, how: "is a pattern that could match it" }
         }
         if (wholeFolders && index > 0 && !raw.startsWith("-") && holdsAgentFolder(path.resolve(base, word), agentRoot)) return { word, how: "is a folder that holds it" }
         const inside = [...shellFolderCandidates(word, folder)].find((candidate) => (!prose || candidate.includes("/")) && insideAgentFolder(path.resolve(base, candidate), agentRoot, folder))
