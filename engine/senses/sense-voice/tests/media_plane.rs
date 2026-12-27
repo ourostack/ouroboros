@@ -1124,6 +1124,10 @@ fn readback_distinguishes_changed_words_from_missing_audio_transcripts() {
         (3, "incomplete", "Go east.", "Go", json!("north")),
         (4, "completed", "Go east.", "Go", json!("east.")),
         (5, "completed", "Te pago.", "Te", json!("pago\u{301}.")),
+        (6, "completed", "Zoë naps.", "Zoe\u{308}", json!("naps.")),
+        (7, "completed", "Zoë naps.", "Zoe", json!("naps.")),
+        (8, "completed", "Until nine.", "Until", json!("9.")),
+        (9, "completed", "Until nine.", "Until", json!("5.")),
     ] {
         cloud.hold_next_reply.store(true, Ordering::SeqCst);
         let reply = outbound(&host, "CA-PARTS", &n.to_string(), line);
@@ -1169,11 +1173,11 @@ fn readback_distinguishes_changed_words_from_missing_audio_transcripts() {
     assert_eq!(inbound_text(&host), "Thanks.");
     let mut events = telemetry.events();
     let logged = serde_json::to_string(&events).unwrap().to_lowercase();
-    for private in ["east", "west", "north", "pago"] {
+    for private in ["east", "west", "north", "pago", "naps", "until", "nine"] {
         assert!(!logged.contains(private), "speech leaked into telemetry");
     }
     events.retain(|e| e.name == "reply_transcript");
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 8);
     assert_eq!(events[0].attrs["response_id"], "resp:1");
     assert_eq!(events[0].attrs["result"], "mismatch");
     assert_eq!(events[0].attrs["expected_words"], 2);
@@ -1188,6 +1192,19 @@ fn readback_distinguishes_changed_words_from_missing_audio_transcripts() {
     assert_eq!(events[3].attrs["response_id"], "resp:5");
     assert_eq!(events[3].attrs["result"], "mismatch");
     assert_eq!(events[3].attrs["reported_words"], 2);
+    // An accent stored another way is the same word; a missing one is not. A number written
+    // another way is neither a match nor a changed word.
+    for (event, (id, result)) in events[4..].iter().zip([
+        ("resp:6", "match"),
+        ("resp:7", "mismatch"),
+        ("resp:8", "number_style"),
+        ("resp:9", "mismatch"),
+    ]) {
+        assert_eq!(event.attrs["response_id"], id);
+        assert_eq!(event.attrs["result"], result, "{id}");
+        assert_eq!(event.attrs["expected_words"], 2);
+        assert_eq!(event.attrs["reported_words"], 2);
+    }
     sense.stop();
 }
 
