@@ -1,0 +1,1 @@
+You can add, change or remove a tool server in `agent.json` and use the new settings on the next turn without restarting Ouro. Running calls finish on their original server. If a server cannot start, `sense_status` and `ouro-v2 doctor` say why and the other servers keep working.
