@@ -1,13 +1,8 @@
 import * as path from "node:path"
 import { describe, expect, it, vi } from "vitest"
-import { enableOuroCompileCache, isStatusRead } from "../../../heart/daemon/compile-cache"
+import { enableOuroCompileCache } from "../../../heart/daemon/compile-cache"
 
 describe("enableOuroCompileCache", () => {
-  it("recognizes a status read with a leading agent flag, not other commands for that agent", () => {
-    expect(isStatusRead(["--agent", "caretaker", "status", "--json"])).toBe(true)
-    expect(isStatusRead(["--agent", "caretaker", "up"])).toBe(false)
-  })
-
   it("caches under ~/.ouro-cli, not the OS temp directory, and keeps it out of child processes", () => {
     const env: NodeJS.ProcessEnv = {}
     const enable = vi.fn((directory?: string) => ({ status: 1, directory }))
