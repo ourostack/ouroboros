@@ -1,0 +1,32 @@
+name: probe-linux
+on:
+  push:
+    branches: ['probe/3856-worker-**']
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults: { run: { working-directory: engine } }
+    env: { RUSTFLAGS: "-C debuginfo=0" }
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p ouro-daemon -p ouro-cli --all-targets --locked -- -D warnings
+        if: always()
+      - run: cargo test -p ouro-daemon --locked mcp
+        if: always()
+      - run: cargo test -p ouro-daemon --locked --test copies one_live_copy
+        if: always()
+      - run: cargo test -p ouro-cli --locked
+        if: always()
