@@ -25,7 +25,7 @@ const RENAMED: Readonly<Record<string, Translate>> = {
   },
   "down": alone((agent) => `ouro stop --agent ${agent}`),
   "status": alone((agent) => `ouro status --agent ${agent}`),
-  "time-turns": (rest) => (/^(--count \d+)?$/.test(rest) ? `ouro time-turns ${rest}`.trimEnd() : null),
+  "time-turns": (rest) => `ouro time-turns ${rest}`.trimEnd(),
   "up": alone((agent) => `ouro up --agent ${agent}`),
   "update": (rest) => (rest === "" || rest === "--check" ? `ouro update ${rest}`.trimEnd() : null),
 }
