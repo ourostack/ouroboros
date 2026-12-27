@@ -923,19 +923,20 @@ impl Copies {
             }
         }
         let mut receipts = store.list_habit_receipts(None).map_err(err)?;
-        let peer_warnings = peers::completed_warnings(&self.place.bundle, store, &receipts)
-            .unwrap_or_else(|error| {
-                self.log.emit(
-                    TelemetryEvent::new("copies", "peer_warnings_unread", Level::Warn, now)
-                        .attr("error", error.to_string()),
-                );
-                BTreeMap::new()
-            });
+        let mut tasks = store.list_scheduled_tasks().map_err(err)?;
+        let peer_warnings =
+            peers::completed_warnings(&self.place.bundle, store, &receipts, &tasks, since)
+                .unwrap_or_else(|error| {
+                    self.log.emit(
+                        TelemetryEvent::new("copies", "peer_warnings_unread", Level::Warn, now)
+                            .attr("error", error.to_string()),
+                    );
+                    BTreeMap::new()
+                });
         receipts.retain(|r| r.kind == "habit" && r.ran_at_ms >= since);
         for r in &mut receipts {
             r.summary.clear();
         }
-        let mut tasks = store.list_scheduled_tasks().map_err(err)?;
         let watches = monitors::kept_here(store, &tasks);
         let watching = monitors::watched(store, &self.place.bundle, &tasks);
         // A monitor watches a job on its own machine.

@@ -1014,11 +1014,11 @@ impl BackgroundScheduler {
             };
             if given_up.contains(&run_key)
                 || copies.is_some_and(|c| c.ran(&run_key))
-                || crate::senses::peers::already_heard(
-                    self.daemon.bundle().root(),
-                    &claimed.task.id,
-                    self.daemon.clock().now_ms(),
-                )
+                || crate::senses::peers::already_heard(&self.daemon, arc, &claimed.task)
+                    .unwrap_or_else(|error| {
+                        report.errors.push(error.to_string());
+                        false
+                    })
             {
                 let done = arc.complete_scheduled_task(&claimed.task.id, &claim_token, "completed");
                 report.errors.extend(done.err().map(|e| e.to_string()));

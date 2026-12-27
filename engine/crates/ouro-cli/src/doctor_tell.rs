@@ -323,14 +323,21 @@ pub(crate) fn tell(
     // Only a peer's doctor is common to the copies. A local fault can need the same
     // repair on each machine, and a failed ssh check says something about this machine.
     let peer = |m: &Member, l: &Line| m.ssh.is_some() && m.agent != target && l.area != "doctor";
+    let warning = |m: &Member, l: &Line| {
+        let problem = peers::problem(&l.area, l.problem.as_deref(), &l.says);
+        peers::warning_id(&m.agent, &problem)
+    };
+    let mut reads = peers::FleetReads::load(&own);
     let heard = peers::heard_warnings(&own, now_ms());
     fresh.retain(|(_, m, l)| {
         if !peer(m, l) {
             return true;
         }
-        let problem = peers::problem(&l.area, l.problem.as_deref(), &l.says);
-        let id = peers::warning_id(&m.agent, &problem);
-        heard.get(&id).is_none_or(|&at| reminder_due(l, at, now))
+        let id = warning(m, l);
+        let clear = reads.last_clear(&m.agent, &id);
+        heard
+            .get(&id)
+            .is_none_or(|&at| Some(at) <= clear || reminder_due(l, at, now))
     });
     let restarted = run
         .booted_ms
@@ -368,12 +375,20 @@ pub(crate) fn tell(
             .is_ok()
     };
     // Its own watch on these agents needn't read them again, once this run has told what it read.
-    let heard = || {
+    let mut heard = || {
         let read = results
             .iter()
             .filter(|(m, lines)| m.ssh.is_some() && lines.iter().any(|l| l.area == "lanes"));
-        let read: Vec<&str> = read.map(|(m, _)| m.agent.as_str()).collect();
-        let _ = peers::told(&own, &read, now_ms());
+        let mut agents = Vec::new();
+        for (m, lines) in read {
+            agents.push(m.agent.as_str());
+            if m.agent != target && !lines.iter().any(|l| l.unread) {
+                let red = lines.iter().filter(|l| !l.ok).map(|l| warning(m, l));
+                reads.observe(&m.agent, run.read_ms, red);
+            }
+        }
+        agents.is_empty()
+            || (reads.save(&own).is_ok() && peers::told(&own, &agents, now_ms()).is_ok())
     };
     // Another run told the agent while this one read: the next one looks at what is left.
     if modified(&path) != recorded_at {
@@ -381,8 +396,7 @@ pub(crate) fn tell(
             "cleared": cleared.len(), "told_meanwhile": true});
     }
     if fresh.is_empty() && cleared.is_empty() && starting.is_empty() && repaired.is_empty() {
-        heard();
-        let recorded = record(&told, &at, &probed);
+        let recorded = record(&told, &at, &probed) && heard();
         return json!({"agent": target, "sent": false, "new_red": 0, "cleared": 0,
             "recorded": recorded});
     }
@@ -419,7 +433,7 @@ pub(crate) fn tell(
         return json!({"agent": target, "sent": false, "error": error,
             "new_red": fresh.len(), "cleared": cleared.len(), "starting": waiting});
     }
-    heard();
+    let recorded = recorded && heard();
     json!({"agent": target, "sent": true, "new_red": fresh.len(), "cleared": cleared.len(),
         "starting": waiting, "recorded": recorded})
 }
@@ -849,11 +863,7 @@ mod tests {
 
     #[test]
     fn fleet_shares_only_peer_turns_and_keeps_this_machines_own_diagnosis() {
-        let runs = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let first = runs();
         let red = vec![
             (member("slugger"), vec![line("mail", false, "down")]),
             (
@@ -864,10 +874,10 @@ mod tests {
                 vec![line("lanes", true, "ok"), line("mail", false, "down")],
             ),
         ];
-        assert_eq!(runs.run(None, &red, &red)["new_red"], 2);
-        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+        assert_eq!(first.run(None, &red, &red)["new_red"], 2);
+        assert_eq!(first.run(None, &red, &red)["sent"], false);
         let kept: Value =
-            serde_json::from_slice(&std::fs::read(said(runs.home.path())).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(said(first.home.path())).unwrap()).unwrap();
         assert!(
             kept["other mail: down"]["peer_turn"]
                 .as_str()
@@ -875,11 +885,7 @@ mod tests {
         );
         assert!(kept["slugger mail: down"]["peer_turn"].is_null());
 
-        let second = Runs {
-            home: tempfile::tempdir().unwrap(),
-            sent: Default::default(),
-            probe: Default::default(),
-        };
+        let second = runs();
         let root = member("slugger").local_root(Some(second.home.path()));
         let events = root.join("state/events");
         std::fs::create_dir_all(&events).unwrap();
@@ -901,6 +907,37 @@ mod tests {
         std::fs::write(events.join("peer-doctor-heard.json"), old.to_string()).unwrap();
         assert_eq!(second.run(None, &red, &red)["new_red"], 1);
         assert!(second.sent.borrow()[1].contains("other mail: down"));
+    }
+
+    #[test]
+    fn a_green_fleet_read_separates_two_streaks_even_while_the_old_note_is_fresh() {
+        let runs = runs();
+        let peer = Member {
+            ssh: Some("box".into()),
+            ..member("other")
+        };
+        let red = vec![(
+            peer.clone(),
+            vec![line("lanes", true, "ok"), line("mail", false, "down")],
+        )];
+        let green = vec![(
+            peer,
+            vec![line("lanes", true, "ok"), line("mail", true, "up")],
+        )];
+        let events = member("slugger")
+            .local_root(Some(runs.home.path()))
+            .join("state/events");
+        std::fs::create_dir_all(&events).unwrap();
+        let now = now_ms();
+        let heard = json!({"read_ms":now, "warnings":{
+            (peers::warning_id("other", "mail: down")):now - 1
+        }});
+        std::fs::write(events.join("peer-doctor-heard.json"), heard.to_string()).unwrap();
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+        assert_eq!(runs.run(None, &red, &red)["sent"], false);
+        assert_eq!(runs.run(None, &green, &green)["sent"], false);
+        assert_eq!(runs.run(None, &red, &red)["new_red"], 1);
+        assert!(runs.sent.borrow()[0].contains("other mail: down"));
     }
 
     #[test]

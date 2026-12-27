@@ -6039,6 +6039,14 @@ impl Daemon {
             Ok(r) if r.status == "refused" => Ok(r),
             Ok(r) => {
                 arc.complete_turn(&key)?;
+                // The journal also closes cancelled and timed-out attempts. Only an
+                // actual answer (including rest) settles a fleet warning for other copies.
+                if req.session == "mcp:local:doctor"
+                    && r.status == "completed"
+                    && key.starts_with("doctor:")
+                {
+                    senses::peers::fleet_finished(arc, &key, self.clock.now_ms())?;
+                }
                 self.after_turn();
                 Ok(r)
             }

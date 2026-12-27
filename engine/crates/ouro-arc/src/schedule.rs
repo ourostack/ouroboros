@@ -15,6 +15,7 @@ use crate::util::{day_from_ms, validate_id};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 const MS_PER_SECOND: u64 = 1_000;
 const MS_PER_MINUTE: u64 = 60 * MS_PER_SECOND;
@@ -947,6 +948,10 @@ pub struct ScheduledTask {
     /// The machine it was made on ([`ArcStore::machine`]), whose files it may need.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
+    /// For a peer doctor wake, each warning's ID and the last time it was known clear.
+    /// These travel with the task so a copy taking it over can check it before running.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_warnings: BTreeMap<String, Option<u64>>,
 }
 
 /// How a task's trust is saved. An older build runs a one-shot task as Family when it doesn't know
@@ -1093,6 +1098,7 @@ impl ArcStore {
             created_at_ms: Some(now_ms),
             trust: Some(trust.into()),
             machine_id: self.machine(),
+            peer_warnings: BTreeMap::new(),
         }
     }
 
@@ -1775,6 +1781,7 @@ mod tests {
             created_at_ms: Some(t0 - 60_000),
             trust: Some("family".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         };
         store.create_scheduled_task(&one_shot).unwrap();
 
@@ -1796,6 +1803,7 @@ mod tests {
             created_at_ms: Some(t0 - 60_000),
             trust: Some("friend".into()),
             machine_id: None,
+            peer_warnings: Default::default(),
         };
         store.create_scheduled_task(&recurring).unwrap();
 
@@ -1909,6 +1917,7 @@ mod tests {
             created_at_ms: Some(t0),
             trust: None,
             machine_id: None,
+            peer_warnings: Default::default(),
         };
         store.create_scheduled_task(&task("rem-1", true)).unwrap();
 

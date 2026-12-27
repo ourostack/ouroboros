@@ -603,8 +603,8 @@ fn check_peer(copy: &Copy, areas: &[&str]) {
     .unwrap();
 }
 
-/// A fleet doctor writes before posting the turn. The journal, not the file, says how it ended.
-fn fleet_warning(copy: &Copy, at: u64) -> String {
+/// The fleet doctor writes before posting. A completed journal row alone does not prove success.
+fn fleet_warning(copy: &Copy, at: u64) -> TurnRequest {
     let key = format!("doctor:{at}");
     let said = json!({"other mail: offline": {
         "says":"other mail: down for 12 min", "at_ms":at, "probe":true, "peer_turn":key
@@ -614,26 +614,40 @@ fn fleet_warning(copy: &Copy, at: u64) -> String {
         said.to_string(),
     )
     .unwrap();
-    let event = ouro_arc::InboundEvent {
-        transport: "mcp",
-        idempotency_key: &key,
-        payload: &json!({"session":"mcp:local:doctor"}),
-    };
-    copy.store.record_inbound(&event, at).unwrap();
-    copy.store.begin_turn(&key, 3, at).unwrap();
-    key
+    let mut request = TurnRequest::new("mcp:local:doctor", "other mail: down for 12 min");
+    request.transport = Some("mcp".into());
+    request.inbound_key = Some(key);
+    request
 }
 
 #[test]
 fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
-    for (finished, readable, wakes) in [(true, true, 0), (false, true, 1), (true, false, 1)] {
+    for (outcome, readable, wakes) in [
+        ("completed", true, 0),
+        ("cut off", true, 1),
+        ("cancelled", true, 1),
+        ("completed", false, 1),
+    ] {
         let w = World::new();
         let (a, b) = (w.start("mini"), w.start("studio"));
-        let key = fleet_warning(&a, T0);
-        if finished {
-            a.store.complete_turn(&key).unwrap();
+        let req = fleet_warning(&a, T0);
+        if outcome == "completed" {
+            let result = a.daemon.run_turn(&req, &SyntheticModel).unwrap();
+            assert_eq!(result.status, "completed");
         } else {
-            a.store.recover_incomplete(3).unwrap();
+            let key = req.inbound_key.as_deref().unwrap();
+            let event = ouro_arc::InboundEvent {
+                transport: "mcp",
+                idempotency_key: key,
+                payload: &json!({"session":"mcp:local:doctor"}),
+            };
+            a.store.record_inbound(&event, T0).unwrap();
+            a.store.begin_turn(key, 3, T0).unwrap();
+            if outcome == "cancelled" {
+                a.store.complete_turn(key).unwrap();
+            } else {
+                a.store.recover_incomplete(3).unwrap();
+            }
         }
         a.copies.beat();
         w.clock.advance(MINUTE);
@@ -650,11 +664,7 @@ fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
         }
         check_peer(&b, &["mail"]);
         let tasks = b.store.list_scheduled_tasks().unwrap();
-        assert_eq!(
-            tasks.len(),
-            wakes,
-            "finished={finished}, readable={readable}"
-        );
+        assert_eq!(tasks.len(), wakes, "outcome={outcome}, readable={readable}");
     }
 }
 
@@ -662,16 +672,94 @@ fn peer_warning_from_fleet_counts_only_the_finished_turn_in_a_readable_note() {
 fn peer_warning_queued_while_the_fleet_turn_runs_is_checked_again_before_it_starts() {
     let w = World::new();
     let (a, b) = (w.start("mini"), w.start("studio"));
-    let key = fleet_warning(&a, T0);
+    let req = fleet_warning(&a, T0);
     a.copies.beat();
     w.clock.advance(MINUTE);
     b.copies.beat();
     check_peer(&b, &["mail"]);
     assert_eq!(b.store.list_scheduled_tasks().unwrap().len(), 1);
-    a.store.complete_turn(&key).unwrap();
+    a.daemon.run_turn(&req, &SyntheticModel).unwrap();
     w.pass(4 * MINUTE, &[&a, &b]);
     assert_eq!(total(&[&a, &b], "down for 3 h"), 0);
     assert!(!b.store.list_scheduled_tasks().unwrap()[0].enabled);
+}
+
+#[test]
+fn peer_warning_on_a_taken_over_task_needs_no_state_from_the_original_watch() {
+    for finished_here in [true, false] {
+        let w = World::new();
+        let (a, b) = (w.start("mini"), w.start("studio"));
+        check_peer(&a, &["mail"]);
+        a.copies.beat();
+        w.clock.advance(MINUTE);
+        b.copies.beat();
+        b.copies.take_in_tasks().unwrap();
+        let task = b.store.list_scheduled_tasks().unwrap().pop().unwrap();
+        assert!(task.prompt.contains("mail: down"));
+        drop(a);
+        if finished_here {
+            let req = fleet_warning(&b, w.clock.now_ms());
+            b.daemon.run_turn(&req, &SyntheticModel).unwrap();
+        }
+        w.pass(6 * MINUTE, &[&b]);
+        assert_eq!(b.asked("mail: down for 3 h"), usize::from(!finished_here));
+        assert!(
+            !b.store
+                .get_scheduled_task(&task.id)
+                .unwrap()
+                .unwrap()
+                .body
+                .enabled
+        );
+        // Start a watcher without the original machine's local record. The taking copy
+        // publishes the warning it actually finished, whichever way it was told.
+        w.bundle("spare");
+        let c = w.start("spare");
+        w.clock.advance(SECOND);
+        b.copies.beat();
+        c.copies.beat();
+        assert!(
+            peers::heard_warnings(c.daemon.bundle().root(), w.clock.now_ms())
+                .contains_key(&peers::warning_id("other", "mail: offline"))
+        );
+    }
+}
+
+#[test]
+fn peer_warning_can_be_skipped_before_the_watch_finishes_reading_all_peers() {
+    let w = World::new();
+    let a = w.start("mini");
+    let dir = w.root("mini").join("state/senses/a2a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let peers = json!([
+        {"name":"other", "did":"did:example:other", "url":"http://box"},
+        {"name":"slow", "did":"did:example:slow", "url":"http://slow"}
+    ]);
+    std::fs::write(dir.join("peers.json"), peers.to_string()).unwrap();
+    let req = fleet_warning(&a, T0);
+    let card = json!({"name":"other", "metadata":{"ouro":{"machine":"box"}}});
+    peers::check(
+        &a.daemon,
+        &|peer| {
+            if peer.name == "slow" {
+                assert_eq!(a.store.list_scheduled_tasks().unwrap().len(), 1);
+                a.daemon.run_turn(&req, &SyntheticModel).unwrap();
+                w.pass(3 * MINUTE, &[&a]);
+                assert!(!a.store.list_scheduled_tasks().unwrap()[0].enabled);
+                return Ok(Value::Null);
+            }
+            Ok(card.clone())
+        },
+        &|_| false,
+        &|_| false,
+        &|_, _| {
+            Ok(vec![json!({
+                "area":"mail", "ok":false, "says":"down for 3 h", "problem":"offline"
+            })])
+        },
+    )
+    .unwrap();
+    assert_eq!(a.asked("mail: down for 3 h"), 0);
 }
 
 #[test]

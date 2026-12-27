@@ -33,8 +33,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod warnings;
-pub(crate) use warnings::{already_heard, completed_warnings, remember_warnings};
-pub use warnings::{heard_warnings, warning_id};
+pub use warnings::{FleetReads, heard_warnings, warning_id};
+pub(crate) use warnings::{already_heard, completed_warnings, fleet_finished, remember_warnings};
 
 /// How often each peer is asked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(60);
@@ -110,8 +110,6 @@ pub struct Doctor {
 struct Notice {
     id: String,
     at_ms: u64,
-    /// Only a wake made here can supply evidence for this copy's note.
-    wake: Option<String>,
     /// A notice from before the last green read belongs to a different streak.
     after_ms: Option<u64>,
 }
@@ -265,7 +263,6 @@ fn red_notices(
                 Notice {
                     id,
                     at_ms: at.unwrap_or(now_ms),
-                    wake: None,
                     after_ms,
                 },
             );
@@ -281,7 +278,6 @@ fn red_notices(
     for key in &keys {
         if let Some(notice) = seen.notices.get_mut(key) {
             notice.at_ms = now_ms;
-            notice.wake = None;
         }
     }
     seen.red = red;
@@ -499,19 +495,23 @@ pub fn check(
                             warnings::WAKE_PREFIX,
                             ouro_core::random_hex(&ouro_core::OsRng, 4)
                         );
-                        daemon
-                            .wake_agent_as(
-                                id.clone(),
-                                ouro_core::Trust::Family,
-                                title,
-                                daemon.redactor().redact(&prompt),
-                            )
-                            .map_err(std::io::Error::other)?;
+                        let store = daemon.arc_store().map_err(std::io::Error::other)?;
+                        let mut task = store.wake_task(
+                            id,
+                            title,
+                            daemon.redactor().redact(&prompt),
+                            ouro_core::Trust::Family.as_str(),
+                            now_ms,
+                        );
                         for key in keys {
-                            if let Some(notice) = seen.doctor.notices.get_mut(&key) {
-                                notice.wake = Some(id.clone());
-                            }
+                            let notice = &seen.doctor.notices[&key];
+                            task.peer_warnings
+                                .insert(notice.id.clone(), notice.after_ms);
                         }
+                        store
+                            .create_scheduled_task(&task)
+                            .map_err(std::io::Error::other)?;
+                        daemon.mark_snapshots_dirty();
                     }
                 }
             }
