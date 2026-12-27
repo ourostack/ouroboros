@@ -68,6 +68,17 @@ network() {
   "$timer" -s KILL "$call_limit" "$@"
 }
 
+github_repo() {
+  local prefix='^((https|ssh)://([^/@]+@)?(ssh\.)?github\.com(:[0-9]+)?/|git@github\.com:)'
+  local path
+  shopt -s nocasematch
+  [[ "$1" =~ $prefix ]] || return 1
+  path=${1:${#BASH_REMATCH[0]}}
+  path=${path%/}
+  [[ "$path" =~ ^[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || return 1
+  printf '%s\n' "${path%.git}"
+}
+
 target_git=(git)
 target=origin
 destination=origin
@@ -80,15 +91,10 @@ if [ -n "$private" ]; then
     stop "couldn't verify $repo as a private, independent repository. Check access with gh repo view https://github.com/$repo. Nothing sent."
 else
   origin=$(git remote get-url origin) || stop "couldn't read origin."
-  github_url='^(https://|git@|ssh://git@)github\.com[:/][[:alnum:]_.-]+/[[:alnum:]_.-]+/?$'
-  remote=$origin
-  if ! [[ "$remote" =~ $github_url ]]; then
+  if ! repo=$(github_repo "$origin"); then
     remote=$(git config --get remote.origin.url) || stop "couldn't read origin."
+    repo=$(github_repo "$remote") || stop "${remote_only:+--remote-only: }expected a GitHub repository at origin. Nothing dispatched."
   fi
-  if [ -n "$remote_only" ] && ! [[ "$remote" =~ $github_url ]]; then
-    stop "--remote-only: expected a GitHub repository at origin. Nothing dispatched."
-  fi
-  repo=$(sed -E 's#^.*github\.com[:/]##; s#/$##; s#\.git$##' <<< "$remote")
 fi
 run='' ref='' owned='' dispatching='' errors='' sleeper=''
 index=$(mktemp "${TMPDIR:-/tmp}/cargo-run.XXXXXXXXXX") || stop "couldn't create a temporary index."
@@ -179,7 +185,9 @@ run_commit() {
 }
 
 # The worktree as a commit of its own; the branch and the index stay as they are.
-cp "$(git rev-parse --git-path index)" "$index"
+# Git uses the index timestamp to detect same-size edits made in the same tick.
+source_index=$(git rev-parse --git-path index) && cp "$source_index" "$index" && touch -r "$source_index" "$index" ||
+  stop "couldn't copy this worktree's index."
 new=$(git -C "$root" ls-files --others --exclude-standard -- engine)
 tree=$(export GIT_INDEX_FILE=$index; git -C "$root" add -u && git -C "$root" add -A -- engine && git write-tree) ||
   stop "couldn't read this worktree's changes (see above)."
