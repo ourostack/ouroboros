@@ -324,8 +324,16 @@ fn flags() -> Result<Flags, String> {
 
 fn main() -> ExitCode {
     let (flags, targets) = match flags().and_then(|flags| {
-        let targets = flags.secrets.as_deref().map(live_targets).transpose()?;
-        Ok((flags, targets.unwrap_or_default()))
+        let (targets, skipped) = flags
+            .secrets
+            .as_deref()
+            .map(live_targets)
+            .transpose()?
+            .unwrap_or_default();
+        if skipped != 0 {
+            eprintln!("Skipped {skipped} configured model entries. Check the provider contract.");
+        }
+        Ok((flags, targets))
     }) {
         Ok(ready) => ready,
         Err(e) => {

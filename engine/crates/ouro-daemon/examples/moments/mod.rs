@@ -9,7 +9,7 @@ use serde_json::Value;
 // not counted. 10: ax-and-harness-show 12-27, leaves most of the job's 40 min; guess, not measured
 pub const MAX_WAITS: u32 = 10;
 
-pub fn live_targets(file: &str) -> Result<Vec<live::Target>, String> {
+pub fn live_targets(file: &str) -> Result<(Vec<live::Target>, usize), String> {
     let raw = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
     std::fs::remove_file(file).map_err(|e| format!("{file}: {e}"))?;
     let secrets: Value =
@@ -18,5 +18,8 @@ pub fn live_targets(file: &str) -> Result<Vec<live::Target>, String> {
     if targets.is_empty() {
         return Err("the secrets file names no provider the engine can use".into());
     }
-    Ok(targets)
+    // `live::targets` also notes every provider nobody configured. Only count requested entries.
+    let configured = secrets["providerContract"].as_array().map_or(1, Vec::len);
+    let skipped = configured - targets.len();
+    Ok((targets, skipped))
 }

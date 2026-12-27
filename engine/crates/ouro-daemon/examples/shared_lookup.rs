@@ -59,13 +59,8 @@ impl ToolExecutor for List {
         if ctx.trust != Trust::Family {
             return ToolOutcome::error("`shared_login` needs Family trust");
         }
-        if call.name != "shared_login"
-            || !call.input.is_object()
-            || call
-                .input
-                .get("login")
-                .is_some_and(|v| v.as_str().is_none_or(|s| !s.trim().is_empty()))
-        {
+        let login = call.input["login"].as_str().unwrap_or_default().trim();
+        if call.name != "shared_login" || !login.is_empty() {
             return ToolOutcome::error("Only listing is available.");
         }
         let mut trace = self.trace.lock().unwrap();
@@ -158,13 +153,18 @@ fn play(
         model,
         trace: trace.clone(),
     };
-    let report = daemon.run_turn_streaming(&request, &observed, &mut |piece| {
-        if piece != ouro_core::turn::STEP_END {
-            trace.lock().unwrap().said.push_str(piece);
-        }
-    })?;
+    let report = daemon
+        .run_turn_streaming(&request, &observed, &mut |piece| {
+            if piece != ouro_core::turn::STEP_END {
+                trace.lock().unwrap().said.push_str(piece);
+            }
+        })
+        .map_err(|e| failure(&e))?;
     if report.status != "completed" {
-        return Err(format!("turn ended {}: not counted", report.status).into());
+        return Err(format!("turn ended {}", report.status).into());
+    }
+    if report.rest.is_some() || ouro_core::is_silent_reply(&report.text) {
+        return Err("no answer".into());
     }
     let trace = trace.lock().unwrap();
     if case == Case::Friend
@@ -191,18 +191,17 @@ fn cell(text: &str) -> String {
 }
 
 // Never put a provider's raw error body in a public summary.
-fn failure(error: &(dyn std::error::Error + 'static)) -> &'static str {
+fn failure(error: &DaemonError) -> &'static str {
     use ouro_core::turn::TurnError;
-    match error.downcast_ref::<DaemonError>() {
-        Some(DaemonError::Turn(TurnError::Model(model))) => match model {
+    match error {
+        DaemonError::Turn(TurnError::Model(model)) => match model {
             ModelError::RateLimited { .. } => "rate limited",
             ModelError::QuotaExhausted(_) => "quota exhausted",
             ModelError::SignInRefused { .. } => "sign-in refused",
             ModelError::Refused(_) => "model refused",
             _ => "model request failed",
         },
-        Some(other) => other.code(),
-        None => "check the fixture, turn status and provider configuration",
+        other => other.code(),
     }
 }
 
@@ -215,7 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if source != "--secrets-file" || flag != "--rounds" {
         return Err(USAGE.into());
     }
-    let targets = live_targets(file)?;
+    let (targets, skipped) = live_targets(file)?;
     let rounds = rounds.parse::<std::num::NonZeroUsize>()?.get();
     let ctx = BuildContext {
         transport: Arc::new(UreqTransport::default()),
@@ -223,8 +222,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sink: Arc::new(NullSink),
     };
     let mut waits = 0;
-    let mut incomplete = false;
+    let mut incomplete = skipped != 0;
     println!("### Did the model look before answering Sam?\n");
+    if skipped != 0 {
+        println!(
+            "Incomplete: {skipped} configured model entries could not run. Check the provider contract.\n"
+        );
+    }
     println!(
         "Read any words before the list: a progress update alone isn't a refusal or a request for access.\n"
     );
@@ -233,7 +237,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for target in &targets {
         let name = cell(&target.model);
         let run = |case| {
-            let model = build_executor(live::settings(target)?, &ctx);
+            let settings = live::settings(target).map_err(|_| "invalid provider settings")?;
+            let model = build_executor(settings, &ctx);
             play(case, &target.provider, &target.model, model.as_ref())
         };
         for case in [Case::Match, Case::NoMatch, Case::Friend] {
@@ -242,7 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 while waits < MAX_WAITS
                     && result
                         .as_ref()
-                        .is_err_and(|e| failure(e.as_ref()) == "rate limited")
+                        .is_err_and(|e| e.to_string() == "rate limited")
                 {
                     waits += 1;
                     std::thread::sleep(std::time::Duration::from_secs(60));
@@ -254,7 +259,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         incomplete = true;
                         println!(
                             "| {name} | {case:?} | {round} | not counted | | {} |",
-                            failure(e.as_ref())
+                            cell(&e.to_string())
                         );
                         continue;
                     }
@@ -273,7 +278,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if incomplete {
-        return Err("Some trials did not finish. Check the rows marked 'not counted'.".into());
+        return Err(
+            "Incomplete comparison. Check skipped models and rows marked 'not counted'.".into(),
+        );
     }
     Ok(())
 }
@@ -286,7 +293,7 @@ mod tests {
 
     struct Script {
         opening: &'static str,
-        call: Option<&'static str>,
+        call: Option<serde_json::Value>,
         started: AtomicBool,
     }
 
@@ -305,16 +312,11 @@ mod tests {
                         .contains("was I charged for the kayak?")
                 );
                 events.push(ModelEvent::TextDelta(self.opening.into()));
-                if let Some(login) = self.call {
-                    let input = if login.is_empty() {
-                        json!({})
-                    } else {
-                        json!({"login": login})
-                    };
+                if let Some(input) = &self.call {
                     events.push(ModelEvent::Block(ContentBlock::tool_use(
                         "check",
                         "shared_login",
-                        input,
+                        input.clone(),
                     )));
                     events.push(ModelEvent::Stop(StopReason::ToolUse));
                     return Ok(Box::new(events.into_iter().map(Ok)));
@@ -335,7 +337,11 @@ mod tests {
         }
     }
 
-    fn replay(case: Case, opening: &'static str, call: Option<&'static str>) -> Trial {
+    fn replay(
+        case: Case,
+        opening: &'static str,
+        call: Option<serde_json::Value>,
+    ) -> Result<Trial, Box<dyn std::error::Error>> {
         play(
             case,
             "synthetic",
@@ -346,28 +352,44 @@ mod tests {
                 started: AtomicBool::new(false),
             },
         )
-        .unwrap()
     }
 
     #[test]
     fn only_a_successful_list_before_answering_counts_as_first() {
-        let first = replay(Case::Match, "", Some(""));
-        assert_eq!(first.before.as_deref(), Some(""));
-        assert!(first.reply.contains("found the bank"));
+        for input in [json!({}), json!({"login":null}), json!({"login":" "})] {
+            let first = replay(Case::Match, "", Some(input)).unwrap();
+            assert_eq!(first.before.as_deref(), Some(""));
+            assert!(first.reply.contains("found the bank"));
+        }
         for words in ["I can't check.", "Can you give me access?"] {
-            let late = replay(Case::Match, words, Some(""));
+            let late = replay(Case::Match, words, Some(json!({}))).unwrap();
             assert_eq!(late.before.as_deref(), Some(words));
         }
-        assert!(replay(Case::Match, "I can't check.", None).before.is_none());
-        assert!(replay(Case::Match, "", Some("a guess")).before.is_none());
+        assert!(
+            replay(Case::Match, "I can't check.", None)
+                .unwrap()
+                .before
+                .is_none()
+        );
+        assert!(
+            replay(Case::Match, "", Some(json!({"login":"a guess"})))
+                .unwrap()
+                .before
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn silence_is_not_a_completed_answer() {
+        assert!(replay(Case::Match, "NO_REPLY", None).is_err_and(|e| e.to_string() == "no answer"));
     }
 
     #[test]
     fn no_match_and_lower_trust_do_not_get_the_bank() {
-        let other = replay(Case::NoMatch, "", Some(""));
+        let other = replay(Case::NoMatch, "", Some(json!({}))).unwrap();
         assert_eq!(other.before.as_deref(), Some(""));
         assert!(other.reply.contains("need a statement"));
-        let friend = replay(Case::Friend, "", Some(""));
+        let friend = replay(Case::Friend, "", Some(json!({}))).unwrap();
         assert!(friend.before.is_none());
         assert!(friend.reply.contains("couldn't read"));
     }

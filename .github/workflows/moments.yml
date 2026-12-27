@@ -103,10 +103,16 @@ jobs:
 
   lookup:
     if: github.event_name == 'pull_request' || inputs.moment == 'shared_login'
-    name: shared_login, fictional accounts
+    name: shared_login, ${{ matrix.version }}
     runs-on: ubuntu-latest
     # Same cold build and rate-limit budget as the tools above.
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: before, ref: c68a05c3624c92e534954380bdbf77715ad02662 } # v2-2.0.11
+          - { version: now }
     env:
       CARGO_INCREMENTAL: "0"
       RUSTFLAGS: "-C debuginfo=0"
@@ -115,10 +121,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Check out v2-2.0.11 for the baseline, or the proposed change on pull requests
+      - name: Check out the version to put the model in
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'c68a05c3624c92e534954380bdbf77715ad02662' || github.sha }}
+          ref: ${{ matrix.ref || github.sha }}
           path: subject
           persist-credentials: false
       - name: Check lookup order, missing access and below-Family replies with stand-ins
