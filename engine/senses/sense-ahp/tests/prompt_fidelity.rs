@@ -769,14 +769,21 @@ fn repeated_voice_note_waiting_twice_follows_each_message_once_even_on_redeliver
 #[test]
 fn repeated_voice_note_replay_keeps_one_follow_up_per_turn_and_pending_message() {
     for legacy in [false, true] {
-        for pending_first in [false, true] {
-            restart_with_follow_up(legacy, pending_first);
+        for origin in [Origin::Turn, Origin::Queued, Origin::Steering] {
+            restart_with_follow_up(legacy, origin);
         }
     }
 }
 
-fn restart_with_follow_up(legacy: bool, pending_first: bool) {
-    // Both messages arrived before the first follow-up was journaled. All three are unfinished.
+#[derive(Debug, Clone, Copy)]
+enum Origin {
+    Turn,
+    Queued,
+    Steering,
+}
+
+fn restart_with_follow_up(legacy: bool, origin: Origin) {
+    // Both messages arrived before the first follow-up was journaled.
     let bundle = tempfile::tempdir().unwrap();
     let stager = sense_ahp::Stager::new(Some(bundle.path().join("state/media")));
     let msg = serde_json::from_value(message("", &[voice_note()])).unwrap();
@@ -785,8 +792,8 @@ fn restart_with_follow_up(legacy: bool, pending_first: bool) {
         client_id: CLIENT,
         client_seq: Some(1),
         item_id: "t1",
-        pending: pending_first,
-        steer: false,
+        pending: !matches!(origin, Origin::Turn),
+        steer: matches!(origin, Origin::Steering),
         sent_at: 1,
     };
     let staged = stager.stage(&msg);
@@ -794,7 +801,8 @@ fn restart_with_follow_up(legacy: bool, pending_first: bool) {
     // Delivery metadata can change; the turn and pending message have different journal keys.
     source.client_seq = None;
     let mut late = sense_ahp::inbound_for(&source, &msg, &staged);
-    source.pending = !pending_first;
+    source.pending = !source.pending;
+    source.steer = false;
     let other = sense_ahp::inbound_for(&source, &msg, &staged);
     let handle = &original.attachments[0].handle;
     late.idempotency_key = if legacy {
@@ -802,19 +810,26 @@ fn restart_with_follow_up(legacy: bool, pending_first: bool) {
     } else {
         format!("heard:{}:{handle}", original.idempotency_key)
     };
-    let expected = [
-        format!("{SENSE_ID}:{TRANSPORT}:{}", late.idempotency_key),
-        format!(
+    let steering = matches!(origin, Origin::Steering);
+    let mut expected = vec![format!("{SENSE_ID}:{TRANSPORT}:{}", late.idempotency_key)];
+    if !steering {
+        expected.push(format!(
             "{SENSE_ID}:{TRANSPORT}:heard:{}:{handle}",
             other.idempotency_key
-        ),
-    ];
+        ));
+    }
     late.transport_meta["late_transcript"] = json!(true);
     late.content_blocks = vec![ouro_sense_sdk::ContentBlock::Text {
         text: "[what is in the voice note they sent earlier]".into(),
     }];
     let store = ArcStore::open_bundle(bundle.path()).unwrap();
-    for p in [original, other, late] {
+    // Steering can read its file ahead of the earlier turn. That turn finished before
+    // the crash, leaving just the steering message and its transcript to replay.
+    let mut messages = [original, other, late];
+    if steering {
+        messages.swap(0, 1);
+    }
+    for p in messages {
         let key = format!("{SENSE_ID}:{TRANSPORT}:{}", p.idempotency_key);
         let event = ouro_arc::InboundEvent {
             transport: TRANSPORT,
@@ -823,11 +838,14 @@ fn restart_with_follow_up(legacy: bool, pending_first: bool) {
         };
         store.record_inbound(&event, 1).unwrap();
     }
+    if steering {
+        store.complete_turn(&Rig::key("t1")).unwrap();
+    }
     drop(store);
 
     let ear = Arc::new(Ear::default());
     let rig = voice_rig(bundle, &ear);
-    rig.wait_for("both original turns to replay", || {
+    rig.wait_for("the original messages to finish", || {
         rig.status("t1") == Some(TurnStatus::Completed)
             && rig.status("pending:t1") == Some(TurnStatus::Completed)
     });
@@ -840,8 +858,8 @@ fn restart_with_follow_up(legacy: bool, pending_first: bool) {
     assert!(rig.host.wait_idle(T));
     assert_eq!(
         pending.len(),
-        2,
-        "legacy={legacy}, pending_first={pending_first}"
+        expected.len(),
+        "legacy={legacy}, origin={origin:?}"
     );
     for key in expected {
         let turn = rig.store.turn_attempt(&key).unwrap().unwrap();
@@ -849,8 +867,8 @@ fn restart_with_follow_up(legacy: bool, pending_first: bool) {
         assert_eq!(turn.attempts, 1, "{key}");
     }
     let turns = app.turns();
-    assert_eq!(turns.len(), 4, "{turns:?}");
-    for turn in &turns[2..] {
+    assert_eq!(turns.len(), 2 * pending.len(), "{turns:?}");
+    for turn in &turns[pending.len()..] {
         let reply = turn["responseParts"][0]["content"].as_str().unwrap();
         assert!(reply.contains("call me back"), "{reply}");
     }
