@@ -31,16 +31,16 @@ fn pattern(text: &str) -> Regex {
 /// Match what the note waits for, not a detail further on like the build a report comes from.
 static ON_REFS: LazyLock<Regex> = LazyLock::new(|| {
     pattern(&format!(
-        "(?i)\\b(?:until|once|when|not before|this line after)\\s+\
-        (?:(?:the )?(?:revert|merge) of )?(?:(?:the )?(?:PR|pull request|issue) )?[\\[*`]*\
+        "(?i)\\b(?:until|once|when|not before|this line after)\\s+(?:both )?\
+        (?:(?:the )?(?:revert|merge) of )?(?:(?:the |my |your )?(?:PR|pull request|issue)s? )?[\\[*`]*\
         (?P<refs>{REF}(?:(?:, and |, | and ){REF})*)"
     ))
 });
-/// What follows a reference when the wait is for something later than its merge, which GitHub's
-/// answer about it can't settle: `#12's tests finish`, `#12 is released`.
+/// What follows a reference when the wait is for something its merge doesn't settle: `#12's review`,
+/// `#12 tests finish`, `#12 merges and is released`. Only as far as the wait's own clause goes.
 static LATER: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r"(?i)^(?:['’]s\b|[^.;:\w]*(?:is|are|has been|have been) (?:released|published|installed|deployed|live)\b)",
+        r"(?i)^(?:\]\([^)\s]*\))?(?:['’]s (?P<own>\w+)|[^.;:,(]{0,40}?\b(?:released|published|installed|deploys|deployed|live|tests|checks)\b)",
     )
 });
 static ON_DAY: LazyLock<Regex> = LazyLock::new(|| {
@@ -168,9 +168,14 @@ fn notes(arc: &ArcStore, root: &Path) -> Vec<Note> {
 
 /// The waits in `text` that end when their references do.
 fn on_refs(text: &str) -> impl Iterator<Item = regex::Captures<'_>> {
-    ON_REFS
-        .captures_iter(text)
-        .filter(|c| c.get(0).is_some_and(|m| !LATER.is_match(&text[m.end()..])))
+    let settled_by_it = |c: &regex::Captures<'_>| {
+        let after = c.get(0).map_or("", |m| &text[m.end()..]);
+        LATER.captures(after).is_none_or(|later| {
+            let own = later.name("own").map(|w| w.as_str().to_lowercase());
+            own.is_some_and(|w| ["merged", "merge", "landed", "closed"].contains(&w.as_str()))
+        })
+    };
+    ON_REFS.captures_iter(text).filter(settled_by_it)
 }
 
 /// Only a bare number can be tried in several repositories, and only on its own card.
@@ -501,8 +506,6 @@ mod tests {
                     "once a report from a build with #3 arrives",
                 ),
                 ("test", "processing", "when tests on a/tool#5 finish"),
-                ("app", "processing", "When #3's app tests finish"),
-                ("ship", "processing", "When a/tool#5 is released, point"),
                 (
                     "link",
                     "processing",
@@ -526,6 +529,31 @@ mod tests {
                 "card work/until: \"until #1\", but a/tool#1 merged 3h ago",
             ]
         );
+    }
+
+    #[test]
+    fn a_merge_settles_only_a_wait_for_the_merge() {
+        for over in [
+            "When PRs #1 and a/tool#1 merge",
+            "once both #1 and a/tool#1 merge",
+            "once #1's merged",
+            "until #1’s merge",
+            "once **#1** merges, check the build is live",
+            "when my PR #1 lands",
+        ] {
+            assert_eq!(on_refs(over).count(), 1, "{over}");
+        }
+        for more in [
+            "When #1's app tests finish",
+            "when #1 tests finish",
+            "When a/tool#1 is released, point",
+            "once #1 is merged and released",
+            "once #1 merges and is live",
+            "When [a/tool#1](https://github.com/a/tool/pull/1) is released",
+            "once a release with #1 is out",
+        ] {
+            assert_eq!(on_refs(more).count(), 0, "{more}");
+        }
     }
 
     #[test]
