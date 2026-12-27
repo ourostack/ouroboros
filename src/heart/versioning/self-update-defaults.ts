@@ -7,7 +7,7 @@ import { Readable } from "stream"
 import { pipeline } from "stream/promises"
 import type { ReadableStream } from "stream/web"
 import { emitNervesEvent } from "../../nerves/runtime"
-import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
+import { getPrivateRuntimePendingDir, pendingMessageOncePath, PRIVATE_RUNTIME_PENDING, queuePendingMessageOnce } from "../../mind/pending"
 import { listHomeBundleAgents } from "../daemon/agent-discovery"
 import { schedulerAgentAmong } from "../product/active"
 import { privateTurnExecutionPath, privateTurnLedgerPath, readPrivateTurnLedger } from "../private-runtime/ledger"
@@ -18,7 +18,7 @@ import { DEFAULT_DAEMON_SOCKET_PATH, checkDaemonSocketAlive, sendDaemonCommand }
 import { DAEMON_PLIST_LABEL } from "../daemon/launchd"
 import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpFailure, unsettledReason, type HandoffSnapshot } from "../daemon/handoff-blockers"
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
-import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
+import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
 import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { agentsOnV2OnlyMachine, runsOnOuroV2 } from "../daemon/v2-daemon"
@@ -141,6 +141,9 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
     ? path.join(cliHome, "e2e-no-daemon.sock")
     : options.socketPath ?? DEFAULT_DAEMON_SOCKET_PATH
   const launcher = path.join(cliHome, "bin", "ouro-launcher.js")
+  const bundlesRoot = path.join(homeDir, "AgentBundles")
+  const pending = (agent: string) => getPrivateRuntimePendingDir(agent, path.join(bundlesRoot, `${agent}.ouro`))
+  const notice = (since: string) => ({ timestamp: Date.parse(since) + DEFERRED_NOTICE_MS, packetId: `self-update:${since}` })
   // #3856, 2026-12-27: a 1 MiB V8 semi-space cut the measured Linux overlap by ~10 MiB.
   // Child arguments only: the daemon and its workers keep their own heap settings.
   const directRestart = process.platform === "linux"
@@ -153,24 +156,21 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
     readState: () => readUpdateState({ homeDir }),
     writeState: (state) => writeUpdateState(state, { homeDir }),
     notifyDeferred: (content, since) => {
-      const bundlesRoot = path.join(homeDir, "AgentBundles")
       const managed = listHomeBundleAgents({
         bundlesRoot, machineId: readMachineIdentity(homeDir)?.machineId ?? null, presenceEnabled: readLocalPresenceSettings(homeDir).enabled,
       }).filter((name) => !runsOnOuroV2(path.join(bundlesRoot, `${name}.ouro`)))
       const agent = schedulerAgentAmong(managed)
       if (!agent) throw new Error("no local agent manages this machine; check `ouro status`")
-      queuePendingMessageOnce(getPrivateRuntimePendingDir(agent, path.join(bundlesRoot, `${agent}.ouro`)), {
-        ...PRIVATE_RUNTIME_PENDING, from: "ouro-self-update", content,
-        timestamp: Date.parse(since) + DEFERRED_NOTICE_MS, packetId: `self-update:${since}`,
-      })
+      queuePendingMessageOnce(pending(agent), { ...PRIVATE_RUNTIME_PENDING, ...notice(since), from: "ouro-self-update", content })
       return agent
     },
     wakeDeferred: async (agent, since, attempt) => {
       const key = `self-update:${agent}:${since}:attempt:`
-      const ledger = privateTurnLedgerPath(agent, { bundlesRoot: path.join(homeDir, "AgentBundles") })
-      // A dispatch can time out after the worker has claimed its turn. An allow alone doesn't prove it started.
-      const started = () => readPrivateTurnLedger(ledger).some(row =>
-        row.executable && row.triggerSource === "self-update" && row.idempotencyKey.startsWith(key)
+      const ledger = privateTurnLedgerPath(agent, { bundlesRoot })
+      const queued = pendingMessageOncePath(pending(agent), notice(since))
+      // Execution is claimed before the session lease. A timed-out turn must also have taken the note.
+      const started = () => !fs.existsSync(queued) && readPrivateTurnLedger(ledger).some(row =>
+        row.executable && row.triggerSource === "self-update" && row.idempotencyKey === `${key}${attempt}`
         && fs.existsSync(privateTurnExecutionPath(ledger, row.receiptId)))
       if (started()) return
       try {
@@ -199,7 +199,8 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
       }
     },
     activate: (version) => activateVersion(version, { homeDir }),
-    pruneAfterUpdate: () => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir }) },
+    uncertainDaemonFallback: version => version === "unknown" || (!version && fs.existsSync(socketPath)) ? getPreviousVersion({ homeDir }) : null,
+    pruneAfterUpdate: (preserve) => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir, preserve }) },
     pruneWaiting: (waiting, preserve) => { pruneOldVersions(readHostSelfUpdateConfig(cliHome)?.keepVersions, { homeDir, waiting, preserve }) },
     isDaemonRunning: () => checkDaemonSocketAlive(socketPath),
     runningDaemonVersion: async () => (await checkDaemonSocketAlive(socketPath)) ? runningDaemonVersion(socketPath) : null,
@@ -287,9 +288,7 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         return null
       }
     },
-    reclaimDisk: (preserve, releasePrevious, daemonVersion) => {
-      // A silent socket can belong to a busy daemon still running the previous release.
-      if (releasePrevious && (daemonVersion === "unknown" || (!daemonVersion && fs.existsSync(socketPath)))) return
+    reclaimDisk: (preserve, releasePrevious) => {
       const pruned = pruneOldVersions(0, { homeDir, preserve, releasePrevious })
       emitNervesEvent({ component: "daemon", event: "daemon.self_update_reclaimed_disk", message: "pruned unused versions to make room for an update", meta: { releasePrevious, deleted: pruned.deleted } })
     },

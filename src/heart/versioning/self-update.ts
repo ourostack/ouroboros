@@ -57,7 +57,9 @@ export interface SelfUpdateDeps {
   validate: (version: string) => { ok: boolean; message?: string }
   smokeTest: (version: string) => Promise<{ ok: boolean; detail?: string }>
   activate: (version: string) => void
-  pruneAfterUpdate?: () => void
+  pruneAfterUpdate?: (preserve: string[]) => void
+  /** A busy daemon may still be using the previous release when it can't report its version. */
+  uncertainDaemonFallback?: (daemonVersion: string | null) => string | null
   /** Removes versions beyond the ones to keep while `version` is installed and waits for its switch. */
   pruneWaiting?: (version: string, preserve: string[]) => void
   isDaemonRunning: () => Promise<boolean>
@@ -84,7 +86,7 @@ export interface SelfUpdateDeps {
    */
   diskSpace?: (withNpm: boolean) => { freeBytes: number; neededBytes: number } | null
   /** Keep the current release for rollback. Give up the previous one only if removing spares didn't suffice. */
-  reclaimDisk?: (preserve: string[], releasePrevious: boolean, daemonVersion: string | null) => void
+  reclaimDisk?: (preserve: string[], releasePrevious: boolean) => void
   /**
    * Memory this machine has available and the floor below which an install
    * must not start, or null when unknown or not limited. An install peaks at
@@ -234,7 +236,7 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
     }
     await trackWait(deps, previous, state, summary, now)
     deps.writeState(state)
-    if (outcome === "updated") deps.pruneAfterUpdate?.()
+    if (outcome === "updated") deps.pruneAfterUpdate?.(preserve)
     emitNervesEvent({
       level: FAILURE_OUTCOMES.includes(outcome) || state.noticeError ? "warn" : "info",
       component: "daemon",
@@ -368,7 +370,8 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   }
   const lookupSource = lookup.answers.find((answer) => answer.version === latest)?.source
   const daemonVersion = deps.isDevMode() ? null : await deps.runningDaemonVersion()
-  const preserve = [daemonVersion, intent?.targetVersion].filter((version): version is string => Boolean(version))
+  const preserve = [daemonVersion, intent?.targetVersion, deps.uncertainDaemonFallback?.(daemonVersion)]
+    .filter((version): version is string => Boolean(version))
   let fallback = currentVersion
   if (installedVersion) {
     if (!deps.isInstalled?.(installedVersion)) {
@@ -441,11 +444,11 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const shortage = (withNpm: boolean): string | null => {
     let space = deps.diskSpace?.(withNpm) ?? null
     if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
-      deps.reclaimDisk(preserve, false, daemonVersion)
+      deps.reclaimDisk(preserve, false)
       space = deps.diskSpace!(withNpm)
       // Shared files don't free their blocks until the last link goes. Measure before giving up the older copy.
       if (space && space.freeBytes < space.neededBytes && currentVersion) {
-        deps.reclaimDisk(preserve, true, daemonVersion)
+        deps.reclaimDisk(preserve, true)
         space = deps.diskSpace!(withNpm)
       }
     }

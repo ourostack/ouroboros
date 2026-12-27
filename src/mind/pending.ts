@@ -165,10 +165,14 @@ export function queuePendingMessage(pendingDir: string, message: PendingMessage)
   writeQueueFile(pendingDir, message)
 }
 
+export function pendingMessageOncePath(pendingDir: string, message: { packetId: string; timestamp: number }): string {
+  const identity = createHash("sha256").update(message.packetId).digest("hex")
+  return path.join(pendingDir, `${message.timestamp}-${identity}.json`)
+}
+
 export function queuePendingMessageOnce(pendingDir: string, message: PendingMessage & { packetId: string }): string {
   fs.mkdirSync(pendingDir, { recursive: true })
-  const identity = createHash("sha256").update(message.packetId).digest("hex")
-  const filePath = path.join(pendingDir, `${message.timestamp}-${identity}.json`)
+  const filePath = pendingMessageOncePath(pendingDir, message)
   const temporary = `${filePath}.tmp-${process.pid}`
   const content = JSON.stringify({ ...message, content: capStructuredRecordString(message.content) }, null, 2)
   try {
