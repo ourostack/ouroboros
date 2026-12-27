@@ -21,6 +21,32 @@
       return { matches: false, media: String(media), onchange: null, addEventListener: noop, removeEventListener: noop, addListener: noop, removeListener: noop, dispatchEvent: function () { return false } }
     }
   }
+  // Kits open one as they load (Ouro UI from v1.3.1408 at the latest). Each message arrives in a later task, on the
+  // timer React's scheduler uses where there is no channel, so having one changes no kit's timing.
+  if (typeof window.MessageChannel === "undefined") {
+    var later = window.setTimeout
+    window.MessageChannel = function MessageChannel() {
+      var closed = false
+      var port = function () {
+        var made = new window.EventTarget()
+        made.onmessage = null
+        made.start = noop
+        made.close = function () { made.shut = closed = true }
+        made.addEventListener("message", function (event) { if (typeof made.onmessage === "function") made.onmessage(event) })
+        return made
+      }
+      var join = function (from, to) {
+        from.postMessage = function (data) {
+          // Closing either port ends both, but a message already sent still reaches a port that is open.
+          if (!closed) later.call(window, function () { if (!to.shut) to.dispatchEvent(new window.MessageEvent("message", { data: data })) }, 0)
+        }
+      }
+      this.port1 = port()
+      this.port2 = port()
+      join(this.port1, this.port2)
+      join(this.port2, this.port1)
+    }
+  }
   var element = window.Element.prototype
   if (typeof element.scrollIntoView !== "function") element.scrollIntoView = noop
   if (typeof element.scrollTo !== "function") element.scrollTo = noop
