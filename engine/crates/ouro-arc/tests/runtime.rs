@@ -403,6 +403,63 @@ fn copies_see_when_the_answer_to_a_whole_burst_never_left() {
     assert!(turns.iter().all(|t| t.went_out == Some(false)), "{turns:?}");
 }
 
+/// Another copy leaves a repeat of `lost` or `unheard` to nobody: it answers them.
+#[test]
+fn copies_are_told_which_answers_arrived_and_which_were_another_copys() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let keys = [
+        "landed", "partly", "lost", "sending", "unheard", "stranger", "silent", "theirs",
+    ];
+    for key in keys {
+        s.record_inbound(&inbound(key, &json!({})), 98).unwrap();
+        s.begin_turn(key, 1, 99).unwrap();
+        s.complete_turn(key).unwrap();
+    }
+    for part in [
+        "landed:1",
+        "partly:1",
+        "partly:2",
+        "lost:1",
+        "sending:1",
+        "unheard:1",
+    ] {
+        let part = format!("out:{part}");
+        s.begin_side_effect(&attempt(&part, false, false), 100)
+            .unwrap();
+    }
+    for part in ["out:landed:1", "out:partly:1"] {
+        let receipt = json!({"external_message_id": "m1"});
+        s.record_receipt(part, &receipt, 101).unwrap();
+    }
+    let nowhere = json!({"external_message_id": "a2a-no-reply:out:unheard:1"});
+    s.record_receipt("out:unheard:1", &nowhere, 101).unwrap();
+    for part in ["out:partly:2", "out:lost:1"] {
+        s.quarantine_side_effect(part, 102).unwrap();
+    }
+    s.hold_stranger("stranger", &json!({}), 103).unwrap();
+    s.mark_answered_elsewhere("theirs", 104).unwrap();
+
+    let turns = s.recent_turns(0, 20).unwrap();
+    let told = keys.map(|key| {
+        let turn = turns.iter().find(|t| t.key == key).unwrap();
+        (key, turn.state.as_str(), turn.arrived)
+    });
+    assert_eq!(
+        told,
+        [
+            ("landed", "done", Some(true)),
+            ("partly", "done", Some(false)),
+            ("lost", "done", Some(false)),
+            ("sending", "done", Some(false)),
+            ("unheard", "done", Some(false)),
+            ("stranger", "done", Some(false)),
+            ("silent", "done", None),
+            ("theirs", "elsewhere", None),
+        ]
+    );
+}
+
 /// One part of an answer landed and a later one may not have: the message is still owed, and so
 /// is one that joined its turn, until the lost part turns out to have arrived.
 #[test]

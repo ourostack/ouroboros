@@ -2012,11 +2012,13 @@ fn exchange(stream: TcpStream, answer: &(dyn Fn(&str, &str, Value) -> Value + Se
         return;
     }
     let asked = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let said = answer(method, path, asked).to_string();
+    let said = answer(method, path, asked);
+    let status = said["refused"].as_str().unwrap_or("200 OK").to_string();
+    let said = said.to_string();
     let mut stream = reader.into_inner();
     let _ = write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}",
         said.len()
     );
 }
@@ -2057,6 +2059,8 @@ struct BotService {
     chat: Arc<Mutex<Vec<(String, Reply)>>>,
     /// Text can already be visible before the final message activity.
     previews: Arc<AtomicUsize>,
+    /// Teams turns down everything posted while this is set.
+    refuses: Arc<AtomicBool>,
 }
 
 impl BotService {
@@ -2065,6 +2069,8 @@ impl BotService {
         let kept = Arc::clone(&chat);
         let previews = Arc::new(AtomicUsize::new(0));
         let shown = Arc::clone(&previews);
+        let refuses = Arc::new(AtomicBool::new(false));
+        let refusing = Arc::clone(&refuses);
         let server = serve(Arc::new(
             move |method: &str, path: &str, activity: Value| {
                 let conversation = path.strip_prefix("/v3/conversations/");
@@ -2073,6 +2079,9 @@ impl BotService {
                 else {
                     return json!({});
                 };
+                if refusing.load(SeqCst) {
+                    return json!({"refused": "403 Forbidden"});
+                }
                 let text = activity["text"].as_str().unwrap_or_default();
                 if method == "PUT" {
                     let edited = unescape(tail.trim_start_matches('/'));
@@ -2106,6 +2115,7 @@ impl BotService {
             server,
             chat,
             previews,
+            refuses,
         }
     }
 }
@@ -2676,6 +2686,12 @@ fn a_teams_or_a2a_retry_gets_a_second_answer_only_without_a_readable_answer_note
         assert!(refused.is_empty(), "{notes:?}: {refused:?}");
         if notes == Notes::SayAnswered {
             assert_eq!((b.asked("question one"), b.asked("question two")), (0, 0));
+            // Its silence isn't an answer, or a third copy could take it for one.
+            let told = b.store.recent_turns(T0, 50).unwrap();
+            for turn in &turns {
+                let told = told.iter().find(|t| t.key == *turn).unwrap();
+                assert_eq!(told.state, "elsewhere", "{told:?}");
+            }
             // The same words with a new activity id, and the same peer's next message.
             let mut next = message;
             next.id = Some("next".into());
@@ -2686,6 +2702,27 @@ fn a_teams_or_a2a_retry_gets_a_second_answer_only_without_a_readable_answer_note
             assert_eq!(by(&reach.peer().0), ["mini", "studio"]);
         }
     }
+}
+
+/// Teams turned the first copy's answer down for good, so its note says no answer arrived.
+#[test]
+fn a_teams_answer_that_never_arrived_does_not_silence_the_copy_a_retry_reaches() {
+    let w = World::new();
+    let (a, b) = (w.start("mini"), w.start("studio"));
+    let reach = w.reach(&[&a, &b]);
+    w.pass(3 * MINUTE, &[&a, &b]);
+    let message = reach.teams_message("one");
+    reach.bots.refuses.store(true, SeqCst);
+    let id = reach.teams_to(&a, &message, w.clock.now_ms());
+    assert!(a.host.wait_idle(Duration::from_secs(30)));
+    w.clock.advance(1);
+    a.copies.beat();
+    b.copies.beat();
+    assert!(b.copies.done(&turn_for(&a, &id).unwrap()));
+    reach.bots.refuses.store(false, SeqCst);
+    assert_eq!(reach.teams_to(&b, &message, w.clock.now_ms()), id);
+    assert!(b.host.wait_idle(Duration::from_secs(30)));
+    assert_eq!(by(&reach.teams()), ["studio"]);
 }
 
 #[test]
