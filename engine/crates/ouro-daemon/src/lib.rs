@@ -17,6 +17,7 @@ pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;
 pub mod nerves;
+mod paused_work;
 pub mod proprioception;
 pub mod providers;
 pub mod recent_exchange;
@@ -392,6 +393,10 @@ pub struct TurnRequest {
     /// read, and never one that needs an approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beside: Option<bool>,
+    /// For such a turn, when they told the busy one to wait: that one's session and its control
+    /// handle.
+    #[serde(skip)]
+    pub paused: Option<(String, CancelToken)>,
 }
 
 impl TurnRequest {
@@ -418,6 +423,7 @@ impl TurnRequest {
             reply_to: None,
             clean_context: false,
             beside: None,
+            paused: None,
         }
     }
 }
@@ -6588,6 +6594,7 @@ impl Daemon {
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
+                    Arc::new(paused_work::PausedWork::new(req, &shared.arc)),
                 ])),
             )
         };

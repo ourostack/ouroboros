@@ -1173,6 +1173,7 @@ fn a_side_turn_sees_what_the_busy_one_is_at_and_starts_nothing_that_is_not_its_o
             let beside = Beside {
                 chat: SAM_SESSION.into(),
                 takes,
+                paused: None,
             };
             let reply = runner.run_beside(&ask, &beside);
             assert!(matches!(reply, TurnReply::Text(text) if text == "At 15:40."));
@@ -1232,6 +1233,7 @@ fn a_side_turn_is_briefed_at_its_own_trust() {
             let beside = Beside {
                 chat: SAM_SESSION.into(),
                 takes: false,
+                paused: None,
             };
             runner.run_beside(&ask, &beside);
             let asked = model.requests().pop().unwrap();
@@ -1592,4 +1594,69 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         let in_doubt = woken.filter(|task| task.id.starts_with(IN_DOUBT));
         assert_eq!(in_doubt.count(), 3);
     }
+}
+
+/// Sam's turn looks something up and has decided to book it. He says to hang on, then `then`, and
+/// his side turn does `what` with the held turn. Answers what ran, once all is quiet.
+fn after_sam_says_hang_on(then: &'static str, what: &'static str) -> Vec<String> {
+    let call = |name: &str, input: Value| {
+        ModelEvent::Block(ouro_core::ContentBlock::tool_use(name, name, input))
+    };
+    let model = ScriptedModel::new(Box::new(move |req, nth| {
+        let beside = |m: &Message| own_words(m).contains("answering beside yourself");
+        let read: Vec<String> = req.messages.iter().map(own_words).collect();
+        let read = read.join("\n");
+        let booked = format!("{:?}", req.messages).contains("book done");
+        let holds = req.tools.iter().any(|tool| tool.name == "paused_work");
+        Ok(match req.messages.last().is_some_and(beside) {
+            true if !holds => says("Nothing is on hold."),
+            true if read.contains(then) => vec![
+                call("paused_work", json!({"do": what})),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            true => says("On hold."),
+            false if req.messages.iter().any(beside) => says("Done."),
+            false if nth == 0 => vec![
+                call("lookup", json!({})),
+                call("book", json!({"table": "for two"})),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            // What he wrote meanwhile puts a decided booking back to the turn, which reads it all.
+            false if what == "carry_on" && !booked => vec![
+                call("book", json!({"table": "for two"})),
+                ModelEvent::Stop(StopReason::ToolUse),
+            ],
+            false => says("NO_REPLY"),
+        })
+    }));
+    let w = SenseWorld::with(Arc::new(model), Arc::new(ManualClock::new(NOW)));
+    w.sam_writes("k1", "find a table for tonight and book it");
+    w.gate.wait_reached(1);
+    w.sam_writes("k2", "Hang on");
+    let said = |text: &str| {
+        let sent = w.outbox.sent.lock().unwrap();
+        sent.iter().any(|(_, said)| said == text)
+    };
+    wait_for("word that it is on hold", || said("On hold."));
+    // The lookup ends by itself, and nothing starts after it.
+    w.gate.release();
+    wait_for("the lookup's end", || w.tools.ran() == ["lookup"]);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(w.tools.ran(), ["lookup"]);
+    w.sam_writes("k3", then);
+    wait_for("word that it is done", || said("Done."));
+    assert!(w.host.wait_idle(WAIT));
+    w.tools.ran()
+}
+
+#[test]
+fn what_was_paused_can_carry_on() {
+    let ran = after_sam_says_hang_on("never mind, finish it", "carry_on");
+    assert_eq!(ran, ["lookup", "book"]);
+}
+
+#[test]
+fn what_was_paused_can_be_stopped() {
+    let ran = after_sam_says_hang_on("cancel it, we're eating in", "stop");
+    assert_eq!(ran, ["lookup"]);
 }

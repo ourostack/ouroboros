@@ -253,7 +253,8 @@ pub(crate) fn exited(child: &mut std::process::Child) -> std::io::Result<bool> {
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         if libc::waitid(libc::P_PID, child.id(), &mut info, flags) == 0 {
-            return Ok(info.si_pid() != 0);
+            // macOS also answers for a child that is only stopped, though it isn't asked to.
+            return Ok(info.si_pid() != 0 && info.si_code != libc::CLD_STOPPED);
         }
     }
     Err(std::io::Error::last_os_error())
@@ -326,6 +327,90 @@ pub fn kill_group(pid: u32) {
     let _ = signal_group(pid, libc::SIGKILL);
 }
 
+/// Freezes the group `pid` leads and every group its descendants run in, as `timeout` gives its
+/// command one. Returns the groups, for [`thaw`].
+#[cfg(unix)]
+pub(crate) fn freeze(pid: u32) -> Vec<u32> {
+    let mut frozen = vec![pid];
+    let _ = signal_group(pid, libc::SIGSTOP);
+    // One that hadn't stopped yet may have started another since it was listed.
+    loop {
+        let mut more = groups_under(&processes(), &frozen, std::process::id());
+        more.retain(|group| !frozen.contains(group));
+        if more.is_empty() {
+            return frozen;
+        }
+        for group in &more {
+            let _ = signal_group(*group, libc::SIGSTOP);
+        }
+        frozen.append(&mut more);
+    }
+}
+
+/// Lets the groups [`freeze`] returned go on.
+#[cfg(unix)]
+pub(crate) fn thaw(frozen: &[u32]) {
+    for group in frozen.iter().rev() {
+        let _ = signal_group(*group, libc::SIGCONT);
+    }
+}
+
+/// Every process here as its pid, its parent's and its group.
+#[cfg(target_os = "linux")]
+fn processes() -> Vec<[u32; 3]> {
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    all.filter_map(|entry| {
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        // The name before them is in brackets and may hold anything.
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
+        let mut next = || fields.next()?.parse().ok();
+        Some([pid, next()?, next()?])
+    })
+    .collect()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn processes() -> Vec<[u32; 3]> {
+    let out = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,pgid="])
+        .output();
+    let text = out.map_or_else(|_| Vec::new(), |out| out.stdout);
+    let text = String::from_utf8_lossy(&text);
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut next = || fields.next()?.parse().ok();
+            Some([next()?, next()?, next()?])
+        })
+        .collect()
+}
+
+/// The groups of `all` that hold a process of `groups` or a descendant of one, but never the
+/// group `me` is in.
+#[cfg(unix)]
+fn groups_under(all: &[[u32; 3]], groups: &[u32], me: u32) -> Vec<u32> {
+    let mine = all.iter().find(|p| p[0] == me).map(|p| p[2]);
+    let mut under: Vec<[u32; 3]> = Vec::new();
+    let mut found = groups.to_vec();
+    loop {
+        let more: Vec<_> = (all.iter())
+            .filter(|p| !under.contains(p) && Some(p[2]) != mine)
+            .filter(|p| found.contains(&p[2]) || under.iter().any(|up| up[0] == p[1]))
+            .copied()
+            .collect();
+        if more.is_empty() {
+            return found;
+        }
+        for process in more {
+            if !found.contains(&process[2]) {
+                found.push(process[2]);
+            }
+            under.push(process);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn kill_group(pid: u32) {
     let _ = std::process::Command::new("taskkill")
@@ -348,6 +433,24 @@ mod tests {
         assert_eq!(parse_boot(""), None);
         #[cfg(unix)]
         assert!(booted_at().unwrap() < std::time::SystemTime::now());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_held_with_the_groups_under_it_and_nothing_else() {
+        // The daemon (10) runs a shell (20) whose `timeout` (21) has a group of its own, with a
+        // command in it (22) and one whose parent is gone (23). 30 is another command.
+        let all = [
+            [10, 1, 10],
+            [20, 10, 20],
+            [21, 20, 21],
+            [22, 21, 21],
+            [23, 1, 21],
+            [24, 23, 24],
+            [25, 20, 10],
+            [30, 10, 30],
+        ];
+        assert_eq!(groups_under(&all, &[20], 10), [20, 21, 24]);
     }
 
     const SHM: &str = "08:01:131";

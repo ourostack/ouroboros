@@ -174,6 +174,12 @@ struct Child {
     saved: bool,
 }
 
+impl Child {
+    fn runs_for(&self, session: &str) -> bool {
+        self.result.is_none() && self.session == session
+    }
+}
+
 /// One bundle's sub-agents: the ones this process runs, and the records of all of them.
 pub(crate) struct ChildRegistry {
     store: ArcStore,
@@ -346,6 +352,48 @@ impl ChildRegistry {
             id
         });
         stopped.collect()
+    }
+
+    /// Holds every child of `session` that runs here. Whether any is held now.
+    pub(crate) fn pause(&self, session: &str) -> bool {
+        let children = self.lock();
+        let running = children.values().filter(|c| c.runs_for(session));
+        running.map(|child| child.cancel.pause()).count() > 0
+    }
+
+    /// Holds only child `id` of `session`, or lets it go on.
+    pub(crate) fn hold(&self, id: &str, session: &str, held: bool) {
+        let children = self.lock();
+        let Some(child) = children.get(id).filter(|c| c.runs_for(session)) else {
+            return;
+        };
+        match held {
+            true => child.cancel.pause(),
+            false => {
+                child.cancel.carry_on();
+            }
+        }
+    }
+
+    /// Lets the held children of `session` go on, or only child `id`. Returns their ids.
+    pub(crate) fn carry_on(&self, session: &str, id: Option<&str>) -> Vec<String> {
+        let mut held = self.paused(session);
+        held.retain(|(held, _)| id.is_none_or(|id| id == held));
+        let children = self.lock();
+        let ids = held.into_iter().map(|(id, _)| id);
+        ids.filter(|id| children.get(id).is_some_and(|c| c.cancel.carry_on()))
+            .collect()
+    }
+
+    /// The held children of `session`, oldest first, each with what it was asked.
+    pub(crate) fn paused(&self, session: &str) -> Vec<(String, String)> {
+        let children = self.lock();
+        let held = children.iter();
+        let held = held.filter(|(_, c)| c.runs_for(session) && c.cancel.is_paused());
+        let task = |c: &Child| c.record["task"].as_str().unwrap_or_default().to_string();
+        let mut held: Vec<_> = held.map(|(id, c)| (id.clone(), task(c))).collect();
+        held.sort();
+        held
     }
 
     /// Cancels child `id` of `session` if it is still running here. True when the id names a

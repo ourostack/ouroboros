@@ -3168,6 +3168,10 @@ impl SubagentSpawner for DaemonSubagentSpawner {
         self.children.cancel(&handle.id, self.conversation())
     }
 
+    fn hold(&self, handle: &SubagentHandle, held: bool) {
+        self.children.hold(&handle.id, self.conversation(), held);
+    }
+
     fn beats(&self, handle: &SubagentHandle) -> u64 {
         self.children.beats(&handle.id, self.conversation())
     }

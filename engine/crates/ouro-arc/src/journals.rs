@@ -534,6 +534,22 @@ impl ArcStore {
         })
     }
 
+    /// Whether anything this machine tried to send to `conversation_id` since `since_ms` arrived or
+    /// may have.
+    pub fn may_have_sent(&self, conversation_id: &str, since_ms: u64) -> Result<bool> {
+        let since = to_i64(since_ms, "since_ms")?;
+        self.read_transaction(|tx| {
+            Ok(tx.conn().query_row(
+                "SELECT EXISTS (SELECT 1 FROM side_effect_journal j
+                 JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                 WHERE j.attempted_at_ms >= ?1 AND j.status != 'cleared'
+                 AND json_extract(p.payload, '$.conversation_id') = ?2)",
+                params![since, conversation_id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// A snapshot may prolong a wait, never end it. A writer could be recording the turn,
     /// clearing an error on retry, or adding the reason it stopped.
     pub fn poll_turn_attempt(&self, inbound_key: &str) -> Result<Option<TurnAttempt>> {
