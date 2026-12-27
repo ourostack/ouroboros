@@ -2297,32 +2297,53 @@ describe("runAgent tool loop guard", () => {
       expect(callbacks.onClearText).toHaveBeenCalled()
     })
 
-    it("stops extending at the hard ceiling and requests the progress report", async () => {
-      const { MAX_PROVIDER_ITERATIONS_CEILING } = await import("../../heart/core")
-      for (let i = 1; i <= MAX_PROVIDER_ITERATIONS_CEILING; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, `v${i}`))
-      mockCreate.mockReturnValueOnce(settleCall("ceiling report"))
-      const execTool = vi.fn().mockResolvedValue("ok")
-      const result = await run(execTool)
-      expect(result.outcome).toBe("settled")
-      expect(execTool).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS_CEILING - 1)
-      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS_CEILING + 1)
+    it("lets a job that keeps getting somewhere run for 40 steps, or 40 calls three to a step, and finish", async () => {
+      const execTool = vi.fn(async (_name: string, args: any) => `found ${args.value}`)
+      for (let i = 1; i <= 40; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, `v${i}`))
+      mockCreate.mockReturnValueOnce(settleCall("all 40 done"))
+      const one = await run(execTool)
+      expect(one.completion?.answer).toBe("all 40 done")
+      expect(execTool).toHaveBeenCalledTimes(40)
+      expect(JSON.stringify(mockCreate.mock.calls)).not.toContain("[step budget]")
+      mockCreate.mockReset()
+      execTool.mockClear()
+      for (let i = 1; i <= 40; i += 3) mockCreate.mockReturnValueOnce(makeStream([makeChunk(undefined, [0, 1, 2].map((n) => ({ index: n, id: `b_${i + n}`, function: { name: "probe", arguments: JSON.stringify({ value: `v${i + n}` }) } })))]))
+      mockCreate.mockReturnValueOnce(settleCall("all done in batches"))
+      const batched = await run(execTool)
+      expect(batched.completion?.answer).toBe("all done in batches")
+      expect(execTool).toHaveBeenCalledTimes(42)
     })
 
-    it("lets agent.json raise the ceiling past the built-in one for long hands-on work", async () => {
-      const { MAX_PROVIDER_ITERATIONS_CEILING } = await import("../../heart/core")
-      const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
-      const raised = MAX_PROVIDER_ITERATIONS_CEILING + 4
-      patchRuntimeConfig({ context: { maxStepsPerTurn: raised } } as any)
-      try {
-        for (let i = 1; i <= raised; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, `v${i}`))
-        mockCreate.mockReturnValueOnce(settleCall("raised report"))
-        const result = await run(vi.fn().mockResolvedValue("ok"))
-        expect(result.error?.message).toBeUndefined()
-        expect(result.outcome).toBe("settled")
-        expect(mockCreate).toHaveBeenCalledTimes(raised + 1)
-      } finally {
-        resetConfigCache()
-      }
+    it("stops a turn that goes round a circle of the same calls, however wide the circle", async () => {
+      let step = 0
+      mockCreate.mockImplementation((request: any) => (request.tools ?? []).length === 1 ? settleCall("nothing new after a full round") : probeCall(`call_${++step}`, `v${step % 35}`))
+      const result = await run(vi.fn(async (_name: string, args: any) => `found ${args.value}`))
+      expect(result.outcome).toBe("settled")
+      expect(step).toBeGreaterThan(35)
+      expect(step).toBeLessThan(50)
+    })
+
+    it("lets one report or message through after the budget is used up, and not a second", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const reportTool = { type: "function", function: { name: "report_failure", description: "report", parameters: { type: "object", properties: { summary: { type: "string" } }, required: ["summary"], additionalProperties: false } } }
+      const reportCall = (id: string, summary: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "report_failure", arguments: JSON.stringify({ summary }) } }])])
+      const go = (execTool: any) => runWithReport(execTool)
+      const { runAgent } = await import("../../heart/core")
+      const runWithReport = (execTool: any) => runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "cli", undefined, { tools: [probeTool, reportTool] as any, execTool, toolContext: { signin: async () => undefined } })
+      for (let i = 1; i < MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
+      mockCreate.mockReturnValueOnce(reportCall("report_1", "the probe is stuck"))
+      mockCreate.mockReturnValueOnce(settleCall("reported it"))
+      const filed = vi.fn(async (_name: string) => "ok")
+      expect((await go(filed)).completion?.answer).toBe("reported it")
+      expect(filed.mock.calls.filter(([name]) => name === "report_failure")).toHaveLength(1)
+      mockCreate.mockReset()
+      for (let i = 1; i < MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
+      mockCreate.mockReturnValueOnce(reportCall("report_1", "first try"))
+      mockCreate.mockReturnValueOnce(reportCall("report_2", "second try"))
+      mockCreate.mockReturnValueOnce(settleCall("the report did not go"))
+      const failing = vi.fn(async (name: string) => { if (name === "report_failure") throw new Error("offline"); return "ok" })
+      expect((await go(failing)).completion?.answer).toBe("the report did not go")
+      expect(failing.mock.calls.filter(([name]) => name === "report_failure")).toHaveLength(1)
     })
 
     it("delivers a sole settle at the budget boundary instead of treating it as exhausted", async () => {
@@ -2361,7 +2382,7 @@ describe("runAgent tool loop guard", () => {
     it("gives a private turn one rest-only wrap-up call instead of erroring when the budget is used up", async () => {
       const { runAgent } = await import("../../heart/core")
       let response = 0
-      mockCreate.mockImplementation(() => probeCall(`call_${++response}`, `v${response}`))
+      mockCreate.mockImplementation(() => probeCall(`call_${++response}`, "same"))
       const callbacks = makeCallbacks()
       const result = await runAgent([{ role: "user", content: "keep probing" }], callbacks, "inner", undefined, {
         tools: [probeTool] as any, execTool: vi.fn().mockResolvedValue("ok"), toolContext: { signin: async () => undefined, delegatedOrigins: [{ id: "held" }] },
@@ -2373,7 +2394,7 @@ describe("runAgent tool loop guard", () => {
       expect(JSON.stringify(wrapUpRequest.messages)).toContain("call rest now with a short note")
       mockCreate.mockReset()
       response = 0
-      mockCreate.mockImplementation(() => response < 24 ? probeCall(`call_${++response}`, `v${response}`) : restCall("probed 23 values; pick up at v24"))
+      mockCreate.mockImplementation(() => response < 8 ? probeCall(`call_${++response}`, "same") : restCall("probed once; still waiting"))
       const rested = await runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "inner", undefined, {
         tools: [probeTool] as any, execTool: vi.fn().mockResolvedValue("ok"), toolContext: { signin: async () => undefined, delegatedOrigins: [{ id: "held" }] },
         pendingMessages: [{ from: "friend", content: "new" }],
@@ -2384,7 +2405,7 @@ describe("runAgent tool loop guard", () => {
     it("keeps the iteration-limit error when the turn's tools offer neither settle nor rest", async () => {
       const { runAgent } = await import("../../heart/core")
       let response = 0
-      mockCreate.mockImplementation(() => probeCall(`call_${++response}`, `v${response}`))
+      mockCreate.mockImplementation(() => probeCall(`call_${++response}`, "same"))
       const callbacks = makeCallbacks()
       const result = await runAgent([{ role: "user", content: "keep probing" }], callbacks, "inner", undefined, {
         tools: [probeTool] as any, execTool: vi.fn().mockResolvedValue("ok"), hardDisableTools: true,
@@ -2452,9 +2473,9 @@ describe("runAgent tool loop guard", () => {
     })
 
     it("words the note for rest on a private turn, and gives none when the turn has no wrap-up tool", async () => {
-      const { runAgent, MAX_PROVIDER_ITERATIONS_CEILING } = await import("../../heart/core")
+      const { runAgent, MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       let response = 0
-      mockCreate.mockImplementation(() => response < MAX_PROVIDER_ITERATIONS_CEILING ? probeCall(`call_${++response}`, `v${response}`) : restCall("probed them all"))
+      mockCreate.mockImplementation(() => response < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${++response}`, "same") : restCall("probed once"))
       const execTool = vi.fn().mockResolvedValue("ok")
       await runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "inner", undefined, {
         tools: [probeTool] as any, execTool, toolContext: { signin: async () => undefined, delegatedOrigins: [{ id: "held" }] },
@@ -2464,7 +2485,7 @@ describe("runAgent tool loop guard", () => {
       expect(noted.at(-1)).toContain("call rest now")
       mockCreate.mockReset()
       response = 0
-      mockCreate.mockImplementation(() => probeCall(`call_${++response}`, `v${response}`))
+      mockCreate.mockImplementation(() => probeCall(`call_${++response}`, "same"))
       await runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "inner", undefined, {
         tools: [probeTool] as any, execTool, hardDisableTools: true,
         toolContext: { signin: async () => undefined, delegatedOrigins: [{ id: "held" }] },
@@ -2483,114 +2504,15 @@ describe("runAgent tool loop guard", () => {
       // After step k, MAX - 1 - k later steps run tools; notes start once that is STEP_BUDGET_NOTICE_AT.
       const firstNoted = MAX_PROVIDER_ITERATIONS - 1 - STEP_BUDGET_NOTICE_AT
       expect(lastResult(firstNoted - 1)).not.toContain("[step budget]")
-      expect(lastResult(firstNoted)).toContain(`[step budget] at most ${STEP_BUDGET_NOTICE_AT} more step${STEP_BUDGET_NOTICE_AT === 1 ? "" : "s"} in this turn can run tools; more come only while new calls keep succeeding`)
+      expect(lastResult(firstNoted)).toContain(`[step budget] at most ${STEP_BUDGET_NOTICE_AT} more step${STEP_BUDGET_NOTICE_AT === 1 ? "" : "s"} in this turn can run tools; more come as soon as a new call succeeds`)
       expect(lastResult(firstNoted + 1)).toContain("[step budget] at most 1 more step in this turn can run tools")
       expect(lastResult(MAX_PROVIDER_ITERATIONS - 1)).toContain("[step budget] that was the last step in this turn that can run tools. call settle now")
       expect(toolResults(requests[firstNoted]).filter((content) => content.includes("[step budget]"))).toHaveLength(1)
     })
 
-    it("says when the steps left are the turn's hard limit, and words it for rest on a private turn", async () => {
+    it("words the last note for rest on a private turn", async () => {
       const { stepBudgetNotice } = await import("../../heart/core")
-      expect(stepBudgetNotice(2, 2, "settle")).toContain("at most 2 more steps in this turn can run tools, and that is this turn's limit")
-      expect(stepBudgetNotice(0, 0, "rest")).toContain("call rest now")
-      const { MAX_PROVIDER_ITERATIONS_CEILING } = await import("../../heart/core")
-      for (let i = 1; i <= MAX_PROVIDER_ITERATIONS_CEILING; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, `v${i}`))
-      mockCreate.mockReturnValueOnce(settleCall("ceiling report"))
-      await run(vi.fn().mockResolvedValue("ok"))
-      const noted = mockCreate.mock.calls.map((call: any) => toolResults(call[0]).at(-1) ?? "").filter((content: string) => content.includes("[step budget]"))
-      expect(noted[0]).toContain("this turn's limit")
-    })
-
-    it("signals endedAtStepLimitWithProgress only when hitting the hard ceiling while making progress", async () => {
-      const { runAgent, MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
-      const { patchRuntimeConfig, resetConfigCache } = await import("../../heart/config")
-      const blockedSettle = (answer: string) => makeStream([makeChunk(undefined, [{ index: 0, id: "call_settle", function: { name: "settle", arguments: JSON.stringify({ answer, intent: "blocked" }) } }])])
-
-      // 1. Stagnated below default ceiling (budget 8 < ceiling 24): NOT eligible for auto-continue.
-      for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`stag_${i}`, "same"))
-      mockCreate.mockReturnValueOnce(settleCall("stagnated below ceiling"))
-      const stagnatedBelow = await run(vi.fn().mockResolvedValue("ok"))
-      expect(stagnatedBelow.outcome).toBe("settled")
-      expect(stagnatedBelow.endedAtStepLimitWithProgress).toBeUndefined()
-
-      // 2. Clean settle before ceiling: NOT eligible.
-      mockCreate.mockReset()
-      mockCreate.mockReturnValueOnce(probeCall("clean_1", "v1"))
-      mockCreate.mockReturnValueOnce(settleCall("done early"))
-      const cleanEarly = await run(vi.fn().mockResolvedValue("ok"))
-      expect(cleanEarly.outcome).toBe("settled")
-      expect(cleanEarly.endedAtStepLimitWithProgress).toBeUndefined()
-
-      patchRuntimeConfig({ context: { maxStepsPerTurn: MAX_PROVIDER_ITERATIONS } } as any)
-      try {
-        // 3. Hard ceiling hit WITH recent progress and settled: eligible!
-        mockCreate.mockReset()
-        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`prog_${i}`, `v${i}`))
-        mockCreate.mockReturnValueOnce(settleCall("ceiling report"))
-        const progressed = await run(vi.fn().mockResolvedValue("ok"))
-        expect(progressed.outcome).toBe("settled")
-        expect(progressed.endedAtStepLimitWithProgress).toBe(true)
-
-        // 4. Hard ceiling hit WITH recent progress on private channel (rested): eligible!
-        mockCreate.mockReset()
-        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`inner_${i}`, `v${i}`))
-        mockCreate.mockReturnValueOnce(restCall("resting at ceiling"))
-        const innerProgressed = await runAgent([{ role: "user", content: "keep probing" }], makeCallbacks(), "inner", undefined, {
-          tools: [probeTool] as any, execTool: vi.fn().mockResolvedValue("ok"), toolContext: { signin: async () => undefined },
-        })
-        expect(innerProgressed.outcome).toBe("rested")
-        expect(innerProgressed.endedAtStepLimitWithProgress).toBe(true)
-
-        // 5. Hard ceiling hit WITH recent progress, but wrap-up settle reported blocked: NOT eligible!
-        mockCreate.mockReset()
-        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`blk_${i}`, `v${i}`))
-        mockCreate.mockReturnValueOnce(blockedSettle("missing credentials"))
-        const blockedWrap = await run(vi.fn().mockResolvedValue("ok"))
-        expect(blockedWrap.outcome).toBe("blocked")
-        expect(blockedWrap.endedAtStepLimitWithProgress).toBeUndefined()
-
-        // 6. Hard ceiling hit WITHOUT recent progress (stagnated at ceiling): NOT eligible!
-        mockCreate.mockReset()
-        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`fail_${i}`, `v${i}`))
-        mockCreate.mockReturnValueOnce(settleCall("every probe failed"))
-        const stagnatedAtCeiling = await run(vi.fn().mockRejectedValue(new Error("boom")))
-        expect(stagnatedAtCeiling.outcome).toBe("settled")
-        expect(stagnatedAtCeiling.endedAtStepLimitWithProgress).toBeUndefined()
-      } finally {
-        resetConfigCache()
-      }
-
-      // 7. Hard ceiling hit AFTER loop guard fired (even though progress was still within 4 steps): NOT eligible!
-      const pollTool = {
-        type: "function",
-        function: {
-          name: "coding_status",
-          description: "check coding status",
-          parameters: { type: "object", properties: { sessionId: { type: "string" } }, required: ["sessionId"], additionalProperties: false },
-        },
-      }
-      const pollCall = (id: string) => makeStream([makeChunk(undefined, [{ index: 0, id, function: { name: "coding_status", arguments: JSON.stringify({ sessionId: "s1" }) } }])])
-      await setupMinimax()
-      patchRuntimeConfig({ context: { maxStepsPerTurn: MAX_PROVIDER_ITERATIONS + 2 } } as any)
-      try {
-        mockCreate.mockReset()
-        // Steps 1..5: distinct probes; Step 6: first coding_status (progress at 6); Steps 7..8: repeat coding_status (extends 8->10);
-        // Step 9: coding_status #4 trips known_poll_no_progress loop guard (lastLoopGuardIteration = 9 > lastProgressIteration = 6);
-        // Step 10: work call hits ceiling 10 while progressedRecently() (6 >= 10-4) is still true.
-        for (let i = 1; i <= MAX_PROVIDER_ITERATIONS - 3; i++) mockCreate.mockReturnValueOnce(probeCall(`lg_p_${i}`, `v${i}`))
-        for (let i = 1; i <= 4; i++) mockCreate.mockReturnValueOnce(pollCall(`lg_poll_${i}`))
-        mockCreate.mockReturnValueOnce(probeCall("lg_final", "after_loop_guard"))
-        mockCreate.mockReturnValueOnce(settleCall("stopped after loop guard"))
-        const loopGuarded = await runAgent([{ role: "user", content: "check status" }], makeCallbacks(), "cli", undefined, {
-          tools: [probeTool, pollTool] as any,
-          execTool: vi.fn().mockResolvedValue("still running"),
-          toolContext: { signin: async () => undefined },
-        })
-        expect(loopGuarded.outcome).toBe("settled")
-        expect(loopGuarded.endedAtStepLimitWithProgress).toBeUndefined()
-      } finally {
-        resetConfigCache()
-      }
+      expect(stepBudgetNotice(0, "rest")).toContain("call rest now")
     })
   })
 

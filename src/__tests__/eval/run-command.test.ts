@@ -169,27 +169,32 @@ describe("runEvalCommand", () => {
   })
 
   it("does not score a run its own credit reservation cut short, and reserves more for the next", async () => {
-    // 0.36 credits a call against a 0.01 estimate: 25 × 0.01 = 0.25 reserved, so the run's first call already passes it.
+    // 0.36 credits a call against a 0.01 estimate: 60 × 0.005 = 0.3 reserved, so the run's first call already passes it.
     const plan = scripted(() => ({ calls: 2, obs: "pass" }))
-    const { exitCode, result, runs } = await runEvalCommand({ ...base, runs: 2, caseIds: ["remove-bad-copy"], reserveCreditsPerCall: 0.01 }, deps(plan))
+    const { exitCode, result, runs } = await runEvalCommand({ ...base, runs: 2, caseIds: ["remove-bad-copy"], reserveCreditsPerCall: 0.005 }, deps(plan))
     expect(exitCode).toBe(0)
-    expect(runs.map((run) => [run.passed, run.budgetCut, run.reason])).toEqual([[false, true, "cut short by its credit reservation"], [true, false, null]])
+    expect(runs.map((run) => [run.passed, run.budgetCut, run.reason])).toEqual([[false, true, "cut short by its reservation"], [true, false, null]])
     expect(runs[1]!.reserved.credits).toBe(0.36)
     expect(result.cells[0]).toMatchObject({ completed: 1, notRun: 1, passes: 1, passAt1: 1 })
+  })
+
+  it("does not score a run that needed more calls than it reserved", async () => {
+    const { runs } = await runEvalCommand({ ...base, runs: 1, caseIds: ["remove-bad-copy"], budgetPremium: 200 }, deps(scripted(() => ({ calls: CALLS_PER_RUN + 1, obs: "pass" }))))
+    expect(runs.map((run) => [run.passed, run.budgetCut, run.reason])).toEqual([[false, true, "cut short by its reservation"]])
   })
 
   it("counts credits from usage, reserves each run's worst case, and stops when the next run could pass a cap", async () => {
     // Each run: 3 calls of 10,000 in and 500 out at 30 and 120 credits per million = 0.36 credits a call.
     const runCase = scripted(() => ({ calls: 3, obs: "pass" }))
     const d = deps(runCase)
-    // Each run reserves 25 calls × 1 premium request. With a cap of 30, run 1 (3 spent after) and run 2 (6 spent
-    // after) fit, and run 3 would need 6 + 25 = 31.
-    const { exitCode, result } = await runEvalCommand({ ...base, runs: 3, budgetPremium: 30, budgetCredits: 500, priceIn: 30, priceOut: 120, reserveCreditsPerCall: 1 }, d)
-    expect(CALLS_PER_RUN).toBe(25)
+    // Each run reserves 60 calls × 1 premium request. With a cap of 65, run 1 (3 spent after) and run 2 (6 spent
+    // after) fit, and run 3 would need 6 + 60 = 66.
+    const { exitCode, result } = await runEvalCommand({ ...base, runs: 3, budgetPremium: 65, budgetCredits: 500, priceIn: 30, priceOut: 120, reserveCreditsPerCall: 1 }, d)
+    expect(CALLS_PER_RUN).toBe(60)
     expect(runCase.runs).toEqual(["remove-bad-copy#1", "remove-bad-copy#2"])
     expect(result.spent).toEqual({ premium: 6, credits: 2.16 })
     expect(exitCode).toBe(2)
-    expect(result.stopped).toMatch(/would pass the premium cap 30/)
+    expect(result.stopped).toMatch(/would pass the premium cap 65/)
     expect(result.cells.some((cell) => cell.notRun > 0)).toBe(true)
   })
 

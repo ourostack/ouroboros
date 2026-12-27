@@ -26,7 +26,7 @@ export type RunRecord = {
   spent: Cost
   /** The per-call worst case its reservation held. */
   reserved: Cost
-  /** Its own credit reservation ran out before it finished: not scored, counted as not run. */
+  /** Its own reservation of calls or credits ran out before it finished: not scored, counted as not run. */
   budgetCut: boolean
   checks: Check[]
   gaps: string[]

@@ -74,7 +74,7 @@ import type { InnerJob } from "./daemon/thoughts";
 import { getAgentName, getAgentRoot } from "./identity";
 import { requestPrivateWake } from "./daemon/socket-client";
 import { createObligation, createReturnObligation, generateObligationId, readReturnObligation } from "../arc/obligations";
-import { createToolLoopState, detectToolLoop, hasRecordedToolCall, recordToolOutcome } from "./tool-loop";
+import { createToolLoopState, detectToolLoop, madeProgress, recordToolOutcome } from "./tool-loop";
 import { advancePonderPacket, createPonderPacket, findHarnessFrictionPacket, revisePonderPacket, type PonderPacket, type PonderPacketKind } from "../arc/packets";
 import { createToolFrictionLedger, rewriteToolResultForModel } from "./tool-friction";
 import { fitToolOutputForModel } from "./tool-output-budget";
@@ -555,30 +555,28 @@ export interface RunAgentOptions {
   flightRecorderResume?: import("../arc/flight-recorder").FlightRecorderResume;
 }
 
-/** Base per-turn provider-call budget. Grows while tool calls keep making progress. */
+/** Base per-turn provider-call budget. Grows for as long as tool calls keep making progress: a turn that is getting somewhere is never stopped for its length. */
 export const MAX_PROVIDER_ITERATIONS = 8
 /** How many provider calls each progress-earned extension adds. */
 export const STEP_BUDGET_EXTENSION = 4
-/** Hard ceiling on the per-turn provider-call budget, however much progress is made. */
-export const MAX_PROVIDER_ITERATIONS_CEILING = 24
+/** Tools that tell someone something. A turn whose budget is used up still gets one of these through, so nobody is told a report went that did not. */
+const DELIVERY_TOOLS = new Set(["report_failure", "speak", "surface", "send_message"])
 
-const STEP_BUDGET_REPORT_INSTRUCTION = "the step budget for this turn is used up. do not call any more work tools; none of the tool calls in your last message were executed. call settle now with a short progress report: what is done (with evidence from tool results above), what is still in flight, and what you will do next. say you can continue where you left off when the conversation resumes."
+const STEP_BUDGET_REPORT_INSTRUCTION = "the step budget for this turn is used up: the last few steps brought nothing new. do not call any more work tools; none of the tool calls in your last message were executed. call settle now with a short progress report: what is done (with evidence from tool results above), what is still in flight, and what you will do next. say you can continue where you left off when the conversation resumes."
 /** How few tool-running steps a turn has left before the model is told, so it finishes the asked-for change before the stop. */
 export const STEP_BUDGET_NOTICE_AT = 2
 
 /**
  * The note on a batch's last tool result once the turn is near its step budget: how many more steps can run tools, whether
- * more can still be earned, and what to do with them. `left` counts the steps that will run tools if no further call makes
- * progress; `ceilingLeft` the most the turn can ever get.
+ * more are earned, and what to do with them. `left` counts the steps that will run tools if no further call makes progress.
  */
-export function stepBudgetNotice(left: number, ceilingLeft: number, wrapUpTool: "settle" | "rest"): string {
+export function stepBudgetNotice(left: number, wrapUpTool: "settle" | "rest"): string {
   if (left <= 0) return `[step budget] that was the last step in this turn that can run tools. call ${wrapUpTool} now: what is done (with evidence from the results above), what is still open, and what you will do next.`
   const steps = left === 1 ? "at most 1 more step" : `at most ${left} more steps`
-  const more = left >= ceilingLeft ? ", and that is this turn's limit" : "; more come only while new calls keep succeeding"
-  return `[step budget] ${steps} in this turn can run tools${more}. finish what was asked first (a change or a send you have ready), leave extra checks for later, then call ${wrapUpTool}.`
+  return `[step budget] ${steps} in this turn can run tools; more come as soon as a new call succeeds. finish what was asked first (a change or a send you have ready), leave extra checks for later, then call ${wrapUpTool}.`
 }
 
-const STEP_BUDGET_REST_INSTRUCTION = "the step budget for this turn is used up. do not call any more work tools; none of the tool calls in your last message were executed. call rest now with a short note: what is done, what is still open, and what to pick up next time."
+const STEP_BUDGET_REST_INSTRUCTION = "the step budget for this turn is used up: the last few steps brought nothing new. do not call any more work tools; none of the tool calls in your last message were executed. call rest now with a short note: what is done, what is still open, and what to pick up next time."
 
 export interface ApprovalProposalRequest {
   toolCall: OpenAI.ChatCompletionMessageToolCall
@@ -1714,7 +1712,7 @@ function buildAuthFailureGuidance(provider: ProviderId, model: string, agentName
   return lines.join("\n")
 }
 
-type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification; endedAtStepLimitWithProgress?: boolean }
+type RunAgentResult = { usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification }
 
 /** The window in estimated tokens: the budget counts characters ÷ 4, so shrink it by what the provider measured those to be worth. */
 function budgetWindow(model: string): number {
@@ -2055,22 +2053,22 @@ async function runCountedTurn(
   let providerIterations = 0;
   // Adaptive step budget: starts at the base, grows while tool calls make progress.
   let stepBudget = MAX_PROVIDER_ITERATIONS;
-  const stepBudgetCeiling = Math.max(MAX_PROVIDER_ITERATIONS, getContextConfig().maxStepsPerTurn ?? MAX_PROVIDER_ITERATIONS_CEILING)
   // The iteration whose tool calls last made progress. The budget grows when any of the last few iterations did, so one
   // step without progress at the boundary (a speak, a check that exits 1, a rejected call) does not end a working turn.
   let lastProgressIteration = 0;
-  let lastLoopGuardIteration = 0;
   const progressedRecently = (): boolean => lastProgressIteration > 0 && lastProgressIteration >= providerIterations - STEP_BUDGET_EXTENSION
   let stepReportIteration: number | null = null;
-  let stepBudgetExhaustedWithProgress = false;
+  // Whether a report or message already went through past the budget since it last grew.
+  let deliveredPastBudget = false;
   // The one tool a turn may call after its step budget is used up: settle for conversations, rest for private turns.
   let stepReportTool: "settle" | "rest" = "settle";
   // A pre-dispatch contract check may reject the same call twice in a turn; after that it is advisory, so a check no call can satisfy never traps the turn.
   const requiredDispatchRejectionCounts = new Map<string, number>();
   const budgetExhausted = (): boolean => {
     if (providerIterations < stepBudget) return false
-    if (progressedRecently() && stepBudget < stepBudgetCeiling) {
-      stepBudget = Math.min(stepBudgetCeiling, stepBudget + STEP_BUDGET_EXTENSION)
+    if (progressedRecently()) {
+      stepBudget += STEP_BUDGET_EXTENSION
+      deliveredPastBudget = false
       emitNervesEvent({ component: "engine", event: "engine.step_budget_extended", message: "tool progress extended the per-turn step budget", meta: { stepBudget } })
       return providerIterations >= stepBudget
     }
@@ -2082,13 +2080,13 @@ async function runCountedTurn(
     // The next boundary is the first later step that reaches the budget; it extends only if this or an earlier step's
     // progress still falls in its window, and a second extension is never earned without new progress.
     const boundary = Math.max(providerIterations + 1, stepBudget)
-    const grows = lastProgressIteration > 0 && lastProgressIteration >= boundary - STEP_BUDGET_EXTENSION && stepBudget < stepBudgetCeiling
-    const budget = grows ? Math.min(stepBudgetCeiling, stepBudget + STEP_BUDGET_EXTENSION) : stepBudget
+    const grows = lastProgressIteration > 0 && lastProgressIteration >= boundary - STEP_BUDGET_EXTENSION
+    const budget = grows ? stepBudget + STEP_BUDGET_EXTENSION : stepBudget
     const left = Math.max(0, budget - providerIterations - 1)
     if (left > STEP_BUDGET_NOTICE_AT) return null
     const wrapUpTool = toolNames.has("settle") ? "settle" : toolNames.has("rest") ? "rest" : null
     if (!wrapUpTool) return null
-    return stepBudgetNotice(left, stepBudgetCeiling - providerIterations - 1, wrapUpTool)
+    return stepBudgetNotice(left, wrapUpTool)
   }
   // Adds the note, when there is one, to the last result the model gets for this step's batch.
   const withBudgetNote = (content: string, isLast: boolean, toolNames: ReadonlySet<string>): string => {
@@ -2665,7 +2663,10 @@ async function runCountedTurn(
         continue;
       }
       const settlingNow = result.toolCalls.length === 1 && (result.toolCalls[0].name === "settle" || result.toolCalls[0].name === "rest")
-      if (stepReportIteration === null && result.toolCalls.length > 0 && !settlingNow && budgetExhausted()) {
+      const usedUp = stepReportIteration === null && result.toolCalls.length > 0 && !settlingNow && budgetExhausted()
+      const deliversPastBudget = usedUp && !deliveredPastBudget && result.toolCalls.every((call) => DELIVERY_TOOLS.has(call.name))
+      if (deliversPastBudget) deliveredPastBudget = true
+      if (usedUp && !deliversPastBudget) {
         const wrapUpTool = candidateToolNames.has("settle") ? "settle" : candidateToolNames.has("rest") ? "rest" : null
         if (!wrapUpTool) {
           throw new Error(`provider iteration limit exhausted at response ${stepBudget} before tool execution`)
@@ -2674,16 +2675,13 @@ async function runCountedTurn(
         streamCallbackBuffer?.discard()
         stepReportIteration = providerIterations + 1
         stepReportTool = wrapUpTool
-        stepBudgetExhaustedWithProgress = stepBudget >= stepBudgetCeiling
-          && progressedRecently()
-          && lastLoopGuardIteration < lastProgressIteration
         rejectAttempt(msg, [
           ...result.toolCalls.map((tc) => ({ role: "tool" as const, tool_call_id: tc.id, content: "not executed: the step budget for this turn is used up." })),
           { role: "user", content: wrapUpTool === "settle" ? STEP_BUDGET_REPORT_INSTRUCTION : STEP_BUDGET_REST_INSTRUCTION },
         ])
         callbacks.onClearText?.()
         turnTally.stepBudgetExhausted()
-        emitNervesEvent({ level: "warn", component: "engine", event: "engine.step_budget_exhausted", message: `step budget used up; requesting a ${wrapUpTool}-only progress report`, meta: { stepBudget, providerIterations, progressedRecently: stepBudgetExhaustedWithProgress } })
+        emitNervesEvent({ level: "warn", component: "engine", event: "engine.step_budget_exhausted", message: `step budget used up; requesting a ${wrapUpTool}-only progress report`, meta: { stepBudget, providerIterations } })
         continue
       }
       // Phase annotation for Codex provider
@@ -3388,7 +3386,6 @@ async function runCountedTurn(
           } else if (entry.call.name !== "speak" && entry.call.name !== "ponder") {
             const loop = detectToolLoop(toolLoopState, entry.call.name, args)
             if (loop.stuck) {
-              lastLoopGuardIteration = providerIterations
               executionRejections.set(entry.call.id, `loop guard: ${loop.message}`)
             }
           }
@@ -3796,7 +3793,12 @@ async function runCountedTurn(
           for (const saved of surfacesReachedLater(turnToolRecords)) {
             try { withdrawDeferredReturn(getAgentName(), saved.friendId, saved.content) } catch { /* a stale saved copy only repeats the news */ }
           }
-          if (success && !hasRecordedToolCall(toolLoopState, tc.name, args)) lastProgressIteration = providerIterations;
+          const dispatchedDefinition = resolveToolDefinition(tc.name, toolSelection)
+          const resolvedRiskProfile = dispatchedDefinition?.riskProfile
+          const toolRiskProfile = typeof resolvedRiskProfile === "function" ? resolvedRiskProfile(args) : resolvedRiskProfile
+          // A low-risk profile can still change state; the card's effect says whether it does.
+          const changesState = toolRiskProfile?.mutates !== "none" || (dispatchedDefinition?.ax !== undefined && dispatchedDefinition.ax.effect !== "read")
+          if (success && madeProgress(toolLoopState, tc.name, args, changesState)) lastProgressIteration = providerIterations;
           const fittedResult = shieldDelegatedBanner(fitToolOutputForModel(tc.name, rewriteToolResultForModel(tc.name, toolResult, toolFrictionLedger)));
           const modelResult = withBudgetNote(fittedResult, isLastCall(tc), candidateToolNames)
           pushGenerated({ role: "tool", tool_call_id: tc.id, content: modelResult });
@@ -3820,11 +3822,6 @@ async function runCountedTurn(
               (effect) => effect.fingerprint !== currentEffectFingerprint,
             )
           }
-          const dispatchedDefinition = resolveToolDefinition(tc.name, toolSelection)
-          const resolvedRiskProfile = dispatchedDefinition?.riskProfile
-          const toolRiskProfile = typeof resolvedRiskProfile === "function" ? resolvedRiskProfile(args) : resolvedRiskProfile
-          // A low-risk profile can still change state; the card's effect says whether it does.
-          const changesState = toolRiskProfile?.mutates !== "none" || (dispatchedDefinition?.ax !== undefined && dispatchedDefinition.ax.effect !== "read")
           options?.toolBoundaryObserver?.({
             name: tc.name,
             reason: "dispatched",
@@ -3832,7 +3829,7 @@ async function runCountedTurn(
             invoked,
             sideEffect: success && changesState,
           })
-          recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success);
+          recordToolOutcome(toolLoopState, tc.name, args, fittedResult, success, changesState);
           callbacks.onToolEnd(tc.name, buildToolResultSummary(tc.name, args, modelResult, success, toolSelection), success);
           callbacks.onToolResult?.(messages);
         }
@@ -3893,13 +3890,11 @@ async function runCountedTurn(
     message: "runAgent turn completed",
     meta: { done, sawPonder, sawQuerySession, sawBridgeManage },
   });
-  const endedAtStepLimitWithProgress = stepBudgetExhaustedWithProgress && (outcome === "settled" || outcome === "rested");
   return {
     usage: lastUsage,
     outcome,
     completion,
     ...(suspension ? { suspension } : {}),
     ...(terminalError ? { error: terminalError, errorClassification: terminalErrorClassification } : {}),
-    ...(endedAtStepLimitWithProgress ? { endedAtStepLimitWithProgress: true } : {}),
   };
 }

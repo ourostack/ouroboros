@@ -142,92 +142,48 @@ describe("tool loop guard", () => {
     expect(detectToolLoop(state, "read_file", { path: "/tmp/status.txt" })).toEqual({ stuck: false })
   })
 
-  it("detects a global circuit breaker once the turn is thrashing", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("never refuses a new call for how many came before it", async () => {
+    const { createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
+    for (let count = 0; count < 100; count++) {
+      expect(detectToolLoop(state, "look_up", { step: String(count) })).toEqual({ stuck: false })
+      recordToolOutcome(state, "look_up", { step: String(count) }, `result ${count}`, true)
     }
-
-    const result = detectToolLoop(state, "another_tool", { step: "overflow" })
-    expect(result).toMatchObject({
-      stuck: true,
-      detector: "global_circuit_breaker",
-      count: GLOBAL_CIRCUIT_BREAKER_LIMIT,
-    })
-    expect(result.message).toContain("already made")
+    for (const name of ["report_failure", "send_message", "settle"]) expect(detectToolLoop(state, name, { text: "found it" })).toEqual({ stuck: false })
   })
 
-  it("global circuit breaker exempts settle (agent must always be able to end its turn)", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("knows a repeat of a call from long ago, so going round in a wide circle is not progress", async () => {
+    const { TOOL_LOOP_HISTORY_LIMIT, createToolLoopState, madeProgress, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    const result = detectToolLoop(state, "settle", { answer: "here's what I found" })
-    expect(result).toEqual({ stuck: false })
+    for (let count = 0; count < TOOL_LOOP_HISTORY_LIMIT + 5; count++) recordToolOutcome(state, "look_up", { step: String(count) }, `result ${count}`, true)
+    expect(madeProgress(state, "look_up", { step: "0" }, false)).toBe(false)
+    expect(madeProgress(state, "look_up", { step: "new" }, false)).toBe(true)
   })
 
-  it("global circuit breaker exempts surface (agent must always be able to deliver results)", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("stops counting new lookups as progress once a long run of them has only given results the turn already had", async () => {
+    const { NOTHING_NEW_LIMIT, createToolLoopState, madeProgress, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    const result = detectToolLoop(state, "surface", { content: "my reflection", delegationId: "abc" })
-    expect(result).toEqual({ stuck: false })
+    const lookUp = (step: number, result: string) => recordToolOutcome(state, "look_up", { step: String(step) }, result, true, false)
+    lookUp(0, "nothing found")
+    for (let step = 1; step < NOTHING_NEW_LIMIT; step++) lookUp(step, "nothing found")
+    expect(madeProgress(state, "look_up", { step: "next" }, false)).toBe(true)
+    lookUp(NOTHING_NEW_LIMIT, "nothing found")
+    expect(madeProgress(state, "look_up", { step: "next" }, false)).toBe(false)
+    // Changing something is always progress, and any new result starts the count again.
+    expect(madeProgress(state, "mark_done", { step: "next" }, true)).toBe(true)
+    lookUp(NOTHING_NEW_LIMIT + 1, "found it")
+    expect(madeProgress(state, "look_up", { step: "next" }, false)).toBe(true)
   })
 
-  it("global circuit breaker exempts the mandatory external-event disposition boundary", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
+  it("counts a change that answers the same each time as progress, however many there are", async () => {
+    const { createToolLoopState, madeProgress, recordToolOutcome } = await import("../../heart/tool-loop")
 
     const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `investigate_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    expect(detectToolLoop(state, "external_event_disposition", { batch: "32 exact leases" })).toEqual({ stuck: false })
-    expect(detectToolLoop(state, "read_file", { path: "/tmp/overflow" })).toMatchObject({
-      stuck: true,
-      detector: "global_circuit_breaker",
-      count: GLOBAL_CIRCUIT_BREAKER_LIMIT,
-    })
-  })
-
-  it("global circuit breaker still blocks non-exit tools after limit", async () => {
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
-
-    const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    const result = detectToolLoop(state, "read_file", { path: "/tmp/foo" })
-    expect(result).toMatchObject({ stuck: true, detector: "global_circuit_breaker" })
-  })
-
-  it("global circuit breaker DOES trip on speak (Unit 8: speak is intentionally NOT exempt)", async () => {
-    // Rationale: speak silence IS the fallback — agent can still work and settle
-    // without speaking. Exempting speak would risk infinite narration. The 24-call
-    // breaker provides healthy backpressure against narration-spam misuse.
-    const { GLOBAL_CIRCUIT_BREAKER_LIMIT, createToolLoopState, detectToolLoop, recordToolOutcome } = await import("../../heart/tool-loop")
-
-    const state = createToolLoopState()
-    for (let count = 0; count < GLOBAL_CIRCUIT_BREAKER_LIMIT; count++) {
-      recordToolOutcome(state, `tool_${count}`, { step: String(count) }, `result ${count}`, true)
-    }
-
-    const result = detectToolLoop(state, "speak", { message: "still working..." })
-    expect(result).toMatchObject({
-      stuck: true,
-      detector: "global_circuit_breaker",
-      count: GLOBAL_CIRCUIT_BREAKER_LIMIT,
-    })
+    for (let count = 0; count < 200; count++) recordToolOutcome(state, "mark_done", { item: String(count) }, "ok", true, true)
+    expect(madeProgress(state, "mark_done", { item: "next" }, true)).toBe(true)
   })
 
   it("does not flag known polls when the observed result changes", async () => {

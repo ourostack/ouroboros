@@ -6,7 +6,6 @@ export type ToolLoopDetectorKind =
   | "generic_repeat"
   | "known_poll_no_progress"
   | "ping_pong"
-  | "global_circuit_breaker"
 
 export type ToolLoopDetection =
   | { stuck: false }
@@ -27,13 +26,20 @@ interface ToolLoopRecord {
 
 export interface ToolLoopState {
   history: ToolLoopRecord[]
+  /** Every call made this turn, so one that repeats a call from long ago is still known as a repeat. */
+  callHashes: Set<string>
+  /** Every result each tool gave this turn. */
+  outcomeHashes: Set<string>
+  /** Lookups in a row that gave a result the same tool had already given this turn. */
+  nothingNew: number
 }
 
 export const TOOL_LOOP_HISTORY_LIMIT = 30
 export const POLL_NO_PROGRESS_LIMIT = 3
 export const GENERIC_REPEAT_LIMIT = 4
 export const PING_PONG_WINDOW = 6
-export const GLOBAL_CIRCUIT_BREAKER_LIMIT = 24
+/** 50: lane butler-sanctuary 2026-12-27, the Rust engine's own number for calls in a row that bring nothing new; guess, not measured. */
+export const NOTHING_NEW_LIMIT = 50
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -191,7 +197,7 @@ function detectPingPong(history: ToolLoopRecord[], toolName: string, callHash: s
 }
 
 export function createToolLoopState(): ToolLoopState {
-  return { history: [] }
+  return { history: [], callHashes: new Set(), outcomeHashes: new Set(), nothingNew: 0 }
 }
 
 export function recordToolOutcome(
@@ -200,11 +206,18 @@ export function recordToolOutcome(
   args: Record<string, string>,
   result: string,
   success: boolean,
+  changesState = true,
 ): void {
+  const callHash = digest(normalizeArgs(toolName, args))
+  const outcomeHash = digest(normalizeOutcome(result, success))
+  const outcomeKey = `${toolName}:${outcomeHash}`
+  state.nothingNew = !changesState && state.outcomeHashes.has(outcomeKey) ? state.nothingNew + 1 : 0
+  state.callHashes.add(callHash)
+  state.outcomeHashes.add(outcomeKey)
   state.history.push({
     toolName,
-    callHash: digest(normalizeArgs(toolName, args)),
-    outcomeHash: digest(normalizeOutcome(result, success)),
+    callHash,
+    outcomeHash,
     isKnownPoll: isKnownPollTool(toolName, args),
   })
 
@@ -219,31 +232,22 @@ export function hasRecordedToolCall(
   toolName: string,
   args: Record<string, string>,
 ): boolean {
-  const callHash = digest(normalizeArgs(toolName, args))
-  return state.history.some((record) => record.toolName === toolName && record.callHash === callHash)
+  return state.callHashes.has(digest(normalizeArgs(toolName, args)))
 }
 
-// Tools that must never be blocked by the circuit breaker.
-// settle = end the turn, surface = deliver results outward.
-// ponder = continue thinking (private runtime) or hand off to private runtime (outer).
-// rest = end private runtime turn (added in Unit 8b).
-// Blocking these traps the agent: it can think all it wants but can never speak or stop.
-const CIRCUIT_BREAKER_EXEMPT = new Set(["settle", "surface", "ponder", "rest", "external_event_disposition"])
+/**
+ * True when a call that just succeeded got the turn somewhere. Ask before recording it. A new call does, however many came
+ * before it, until a long run of lookups has only given results the turn already had. A call that changes something always does.
+ */
+export function madeProgress(state: ToolLoopState, toolName: string, args: Record<string, string>, changesState: boolean): boolean {
+  return !hasRecordedToolCall(state, toolName, args) && (changesState || state.nothingNew < NOTHING_NEW_LIMIT)
+}
 
 export function detectToolLoop(
   state: ToolLoopState,
   toolName: string,
   args: Record<string, string>,
 ): ToolLoopDetection {
-  if (state.history.length >= GLOBAL_CIRCUIT_BREAKER_LIMIT && !CIRCUIT_BREAKER_EXEMPT.has(toolName)) {
-    return emitDetection(
-      "global_circuit_breaker",
-      toolName,
-      state.history.length,
-      `this turn has already made ${state.history.length} tool calls. stop thrashing, use the current evidence, and either change approach or answer truthfully with the best grounded status.`,
-    )
-  }
-
   const callHash = digest(normalizeArgs(toolName, args))
   const trailing = countTrailingRepeats(state.history, toolName, callHash)
 

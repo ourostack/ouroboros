@@ -579,7 +579,7 @@ export interface InboundTurnInput {
     channel?: Channel,
     signal?: AbortSignal,
     options?: RunAgentOptions,
-  ) => Promise<{ usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification; endedAtStepLimitWithProgress?: boolean }>
+  ) => Promise<{ usage?: UsageData; outcome: RunAgentOutcome; completion?: CompletionMetadata; suspension?: ApprovalSuspensionResult; error?: Error; errorClassification?: ProviderErrorClassification }>
   /** Process-local failover state for this session. Channel owns this, pipeline reads/writes it. */
   failoverState?: FailoverState
   /** Set by the pipeline during failover switch — signals that a provider switch occurred this turn. */
@@ -627,41 +627,6 @@ export interface InboundTurnResult {
   switchedProvider?: string
   /** If turnOutcome is "command", the action from the dispatched command (exit, new, response). */
   commandAction?: "exit" | "new" | "response"
-  /** Number of automatic continuation turns started after hitting the step ceiling with progress. */
-  autoContinuations?: number
-}
-
-/** Default maximum automatic continuation turns after a turn hits the hard step ceiling with progress. */
-export const DEFAULT_MAX_AUTO_CONTINUATIONS = 2
-
-export const STEP_LIMIT_AUTO_CONTINUE_PROMPT =
-  "Continue your work in progress from where the previous turn reached its step limit."
-
-function shouldAutoContinueStepLimit(
-  result: Awaited<ReturnType<InboundTurnInput["runAgent"]>>,
-  channel: Channel,
-  signal?: AbortSignal,
-): boolean {
-  return result.endedAtStepLimitWithProgress === true
-    && (result.outcome === "settled" || result.outcome === "rested")
-    && channel !== "voice"
-    && !signal?.aborted
-}
-
-async function resolveMaxAutoContinuations(): Promise<number> {
-  try {
-    const { getContextConfig } = await import("../heart/config")
-    const configured = getContextConfig().maxAutoContinuations
-    if (Number.isInteger(configured)) return Math.max(0, configured as number)
-  } catch {
-    // Config may be unavailable when no agent bundle is loaded.
-  }
-  return DEFAULT_MAX_AUTO_CONTINUATIONS
-}
-
-async function hasNewPendingWork(pendingDir: string): Promise<boolean> {
-  const { hasPendingMessages } = await import("../mind/pending")
-  return hasPendingMessages(pendingDir)
 }
 
 function prependTurnSections(
@@ -846,12 +811,12 @@ export function startPostTurnSync(agentRoot: string, config: SyncConfig): void {
 /**
  * What every outward sense says when a turn errors and provider failover has nothing to say.
  * Such turns used to end in silence: the owner saw no reply, prodded, and later got
- * the late answer followed by a greeting to a prod (D-004); the step-limit stop was the
+ * the late answer followed by a greeting to a prod (D-004); the step-budget stop was the
  * observed cause (D-007). The engine still refuses to answer without evidence.
  */
 export function erroredTurnReply(errorMessage: string | undefined): string {
   return /iteration limit exhausted/u.test(errorMessage ?? "")
-    ? "I hit my step limit in the middle of that job and couldn't finish it. Tell me to continue and I'll pick up from where I stopped."
+    ? "I got stuck in the middle of that job and couldn't finish it. Tell me to continue and I'll pick up from where I stopped."
     : "I couldn't finish that one: something went wrong before I had an answer. Ask me again and I'll retry."
 }
 
@@ -1483,7 +1448,6 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   }))
 
   let result: Awaited<ReturnType<InboundTurnInput["runAgent"]>>
-  let continuationCount = 0
   try {
     // Step 5a: Reply gate (opt-in, group chats only). A decision model says whether a reply is worth a model turn.
     // Never when something is queued for this turn (pending messages, deferred returns, wake sections): only the
@@ -1506,63 +1470,6 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
         input.signal,
         runAgentOptions,
       )
-      while (shouldAutoContinueStepLimit(result, input.channel, input.signal)) {
-        const maxAutoContinuations = await resolveMaxAutoContinuations()
-        if (continuationCount >= maxAutoContinuations) {
-          emitNervesEvent({
-            component: "senses",
-            event: "senses.turn_step_limit_auto_continue_capped",
-            message: "stopped step-limit auto-continuation at the configured cap",
-            meta: {
-              channel: input.channel,
-              continuationCount,
-              maxAutoContinuations,
-            },
-          })
-          break
-        }
-        if (await hasNewPendingWork(input.pendingDir)) {
-          emitNervesEvent({
-            component: "senses",
-            event: "senses.turn_step_limit_auto_continue_deferred",
-            message: "deferred step-limit auto-continuation because new pending work arrived",
-            meta: {
-              channel: input.channel,
-              continuationCount,
-              maxAutoContinuations,
-            },
-          })
-          break
-        }
-        continuationCount += 1
-        emitNervesEvent({
-          component: "senses",
-          event: "senses.turn_step_limit_auto_continue",
-          message: "starting automatic continuation turn after hitting the step ceiling with progress",
-          meta: {
-            channel: input.channel,
-            continuationIndex: continuationCount,
-            maxAutoContinuations,
-          },
-        })
-        turnCallbacks.onClearText?.()
-        const continuationMessage: ChatCompletionMessageParam = {
-          role: "user",
-          content: STEP_LIMIT_AUTO_CONTINUE_PROMPT,
-        }
-        stampIngressTime(continuationMessage)
-        sessionMessages.push(continuationMessage)
-        result = await input.runAgent(
-          sessionMessages,
-          turnCallbacks,
-          input.channel,
-          input.signal,
-          {
-            ...runAgentOptions,
-            pendingMessages: undefined,
-          },
-        )
-      }
     }
   } catch (error) {
     if (runLedger) appendRunLedgerRecordNonFatal(runLedger.agentRoot, createRunLedgerRecord({
@@ -1605,7 +1512,6 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     throw error
   }
 
-  const autoContinuations = continuationCount > 0 ? { autoContinuations: continuationCount } : {}
 
   const runLedgerLifecycle: RunLedgerLifecycle = result.outcome === "errored" ? "error" : "completed"
   if (runLedger) appendRunLedgerRecordNonFatal(runLedger.agentRoot, createRunLedgerRecord({
@@ -1647,7 +1553,6 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
       sessionPath: session.sessionPath,
       messages: sessionMessages,
       drainedPending: pending,
-      ...autoContinuations,
     }
   }
 
@@ -1717,7 +1622,6 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
         messages: sessionMessages,
         drainedPending: pending,
         failoverMessage: failoverContext.userMessage,
-        ...autoContinuations,
       }
     /* v8 ignore start -- failover catch: tested via pipeline failover sequence throws test but v8 under-reports catch coverage @preserve */
     } catch (failoverError) {
@@ -1805,7 +1709,6 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     sessionPath: session.sessionPath,
     messages: sessionMessages,
     drainedPending: pending,
-    ...autoContinuations,
     ...(handedOffHeldNotices && heldClaimForDelivery ? {
       heldNoticeDelivery: { confirm: () => heldClaimForDelivery.settle(), release: () => heldClaimForDelivery.release() },
     } : {}),
