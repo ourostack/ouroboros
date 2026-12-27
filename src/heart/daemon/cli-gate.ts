@@ -210,8 +210,11 @@ export function gateCommandArgs(args: string[]): GateResult {
       return refuse(name, "unknown-flag", "Use --secret-stdin only with ouro vault item set. Pipe the value instead of passing it as an argument.");
     }
     if (known.includes(token) || (others && whyFlag(token))) continue;
-    // A read takes no secret, so it names the flag unless one on the line looks like a secret's.
-    return refuseFlag(name, token, known, mayHoldVaultSecret(declaration.readOnly ? rest : args));
+    // A read takes no secret, so it names the flag unless one on the line looks like a secret's. A word after a
+    // group, as in `vault itme set`, is a misspelt command that may well write.
+    const group = CLI_COMMANDS.some((command) => command.name.startsWith(`${name} `));
+    const reads = declaration.readOnly && !(group && commandWords(rest).length > 0);
+    return refuseFlag(name, token, known, mayHoldVaultSecret(reads ? rest : args));
   }
 
   if (others) {
