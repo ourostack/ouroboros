@@ -934,6 +934,21 @@ describe("rest tool in runAgent", () => {
     { role: "user", content: restartRequest },
   ]
 
+  it.each([
+    "permission required (code: guardrail-blocked)",
+    '{"ok":false,"error":{"code":"routine_action_denied","message":"permission expired","degraded":true}}',
+  ])("keeps the earlier failure when an older turn saved a refusal without a not-run marker: %s", async (refusal) => {
+    mockCreate.mockImplementation(() => makeStream([makeChunk("It is done.")]))
+    const result = await runAgent([
+      ...earlierFailedRestart.slice(0, -1),
+      restartCall("refused"),
+      { role: "tool", tool_call_id: "refused", content: `${refusal}\n\n[step budget] one step left` },
+      { role: "user", content: restartRequest },
+    ], makeCallbacks(), "telegram", undefined, { tools: [restartTool], execTool: vi.fn() })
+
+    expect(result.outcome).toBe("blocked")
+  })
+
   it("treats an effect the approval runtime already ran in this turn as resolved, so the reply can report it", async () => {
     mockCreate.mockReturnValueOnce(makeStream(settleChunks("restarted flaresolverr. it's back up.")))
     const callbacks = makeCallbacks()
