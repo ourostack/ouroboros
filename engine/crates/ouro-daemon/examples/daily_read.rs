@@ -40,8 +40,8 @@ const START: u64 = 1_796_601_600_000; // 2026-12-07T00:00:00Z, a Monday
 const HOUR: u64 = 60 * 60 * 1000;
 const DAY: u64 = 24 * HOUR;
 const PARTY: &str = "chat;+;party";
-/// Failed readings waited out, a real minute each, before a week is given up as not counted.
-/// 10: the author of #4114, 2026-12-27, as in `repeated_send.rs`; a guess, not measured.
+// One-minute waits after a failed reading, before a week is given up as not counted.
+// 10: the author of #4114 12-27, as in `repeated_send.rs`; guess, not measured
 const MAX_WAITS: u32 = 10;
 
 /// What a line from a message has to be.

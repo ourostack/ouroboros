@@ -8,6 +8,7 @@ use ouro_core::{
 use ouro_daemon::heart::daily::{KIND_DAILY_READ, KIND_JOINED_CHATS, MARK};
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::testing::ScriptedModel;
+use ouro_sense_host::identity::{GroupChat, Participant};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -110,8 +111,19 @@ impl World {
     }
 
     fn recall(&self, session: &str, trust: Trust, input: Value) -> String {
+        self.recall_in(session, trust, input, None)
+    }
+
+    fn recall_in(
+        &self,
+        session: &str,
+        trust: Trust,
+        input: Value,
+        group: Option<GroupChat>,
+    ) -> String {
         let mut turn = TurnRequest::new(session, &format!("/tool recall_memory {input}"));
         turn.trust = trust;
+        turn.group = group;
         self.clock.advance(10);
         self.daemon.run_turn(&turn, &SyntheticModel).unwrap();
         let saved = self.arc().session_history_blob(session).unwrap().unwrap();
@@ -359,7 +371,39 @@ fn a_line_keeps_the_chat_it_came_from() {
             let refused = w.recall(KIT, trust, input);
             assert!(refused.contains("a guest's turn can't use it"), "{refused}");
         }
+        // A word only the note holds finds the line no more than a word nobody wrote.
+        for word in ["said", "zeppelin"] {
+            let probed = w.recall(KIT, trust, json!({"query": word}));
+            assert!(probed.contains("\"hit_count\":0"), "{word}: {probed}");
+        }
     }
+
+    // Family sees every chat's lines, but not in a room where Kit reads the answer.
+    write(
+        w.daemon.bundle().root(),
+        "friends/frank.json",
+        &json!({"id": "frank", "name": "Frank", "kind": "human", "trustLevel": "family"})
+            .to_string(),
+    );
+    let room = |people: &[&str]| {
+        let person = |id: &&str| Participant {
+            handle: (*id).into(),
+            friend: Some(((*id).into(), (*id).into())),
+        };
+        Some(GroupChat {
+            name: None,
+            participants: people.iter().map(person).collect(),
+        })
+    };
+    let ask = json!({"query": "orchard"});
+    let mixed = room(&["frank", "kit"]);
+    let mixed = w.recall_in("teams:room", Trust::Family, ask.clone(), mixed);
+    assert!(mixed.contains("Not everyone in this chat"), "{mixed}");
+    let family = w.recall_in("teams:home", Trust::Family, ask, room(&["frank"]));
+    assert!(
+        family.contains("Nora") && family.contains("Kit"),
+        "{family}"
+    );
 }
 
 #[test]
@@ -368,6 +412,16 @@ fn a_day_with_nothing_in_it_saves_nothing_and_asks_nothing() {
     // Agents and people the agent doesn't know aren't read.
     w.hears("newsbot", "newsbot", MEMO);
     w.hears("+15550100", "+15550100", MEMO);
+    // Neither is someone whose record says stranger, or who was shut out.
+    for (id, trust, state) in [("sam", "stranger", "active"), ("rex", "friend", "revoked")] {
+        let friend = json!({
+            "id": id, "name": id, "kind": "human", "trustLevel": trust, "admissionState": state,
+            "externalIds": [{"provider": "imessage-handle", "externalId": id}],
+        });
+        let path = format!("friends/{id}.json");
+        write(w.daemon.bundle().root(), &path, &friend.to_string());
+        w.hears(id, id, MEMO);
+    }
     // Another session's words, handed to Kit's chat in Kit's name, aren't Kit's.
     let handed = ouro_sense_host::relay::Handed {
         from: "cli:main",
@@ -482,6 +536,18 @@ fn chats_on_different_days_are_joined() {
     w.hears("nora", "nora", "Frank's lease on the orchard ends in May.");
     w.reads_the_day(both());
     assert_eq!(w.arc().list(KIND_JOINED_CHATS).unwrap().len(), 1);
+
+    // One more line about it, in a chat that was told of already, wakes nobody again.
+    w.hears("kit", "kit", &format!("As I said: {MEMO}"));
+    let again = answers(
+        json!([["As I said", MEMO, "Kit said it again."]]),
+        json!([]),
+        json!([{"lines": [1, 2, 3], "about": "the orchard lease, again"}]),
+    );
+    let model = w.reads_the_day(again);
+    assert_eq!(w.lines().len(), 3);
+    assert!(model.requests().iter().any(|r| step(r) == "join"));
+    assert_eq!(w.arc().list(KIND_JOINED_CHATS).unwrap().len(), 1);
 }
 
 #[test]
@@ -495,8 +561,14 @@ fn a_day_too_long_for_the_model_is_read_in_parts() {
         let messages = input(request)["chats"][0]["messages"]
             .as_array()
             .map(Vec::len);
-        if step(request) == "read" && messages > Some(2) {
+        if step(request) == "read" && messages > Some(3) {
             return Err(ModelError::ContextOverflow("too long".into()));
+        }
+        if step(request) == "read" && messages > Some(1) {
+            return Ok(vec![
+                ModelEvent::TextDelta("{\"lines\": [{\"n\": 0, \"wo".into()),
+                ModelEvent::Stop(StopReason::MaxTokens),
+            ]);
         }
         let mut events = Vec::new();
         for event in ouro_core::ModelExecutor::complete(&good, request, &Default::default())? {

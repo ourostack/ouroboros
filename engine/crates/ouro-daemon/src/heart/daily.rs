@@ -19,12 +19,12 @@ use crate::proprioception::now_board::Labels;
 use crate::recent_exchange::harness_wrote;
 use crate::{Daemon, LaneExecutorRegistry};
 use ouro_arc::{
-    ArcStore, KIND_KEPT_WORDS, Mark, Moment, MomentKind, Record, Span, Tx, bundle_db_path,
-    day_from_ms, format_iso8601_utc,
+    ArcStore, KIND_KEPT_WORDS, KIND_SCHEDULED_TASKS, Mark, Moment, MomentKind, Record, Span, Tx,
+    bundle_db_path, day_from_ms, format_iso8601_utc,
 };
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{
-    CancelToken, Message, ModelError, ModelExecutor, ModelRequest, SystemBlock, Trust,
+    CancelToken, Message, ModelError, ModelExecutor, ModelRequest, StopReason, SystemBlock, Trust,
 };
 use ouro_mind::bundle::LaneName;
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
@@ -82,7 +82,7 @@ impl Waiting {
 }
 
 enum Failed {
-    /// The request was longer than the model reads at once.
+    /// The request was longer than the model reads at once, or its answer than it writes.
     TooLong,
     /// The model's answer to this request was no use.
     Answer(String),
@@ -224,8 +224,12 @@ impl Reader {
         let said = self
             .executor
             .complete(&request, &self.stopping)
-            .and_then(ouro_core::collect_response)?
-            .text();
+            .and_then(ouro_core::collect_response)?;
+        // An answer cut off at the output limit had more to say than one answer holds.
+        if said.stop == StopReason::MaxTokens {
+            return Err(Failed::TooLong);
+        }
+        let said = said.text();
         // Some models put the JSON in a code fence or a sentence.
         said.find('{')
             .zip(said.rfind('}'))
@@ -375,16 +379,23 @@ fn short_id(parts: &[&str]) -> String {
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// How many different chats `lines` come from.
-fn chats(lines: &[&Record]) -> usize {
+/// The different chats `lines` come from.
+fn chats<'a>(lines: &[&'a Record]) -> BTreeSet<&'a str> {
     let sessions = lines
         .iter()
         .filter_map(|line| line.body["session"].as_str());
-    sessions.collect::<BTreeSet<_>>().len()
+    sessions.collect()
 }
 
-/// The person who wrote `moment`, if the agent knows them. Agents and strangers aren't read, and
-/// neither is what the harness puts in a chat in someone's name, such as another session's words.
+/// The lines a [`KIND_JOINED_CHATS`] record is about.
+fn ids_in(told: &Value) -> BTreeSet<String> {
+    let lines = told["lines"].as_array().into_iter().flatten();
+    lines.filter_map(|id| Some(id.as_str()?.into())).collect()
+}
+
+/// The person who wrote `moment`, if the agent knows them. Agents, strangers and people who were
+/// shut out aren't read, and neither is what the harness puts in a chat in someone's name, such as
+/// another session's words.
 fn writer(friends: &BundleFriends, arc: &ArcStore, moment: &Moment) -> Option<FriendRecord> {
     if moment.kind != MomentKind::Received
         || moment.text == "[model refused this turn]"
@@ -395,7 +406,8 @@ fn writer(friends: &BundleFriends, arc: &ArcStore, moment: &Moment) -> Option<Fr
     let (transport, chat) = moment.session.split_once(':')?;
     let tenant = arc.chat_identity(transport, chat).ok()?.2;
     let friend = friends.lookup_past(transport, moment.sender.as_ref()?, tenant.as_deref())?;
-    (friend.kind.as_deref() != Some("agent")).then_some(friend)
+    let known = friend.trust_level > Trust::Stranger && !friend.revoked();
+    (known && friend.kind.as_deref() != Some("agent")).then_some(friend)
 }
 
 /// What is written down about `person` already: their note, the day's diary and their lines.
@@ -619,7 +631,7 @@ impl Daemon {
             .iter()
             .filter(|line| read(line).is_some_and(|at| at > since && at <= until))
             .collect();
-        if chats(&lines) < 2 || !lines.iter().any(new) {
+        if chats(&lines).len() < 2 || !lines.iter().any(new) {
             return Ok(());
         }
         let show = |(n, line): (usize, &&Record)| {
@@ -637,6 +649,11 @@ impl Daemon {
             }
             answer => answer?,
         };
+        let mut told: Vec<BTreeSet<String>> = arc
+            .list(KIND_JOINED_CHATS)?
+            .iter()
+            .map(|told| ids_in(&told.body))
+            .collect();
         for group in listed(&answer, "joined")? {
             let numbers = group["lines"].as_array().into_iter().flatten();
             let named: BTreeSet<_> = numbers
@@ -646,15 +663,21 @@ impl Daemon {
                 .iter()
                 .filter_map(|n| lines.get(*n).copied())
                 .collect();
-            let Some(about) =
-                text(group, "about").filter(|_| chats(&joined) >= 2 && joined.iter().any(new))
+            let Some(about) = text(group, "about")
+                .filter(|_| chats(&joined).len() >= 2 && joined.iter().any(new))
             else {
                 continue;
             };
             let about = self.redactor().redact(&about);
             let ids: Vec<_> = joined.iter().map(|line| line.id.as_str()).collect();
             let id = short_id(&ids);
-            if arc.get_record(KIND_JOINED_CHATS, &id)?.is_some() {
+            // One more line about a thing it knows these chats share is no news.
+            let here = chats(&joined);
+            let known = told.iter().any(|told| {
+                let before: Vec<_> = kept.iter().filter(|l| told.contains(&l.id)).collect();
+                ids.iter().any(|id| told.contains(*id)) && here.is_subset(&chats(&before))
+            });
+            if known {
                 continue;
             }
             let quote = |line: &&Record| {
@@ -671,12 +694,23 @@ impl Daemon {
                 quoted.join("\n")
             );
             let title = format!("Chats about one thing: {about}");
-            // The same id again changes nothing, so a crash before the record tells it once. Some of
-            // these words are guests', so the turn gets no more trust than the agent's own work.
-            self.wake_agent_as(format!("task-joined-{id}"), Trust::Own, title, prompt)?;
-            let told = format_iso8601_utc(self.clock().now_ms());
-            let body = json!({"about": about, "lines": ids, "createdAt": told});
-            arc.put_record(KIND_JOINED_CHATS, &id, &body)?;
+            let now_ms = self.clock().now_ms();
+            // Some of these words are guests', so the turn gets no more trust than the agent's
+            // own work.
+            let trust = Trust::Own.as_str();
+            let task = arc.wake_task(format!("task-joined-{id}"), title, prompt, trust, now_ms);
+            let task_body = serde_json::to_value(&task).map_err(ouro_arc::ArcError::from)?;
+            let body =
+                json!({"about": about, "lines": ids, "createdAt": format_iso8601_utc(now_ms)});
+            // Together, so a crash between them can't tell it twice.
+            arc.transaction(|tx| {
+                if tx.get_record(KIND_SCHEDULED_TASKS, &task.id)?.is_none() {
+                    tx.put_record(KIND_SCHEDULED_TASKS, &task.id, &task_body)?;
+                }
+                tx.put_record(KIND_JOINED_CHATS, &id, &body)
+            })?;
+            told.push(ids_in(&body));
+            self.mark_snapshots_dirty();
         }
         Ok(())
     }

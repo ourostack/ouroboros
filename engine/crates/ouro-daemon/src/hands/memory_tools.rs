@@ -12,13 +12,16 @@ use crate::friend_context::{
 use crate::heart::obligations::{
     ASKED, Keeper, OUTCOMES, PROMISE_KINDS, close_obligation, keeper, steps_left, title, unkept,
 };
+use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcError, ArcStore, DEFAULT_MEMORY_LIMIT, KIND_KEPT_WORDS, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, MAX_MEMORY_LIMIT, MEMORY_KINDS, Mark, MemoryHit, MemorySearchOptions,
     Moment, MomentKind, Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -40,7 +43,30 @@ pub struct MemoryTools {
     clock: Arc<dyn Clock>,
     redactor: Arc<SecretRedactor>,
     on_arc_write: Option<Arc<dyn Fn() + Send + Sync>>,
+    steering: Option<Arc<Steering>>,
     sequence: AtomicU64,
+}
+
+/// Leaves the lines whose words or writer hold every word of `query` or, if none does, any of them.
+fn only_matching(lines: &mut HashMap<String, Value>, query: &str) {
+    let query = query.to_lowercase();
+    let wanted: Vec<_> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let said = |line: &Value| format!("{} {}", line["who"], line["words"]).to_lowercase();
+    let holds_all = |line: &Value| {
+        let said = said(line);
+        wanted.iter().all(|word| said.contains(word))
+    };
+    if lines.values().any(holds_all) {
+        lines.retain(|_, line| holds_all(line));
+    } else {
+        lines.retain(|_, line| {
+            let said = said(line);
+            wanted.iter().any(|word| said.contains(word))
+        });
+    }
 }
 
 fn optional_str<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
@@ -201,6 +227,7 @@ impl MemoryTools {
             clock,
             redactor,
             on_arc_write: None,
+            steering: None,
             sequence: AtomicU64::new(0),
         }
     }
@@ -209,6 +236,12 @@ impl MemoryTools {
     /// git-sync snapshots know they are dirty.
     pub fn with_arc_write_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_arc_write = Some(hook);
+        self
+    }
+
+    /// Knows who reads each chat. Without it, nobody but Family is taken to be there.
+    pub fn with_steering(mut self, steering: Option<Arc<Steering>>) -> Self {
+        self.steering = steering;
         self
     }
 
@@ -283,6 +316,20 @@ impl MemoryTools {
             .collect())
     }
 
+    /// The chat whose lines alone this turn may see, or `None` when it may see every chat's: a
+    /// guest's turn, and one in a chat that someone below Family reads too, stay in their own.
+    fn only_chat<'a>(&self, ctx: &'a ToolContext) -> Option<&'a str> {
+        // A sub-agent's session is `parent/id`, and what it finds goes to the parent's chat.
+        let chat = (0..ctx.subagent_depth).fold(ctx.session_id.as_str(), |chat, _| {
+            chat.rsplit_once('/').map_or(chat, |(parent, _)| parent)
+        });
+        let all = match ctx.trust {
+            Trust::Family => self.steering.as_ref().is_none_or(|s| s.whole(chat)),
+            trust => !trust.is_guest(),
+        };
+        (!all).then_some(chat)
+    }
+
     fn recall_memory(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
         let query = optional_str(input, "query")?;
         let mut kinds = parse_kinds(input)?;
@@ -296,7 +343,13 @@ impl MemoryTools {
             }
             kinds = vec![KIND_KEPT_WORDS.into()];
         }
-        let kept = self.kept_words(guest.then_some(ctx.session_id.as_str()))?;
+        let only_chat = self.only_chat(ctx);
+        let mut kept = self.kept_words(only_chat)?;
+        // The index holds the note on why a line was kept, so a guest's words are looked for in
+        // what the chat saw: a hit must not tell them what the note says.
+        if let Some(query) = query.filter(|_| guest) {
+            only_matching(&mut kept, query);
+        }
         let limit = parse_limit(input)?;
         let status_raw = optional_str(input, "status")?;
         let status = status_raw.map(StatusFilter::parse);
@@ -332,7 +385,7 @@ impl MemoryTools {
         let hits = self
             .store
             .recall_memory(
-                query,
+                query.filter(|_| !guest),
                 &MemorySearchOptions {
                     kinds: kinds.clone(),
                     limit,
@@ -375,8 +428,10 @@ impl MemoryTools {
             ] {
                 shown[name] = line[field].clone();
             }
-            if guest && let Some(shown) = shown.as_object_mut() {
-                // Why it was kept is the agent's own note. A guest gets what the chat already saw.
+            if only_chat.is_some()
+                && let Some(shown) = shown.as_object_mut()
+            {
+                // Why it was kept is the agent's own note. The chat gets what it already saw.
                 shown.remove("title");
                 shown.remove("snippet");
             }
@@ -402,6 +457,8 @@ impl MemoryTools {
                 "hint".into(),
                 json!(if guest {
                     "Nothing kept from this chat matched. A guest's turn searches only what was said in its own chat."
+                } else if only_chat.is_some() {
+                    "Nothing matched. Not everyone in this chat is Family, so what people said in other chats isn't searched here."
                 } else {
                     "Nothing matched; drop a filter or use fewer query words to widen the search."
                 }),
@@ -919,7 +976,7 @@ impl ToolExecutor for MemoryTools {
         vec![
             ToolDescriptor::new(
                 "recall_memory",
-                "Search what I remember: continuity records, diary, friend notes, friend profiles, and `kept_words`, what people said that I'd otherwise have missed: who, their exact words, when and in which chat, kept when each day is read back. What was said in one chat stays there. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Filter by `kinds`, `status`, `friend`, `since` and `until`. Read-only and redacts secrets. A guest's turn finds only the `kept_words` of its own chat.",
+                "Search what I remember: continuity records, diary, friend notes and profiles, and `kept_words`: what people said, word for word, kept from each day read back. A guest's turn, or a mixed group's, finds only its own chat's. For how something stands now (an app, a pull request, a release), check its live source, such as App Store Connect, `gh` or CI; this is history. Hits come newest first, cited like `[obligation:<id> status=pending]`; one marked `newer_entry: <date>` may be out of date. If nothing has every word of `query`, close matches come most relevant first. Read-only and redacts secrets.",
                 json!({
                     "type": "object",
                     "properties": {
