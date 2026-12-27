@@ -68,6 +68,10 @@ pub(crate) fn journal_key(key: &str) -> String {
     format!("{KEY_PREFIX}{key}")
 }
 
+pub(crate) fn turn_key(sense_id: &str, transport: &str, key: &str) -> String {
+    format!("{sense_id}:{transport}:{}", journal_key(key))
+}
+
 impl<'a> Handed<'a> {
     /// The handed message `p` journals, if it is one.
     pub fn of(p: &'a InboundParams) -> Option<Self> {
