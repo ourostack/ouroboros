@@ -1466,6 +1466,9 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         assert!(woken.id.starts_with("left-out-"), "{woken:?}");
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
+        // It is told that it can't check, and which way to lean.
+        let lean = "hearing it twice costs them less than never hearing it";
+        assert_eq!(woken.prompt.contains(lean), !shown, "{woken:?}");
         // They got its words inside something longer. Without being shown that, a wake-up told
         // only that it was left out would send it again.
         let held = Handed {
@@ -1486,10 +1489,18 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         assert_eq!(woken.prompt.contains("Hi Sam"), shown, "{woken:?}");
         assert!(!woken.prompt.contains("something else"), "{woken:?}");
         // In a message that was lost, it may have arrived all the same.
-        for (sense, rule) in [
-            ("imessage", "Do not resend an unconfirmed iMessage"),
-            ("teams", "Read that chat before you send anything"),
-        ] {
+        // A Friend can't read it to check, so it is told that, and which way to lean.
+        let rules = match shown {
+            true => [
+                ("imessage", "Do not resend an unconfirmed iMessage"),
+                ("teams", "Read that chat before you send anything"),
+            ],
+            false => [
+                ("imessage", "isn't sent again: leave it alone"),
+                ("teams", "say they may already have it"),
+            ],
+        };
+        for (sense, rule) in rules {
             let key = format!("lost on {sense}");
             let lost = Handed {
                 key: &key,
@@ -1501,6 +1512,8 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
             let mut woken = woken.unwrap().into_iter();
             let woken = woken.find(|task| task.prompt.contains(rule)).expect(sense);
             assert!(woken.prompt.contains("may not have arrived"), "{woken:?}");
+            let cannot = woken.prompt.contains("You can't read that chat");
+            assert_eq!(cannot, !shown, "{woken:?}");
             assert!(woken.id.starts_with(IN_DOUBT), "{woken:?}");
         }
         // Left out by the next turn, it is in doubt all the same.
