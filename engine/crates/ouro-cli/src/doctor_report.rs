@@ -2427,7 +2427,7 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
                     };
                     out.push(Line {
                         unread: true,
-                        problem: Some(backup.clone()),
+                        problem: Some(format!("{backup} refused")),
                         fix: (status == Some("inconclusive"))
                             .then(|| "retry `ouro-v2 doctor --probe`".into()),
                         ..Line::green("custody", format!("{backup} present; {check}{drift}"))
