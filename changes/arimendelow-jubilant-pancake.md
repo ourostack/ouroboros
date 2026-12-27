@@ -1,0 +1,1 @@
+If your MCP client cancels a request while the agent is answering, or the reply can't be written, the next tool you use in that session tells you when a reply is waiting. Call `check_response` to read it once without sending the request again.
