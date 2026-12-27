@@ -3,7 +3,6 @@
 // ask is answered at intake, with no new session and no model turn.
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { getGlobalDispatcher } from "undici"
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import { didKeyIdentityFromEd25519, ready, type DidKeyIdentity, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
@@ -81,15 +80,16 @@ const plain = (text: string, configuration?: Record<string, unknown>) => ({ mess
 describe("waiting for an A2A answer", () => {
   it("allows a silent older peer both the queue and turn windows at the HTTP layer", async () => {
     const { client, cardUrl } = await agent(async () => ({ response: "answer" }))
-    const dispatch = vi.spyOn(getGlobalDispatcher(), "dispatch")
+    // Node's fetch gives up after five silent minutes, so the waiting POST must not go through it.
+    const viaFetch = vi.spyOn(globalThis, "fetch")
+    const deadline = vi.spyOn(AbortSignal, "timeout")
     try {
-      await sendSealedA2AChat({ cardUrl, text: "work", identity: client, sodium })
-      const posts = dispatch.mock.calls.map(([options]) => options).filter((request) => request.method === "POST")
-      expect(posts).toHaveLength(1)
-      expect(posts[0]?.headersTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
-      expect(posts[0]?.bodyTimeout).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
+      expect((await sendSealedA2AChat({ cardUrl, text: "work", identity: client, sodium })).text).toBe("answer")
+      expect(viaFetch.mock.calls.map(([url]) => url)).toEqual([cardUrl])
+      expect(deadline.mock.calls[0]?.[0]).toBeGreaterThan(2 * A2A_TURN_TIMEOUT_MS)
     } finally {
-      dispatch.mockRestore()
+      viaFetch.mockRestore()
+      deadline.mockRestore()
     }
   })
 
