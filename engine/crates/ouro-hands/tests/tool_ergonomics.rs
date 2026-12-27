@@ -800,7 +800,7 @@ fn edit_file_names_the_whitespace_that_differs() {
     );
     assert_eq!(
         miss,
-        "`old` was not found in main.rs; nothing changed. `old` matches lines 2-3 except for whitespace: line 2 starts with 1 tab in the file but 4 spaces in `old`. Copy the exact whitespace from the file:\n     1\tfn main() {\n     2\t\tlet x = 1;\n     3\t\tprintln!(\"{x}\");\n     4\t}\nread_file with start_line 1 and end_line 4 shows the current text."
+        "`old` was not found in main.rs; nothing changed. `old` matches lines 2-3 except for whitespace: line 2 starts with 1 tab in the file but 4 spaces in `old`. Copy the exact whitespace from the file:\n<outside from=\"the file\">\n     1\tfn main() {\n     2\t\tlet x = 1;\n     3\t\tprintln!(\"{x}\");\n     4\t}\n</outside>\nread_file with start_line 1 and end_line 4 shows the current text."
     );
     assert_eq!(
         read(&dir, "main.rs"),
@@ -826,7 +826,7 @@ fn edit_file_shows_the_closest_lines_and_the_first_difference() {
     );
     assert_eq!(
         miss,
-        "`old` was not found in config.py; nothing changed. The closest text is lines 2-4, where 2 of 3 lines match exactly. The first difference is line 3:\n  file: `HOST = \"0.0.0.0\"`\n  old:  `HOST = \"localhost\"`\n     1\tDEBUG = False\n     2\tPORT = 8080\n     3\tHOST = \"0.0.0.0\"\n     4\tWORKERS = 4\nread_file with start_line 1 and end_line 4 shows the current text."
+        "`old` was not found in config.py; nothing changed. The closest text is lines 2-4, where 2 of 3 lines match exactly. The first difference is line 3:\n  old:  `HOST = \"localhost\"`\n<outside from=\"the file\">\n  file: `HOST = \"0.0.0.0\"`\n     1\tDEBUG = False\n     2\tPORT = 8080\n     3\tHOST = \"0.0.0.0\"\n     4\tWORKERS = 4\n</outside>\nread_file with start_line 1 and end_line 4 shows the current text."
     );
 }
 
@@ -841,7 +841,7 @@ fn edit_file_notices_an_edit_that_is_already_in_place() {
     );
     assert_eq!(
         err(&fs, "edit_file", edit),
-        "`old` was not found in a.txt; nothing changed. `new` already appears at line 2, so this edit may already be in place:\n     1\tone\n     2\tTWO\n     3\tthree\nread_file with start_line 1 and end_line 3 shows the current text."
+        "`old` was not found in a.txt; nothing changed. `new` already appears at line 2, so this edit may already be in place:\n<outside from=\"the file\">\n     1\tone\n     2\tTWO\n     3\tthree\n</outside>\nread_file with start_line 1 and end_line 3 shows the current text."
     );
 }
 
@@ -957,7 +957,7 @@ fn apply_patch_shows_the_closest_lines_for_a_stale_hunk() {
     );
     assert_eq!(
         miss,
-        "patch failed at `app.py` hunk #1: expected context did not match file contents\nThe closest text is lines 4-6, where 2 of 3 lines match exactly. The first difference is line 5:\n  file: `    print(\"hello\")`\n  hunk: `    print(\"hello world\")`\n     3\t\n     4\tdef main():\n     5\t    print(\"hello\")\n     6\t    return 0\nread_file with start_line 2 and end_line 6 shows the current text."
+        "patch failed at `app.py` hunk #1: expected context did not match file contents\nThe closest text is lines 4-6, where 2 of 3 lines match exactly. The first difference is line 5:\n  hunk: `    print(\"hello world\")`\n<outside from=\"the file\">\n  file: `    print(\"hello\")`\n     3\t\n     4\tdef main():\n     5\t    print(\"hello\")\n     6\t    return 0\n</outside>\nread_file with start_line 2 and end_line 6 shows the current text."
     );
     assert_eq!(read(&dir, "app.py"), app);
 }
@@ -971,7 +971,7 @@ fn apply_patch_names_the_whitespace_that_differs() {
     );
     assert_eq!(
         miss,
-        "patch failed at `main.go` hunk #1: expected context did not match file contents\nThe hunk matches lines 1-3 except for whitespace: line 2 starts with 1 tab in the file but 4 spaces in the hunk. Copy the exact whitespace from the file:\n     1\tfunc main() {\n     2\t\tfmt.Println(\"hi\")\n     3\t}\nread_file with start_line 1 and end_line 3 shows the current text."
+        "patch failed at `main.go` hunk #1: expected context did not match file contents\nThe hunk matches lines 1-3 except for whitespace: line 2 starts with 1 tab in the file but 4 spaces in the hunk. Copy the exact whitespace from the file:\n<outside from=\"the file\">\n     1\tfunc main() {\n     2\t\tfmt.Println(\"hi\")\n     3\t}\n</outside>\nread_file with start_line 1 and end_line 3 shows the current text."
     );
 }
 
@@ -982,7 +982,7 @@ fn apply_patch_notices_a_patch_that_is_already_applied() {
     assert!(!patch(&dir, change).is_error);
     assert_eq!(
         patch_err(&dir, change),
-        "patch failed at `a.txt` hunk #1: expected context did not match file contents\nThe hunk's result is already at lines 1-3, so the patch may already be applied:\n     1\talpha\n     2\tBETA\n     3\tgamma"
+        "patch failed at `a.txt` hunk #1: expected context did not match file contents\nThe hunk's result is already at lines 1-3, so the patch may already be applied:\n<outside from=\"the file\">\n     1\talpha\n     2\tBETA\n     3\tgamma\n</outside>"
     );
 }
 
@@ -1023,7 +1023,7 @@ fn apply_patch_explains_hunks_against_the_file_on_disk() {
     );
     assert_eq!(
         miss,
-        "patch failed at `n.txt` hunk #2: expected context did not match file contents\nThe closest text is lines 8-10, where 2 of 3 lines match exactly. The first difference is line 9:\n  file: `line 9`\n  hunk: `line 9 changed`\n     7\tline 7\n     8\tline 8\n     9\tline 9\n    10\tline 10\nread_file with start_line 6 and end_line 10 shows the current text."
+        "patch failed at `n.txt` hunk #2: expected context did not match file contents\nThe closest text is lines 8-10, where 2 of 3 lines match exactly. The first difference is line 9:\n  hunk: `line 9 changed`\n<outside from=\"the file\">\n  file: `line 9`\n     7\tline 7\n     8\tline 8\n     9\tline 9\n    10\tline 10\n</outside>\nread_file with start_line 6 and end_line 10 shows the current text."
     );
     // A hunk whose lines an earlier hunk of the same patch already changed.
     assert_eq!(

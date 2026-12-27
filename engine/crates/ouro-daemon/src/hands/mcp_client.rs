@@ -34,6 +34,7 @@
 
 use crate::ENGINE_VERSION;
 use crate::credentials::CredentialManager;
+use ouro_core::outside::Words;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{
@@ -2892,6 +2893,7 @@ impl McpClientTools {
             content: text,
             is_error: result.is_error,
             media: result.images(),
+            words: Words::Unsaid,
         }
     }
 }
@@ -3034,7 +3036,8 @@ impl ToolExecutor for McpClientTools {
                     normalize_input_schema(&tool.input_schema),
                 )
                 .with_effect(effect, confirm)
-                .refusing_guests();
+                .refusing_guests()
+                .with_outside(format!("the {} tool server", slot.entry.name));
                 listed.in_chat = tool.only_records();
                 out.push(listed);
             }
@@ -3172,7 +3175,10 @@ impl McpClientTools {
                         call.name
                     ));
                 }
-                None => return self.failure(&format!("MCP call failed: {e}")),
+                None => {
+                    let failed = self.failure(&format!("MCP call failed: {e}"));
+                    return failed.with_words(Words::Unsaid);
+                }
             },
         };
 
@@ -3231,10 +3237,12 @@ impl McpClientTools {
                     revival.done, call.name, revival.lost
                 )),
             ),
-            Err(e) => self.failure(&format!(
-                "{head} Ouro {} it and ran the call again, and that failed too: {e}",
-                revival.done
-            )),
+            Err(e) => self
+                .failure(&format!(
+                    "{head} Ouro {} it and ran the call again, and that failed too: {e}",
+                    revival.done
+                ))
+                .with_words(Words::Unsaid),
         }
     }
 }

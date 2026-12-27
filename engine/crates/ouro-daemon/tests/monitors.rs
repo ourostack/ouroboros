@@ -133,7 +133,7 @@ impl World {
             .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
             .find(|b| b["type"] == "tool_result")
             .unwrap();
-        let text = block["content"].as_str().unwrap();
+        let text = ouro_core::outside::unmarked(block["content"].as_str().unwrap());
         let body = serde_json::from_str(text).unwrap_or_else(|_| json!(text));
         (body, block["is_error"].as_bool().unwrap_or(false))
     }
@@ -1202,7 +1202,9 @@ fn a_line_monitor_queues_a_match_that_lands_during_a_wake_and_stops_after_max_wa
     let first = w.scheduler.tick();
     assert_eq!(first.tasks_ran, vec![id.clone()]);
     let prompt = w.model.all().pop().unwrap();
-    assert!(prompt.contains("Matched lines:\nREADY 1\n"), "{prompt}");
+    let marked =
+        "Matched lines:\n<outside from=\"a background command's output\">\nREADY 1\n</outside>\n";
+    assert!(prompt.contains(marked), "{prompt}");
     assert!(!prompt.contains("noise 1\nREADY 2"), "{prompt}");
     assert!(prompt.contains("1 of 2 wakes used"), "{prompt}");
     assert!(prompt.contains(&format!("id `{id}`")), "{prompt}");

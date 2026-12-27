@@ -37,6 +37,7 @@ use ouro_arc::{
     MonitorWake, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, bundle_db_path,
     format_iso8601_utc,
 };
+use ouro_core::outside::mark;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{ContentBlock, Message, OsRng, Role, ToolCall, random_hex};
@@ -1196,7 +1197,8 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         monitor.job_id, monitor.command
     ));
     if !wake.lines.is_empty() {
-        text.push_str(&format!("Matched lines:\n{}\n", wake.lines.join("\n")));
+        let lines = mark("a background command's output", &wake.lines.join("\n"));
+        text.push_str(&format!("Matched lines:\n{lines}\n"));
     }
     if !wake.repeats.is_empty() {
         text.push_str(&format!(
@@ -1214,7 +1216,8 @@ pub(crate) fn wake_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str
         ));
     }
     if !wake.tail.trim().is_empty() {
-        text.push_str(&format!("End of its output:\n{}\n", wake.tail.trim_end()));
+        let tail = mark("a background command's output", wake.tail.trim_end());
+        text.push_str(&format!("End of its output:\n{tail}\n"));
     }
     text.push_str(&still_watching(
         monitor,
@@ -1236,7 +1239,7 @@ fn event_lines(monitor: &JobMonitor, wake: &MonitorWake, task_id: &str) -> Strin
     } else {
         format!(
             "Event (you watch for `{pattern}`):\n{}\n",
-            wake.lines.join("\n")
+            mark("the events log", &wake.lines.join("\n"))
         )
     };
     text.push_str(&still_watching(

@@ -4,6 +4,7 @@ use crate::{
     Daemon, Delivered, TurnRequest, hands::tools, push_line, recent_exchange, resume, send_results,
 };
 use ouro_arc::{ArcStore, REPLY_UNCONFIRMED, SideEffectStatus};
+use ouro_core::outside;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
     CancelToken, Clock, Effect, Message, ToolCall, ToolContext, ToolDescriptor, ToolExecutor,
@@ -72,13 +73,14 @@ impl Owed {
         text: &str,
     ) -> Self {
         let (joined, text) = split_headings(text);
+        let words = outside::unmarked(&text).trim();
         Self {
             message_id,
             joined,
             inbound_key,
-            text: format!("{who}: {text}"),
             // The host joins a burst with newlines.
-            ambiguous: text.trim().contains('\n') || text.matches(['?', '？']).nth(1).is_some(),
+            ambiguous: words.contains('\n') || words.matches(['?', '？']).nth(1).is_some(),
+            text: format!("{who}: {text}"),
             reply: Reply::None,
         }
     }
@@ -86,11 +88,12 @@ impl Owed {
     fn excerpt(&self, redactor: &SecretRedactor) -> String {
         let text = redactor.redact(&self.text);
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        redactor
+        let cut = redactor
             .redact(&neutralize_turn_context_tags(&flat))
             .chars()
             .take(180)
-            .collect()
+            .collect();
+        outside::closed(cut)
     }
 }
 

@@ -657,7 +657,8 @@ impl ToolExecutor for WebSearchTools {
                 }),
             )
             .with_effect(Effect::Write, false)
-            .in_chat(),
+            .in_chat()
+            .with_outside("web search results"),
         ]
     }
 

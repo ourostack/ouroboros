@@ -14,6 +14,7 @@
 //! - Enforces a 2 MiB download cap and 20s deadline.
 
 use crate::amazon;
+use ouro_core::outside::Words;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -514,7 +515,8 @@ impl ToolExecutor for WebTools {
                 }),
             )
             .with_effect(Effect::Write, false)
-            .in_chat(),
+            .in_chat()
+            .with_outside("a web page"),
         ]
     }
 
@@ -529,7 +531,10 @@ impl ToolExecutor for WebTools {
             ));
         }
         match self.fetch_url(&call.input, ctx.trust) {
-            Ok(text) => ToolOutcome::ok(text),
+            Ok(text) => {
+                let url = call.input["url"].as_str().unwrap_or_default().trim();
+                ToolOutcome::ok(text).with_words(Words::From(format!("web page {url}")))
+            }
             Err(err) => ToolOutcome::error(err),
         }
     }
