@@ -1,6 +1,6 @@
 //! Secret redaction applied to logs, telemetry, hook input, errors, and outbound notices.
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::{LazyLock, RwLock};
@@ -185,20 +185,30 @@ fn pattern(re: &str) -> Option<Regex> {
     Regex::new(re).ok()
 }
 
+/// Where a link's address ends and its path or query starts, for the patterns below.
+const ADDRESS: &str =
+    r#"\b((?:[a-z][a-z0-9+.\-]*://[^\s/?\#"'<>`\\|()]+|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?::\d+)?))"#;
+
 /// A link up to its query: its address, then its path and anything after a `#`.
-static LINK: LazyLock<Option<Regex>> = LazyLock::new(|| {
-    pattern(
-        r#"(?i)\b((?:[a-z][a-z0-9+.\-]*://[^\s/?\#"'<>`\\|()]+|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?::\d+)?))([/\#][^\s?"'<>`\\|()]*)"#,
-    )
+static LINK: LazyLock<Option<Regex>> =
+    LazyLock::new(|| pattern(&format!(r#"(?i){ADDRESS}([/\#][^\s?"'<>`\\|()]*)"#)));
+
+/// A link with a query: its address, everything up to the `#` after the query, and what follows.
+static AFTER_QUERY: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    pattern(&format!(
+        r#"(?i){ADDRESS}([^\s\#?"'<>`\\|()]*\?[^\s\#"'<>`\\|()]*)(\#[^\s"'<>`\\|()]*)"#
+    ))
 });
 
-/// A link written inside another one's query, where its slashes are percent-encoded.
+/// A link with its slashes percent-encoded, as inside another one's query: its address, then its
+/// path.
 static LINK_INSIDE: LazyLock<Option<Regex>> = LazyLock::new(|| {
     pattern(
-        r"(?i)\b[a-z][a-z0-9+.\-]*%(?:25)*3a%(?:25)*2f%(?:25)*2f((?:[a-z0-9._~+\-]|%(?:25)*[0-9a-f]{2})+)",
+        r"(?i)\b([a-z][a-z0-9+.\-]*(?::|%(?:25)*3a)%(?:25)*2f%(?:25)*2f[a-z0-9._\-]+(?:(?::|%(?:25)*3a)\d+)?|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?:(?::|%(?:25)*3a)\d+)?)(%(?:25)*(?:2f|23)(?:[a-z0-9._~+\-]|%(?:25)*[0-9a-f]{2})*)",
     )
 });
 
+static SLASH: LazyLock<Option<Regex>> = LazyLock::new(|| pattern(r"[/\#]"));
 static SLASH_INSIDE: LazyLock<Option<Regex>> =
     LazyLock::new(|| pattern(r"(?i)%(?:25)*(?:2f|23|3f)"));
 
@@ -209,12 +219,16 @@ static RECORD_ID: LazyLock<Option<Regex>> = LazyLock::new(|| {
     )
 });
 
+static WORD: LazyLock<Option<Regex>> =
+    LazyLock::new(|| pattern("[A-Z]?[a-z]{2,}|[A-Z]{2,}|[0-9]{3,}"));
+
 static HASH: LazyLock<Option<Regex>> =
-    LazyLock::new(|| pattern(r"(?i)\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b"));
+    // A diff's link adds the line: `diff-<hash>R12`, `<hash>_10_12`.
+    LazyLock::new(|| pattern(r"(?i)\b(?:[0-9a-f]{64}|[0-9a-f]{40})(?:\b|[lr]\d+|_)"));
 
 /// Where a path holds commit hashes and digests, wherever the site is.
 const HASH_PLACES: &[&str] = &[
-    "commit", "commits", "tree", "blob", "blobs", "raw", "sha256",
+    "commit", "commits", "tree", "blob", "blobs", "compare", "diff", "diffs", "sha256",
 ];
 const CODE_HOSTS: &[&str] = &[
     "github.com",
@@ -231,41 +245,67 @@ const DOCUMENT_HOSTS: &[&str] = &[
     "notion.so",
 ];
 
-/// Where a record's id is the key: whoever has the link is let in.
+/// Where whoever has the link is let in, so even a record's id is a key.
 const DOORS: &[&str] = &[
-    "s", "share", "shared", "invite", "invites", "join", "link", "links", "token", "secret",
-    "private", "ics", "feed", "webhook", "webhooks", "hooks", "magic", "reset", "verify",
+    "s",
+    "share",
+    "shared",
+    "invite",
+    "invites",
+    "invitation",
+    "invitations",
+    "join",
+    "link",
+    "links",
+    "token",
+    "secret",
+    "private",
+    "calendar",
+    "ics",
+    "feed",
+    "webhook",
+    "webhooks",
+    "hooks",
+    "magic",
+    "reset",
+    "verify",
 ];
 
 /// `text` with every long random part of a link's path replaced by [`LINK_KEY`]. The rest of the
 /// link stays, and so do long names, commit hashes and document ids.
 pub fn hide_link_keys(text: &str) -> String {
-    let (Some(link), Some(inside), Some(slash)) = (&*LINK, &*LINK_INSIDE, &*SLASH_INSIDE) else {
+    let (Some(link), Some(after), Some(inside)) = (&*LINK, &*AFTER_QUERY, &*LINK_INSIDE) else {
         return text.to_string();
     };
-    let text = inside.replace_all(text, |link: &regex::Captures<'_>| {
-        let (whole, rest) = (&link[0], &link[1]);
-        let start = whole.len() - rest.len();
-        let end = slash.find(rest).map_or(rest.len(), |s| s.start());
-        let host = &rest[..end];
-        format!(
-            "{}{host}{}",
-            &whole[..start],
-            hide_in_path(host, &rest[end..], slash)
-        )
-    });
-    let Some(plain) = pattern("[/#]") else {
-        return text.into_owned();
+    let (Some(slash), Some(slash_inside)) = (&*SLASH, &*SLASH_INSIDE) else {
+        return text.to_string();
     };
-    let shown = link.replace_all(&text, |link: &regex::Captures<'_>| {
-        format!("{}{}", &link[1], hide_in_path(&link[1], &link[2], &plain))
+    let text = inside.replace_all(text, |link: &Captures<'_>| {
+        let shown = hide_in_path(&link[1], &link[2], slash_inside);
+        format!("{}{shown}", &link[1])
+    });
+    let text = after.replace_all(&text, |link: &Captures<'_>| {
+        let shown = hide_in_path(&link[1], &link[3], slash);
+        format!("{}{}{shown}", &link[1], &link[2])
+    });
+    let shown = link.replace_all(&text, |link: &Captures<'_>| {
+        let before = &text[..link.get(0).map_or(0, |all| all.start())];
+        // A folder on this machine can be named like a site: `/Users/sam/notes.app/`, `ada.ouro/`.
+        let folder = !link[1].contains("://")
+            && (before.ends_with('/') && !before.ends_with("//") || link[1].ends_with(".ouro"));
+        if folder {
+            return link[0].to_string();
+        }
+        format!("{}{}", &link[1], hide_in_path(&link[1], &link[2], slash))
     });
     shown.into_owned()
 }
 
-/// `path` with its keys hidden, its parts parted by `slash`.
-fn hide_in_path(host: &str, path: &str, slash: &Regex) -> String {
-    let host = host.rsplit(['/', '@']).next().unwrap_or(host);
+/// `path` with its keys hidden, its parts parted by `slash`. `address` is what the link has before
+/// its path.
+fn hide_in_path(address: &str, path: &str, slash: &Regex) -> String {
+    let address = percent_decoded(address);
+    let host = address.rsplit(['/', '@']).next().unwrap_or(&address);
     let host = host.split(':').next().unwrap_or(host).to_lowercase();
     let on = |sites: &[&str]| {
         let mut sites = sites.iter();
@@ -277,23 +317,28 @@ fn hide_in_path(host: &str, path: &str, slash: &Regex) -> String {
     if on(DOCUMENT_HOSTS) {
         return path.to_string();
     }
-    let (mut hashes, mut door) = (on(CODE_HOSTS), false);
+    let is_door = |name: &str| DOORS.contains(&name.to_lowercase().as_str());
+    // `share.example/<id>`, `/join/<id>` and `/<id>/feed.ics` all let someone in.
+    let door = host.split('.').next().is_some_and(is_door)
+        || slash.split(path).any(|part| part.split('.').any(is_door));
+    let (mut hashes, mut behind_door) = (on(CODE_HOSTS), false);
     let mut shown = String::new();
     let mut at = 0;
     let ends = slash.find_iter(path).map(|s| (s.start(), s.end()));
     for (end, next) in ends.chain([(path.len(), path.len())]) {
         let part = &path[at..end];
-        shown.push_str(&hide_in_part(part, hashes, door));
+        shown.push_str(&hide_in_part(part, hashes, door, behind_door));
         shown.push_str(&path[end..next]);
-        let name = part.to_lowercase();
-        hashes |= HASH_PLACES.contains(&name.as_str());
-        door |= DOORS.contains(&name.as_str());
+        hashes |= HASH_PLACES.contains(&part.to_lowercase().as_str());
+        behind_door = is_door(part);
         at = next;
     }
     shown
 }
 
-fn hide_in_part(part: &str, hashes: bool, door: bool) -> Cow<'_, str> {
+/// `door` is whether the link lets someone in, and `behind_door` whether what says so is right
+/// before `part`, where even a run of letters that could be a name is a key.
+fn hide_in_part(part: &str, hashes: bool, door: bool, behind_door: bool) -> Cow<'_, str> {
     let in_key = |c: char| c.is_ascii_alphanumeric() || "-_+/=".contains(c);
     let decoded = percent_decoded(part);
     let is_key = |run: &str| {
@@ -306,7 +351,8 @@ fn hide_in_part(part: &str, hashes: bool, door: bool) -> Cow<'_, str> {
                 left = Cow::Owned(id.replace_all(&left, "").into_owned());
             }
         }
-        left.len() >= SHORTEST_LINK_KEY && looks_random(&left)
+        let one_run = || behind_door && left.chars().all(|c| c.is_ascii_alphanumeric());
+        left.len() >= SHORTEST_LINK_KEY && (one_run() || looks_random(&left))
     };
     if !decoded.split(|c| !in_key(c)).any(is_key) {
         return Cow::Borrowed(part);
@@ -319,37 +365,43 @@ fn hide_in_part(part: &str, hashes: bool, door: bool) -> Cow<'_, str> {
             .len();
         return Cow::Owned(format!("{LINK_KEY}{}", &part[end..]));
     }
-    let keys = part.split(|c| !in_key(c)).filter(|run| is_key(run));
-    Cow::Owned(keys.fold(part.to_string(), |shown, key| shown.replace(key, LINK_KEY)))
+    let mut shown = String::new();
+    for piece in part.split_inclusive(|c| !in_key(c)) {
+        let run = piece.trim_end_matches(|c| !in_key(c));
+        shown.push_str(if is_key(run) { LINK_KEY } else { run });
+        shown.push_str(&piece[run.len()..]);
+    }
+    Cow::Owned(shown)
 }
 
-/// `part` without its percent-encoding, however many times it was encoded.
+/// `part` without its percent-encoding, however many times it was encoded: `%252541` is `A`.
 fn percent_decoded(part: &str) -> Cow<'_, str> {
-    let mut text = Cow::Borrowed(part);
-    loop {
-        let bytes = text.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut at = 0;
-        while at < bytes.len() {
-            let code = (bytes[at] == b'%')
-                .then(|| text.get(at + 1..at + 3))
-                .flatten()
-                .filter(|code| code.bytes().all(|b| b.is_ascii_hexdigit()))
-                .and_then(|code| u8::from_str_radix(code, 16).ok());
-            out.push(code.unwrap_or(bytes[at]));
-            at += if code.is_some() { 3 } else { 1 };
-        }
-        if out.len() == bytes.len() {
-            return text;
-        }
-        text = Cow::Owned(String::from_utf8_lossy(&out).into_owned());
+    if !part.contains('%') {
+        return Cow::Borrowed(part);
     }
+    let bytes = part.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let mut code = at + 1;
+        while bytes[at] == b'%' && bytes[code..].starts_with(b"25") {
+            code += 2;
+        }
+        let byte = (bytes[at] == b'%')
+            .then(|| part.get(code..code + 2))
+            .flatten()
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(byte.unwrap_or(bytes[at]));
+        at = if byte.is_some() { code + 2 } else { code };
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Whether `run` reads as drawn at random and not as words, a name or a number: it keeps changing
 /// between small letters, capitals and digits. The shares were set on 27 December 2026 by trying
-/// them on made-up keys (at 22 characters about 1 in 80 looks like a name; at 43, about 1 in
-/// 2,000) and on the 19,108 links in this repository and Slugger's desk (143 were hidden, most of
+/// them on made-up keys (at 22 characters about 1 in 100 looks like a name, 1 in 20 when it is
+/// all letters; at 43, about 1 in 2,000 and 1 in 100) and on the 19,108 links in this repository and Slugger's desk (143 were hidden, most of
 /// them random ids).
 fn looks_random(run: &str) -> bool {
     #[derive(Clone, Copy, PartialEq)]
@@ -388,13 +440,29 @@ fn looks_random(run: &str) -> bool {
         .iter()
         .any(|k| matches!(k, Some(Kind::Small | Kind::Capital)));
     let few_words = letters && in_words * 2 < known;
+    let few_changes = changes * 5 < pairs.max(1);
     if signs * 8 >= run.len() {
         // Hyphens this often join words.
         return changes * 10 >= pairs * 3 && few_words;
     }
-    // Words run together (`GettingStartedWithSwiftUI6`) change kind often too.
-    let run_together = with_digit < 2 && in_words * 3 >= known * 2;
-    (changes * 5 >= pairs.max(1) && !run_together) || few_words || with_digit >= 3
+    if few_words || with_digit >= 3 {
+        return true;
+    }
+    // Words run together (`GettingStartedWithSwiftUI6`) change kind often too, but a word can be
+    // said: it has a vowel.
+    if with_digit < 2 && kinds.contains(&Some(Kind::Small)) && kinds.contains(&Some(Kind::Capital))
+    {
+        return said(run) * 4 < known * 3;
+    }
+    !few_changes && !(with_digit < 2 && in_words * 3 >= known * 2)
+}
+
+/// How many characters of `run` are in words that can be said, or in numbers.
+fn said(run: &str) -> usize {
+    let Some(word) = &*WORD else { return 0 };
+    let words = word.find_iter(run).map(|w| w.as_str());
+    let vowel = |c: char| "aeiouyAEIOUY".contains(c) || c.is_ascii_digit();
+    words.filter(|w| w.contains(vowel)).map(str::len).sum()
 }
 
 /// Whether `c` is invisible, a blank other than a space, or reorders the text around it.
@@ -464,6 +532,34 @@ mod link_key_tests {
                 "https://plans.example/share/KEY",
             ),
             (
+                format!("https://plans.example/a?b=1#{KEY}"),
+                "https://plans.example/a?b=1#KEY",
+            ),
+            (
+                "https://plans.example/invitations/3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35".into(),
+                "https://plans.example/invitations/KEY",
+            ),
+            (
+                "https://plans.example/u/3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35/feed.ics".into(),
+                "https://plans.example/u/KEY/feed.ics",
+            ),
+            (
+                "https://share.example/3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35".into(),
+                "https://share.example/KEY",
+            ),
+            (
+                format!("https://paste.example/raw/{HEX_KEY}"),
+                "https://paste.example/raw/KEY",
+            ),
+            (
+                "https://plans.example/join/qwhzkvmxtrbnplsdgfcj".into(),
+                "https://plans.example/join/KEY",
+            ),
+            (
+                "https://plans.example/QxZbTrkWmNvPqLsHdGfKtB".into(),
+                "https://plans.example/KEY",
+            ),
+            (
                 format!("https://go.example/?to=https://plans.example/s/{KEY}&x=1"),
                 "https://go.example/?to=https://plans.example/s/KEY&x=1",
             ),
@@ -500,12 +596,44 @@ mod link_key_tests {
     }
 
     #[test]
+    fn a_link_with_only_its_slashes_encoded_loses_its_key() {
+        for start in [
+            "https://go.example/?u=https:%2F%2Fplans.example%2Fs%2F",
+            "https://go.example/?u=plans.example%2Fs%2F",
+            "https://plans.example%2Fs%2F",
+            "https%253A%252F%252Fplans.example%253A8080%252Fs%252F",
+        ] {
+            assert_eq!(
+                hide_link_keys(&format!("{start}{KEY}")),
+                format!("{start}{LINK_KEY}")
+            );
+        }
+        let commit =
+            "https%3A%2F%2Fgithub.com%2Fo%2Fr%2Fpull%2F852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90";
+        assert_eq!(hide_link_keys(commit), commit);
+    }
+
+    /// A message can be long, and somebody else writes it.
+    #[test]
+    fn a_long_run_of_encoding_is_read_once() {
+        let long = format!("https://plans.example/{}41", "%25".repeat(10_000));
+        assert_eq!(hide_link_keys(&long), long);
+        assert_eq!(percent_decoded("%252541%zz%25%"), "A%zz%%");
+    }
+
+    #[test]
     fn long_ordinary_paths_read_normally() {
         for link in [
             "https://github.com/ourostack/ouroboros/commit/852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90",
             "https://github.com/o/r/compare/852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90...bd9f5ed45a1b2c3d4e5f60718293a4b5c6d7e8f9",
             "https://raw.githubusercontent.com/o/r/852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90/a/README.md",
             "https://code.example/o/r/blob/852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90/src/lib.rs#L10-L20",
+            "https://github.com/o/r/pull/5/files#diff-9f3b07c2e85d41a6b07e2c94d1f8365a7be02d94c61f5a38e7b20c9d4f1683aeR12",
+            "https://code.example/o/r/compare/852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90...bd9f5ed45a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "https://code.example/o/r/diffs#852aed40b1c2d3e4f5a60718293a4b5c6d7e8f90_10_12",
+            "ada.ouro/state/9f3b07c2e85d41a6b07e2c94d1f8365a.json",
+            "/Users/sam/notes.app/9f3b07c2e85d41a6b07e2c94d1f8365a.json",
+            "https://docs.example/RecipeDialogAddToShoppingList",
             "https://docs.google.com/document/d/1q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQd7/edit",
             "https://notes.example/pages/3f2b8c1e-5d47-4a90-b6e2-71c09d8f4a35",
             "https://meals.example/recipes/cmuj4x2k90001abcd7f3h1z9q",

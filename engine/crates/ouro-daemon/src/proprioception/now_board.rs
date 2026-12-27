@@ -549,7 +549,7 @@ impl View<'_> {
                 if (self.whole || theirs) && (soon || unkept.is_some()) {
                     let promise = Due {
                         friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
-                        title: title(&r.body).unwrap_or(&r.id).to_string(),
+                        title: hide_link_keys(title(&r.body).unwrap_or(&r.id)),
                         id: r.id,
                         day: at.map(day_from_ms),
                         overdue: at.is_some_and(|at| at < now_ms),

@@ -1636,17 +1636,28 @@ fn another_sessions_message_joins_the_turn_running_in_the_chat() {
     }
 }
 
-/// What a Family session reads with `tool`.
-fn read(world: &World, tool: &str, input: Value) -> Value {
-    let call = ToolCall {
-        id: "read".into(),
-        name: tool.into(),
-        input,
-    };
-    let out = (world.daemon).run_tool_unattended("cli:reader", Trust::Family, &call);
-    let out = out.unwrap();
-    assert!(!out.is_error, "{}", out.content);
-    serde_json::from_str(&out.content).unwrap()
+/// What a Family turn in `session` reads with `tool`.
+fn read(world: &World, session: &str, tool: &str, input: Value) -> Value {
+    let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
+    req.trust = Trust::Family;
+    // The clock stands still here, so a session's second turn would count as its first again.
+    req.inbound_key = Some(format!("read:{session}:{tool}"));
+    let executor: Arc<dyn ModelExecutor> = world.model.clone();
+    world.daemon.run_turn_arc(&req, executor).unwrap();
+    let requests = world.model.requests.lock().unwrap();
+    let blocks = requests.iter().flat_map(|r| &r.messages);
+    let result = blocks.flat_map(|m| &m.content).filter_map(|b| match b {
+        ouro_core::ContentBlock::ToolResult {
+            content, is_error, ..
+        } => {
+            assert!(!is_error, "{content:?}");
+            Some(serde_json::to_value(content).unwrap())
+        }
+        _ => None,
+    });
+    let result = result.last().unwrap();
+    let text = result.as_str().or_else(|| result[0]["text"].as_str());
+    serde_json::from_str(text.unwrap()).unwrap()
 }
 
 #[test]
@@ -1664,6 +1675,7 @@ fn a_handed_message_is_listed_by_the_session_that_sent_it_and_not_as_the_persons
 
     let peek = read(
         &world,
+        "cli:reader",
         "peek_session",
         json!({"session": "imessage:chat-15"}),
     );
@@ -1702,12 +1714,19 @@ fn only_other_sessions_read_a_private_link_without_its_key() {
 
     let peek = read(
         &world,
+        "cli:reader",
         "peek_session",
         json!({"session": "imessage:chat-16"}),
     );
     assert_eq!(peek["newest_first"][0]["text"], shown, "{peek}");
+    let how = peek["hidden"].as_str().unwrap();
+    assert!(how.contains("ouro-v2 sessions --message"), "{how}");
+    // The chat that has the link still reads it whole.
+    let chat = "imessage:chat-16";
+    let own = read(&world, chat, "peek_session", json!({"session": chat})).to_string();
+    assert!(own.contains(&text) && !own.contains("REDACTED"), "{own}");
     let sql = "SELECT text FROM side_effect_journal WHERE kind = 'sense.outbound'";
-    let rows = read(&world, "arc_query", json!({"sql": sql})).to_string();
+    let rows = read(&world, "cli:reader", "arc_query", json!({"sql": sql})).to_string();
     assert!(rows.contains(shown) && !rows.contains(KEY), "{rows}");
 
     let mut req = TurnRequest::new("cli:another", "Anything new?");
