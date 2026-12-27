@@ -37,8 +37,8 @@ use crate::composed_ui::{ViewSnapshot, build_view};
 use crate::credentials::{CredentialLookup, CredentialManager};
 use crate::hands::outbound_record::OutboundRecorder;
 use crate::hands::tools::{
-    BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner,
-    build_base_tools_with_credentials,
+    BaseToolsSpec, BundleExtensions, DaemonSubagentRuntime, DaemonSubagentSpawner, TurnTools,
+    build_turn_tools,
 };
 use crate::heart::refused_sign_in::{SignIns, Waiter, WaitsForSignIn};
 use crate::heart::schedule_tools::HabitRunnerSlot;
@@ -50,7 +50,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ouro_arc::{
     ArcError, ArcStore, DebouncedSnapshotExporter, ExportOptions, ExportReceipt,
-    FencedHistoryCommit, HabitInput, ImportReceipt, InboundEvent, KIND_OBLIGATIONS,
+    FencedHistoryCommit, HabitInput, HabitOrigin, ImportReceipt, InboundEvent, KIND_OBLIGATIONS,
     KIND_OBLIGATIONS_INNER, TYPED_KINDS, TurnStart, bundle_db_path, export_snapshots_with_options,
     import_v1_arc, update_bundle_runtime_version,
 };
@@ -384,6 +384,9 @@ pub struct TurnRequest {
     /// Where `send_message` reaches this conversation mid-turn, rendered into `<turn_context>` as
     /// `reply_to:`.
     pub reply_to: Option<ReplyTo>,
+    /// For the habit's private evidence only. Never bind its requester as this turn's sender.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    habit_origin: Option<HabitOrigin>,
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
@@ -416,6 +419,7 @@ impl TurnRequest {
             media: Vec::new(),
             group: None,
             reply_to: None,
+            habit_origin: None,
             clean_context: false,
             beside: None,
         }
@@ -653,7 +657,7 @@ struct SharedState {
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
     exporter: Arc<DebouncedSnapshotExporter>,
-    base_tools: Arc<dyn ToolExecutor>,
+    base_tools: Arc<TurnTools>,
 }
 
 /// One version of the bundle the daemon has run on, with the extensions loaded from it.
@@ -2697,7 +2701,7 @@ impl Daemon {
             dirty_exporter.mark_dirty();
         });
         let extensions = Arc::clone(&self.versions.latest().extensions);
-        let (built_tools, jobs) = build_base_tools_with_credentials(
+        let (built_tools, jobs) = build_turn_tools(
             BaseToolsSpec {
                 bundle_root: self.bundle().root(),
                 workspace_root: &self.workspace_root,
@@ -2721,7 +2725,11 @@ impl Daemon {
         // Reconcile orphaned background jobs and interrupted sub-agents on first live boot.
         let _ = jobs.reconcile();
         let _ = DaemonSubagentSpawner::reconcile_interrupted(&arc);
-        let base_tools = self.custom_tools.clone().unwrap_or(built_tools);
+        let base_tools = Arc::new(
+            self.custom_tools
+                .clone()
+                .map_or(built_tools, TurnTools::Custom),
+        );
         let runner = Arc::new(LiveHabitRunner {
             versions: Arc::clone(&self.versions),
             instructions: Arc::clone(&self.instructions),
@@ -2893,7 +2901,7 @@ impl Daemon {
         trust: Trust,
         call: &ouro_core::ToolCall,
     ) -> Result<ouro_core::ToolOutcome> {
-        let tools = self.live_tools(self.ensure_state()?);
+        let tools = self.live_tools(self.ensure_state()?, None);
         let desc = tools
             .descriptors()
             .into_iter()
@@ -2943,7 +2951,7 @@ impl Daemon {
             input: call.input.clone(),
         };
         let state = self.ensure_state().map_err(|e| e.to_string())?;
-        let out = state.base_tools.execute(&made, &ctx);
+        let out = state.base_tools.for_turn(None).execute(&made, &ctx);
         if out.is_error {
             Err(out.content)
         } else {
@@ -2953,7 +2961,7 @@ impl Daemon {
 
     /// Returns the sorted tool descriptors available to turns in this daemon.
     pub fn tool_descriptors(&self) -> Result<Vec<ouro_core::ToolDescriptor>> {
-        let mut descs = self.ensure_state()?.base_tools.descriptors();
+        let mut descs = self.ensure_state()?.base_tools.for_turn(None).descriptors();
         sort_tool_descriptors(&mut descs);
         Ok(descs)
     }
@@ -4669,6 +4677,7 @@ impl Daemon {
         let cfg = self.subagent_turn_config(&req, &model_name, &evidence);
         let allowed_tools: Vec<String> = shared
             .base_tools
+            .for_turn(None)
             .descriptors()
             .into_iter()
             .filter(|d| d.name != "shell" || trust >= Trust::Friend)
@@ -4683,7 +4692,7 @@ impl Daemon {
             #[cfg(windows)]
             foreground: self.foreground_scope(parent_session),
             model,
-            tools: self.live_tools(shared),
+            tools: self.live_tools(shared, None),
             policy: self.policy.clone(),
             hooks,
             redactor: Arc::clone(&self.redactor),
@@ -5460,6 +5469,9 @@ impl Daemon {
             lines.push(self.redactor.redact(&neutralize_turn_context_tags(&line)));
         }
         lines.push(format!("sense: {sense}"));
+        if let Some(line) = req.habit_evidence(&self.redactor) {
+            lines.push(line);
+        }
         if let Some((_, _, tips)) = MID_TURN_CHATS.iter().find(|(id, ..)| *id == sense)
             && !tips.is_empty()
         {
@@ -5814,6 +5826,11 @@ impl Daemon {
                    FROM inbound_journal WHERE idempotency_key = ?1";
         let asked = (req.inbound_key.as_deref()).and_then(|key| {
             let arc = self.arc_store().ok()?;
+            let key = if req.beside.is_some() {
+                key.strip_prefix("side:").unwrap_or(key)
+            } else {
+                key
+            };
             arc.find_payload(sql, &[ouro_arc::answers(key)]).ok()?
         });
         let times = asked.as_ref().and_then(Value::as_array).into_iter();
@@ -5862,7 +5879,9 @@ impl Daemon {
     fn conversation_turn_config(&self, req: &TurnRequest, model: &str) -> TurnConfig {
         let mut cfg = self.lane_turn_config(req, model);
         cfg.system = ouro_mind::prompt::assemble_cache_friendly(&self.prompt_input(&cfg)).system;
-        cfg.waiting = waiting(req, self.asked_at(req));
+        if req.reply_to.is_some() {
+            cfg.waiting = waiting(req, self.asked_at(req));
+        }
         cfg.rest_enabled = true;
         cfg.chat = req.reply_to.as_ref().map(|to| json!({
             "sense": to.sense, "conversation_id": to.conversation_id, "message_id": to.message_id,
@@ -6613,6 +6632,7 @@ impl Daemon {
         };
         let hooks = Arc::new(self.hooks()?);
         let child_model = child_model.filter(|_| req.beside.is_none());
+        let mut cfg = self.conversation_turn_config(req, model_name);
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
             rest.clone()
@@ -6629,13 +6649,16 @@ impl Daemon {
                             &hooks,
                             self.subagent_turn_config(req, model_name, &evidence),
                             child_model,
+                            self.new_habit_origin(
+                                req,
+                                cfg.waiting.as_ref().map(|w| w.wait.since_ms),
+                            ),
                         ),
                     )),
                     Arc::clone(&chat_history) as Arc<dyn ToolExecutor>,
                 ])),
             )
         };
-        let mut cfg = self.conversation_turn_config(req, model_name);
         if cut_off.is_some() {
             resume::restore_imessage_calls(&history, key, &cfg);
             wrote_already(&mut cfg, &resume::delivered(&history, key));
@@ -7041,11 +7064,12 @@ impl Daemon {
         hooks: &Arc<Hooks>,
         cfg_preview: TurnConfig,
         child_model: Option<Arc<dyn ModelExecutor>>,
+        origin: Option<HabitOrigin>,
     ) -> Arc<dyn ToolExecutor> {
-        if self.custom_tools.is_some() {
-            return Arc::clone(&shared.base_tools);
+        if let Some(custom) = &self.custom_tools {
+            return Arc::clone(custom);
         }
-        let base = self.live_tools(shared);
+        let base = self.live_tools(shared, origin);
         let Some(model) = child_model else {
             return base;
         };
@@ -7102,8 +7126,12 @@ impl Daemon {
         })
     }
 
-    fn live_tools(&self, shared: &SharedState) -> Arc<dyn ToolExecutor> {
-        let tools = Arc::clone(&shared.base_tools);
+    fn live_tools(
+        &self,
+        shared: &SharedState,
+        origin: Option<HabitOrigin>,
+    ) -> Arc<dyn ToolExecutor> {
+        let tools = shared.base_tools.for_turn(origin);
         self.versions.live_tools(tools, &self.sink, &self.clock)
     }
 
@@ -7268,6 +7296,10 @@ impl Daemon {
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        let habit_origin = match self.resumed_habit_origin(&shared.arc, original_key.as_deref()) {
+            Ok(origin) => origin,
+            Err(err) => return early_err(err.into()),
+        };
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7277,6 +7309,7 @@ impl Daemon {
             Some(opened),
             &mut evidence,
         ));
+        let mut cfg = self.conversation_turn_config(req, &model_name);
         let active_tools = self.with_experiments(
             shared,
             &req.session,
@@ -7287,11 +7320,11 @@ impl Daemon {
                     &hooks,
                     self.subagent_turn_config(req, &model_name, &evidence),
                     child_model,
+                    habit_origin,
                 )),
             ])),
         );
         // The resumed turn goes on under the evidence its own user message already carries.
-        let mut cfg = self.conversation_turn_config(req, &model_name);
         wrote_already(&mut cfg, &deliveries(&history[opened..]));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
@@ -9389,7 +9422,7 @@ mod skill_usage_tests {
         let daemon = Daemon::open(&root).unwrap();
         let shared = daemon.ensure_state().unwrap();
         // No skill was edited since boot: the turn's tools still count skill loads.
-        let tools = daemon.live_tools(shared);
+        let tools = daemon.live_tools(shared, None);
         let ctx = ToolContext {
             bundle_id: "synthetic".into(),
             session_id: "s1".into(),
