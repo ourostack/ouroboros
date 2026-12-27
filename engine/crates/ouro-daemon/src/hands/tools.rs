@@ -606,10 +606,12 @@ impl DaemonTools {
         let session = required_str(input, "session")?;
         let guidance = required_str(input, "guidance")?;
         // A person's words count as theirs, whichever session brings them.
-        let said_by = input["said_by"]
-            .as_str()
-            .is_some_and(|who| !who.trim().is_empty());
-        let urgent = said_by || input["urgent"] == true;
+        let said_by = (input["said_by"].as_str().map(str::trim)).filter(|who| !who.is_empty());
+        let urgent = said_by.is_some() || input["urgent"] == true;
+        let guidance = &match said_by {
+            Some(who) => format!("{who} said: {guidance}"),
+            None => guidance.to_string(),
+        };
         let store = self
             .store
             .as_ref()
@@ -665,7 +667,7 @@ impl DaemonTools {
             "seen": if running && urgent {
                 "before its running turn's next step, instead of any call to act that it hasn't started; nobody in the chat sees it"
             } else if running {
-                "before its running turn's next step, after the calls it has already decided on; if that is too late, send it again with `urgent`. Nobody in the chat sees it"
+                "before its running turn's next step, after the calls it has already decided on (`urgent` puts a note ahead of those); nobody in the chat sees it"
             } else {
                 "when it next runs; nobody in the chat sees it"
             },
@@ -2103,7 +2105,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "steer_session",
-                "Tap another of your sessions on the shoulder with guidance (\"already answered Sam, skip it\", \"I told Pat you'd send the deck\"). A running turn makes the calls it has decided on, then reads it before its next step, unless you set `said_by` or `urgent`; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
+                "Tap another of your sessions on the shoulder with guidance (\"I told Pat you'd send the deck\"). A running turn makes the calls it has decided on, then reads it before its next step, unless you set `said_by` or `urgent`; an idle session, at the start of its next turn. Check the returned `id` in `peek_session`: `steer_undelivered` means the model refused the turn before it read the note, so the note won't run later. Nobody in its chat sees it. Family trust.",
                 json!({
                     "type": "object",
                     "required": ["session", "guidance"],
@@ -2111,7 +2113,7 @@ impl ToolExecutor for DaemonTools {
                         "session": {"type": "string", "description": "The session to steer, by its name or its id on the now board (`imessage chat with Pat` or `imessage:any;+;421f…`). A name several share means the one newest on your board; the result lists the rest in `same_name`. A whole id is quickest: a whole piece of one between its colons (`stock` for `scheduled:stock`, but not `sto`) asks your other machines first, which takes 10 to 20 seconds, and works only when it fits one session."},
                         "guidance": {"type": "string", "description": "What it should know or do. Give a person's exact words and what they were about; mark any idea of your own as yours."},
                         "said_by": {"type": "string", "description": "Whose words these are, when you're passing on what a person said. They count as if that person wrote there: the running turn reads them before it acts again."},
-                        "urgent": {"type": "boolean", "description": "Set it when your own note can't wait for the calls that turn has already decided on, such as \"that's the wrong account\". The ones that act and haven't started are skipped, so leave it out for news."},
+                        "urgent": {"type": "boolean", "description": "Set it when your own note can't wait for the calls that turn has already decided on, such as \"I already answered Sam, skip it\". The ones that act and haven't started are skipped, so leave it out for news."},
                         "on": {"type": "string", "description": "The machine whose session you mean, when several have one with this name. A chat is always steered where its sense is."}
                     }
                 }),

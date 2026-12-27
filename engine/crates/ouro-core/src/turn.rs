@@ -50,7 +50,7 @@ pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
 /// Result text for calls skipped because guidance arrived before a consequential call ran.
-const STEERED_SKIP: &str = "new guidance from the user arrived before this ran; re-plan with it";
+const STEERED_SKIP: &str = "new guidance arrived before this ran; re-plan with it";
 
 /// Added when the skipped call could have said it is safe to finish first.
 const STEERED_FINISH: &str = "If it still stands, run it now; with `repeatable: true` a call that is safe to run twice is finished before new guidance is read";

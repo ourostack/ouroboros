@@ -493,8 +493,8 @@ impl SubagentTools {
             let state = self.spawner.wait_timeout(handle, left.min(WAIT_SLICE));
             let interrupted = if cancel.is_cancelled() {
                 Some("your turn was cancelled")
-            } else if cancel.has_steering() {
-                Some("new guidance from the user arrived")
+            } else if cancel.has_unread() {
+                Some("new guidance arrived")
             } else {
                 None
             };
@@ -552,7 +552,7 @@ impl ToolExecutor for SubagentTools {
         ));
         all.push(ToolDescriptor::new(
             "subagent_wait",
-            "Wait for a child agent to finish and return its result: status, summary, and the ids of the tool calls that back it. Blocks for up to timeout_ms (default 300000, at most 600000), and returns early if your turn is cancelled or new guidance from the user arrives. If the child is still running when the wait ends, it says so and you can wait again.",
+            "Wait for a child agent to finish and return its result: status, summary, and the ids of the tool calls that back it. Blocks for up to timeout_ms (default 300000, at most 600000), and returns early if your turn is cancelled or new guidance arrives. If the child is still running when the wait ends, it says so and you can wait again.",
             json!({
                 "type": "object",
                 "required": ["id"],
