@@ -46,7 +46,8 @@ pub use landlock::{
     write_rights,
 };
 pub use paths::{
-    ResolvedPaths, canonical, protected_folders, resolve as resolve_paths, system_read_paths,
+    ResolvedPaths, canonical, open_plain, protected_folders, resolve as resolve_paths,
+    system_read_paths,
 };
 pub use probe::{
     CanaryResult, Capabilities, ContainerObservation, ContainerProbe, HostOs, LandlockProbe,
@@ -170,6 +171,10 @@ impl Sandbox {
         cmd.env
             .push(("PWD".into(), cmd.cwd.to_string_lossy().into()));
         if let Some(dir) = &spec.temp_dir {
+            // Making it must not follow a link either.
+            if let Some(there) = dir.ancestors().find(|p| p.symlink_metadata().is_ok()) {
+                paths::still_real(there)?;
+            }
             std::fs::create_dir_all(dir).map_err(|e| {
                 SandboxError::InvalidSpec(format!("temp folder {}: {e}", dir.display()))
             })?;

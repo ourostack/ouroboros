@@ -644,7 +644,7 @@ fn macos_seatbelt_enforces_filesystem_and_network() {
 #[test]
 fn macos_shells_write_heredocs_and_their_own_streams_from_a_read_only_folder() {
     let temp = tempfile::tempdir().unwrap();
-    let spec = net_deny().temp_dir(temp.path());
+    let spec = net_deny().temp_dir(temp.path().canonicalize().unwrap());
     let sb = real(&spec).expect("macOS enforces the profile");
     let sh = |shell: &str, script: &str| run(&sb, &spec, Path::new("/usr"), &[shell, "-c", script]);
     for shell in ["/bin/sh", "/bin/bash", "/bin/zsh"] {

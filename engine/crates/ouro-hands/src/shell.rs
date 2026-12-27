@@ -45,7 +45,7 @@ fn size(bytes: usize) -> String {
 fn if_blocked(guest: bool) -> Value {
     let mut told = json!({
         "by": "the shell sandbox",
-        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), and has no network or keychain; a guest's makes no symbolic links or named pipes",
+        "why": "only Family turns (the owner and their family) run outside it; this one reads system files and the workspace (in a guest's turn, of the agent's bundle only `skills` and the files sent in that chat), writes what in the workspace isn't the owner's (such as `habits`, `hooks.json` and `friends`), can't remove or rename a folder it was given, only change what is in it, and has no network or keychain; a guest's makes no symbolic links or named pipes",
         "fix": "write to $TMPDIR (in the agent's bundle, a guest's only place to write) or a workspace folder that isn't the owner's, without the network; use `schedule_task` for work that repeats; or have the owner ask in their own chat",
     });
     if guest && cfg!(target_os = "macos") {
@@ -133,10 +133,9 @@ impl ShellTools {
                 let chat = temp.file_name().unwrap_or_default();
                 spec.profile = chat.to_string_lossy().into();
             }
-            let reads = self.place.readable(ctx).into_iter();
-            let spec = reads.fold(spec, SandboxSpec::reads);
-            let writes = self.place.writable(ctx.trust).into_iter();
-            writes.fold(spec, SandboxSpec::writes)
+            spec.read_paths.extend(self.place.readable(ctx));
+            spec.write_paths.extend(self.place.writable(ctx.trust));
+            spec
         }
     }
 
@@ -157,7 +156,7 @@ impl ShellTools {
         let cwd = match a.get("cwd").and_then(Value::as_str) {
             Some(c) => ouro_sandbox::canonical(&reach(&self.place, c, ctx, Access::Read)?)
                 .map_err(|e| format!("`cwd` {c}: {e}"))?,
-            None => self.place.root.canonicalize().map_err(|e| e.to_string())?,
+            None => self.place.root(ctx.trust)?,
         };
         let mut spec = self.effective_spec(ctx);
         if let Some(ms) = a.get("timeout_ms").and_then(Value::as_u64) {

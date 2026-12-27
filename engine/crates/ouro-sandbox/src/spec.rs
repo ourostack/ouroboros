@@ -105,6 +105,7 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxSpec {
     pub profile: String,
+    /// These and `write_paths` are real paths: a launch refuses one that is, or is under, a link.
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
     pub network: NetworkScope,
@@ -150,21 +151,26 @@ impl SandboxSpec {
         }
     }
 
+    /// Makes the folder or file `path` leads to now readable.
     pub fn reads(mut self, path: impl Into<PathBuf>) -> Self {
-        self.read_paths.push(path.into());
+        let path = path.into();
+        self.read_paths.push(path.canonicalize().unwrap_or(path));
         self
     }
 
+    /// Makes the folder or file `path` leads to now writable.
     pub fn writes(mut self, path: impl Into<PathBuf>) -> Self {
-        self.write_paths.push(path.into());
+        let path = path.into();
+        self.write_paths.push(path.canonicalize().unwrap_or(path));
         self
     }
 
-    /// Makes `path` writable and the child's temp folder, created at launch.
+    /// Makes `path`, a real path, writable and the child's temp folder, created at launch.
     pub fn temp_dir(mut self, path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         self.temp_dir = Some(path.clone());
-        self.writes(path)
+        self.write_paths.push(path);
+        self
     }
 
     pub fn network(mut self, scope: NetworkScope) -> Self {

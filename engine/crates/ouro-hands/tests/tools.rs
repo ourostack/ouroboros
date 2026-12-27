@@ -764,3 +764,30 @@ fn a_long_file_is_written_in_parts_and_a_write_says_what_it_replaced() {
     );
     assert_eq!(file(), "3\n");
 }
+
+#[cfg(unix)]
+#[test]
+fn real_host_jobs_redirects_reach_its_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("bundle/state/tmp")).unwrap();
+    let sandbox = Arc::new(Sandbox::detect());
+    if sandbox.select(&spec()).is_err() {
+        return;
+    }
+    let jobs = manager(&base, sandbox);
+    let bundle = base.join("bundle");
+    let command = "echo one > /dev/stderr; echo two | tee /dev/stderr; exit 3";
+    let id = jobs
+        .start(&spec().writes(&bundle), command, &bundle, "s1")
+        .unwrap();
+    let ended = (0..300).find_map(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let job = jobs.status(&id).unwrap();
+        (job.status != JobStatus::Running).then_some(job)
+    });
+    let ended = ended.expect("the job ends");
+    let log = jobs.log_tail(&ended, 1_000);
+    assert_eq!(ended.exit_code, Some(3), "{log}");
+    assert!(log.contains("two") && !log.contains("denied"), "{log}");
+}

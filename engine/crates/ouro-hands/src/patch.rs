@@ -125,11 +125,7 @@ impl PatchTools {
             return Err("patch contains no file operations".into());
         }
 
-        let canonical_root = self
-            .place
-            .root
-            .canonicalize()
-            .map_err(|e| format!("workspace root is unavailable: {e}"))?;
+        let canonical_root = self.place.root(ctx.trust)?;
 
         // Phase 1: Validate every path, read existing files, and compute final file states in
         // memory without touching disk.

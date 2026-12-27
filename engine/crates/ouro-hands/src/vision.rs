@@ -54,11 +54,7 @@ impl VisionTools {
             }
         };
 
-        let root = self
-            .place
-            .root
-            .canonicalize()
-            .map_err(|e| format!("workspace root is unavailable: {e}"))?;
+        let root = self.place.root(ctx.trust)?;
         let path = reach(&self.place, requested, ctx, Access::Read)?;
 
         let meta =
