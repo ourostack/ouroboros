@@ -2759,7 +2759,7 @@ mod tests {
             }
         };
         // This build opens it again: the rows v2-alpha.74 added are this machine's.
-        trial.install(false).unwrap();
+        trial.install(false, &[]).unwrap();
         trial.restart(&trial.agent).unwrap();
         assert!(up(&trial.new), "this build runs again");
         trial.use_it("forward");
@@ -2784,7 +2784,11 @@ mod tests {
     fn a_real_mac_leaves_a_release_marked_bad_and_one_not_on_it_yet_stays() {
         let trial = trial_on("v2-2.0.7", true);
         trial.use_it("on-the-bad-one");
-        assert_eq!(trial.mac.newer(false), Ok(None), "nothing is marked yet");
+        assert_eq!(
+            trial.mac.newer(false, &[]),
+            Ok(None),
+            "nothing is marked yet"
+        );
 
         // The Mac on it goes back, and what it was told before is still there.
         trial.marked.set(true);
@@ -2824,6 +2828,6 @@ mod tests {
 
         // v2-2.0.6 turned out to have the fault too, so the mark comes off.
         trial.marked.set(false);
-        assert_eq!(trial.mac.newer(false), Ok(Some("v2-2.0.7".into())));
+        assert_eq!(trial.mac.newer(false, &[]), Ok(Some("v2-2.0.7".into())));
     }
 }
