@@ -2720,6 +2720,7 @@ pub struct BaseToolsSpec<'a> {
     pub sense_host: Arc<Mutex<Option<Host>>>,
     pub skills: Arc<SkillRegistry>,
     pub mcp_tools: Arc<McpClientTools>,
+    pub event_relay: Option<crate::senses::events::Relay>,
     pub runtime_info: RuntimeIntrospection,
     /// The daemon's per-session turn locks, so `send_message` records sends without racing turns.
     pub session_locks: SessionLocks,
@@ -2890,6 +2891,7 @@ pub fn build_base_tools_with_credentials(
         .with_redactor(Arc::clone(&spec.redactor))
         .with_runner_slot(habit_runner)
         .with_copies(Arc::clone(&spec.copies))
+        .with_event_relay(spec.event_relay)
         .with_bundle_root(spec.bundle_root.to_path_buf());
     if let Some(hook) = spec.on_arc_write {
         daemon_tools = daemon_tools.with_arc_write_hook(Arc::clone(&hook));

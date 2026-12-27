@@ -1111,6 +1111,7 @@ dependencies = [
  "ouro-sense-sdk",
  "ouro-vault",
  "regex",
+ "regex-syntax",
  "rusqlite",
  "semver",
  "sense-a2a",

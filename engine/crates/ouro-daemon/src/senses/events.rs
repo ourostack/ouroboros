@@ -22,7 +22,7 @@
 //! still heard when it starts.
 
 use crate::Daemon;
-use ouro_arc::{format_iso8601_utc, parse_iso8601_utc_ms};
+use ouro_arc::{ArcStore, format_iso8601_utc, parse_iso8601_utc_ms};
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -273,6 +273,63 @@ fn ask(relay: &Relay, after: u64, wait_seconds: u64) -> Result<Value, String> {
         .into_string()
         .map_err(|e| format!("event relay: {e}"))
         .and_then(|text| serde_json::from_str(&text).map_err(|e| format!("event relay: {e}")))
+}
+
+const RELAY_SOURCES: [&str; 3] = ["github", "appstore", "desk"];
+
+/// The relay source whose lines `pattern` is for: the one name that all it can match begins with.
+/// `desk` can also be a machine or a word in a subject, so it counts only at the line's start.
+pub(crate) fn relay_source(pattern: &str) -> Option<&'static str> {
+    use regex_syntax::hir::{Look, literal::Extractor};
+    // Names are compared without case below. Spelled out, `(?i)` is too many literals to read.
+    let hir = regex_syntax::parse(pattern.trim_start_matches("(?i)")).ok()?;
+    let anchored = hir.properties().look_set_prefix().contains(Look::Start);
+    let starts = Extractor::new().extract(&hir);
+    let mut sources = starts.literals()?.iter().map(|start| {
+        let start = std::str::from_utf8(start.as_bytes()).ok()?;
+        let name = start.split(' ').next()?.to_ascii_lowercase();
+        RELAY_SOURCES.into_iter().find(|s| *s == name)
+    });
+    let source = sources.next()??;
+    (sources.all(|s| s == Some(source)) && (anchored || source != "desk")).then_some(source)
+}
+
+/// Whether the relay takes `source` webhooks for this agent. A pull doesn't say, but the webhook
+/// address does: a request with no signature is never stored, and gets 401 when the agent has a
+/// secret for that source and 404 when it has none (docs/event-relay.md in ouro-work-substrate).
+/// Any other answer settles nothing.
+pub(crate) fn takes(relay: &Relay, arc: &ArcStore, source: &str) -> Result<bool, &'static str> {
+    // Watch setup, 2026-12-27: allow a round trip but don't stall a turn on a sick relay; estimate.
+    // `ureq` doesn't count the name lookup.
+    const TIMEOUT: Duration = Duration::from_secs(2);
+    token(relay).map_err(|_| "its events token can't be read")?;
+    // The relay taking a source is no use to a machine that isn't getting its events.
+    match arc.get_record(KIND_EVENT_RELAY, "cursor").ok().flatten() {
+        None => {
+            return Err("this machine hasn't pulled from the relay yet");
+        }
+        Some(kept) if kept.body["failing"].is_object() => {
+            return Err("this machine's last pull from the relay failed");
+        }
+        Some(_) => {}
+    }
+    let unsettled = "the relay check failed";
+    let url = format!("{}/v1/hooks/{}/{source}", relay.url, relay.agent);
+    let asked = ureq::post(&url).timeout(TIMEOUT).send_string("{}");
+    let Err(ureq::Error::Status(status, reply)) = asked else {
+        return Err(unsettled);
+    };
+    let reply: Value = reply
+        .into_string()
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .ok_or(unsettled)?;
+    let why = reply["error"].as_str().unwrap_or_default();
+    match status {
+        401 if why.contains(&format!("{source} signature")) => Ok(true),
+        404 if why.contains(&format!("takes no {source} webhooks")) => Ok(false),
+        _ => Err(unsettled),
+    }
 }
 
 /// What this machine keeps about the relay: its cursor, and when it last heard it or failed to.
