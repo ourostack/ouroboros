@@ -960,6 +960,7 @@ impl TurnMailbox {
 
 /// A turn running on a token the daemon made.
 pub(crate) struct OwnTurn {
+    inbound_key: Option<String>,
     token: CancelToken,
     transport: String,
     attempt: Option<u32>,
@@ -3572,6 +3573,23 @@ impl Daemon {
         checks.push(json!({"check": "habits_can_run", "ok": cannot_run.is_empty()}));
         diagnostics.extend(cannot_run);
 
+        match heart::copies::loss::diagnostics(self) {
+            Ok(waiting) if waiting.is_empty() => {}
+            Ok(waiting) => {
+                checks.push(json!({"check":"machine_work", "ok":false}));
+                diagnostics.extend(waiting);
+            }
+            Err(error) => {
+                checks.push(json!({"check":"machine_work", "ok":false}));
+                diagnostics.push(Diagnostic::new(
+                    Severity::Error,
+                    heart::copies::loss::WAITING,
+                    format!("Could not check work left on other machines: {error}"),
+                    RepairActor::AgentRunnable,
+                    "Check the bundle database and run doctor again",
+                ));
+            }
+        }
         let ok = checks.iter().all(|c| c["ok"] == json!(true));
         let mut out = json!({
             "ok": ok,
@@ -4067,10 +4085,7 @@ impl Daemon {
                 (Some(false), _) => {
                     "the daemon stopped while this turn ran, and its habit or task is no longer on"
                 }
-                _ if theirs => {
-                    "another machine was running this turn when the database was copied here, and \
-                     finishes it there"
-                }
+                _ if theirs => ouro_arc::LEFT_ELSEWHERE,
                 (None, Ok(_)) if command => {
                     "the command running this turn was stopped; send the message again if it is \
                      still wanted"
@@ -5163,6 +5178,7 @@ impl Daemon {
     fn open_mailbox(
         &self,
         req: &TurnRequest,
+        inbound_key: Option<&str>,
         brief: &str,
         mailbox: TurnMailbox,
     ) -> (CancelToken, Option<OwnTurnListing<'_>>) {
@@ -5180,6 +5196,7 @@ impl Daemon {
                 self.steering.own().insert(
                     session.to_string(),
                     OwnTurn {
+                        inbound_key: inbound_key.map(str::to_owned),
                         token: token.clone(),
                         transport,
                         attempt,
@@ -6995,7 +7012,7 @@ impl Daemon {
         let view = view.for_board(req);
         // List the turn before it reads the board, so a named lane sees the
         // steps it has taken on its very first call.
-        let (cancel, mut listing) = self.open_mailbox(req, &req.message, mailbox);
+        let (cancel, mut listing) = self.open_mailbox(req, Some(key), &req.message, mailbox);
         let inner_model =
             (!private_notice && req.inner_habit() && !req.trust.is_guest()).then_some(model);
         if !private_notice && inner_model.is_none() {
@@ -7834,7 +7851,7 @@ impl Daemon {
         );
         let rng = OsRng;
         let brief = history.get(opened).map(spoken_text).unwrap_or_default();
-        let (cancel, mut listing) = self.open_mailbox(req, &brief, mailbox);
+        let (cancel, mut listing) = self.open_mailbox(req, None, &brief, mailbox);
         let approvals = if listing.is_some()
             && let Some(key) = original_key.as_deref()
         {
