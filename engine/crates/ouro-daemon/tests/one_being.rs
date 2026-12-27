@@ -4050,9 +4050,16 @@ fn a_limit_a_person_set_is_in_every_family_turn_until_its_date_or_until_it_is_li
     clock.advance(30 * MIN);
     let seen = context(OWNER_CHAT, Trust::Family);
     assert!(!seen.contains(DEFERRED), "past its date: {seen}");
-    std::fs::remove_file(root.join("friends/_impressions/b.json")).unwrap();
-    let seen = context(OWNER_CHAT, Trust::Family);
-    assert!(!seen.contains("limits people set"), "lifted: {seen}");
+    // Lifted on one copy while another touched it: git keeps both lines, in either order, until
+    // friends next reads the file. An older file can still have it too.
+    let sam = limit("friend-sam", "friend-owner", "don't message Sam", None);
+    let gone = json!({"id": "i-1", "forgotten": "2026-12-20T14:50:00.000Z"});
+    for lines in [[&sam, &gone], [&gone, &sam]] {
+        let merged = format!("[\n{},\n{},\n{{\"id\":\"end\"}}]\n", lines[0], lines[1]);
+        write(&root, "friends/_impressions/b.jsonl", &merged);
+        let seen = context(OWNER_CHAT, Trust::Family);
+        assert!(!seen.contains("limits people set"), "lifted: {seen}");
+    }
 }
 
 #[test]
