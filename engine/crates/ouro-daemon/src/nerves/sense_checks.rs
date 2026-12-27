@@ -59,7 +59,8 @@ const IN_PROCESS_SENSES: [&str; 2] = ["cli", "events"];
 /// What `state/ouro.db` records about one sense.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SenseActivity {
-    /// When the latest message that wants an answer (not a reaction) came in.
+    /// When the latest message that wants an answer came in: not a reaction, nor what another of
+    /// the agent's sessions handed to this chat.
     pub last_inbound_ms: Option<u64>,
     /// When the latest reply on the sense was delivered.
     pub last_reply_ms: Option<u64>,
@@ -366,7 +367,13 @@ fn verdict(
                 age(late)
             ),
             codes::SENSE_MESSAGE_UNANSWERED,
-            "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person".into(),
+            if activity.latest_turn.as_deref() == Some("running")
+                && progress.is_some_and(|p| !p.stuck)
+            {
+                "nothing has stopped: the running turn, or the one after it, takes the message. `ouro-v2 status` shows what's running; if the person can't wait, answer them with `send_message`".into()
+            } else {
+                "read the turn in the daemon's log (`ouro-v2 status` shows what's running), fix what stopped it, and answer the person".into()
+            },
             RepairActor::AgentRunnable,
         );
     }
@@ -455,6 +462,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
            WHERE idempotency_key LIKE '{like}:%' ESCAPE '\\' AND NOT EXISTS ( \
              SELECT 1 FROM json_each(COALESCE(json_extract(payload, '$.params.content_blocks'), '[]')) \
              WHERE json_extract(value, '$.kind') IN ('reaction', 'approval_answer')) \
+             AND json_type(payload, '$.params.transport_meta.relay') IS NULL \
            ORDER BY seq DESC LIMIT 1 \
          ), reply AS ( \
            SELECT MAX(COALESCE(resolved_at_ms, attempted_at_ms)) AS at FROM side_effect_journal \
@@ -718,6 +726,8 @@ mod tests {
             "the latest message came in 19 min ago and has no reply; the turn running in its chat hasn't read it"
         );
         assert!(!unread.ok());
+        let fix = unread.problem.unwrap().fix;
+        assert!(fix.starts_with("nothing has stopped"), "{fix}");
 
         // It read it, and is still at work: the line shows the wait and wakes nobody.
         arc.join_turn(opening, latest, NOW - 18 * MIN).unwrap();
@@ -738,7 +748,7 @@ mod tests {
             stopped.says,
             "the latest message came in 19 min ago and has no reply; its turn is still running but has made no progress for 16 min"
         );
-        assert!(!stopped.ok());
+        assert!(stopped.problem.unwrap().fix.contains("fix what stopped it"));
         // Nor is it at work when the daemon runs no such turn, or was told to stop it.
         for turns in [
             json!([]),
@@ -747,6 +757,20 @@ mod tests {
         ] {
             assert!(!check(&turns).ok(), "{turns}");
         }
+
+        // What another session handed to the chat is no message of theirs.
+        let relay = json!({"params": {"transport": "imessage", "conversation_id": chat,
+            "transport_meta": {"relay": {"from": "cli"}},
+            "content_blocks": [{"kind": "text", "text": "tell them"}]}});
+        let event = InboundEvent {
+            transport: "imessage",
+            idempotency_key: "imessage:imessage:relay:1",
+            payload: &relay,
+        };
+        arc.record_inbound(&event, NOW - 11 * MIN).unwrap();
+        let handed = check(&moving);
+        assert!(handed.ok(), "{}", handed.says);
+        assert_eq!(handed.activity.last_inbound_ms, Some(NOW - 19 * MIN));
     }
 
     #[test]
