@@ -1,0 +1,62 @@
+name: one-test
+on:
+  push:
+    branches: ["scratch/asked-twice"]
+permissions:
+  contents: read
+jobs:
+  one:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    defaults:
+      run:
+        working-directory: engine
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-ubuntu-latest-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-ubuntu-latest-
+      - run: |
+          python3 - <<'P'
+          p='crates/ouro-daemon/tests/copies.rs'
+          s=open(p).read()
+          a='        assert_eq!(home.asked("question stuck"), 1);\n        assert_eq!(home.asked("question here"), 1);\n'
+          assert s.count(a)==1
+          s=s.replace(a,'''        if home.asked("question stuck") != 1 {
+                      for (n, q) in home.model.asked.lock().unwrap().iter().enumerate() {
+                          eprintln!("ASKED {n} <<<{q}>>>");
+                      }
+                      eprintln!("SENT {:?}", sent.lock().unwrap());
+                      for e in home.daemon.telemetry().iter() {
+                          eprintln!("EVENT {} {} {:?}", e.ts_ms, e.name, e.attrs);
+                      }
+                  }
+          '''+a)
+          open(p,'w').write(s)
+          P
+          sed -n 60,140p crates/ouro-daemon/tests/copies.rs
+          build(){ cargo test --locked -p ouro-daemon --test ouro-daemon --no-run 2>&1 | tail -3; cp $(ls -t target/debug/deps/ouro_daemon-* | grep -v '\.d$' | head -20 | while read f; do [ -x $f ] && $f --list 2>/dev/null | grep -q only_one_has && echo $f && break; done) /tmp/$1; }
+          build branch
+          git fetch -q --depth 1 origin d45ba75eb5977f0cbf4d76a9d37f3406766f75fc
+          git diff --name-only FETCH_HEAD -- crates/ouro-daemon/src crates/ouro-sense-host/src
+          git checkout -q FETCH_HEAD -- crates/ouro-daemon/src crates/ouro-sense-host/src
+          build main
+          cmp /tmp/branch /tmp/main && exit 1
+          T=copies::only_one_has::a_text_only_the_other_machine_has_is_answered_once_and_starts_nothing_when_it_comes
+          cd crates/ouro-daemon
+          for v in branch main; do
+            for k in $(seq 1 60); do echo $k; done | timeout 1200 xargs -P 12 -I{} sh -c "/tmp/$v --exact $T --nocapture > /tmp/$v.{}.log 2>&1; echo $v {} \$? >> /tmp/$v.res" || true
+            echo "== $v: ran $(wc -l < /tmp/$v.res), failed $(grep -vc ' 0$' /tmp/$v.res)"
+            grep -l 'panicked at' /tmp/$v.*.log | while read f; do grep -A3 'panicked at' $f | head -4; done | sort | uniq -c | sort -rn | cut -c1-400 | head
+            f=$(grep -l 'ASKED' /tmp/$v.*.log | head -1); [ -n "$f" ] && { echo "--- $f"; grep -E 'ASKED|SENT|EVENT' -A40 $f | cut -c1-900 | tail -260; }
+          done
+
