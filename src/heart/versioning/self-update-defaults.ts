@@ -26,7 +26,7 @@ import { acquireSelfUpdateLock, isSelfUpdateLockHeld } from "./self-update-lock"
 import { DEFERRED_NOTICE_MS, readUpdateState, writeUpdateState } from "./update-state"
 import { chooseUpdaterNodePath, ensureUpdaterAgent, isHostUserHome, restoreUpdaterAgentIfMissing, UPDATER_PLIST_LABEL, type UpdaterAgentRestoreResult, type UpdaterAgentResult } from "./updater-launchd"
 import { readVersionIntent, versionIntentPath, writeVersionIntent } from "./version-intent"
-import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvailableBytes, readHostSelfUpdateConfig } from "./host-self-update"
+import { DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB, gentleUpdaterCommand, memAvailableBytes, ownMemoryStat, readHostSelfUpdateConfig, usableMemoryBytes } from "./host-self-update"
 
 const DAEMON_UP_TIMEOUT_MS = 10 * 60_000
 const DAEMON_HEALTH_WAIT_MS = 90_000
@@ -276,7 +276,7 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         if (availableBytes === null) return null
         const floorMb = readHostSelfUpdateConfig(cliHome)?.minMemAvailableMb ?? DEFAULT_SELF_UPDATE_MIN_MEM_AVAILABLE_MB
         // /proc/meminfo can describe the entire host even in a 1 GiB cgroup.
-        return { availableBytes: Math.min(availableBytes, process.availableMemory()), floorBytes: floorMb * 1024 * 1024 }
+        return { availableBytes: usableMemoryBytes(availableBytes, process.availableMemory(), ownMemoryStat((file) => fs.readFileSync(file, "utf8"))), floorBytes: floorMb * 1024 * 1024 }
       } catch {
         return null
       }
