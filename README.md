@@ -14,10 +14,35 @@
 
 | Engine | Where | Run it | Status |
 |---|---|---|---|
-| **v1 (TypeScript)** | `src/`, `packages/ouro.bot/` | `npx ouro.bot@latest up` (Node 22.12+ on macOS, Linux or WSL2) | **Shipping alpha:** the day-to-day npm release, taking survival fixes only during the transition |
-| **v2 (Rust)** | `engine/`, `plugins/` | `ouro-v2` from source, a `v2-*` GitHub release (macOS, Linux, Windows) or `engine/Dockerfile.v2` | **Preview on `main`:** a 22-crate Rust workspace; the [cutover runbook](docs/migrations/v1-to-v2-cutover.md) moves a v1 bundle over, and back if needed |
+| **v1 (TypeScript)** | `src/`, `packages/ouro.bot/` | `npx ouro.bot@latest up` (Node 22.12+ on macOS, Linux or WSL2) | **Alpha**, for agents already on it: it takes survival fixes only during the move to v2 |
+| **v2 (Rust)** | `engine/`, `plugins/` | `ouro-v2` from a [`v2-*` release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) (macOS, Linux, Windows), from source or `engine/Dockerfile.v2` | **Beta**, and the one to pick if you're new: a 22-crate Rust workspace; the [cutover runbook](docs/migrations/v1-to-v2-cutover.md) moves a v1 bundle over, and back if needed |
 
-## Try v2
+<!-- Every v2 release page opens with the text between these two markers (.github/workflows/rust-v2-release.yml), so its links are absolute. -->
+<!-- v2-state:start -->
+**v2 is in beta.** Our own agents run on it every day and you can go back a release if one breaks something, but commands and settings may still change, and a message to or from a busy agent can arrive late or get lost.
+
+**New here? [Install v2](https://github.com/ourostack/ouroboros#install-v2)**, on a Mac, on Linux, or inside WSL2 on Windows. v1 is for agents already running on it.
+<!-- v2-state:end -->
+
+## Install v2
+
+You need Node.js 22.12 or newer.
+
+1. Download the file for your machine from the [newest v2 release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) and unpack it.
+2. In the unpacked folder, put `ouro-v2` where `ouro` looks for it. This fetches the newest release and checks it:
+
+   ```sh
+   ./ouro-v2 update --install-dir ~/.local/bin
+   ```
+
+   If you downloaded it with a browser on a Mac, first run `xattr -dr com.apple.quarantine .` there: the programs are signed but not notarized, so macOS blocks them.
+3. Make your first agent. The guide asks who it is and which model it uses, and it runs on v2 because `ouro-v2` is there:
+
+   ```sh
+   npx ouro.bot@latest
+   ```
+
+## Try v2 from source
 
 Try a branch from its build directory. For a shared binary, [install a published release or a checked build from `origin/main`](engine/README.md#install-a-shared-binary).
 
@@ -41,7 +66,7 @@ Add `--synthetic` to `up`, `run-turn`, `mcp-serve` or `acp-serve` to try it offl
 
 How each piece works, and how v2 compares with OpenClaw, GitHub Copilot and Pi: [`docs/architecture/rust-v2-architecture.md`](docs/architecture/rust-v2-architecture.md).
 
-## Use the shipping v1
+## Agents already on v1
 
 ```bash
 cd ~

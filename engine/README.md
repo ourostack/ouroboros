@@ -1,13 +1,13 @@
 # Ouroboros v2 Rust Engine (`engine/`)
 
-`engine/` is the clean-sheet, 22-crate Rust Cargo workspace implementing the Ouroboros v2 personal and coding agent harness (`ouro-v2`). It coexists on `main` alongside the shipping TypeScript v1 runtime (`src/`) while maintaining 100% `.ouro` bundle compatibility and an idempotent, reversible cutover path.
+`engine/` is the clean-sheet, 22-crate Rust Cargo workspace implementing the Ouroboros v2 personal and coding agent harness (`ouro-v2`). It coexists on `main` alongside the TypeScript v1 runtime (`src/`) while maintaining 100% `.ouro` bundle compatibility and an idempotent, reversible cutover path.
 
 - **Architecture RFC:** [`docs/rfc/0001-ouroboros-v2-rust-engine.md`](../docs/rfc/0001-ouroboros-v2-rust-engine.md)
 - **v1 → v2 Cutover Runbook:** [`docs/migrations/v1-to-v2-cutover.md`](../docs/migrations/v1-to-v2-cutover.md)
 - **Native Ouro HX Companions:** [macOS SwiftUI](apps/apple/README.md) · [Windows WinUI 3](apps/windows/README.md)
 - **Pinned Agent Plugins 1.0:** [`plugins/`](../plugins/README.md) · [`plugins/marketplace.json`](../plugins/marketplace.json)
 
-> **Status:** Preview on `main` (`ouro-v2`, `v2-*` GitHub releases). The shipping npm release (`npx ouro.bot@latest`) continues to serve v1 (`@ouro.bot/cli`) until live shadow/replay cutover gates complete.
+> **Status:** beta. [What that means, and which engine to pick](../README.md#two-engines-one-bundle-format).
 
 ## Verified Resource Budgets & Engineering Bar
 

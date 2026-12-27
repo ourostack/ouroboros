@@ -1,6 +1,6 @@
 # Ouroboros Documentation
 
-Documentation index for `ourostack/ouroboros` covering both the **Rust v2 engine** (`engine/`, preview) and the **TypeScript v1 runtime** (`src/`, shipping alpha via `npx ouro.bot@latest`).
+Documentation index for `ourostack/ouroboros` covering both the **Rust v2 engine** (`engine/`) and the **TypeScript v1 runtime** (`src/`). [Which one to pick, and what state each is in](../README.md#two-engines-one-bundle-format).
 
 Start at the [repository README](../README.md) or visit [ouroboros.bot](https://ouroboros.bot/).
 
