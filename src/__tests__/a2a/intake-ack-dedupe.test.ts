@@ -9,7 +9,7 @@ import { didKeyIdentityFromEd25519, ready, type DidKeyIdentity, type Sodium } fr
 import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
 import { A2A_TURN_TIMEOUT_MS, startA2AServer, type A2AServerHandle, type A2ATurnRunner } from "../../a2a/server"
-import { deliverSealedA2AChat, sendA2AMessage, sendSealedA2AChat } from "../../a2a/client"
+import { deliverSealedA2AChat, sendSealedA2AChat } from "../../a2a/client"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
 import { FileA2ASeenLedger } from "../../a2a/seen-ledger"
 import { INTAKE_DEDUPE_RETENTION_MS, openIntakeDedupe } from "../../a2a/intake-dedupe"
@@ -142,7 +142,7 @@ describe("waiting for an A2A answer", () => {
   it("returns the peer's actual deadline failure after a full turn in the queue and a full turn running", async () => {
     const started = gate()
     const queued = gate()
-    const { server } = await agent(async (input) => {
+    const { client, cardUrl } = await agent(async (input) => {
       queued.open()
       await started.opened
       input.onTurnStart?.()
@@ -150,7 +150,7 @@ describe("waiting for an A2A answer", () => {
     })
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] })
     try {
-      const sent = sendA2AMessage({ endpointUrl: server.endpointUrl, message: "long work" })
+      const sent = sendSealedA2AChat({ cardUrl, text: "long work", identity: client, sodium })
       const result = expect(sent).rejects.toMatchObject({ code: -32000, message: expect.stringContaining("stopped after 600 s without finishing") })
       await queued.opened
       await vi.advanceTimersByTimeAsync(599_000)
@@ -162,33 +162,51 @@ describe("waiting for an A2A answer", () => {
     }
   })
 
-  it("stops a disconnected direct turn and does not run its action again on restart or a keyed resend", async () => {
-    const running = gate()
+  it.each(["waits its turn", "runs"])("finishes a turn whose sender disconnects while it %s, keeps the answer and records that it was never delivered", async (when) => {
+    const reached = gate()
     const release = gate()
     const action = vi.fn()
     let signal: AbortSignal | undefined
-    const { server, tmp, cardUrl, client, close } = await agent(async (input) => {
+    const { server, tmp, cardUrl, client } = await agent(async (input) => {
       signal = input.signal
-      action()
-      running.open()
+      if (when === "runs") input.onTurnStart?.()
+      reached.open()
       await release.opened
-      return { response: "late" }
+      if (when !== "runs") input.onTurnStart?.()
+      action()
+      return { response: "done" }
     })
-    const send = { text: notice("act once"), identity: client, sodium }
-    const sent = sendSealedA2AChat({ ...send, cardUrl })
-    await running.opened
+    const send = { text: notice("act once"), identity: client, sodium, cardUrl }
+    const sent = sendSealedA2AChat(send)
+    await reached.opened
     const journal = openInboundJournal(tmp.agentRoot, "a2a")
     const [pending] = journal.pending()
     server.server.closeAllConnections()
     await expect(sent).rejects.toThrow(/may already have run.*before sending again/i)
-    await vi.waitFor(() => expect(signal?.aborted).toBe(true))
     release.open()
-    await close()
-    expect(journal.outcome(pending!.id)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("disconnected") })
-    const next = await agent(async () => { action(); return { response: "again" } }, tmp)
-    await next.server.replayed
-    expect((await sendSealedA2AChat({ ...send, cardUrl: next.cardUrl })).text).toContain("Already have this")
+    await vi.waitFor(() => expect(journal.outcome(pending!.id)).toMatchObject({ outcome: "failed", detail: expect.stringContaining("never got the reply") }))
+    expect(signal?.aborted).toBe(false)
+    const tasks = path.join(tmp.agentRoot, "state", "a2a", "tasks")
+    expect(fs.readdirSync(tasks).map((name) => (JSON.parse(fs.readFileSync(path.join(tasks, name), "utf-8")) as A2ATask).status.state)).toEqual(["TASK_STATE_COMPLETED"])
+    expect((await sendSealedA2AChat(send)).text).toContain("Already have this")
     expect(action).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([[true, "Already have this"], [false, "ran now"]])("after a crash, a keyed resend of a message whose turn had begun (%s) hears: %s", async (began, heard) => {
+    const reached = gate()
+    const { tmp, cardUrl, client } = await agent(async (input) => {
+      if (began) input.onTurnStart?.()
+      reached.open()
+      return new Promise((_resolve, reject) => { input.signal!.addEventListener("abort", () => reject(input.signal!.reason), { once: true }) })
+    })
+    const send = { text: notice("act once"), identity: client, sodium }
+    const lost = sendSealedA2AChat({ ...send, cardUrl }).catch((error: unknown) => error)
+    await reached.opened
+    // The next process finds the message as a crash left it: the first one never records an outcome.
+    const next = await agent(async () => ({ response: "ran now" }), tmp)
+    await next.server.replayed
+    expect((await sendSealedA2AChat({ ...send, cardUrl: next.cardUrl })).text).toContain(heard)
+    void lost
   })
 })
 

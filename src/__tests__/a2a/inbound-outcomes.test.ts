@@ -181,7 +181,7 @@ describe("A2A inbound outcomes", () => {
     await vi.waitFor(() => expect(outcomes(tmp.agentRoot)).toEqual([
       expect.objectContaining({ outcome: "failed", detail: expect.stringContaining("disconnected") }),
     ]))
-    expect(runner).toHaveBeenCalledTimes(when === "before the turn" ? 0 : 1)
+    expect(runner).toHaveBeenCalledTimes(1)
   })
 
   it("lets CancelTask stop the running turn, and the turn's end does not overwrite CANCELED", async () => {
@@ -514,6 +514,7 @@ describe("A2A inbound outcomes", () => {
     await next.replayed
     expect(runner).not.toHaveBeenCalled()
     expect(readInboundOutcome(tmp.agentRoot, "a2a", "saved")).toMatchObject({ outcome: "failed" })
+    expect(store.get("task-saved", "a2a-task-token:hash-saved")?.status.state).toBe("TASK_STATE_COMPLETED")
   })
 
   it("does not overwrite a recovered outcome when the old connection finally closes", async () => {
@@ -521,7 +522,7 @@ describe("A2A inbound outcomes", () => {
     const held = heldTurn()
     const old = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: held.runner })
     const sent = postRpc(old, "SendMessage", textMessage("work"))
-    const { signal } = await held.started
+    await held.started
     const [id] = pendingIds(tmp.agentRoot)
     const next = await start({ agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnRunner: async () => ({ response: "unexpected" }) })
     await next.replayed
@@ -529,7 +530,8 @@ describe("A2A inbound outcomes", () => {
     expect(recovered?.outcome).toBe("failed")
     old.server.closeAllConnections()
     await expect(sent).rejects.toThrow()
-    await vi.waitFor(() => expect(signal?.aborted).toBe(true))
+    held.release("too late")
+    await old.close()
     expect(outcomes(tmp.agentRoot)).toEqual([recovered])
   })
 })
