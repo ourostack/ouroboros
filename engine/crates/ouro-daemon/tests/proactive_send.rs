@@ -161,6 +161,7 @@ struct Hold {
 #[derive(Default)]
 struct SeeingModel {
     requests: Mutex<Vec<ModelRequest>>,
+    refuse_next: std::sync::atomic::AtomicBool,
     hold: Mutex<Hold>,
     hold_changed: Condvar,
 }
@@ -206,6 +207,9 @@ impl ModelExecutor for SeeingModel {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         self.requests.lock().unwrap().push(request.clone());
+        if self.refuse_next.swap(false, Ordering::SeqCst) {
+            return Err(ModelError::Refused("safety".into()));
+        }
         let held = request
             .messages
             .last()
