@@ -1646,7 +1646,7 @@ fn read(world: &World, session: &str, tool: &str, input: Value) -> Value {
     world.daemon.run_turn_arc(&req, executor).unwrap();
     let requests = world.model.requests.lock().unwrap();
     let blocks = requests.iter().flat_map(|r| &r.messages);
-    let result = blocks.flat_map(|m| &m.content).filter_map(|b| match b {
+    let mut result = blocks.flat_map(|m| &m.content).filter_map(|b| match b {
         ouro_core::ContentBlock::ToolResult {
             content, is_error, ..
         } => {
@@ -1655,7 +1655,7 @@ fn read(world: &World, session: &str, tool: &str, input: Value) -> Value {
         }
         _ => None,
     });
-    let result = result.last().unwrap();
+    let result = result.next_back().unwrap();
     let text = result.as_str().or_else(|| result[0]["text"].as_str());
     serde_json::from_str(text.unwrap()).unwrap()
 }
