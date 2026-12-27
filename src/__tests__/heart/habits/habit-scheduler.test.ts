@@ -1342,6 +1342,29 @@ describe("HabitScheduler", () => {
       scheduler.stop()
     })
 
+    it("waits out a delay longer than one timer can hold before it fires", () => {
+      vi.useFakeTimers()
+      const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000
+      deps = makeDeps({ readdir: vi.fn(() => ["rsvp-wedding.md"]), readFile: vi.fn(() => "content") })
+      mockParseHabitFile.mockReturnValue(makeTypedRsvpHabit())
+      mockEvaluateCadenceDue.mockReturnValue({ due: false, elapsedMs: 0, occurrenceId: null })
+      mockCadenceFallbackDelayMs.mockReturnValue(thirtyDaysMs)
+      const scheduler = new HabitScheduler({
+        agent: "slugger",
+        habitsDir: "/bundles/slugger.ouro/habits",
+        osCronManager: { ...makeMockCronManager(), firesInProcess: true },
+        onHabitFire,
+        deps,
+      })
+
+      scheduler.start()
+      vi.advanceTimersByTime(thirtyDaysMs - 1)
+      expect(onHabitFire).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1)
+      expect(onHabitFire).toHaveBeenCalledTimes(1)
+      scheduler.stop()
+    })
+
     it("reports a habit as degraded when its cadence has no in-process timer", () => {
       deps = makeDeps({
         readdir: vi.fn(() => ["rsvp-wedding.md"]),
