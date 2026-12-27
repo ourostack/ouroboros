@@ -13,9 +13,12 @@
 //! holds up another call.
 
 use super::*;
-use crate::hands::tools::{phone_key, said_receipt, sent_key};
+use crate::hands::tools::{
+    destination, is_same_message, key_is_of, phone_key, phoned_by, replayed_elsewhere,
+    said_receipt, says_the_same, sent_key,
+};
 use crate::heart::monitors::ANOTHER_MACHINE;
-use ouro_arc::{SENT_ELSEWHERE, SideEffectStatus};
+use ouro_arc::{SENT_ELSEWHERE, SideEffectRecord, SideEffectStatus};
 use ouro_core::{CancelToken, OsRng, Trust, random_hex};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -46,6 +49,9 @@ const WAIT: u64 = SILENT + BEAT;
 /// they are new, as an owed message is stale. Chosen by the agent that wrote this, 2026-12-23, by
 /// judgement: long enough for an agent to come back to it, short of tomorrow's "good morning".
 const SAME_CALL: u64 = 20 * 60 * MINUTE;
+
+/// Why a receipt can't answer for a request: it was for another.
+pub(crate) const FOR_ANOTHER: &str = "this key was used for a different message or call";
 
 /// A call for another machine to make.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -536,44 +542,105 @@ impl Copies {
             !state.peers.is_empty() || !state.unread.is_empty()
         };
         match self.store.get_side_effect(key) {
-            Ok(Some(t))
-                if t.action == SENT_ELSEWHERE
-                    || t.action == ouro_sense_sdk::method::OUTBOUND
-                        && t.status == SideEffectStatus::Cleared =>
-            {
-                true
-            }
+            Ok(Some(t)) if t.action == SENT_ELSEWHERE => true,
             Ok(None) if !matches!(self.as_receiver(session, key, input), Ok(None)) => true,
             Ok(tried) => others && !connected && tried.is_none_or(|t| t.receipt.is_some()),
-            // Stay on the same key: the local journal will refuse an unreadable row.
+            // Stay on the same key: the local journal refuses an unreadable row, and says
+            // whether a cleared one may start again.
             Err(_) => false,
         }
     }
 
     /// Only a missing message permits a handoff. Even `cleared` can be a terminal refusal
-    /// or an old unconfirmed send; a peer would try it under a different key.
+    /// or an old unconfirmed send; a peer would try it under a different key. A receipt
+    /// answers only the request it was for, since a caller may use a key again.
     fn before_handoff(
         &self,
         tool: For,
         key: &str,
         input: &Value,
     ) -> Result<Option<String>, String> {
-        let Some(row) = self.store.get_side_effect(key).map_err(|e| e.to_string())? else {
+        let (row, sent) =
+            (self.store.get_side_effect_and_payload(key)).map_err(|e| e.to_string())?;
+        let Some(row) = row else {
             return Ok(None);
         };
         if tool == For::VoiceCall && row.status == SideEffectStatus::Cleared {
             return Ok(None);
         }
-        let receipt = row
-            .receipt
-            .ok_or("an earlier attempt here has no receipt")?;
-        match (tool, row.action.as_str()) {
-            (For::SendMessage, ouro_sense_sdk::method::OUTBOUND) => {
-                Ok(Some(said_receipt(input, &receipt)))
+        let receipt = (row.receipt.as_ref()).ok_or("an earlier attempt here has no receipt")?;
+        // `None` when it can't be told.
+        let (same, said) = match (tool, row.action.as_str()) {
+            (For::SendMessage, ouro_sense_sdk::method::OUTBOUND) => (
+                // A key made from the message settles what the row can't: its sense or chat may
+                // have moved since.
+                match sent.and_then(|sent| self.is_of(&row, &sent.payload, input)) {
+                    Some(false) => Some(false),
+                    known => key_is_of(key, input).or(known),
+                },
+                said_receipt(input, receipt),
+            ),
+            (For::SendMessage, SENT_ELSEWHERE) => {
+                // Its digest is the receipt's own, which names the chat but not the words: those
+                // are in the key, unless a caller chose it.
+                let chat = |v| destination(v).map(|to| (to.sense, to.conversation_id));
+                let chats = chat(input).ok().zip(chat(receipt).ok());
+                let same = chats.map(|(asked, went)| asked == went);
+                let (of, mut said) = (key_is_of(key, input), receipt.clone());
+                if of.is_none() {
+                    said["receipt_of"] = json!(
+                        "the first message sent with this key, whose words aren't kept here; if \
+                         yours differ, they weren't sent, so use a new key"
+                    );
+                }
+                (of.filter(|of| !of).or(same), replayed_elsewhere(said))
             }
-            (_, SENT_ELSEWHERE) | (For::VoiceCall, "voice_call") => Ok(Some(receipt.to_string())),
-            _ => Err("this key belongs to a different action".into()),
+            (For::VoiceCall, "voice_call") => {
+                let digest = Sha256::digest(phoned_by(input));
+                (
+                    Some(row.digest == format!("{digest:x}")),
+                    receipt.to_string(),
+                )
+            }
+            // A phone call's key is made from the number and the purpose.
+            (_, SENT_ELSEWHERE) => (Some(true), receipt.to_string()),
+            _ => return Err("this key belongs to a different action".into()),
+        };
+        match same {
+            Some(true) => Ok(Some(said)),
+            Some(false) => Err(FOR_ANOTHER.into()),
+            None => {
+                Err("nothing says whether an earlier message with this key was this one".into())
+            }
         }
+    }
+
+    /// Whether `row`, which journaled `payload`, is of the message `input` sends, whose files are
+    /// named by what they hold. `None` when only where it went, or the row, is in question: a
+    /// sense's transport or an agent's address may have changed since.
+    fn is_of(&self, row: &SideEffectRecord, payload: &Value, input: &Value) -> Option<bool> {
+        let to = destination(input).ok()?;
+        let host = self.calls.daemon().and_then(|d| d.sense_host());
+        let address = host.map_or_else(
+            || (to.sense.into(), to.conversation_id.into()),
+            |h| h.goes_to(to.sense, to.conversation_id),
+        );
+        let list = |v: &Value| v["attachments"].as_array().cloned().unwrap_or_default();
+        let (went, asked) = (list(payload), list(input));
+        let same_file = |(went, asked): (&Value, &Value)| {
+            let handle = asked["sha256"].as_str().and_then(OutboundMedia::handle_of);
+            handle.is_some_and(|h| went["handle"] == h) && went["name"] == asked["name"]
+        };
+        let same_files = went.len() == asked.len() && went.iter().zip(&asked).all(same_file);
+        if !same_files || !says_the_same(payload, &to, input) {
+            return Some(false);
+        }
+        if is_same_message(row, payload, &to, &address, input) {
+            return Some(true);
+        }
+        let moved = payload["transport"] != address.0 || address.0 == "a2a";
+        let chat = payload["conversation_id"].as_str().unwrap_or_default();
+        (!moved && ![to.conversation_id, &address.1].contains(&chat)).then_some(false)
     }
 
     /// This machine may have made the call for a peer before taking over its turn.
@@ -982,24 +1049,33 @@ impl Copies {
     /// `session` is already in the form used on the other machine.
     fn unanswered(&self, session: &str, key: &str, input: &Value) -> Result<Option<Call>, String> {
         let now = self.clock.now_ms();
-        let mut found = None;
+        let mut found = Vec::new();
         for record in self.store.list(KIND_CALLS).map_err(|e| e.to_string())? {
-            let call: Call = serde_json::from_value(record.body).map_err(|e| e.to_string())?;
+            let ours = record.body["key"] == key || record.body["input"] == *input;
+            let call: Call = match serde_json::from_value(record.body) {
+                Ok(call) => call,
+                Err(e) if ours => return Err(e.to_string()),
+                Err(_) => continue,
+            };
             // The window tells when the same words under a NEW key are a new message.
             // It never settles the original call, which a restart may still ask about.
             if call.key != key && now.saturating_sub(call.at_ms) >= SAME_CALL {
                 continue;
             }
-            if call.session == session && call.input == *input {
-                if found.is_some() {
-                    return Err("more than one earlier call is waiting for an answer".into());
+            let same = call.session == session && call.input == *input;
+            match (call.key == key, same) {
+                (true, true) => return Ok(Some(call)),
+                (true, false) => {
+                    return Err("the same key is waiting for an answer to a different call".into());
                 }
-                found = Some(call);
-            } else if call.key == key {
-                return Err("the same key is waiting for an answer to a different call".into());
+                (false, true) => found.push(call),
+                (false, false) => {}
             }
         }
-        Ok(found)
+        match found.len() {
+            0 | 1 => Ok(found.pop()),
+            _ => Err("more than one earlier call is waiting for an answer".into()),
+        }
     }
 
     /// The machine a call with this `id` was left for before, by a machine whose turn this one
@@ -1239,8 +1315,9 @@ impl Copies {
         drop(files);
         // The journal outlives a restart, so it knows of every try, and of every hand-over to a
         // turn running in that chat.
+        let for_another = matches!(&made_before, Some(Err(why)) if why == FOR_ANOTHER);
         let untried = || {
-            if made_before.is_some() {
+            if made_before.is_some() && !for_another {
                 return Some(false);
             }
             if call.tool == For::VoiceCall {
@@ -1261,10 +1338,11 @@ impl Copies {
                 };
             }
             let why = why.trim_end_matches('.');
-            if made_before.is_some() && call.tool == For::SendMessage {
-                call.tool.blocked(why.into())
-            } else if untried() == Some(true) {
+            if untried() == Some(true) {
+                // Its sender takes it back, so the key still finds the message it was for.
                 call.tool.undone(why)
+            } else if made_before.is_some() && call.tool == For::SendMessage {
+                call.tool.blocked(why.into())
             } else {
                 call.tool.unknown(why)
             }
@@ -1580,16 +1658,24 @@ mod tests {
     }
 
     fn begin(copy: &Copies, key: &str) -> SideEffectWithPayloadOutcome {
+        let mut sent = message().input;
+        sent["transport"] = sent["sense"].take();
+        sent["idempotency_key"] = json!(key);
+        journal(copy, key, &sent)
+    }
+
+    fn journal(copy: &Copies, key: &str, sent: &Value) -> SideEffectWithPayloadOutcome {
+        let digest = Sha256::digest(ouro_sense_sdk::canonical_json(sent));
         copy.store
             .begin_side_effect_with_payload(
                 &SideEffectAttempt {
                     idempotency_key: key,
                     action: "sense.outbound",
-                    digest: "synthetic",
+                    digest: &format!("{digest:x}"),
                     supports_idempotency: false,
                     can_reconcile: false,
                 },
-                &message().input,
+                sent,
                 None,
                 10,
             )
@@ -1631,7 +1717,11 @@ mod tests {
                 matches!(next.made_before(None, "teams", &call), Some(Err(_))),
                 "{key}"
             );
-            assert!(next.carries(true, "cli:test", &call.key, &call.input));
+            // Under its own key the local journal settles it, refusing as above.
+            assert_eq!(
+                next.carries(true, "cli:test", &call.key, &call.input),
+                *key == derived
+            );
             let held = ask(&next, &call.key, &call.input).unwrap_err();
             assert!(
                 !held.never_sent && held.why.contains("check the chat"),
@@ -1739,11 +1829,161 @@ mod tests {
         );
         call.key = "another-call".into();
         call.id = call_id("cli:test", &call.key);
-        let handed = json!({"handed":true,"via":"other"});
+        let handed = json!({"handed":true,"sense":"teams","conversation_id":"test-chat","note":"Don't resend it","via":"other"});
         copy.store
             .record_sent_elsewhere(&call.key, &handed, 12)
             .unwrap();
-        assert_eq!(replay(&call), handed);
+        let said = replay(&call);
+        assert_eq!(
+            (&said["handed"], &said["note"]),
+            (&handed["handed"], &handed["note"])
+        );
+        assert!(
+            said["delivered"].is_null() && said["replayed"].is_null(),
+            "{said}"
+        );
+        call.input["conversation_id"] = json!("other-chat");
+        assert!(matches!(
+            copy.made_before(None, "teams", &call),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn a_kept_receipt_says_when_it_cannot_vouch_for_the_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        let mut other = call.input.clone();
+        other["text"] = json!("other words");
+        let receipt = json!({"delivered":true,"sense":"teams","conversation_id":"test-chat"});
+        for key in [&*call.key, "chosen"] {
+            copy.store.record_sent_elsewhere(key, &receipt, 11).unwrap();
+        }
+        let said = |key: &str, input: &Value| {
+            ask(&copy, key, input).map(|said| serde_json::from_str::<Value>(&said).unwrap())
+        };
+        let same = said(&call.key, &call.input).unwrap();
+        assert!(
+            same["replayed"] == true && same["receipt_of"].is_null(),
+            "{same}"
+        );
+        assert!(said(&call.key, &other).is_err());
+        for input in [&call.input, &other] {
+            let note = said("chosen", input).unwrap()["receipt_of"].to_string();
+            assert!(note.contains("they weren't sent"), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_message_whose_sense_moved_is_never_called_unsent() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        for key in [&*call.key, "chosen"] {
+            let mut sent = call.input.clone();
+            sent.as_object_mut().unwrap().remove("sense");
+            sent["transport"] = json!("teams-before");
+            sent["idempotency_key"] = json!(key);
+            journal(&copy, key, &sent);
+            let receipt = json!({"external_message_id":"test-id"});
+            copy.store.record_receipt(key, &receipt, 11).unwrap();
+        }
+        // A key made from the message still finds its receipt; a chosen one says it can't tell.
+        assert!(
+            ask(&copy, &call.key, &call.input)
+                .unwrap()
+                .contains("test-id")
+        );
+        let held = ask(&copy, "chosen", &call.input).unwrap_err();
+        assert!(
+            !held.never_sent && !held.why.contains(FOR_ANOTHER),
+            "{held:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_that_names_other_words_does_not_vouch_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        let mut other = call.input.clone();
+        other["text"] = json!("other words");
+        // The key of the other message, on a row that holds this one.
+        let forged = sent_key("cli:test", "local-id", &other).unwrap();
+        begin(&copy, &forged);
+        let receipt = json!({"external_message_id":"test-id"});
+        copy.store.record_receipt(&forged, &receipt, 11).unwrap();
+        assert!(
+            ask(&copy, &forged, &other)
+                .unwrap_err()
+                .why
+                .contains(FOR_ANOTHER)
+        );
+        // The parts of these two run together into the same key.
+        let one = json!({"sense":"teams","conversation_id":"a","text":"b\0c"});
+        let two = json!({"sense":"teams","conversation_id":"a\0b","text":"c"});
+        let key = sent_key("cli:test", "id", &one).unwrap();
+        assert_eq!(Some(&key), sent_key("cli:test", "id", &two).as_ref());
+        assert_eq!((key_is_of(&key, &one), key_is_of(&key, &two)), (None, None));
+    }
+
+    #[test]
+    fn a_send_given_up_here_may_start_again_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        begin(&copy, &call.key);
+        copy.store.quarantine_side_effect(&call.key, 11).unwrap();
+        assert_eq!(copy.store.give_up_unknown(12, 13).unwrap(), 1);
+        assert!(!copy.carries(true, "cli:test", &call.key, &call.input));
+        assert!(matches!(
+            begin(&copy, &call.key),
+            SideEffectWithPayloadOutcome::Started { .. }
+        ));
+    }
+
+    #[test]
+    fn a_call_record_that_cannot_be_read_holds_up_only_its_own_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        let unread = json!({"key": call.key});
+        copy.store.put_record(KIND_CALLS, "bad", &unread).unwrap();
+        assert!(copy.carries(true, "cli:test", &call.key, &call.input));
+        assert!(!copy.carries(true, "cli:test", "another", &call.input));
+    }
+
+    #[test]
+    fn a_receipt_answers_only_the_message_it_was_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let call = message();
+        begin(&copy, "chosen");
+        copy.store
+            .record_receipt("chosen", &json!({"external_message_id":"test-id"}), 11)
+            .unwrap();
+        assert!(ask(&copy, "chosen", &call.input).is_ok());
+        let file = json!([{"name":"a.png","mime":"image/png","sha256":"ab".repeat(32)}]);
+        for (field, other) in [
+            ("sense", json!("imessage")),
+            ("conversation_id", json!("other-chat")),
+            ("text", json!("other words")),
+            ("in_reply_to", json!("m1")),
+            ("attachments", file),
+        ] {
+            let mut call = call.clone();
+            call.key = "chosen".into();
+            call.input[field] = other;
+            let held = ask(&copy, "chosen", &call.input).unwrap_err();
+            // Another sense may be the same one, renamed, so that isn't called a different message.
+            let differs = held.why.contains("a different message");
+            assert_eq!(differs, field != "sense", "{held:?}");
+            assert!(!held.never_sent, "{held:?}");
+            // The same when another copy asks this one.
+            let said = copy.made_before(None, "teams", &call);
+            assert!(matches!(said, Some(Err(_))), "{field}: {said:?}");
+        }
     }
 
     #[test]

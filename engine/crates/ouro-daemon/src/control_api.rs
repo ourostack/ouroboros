@@ -1315,7 +1315,9 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
                     Err(e) if e.why.contains("paused") => {
                         HttpResp::err(409, "Conflict", "sense_paused", &e.why)
                     }
-                    Err(e) if e.never_sent => {
+                    Err(e)
+                        if e.never_sent && !e.why.contains(crate::heart::copies::FOR_ANOTHER) =>
+                    {
                         HttpResp::err(503, "Service Unavailable", "sense_disconnected", &e.why)
                     }
                     Err(e) => HttpResp::err(502, "Bad Gateway", "outbound_failed", &e.why),
