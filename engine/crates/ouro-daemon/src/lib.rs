@@ -564,6 +564,30 @@ fn send_results(turn: &[Message]) -> impl Iterator<Item = (&Value, &str, bool)> 
         })
 }
 
+/// How long after an iMessage was tried its verdict is still news to a turn that never heard it
+/// was in doubt. Chosen by the agent that fixed #3841, 2026-12-27, so a retried turn or a guest's
+/// first one isn't sent every old verdict. A judgement, not measured.
+const SETTLED_NEWS_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Whether what became of an iMessage is left out for a turn that hasn't been told of it: it is
+/// settled and `old`, and either reached nobody or is `on_record` for another turn here.
+fn stale_news(kind: ouro_arc::MomentKind, old: bool, on_record: impl FnOnce() -> bool) -> bool {
+    match kind {
+        ouro_arc::MomentKind::Unconfirmed => false,
+        ouro_arc::MomentKind::NotSent => old,
+        _ => old && on_record(),
+    }
+}
+
+/// What a send said, for a guest. A file is only mentioned: its name may be private.
+fn said_in(send: &Value) -> String {
+    let text = send["text"].as_str().unwrap_or_default().trim();
+    let files = send["attachments"].as_array().map_or(0, Vec::len);
+    let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
+    said.extend(std::iter::repeat_n("[you sent a file here]", files));
+    said.join("\n")
+}
+
 struct SharedState {
     arc: Arc<ArcStore>,
     jobs: Arc<JobManager>,
@@ -6295,9 +6319,17 @@ impl Daemon {
                 };
                 let clean =
                     |s: &str| neutralize_turn_context_tags(&self.redactor.redact(s)).into_owned();
-                let attempt = clean(&format!("[Outgoing iMessage from {from} at {at}: "));
+                // A file's name, why a part failed and the sending session aren't a guest's.
+                let (from, said) = if req.trust.is_guest() {
+                    let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
+                    let said = stored.map(|s| said_in(&s.payload)).unwrap_or_default();
+                    (String::new(), said)
+                } else {
+                    (format!(" from {from}"), send.text.clone())
+                };
+                let attempt = clean(&format!("[Outgoing iMessage{from} at {at}: "));
                 let header = format!("{attempt}{}]", clean(&status));
-                let words = clean(&send.text);
+                let words = clean(&said);
                 let seen = |prefix: &str| {
                     told.iter()
                         .any(|text| text.contains(prefix) && text.contains(&words))
@@ -6309,7 +6341,18 @@ impl Daemon {
                         push_line(&mut evidence, &header);
                     }
                 } else if !seen(&header) {
-                    push_line(&mut evidence, &format!("{header} {words}"));
+                    let on_record = || {
+                        let when = format!(" at {at}: ");
+                        history.iter().filter_map(turn_context_of).any(|text| {
+                            text.lines().any(|line| {
+                                line.starts_with("[Outgoing iMessage") && line.contains(&when)
+                            })
+                        })
+                    };
+                    let old = self.clock.now_ms().saturating_sub(send.at_ms) > SETTLED_NEWS_MS;
+                    if !stale_news(send.kind, old, on_record) {
+                        push_line(&mut evidence, &format!("{header} {words}"));
+                    }
                 }
             }
         }

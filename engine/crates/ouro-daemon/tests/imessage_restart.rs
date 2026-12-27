@@ -962,6 +962,11 @@ fn each_trust_is_told_once_what_became_of_an_unconfirmed_imessage() {
                     told.contains("Map attached.") && told.contains("Do not resend"),
                     "{told}"
                 );
+                // A guest hears that a file went, not its name or which session sent it.
+                let guest = trust.is_guest();
+                assert_eq!(told.contains("[you sent a file here]"), guest, "{told}");
+                assert_eq!(!told.contains("map.txt"), guest, "{told}");
+                assert_eq!(!told.contains("iMessage from "), guest, "{told}");
             }
             assert!(!last("friend-again", Trust::Friend).contains("Map attached."));
             *view.lock().unwrap() = History::Actual;
