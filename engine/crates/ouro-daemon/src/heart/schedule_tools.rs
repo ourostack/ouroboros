@@ -6,7 +6,7 @@
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::monitors;
-use crate::heart::scheduler::{manual_habit_trust, will_run_as_guest};
+use crate::heart::scheduler::{habit_cancelled, manual_habit_trust, will_run_as_guest};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, ScheduleExpr, ScheduledTask, WakeOn,
     extract_habit_status, format_iso8601_utc, parse_interval_ms, parse_iso8601_utc_ms,
@@ -794,8 +794,10 @@ impl ScheduleTools {
                         "`after_activity` `{v}` isn't a duration; use one like `10m` or `1h`"
                     ));
                 }
-                "status" if v != "active" && v != "paused" => {
-                    return Err(format!("`status` is `active` or `paused`, not `{v}`"));
+                "status" if !matches!(&*v, "active" | "paused" | "cancelled") => {
+                    return Err(format!(
+                        "`status` is `active`, `paused` or `cancelled`, not `{v}`"
+                    ));
                 }
                 "machine" if !v.is_empty() => {
                     let known = self.machines();
@@ -835,6 +837,10 @@ impl ScheduleTools {
         let next = match (extract_habit_status(&rec.body), due.next_ms) {
             ("paused", _) => {
                 "paused: it runs only with run_habit_now until you set status active".into()
+            }
+            (status, _) if habit_cancelled(status) => {
+                "cancelled: it never runs, not even with run_habit_now, until you set status active"
+                    .into()
             }
             (_, Some(at)) => format_iso8601_utc(at.max(now_ms)),
             (_, None) if due.after_activity_ms.is_some() => {
@@ -949,7 +955,7 @@ impl ToolExecutor for ScheduleTools {
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
                 "tune_habit",
-                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause and resume it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; pass \"\" to drop a rhythm. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
+                "Change one of your habits' rhythm: speed it up or slow it down (`cadence`), have it run once people have gone quiet after messaging you (`after_activity`), pause, resume or end it (`status`), or say which machine it belongs to (`machine`). Only the keys you pass change in `habits/<id>.md`; pass \"\" to drop a rhythm. Returns the habit's rhythm and when it runs next. To run one now, use `run_habit_now`.",
                 json!({
                     "type": "object",
                     "required": ["id"],
@@ -957,7 +963,7 @@ impl ToolExecutor for ScheduleTools {
                         "id": {"type": "string", "description": "Habit identifier (stem of `habits/<id>.md`)."},
                         "cadence": {"type": "string", "description": "How often it runs, each run a model turn: an interval (`30m`, `6h`, `1d`) or a 5-field UTC cron (`0 4 * * *`). \"\" drops it."},
                         "after_activity": {"type": "string", "description": "Run once people have been quiet this long after messaging you in a chat (`10m`; MCP and CLI sessions don't count), at most once per conversation. \"\" drops it."},
-                        "status": {"type": "string", "enum": ["active", "paused"], "description": "`paused` stops it until you set `active` again."},
+                        "status": {"type": "string", "enum": ["active", "paused", "cancelled"], "description": "`paused` stops it until you set `active` again; run_habit_now still works. `cancelled` ends it: it never runs."},
                         "machine": {"type": "string", "description": "The machine whose files or apps it needs, by name or id. While that machine is up, only it runs the habit; once it has been quiet for 3 minutes, another copy of you does. \"\" lets any copy run it."}
                     }
                 }),
