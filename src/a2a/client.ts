@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto"
+import { request as httpRequest, type IncomingMessage } from "node:http"
+import { request as httpsRequest } from "node:https"
 import { parseDidKey, ready, verifyCardDidBinding, type DidKeyIdentity, type SeenLedgerLike, type Sodium } from "@ouro.bot/friends/a2a-client"
 import { emitNervesEvent } from "../nerves/runtime"
 import { APPROVAL_REQUEST_ACCEPTED, sealApprovalRequest, type ApprovalRequestPayload } from "./approval-request-wire"
@@ -11,6 +13,59 @@ const REPLY_TIMEOUT_MS = 2 * A2A_TURN_TIMEOUT_MS + A2A_REPLY_HEARTBEAT_MS
 // 5 min: Claude 2026-12-27, what Node's fetch already allowed these sends. An agent's own send holds up its other
 // turns, and a peer's heartbeats would now keep it waiting for the whole of the peer's turn (#3953); keeps today's.
 const AGENT_SEND_TIMEOUT_MS = 5 * 60_000
+// 10 s: Claude 2026-12-27, what Node's fetch allows a connection, so a dead address is still named quickly; documented in undici.
+const CONNECT_TIMEOUT_MS = 10_000
+// 20: Claude 2026-12-27, what Node's fetch follows, so a waiting send reaches the same peers; documented in the fetch standard.
+const MAX_REDIRECTS = 20
+
+/**
+ * The part of `fetch` a JSON-RPC POST needs, without its idle limit: fetch gives up after five silent minutes, and an
+ * older peer or a buffering proxy sends nothing until the final answer. Only the caller's signal ends the wait.
+ * Lifting fetch's own limit takes the undici package, which every install would then carry.
+ */
+export const patientPost: typeof fetch = async (input, init) => {
+  let url = new URL(String(input))
+  for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+    const response = await postOnce(url, init!)
+    const location = response.headers.get("location")
+    // Only 307 and 308 repeat a POST; any other redirect is no answer to this request.
+    if (!location || (response.status !== 307 && response.status !== 308)) return response
+    url = new URL(location, url)
+  }
+  throw new TypeError("fetch failed", { cause: new Error("redirect count exceeded") })
+}
+
+async function postOnce(url: URL, init: RequestInit): Promise<Response> {
+  try {
+    const answer = await new Promise<IncomingMessage>((resolve, reject) => {
+      const secure = url.protocol === "https:"
+      const req = (secure ? httpsRequest : httpRequest)(url, {
+        method: "POST",
+        headers: { accept: "*/*", "user-agent": "node", ...(init.headers as Record<string, string>) },
+        ...(init.signal ? { signal: init.signal } : {}),
+      }, resolve)
+      const connecting = setTimeout(() => {
+        req.destroy(Object.assign(new Error("connect timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }))
+      }, CONNECT_TIMEOUT_MS)
+      const settled = () => clearTimeout(connecting)
+      req.on("socket", (socket) => {
+        if (req.reusedSocket) settled()
+        else socket.once(secure ? "secureConnect" : "connect", settled)
+      })
+      req.on("close", settled)
+      req.on("error", reject)
+      req.end(init.body as string)
+    })
+    const chunks: Buffer[] = []
+    for await (const chunk of answer) chunks.push(chunk as Buffer)
+    const { location } = answer.headers
+    return new Response(chunks.length ? Buffer.concat(chunks) : null, {
+      status: answer.statusCode, statusText: answer.statusMessage, headers: location ? { location } : {},
+    })
+  } catch (error) {
+    throw new TypeError("fetch failed", { cause: error })
+  }
+}
 
 /** The trimmed `did:key` a card serves, or undefined when the card is did-less. */
 export function cardDid(card: A2AAgentCard): string | undefined {
@@ -74,18 +129,11 @@ export class A2ARpcError extends Error {
  * POST one JSON-RPC request. A strict send needs a response to this request, not a proxy page or another call's
  * answer. In particular, only a matching method-not-found can justify sending with the other spelling.
  */
-export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, protocolVersion = "1.0", options: { strict?: boolean; signal?: AbortSignal; waitForTurn?: boolean } = {}): Promise<A2AJsonRpcResponse> {
-  // A signal alone cannot extend fetch's idle windows. Older peers and buffering proxies may send nothing until
-  // the final answer. Compose with the current dispatcher for this POST only; leave all other requests alone.
-  const dispatcher = options.waitForTurn
-    ? (await import("undici")).getGlobalDispatcher().compose((dispatch) => (opts, handler) =>
-        dispatch({ ...opts, headersTimeout: REPLY_TIMEOUT_MS, bodyTimeout: REPLY_TIMEOUT_MS }, handler))
-    : undefined
+export async function postJsonRpc(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, protocolVersion = "1.0", options: { strict?: boolean; signal?: AbortSignal } = {}): Promise<A2AJsonRpcResponse> {
   const response = await fetchImpl(endpointUrl, {
     method: "POST",
     headers: { "content-type": "application/json", "A2A-Version": protocolVersion },
     body: JSON.stringify(request),
-    ...(dispatcher ? { dispatcher } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   })
   if (!response.ok) {
@@ -160,9 +208,7 @@ export function certainlyNotArrived(error: unknown): boolean {
 /** A waiting send is one action. Losing its reply is not a reason to send it a second time. */
 async function postWaitingMessage(endpointUrl: string, request: A2AJsonRpcRequest, fetchImpl: typeof fetch, version: string, deadline: AbortSignal): Promise<A2AJsonRpcResponse> {
   try {
-    return await postJsonRpc(endpointUrl, request, fetchImpl, version, {
-      strict: true, waitForTurn: true, signal: deadline,
-    })
+    return await postJsonRpc(endpointUrl, request, fetchImpl, version, { strict: true, signal: deadline })
   } catch (error) {
     if (certainlyNotArrived(error)) {
       const why = error instanceof A2AHttpStatusError ? error.message : `Could not connect to the A2A peer (${causeCodes(error as Error)[0]})`
@@ -414,7 +460,7 @@ export async function sendSealedA2AChat(input: {
   const sodium = input.sodium ?? await ready()
   const { card, peerDid, peerEd25519Pub, endpointUrl, conversationId, request } = await sealedChatRequest({ ...input, sodium, fetchImpl })
   emitNervesEvent({ component: "channels", event: "channel.a2a_chat_send_start", message: "sending sealed A2A chat message", meta: { endpointUrl, peerDid } })
-  const rpc = await postWaitingMessage(endpointUrl, request, fetchImpl, "1.0", AbortSignal.timeout(REPLY_TIMEOUT_MS))
+  const rpc = await postWaitingMessage(endpointUrl, request, input.fetchImpl ?? patientPost, "1.0", AbortSignal.timeout(REPLY_TIMEOUT_MS))
   if ("error" in rpc) throw new A2ARpcError(rpc.error)
   const task = rpc.result as A2ATask
   const replyMessage = task?.status?.message as A2AMessage | undefined
