@@ -693,9 +693,12 @@ fn a_run_taken_over_while_the_notes_were_out_of_reach_is_left_to_the_other_copy(
     });
     assert!(ticking.errors.is_empty(), "{:?}", ticking.errors);
     assert_eq!(ticking.skipped_session_busy, 1, "it gave way");
+    // It was refused about once a minute while it waited, however many of those it got to.
+    let refused = a.asked("remember bins");
     a.model.refused.store(false, SeqCst);
     w.pass(5 * MINUTE, &[&a, &b]);
-    assert_eq!((a.asked("remember bins"), b.asked("remember bins")), (1, 1));
+    let asked = (a.asked("remember bins"), b.asked("remember bins"));
+    assert_eq!(asked, (refused, 1), "it never runs again");
 }
 
 #[test]
