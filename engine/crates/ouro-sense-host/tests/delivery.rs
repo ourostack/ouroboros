@@ -101,6 +101,7 @@ fn connect_as(rig: &Rig, sense: &str, handler: Arc<dyn SenseHandler>) -> SenseCl
     };
     let caps = Capabilities {
         streaming_edits: sense == "chat",
+        media_upload: sense == "imessage",
         ..Capabilities::default()
     };
     let cfg = ClientConfig::new(sense, &format!("tok-{sense}"), caps);
@@ -631,6 +632,10 @@ fn stalled_first(wait_for_second: bool) {
     assert_eq!(second.attempts, 1);
     assert_eq!(second.attempted_at_ms, at);
     assert!(second.receipt.is_none());
+    let warnings = rig.store.checked_sends("imessage:c1").unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].key, idle);
+    assert_eq!(warnings[0].at_ms, at);
     client.shutdown();
 }
 
@@ -638,13 +643,13 @@ fn stalled_first(wait_for_second: bool) {
 fn an_unconfirmed_imessage_tool_send_is_not_echoed_as_final_text() {
     let active = Arc::new(Mutex::new(None::<ouro_sense_host::host::Host>));
     let sender = Arc::clone(&active);
-    let runner = FnRunner::new(move |_, _| {
-        let result = sender.lock().unwrap().take().unwrap().send_proactive(
-            "imessage",
-            "room",
-            ANSWER,
-            "tool:send_message:imessage:room:call:digest",
-        );
+    let runner = FnRunner::new(move |req, _| {
+        let host = sender.lock().unwrap().take().unwrap();
+        let key = "tool:send_message:imessage:room:call:digest";
+        host.store()
+            .bind_imessage_turn(req.inbound_key.as_deref().unwrap(), key)
+            .unwrap();
+        let result = host.send_proactive("imessage", "room", ANSWER, key);
         assert!(result.unwrap_err().contains("Do not resend"));
         TurnReply::Text(ANSWER.into())
     });
@@ -749,22 +754,24 @@ impl SenseHandler for Unsure {
     }
 }
 
+fn imessage(c: &mut ouro_sense_host::config::HostConfig) {
+    c.senses[0] = ouro_sense_host::config::SenseBinding::new(
+        "imessage",
+        "tok-imessage",
+        vec![ouro_sense_host::config::TransportBinding {
+            transport: "imessage".into(),
+            trust_ceiling: ouro_core::exec::Trust::Friend,
+        }],
+        true,
+    );
+}
+
 fn imessage_rig() -> (Rig, Arc<ouro_core::ManualClock>) {
     let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
     let rig = rig_on(
         clock.clone(),
         FnRunner::new(|_, _| TurnReply::Silent),
-        |c| {
-            c.senses[0] = ouro_sense_host::config::SenseBinding::new(
-                "imessage",
-                "tok-imessage",
-                vec![ouro_sense_host::config::TransportBinding {
-                    transport: "imessage".into(),
-                    trust_ceiling: ouro_core::exec::Trust::Friend,
-                }],
-                true,
-            );
-        },
+        imessage,
     );
     (rig, clock)
 }
@@ -777,6 +784,338 @@ fn unsure_phone() -> (Rig, Arc<ouro_core::ManualClock>, Arc<Unsure>, SenseClient
     });
     let client = connect_as(&rig, "imessage", phone.clone());
     (rig, clock, phone, client)
+}
+
+#[test]
+fn a_restarted_imessage_turn_does_not_echo_its_own_tool_send() {
+    replay_tool_send("imessage:imessage:question", true);
+}
+
+#[test]
+fn a_restarted_imessage_turn_can_answer_like_an_intervening_turn() {
+    replay_tool_send("imessage:imessage:question", false);
+}
+
+#[test]
+fn a_restarted_imessage_turn_with_a_back_key_does_not_echo_its_send() {
+    replay_tool_send("back:imessage:imessage:question", true);
+}
+
+#[test]
+fn a_restarted_imessage_turn_with_an_owed_key_does_not_echo_its_send() {
+    replay_tool_send("owed:build:imessage:imessage:question", true);
+}
+
+fn replay_tool_send(turn: &str, own: bool) {
+    use ouro_core::{Clock, ManualClock};
+
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let seen = ran.clone();
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(move |req, _| {
+            seen.lock().unwrap().push(req.inbound_key.clone().unwrap());
+            TurnReply::Text(ANSWER.into())
+        }),
+        imessage,
+    );
+    let asked = inbound("imessage", "c1", "dana-ext", "question", "When?");
+    let start = |turn: &str| {
+        rig.store
+        .record_inbound(
+            &ouro_arc::InboundEvent {
+                transport: "imessage",
+                idempotency_key: turn,
+                payload: &serde_json::json!({"sense_id":"imessage", "key":turn, "params":asked}),
+            },
+            clock.now_ms(),
+        )
+        .unwrap();
+        rig.store.begin_turn(turn, 3, clock.now_ms()).unwrap();
+    };
+    if turn.starts_with("owed:") {
+        let original = "imessage:imessage:question";
+        start(original);
+        rig.store.fail_turn(original, "outage", 1).unwrap();
+    }
+    start(turn);
+    let key = "tool:send_message:imessage:c1:call:digest";
+    let author = if own { turn } else { "imessage:imessage:other" };
+    if !own {
+        rig.store.fail_turn(turn, "retry", 3).unwrap();
+        clock.advance(100);
+        start(author);
+    }
+    rig.store.bind_imessage_turn(author, key).unwrap();
+    stuck_on(&rig, "imessage", key, clock.now_ms());
+    rig.store
+        .unconfirmed_send(key, "no answer", false, clock.now_ms())
+        .unwrap();
+    if !own {
+        rig.store.complete_turn(author).unwrap();
+        rig.store.bind_imessage_turn(turn, key).unwrap();
+    }
+    // A second restart must not move the guard past the original send either.
+    clock.advance(1_000);
+    rig.store.recover_incomplete(3).unwrap();
+    rig.store.begin_turn(turn, 3, clock.now_ms()).unwrap();
+    clock.advance(1_000);
+    let phone = Scripted::new(|_, _| Ok(()));
+    let client = connect_as(&rig, "imessage", phone.clone());
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(*ran.lock().unwrap(), [turn]);
+    assert_eq!(
+        rig.store.turn_attempt(turn).unwrap().unwrap().status,
+        TurnStatus::Completed
+    );
+    let expected = usize::from(!own);
+    assert_eq!(
+        phone.whole(OutboundKind::Message),
+        expected,
+        "wrong answer after restart"
+    );
+    eprintln!(
+        "turn {turn}, own send: {own}, replies on replay: {}",
+        phone.whole(OutboundKind::Message)
+    );
+
+    // The next question is a different turn, even when its answer is the same.
+    client
+        .send_inbound(&inbound(
+            "imessage",
+            "c1",
+            "dana-ext",
+            "next",
+            "Say that again?",
+        ))
+        .unwrap();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(phone.whole(OutboundKind::Message), expected + 1);
+    eprintln!(
+        "replies after a new question: {}",
+        phone.whole(OutboundKind::Message)
+    );
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn an_in_flight_imessage_cannot_be_repeated_directly_or_handed_to_a_turn() {
+    use ouro_core::Clock;
+
+    let (rig, clock, phone, client) = unsure_phone();
+    assert!(rig.host.wait_idle(T));
+    stuck_on(
+        &rig,
+        "imessage",
+        "tool:send_message:trip:1:d",
+        clock.now_ms(),
+    );
+    let again = "tool:send_message:trip:2:d";
+    let relay = rig.host.unsettled_repeat("c1", None, ANSWER).unwrap();
+    let direct = rig
+        .host
+        .send_proactive("imessage", "c1", ANSWER, again)
+        .unwrap_err();
+    eprintln!(
+        "handoff: {relay:?}; direct: {direct}; posts: {}",
+        *phone.posts.lock().unwrap()
+    );
+    assert!(relay.unwrap().contains("Do not resend"));
+    assert!(direct.contains("Do not resend"));
+    assert_eq!(*phone.posts.lock().unwrap(), 0);
+    assert!(rig.store.get_side_effect(again).unwrap().is_none());
+    assert!(rig.store.checked_sends("imessage:c1").unwrap().is_empty());
+    assert!(
+        rig.host
+            .unsettled_repeat("c1", Some("other"), ANSWER)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        rig.host
+            .unsettled_repeat("c2", None, ANSWER)
+            .unwrap()
+            .is_none()
+    );
+    let key = "tool:send_message:trip:1:d";
+    rig.store
+        .unconfirmed_send(key, "no answer", false, clock.now_ms())
+        .unwrap();
+    rig.store
+        .record_receipt(
+            key,
+            &serde_json::json!({"external_message_id":"late"}),
+            clock.now_ms(),
+        )
+        .unwrap();
+    assert!(
+        rig.host
+            .unsettled_repeat("c1", None, ANSWER)
+            .unwrap()
+            .is_none()
+    );
+    let confirmed = rig
+        .host
+        .send_proactive("imessage", "c1", ANSWER, again)
+        .unwrap_err();
+    assert!(
+        confirmed.contains("Already accepted as iMessage late"),
+        "{confirmed}"
+    );
+    assert_eq!(*phone.posts.lock().unwrap(), 0);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn concurrent_imessage_checks_do_not_queue_a_one_shot_refusal_behind_a_slow_check() {
+    use ouro_core::{Clock, ManualClock};
+    use std::sync::mpsc;
+
+    struct Phone {
+        clock: Arc<ManualClock>,
+        started: mpsc::Sender<String>,
+        wait: Mutex<mpsc::Receiver<()>>,
+    }
+    impl SenseHandler for Phone {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            panic!("receipt checks never send")
+        }
+
+        fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.started.send(p.idempotency_key.clone()).unwrap();
+            self.clock.advance(8_000);
+            if p.idempotency_key == "slow" {
+                self.wait.lock().unwrap().recv_timeout(T).unwrap();
+                return Err(RpcError::new(code::UNCONFIRMED, "still waiting"));
+            }
+            let mut error = RpcError::new(code::RETRYABLE, "nothing went");
+            error.data = Some(serde_json::json!({"nothing_sent":true}));
+            Err(error)
+        }
+    }
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(|_, _| TurnReply::Silent),
+        imessage,
+    );
+    for key in ["refused", "slow"] {
+        stuck_on(&rig, "imessage", key, clock.now_ms());
+        rig.store
+            .unconfirmed_send(key, "no answer", false, clock.now_ms())
+            .unwrap();
+        clock.advance(1);
+    }
+    let (started, requests) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let client = connect_as(
+        &rig,
+        "imessage",
+        Arc::new(Phone {
+            clock,
+            started,
+            wait: Mutex::new(wait),
+        }),
+    );
+    let check = || rig.host.check_imessage_sends("imessage:c1").unwrap();
+    let (answered, deferred) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(check);
+        assert_eq!(requests.recv_timeout(T).unwrap(), "slow");
+        scope.spawn(|| answered.send(check()).unwrap());
+        // A concurrent peek must return before the serial sense becomes available.
+        let peek = deferred.recv_timeout(std::time::Duration::from_secs(3));
+        release.send(()).unwrap();
+        assert!(
+            peek.unwrap()
+                .iter()
+                .all(|m| m.kind == ouro_arc::MomentKind::Unconfirmed)
+        );
+    });
+    assert!(requests.try_recv().is_err());
+    let result = check();
+    assert_eq!(requests.recv_timeout(T).unwrap(), "refused");
+    assert_eq!(result[1].kind, ouro_arc::MomentKind::NotSent);
+    assert!(requests.try_recv().is_err());
+    eprintln!(
+        "concurrent peek deferred; next budget: {:?}",
+        result[1].kind
+    );
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn an_imessage_check_leaves_a_late_refusal_for_the_next_budget_and_retires_old_checks() {
+    use ouro_core::{Clock, ManualClock};
+    use ouro_sense_host::host::REPEAT_WINDOW_MS;
+
+    struct Phone {
+        clock: Arc<ManualClock>,
+        checks: Mutex<Vec<String>>,
+    }
+    impl SenseHandler for Phone {
+        fn outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            panic!("a receipt check cannot post");
+        }
+        fn outbound_receipt(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            let mut checks = self.checks.lock().unwrap();
+            checks.push(p.idempotency_key.clone());
+            if p.idempotency_key == "slow" {
+                self.clock.advance(14_000);
+                return Err(RpcError::new(code::UNCONFIRMED, "no answer"));
+            }
+            assert_eq!(checks.iter().filter(|k| *k == "refused").count(), 1);
+            let mut error = RpcError::new(code::RETRYABLE, "nothing went");
+            error.data = Some(serde_json::json!({"nothing_sent":true}));
+            Err(error)
+        }
+    }
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(|_, _| TurnReply::Silent),
+        imessage,
+    );
+    let phone = Arc::new(Phone {
+        clock: clock.clone(),
+        checks: Mutex::default(),
+    });
+    for key in ["refused", "slow"] {
+        stuck_on(&rig, "imessage", key, clock.now_ms());
+        rig.store
+            .unconfirmed_send(key, "no answer", false, clock.now_ms())
+            .unwrap();
+        clock.advance(1);
+    }
+    let client = connect_as(&rig, "imessage", phone.clone());
+    let check = || rig.host.check_imessage_sends("imessage:c1").unwrap();
+    let checks = || phone.checks.lock().unwrap().clone();
+    let first = check();
+    assert_eq!(checks(), ["slow"], "only a second remained for the refusal");
+    assert!(
+        first
+            .iter()
+            .all(|m| m.kind == ouro_arc::MomentKind::Unconfirmed)
+    );
+    let next = check();
+    assert_eq!(next[1].kind, ouro_arc::MomentKind::NotSent);
+    assert_eq!(next[0], first[0]);
+    let calls = checks();
+    assert_eq!(calls, ["slow", "refused", "slow"]);
+    clock.advance(REPEAT_WINDOW_MS + 1);
+    assert_eq!(check(), next);
+    assert_eq!(check(), next);
+    assert_eq!(checks(), calls);
+    eprintln!(
+        "receipt checks: {calls:?}; after aging: {:?}; journal: {next:?}",
+        checks()
+    );
+    client.shutdown();
+    rig.host.shutdown();
 }
 
 #[test]
@@ -801,6 +1140,11 @@ fn an_unconfirmed_imessage_holds_its_words_back_for_ten_minutes_and_not_for_good
 
     clock.advance(ouro_sense_host::host::REPEAT_WINDOW_MS + 1);
     assert!(repeat().is_none());
+    let mut refused = RpcError::new(code::RETRYABLE, "nothing went");
+    refused.data = Some(serde_json::json!({"nothing_sent":true}));
+    *phone.verdict.lock().unwrap() = refused;
+    assert!(send("tool:send_message:trip:1:d").contains("unconfirmed"));
+    *phone.verdict.lock().unwrap() = RpcError::new(code::UNCONFIRMED, "no answer");
     assert!(!send("tool:send_message:trip:3:d").contains("identical"));
     assert_eq!(*phone.posts.lock().unwrap(), 2);
     client.shutdown();
@@ -845,21 +1189,178 @@ fn a_late_word_that_nothing_was_sent_is_kept_and_lets_the_words_go_again() {
 }
 
 #[test]
-fn an_imessage_sender_without_recovery_never_gets_a_normal_replay() {
-    for reconnect in [true, false] {
-        let rig = rig_with(streaming_runner(Arc::default()), |c| {
-            c.senses[0] = ouro_sense_host::config::SenseBinding::new(
-                "imessage",
-                "tok-imessage",
-                vec![ouro_sense_host::config::TransportBinding {
-                    transport: "imessage".into(),
-                    trust_ceiling: ouro_core::exec::Trust::Friend,
-                }],
-                true,
-            );
+fn a_definitive_imessage_recovery_refusal_releases_the_words_but_not_the_key() {
+    use ouro_core::{Clock, ManualClock};
+    use std::sync::atomic::AtomicUsize;
+
+    struct Refused {
+        code: i64,
+        first_part_only: bool,
+        lookups: AtomicUsize,
+    }
+    impl SenseHandler for Refused {
+        fn outbound(&self, p: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            assert_eq!(p.idempotency_key, "tool:send_message:trip:new:d");
+            Ok(DeliveryReceipt {
+                external_message_id: "new".into(),
+                delivered_at: 1,
+                other_message_ids: vec![],
+            })
+        }
+        fn recover_outbound(&self, _: OutboundParams) -> Result<DeliveryReceipt, RpcError> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            let mut error = RpcError::new(self.code, "refused");
+            error.data =
+                Some(serde_json::json!({"nothing_sent":true, "not_sent": self.first_part_only}));
+            Err(error)
+        }
+    }
+    let tool = "tool:send_message:trip:original:d";
+    for (code, first_part_only, key) in [
+        (code::TERMINAL, false, tool),
+        (code::RETRYABLE, false, tool),
+        (code::TERMINAL, true, tool),
+        // A cleared reply would read as an answer, so a refused one stays unconfirmed.
+        (code::TERMINAL, false, "out:imessage:imessage:ask:1"),
+    ] {
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let rig = rig_on(
+            clock.clone(),
+            FnRunner::new(|_, _| TurnReply::Silent),
+            |cfg| {
+                imessage(cfg);
+                cfg.outbound_retry_ms = vec![0];
+            },
+        );
+        stuck_on(&rig, "imessage", key, clock.now_ms());
+        let phone = Arc::new(Refused {
+            code,
+            first_part_only,
+            lookups: AtomicUsize::new(0),
         });
+        let client = connect_as(&rig, "imessage", phone.clone());
+        assert!(rig.host.wait_idle(T));
+        let row = rig.store.get_side_effect(key).unwrap().unwrap();
+        // BlueBubbles may only be restarting, so a retryable refusal gets the usual wait.
+        let lookups = if code == code::RETRYABLE { 2 } else { 1 };
+        assert_eq!(phone.lookups.load(Ordering::SeqCst), lookups);
+        if first_part_only || key != tool {
+            assert_eq!(row.status, SideEffectStatus::Unknown);
+            assert!(
+                rig.host
+                    .unsettled_repeat("c1", None, ANSWER)
+                    .unwrap()
+                    .is_some()
+            );
+            eprintln!("{key} refused: {:?}, duplicate held", row.status);
+            client.shutdown();
+            rig.host.shutdown();
+            continue;
+        }
+        assert_eq!(row.status, SideEffectStatus::Cleared);
+        assert_eq!(
+            rig.host.check_imessage_sends("imessage:c1").unwrap()[0].kind,
+            ouro_arc::MomentKind::NotSent
+        );
+        assert!(rig.store.flag(&format!("refused:{key}")).unwrap());
+        assert!(
+            rig.host
+                .unsettled_repeat("c1", None, ANSWER)
+                .unwrap()
+                .is_none()
+        );
+        let sent = rig
+            .host
+            .send_proactive("imessage", "c1", ANSWER, "tool:send_message:trip:new:d")
+            .unwrap();
+        assert_eq!(sent, "new");
+        eprintln!(
+            "recovery {code}: {:?}, {lookups} lookups, fresh send {sent}",
+            row.status
+        );
+        client.shutdown();
+        rig.host.shutdown();
+    }
+}
+
+#[test]
+fn an_imessage_upload_in_progress_outlives_the_receipt_check_window() {
+    long_upload(true);
+}
+
+#[test]
+fn another_senses_recovery_does_not_age_out_a_live_non_idempotent_imessage() {
+    long_upload(false);
+}
+
+fn long_upload(idempotent: bool) {
+    use ouro_sense_host::{host::REPEAT_WINDOW_MS, media::OutboundFile};
+    use std::sync::mpsc;
+
+    let clock = Arc::new(ouro_core::ManualClock::new(1_700_000_000_000));
+    let rig = rig_on(
+        clock.clone(),
+        FnRunner::new(|_, _| TurnReply::Silent),
+        |cfg| {
+            imessage(cfg);
+            cfg.senses[0].idempotent_outbound = idempotent;
+        },
+    );
+    let path = rig.dir.path().join("map.txt");
+    std::fs::write(&path, "West gate").unwrap();
+    let file = OutboundFile {
+        path: path.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    // 41 files get 615 s, beyond the ten-minute repeat window.
+    let files = rig.host.prepare_attachments(&vec![file; 41]).unwrap();
+    let (started, posting) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let phone = Scripted::new(move |_, n| {
+        if n == 1 {
+            started.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(T).unwrap();
+        }
+        Err(RpcError::new(code::UNCONFIRMED, "no answer"))
+    });
+    let client = connect_as(&rig, "imessage", phone.clone());
+    let send = |key| {
+        rig.host
+            .send_proactive_with_attachments("imessage", "c1", None, ANSWER, &files, key)
+    };
+    let (sent, response) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| send("tool:send_message:trip:upload:d"));
+        posting.recv_timeout(T).unwrap();
+        let other = (!idempotent).then(|| connect_as(&rig, "voice", Scripted::new(|_, _| Ok(()))));
+        assert!(rig.host.wait_idle(T));
+        clock.advance(REPEAT_WINDOW_MS + 1);
+        scope.spawn(|| sent.send(send("tool:send_message:trip:again:d")).unwrap());
+        let second = response.recv_timeout(std::time::Duration::from_secs(3));
+        release.send(()).unwrap();
+        if let Some(other) = other {
+            other.shutdown();
+        }
+        assert!(first.join().unwrap().unwrap_err().contains("unconfirmed"));
+        let why = second.unwrap().unwrap_err();
+        assert!(why.contains("in progress"), "{why}");
+        eprintln!(
+            "41-file upload idempotent={idempotent} after {} ms: {why}",
+            REPEAT_WINDOW_MS + 1
+        );
+    });
+    assert_eq!(phone.whole(OutboundKind::Message), 1);
+    client.shutdown();
+    rig.host.shutdown();
+}
+
+#[test]
+fn an_imessage_sender_without_recovery_never_gets_a_normal_replay() {
+    for (reconnect, idempotent) in [(true, true), (false, true), (true, false)] {
+        let rig = rig_with(streaming_runner(Arc::default()), imessage);
         let key = "out:imessage:imessage:legacy:1";
-        let attempted = || stuck_on(&rig, "imessage", key, now_ms() - 60_000);
+        let attempted = || stuck_sending(&rig, "imessage", key, now_ms() - 60_000, idempotent);
         if reconnect {
             attempted();
         }
@@ -878,6 +1379,10 @@ fn an_imessage_sender_without_recovery_never_gets_a_normal_replay() {
         let row = rig.store.get_side_effect(key).unwrap().unwrap();
         assert_eq!(row.status, SideEffectStatus::Unknown);
         assert!(row.receipt.is_none());
+        let warnings = rig.store.checked_sends("imessage:c1").unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, ouro_arc::MomentKind::Unconfirmed);
+        assert!(warnings[0].text.contains(ANSWER));
         assert!(
             rig.host
                 .take_alerts()

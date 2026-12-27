@@ -512,6 +512,27 @@ impl Delivery<'_> {
         Ok(guid)
     }
 
+    /// The parts that went out, and whether any other may have. An earlier try can have sent a
+    /// later part, so the part being sent now says nothing about the rest.
+    pub fn progress(&self) -> Result<(Vec<usize>, bool), RpcError> {
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT slot, guid IS NOT NULL FROM parts WHERE key=?1 AND since IS NOT NULL ORDER BY slot",
+            )
+            .map_err(storage)?;
+        let mut rows = stmt.query([&self.key]).map_err(storage)?;
+        let (mut went, mut unsure) = (Vec::new(), false);
+        while let Some(row) = rows.next().map_err(storage)? {
+            if row.get(1).map_err(storage)? {
+                went.push(row.get(0).map_err(storage)?);
+            } else {
+                unsure = true;
+            }
+        }
+        Ok((went, unsure))
+    }
+
     pub fn failed(&self, slot: usize) -> Result<(), RpcError> {
         self.db
             .execute(

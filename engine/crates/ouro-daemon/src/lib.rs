@@ -564,12 +564,16 @@ fn deliveries(turn: &[Message]) -> Vec<Delivered> {
         .collect()
 }
 
-/// The deliveries of a turn that ended in `outcome`: one an approval stopped in the middle of a
-/// step has that step's finished sends only in its checkpoint.
-fn delivered_by(turn: &[Message], outcome: &TurnOutcome) -> Vec<Delivered> {
+/// The deliveries `read` finds in a turn that ended in `outcome`: one an approval stopped in the
+/// middle of a step has that step's finished sends only in its checkpoint.
+fn delivered_by(
+    turn: &[Message],
+    outcome: &TurnOutcome,
+    read: impl Fn(&[Message]) -> Vec<Delivered>,
+) -> Vec<Delivered> {
     match outcome {
-        TurnOutcome::AwaitingApproval(cp) => deliveries(&resume::with_cut_step(turn, cp)),
-        _ => deliveries(turn),
+        TurnOutcome::AwaitingApproval(cp) => read(&resume::with_cut_step(turn, cp)),
+        _ => read(turn),
     }
 }
 
@@ -5873,19 +5877,19 @@ impl Daemon {
         ));
     }
 
-    /// Has the sense host's listener tell friends what the turn answering `key` wrote in its room,
-    /// from `wrote` of its messages on, and moves `wrote` past them.
+    /// Has the sense host's listener tell friends which of the messages the turn answering `key`
+    /// `delivered` went to its room, from `wrote` of them on, and moves `wrote` past them. They are
+    /// counted as the turn's report counts them, which leaves out as many as friends was told of.
     fn tell_wrote(
         &self,
         req: &TurnRequest,
         key: &str,
-        turn: &[Message],
+        delivered: &[Delivered],
         wrote: &Cell<usize>,
         earlier: bool,
     ) -> Option<std::sync::mpsc::Receiver<()>> {
         let host = self.sense_host()?;
-        let delivered = deliveries(turn);
-        let new = friends_living::to_room(req, &delivered).skip(wrote.get());
+        let new = friends_living::to_room(req, delivered).skip(wrote.get());
         let new: Vec<_> = new.map(Delivered::said).collect();
         if new.is_empty() {
             return None;
@@ -6616,10 +6620,20 @@ impl Daemon {
         };
         let private_notice = req.transport.as_deref() == Some("scheduler")
             && req.session.starts_with("scheduled:refusal-");
+        // Another turn may have sent something in this chat between two attempts of this one.
+        let imessage = req.session.starts_with("imessage:");
+        let sent_in = |turn: &[Message]| {
+            if imessage {
+                resume::delivered(turn, key)
+            } else {
+                deliveries(turn)
+            }
+        };
         // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
         let wrote = Cell::new(0);
         if let Some((start, _)) = &cut_off
-            && let Some(told) = self.tell_wrote(req, key, &history[*start..], &wrote, true)
+            && let Some(told) =
+                self.tell_wrote(req, key, &sent_in(&history[*start..]), &wrote, true)
         {
             let _ = told.recv();
         }
@@ -6945,7 +6959,7 @@ impl Daemon {
                     host.turn_saved(key);
                 }
                 let turn = history.get(mine..).unwrap_or_default();
-                self.tell_wrote(req, key, turn, &wrote, false);
+                self.tell_wrote(req, key, &sent_in(turn), &wrote, false);
                 self.view(req, &shared.arc, &req.session)
                     .for_board(req)
                     .saved(self.clock.now_ms());
@@ -7021,7 +7035,7 @@ impl Daemon {
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.
         let own = own - trim.messages_dropped;
-        let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome);
+        let delivered = delivered_by(history.get(own..).unwrap_or_default(), &outcome, sent_in);
         let mut report = self.render(key, outcome, trim.messages_dropped);
         looped.annotate(&mut report);
         report.delivered = delivered;
@@ -7570,13 +7584,13 @@ impl Daemon {
                 Some(cp) => resume::with_cut_step(&history[opened..], cp),
                 None => history[opened..].to_vec(),
             };
-            self.tell_wrote(req, key, &steps, &wrote, true);
+            self.tell_wrote(req, key, &deliveries(&steps), &wrote, true);
         }
         let mut saved_step = |history: &[Message]| {
             if let Some((host, key)) = &answering {
                 host.turn_saved(key);
                 let turn = history.get(opened..).unwrap_or_default();
-                self.tell_wrote(req, key, turn, &wrote, false);
+                self.tell_wrote(req, key, &deliveries(turn), &wrote, false);
             }
         };
         let observer = TurnObserver {
@@ -7664,7 +7678,11 @@ impl Daemon {
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
         self.after_turn();
-        let delivered = delivered_by(history.get(opened..).unwrap_or_default(), &outcome);
+        let delivered = delivered_by(
+            history.get(opened..).unwrap_or_default(),
+            &outcome,
+            deliveries,
+        );
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = delivered;
