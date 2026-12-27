@@ -23,13 +23,34 @@ import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
 import type { AssistantMessageWithReasoning, ResponseItem } from "./streaming";
-import { sendableToolCall, SettleFinalizationCallbackError } from "./streaming";
+import { sendableToolCall, sendableToolFunction, SettleFinalizationCallbackError } from "./streaming";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { TurnResult } from "./streaming";
 import type { UsageData } from "../mind/context";
 
 export type ToolCallBoundaryCall = { id: string; name: string; arguments: string }
 export type ToolCallBoundaryReceipt = { name: string; reason: "profile_excluded" | "invalid_arguments" | "dependency_rejected" | "dispatched"; globallyResolvable: boolean; invoked: boolean; sideEffect: boolean }
+
+// 64 characters: Copilot 2026-12-27, keep a refusal quote to one tool name; derived from OpenAI's documented name limit.
+const REFUSAL_QUOTE_LIMIT = 64
+
+function refusedCallReplayNote(call: ToolCallBoundaryCall, callableNames: ReadonlySet<string>): string {
+  const replay = sendableToolFunction(call)
+  let note = ""
+  // Neither field is trusted. Only repeat a name we offered (possibly qualified with functions.) or bare JSON punctuation.
+  if (call.name !== replay.name) {
+    const known = callableNames.has(call.name) || callableNames.has(call.name.replace(/^functions\./, ""))
+    note += known && call.name.length <= REFUSAL_QUOTE_LIMIT
+      ? `\nOriginal tool name: ${JSON.stringify(call.name)} (replayed as ${JSON.stringify(replay.name)}).`
+      : "\nThe replay uses a substitute tool name."
+  }
+  if (call.arguments !== replay.arguments) {
+    note += call.arguments.length <= REFUSAL_QUOTE_LIMIT && /^[{}[\],:]*$/.test(call.arguments)
+      ? `\nOriginal arguments: ${JSON.stringify(call.arguments)} (replayed as ${JSON.stringify(replay.arguments)}).`
+      : "\nThe replay uses substitute arguments."
+  }
+  return note
+}
 
 export function validateToolCallBatchAtProductionBoundary(calls: ToolCallBoundaryCall[], activeTools: OpenAI.ChatCompletionFunctionTool[]) {
   const callIdCounts = new Map<string, number>()
@@ -2903,15 +2924,17 @@ async function runCountedTurn(
           const rejections: string[] = []
           for (const entry of validatedCalls) {
             const detail = "error" in entry ? entry.error : "another call in this batch had invalid arguments"
+            const advertised = callableToolNames.has(entry.call.name)
+            const note = refusedCallReplayNote(entry.call, callableToolNames)
             const rejection = unadvertisedCall
-              ? withCode(`rejected: ${entry.call.name} was not advertised for this channel; no handler was executed.`, "unknown-tool")
-              : withCode(`invalid tool arguments: ${detail}`, "invalid-arguments")
+              ? withCode(`rejected: ${advertised ? "another tool in this batch" : "this tool"} was not advertised for this channel; no handler was executed.${note}`, "unknown-tool")
+              : withCode(`invalid tool arguments: ${detail}${note}`, "invalid-arguments")
             rejections.push(rejection)
             // A rejected call never reaches onToolEnd; count it as a failed call (a name the turn never offered is "unknown").
             turnTally.rejected(entry.call.name)
             options?.toolBoundaryObserver?.({
               name: entry.call.name,
-              reason: callableToolNames.has(entry.call.name) ? "invalid_arguments" : "profile_excluded",
+              reason: advertised ? "invalid_arguments" : "profile_excluded",
               globallyResolvable: typeof resolveToolDefinition(entry.call.name)?.handler === "function",
               invoked: false,
               sideEffect: false,
