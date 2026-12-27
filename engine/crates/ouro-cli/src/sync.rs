@@ -285,9 +285,10 @@ impl Repo<'_> {
                     &head,
                     &tracked,
                 )?;
-                if !base.is_empty() && !self.state_files(&base)?.is_empty() {
+                // The remote may have removed a published file that HEAD still tracks.
+                if !self.state_files(&head)?.is_empty() {
                     return Err(format!(
-                        "git tracks {tracked:?} and state/ files are already on the remote. Save any staged edits, then run `git rm -rf --cached -- state` in the bundle. Sync will commit the removal. The files stay on disk and in earlier remote history"
+                        "git tracks {tracked:?} and state/ files are in published history. Save any staged edits, then run `git rm -rf --cached -- state` in the bundle. Sync will commit the removal. The files stay on disk and in earlier remote history"
                     ));
                 }
             }
@@ -2697,7 +2698,7 @@ exec git "$@"
         assert!(!w.sync());
         let said = w.line().1;
         assert!(
-            said.contains("state/x") && said.contains("already on the remote"),
+            said.contains("state/x") && said.contains("published history"),
             "{said}"
         );
         assert!(!said.contains("git reset"), "{said}");
@@ -2760,6 +2761,28 @@ exec git "$@"
                 ""
             );
         }
+    }
+
+    #[test]
+    fn a_remote_cleanup_fetched_but_not_merged_is_not_a_staged_add() {
+        let w = World::new();
+        w.sh("cd twin.ouro && echo local > state/x && git add -f state/x
+              git -c user.name=o -c user.email=o@x commit -qm old && git push -q origin main
+              cd ../other && git pull -q --ff-only && git rm -q --cached state/x && git commit -qm clean && git push -q
+              cd ../twin.ouro && git fetch -q origin");
+        assert!(!w.sync());
+        let said = w.line().1;
+        assert!(
+            said.contains("state/x") && said.contains("published"),
+            "{said}"
+        );
+        assert!(
+            !said.contains("only staged") && !said.contains("git reset"),
+            "{said}"
+        );
+        follow_state_advice(&w);
+        assert_eq!(w.sh("cat twin.ouro/state/x"), "local");
+        assert_eq!(w.sh("git --git-dir=remote.git ls-tree main -- state"), "");
     }
 
     #[test]
