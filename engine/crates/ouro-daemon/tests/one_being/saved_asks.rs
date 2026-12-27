@@ -389,10 +389,16 @@ fn the_first_verified_request_supplies_the_return_chat_and_the_only_quote() {
     assert!(detail["record"]["ask"]["decisions"][0]["source"].is_null());
     c.clock.advance(MIN);
     delivered(&c.daemon, "wrong", "shop", "wrong chat");
+    delivered_at(&c.daemon, "early", "return-here", "old answer", T1430 + MIN);
     let step = c
         .track(json!({"action":"step","id":id,"step":"basket","note":"built","told":"wrong"}))
         .unwrap();
     assert!(step["told"]["you_sent"].is_null());
+    assert!(step["told"]["last_sent"].is_null());
+    let stale = c
+        .track(json!({"action":"close","id":id,"outcome":"kept","told":"early"}))
+        .unwrap();
+    assert!(stale["told"]["you_sent"].is_null());
     let mut req = TurnRequest::new("imessage:return-here", "hi");
     req.friend_id = Some("friend-nora".into());
     req.trust = Trust::Acquaintance;
@@ -516,6 +522,12 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
             .kept
     };
     done("shop");
+    delivered(
+        &c.daemon,
+        "tool:send_message:scheduled:result:first:digest",
+        "shop",
+        "the early result",
+    );
     assert!(sweep().is_empty());
     c.clock.advance(MIN);
     c.track(
@@ -528,6 +540,7 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
         "needs":[{"question":"Which colour?","of":"Nora","by":"Friday","if_no_answer":"wait"}]}))
         .unwrap();
     done("shop");
+    let parked = c.clock.now_ms();
     c.clock.advance(MIN);
     c.track(json!({"action":"decide","id":id,"needs":[]}))
         .unwrap();
@@ -537,7 +550,34 @@ fn a_task_result_while_talking_cannot_keep_the_ask_after_a_later_go() {
             .is_err()
     );
     done("elsewhere");
+    delivered(
+        &c.daemon,
+        "tool:send_message:scheduled:result:second:digest",
+        "elsewhere",
+        "wrong chat",
+    );
     assert!(sweep().is_empty());
     done("shop");
+    // A fresh claim can settle from a much older send. Neither the new run time,
+    // the journal resolution time nor another task's delivery proves this one.
+    let replay = "tool:send_message:scheduled:result:replayed:digest";
+    delivered_at(&c.daemon, replay, "shop", "old result recovered", parked);
+    delivered(
+        &c.daemon,
+        "tool:send_message:scheduled:result:other:call:digest",
+        "shop",
+        "another task",
+    );
+    assert!(sweep().is_empty());
+    assert!(
+        c.track(json!({"action":"link","id":id,"kept_by":"result"}))
+            .is_err()
+    );
+    delivered(
+        &c.daemon,
+        "tool:send_message:scheduled:result:final:digest",
+        "shop",
+        "finished",
+    );
     assert_eq!(sweep().len(), 1);
 }

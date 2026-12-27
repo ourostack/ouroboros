@@ -99,6 +99,11 @@ fn inbound(d: &Daemon, id: &str, conv: &str, from: &str, chat_name: Option<&str>
 
 /// A delivered message, journaled as `send_message` journals it from `session`.
 fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
+    delivered_at(d, key, conv, text, d.clock().now_ms());
+}
+
+/// Recovery may journal a receipt long after the original delivery.
+fn delivered_at(d: &Daemon, key: &str, conv: &str, text: &str, at: u64) {
     let arc = d.arc_store().unwrap();
     let now = d.clock().now_ms();
     arc.begin_side_effect_with_payload(
@@ -114,7 +119,7 @@ fn delivered(d: &Daemon, key: &str, conv: &str, text: &str) {
         now,
     )
     .unwrap();
-    let receipt = json!({"delivered_at": now, "external_message_id": key,
+    let receipt = json!({"delivered_at": at, "external_message_id": key,
         "other_message_ids": [format!("{key}-photo"), format!("{key}-part2")]});
     arc.record_receipt(key, &receipt, now).unwrap();
 }

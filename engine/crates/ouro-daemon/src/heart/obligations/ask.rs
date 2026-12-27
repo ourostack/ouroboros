@@ -2,7 +2,8 @@
 //! a person can put work off or stop it without a result closing it as kept.
 
 use super::steps_left;
-use ouro_arc::format_iso8601_utc;
+use crate::proprioception::now_board::sender_of;
+use ouro_arc::{ArcStore, Mark, Moment, MomentKind, Span, format_iso8601_utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -76,12 +77,22 @@ impl Ask {
         self.ready_since_ms = ready.then_some(self.ready_since_ms.unwrap_or(now_ms));
     }
 
-    pub fn told_in(&self, session: &str, at: u64) -> bool {
+    /// A restarted task can claim a new run or recover an old receipt today. Only
+    /// the receipt's own delivery time tells us when the person heard it.
+    pub fn told_by(&self, arc: &ArcStore, message: &Moment) -> bool {
+        let Some(request) = self.request().and_then(|d| d.source.as_ref()) else {
+            return false;
+        };
+        if message.kind != MomentKind::Sent || request.session != message.session {
+            return false;
+        }
+        let Ok(Some(send)) = arc.get_side_effect(&message.key) else {
+            return false;
+        };
+        let Some(at) = send.receipt.and_then(|r| r["delivered_at"].as_u64()) else {
+            return false;
+        };
         self.ready_since_ms.is_some_and(|since| at > since)
-            && self
-                .request()
-                .and_then(|d| d.source.as_ref())
-                .is_some_and(|s| s.session == session)
             && self
                 .decisions
                 .iter()
@@ -255,7 +266,7 @@ pub(crate) fn can_keep(body: &Value) -> bool {
 
 /// A result sent while the ask was parked, or to a different chat, doesn't tell
 /// the requester what happened after they said go.
-pub(crate) fn task_told(arc: &ouro_arc::ArcStore, body: &Value, by: &str) -> bool {
+pub(crate) fn task_told(arc: &ArcStore, body: &Value, by: &str) -> bool {
     if !can_keep(body) {
         return false;
     }
@@ -265,11 +276,22 @@ pub(crate) fn task_told(arc: &ouro_arc::ArcStore, body: &Value, by: &str) -> boo
     let Ok(Some(task)) = arc.get_scheduled_task(by) else {
         return false;
     };
-    let t = task.body;
-    let (Some(sense), Some(chat), Some(at)) =
-        (t.target_sense, t.target_conversation_id, t.last_run_ms)
-    else {
+    let Some((sense, chat)) = crate::heart::scheduler::reminder_target(&task.body) else {
         return false;
     };
-    ask.told_in(&format!("{sense}:{chat}"), at)
+    let target = format!("{sense}:{chat}");
+    let from = format!("scheduled:{by}");
+    let span = Span {
+        session: Some(&target),
+        since: ask.ready_since_ms.map(Mark::at),
+        own: true,
+        ..Span::default()
+    };
+    arc.timeline(&span).is_ok_and(|messages| {
+        messages.iter().any(|m| {
+            m.key.starts_with("tool:send_message:")
+                && sender_of(&m.key) == Some(from.as_str())
+                && ask.told_by(arc, m)
+        })
+    })
 }

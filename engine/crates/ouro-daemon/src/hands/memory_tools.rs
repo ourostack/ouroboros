@@ -800,27 +800,29 @@ impl MemoryTools {
         }
         let made = body["createdAt"].as_str();
         let made = made.and_then(|at| parse_iso8601_utc_ms(at).ok());
-        // A message went to them if it went to a chat they have written in. Agents speak for
-        // people over MCP.
+        // Only legacy promises infer the recipient from the chats they have written in.
         let ask = ask::Ask::read(body)?;
-        let theirs = |m: &Moment| {
+        let mut chats = std::collections::BTreeMap::new();
+        let mut theirs = |m: &Moment| {
             if let Some(ask) = &ask {
-                return ask.told_in(&m.session, m.at_ms);
+                return ask.told_by(&self.store, m);
             }
-            let Some((transport, conv)) = m.session.split_once(':') else {
-                return false;
-            };
-            let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
-            let wrote = self.store.find_message(
-                &person.id,
-                None,
-                |transport, sender, tenant| {
-                    let mut ids = person.external_ids.iter();
-                    ids.any(|e| e.matches(transport, sender, tenant))
-                },
-                |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
-            );
-            transport != "mcp" && matches!(wrote, Ok(Some(())))
+            *chats.entry(m.session.clone()).or_insert_with(|| {
+                let Some((transport, conv)) = m.session.split_once(':') else {
+                    return false;
+                };
+                let chat = conv.split_once('#').map_or(conv, |(chat, _)| chat);
+                let wrote = self.store.find_message(
+                    &person.id,
+                    None,
+                    |transport, sender, tenant| {
+                        let mut ids = person.external_ids.iter();
+                        ids.any(|e| e.matches(transport, sender, tenant))
+                    },
+                    |_, payload| (payload["params"]["conversation_id"] == chat).then_some(()),
+                );
+                transport != "mcp" && matches!(wrote, Ok(Some(())))
+            })
         };
         let since = |m: &Moment| m.kind == MomentKind::Sent && made.is_none_or(|at| m.at_ms > at);
         let named = match given {
@@ -848,11 +850,7 @@ impl MemoryTools {
             ..Span::default()
         };
         let sent = self.store.timeline(&span).map_err(|e| e.to_string())?;
-        // One chat has many messages, so each chat is looked up once.
-        let mut chats = std::collections::BTreeMap::new();
-        let last = sent
-            .into_iter()
-            .find(|m| since(m) && *chats.entry(m.session.clone()).or_insert_with(|| theirs(m)));
+        let last = sent.into_iter().find(|m| since(m) && theirs(m));
         let why = given.map_or_else(
             || "no message is named as telling them".to_string(),
             |id| format!("`{id}` is not a message sent to {name} since this promise"),
