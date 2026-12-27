@@ -6660,7 +6660,7 @@ struct CallStep {
 /// Hooks and policy run for each call in order. Consecutive read-only calls run together, up
 /// to `max_parallel_reads` at a time; every other call runs alone. `forced` carries the
 /// approval decision for the call at `start` when resuming: that call runs (or is refused)
-/// exactly as decided, without hooks or policy. While steering guidance is queued, a
+/// exactly as decided, without hooks or policy. While a person's words or an urgent note wait, a
 /// consequential call runs only when it says it is safe to run twice; otherwise it and the
 /// calls after it are skipped so the model can re-plan.
 fn process_calls(
@@ -6719,9 +6719,8 @@ fn process_calls(
         }
         let failed =
             |b: &ContentBlock| matches!(b, ContentBlock::ToolResult { is_error: true, .. });
-        let unread = waited
-            || results.iter().any(failed)
-            || !results.is_empty() && deps.cancel.has_steering();
+        let unread =
+            waited || results.iter().any(failed) || !results.is_empty() && deps.cancel.has_unread();
         if is_rest(&calls[i]) && forced.is_none() && unread {
             skipped(calls, i, &mut results, NOT_RESTED);
             break;

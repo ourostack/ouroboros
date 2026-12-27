@@ -372,7 +372,13 @@ fn a_delayed_push_for_an_already_read_note_keeps_unseen_follow_ups_aligned() {
         .send_inbound(&steering(dm("k2", "still owed")))
         .unwrap();
     rig.host
-        .steer_active_note("chat-dm", "c1", "read from disk", Some("note:helper:1"))
+        .steer_active_note(
+            "chat-dm",
+            "c1",
+            "read from disk",
+            Some("note:helper:1"),
+            true,
+        )
         .unwrap();
     gate.release();
     assert!(rig.host.wait_idle(T));

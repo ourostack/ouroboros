@@ -452,9 +452,10 @@ impl CancelToken {
         self.queue(text.into(), pictures, true, None, Some(sent_ms));
     }
 
-    /// False when the pending-file reader or another push already took this ID.
-    pub fn steer_note(&self, text: &str, id: Option<&str>) -> bool {
-        self.queue(text.into(), Vec::new(), true, id.map(str::to_owned), None)
+    /// Queues a note, which skips the calls that haven't started only when `urgent`. False when
+    /// the pending-file reader or another push already took this ID.
+    pub fn steer_note(&self, text: &str, id: Option<&str>, urgent: bool) -> bool {
+        self.queue(text.into(), Vec::new(), urgent, id.map(str::to_owned), None)
     }
 
     /// Queues words for the turn to read with its next step, skipping and interrupting nothing.
@@ -499,9 +500,17 @@ impl CancelToken {
         true
     }
 
-    /// True while guidance queued with [`Self::steer`] is not yet delivered.
+    /// True while guidance that should change what the turn is about to do is not yet delivered:
+    /// a person's words, or an urgent note.
     pub fn has_steering(&self) -> bool {
         self.steering().queued.iter().any(|piece| piece.urgent)
+    }
+
+    /// [`Self::has_steering`], or a note from another session the turn should read before it rests.
+    pub(crate) fn has_unread(&self) -> bool {
+        let steering = self.steering();
+        let mut queued = steering.queued.iter();
+        queued.any(|piece| piece.urgent || piece.note_id.is_some())
     }
 
     /// How many pieces of guidance are queued and not yet delivered.

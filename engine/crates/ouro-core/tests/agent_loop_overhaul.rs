@@ -196,6 +196,7 @@ impl ToolExecutor for Lab {
             ToolDescriptor::new("rest", "end the turn", json!({})),
             ToolDescriptor::new("web_search", "search", json!({})),
             ToolDescriptor::new("steer", "steer the turn", json!({})),
+            ToolDescriptor::new("tap", "a note from another session", json!({})),
             ToolDescriptor::new("wait_for_cancel", "wait for cancel", json!({})),
             ToolDescriptor::new("stop", "cancel the turn", json!({}))
                 .with_effect(Effect::Write, false),
@@ -255,6 +256,12 @@ impl ToolExecutor for Lab {
             "web_search" => ToolOutcome::error("search backend down"),
             "steer" => {
                 self.turn.steer(input["text"].as_str().unwrap());
+                ToolOutcome::ok("noted")
+            }
+            "tap" => {
+                let urgent = input["urgent"] == true;
+                let text = input["text"].as_str().unwrap();
+                self.turn.steer_note(text, Some(&call.id), urgent);
                 ToolOutcome::ok("noted")
             }
             "stop" => {
@@ -712,9 +719,9 @@ fn news_is_asked_for_with_the_guidance_that_just_came() {
 #[test]
 fn a_saved_step_leaves_only_later_guidance_in_the_mailbox() {
     let rig = Rig::new(Scripted::new(vec![say("ok")]));
-    rig.cancel.steer_note("first", Some("note:helper:1"));
+    rig.cancel.steer_note("first", Some("note:helper:1"), true);
     let mut news = |_: &[Message]| {
-        rig.cancel.steer_note("later", Some("note:helper:2"));
+        rig.cancel.steer_note("later", Some("note:helper:2"), true);
         Ok(Vec::new())
     };
     let mut saved = Vec::new();
@@ -747,7 +754,7 @@ fn unreadable_waiting_notes_stop_the_step_before_the_model_is_called() {
     let rig = Rig::new(Scripted::new(vec![say("ok")]));
     let picture = ContentBlock::media("test:menu", "image/png", Some("menu".into()));
     rig.cancel.steer_with("first", vec![picture.clone()]);
-    rig.cancel.steer_note("second", Some("note:helper:2"));
+    rig.cancel.steer_note("second", Some("note:helper:2"), true);
     let mut saved = Vec::new();
     let mut checkpoint = |history: &[Message]| saved = history.to_vec();
     let mut news = |history: &[Message]| {
@@ -834,7 +841,8 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
         persisted = messages.to_vec();
         if messages.last().is_some_and(|m| !tool_results(m).is_empty()) {
             rig.cancel.steer_with("receipt", vec![picture.clone()]);
-            rig.cancel.steer_note("keep this", Some("note:helper:1"));
+            rig.cancel
+                .steer_note("keep this", Some("note:helper:1"), true);
         }
         Ok(())
     };
@@ -869,7 +877,7 @@ fn failed_news_after_approval_retries_from_the_tool_checkpoint_with_guidance_onc
         assert_eq!(messages[0].read_notes, ["note:helper:2", "note:helper:1"]);
         assert!(
             !rig.cancel
-                .steer_note("waiting on disk", Some("note:helper:2"))
+                .steer_note("waiting on disk", Some("note:helper:2"), true)
         );
         Err(HistoryCommitError::Io("cannot save this step".into()))
     };
@@ -1046,6 +1054,53 @@ fn guidance_pending_before_a_consequential_call_skips_it_and_the_calls_after_it(
     assert_eq!(preempted[0].attrs.get("tool"), Some(&json!("deploy")));
     assert_eq!(preempted[0].attrs.get("skipped"), Some(&json!(2)));
     assert_eq!(rig.events("turn_steered").len(), 1);
+}
+
+/// What ran, and what the next step read, when `came` arrived before a call to deploy.
+fn deploying_when(came: (&str, &str, Value)) -> (Vec<String>, Vec<String>) {
+    let rig = Rig::new(Scripted::new(vec![
+        calls(&[
+            came,
+            ("d1", "deploy", json!({})),
+            ("d2", "deploy", json!({})),
+        ]),
+        say("done"),
+    ]));
+    let mut history = Vec::new();
+    rig.run(&cfg(), &mut history);
+    let ran = ["d1", "d2"].into_iter().filter(|id| rig.tools.started(id));
+    let read = rig.model.requests()[1].messages.last().map(texts);
+    (ran.map(str::to_owned).collect(), read.unwrap())
+}
+
+#[test]
+fn a_note_from_my_own_session_skips_no_calls() {
+    let note = json!({"text": "the build finished"});
+    let (ran, _) = deploying_when(("t1", "tap", note));
+    assert_eq!(ran, ["d1", "d2"]);
+}
+
+#[test]
+fn the_note_is_read_with_the_next_step() {
+    let note = json!({"text": "the build finished"});
+    let (_, read) = deploying_when(("t1", "tap", note));
+    assert_eq!(read, ["the build finished"]);
+}
+
+#[test]
+fn a_persons_message_still_skips_them() {
+    let words = json!({"text": "not that folder"});
+    let (ran, read) = deploying_when(("t1", "steer", words));
+    assert!(ran.is_empty(), "{ran:?}");
+    assert_eq!(read, ["not that folder"]);
+}
+
+#[test]
+fn an_urgent_note_skips_them_too() {
+    let note = json!({"text": "wrong account", "urgent": true});
+    let (ran, read) = deploying_when(("t1", "tap", note));
+    assert!(ran.is_empty(), "{ran:?}");
+    assert_eq!(read, ["wrong account"]);
 }
 
 #[test]
@@ -1448,21 +1503,23 @@ fn rest_waits_for_the_agent_to_read_a_call_beside_it_that_failed() {
 
 #[test]
 fn rest_waits_for_the_agent_to_read_a_message_that_came_while_the_calls_ran() {
-    let rig = Rig::new(Scripted::new(vec![
-        calls(&[
-            ("s", "steer", json!({"text": "One more thing."})),
-            ("r", "rest", json!({})),
-        ]),
-        calls(&[("done", "rest", json!({}))]),
-    ]));
-    let mut config = cfg();
-    config.rest_enabled = true;
-    let mut history = Vec::new();
-    rig.run(&config, &mut history);
-    assert!(!rig.tools.started("r") && rig.tools.started("done"));
-    let requests = rig.model.requests();
-    let last = requests[1].messages.last().unwrap();
-    assert_eq!(texts(last), ["One more thing."]);
+    for from in ["steer", "tap"] {
+        let rig = Rig::new(Scripted::new(vec![
+            calls(&[
+                ("s", from, json!({"text": "One more thing."})),
+                ("r", "rest", json!({})),
+            ]),
+            calls(&[("done", "rest", json!({}))]),
+        ]));
+        let mut config = cfg();
+        config.rest_enabled = true;
+        let mut history = Vec::new();
+        rig.run(&config, &mut history);
+        assert!(!rig.tools.started("r") && rig.tools.started("done"));
+        let requests = rig.model.requests();
+        let last = requests[1].messages.last().unwrap();
+        assert_eq!(texts(last), ["One more thing."], "{from}");
+    }
 }
 
 #[test]
