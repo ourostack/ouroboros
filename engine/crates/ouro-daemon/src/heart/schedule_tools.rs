@@ -1072,24 +1072,27 @@ impl ScheduleTools {
 
     /// A local `ouro event submit` adapter can still feed the watch without a relay.
     fn report_source(&self, pattern: &str, payload: &mut Value) {
-        let Some(source) = crate::senses::events::relay_source(pattern) else {
+        use crate::senses::events::{self, Coverage};
+        let Some((source, repository)) = events::relay_source(pattern) else {
             return;
         };
         let reason = match self
             .event_relay
             .as_ref()
-            .map(|r| crate::senses::events::takes(r, &self.store, source))
+            .map(|r| events::coverage(r, &self.store, source, repository))
         {
-            Some(Ok(true)) => {
-                if source == "github"
-                    && let Value::String(note) = &mut payload["note"]
-                {
+            Some(Ok(Coverage::Ready)) => return,
+            Some(Ok(Coverage::UnknownRepositories)) => {
+                if let Value::String(note) = &mut payload["note"] {
                     note.push_str(" The relay accepts GitHub events for this agent, but this check doesn't say which repositories send them. If you need certainty, poll the repository directly with `shell` and `wake_on: line`.");
                 }
                 return;
             }
+            Some(Ok(Coverage::MissingRepository(name))) => format!(
+                "The relay doesn't list `{name}` for this agent. This watch won't fire on relayed GitHub events from `{name}`."
+            ),
             Some(Err(why)) => format!("I couldn't verify `{source}` for this agent: {why}."),
-            Some(Ok(false)) => format!(
+            Some(Ok(Coverage::MissingSource)) => format!(
                 "The relay doesn't accept `{source}` for this agent. This watch won't fire on relayed `{source}` events."
             ),
             None => format!(

@@ -260,14 +260,17 @@ fn token(relay: &Relay) -> Result<String, String> {
 
 /// Asks the relay for the events after `after`, holding up to `wait_seconds` for one.
 fn ask(relay: &Relay, after: u64, wait_seconds: u64) -> Result<Value, String> {
-    let token = token(relay)?;
     let url = format!(
         "{}/v1/events/{}?after={after}&wait={wait_seconds}",
         relay.url, relay.agent
     );
-    ureq::get(&url)
+    relay_get(&url, &token(relay)?, Duration::from_secs(wait_seconds + 15))
+}
+
+fn relay_get(url: &str, token: &str, timeout: Duration) -> Result<Value, String> {
+    ureq::get(url)
         .set("Authorization", &format!("Bearer {token}"))
-        .timeout(Duration::from_secs(wait_seconds + 15))
+        .timeout(timeout)
         .call()
         .map_err(|e| format!("event relay: {e}"))?
         .into_string()
@@ -277,32 +280,94 @@ fn ask(relay: &Relay, after: u64, wait_seconds: u64) -> Result<Value, String> {
 
 const RELAY_SOURCES: [&str; 3] = ["github", "appstore", "desk"];
 
+fn repository_name(name: &str) -> bool {
+    let part = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    name.split_once('/')
+        .is_some_and(|(owner, repo)| part(owner) && part(repo))
+}
+
+/// A prefix like `github org/app` could also match `org/app-tools`. Require the end of
+/// the repository field on every branch, before a PR or issue, a ref, or the event kind.
+fn github_repository(starts: &[regex_syntax::hir::literal::Literal]) -> Option<String> {
+    let mut names = starts.iter().map(|start| {
+        let (_, subject) = std::str::from_utf8(start.as_bytes())
+            .ok()?
+            .split_once(' ')?;
+        let name = &subject[..subject.find(['#', '@', ' '])?];
+        repository_name(name).then_some(name)
+    });
+    let name = names.next()??;
+    names
+        .all(|n| n.is_some_and(|n| n.eq_ignore_ascii_case(name)))
+        .then(|| name.to_owned())
+}
+
 /// The relay source whose lines `pattern` is for: the one name that all it can match begins with.
 /// `desk` can also be a machine or a word in a subject, so it counts only at the line's start.
-pub(crate) fn relay_source(pattern: &str) -> Option<&'static str> {
+pub(crate) fn relay_source(pattern: &str) -> Option<(&'static str, Option<String>)> {
     use regex_syntax::hir::{Look, literal::Extractor};
     // Names are compared without case below. Spelled out, `(?i)` is too many literals to read.
     let hir = regex_syntax::parse(pattern.trim_start_matches("(?i)")).ok()?;
     let anchored = hir.properties().look_set_prefix().contains(Look::Start);
     let starts = Extractor::new().extract(&hir);
-    let mut sources = starts.literals()?.iter().map(|start| {
+    let starts = starts.literals()?;
+    let mut sources = starts.iter().map(|start| {
         let start = std::str::from_utf8(start.as_bytes()).ok()?;
         let name = start.split(' ').next()?.to_ascii_lowercase();
         RELAY_SOURCES.into_iter().find(|s| *s == name)
     });
     let source = sources.next()??;
-    (sources.all(|s| s == Some(source)) && (anchored || source != "desk")).then_some(source)
+    if !sources.all(|s| s == Some(source)) || (!anchored && source == "desk") {
+        return None;
+    }
+    let repository = if source == "github" {
+        github_repository(starts)
+    } else {
+        None
+    };
+    Some((source, repository))
+}
+
+pub(crate) enum Coverage {
+    Ready,
+    MissingSource,
+    UnknownRepositories,
+    MissingRepository(String),
+}
+
+/// Only a complete list for this agent can rule out a repository. Older relays have no route.
+fn listed(relay: &Relay, token: &str, name: &str, timeout: Duration) -> Option<bool> {
+    let url = format!("{}/v1/agents/{}/sources", relay.url, relay.agent);
+    let reply = relay_get(&url, token, timeout).ok()?;
+    if reply["agent"].as_str()? != relay.agent || reply["github"]["configured"] != true {
+        return None;
+    }
+    let mut found = false;
+    for entry in reply["github"]["repositories"].as_array()? {
+        let repo = entry.as_str().filter(|r| repository_name(r))?;
+        found |= repo.eq_ignore_ascii_case(name);
+    }
+    Some(found)
 }
 
 /// Whether the relay takes `source` webhooks for this agent. A pull doesn't say, but the webhook
 /// address does: a request with no signature is never stored, and gets 401 when the agent has a
 /// secret for that source and 404 when it has none (docs/event-relay.md in ouro-work-substrate).
 /// Any other answer settles nothing.
-pub(crate) fn takes(relay: &Relay, arc: &ArcStore, source: &str) -> Result<bool, &'static str> {
+pub(crate) fn coverage(
+    relay: &Relay,
+    arc: &ArcStore,
+    source: &str,
+    repository: Option<String>,
+) -> Result<Coverage, &'static str> {
     // Watch setup, 2026-12-27: allow a round trip but don't stall a turn on a sick relay; estimate.
     // `ureq` doesn't count the name lookup.
     const TIMEOUT: Duration = Duration::from_secs(2);
-    token(relay).map_err(|_| "its events token can't be read")?;
+    let token = token(relay).map_err(|_| "its events token can't be read")?;
     // The relay taking a source is no use to a machine that isn't getting its events.
     match arc.get_record(KIND_EVENT_RELAY, "cursor").ok().flatten() {
         None => {
@@ -315,6 +380,7 @@ pub(crate) fn takes(relay: &Relay, arc: &ArcStore, source: &str) -> Result<bool,
     }
     let unsettled = "the relay check failed";
     let url = format!("{}/v1/hooks/{}/{source}", relay.url, relay.agent);
+    let started = std::time::Instant::now();
     let asked = ureq::post(&url).timeout(TIMEOUT).send_string("{}");
     let Err(ureq::Error::Status(status, reply)) = asked else {
         return Err(unsettled);
@@ -326,10 +392,26 @@ pub(crate) fn takes(relay: &Relay, arc: &ArcStore, source: &str) -> Result<bool,
         .ok_or(unsettled)?;
     let why = reply["error"].as_str().unwrap_or_default();
     match status {
-        401 if why.contains(&format!("{source} signature")) => Ok(true),
-        404 if why.contains(&format!("takes no {source} webhooks")) => Ok(false),
-        _ => Err(unsettled),
+        401 if why.contains(&format!("{source} signature")) => {}
+        404 if why.contains(&format!("takes no {source} webhooks")) => {
+            return Ok(Coverage::MissingSource);
+        }
+        _ => return Err(unsettled),
     }
+    if source != "github" {
+        return Ok(Coverage::Ready);
+    }
+    let Some(name) = repository else {
+        return Ok(Coverage::UnknownRepositories);
+    };
+    let listed = TIMEOUT
+        .checked_sub(started.elapsed())
+        .and_then(|remaining| listed(relay, &token, &name, remaining));
+    Ok(match listed {
+        Some(true) => Coverage::Ready,
+        Some(false) => Coverage::MissingRepository(name),
+        None => Coverage::UnknownRepositories,
+    })
 }
 
 /// What this machine keeps about the relay: its cursor, and when it last heard it or failed to.
