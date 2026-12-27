@@ -1,0 +1,1 @@
+When an agent sends a Telegram message into a chat that is in the middle of a turn, the answer now says it was sent. Before, it could say "blocked" after the person already had the message, so the agent might word it again and send it twice. The message joins that chat's history once the turn ends.

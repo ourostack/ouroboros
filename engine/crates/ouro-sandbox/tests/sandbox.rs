@@ -437,7 +437,7 @@ fn real_host_makes_and_moves_only_plain_files_when_told_to() {
     ];
     // Strict first: the loose pass moves the old link.
     for plain in [true, false] {
-        spec.plain_files = plain;
+        spec.guest = plain;
         let Some(sb) = real(&spec) else { return };
         let ok = |command: &str| {
             let out = run(&sb, &spec, &work, &["sh", "-c", command]);
@@ -452,6 +452,18 @@ fn real_host_makes_and_moves_only_plain_files_when_told_to() {
             assert_eq!(done, !plain, "{command}: {out:?}");
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn real_host_starts_only_everyday_programs_for_a_guest() {
+    let work = tempfile::tempdir().unwrap();
+    let mut spec = SandboxSpec::locked_down("mac").writes(work.path());
+    spec.guest = true;
+    let sb = real(&spec).unwrap();
+    let everyday = "printf 'b\\na\\n' | sort | head -1; date +%Y | grep -c 2; echo hi | sed s/hi/ho/; echo 6 | awk '{print $1*7}'; /usr/bin/perl -e 'print 7'; cp /bin/echo mine; ./mine 7";
+    let out = run(&sb, &spec, work.path(), &["sh", "-c", everyday]);
+    assert_eq!(out.stdout, "a\n1\nho\n42\n", "{out:?}");
 }
 
 #[test]

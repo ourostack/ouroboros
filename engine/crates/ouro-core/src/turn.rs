@@ -732,7 +732,7 @@ fn run_hooks(
     }
     let out = deps
         .hooks
-        .run_in_session(&cfg.session_id, event, subject, input);
+        .run_in_session(&cfg.session_id, cfg.trust, event, subject, input);
     record_hooks(deps, cfg, &out);
     out
 }
@@ -6872,6 +6872,8 @@ fn process_calls(
             results.clone(),
         );
         cp.asker_trust = cfg.trust;
+        // Answered by someone with at least the trust of the turn that asked.
+        cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust);
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
         cp.assistant_message_id = assistant_message_id

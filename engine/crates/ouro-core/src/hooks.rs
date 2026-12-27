@@ -49,6 +49,7 @@
 //! A command hook runs in its own process group, and the whole group is killed when it runs out
 //! of time, so a hung hook costs at most its timeout.
 
+use crate::Trust;
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent};
 use regex::Regex;
@@ -629,21 +630,23 @@ impl Hooks {
         self.dispatch(event, None, subject, input)
     }
 
-    /// [`Hooks::run`], with the session id hooks receive as `session_id`.
+    /// [`Hooks::run`] for a turn: hooks receive its session as `session_id` and whose it is as
+    /// `trust`.
     pub fn run_in_session(
         &self,
         session_id: &str,
+        trust: Trust,
         event: HookEvent,
         subject: &str,
         input: &Value,
     ) -> HookOutcome {
-        self.dispatch(event, Some(session_id), subject, input)
+        self.dispatch(event, Some((session_id, trust)), subject, input)
     }
 
     fn dispatch(
         &self,
         event: HookEvent,
-        session: Option<&str>,
+        session: Option<(&str, Trust)>,
         subject: &str,
         input: &Value,
     ) -> HookOutcome {
@@ -750,7 +753,7 @@ impl Hooks {
     fn envelope(
         &self,
         event: HookEvent,
-        session: Option<&str>,
+        session: Option<(&str, Trust)>,
         subject: &str,
         input: &Value,
     ) -> Value {
@@ -759,8 +762,9 @@ impl Hooks {
         map.insert("subject".into(), json!(subject));
         map.insert("input".into(), input.clone());
         map.insert("hook_event_name".into(), json!(event.compat_name()));
-        if let Some(id) = session {
+        if let Some((id, trust)) = session {
             map.insert("session_id".into(), json!(id));
+            map.insert("trust".into(), json!(trust.as_str()));
         }
         match event {
             HookEvent::PreToolUse => {

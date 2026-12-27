@@ -1,0 +1,2 @@
+- When an agent's main model runs out of credit, its owner is no longer told "I'll move back by myself once it recovers": the notice says that it can't see whether more credit will come. If no model can answer at all because of credit or a rejected key, the owner is told, at most once a day.
+- MiniMax's "insufficient balance" counts as spent credit, so an agent moves on to its next model at once.

@@ -57,7 +57,7 @@ pub use procinfo::{
     ProcInfo, booted_at, holds_lock, inspect as inspect_process, is_alive, kill_group,
     parse_linux_stat, parse_ps,
 };
-pub use seatbelt::profile as seatbelt_profile;
+pub use seatbelt::{GUEST_PROGRAMS, profile as seatbelt_profile};
 pub use seccomp::{
     FilterSpec, Insn, build as build_seccomp_filter, evaluate as evaluate_seccomp_filter,
 };

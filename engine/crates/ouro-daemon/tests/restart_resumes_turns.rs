@@ -943,7 +943,8 @@ fn friends_hears_the_rest_of_a_turn_an_approval_lets_go_on() {
 
 /// `key`'s opening message, as its turn saved it.
 fn asked(key: &str) -> Message {
-    let mut asked = Message::user_text("note it");
+    let asked = Message::user_text("note it");
+    let mut asked = ouro_mind::prompt::attach_turn_context(&asked, "trust: Friend (saved)");
     asked.id = Some(format!("turn:{key}"));
     asked
 }

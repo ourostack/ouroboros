@@ -15,6 +15,7 @@ import { splitTelegramMarkdown } from "../../senses/telegram-markdown"
 import { getSenseSessionPath } from "../../senses/shared-turn"
 import { FileTelegramEffectJournal, prepareTelegramEffect } from "../../senses/telegram-effect-adapter"
 import { createObligation, markObligationReturnReady, readObligation } from "../../arc/obligations"
+import { withSessionTurnLease } from "../../mind/session-transaction"
 import { sampleOwnerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
 
 const FAILSAFE_NOTICE = sampleProduct.eventSources!["house-watch"]!.privileged![0]!.failsafeNotice!
@@ -2212,6 +2213,38 @@ describe("Telegram sense", () => {
     expect(await send("On my way.")).toMatchObject({ status: "delivered_now", notSent: "repeated", detail: expect.stringMatching(/^these exact words already went to this chat \(\d{4}-.+\), so nothing was sent this time; word it differently to send it$/u) })
     expect(f.api.request.mock.calls.filter(([method]: string[]) => method === "sendMessage")).toHaveLength(1)
     expect(await send("On my way now.")).not.toHaveProperty("notSent")
+  })
+
+  it("says a message was sent when its chat is mid-turn, sends it once, and adds it to that chat's history afterwards (#3793)", async () => {
+    const f = fixture({ authorizeEffect: vi.fn(async () => ({ allowed: true, receiptId: "request-return", expiresAt: new Date(Date.now() + 60_000).toISOString(), transport: { chatId: "888" } })) })
+    const owner = opaqueTelegramSubject("k".repeat(43), "test-token", "42", "42")
+    const chats = [{ friendId: `telegram-user:${owner}`, key: `telegram:${owner}` }, { friendId: "sibling", key: "telegram:777:888" }]
+    const sessions = chats.map(({ friendId, key }) => getSenseSessionPath("slugger", friendId, "telegram", key, f.agentRoot))
+    const history = (at: number) => fs.existsSync(sessions[at]!) ? JSON.parse(fs.readFileSync(sessions[at]!, "utf8")).events.map((event: any) => event.content) : []
+    let endTurns!: () => void
+    const turnsEnd = new Promise<void>((resolve) => { endTurns = resolve })
+    const turns = sessions.map((sessionPath) => withSessionTurnLease(sessionPath, () => turnsEnd))
+    const send = ({ friendId, key }: { friendId: string; key: string }) => f.app.sendAwaitFollowUp({ friendId, channel: "telegram", key, requestId: "send-message", content: `For ${friendId}`, intent: "generic_outreach" })
+    for (const result of await Promise.all(chats.map(send))) {
+      expect(result).toEqual({ status: "delivered_now", detail: "sent to the exact request-bound Telegram chat; that chat is mid-turn, so its history shows this once the turn ends" })
+    }
+    expect([history(0), history(1)]).toEqual([[], []])
+    endTurns()
+    await Promise.all(turns)
+    // The chat's own next record picks its waiting message up, and only its own.
+    await f.app.sendOwnerNotice({ noticeId: "later", text: "Something later." })
+    expect(history(0).toSorted()).toEqual([`For ${chats[0]!.friendId}`, "Something later."].toSorted())
+    expect(history(1)).toEqual([])
+    await f.app.run(new AbortController().signal)
+    expect(history(1)).toEqual(["For sibling"])
+    expect(f.api.request.mock.calls.filter(([method, body]: any[]) => method === "sendMessage" && body.text.startsWith("For "))).toHaveLength(2)
+  }, 30_000)
+
+  it("still says a message was sent when its chat's history can't take it (#3793)", async () => {
+    const f = fixture({ authorizeEffect: vi.fn(async () => ({ allowed: true, receiptId: "request-return", expiresAt: new Date(Date.now() + 60_000).toISOString(), transport: { chatId: "888" } })) })
+    fs.mkdirSync(getSenseSessionPath("slugger", "sibling", "telegram", "telegram:777:888", f.agentRoot), { recursive: true })
+    await expect(f.app.sendAwaitFollowUp({ friendId: "sibling", channel: "telegram", key: "telegram:777:888", requestId: "send-message", content: "On my way.", intent: "generic_outreach" }))
+      .resolves.toEqual({ status: "delivered_now", detail: "sent to the exact request-bound Telegram chat" })
   })
 
   it("keeps a request obligation pending when its exact Telegram return is not accepted and recorded", async () => {
