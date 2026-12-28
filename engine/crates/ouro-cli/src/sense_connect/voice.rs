@@ -7,6 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use ouro_daemon::credentials::CredentialError;
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
+use std::io::Read;
 
 const TWILIO: &str = "https://api.twilio.com";
 pub(super) const OPENAI: &str = "https://api.openai.com";
@@ -15,10 +16,14 @@ pub(super) const TWILIO_ACCOUNT: &str = "senses/voice-twilio";
 pub(super) const OPENAI_ACCOUNT: &str = "senses/voice-openai";
 /// The model `sense-voice` talks through.
 const MODEL: &str = "gpt-realtime";
-/// The voices OpenAI's realtime models have.
+/// Reads the replies as written. The model above can answer a question it was given to ask.
+const SPEECH_MODEL: &str = "gpt-4o-mini-tts";
+/// The voices OpenAI's realtime and speech models both have.
 const VOICES: [&str; 10] = [
     "alloy", "ash", "ballad", "cedar", "coral", "echo", "marin", "sage", "shimmer", "verse",
 ];
+/// The one `sense-voice` speaks with when it's given none.
+const DEFAULT_VOICE: &str = "cedar";
 /// Where a number Twilio just sold leads until someone sets it.
 const DEMO: &str = "https://demo.twilio.com/";
 
@@ -35,6 +40,7 @@ pub(super) const VOICE: Channel = Channel {
         "--audio-root-dir",
         "--twilio-account-sid",
         "--voice",
+        "--speech-model",
     ],
     by_hand: "to change its secrets, put the new ones in the files that job names",
     stuck: "keep the login keychain unlocked",
@@ -50,6 +56,8 @@ pub(crate) struct Line<'a> {
     /// The number people call, when the account has several it could be.
     pub number: Option<&'a str>,
     pub voice: Option<&'a str>,
+    /// The OpenAI model that reads the replies aloud, or `none` for the one that listens.
+    pub speech_model: Option<&'a str>,
 }
 
 impl Line<'_> {
@@ -63,6 +71,7 @@ impl Line<'_> {
             ("--port", port.as_deref()),
             ("--number", self.number),
             ("--voice", self.voice),
+            ("--speech-model", self.speech_model),
         ] {
             if let Some(value) = value {
                 asked = format!("{asked} {flag} {}", shell_word(value));
@@ -348,6 +357,55 @@ impl Connect<'_> {
             .collect();
         let number = numbers.remove(0);
 
+        // A line that has none keeps taking calls as it is.
+        let speech = kept(line.speech_model, "--speech-model");
+        let first = self.option("--listen").is_none();
+        let mut cannot = None;
+        let speech = match speech.or_else(|| first.then(|| SPEECH_MODEL.into())) {
+            Some(model) if model != "none" => {
+                match self.reads_aloud(&key, &model, voice.as_deref()) {
+                    Ok(()) => Some(model),
+                    Err((400 | 401 | 403 | 404, why)) if line.speech_model.is_none() && first => {
+                        cannot = Some(why);
+                        None
+                    }
+                    Err((400 | 401 | 403 | 404, why)) => {
+                        return Err((
+                            format!(
+                                "OpenAI won't have {model} read the replies with this key: {why}; nothing was changed"
+                            ),
+                            format!(
+                                "let the key's project use that model on platform.openai.com, name another model with `--speech-model` or another voice with `--voice`, or add `--speech-model none` to have {MODEL} read them, then run this again"
+                            ),
+                        ));
+                    }
+                    Err((_, why)) => {
+                        return Err((
+                            format!("OpenAI could not be used: {why}; nothing was changed"),
+                            again,
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
+        let reads = match &speech {
+            Some(model) => format!(" {model} reads its replies."),
+            None => {
+                let (so, then) = match cannot {
+                    Some(why) => (
+                        format!(" This OpenAI key can't use {SPEECH_MODEL} ({why}), so"),
+                        "let its project use that model on platform.openai.com, then ",
+                    ),
+                    None => (String::new(), ""),
+                };
+                format!(
+                    "{so} {MODEL} reads its replies, and it may answer a question it was given to ask. To have a speech model read them as written, {then}run `{} --speech-model {SPEECH_MODEL}`.",
+                    self.command()
+                )
+            }
+        };
+
         let audio = self.own().join("audio");
         let audio = audio.to_string_lossy();
         let mut options = vec!["--agent-id", self.agent, "--listen", listen];
@@ -355,6 +413,9 @@ impl Connect<'_> {
         options.extend(["--audio-root-dir", &audio, "--twilio-account-sid", &account]);
         if let Some(voice) = &voice {
             options.extend(["--voice", voice]);
+        }
+        if let Some(model) = &speech {
+            options.extend(["--speech-model", model]);
         }
         let loaded = self.job()?.loaded(self.run);
         let now = self.option("--listen").and_then(|now| now.parse().ok());
@@ -453,7 +514,7 @@ impl Connect<'_> {
         let unset = std::iter::once(&number).chain(&numbers);
         let unset: Vec<&Number> = unset.filter(|n| !n.is_set(&answer)).collect();
         let data = json!({"sense": "voice", "number": name, "answers_at": answer,
-            "listen": listen, "account": account, "voice": voice});
+            "listen": listen, "account": account, "voice": voice, "speech_model": speech});
         if self.taken(&ready).map_err(half).map_err(stopped)? {
             let names: Vec<&str> = unset.iter().map(|n| n.name()).collect();
             let rest = match names.is_empty() {
@@ -465,7 +526,7 @@ impl Connect<'_> {
                     self.asked
                 ),
             };
-            return Ok(self.queued("Voice", &format!("{rest}{left}"), data));
+            return Ok(self.queued("Voice", &format!("{reads}{rest}{left}"), data));
         }
         self.listens().map_err(stopped)?;
         (self.rings)(public, at, &token).map_err(|why| {
@@ -542,7 +603,7 @@ impl Connect<'_> {
         };
         let before = before.map_or_else(String::new, |at| format!(" It rang {at} before."));
         let text = format!(
-            "Call {name}: `{agent}` answers.{speaks}{keys}{before}{left} A call is the last proof, since only one carries sound; calls get in only while the tunnel runs. `{agent}` hangs up on numbers it doesn't know, and treats the ones it knows as acquaintances at most, because caller ID can be faked. To let yours in: ouro friend link {word} --friend <id> --provider imessage-handle --external-id <your number, like +15551234567>. `ouro friend list --agent {word}` has the ids.",
+            "Call {name}: `{agent}` answers.{speaks}{reads}{keys}{before}{left} A call is the last proof, since only one carries sound; calls get in only while the tunnel runs. `{agent}` hangs up on numbers it doesn't know, and treats the ones it knows as acquaintances at most, because caller ID can be faked. To let yours in: ouro friend link {word} --friend <id> --provider imessage-handle --external-id <your number, like +15551234567>. `ouro friend list --agent {word}` has the ids.",
             agent = self.agent,
             word = agent_word(self.bundle)
         );
@@ -580,6 +641,47 @@ impl Connect<'_> {
                     again.to_string(),
                 ),
             })
+    }
+
+    /// Has `model` say a few words, which nobody hears. A key may see a model it can't use, and
+    /// callers would hear nothing.
+    fn reads_aloud(
+        &self,
+        key: &str,
+        model: &str,
+        voice: Option<&str>,
+    ) -> Result<(), (u16, String)> {
+        let say = json!({"model": model, "voice": voice.unwrap_or(DEFAULT_VOICE),
+            "input": "Hello, this is a test.", "response_format": "pcm"});
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let answer = agent
+            .post(&format!("{}/v1/audio/speech", self.openai))
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("Content-Type", "application/json")
+            // 20 s: as for the other questions here.
+            .timeout(Duration::from_secs(20))
+            .send_string(&say.to_string());
+        let (status, answer) = match answer {
+            Ok(answer) | Err(ureq::Error::Status(_, answer)) => (answer.status(), answer),
+            Err(ureq::Error::Transport(e)) => {
+                return Err((0, format!("no connection ({})", e.kind())));
+            }
+        };
+        if (200..300).contains(&status) {
+            let mut sound = vec![];
+            // A few words are about 100 KB of 24 kHz sound.
+            let read = answer.into_reader().take(1 << 20).read_to_end(&mut sound);
+            read.map_err(|_| (0, format!("{model} broke off")))?;
+            // Now and then it answers with silence, where no sample passes 60: issue 3862.
+            let loud = |two: &[u8]| i16::from_le_bytes([two[0], two[1]]).unsigned_abs() > 500;
+            return match sound.chunks_exact(2).any(loud) {
+                true => Ok(()),
+                false => Err((0, format!("{model} sent no speech"))),
+            };
+        }
+        let answer = answer.into_string().unwrap_or_default();
+        let why = refusal(status, &serde_json::from_str(&answer).unwrap_or_default());
+        Err((status, why.replace(key, "<the key>")))
     }
 
     /// The number people will call, then the others that lead here. One that rings somewhere else
@@ -783,13 +885,15 @@ fn asked(
     match status {
         200..=299 if answer.is_object() => Ok(answer),
         200..=299 => Err((0, "its answer can't be read".into())),
-        _ => {
-            let says = [&answer["message"], &answer["error"]["message"]];
-            let says = says.iter().find_map(|s| s.as_str());
-            let says = says.unwrap_or("no reason given");
-            Err((status, format!("HTTP {status}, {says}")))
-        }
+        _ => Err((status, refusal(status, &answer))),
     }
+}
+
+fn refusal(status: u16, answer: &Value) -> String {
+    let says = [&answer["message"], &answer["error"]["message"]];
+    let says = says.iter().find_map(|s| s.as_str());
+    let says = says.unwrap_or("no reason given");
+    format!("HTTP {status}, {says}")
 }
 
 /// Whether `public` leads to the sense that listens on `at` and holds `token`: it answers what
