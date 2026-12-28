@@ -132,15 +132,23 @@ impl DaemonDescriptor {
         if let Some(id) = self.recorded_bundle_id() {
             return Some(ouro_sandbox::windows_file(root).ok()?.id_text() == id);
         }
-        // A custom socket can be anywhere, so one outside the bundle proves nothing.
-        Path::new(self.sense_socket.as_deref()?)
-            .strip_prefix(root)
-            .is_ok_and(|relative| {
-                relative
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-            })
-            .then_some(true)
+        let socket = Path::new(self.sense_socket.as_deref()?);
+        if socket.strip_prefix(root).is_ok_and(|relative| {
+            relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        }) {
+            return Some(true);
+        }
+        // A custom socket can be anywhere, so one outside the bundle proves nothing, unless it's
+        // where another bundle keeps its own. Ids tell that from this folder by another path.
+        let other = socket.parent()?.parent()?;
+        if crate::default_sense_socket_path(other) != socket || !other.join("agent.json").is_file()
+        {
+            return None;
+        }
+        let id = |folder| Some(ouro_sandbox::windows_file(folder).ok()?.id_text());
+        (id(other)? != id(root)?).then_some(false)
     }
 
     /// Keep a new daemon from publishing a replacement between the comparison and removal.
@@ -2539,7 +2547,7 @@ pub struct ControlClient {
     agent: ureq::Agent,
     turn_agent: ureq::Agent,
     #[cfg(windows)]
-    daemon: Option<DaemonDescriptor>,
+    daemon: Option<Arc<DaemonDescriptor>>,
 }
 
 impl ControlClient {
@@ -2567,7 +2575,7 @@ impl ControlClient {
         let client = Self::new(desc.base_url(), desc.token.clone());
         #[cfg(windows)]
         let client = Self {
-            daemon: Some(desc.clone()),
+            daemon: Some(Arc::new(desc.clone())),
             ..client
         };
         client

@@ -5,8 +5,9 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
 
 fn bundle(dir: &Path) -> PathBuf {
     let root = dir.join("keeper.ouro");
@@ -37,19 +38,43 @@ fn call(root: &Path, args: &[&str]) -> Value {
     })
 }
 
-/// Stops the bundle's daemon, by its own record when a test has changed the one on disk.
+/// Stops the daemon the bundle's record names, then the one a test's changed record hid.
 struct Down(PathBuf, Option<String>);
 
-impl Drop for Down {
-    fn drop(&mut self) {
-        if let Some(record) = &self.1 {
-            let _ = std::fs::write(DaemonDescriptor::path_for(&self.0), record);
-        }
+impl Down {
+    fn stop(&self) {
         let _ = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
             .args(["down", "--json", "--bundle"])
             .arg(&self.0)
             .stdin(Stdio::null())
             .output();
+    }
+}
+
+impl Drop for Down {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(record) = &self.1 {
+            let _ = std::fs::write(DaemonDescriptor::path_for(&self.0), record);
+            self.stop();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Program(Arc<Mutex<Child>>);
+
+impl Program {
+    fn end(&self) {
+        let mut child = self.0.lock().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
@@ -65,12 +90,14 @@ fn up_asks_nothing_of_a_program_that_took_the_port_while_it_waited() {
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut old = Command::new("ping")
+    let ping = Command::new("ping")
         .args(["-n", "600", "127.0.0.1"])
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let old_pid = old.id();
+    let old_pid = ping.id();
+    let old = Program(Arc::new(Mutex::new(ping)));
+    let ending = old.clone();
     older_record(&root, old_pid, &listener);
     let (ended, has_ended) = channel();
     let (asked, was_asked) = channel();
@@ -81,8 +108,7 @@ fn up_asks_nothing_of_a_program_that_took_the_port_while_it_waited() {
         let _ = health.read(&mut [0; 4096]);
         drop(health);
         drop(listener.accept().unwrap());
-        old.kill().unwrap();
-        old.wait().unwrap();
+        ending.end();
         // On a slow machine `up` may have asked again before it ended.
         listener.set_nonblocking(true).unwrap();
         while listener.accept().is_ok() {}
@@ -133,11 +159,12 @@ fn up_starts_nothing_beside_a_daemon_whose_record_cannot_place_it() {
     let root = bundle(dir.path());
     let socket = dir.path().join("elsewhere.sock");
     let socket = socket.to_str().unwrap();
+    let mut down = Down(root.clone(), None);
     let first = call(&root, &["up", "--synthetic", "--sense-socket", socket]);
     assert_eq!(first["data"]["already_running"], false, "{first}");
     let path = DaemonDescriptor::path_for(&root);
     let record = std::fs::read_to_string(&path).unwrap();
-    let _down = Down(root.clone(), Some(record.clone()));
+    down.1 = Some(record.clone());
     let mut unplaced: Value = serde_json::from_str(&record).unwrap();
     assert!(unplaced["windows_process"]["bundle_id"].is_string());
     assert_eq!(unplaced["sense_socket"], socket);
@@ -148,7 +175,19 @@ fn up_starts_nothing_beside_a_daemon_whose_record_cannot_place_it() {
     let status = call(&copy, &["status"]);
     assert_eq!(status["data"]["daemon_running"], false, "{status}");
 
+    // So is one with no folder id whose socket is where another bundle keeps its own.
     unplaced["windows_process"]["bundle_id"] = Value::Null;
+    let mut others = unplaced.clone();
+    others["sense_socket"] = json!(root.join("state").join("sense.sock"));
+    std::fs::write(DaemonDescriptor::path_for(&copy), others.to_string()).unwrap();
+    let status = call(&copy, &["status"]);
+    assert_eq!(status["data"]["daemon_running"], false, "{status}");
+    // The same folder by another path is no other bundle.
+    let detour = dir.path().join("copy").join("..").join("keeper.ouro");
+    others["sense_socket"] = json!(detour.join("state").join("sense.sock"));
+    let own: DaemonDescriptor = serde_json::from_value(others).unwrap();
+    assert!(own.may_contact(&root));
+
     std::fs::write(&path, unplaced.to_string()).unwrap();
     let again = call(&root, &["up", "--synthetic"]);
     assert_eq!(again["data"]["already_running"], true, "{again}");
