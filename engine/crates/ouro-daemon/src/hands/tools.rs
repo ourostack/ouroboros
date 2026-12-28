@@ -2249,7 +2249,14 @@ pub struct BundleExtensions {
 impl BundleExtensions {
     /// What is wrong with the plugins now: those that didn't load, and those still missing.
     pub fn plugin_problems(&self) -> Vec<String> {
-        let absent = self.absent.iter().map(|(home, name)| {
+        self.plugin_problems_beside(&[])
+    }
+
+    /// [`Self::plugin_problems`], without the missing plugins that the running daemon `has`.
+    pub(crate) fn plugin_problems_beside(&self, has: &[&str]) -> Vec<String> {
+        let absent = self.absent.iter();
+        let absent = absent.filter(|(_, name)| !has.contains(&name.as_str()));
+        let absent = absent.map(|(home, name)| {
             crate::hands::desk::missing(home, name).unwrap_or_else(|| {
                 format!("plugin `{name}` has arrived: its skills work from the next turn")
             })
