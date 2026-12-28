@@ -1438,14 +1438,6 @@ fn spawn_delayed_http_server(
     (format!("http://{addr}"), handle)
 }
 
-fn is_timeout_error(err: &str) -> bool {
-    let lower = err.to_lowercase();
-    lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("os error 10060")
-        || lower.contains("did not properly respond after a period of time")
-}
-
 #[test]
 fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     use ouro_daemon::ControlClient;
@@ -1470,12 +1462,12 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
     // Snappy control/read endpoints respect the short read timeout.
     let health_err = client.health().unwrap_err();
     assert!(
-        is_timeout_error(&health_err),
+        health_err.contains("timed out"),
         "expected read timeout for health(), got: {health_err}"
     );
     let status_err = client.status().unwrap_err();
     assert!(
-        is_timeout_error(&status_err),
+        status_err.contains("timed out"),
         "expected read timeout for status(), got: {status_err}"
     );
 
@@ -1504,13 +1496,15 @@ fn control_client_uses_distinct_snappy_read_and_generous_turn_timeouts() {
         .post_message("s1", &json!({"message": "exceeds turn timeout"}))
         .unwrap_err();
     assert!(
-        is_timeout_error(&turn_err),
+        turn_err.contains("timed out"),
         "expected turn timeout for post_message(), got: {turn_err}"
     );
 
     server_handle.join().unwrap();
 }
 
+// Windows itself drops a reply that has arrived when the peer resets the connection.
+#[cfg(not(windows))]
 #[test]
 fn control_client_keeps_replies_when_peer_closes_with_request_unread() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1570,7 +1564,7 @@ fn control_client_does_not_follow_a_redirect_after_a_command() {
         let mut head = String::new();
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
             head.push_str(&line);
             if line == "\r\n" {
                 break;

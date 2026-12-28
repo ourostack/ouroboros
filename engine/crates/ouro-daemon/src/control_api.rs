@@ -2819,13 +2819,38 @@ fn response_content_type(response: &control_ureq::http::Response<control_ureq::B
         .unwrap_or("text/plain")
 }
 
+/// The error in the words callers look for: a frozen daemon "timed out", and with "Connection
+/// Failed" no daemon got the request.
+fn client_error(error: control_ureq::Error) -> String {
+    use control_ureq::{Error, Timeout};
+    use std::io::ErrorKind as Kind;
+    match error {
+        Error::Timeout(Timeout::Connect) => "Connection Failed: timed out".into(),
+        Error::Timeout(which) => format!("timed out ({which})"),
+        // On this machine these come only from connecting.
+        Error::Io(e)
+            if matches!(
+                e.kind(),
+                Kind::ConnectionRefused
+                    | Kind::AddrNotAvailable
+                    | Kind::HostUnreachable
+                    | Kind::NetworkUnreachable
+                    | Kind::PermissionDenied
+            ) =>
+        {
+            format!("Connection Failed: {e}")
+        }
+        other => other.to_string(),
+    }
+}
+
 fn parse_client_resp(
     resp: std::result::Result<
         control_ureq::http::Response<control_ureq::Body>,
         control_ureq::Error,
     >,
 ) -> std::result::Result<(u16, Value), String> {
-    let response = resp.map_err(|e| e.to_string())?;
+    let response = resp.map_err(client_error)?;
     let status = response.status().as_u16();
     let mut bytes = Vec::new();
     response
@@ -2833,7 +2858,8 @@ fn parse_client_resp(
         .into_reader()
         .read_to_end(&mut bytes)
         .map_err(|e| {
-            let problem = format!("could not read the daemon's reply: {e}");
+            let why = client_error(e.into());
+            let problem = format!("could not read the daemon's reply: {why}");
             // Callers distinguish a refusal from a lost answer by the HTTP prefix.
             if (200..300).contains(&status) {
                 problem
@@ -2920,7 +2946,10 @@ impl Iterator for TurnEvents {
                         .broke("the daemon closed the turn's stream before the turn ended".into());
                 }
                 Ok(_) => {}
-                Err(e) => return self.broke(format!("the turn's stream broke: {e}")),
+                Err(e) => {
+                    let why = client_error(e.into());
+                    return self.broke(format!("the turn's stream broke: {why}"));
+                }
             }
             let line = line.trim_end_matches(['\r', '\n']);
             if line.is_empty() {
