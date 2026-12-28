@@ -826,10 +826,6 @@ fn caller_audio_during_a_realtime_socket_drop_reaches_the_model_in_order_after_r
 #[test]
 fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
     let audio_dir = tempfile::tempdir().unwrap();
-    let free = || {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
     let start = |listen: SocketAddr, public: SocketAddr| {
         let (_host, connector) = MockHost::new("tok-voice", Limits::default(), true);
         VoiceSense::start(
@@ -845,7 +841,13 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
         )
         .unwrap()
     };
-    let (ours, dead) = (free(), free());
+    let ours = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    // A port freed a moment ago can be handed to a test running beside this one. Port 1 never is.
+    let dead = SocketAddr::from(([127, 0, 0, 1], 1));
+    let any = SocketAddr::from(([127, 0, 0, 1], 0));
     let reached = start(ours, ours);
     let says = reached.handler().probe().unwrap();
     assert_eq!(
@@ -853,7 +855,7 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
         format!("calls get in: http://{ours} reaches this phone line")
     );
 
-    let unreached = start(free(), dead);
+    let unreached = start(any, dead);
     let listen = unreached.local_addr().unwrap();
     let why = unreached.handler().probe().unwrap_err().message;
     assert!(why.contains("this Mac gets no answer there"), "{why}");
@@ -862,13 +864,13 @@ fn a_probe_says_whether_the_public_address_reaches_this_phone_line() {
     );
     assert!(why.contains(&fix), "{why}");
 
-    let elsewhere = start(free(), ours);
+    let elsewhere = start(any, ours);
     let why = elsewhere.handler().probe().unwrap_err().message;
     assert!(why.contains("another agent or another Mac"), "{why}");
 
     // Twilio's calls don't follow a redirect, so neither does the probe.
     let moved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let redirected = start(free(), moved.local_addr().unwrap());
+    let redirected = start(any, moved.local_addr().unwrap());
     let home = redirected.local_addr().unwrap();
     let answers = std::thread::spawn(move || {
         let (mut asked, _) = moved.accept().unwrap();
