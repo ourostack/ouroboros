@@ -18,6 +18,7 @@ import {
   NPMJS_DIST_TAGS_URL,
   NPMJS_REGISTRY,
   readGhToken,
+  ReleaseTimeout,
   selfUpdateE2eOverrides,
   type ReleaseSourceDeps,
 } from "../../../heart/versioning/release-sources"
@@ -586,6 +587,13 @@ describe("installRelease beside a version with the same dependencies", () => {
     fs.renameSync(path.join(m.cliHome, "versions", INSTALLED), path.join(m.cliHome, "versions", VERSION))
     await installRelease(VERSION, m.github, m.cliHome, m.deps)
     expect(m.npm).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not count a different dependency lock as an install error when npm times out", async () => {
+    const m = machine({ lock: lock(VERSION, "14.0.0") })
+    m.npm.mockRejectedValue(new ReleaseTimeout("npm install deadline"))
+    await expect(installRelease(VERSION, m.npmjs, m.cliHome, m.deps)).rejects.toMatchObject({ allTimedOut: true })
+    expect(fs.readFileSync(path.join(root(m.cliHome, INSTALLED), "dist", "ouro.js"), "utf8")).toBe("old")
   })
 
   it("does not start npm when there is no room for it", async () => {

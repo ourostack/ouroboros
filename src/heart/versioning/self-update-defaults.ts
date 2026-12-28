@@ -20,7 +20,7 @@ import { HANDOFF_HEALTH_REFUSED_EXIT_CODE, handoffSnapshot, judgeRestartAfterUpF
 import { isRuntimeReplacementStranded, runtimeReplacementMarkerPath } from "../daemon/runtime-replacement-handoff"
 import { refreshInstalledLauncher } from "./ouro-path-installer"
 import { activateVersion, cliVersionAtLeast, getCurrentVersion, getOuroCliHome, getPreviousVersion, pruneOldVersions, validateInstalledVersionForActivation } from "./ouro-version-manager"
-import { commandFailure, CommandTimeout, failureTail, installRelease, lookupLatestRelease, readGhToken, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
+import { commandFailure, failureTail, installRelease, lookupLatestRelease, readGhToken, ReleaseTimeout, selfUpdateE2eOverrides, type ReleaseSourceDeps } from "./release-sources"
 import type { SelfUpdateDeps } from "./self-update"
 import { agentsOnV2OnlyMachine, runsOnOuroV2 } from "../daemon/v2-daemon"
 import { macUpdates, type MacUpdates } from "./mac-updates"
@@ -41,7 +41,7 @@ function execFileText(command: string, args: string[], options: { timeoutMs: num
         const timedOut = error.killed === true && error.code == null
         // All of stderr: the caller picks the lines that matter (npm names the failing file near the top).
         const reason = commandFailure(command, args, { killed: timedOut, message: error.message }, String(stderr || ""), options.timeoutMs)
-        reject(timedOut ? new CommandTimeout(reason) : new Error(reason))
+        reject(timedOut ? new ReleaseTimeout(reason) : new Error(reason))
         return
       }
       resolve(String(stdout))
@@ -60,8 +60,8 @@ async function fetchJson(url: string, timeoutMs: number, headers: Record<string,
     if (!response.ok) throw new Error(`HTTP ${response.status} from ${new URL(url).host}`)
     return await response.json()
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new Error(`timed out after ${Math.round(timeoutMs / 1000)}s reaching ${new URL(url).host}`)
+    if (controller.signal.aborted && error instanceof Error && error.name === "AbortError") {
+      throw new ReleaseTimeout(`timed out after ${Math.round(timeoutMs / 1000)}s reaching ${new URL(url).host}`)
     }
     throw error
   } finally {
@@ -208,7 +208,7 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
         const output = (await execFileText(process.execPath, [...childArgs, versionEntry(cliHome, version), "--version"], { timeoutMs })).trim()
         return output === version ? { ok: true } : { ok: false, detail: `--version printed "${output.slice(0, 120)}"` }
       } catch (error) {
-        if (error instanceof CommandTimeout) return { ok: false, timedOutAfterMs: timeoutMs }
+        if (error instanceof ReleaseTimeout) return { ok: false, timedOutAfterMs: timeoutMs }
         return { ok: false, detail: failureTail(error instanceof Error ? error.message : String(error)) }
       }
     },
