@@ -71,14 +71,14 @@ fn key(agent: &str, l: &Line) -> String {
     format!("{agent} {problem}")
 }
 
-/// Whether `area` is the one line of an agent whose doctor gave no report. An infra service may be
+/// Whether `area` is the line of an agent whose doctor gave no whole report. An infra service may be
 /// called that too.
 fn no_report(m: &Member, area: &str) -> bool {
     m.agent != INFRA && area == "doctor"
 }
 
 /// Whether this run could not read the line told as `key`: it didn't look at that agent, the
-/// agent's doctor gave no report, or that area says part of it went unread. Nor has an infra
+/// agent's doctor gave no whole report, or that area says part of it went unread. Nor has an infra
 /// service cleared while its one line is red for another reason.
 fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
     let of = |m: &Member| key.strip_prefix(&format!("{} ", m.agent));
@@ -89,7 +89,9 @@ fn unread(key: &str, results: &[(Member, Vec<Line>)]) -> bool {
         let Some(line) = of(m) else {
             return false;
         };
-        let reported = m.agent == INFRA || lines.iter().any(|l| l.area == "lanes");
+        let reported = m.agent == INFRA
+            || (lines.iter().any(|l| l.area == "lanes")
+                && !lines.iter().any(|l| no_report(m, &l.area)));
         !reported
             || lines
                 .iter()
@@ -750,6 +752,10 @@ mod tests {
         // Its whole doctor gave no answer.
         let lost = vec![line("doctor", false, "couldn't reach slugger")];
         assert_eq!(cleared(lost), ["infra site: down"]);
+        // Its doctor ran out of time after reading the lanes: the copied sign-in may still stand.
+        let mut cut_short = crate::doctor_report::lines(&json!({"lanes": {}}));
+        cut_short.push(line("doctor", false, "ran out of time"));
+        assert_eq!(cleared(cut_short), ["infra site: down"]);
     }
 
     #[test]

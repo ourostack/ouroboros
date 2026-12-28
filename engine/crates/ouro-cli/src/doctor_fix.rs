@@ -866,6 +866,7 @@ pub(crate) fn run(daemon: &Daemon, agent: String, dry_run: bool, probe: bool) ->
     if dry_run {
         return plan(daemon, agent, &scan);
     }
+    crate::doctor_progress::checking("what it can repair", &Value::Null);
     let senses = repair_senses(daemon);
 
     let mut applied: Vec<&Repair> = Vec::new();

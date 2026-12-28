@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 /// offer, plugins, sandbox, launchd, each enabled sense and stuck runtime work.
 /// With `probe`, each model in each lane's chain is also called once, live, and each green
 /// sense runs its own round trip ([`probe_senses`]).
+///
+/// `checking` hears each check as it starts, with what was found before it.
 pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     report_with(
         daemon,
@@ -26,6 +28,7 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
         Daemon::model_offer_diagnostics,
         |d| d.probe_lane_models(&|_, _| true),
         &crate::doctor_build::gh_api,
+        &crate::doctor_progress::checking,
     )
 }
 
@@ -36,7 +39,9 @@ pub(super) fn report_with(
     offers: impl FnOnce(&Daemon) -> Vec<Diagnostic>,
     ask_models: impl FnOnce(&Daemon) -> Vec<ouro_daemon::providers::LaneProbe>,
     github: crate::doctor_build::Github<'_>,
+    checking: &dyn Fn(&str, &Value),
 ) -> Value {
+    checking("its running daemon", &Value::Null);
     let database = database_lock(daemon.bundle().root());
     if let Some((pid, false)) = database {
         let mut data = json!({"ok": false, "database": {"pid": pid, "locked": false}});
@@ -56,6 +61,7 @@ pub(super) fn report_with(
         return data;
     }
     let status = crate::live_status_for(daemon.bundle().root());
+    checking("its bundle, senses and stuck work", &Value::Null);
     let mut data = daemon.doctor();
     if let Some((pid, _)) = database {
         data["database"] = json!({"pid": pid, "locked": true});
@@ -68,6 +74,7 @@ pub(super) fn report_with(
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
+    checking("for updates", &data);
     let installed = std::env::current_exe()
         .ok()
         .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
@@ -95,6 +102,7 @@ pub(super) fn report_with(
     }
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
+    checking("which models are offered", &data);
     let unoffered: Vec<_> = offers(daemon)
         .into_iter()
         .filter(|d| match d.code.as_str() {
@@ -112,6 +120,7 @@ pub(super) fn report_with(
     let agent_cfg = &daemon.bundle().agent;
     data["lanes"] = json!({"outward": lane(&agent_cfg.outward), "inner": lane(&agent_cfg.inner)});
     let (custody, readable) = if probe {
+        checking("where its sign-ins are kept", &data);
         let (mut found, readable, sign_ins) = crate::doctor_custody::probe(daemon);
         data["tool_sign_ins"] = sign_ins;
         // After the probe opened the vault, which makes the second copy.
@@ -139,6 +148,7 @@ pub(super) fn report_with(
         crate::doctor_fix::add_findings(&mut data, &custody);
     }
     if probe {
+        checking("that each model answers", &data);
         let probes = ask_models(daemon);
         // A model never asked for want of a credential already has that credential's finding.
         let said = |p: &LaneProbe| {
@@ -165,11 +175,13 @@ pub(super) fn report_with(
         })).collect::<Vec<_>>()});
         if let Some((_, client)) = crate::live_client_for(daemon.bundle().root()) {
             let word = agent_word(daemon.bundle().root());
+            checking("that each sense answers", &data);
             probe_senses(&mut data, &word, |id| client.ask_sense(id, "probe"));
         }
     }
     let here = ouro_core::turn::read_local_machine_id();
     use ouro_daemon::senses::peers;
+    checking("its peers", &data);
     if let Some(peers) = peers::report(
         daemon,
         here.as_deref(),
@@ -181,6 +193,7 @@ pub(super) fn report_with(
         }
         data["peers"] = peers;
     }
+    checking("its events, sync, memory and copies", &data);
     if let Some(events) = ouro_daemon::senses::events::doctor(daemon) {
         if events["ok"] == json!(false) {
             data["ok"] = json!(false);
@@ -213,6 +226,7 @@ pub(super) fn report_with(
     // An agent on the stand-in model has no work to be missing anything for.
     let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
     if cfg!(target_os = "macos") && real {
+        checking("this machine's tools", &data);
         let missing = crate::doctor_tools::missing(daemon);
         let one_mac = crate::doctor_tools::one_mac(daemon, status.as_ref(), &data["copies"], probe);
         let tools = crate::doctor_tools::line(&missing);
@@ -230,6 +244,7 @@ pub(super) fn report_with(
         data["ok"] = json!(false);
         data["waiting"] = waiting;
     }
+    checking("its Desk and tool servers", &data);
     if !agent_cfg.desk {
         data["desk"] = json!({"off": true});
     } else if let Some(desk) = daemon.desk() {
@@ -264,6 +279,7 @@ pub(super) fn report_with(
             data["ok"] = json!(false);
         }
     }
+    checking("the build it runs", &data);
     data["build"] = crate::doctor_build::report(status.as_ref(), probe.then_some(github));
     // As `--agent` takes it; agent.json may call the agent something else.
     let root = daemon.bundle().root();
@@ -292,6 +308,7 @@ pub(super) fn report_with(
         data["credential_waits"] = json!(waits);
     }
     // After the models were asked, since this process then knows how each sign-in was taken too.
+    checking("when its sign-ins end", &data);
     let checked = daemon.check_sign_ins();
     let here = daemon.credentials().sign_ins(daemon.clock().now_ms());
     let running = status.as_ref().map(|s| &s["sign_ins"]);
