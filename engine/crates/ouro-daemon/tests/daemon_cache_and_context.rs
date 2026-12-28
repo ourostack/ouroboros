@@ -6,8 +6,7 @@
 //!   later turn resends every earlier one exactly as it was cached.
 //! - A turn reports the prompt-cache reads and writes of all its steps, in its report and in
 //!   its `turn_usage` telemetry.
-//! - Before a turn, while the session measures over `maxTokens × (1 − contextMargin/100)`, old
-//!   tool output leaves and then the oldest messages, and after a provider `ContextOverflow` the
+//! - Before a turn, once the session measures over `maxTokens`, old tool output leaves and then the oldest messages, and after a provider `ContextOverflow` the
 //!   same goes once more and the step is sent again; nothing is summarized
 //!   (docs/design/context.md).
 //! - Images leave a request before any message does: the oldest go once they outgrow it, and
@@ -940,9 +939,9 @@ fn a_sub_agents_screenshots_fit_its_requests_too() {
 #[test]
 fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize() {
     let dir = tempfile::tempdir().unwrap();
-    // Ari's design (docs/design/context.md): the target is 20,000 × (1 − 20/100) = 16,000
-    // tokens. The earlier turns are about 3,000 tokens each, so with the system prompt the
-    // session measures over the target and loses its oldest messages before the turn.
+    // Ari's design (docs/design/context.md). The earlier turns are about 3,000 tokens each, so
+    // the session measures over 20,000 and loses its oldest messages before the turn, until the
+    // chat is 20% under the room the system prompt and the tools leave it.
     let root = bundle(
         dir.path(),
         json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
@@ -970,10 +969,13 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
 
     let trimmed = events(&d, "context_trimmed");
     assert_eq!(trimmed.len(), 1);
-    assert_eq!(attr(&trimmed[0], "target_tokens"), 16_000);
+    let tokens = |key| attr(&trimmed[0], key).as_u64().unwrap();
+    let fixed = tokens("fixed_tokens");
+    assert!(fixed > 0 && fixed < 15_000, "{fixed}");
+    assert_eq!(tokens("target_tokens"), fixed + (20_000 - fixed) * 80 / 100);
     assert_eq!(attr(&trimmed[0], "messages_before"), earlier.len());
     assert_eq!(attr(&trimmed[0], "messages_dropped"), dropped);
-    assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 16_000);
+    assert!(tokens("measured_tokens") > 20_000);
     assert_eq!(
         attr(&trimmed[0], "measured_by"),
         "estimate",
@@ -988,25 +990,25 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
 #[test]
 fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_does() {
     let dir = tempfile::tempdir().unwrap();
-    // A short session by the estimate, but the provider measures each request at 18,000
-    // tokens (uncached input, cache reads and cache writes together), over the 16,000 target.
+    // A short session by the estimate, but the provider measures each request at 40,000
+    // tokens (uncached input, cache reads and cache writes together), over the 20,000 limit.
     let root = bundle(
         dir.path(),
         json!({"context": {"maxTokens": 20_000, "contextMargin": 20}}),
     );
-    let earlier = earlier_turns(400);
+    let earlier = earlier_turns(12_000);
     seed_history(&root, "ledger", &earlier);
     let (d, _) = daemon(&root);
-    let model = Scripted::new(|_, _| reply("Noted.", usage(9_000, 10, 6_000, 3_000)));
+    let model = Scripted::new(|_, _| reply("Noted.", usage(20_000, 10, 13_000, 7_000)));
 
-    // No measure yet: the estimate decides, and the session is under the target.
+    // No measure yet: the estimate decides, and the session is under the limit.
     let first = d
         .run_turn(&turn("ledger", "First question?", "k1"), model.as_ref())
         .unwrap();
     assert_completed(&first);
     assert_eq!(first.trimmed_messages, 0, "{first:?}");
 
-    // The provider's 18,000 decides the next turn, as v1 trims by `usage.input_tokens`.
+    // The provider's 40,000 decides the next turn, as v1 trims by `usage.input_tokens`.
     let second = d
         .run_turn(&turn("ledger", "Second question?", "k2"), model.as_ref())
         .unwrap();
@@ -1015,7 +1017,7 @@ fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_do
     let trimmed = events(&d, "context_trimmed");
     assert_eq!(trimmed.len(), 1);
     assert_eq!(attr(&trimmed[0], "measured_by"), "provider");
-    assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 18_000);
+    assert!(attr(&trimmed[0], "measured_tokens").as_u64().unwrap() > 40_000);
     let sent = &model.requests(Call::Loop)[1].messages;
     assert_eq!(spoken(sent.last().unwrap()), "Second question?");
 }

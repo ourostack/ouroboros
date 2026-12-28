@@ -7,14 +7,26 @@ use crate::bundle::ContextSettings;
 /// does not specify a tighter `context.maxTokens` ceiling.
 pub const DEFAULT_CONTEXT_WINDOW: usize = 200_000;
 
-/// `context.contextMargin` when `agent.json` leaves it out: the percent of the window kept free.
-pub const DEFAULT_CONTEXT_MARGIN: u8 = 20;
+/// `context.contextMargin` when `agent.json` leaves it out.
+/// 50 percent: Slugger 2026-12-28, at 20 the turn after a cut was cut again 83% of the time, and
+/// each cut makes the provider read the chat afresh; measured on five days of one agent's log.
+pub const DEFAULT_CONTEXT_MARGIN: u8 = 50;
 
+/// What a conversation may take of a model's window, and how far a trim cuts it.
+///
+/// A request is a fixed part (the instructions and the tool descriptions, which no trim can
+/// shorten) and the chat. The chat has the room the fixed part leaves under `context.maxTokens`.
+/// Past that room it is cut to `contextMargin` percent less, so the next turns fit without a cut.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextBudget {
+    /// The model's window, or `context.maxTokens` when that is less.
     pub context_window: usize,
-    /// Percent of `context_window` kept free (`context.contextMargin`, 0 to 100).
+    /// Percent of the chat's room a trim leaves free (`context.contextMargin`, 0 to 100).
     pub context_margin: u8,
+    /// Tokens of each request that aren't the chat.
+    pub fixed_tokens: usize,
+    /// The most a request may measure while the model still has room to answer.
+    sendable: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,10 +35,10 @@ pub struct BudgetReport {
     pub context_window: usize,
     /// `used_tokens / context_window`.
     pub ratio: f64,
-    /// Where trimming brings the history back to: `maxTokens × (1 − contextMargin/100)`.
+    /// Where a trim brings the request back to ([`ContextBudget::target_tokens`]).
     pub target_tokens: usize,
-    /// `used_tokens` is over `target_tokens`, so the next turn trims.
-    pub over_target: bool,
+    /// `used_tokens` is over [`ContextBudget::trims_past`], so the next turn trims.
+    pub trims: bool,
     pub headroom_tokens: usize,
 }
 
@@ -35,16 +47,57 @@ impl ContextBudget {
         Self {
             context_window,
             context_margin: context_margin.min(100),
+            fixed_tokens: 0,
+            sendable: context_window,
         }
     }
 
-    pub fn from_settings(context_window: usize, settings: &ContextSettings) -> Self {
-        Self::new(context_window, settings.context_margin)
+    /// The budget for a model with a window of `model_window` tokens that may answer with up to
+    /// `reply_tokens`.
+    pub fn for_model(model_window: usize, reply_tokens: usize, settings: &ContextSettings) -> Self {
+        let context_window = settings
+            .max_tokens
+            .map_or(model_window, |cap| cap.min(model_window));
+        // Half the window: Claude 2026-12-28, a small model of unknown output limit is asked for
+        // more than its whole window, and still needs a chat; guess.
+        let reply = reply_tokens.min(model_window / 2);
+        Self {
+            sendable: model_window - reply,
+            ..Self::new(context_window, settings.context_margin)
+        }
     }
 
-    /// `maxTokens × (1 − contextMargin/100)`, as v1's `trimMessages` computes it.
+    /// This budget for requests whose instructions and tool descriptions take `fixed_tokens`.
+    pub fn with_fixed(self, fixed_tokens: usize) -> Self {
+        Self {
+            fixed_tokens,
+            ..self
+        }
+    }
+
+    /// The tokens the chat may take before a trim.
+    fn chat_room(&self) -> usize {
+        let most = self.context_window.min(self.sendable);
+        // A quarter of maxTokens: Claude 2026-12-28, when the fixed part nearly fills maxTokens the
+        // chat goes over it by this much, since with no room every turn would wipe the chat; guess.
+        let least = (self.context_window / 4).min(self.sendable.saturating_sub(self.fixed_tokens));
+        most.saturating_sub(self.fixed_tokens).max(least)
+    }
+
+    /// A request that measures more than this is trimmed before it goes.
+    pub fn trims_past(&self) -> usize {
+        self.fixed_tokens + self.chat_room()
+    }
+
+    /// Where a trim stops: the fixed part and `100 − contextMargin` percent of the chat's room.
     pub fn target_tokens(&self) -> usize {
-        self.context_window * (100 - usize::from(self.context_margin)) / 100
+        self.fixed_tokens + self.chat_room() * (100 - usize::from(self.context_margin)) / 100
+    }
+
+    /// What to take a request for when the provider refused it as too long and said no size, as
+    /// v1 does: its chat fills its room twice.
+    pub fn refused_tokens(&self) -> usize {
+        self.fixed_tokens + self.chat_room() * 2
     }
 
     pub fn assess(&self, used_tokens: usize) -> BudgetReport {
@@ -53,7 +106,7 @@ impl ContextBudget {
             context_window: self.context_window,
             ratio: used_tokens as f64 / self.context_window.max(1) as f64,
             target_tokens: self.target_tokens(),
-            over_target: used_tokens > self.target_tokens(),
+            trims: used_tokens > self.trims_past(),
             headroom_tokens: self.context_window.saturating_sub(used_tokens),
         }
     }
