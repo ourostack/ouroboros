@@ -3,7 +3,8 @@
 //! each one the turn reads, and each one it delivered there once that step is saved, with when it
 //! was sent, and how it answered. friends puts a room's events in order of time, and counts as owed
 //! only what comes after the agent's last word. So a message read after the agent wrote or rested
-//! there, though sent before, is told without its time ([`LastWords`]). Before the agent speaks, friends' `perceive` adds the social
+//! there, though sent before, is told without its time ([`LastWords`]). Before the agent speaks, friends is
+//! told everyone who is in an iMessage group, and its `perceive` adds the social
 //! picture of the room to the turn's context: who's here and their local time, whose turn it is,
 //! how the agent's last messages landed, the room's norms and the agent's impressions of each
 //! person. friends writes no friend record, so none of this touches trust. Without a `friends`
@@ -294,6 +295,20 @@ pub fn outbound_observation(
         _ => {}
     }
     Some(room_args(req, room, events))
+}
+
+/// `upsert_group`'s arguments for everyone in the group `req` came from. Only iMessage says who is in
+/// a group; an empty list means it couldn't say.
+pub fn roster(req: &TurnRequest, room: &str) -> Option<Value> {
+    let people = &req.group.as_ref()?.participants;
+    if req.reply_to.as_ref()?.sense != "imessage" || people.is_empty() {
+        return None;
+    }
+    let people: Vec<Value> = people
+        .iter()
+        .map(|p| json!({ "provider": "imessage-handle", "externalId": p.handle }))
+        .collect();
+    Some(json!({ "groupExternalId": room, "participants": people, "replaceMembers": true }))
 }
 
 /// `perceive`'s picture, as the lines that go into the turn's context.

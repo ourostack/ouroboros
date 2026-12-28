@@ -769,11 +769,25 @@ impl ServerBackend for Listener {
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
-        let tool = |name: &str| ToolSpec::new(name, "Hears.", json!({"type": "object"}));
-        vec![tool("observe"), tool("perceive")]
+        let tool = |name: &str, schema| ToolSpec::new(name, "Hears.", schema);
+        let any = json!({"type": "object"});
+        let mut roster = any.clone();
+        // A friends that can't replace a roster would raise strangers' trust instead.
+        if !Path::new("old-friends").exists() {
+            roster["properties"] = json!({"replaceMembers": {"type": "boolean"}});
+        }
+        vec![
+            tool("observe", any.clone()),
+            tool("perceive", any),
+            tool("upsert_group", roster),
+        ]
     }
 
     fn call_tool(&self, name: &str, args: Value, _: &CallContext) -> ToolCallResult {
+        if name == "upsert_group" {
+            std::fs::write("roster.json", args.to_string()).unwrap();
+            return ToolCallResult::text("{}");
+        }
         if name == "perceive" {
             // As friends counts it: what people said since the agent last did, in order of time.
             // An event without one has the time it was heard.
@@ -1104,6 +1118,36 @@ fn friends_hears_the_words_and_times_of_two_messages_around_another_persons() {
     assert_eq!(model.owed.lock().unwrap().last().unwrap(), "\"m2\"");
     sense.shutdown();
     host.shutdown();
+}
+
+/// friends knew only who had spoken in a group (friends#1087).
+#[test]
+fn friends_hears_who_is_in_a_group_before_its_picture() {
+    for old in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = chat_bundle(dir.path());
+        listened(&root);
+        if old {
+            std::fs::write(root.join("old-friends"), "").unwrap();
+        }
+        let model = Script::new(vec![], Ok("NO_REPLY"));
+        model.let_on(usize::MAX);
+        let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+        let (host, sense, _outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+        say_in_club(&sense, "m1", SAM, "note it", NOON);
+        until("no turn ran", &root, || {
+            !model.owed.lock().unwrap().is_empty()
+        });
+        assert!(host.wait_idle(PATIENCE));
+        let told = std::fs::read(root.join("roster.json")).ok();
+        let told = told.map(|t| serde_json::from_slice::<Value>(&t).unwrap());
+        let person = |handle| json!({"provider": "imessage-handle", "externalId": handle});
+        let everyone = json!({"groupExternalId": "imessage:club", "replaceMembers": true,
+            "participants": [person(SAM), person(JO)]});
+        assert_eq!(told, (!old).then_some(everyone));
+        sense.shutdown();
+        host.shutdown();
+    }
 }
 
 /// A rest counts as the agent's last word too, and what it sent before a restart still does.
