@@ -885,6 +885,7 @@ pub fn run_turn_observed(
     let mut dctx = DriveContext {
         turn_start,
         prior_tool_effect: false,
+        refused_picture_ids: Vec::new(),
         observer: &mut observer,
         commit_history: &mut no_commit,
         predecessor_id: None,
@@ -1593,6 +1594,7 @@ pub fn resume_turn_durable_with_liveness(
                         .or(checkpoint.assistant_message_id.as_deref());
                     let batch = CallBatch {
                         calls: &calls,
+                        refused_picture_ids: &checkpoint.refused_picture_ids,
                         start: checkpoint.call_index,
                         results: checkpoint.completed.clone(),
                         forced: Some((checkpoint.tool_call.clone(), answer.approved)),
@@ -3332,6 +3334,7 @@ fn run_fenced_executed_turn(
         let mut dctx = DriveContext {
             turn_start: current_turn_start(history),
             prior_tool_effect: true,
+            refused_picture_ids: checkpoint.refused_picture_ids.clone(),
             observer,
             commit_history,
             predecessor_id: Some(checkpoint.id.as_str()),
@@ -5858,6 +5861,7 @@ struct DriveContext<'a, 'b, 'c> {
     /// Where this turn began in the history: requests leave out the thinking before it.
     turn_start: usize,
     prior_tool_effect: bool,
+    refused_picture_ids: Vec<String>,
     observer: &'a mut TurnObserver<'b>,
     commit_history: &'a mut Option<OnHistoryCommit<'c>>,
     predecessor_id: Option<&'a str>,
@@ -5866,12 +5870,51 @@ struct DriveContext<'a, 'b, 'c> {
     suspended_successor_generation: Option<u64>,
 }
 
-/// Only an accepted retry identifies a picture to leave out of later steps. Try each
-/// distinct handle once, newest messages first, keeping all the other pictures.
+/// The daemon saves data URLs as `session-media:<sha256 of bytes>` before approval.
+fn picture_id(handle: &str) -> String {
+    use crate::message::{MediaSource, media_source};
+    use base64::Engine as _;
+    if let Some(id) = handle.strip_prefix("session-media:") {
+        return id.to_owned();
+    }
+    if let Some(MediaSource::Base64 { data, .. }) = media_source(handle, "")
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.trim())
+    {
+        return format!("{:x}", Sha256::digest(bytes));
+    }
+    format!("{:x}", Sha256::digest(handle))
+}
+
+/// Fewest omissions first. An unrelated 400 mustn't cost a retry for every
+/// combination of pictures in a long chat.
+fn picture_omissions<'a>(pictures: &[&'a str]) -> Vec<Vec<&'a str>> {
+    // 8: tooling drain 2026-12-27, covers every subset of three pictures without an unbounded search; guess.
+    const MAX_PICTURE_RETRIES: usize = 8;
+    let mut sets = vec![Vec::new()];
+    let mut next = 0;
+    while next < sets.len() && sets.len() <= MAX_PICTURE_RETRIES {
+        let from = sets[next].last().map_or(0, |last| last + 1);
+        for i in from..pictures.len() {
+            let mut set = sets[next].clone();
+            set.push(i);
+            sets.push(set);
+            if sets.len() > MAX_PICTURE_RETRIES {
+                break;
+            }
+        }
+        next += 1;
+    }
+    sets.into_iter()
+        .skip(1)
+        .map(|set| set.into_iter().map(|i| pictures[i]).collect())
+        .collect()
+}
+
+/// Only an accepted retry identifies pictures to leave out of later steps.
 fn retry_invalid_request(
     request: &ModelRequest,
     why: &str,
-    refused: &mut HashSet<String>,
+    refused: &mut Vec<String>,
     mut send: impl FnMut(&ModelRequest) -> Result<ModelStream, TurnError>,
 ) -> Result<ModelStream, TurnError> {
     let mut seen = HashSet::new();
@@ -5879,12 +5922,13 @@ fn retry_invalid_request(
         .messages
         .iter()
         .rev()
+        .filter(|message| message.removed.is_none())
         .flat_map(Message::media_handles)
         .filter(|handle| seen.insert(*handle))
         .collect();
     if pictures.is_empty() || why.contains("does not support image input") {
         let stream = send(&request.repaired())?;
-        refused.extend(pictures.into_iter().map(str::to_owned));
+        refused.extend(pictures.into_iter().map(picture_id));
         return Ok(stream);
     }
     let mut repaired = request.without_thinking();
@@ -5894,20 +5938,21 @@ fn retry_invalid_request(
             other => return other,
         }
     }
-    for &handle in &pictures {
+    for omitted in picture_omissions(&pictures) {
         let mut candidate = repaired.clone();
-        candidate.omit_pictures(|h| h == handle);
+        candidate.omit_pictures(|h| omitted.contains(&h));
         match send(&candidate) {
             Ok(stream) => {
-                refused.insert(handle.to_owned());
+                refused.extend(omitted.into_iter().map(picture_id));
                 return Ok(stream);
             }
-            Err(TurnError::Model(ModelError::InvalidRequest(_))) if pictures.len() > 1 => {}
+            Err(TurnError::Model(ModelError::InvalidRequest(_)))
+                if omitted.len() < pictures.len() => {}
             Err(e) => return Err(e),
         }
     }
-    // No single omission worked. Keep the text-only escape hatch for this request
-    // without blacklisting pictures that may work on the next one.
+    // The search ran out of attempts. Keep the text-only escape hatch for this
+    // request without blacklisting pictures that may work on the next one.
     repaired.omit_pictures(|_| true);
     send(&repaired)
 }
@@ -5920,7 +5965,6 @@ fn drive(
     dctx: &mut DriveContext<'_, '_, '_>,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::default();
-    let mut refused_pictures = HashSet::new();
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
@@ -5993,14 +6037,15 @@ fn drive(
         request.thinking = cfg.thinking.clone();
         request.effort = cfg.effort;
 
-        if !refused_pictures.is_empty() {
-            request.omit_pictures(|handle| refused_pictures.contains(handle));
+        if !dctx.refused_picture_ids.is_empty() {
+            request.omit_pictures(|handle| dctx.refused_picture_ids.contains(&picture_id(handle)));
         }
+        let timed_out = || cfg.deadline_ms.is_some_and(|d| deps.clock.now_ms() >= d);
         let send = |req: &ModelRequest| -> Result<ModelStream, TurnError> {
             if let Some(fence) = dctx.ownership_fence {
                 fence.verify_still_owner()?;
             }
-            if deps.cancel.is_cancelled() {
+            if deps.cancel.is_cancelled() || timed_out() {
                 return Err(ModelError::Cancelled.into());
             }
             Ok(deps.model.complete(req, deps.cancel)?)
@@ -6012,13 +6057,16 @@ fn drive(
                         .attr("step", breaker.steps())
                         .attr("error", why.as_str()),
                 );
-                retry_invalid_request(&request, &why, &mut refused_pictures, send)
+                retry_invalid_request(&request, &why, &mut dctx.refused_picture_ids, send)
             }
             other => other,
         };
         let stream = match sent {
             Ok(stream) => stream,
             Err(err @ TurnError::Model(ModelError::Refused(_))) => return Err(err),
+            Err(TurnError::Model(ModelError::Cancelled)) if timed_out() => {
+                return Ok(TurnOutcome::TimedOut { usage: *usage });
+            }
             Err(err) => {
                 if let Some(fence) = dctx.ownership_fence
                     && fence.is_lost()
@@ -6223,6 +6271,7 @@ fn drive(
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
             calls: &calls,
+            refused_picture_ids: &dctx.refused_picture_ids,
             start: 0,
             results: Vec::new(),
             forced: None,
@@ -6691,6 +6740,7 @@ fn note_repeat(
 
 struct CallBatch<'a> {
     calls: &'a [ToolCall],
+    refused_picture_ids: &'a [String],
     start: usize,
     results: Vec<ContentBlock>,
     forced: Option<(ToolCall, bool)>,
@@ -6724,6 +6774,7 @@ fn process_calls(
 ) -> CallStep {
     let CallBatch {
         calls,
+        refused_picture_ids,
         start,
         mut results,
         mut forced,
@@ -6947,6 +6998,7 @@ fn process_calls(
         cp.min_approver_trust = cp.min_approver_trust.max(cfg.trust);
         cp.assistant_message = assistant_message.cloned();
         cp.read_notes = deps.cancel.steer_notes().read;
+        cp.refused_picture_ids = refused_picture_ids.to_vec();
         cp.assistant_message_id = assistant_message_id
             .map(str::to_string)
             .or_else(|| assistant_message.and_then(|m| m.id.clone()));

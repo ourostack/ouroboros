@@ -8,7 +8,7 @@
 - A tool call is always dropped together with its result, and nothing past the target goes: the kept history may start at the agent's own message, which providers take (the daily provider contract check sends them that shape). The message being answered is never dropped.
 - Each cut is one line in the daemon's log: `context_trimmed` with the measure, the target, and how many messages there were and how many went (`context_overflow_retry` when the provider asked for it).
 - When a request is too big to send, images give way before messages. A request carries at most `MAX_REQUEST_IMAGE_BYTES` of them (`engine/crates/ouro-daemon/src/lib.rs`), the newest ones, and fewer images when the provider refuses its size (`request_images_refused` in telemetry). Each image left out becomes a note with the path `view_image` opens it from. The stored session keeps them all.
-- `view_image` decodes a picture before attaching it. If the provider still refuses a request, the turn tries leaving out one picture at a time. When that works, a note stands in for that picture for the rest of the turn. The stored session keeps the original.
+- `view_image` decodes a picture before attaching it. If the provider still refuses a request, the turn tries leaving out one picture at a time, then small groups. When that works, notes stand in for those pictures for the rest of the turn, even across an approval. If the retry budget runs out, the turn tries text alone for that step. The stored session keeps the originals.
 - If the provider still says the conversation is too long, the oldest messages before the current turn are dropped once more and the step is sent again.
 - The stored session is trimmed the same way, so it stays bounded.
 

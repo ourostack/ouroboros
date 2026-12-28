@@ -12490,6 +12490,113 @@ fn a_refused_picture_stays_out_while_other_pictures_reach_each_step() {
 }
 
 #[test]
+fn two_refused_pictures_stay_out_across_approval() {
+    let rig = Rig::new(vec![
+        call("pay", "send_money", json!({"amount": 5})),
+        say("paid"),
+    ]);
+    struct Pictures<'a>(&'a Scripted);
+    impl ModelExecutor for Pictures<'_> {
+        fn complete(
+            &self,
+            req: &ModelRequest,
+            cancel: &CancelToken,
+        ) -> Result<ModelStream, ModelError> {
+            let handles: Vec<_> = req
+                .messages
+                .iter()
+                .flat_map(Message::media_handles)
+                .collect();
+            if handles.iter().any(|h| *h != "good") {
+                assert!(
+                    self.0.seen.lock().unwrap().is_empty(),
+                    "a refused picture came back after approval"
+                );
+                return Err(ModelError::InvalidRequest("invalid image".into()));
+            }
+            assert_eq!(handles, ["good"]);
+            self.0.complete(req, cancel)
+        }
+    }
+    let deps = TurnDeps {
+        model: &Pictures(&rig.model),
+        ..rig.deps()
+    };
+    let user = Message::user(vec![
+        ContentBlock::media("data:image/jpeg;base64,YWJj", "image/jpeg", None),
+        ContentBlock::media("good", "image/png", None),
+        ContentBlock::media("second", "image/jpeg", None),
+    ]);
+    let mut history = vec![];
+    let TurnOutcome::AwaitingApproval(cp) = run_turn(&deps, &cfg(), &mut history, user).unwrap()
+    else {
+        panic!("expected suspension");
+    };
+    // The daemon replaces inline data with its content-addressed handle on save.
+    history[0].content[0] = ContentBlock::media(
+        "session-media:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "image/jpeg",
+        None,
+    );
+    let answer = ApprovalAnswer {
+        checkpoint_id: cp.id.clone(),
+        digest: cp.digest.clone(),
+        approved: true,
+        actor_trust: Trust::Family,
+    };
+    assert!(matches!(
+        resume_turn(&deps, &cfg(), &mut history, &answer).unwrap(),
+        TurnOutcome::Completed { .. }
+    ));
+}
+
+#[test]
+fn removed_pictures_do_not_trigger_extra_retries() {
+    let rig = Rig::new(vec![]);
+    *rig.model.refuse.lock().unwrap() = 10;
+    let mut removed = Message::user(vec![
+        ContentBlock::media("one", "image/png", None),
+        ContentBlock::media("two", "image/jpeg", None),
+    ]);
+    removed.removed = Some("left out".into());
+    let result = run_turn(
+        &rig.deps(),
+        &cfg(),
+        &mut vec![removed],
+        Message::user_text("hi"),
+    );
+    assert!(matches!(
+        result,
+        Err(TurnError::Model(ModelError::InvalidRequest(_)))
+    ));
+    assert_eq!(rig.model.seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn picture_repair_stops_at_the_turn_deadline() {
+    struct Late<'a>(&'a ManualClock);
+    impl ModelExecutor for Late<'_> {
+        fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+            assert_eq!(self.0.now_ms(), 1000, "no calls after the deadline");
+            self.0.advance(100);
+            Err(ModelError::InvalidRequest("failed".into()))
+        }
+    }
+    let rig = Rig::new(vec![]);
+    let deps = TurnDeps {
+        model: &Late(&rig.clock),
+        ..rig.deps()
+    };
+    let mut cfg = cfg();
+    cfg.deadline_ms = Some(1100);
+    let user = Message::user(vec![ContentBlock::media("one", "image/png", None)]);
+    assert!(matches!(
+        run_turn(&deps, &cfg, &mut vec![], user).unwrap(),
+        TurnOutcome::TimedOut { .. }
+    ));
+}
+
+#[test]
 fn a_refused_picture_is_not_retried_after_a_terminal_error() {
     struct Refuse;
     impl ModelExecutor for Refuse {

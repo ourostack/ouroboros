@@ -435,7 +435,7 @@ When a tool's reply has to change what an agent does next, a unit test shows onl
 
 Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in each job's summary. A choice never fails the run. On a pull request that touches it, a stand-in model checks the moments themselves, without the secret.
 
-For `view_image`, run `gh workflow run moments.yml --ref <branch> -f pictures=true -f rounds=1`. Compare the PNG alone with the same PNG after a damaged JPEG in one turn. The table should show a decode error for the JPEG and the model should describe the PNG as red on the left and blue on the right both times. The stand-in checks that the pixels arrived; only the live answers show what the model saw.
+For `view_image`, run `gh workflow run moments.yml --ref <branch> -f pictures=true -f rounds=1`. Compare the PNG alone with the same PNG after a damaged JPEG in one turn. Check that the model opens `next.png` itself after the JPEG decode error and describes the PNG as red on the left and blue on the right both times. The stand-in checks that the pixels arrived; only the live answers show what the model saw.
 
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.

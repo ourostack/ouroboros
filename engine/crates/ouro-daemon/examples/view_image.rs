@@ -1,5 +1,5 @@
 //! Open a synthetic PNG alone and after a damaged JPEG in the same turn. Only
-//! the calls are scripted. The live model gets the actual tool replies and pixels.
+//! the first call is scripted. The live model chooses what to do after the error.
 
 #[path = "../../ouro-providers/tests/contract/mod.rs"]
 #[allow(dead_code)]
@@ -65,6 +65,9 @@ impl ModelExecutor for OpenPictures {
                     "Unexpected JPEG result: {note}"
                 )));
             }
+            if let Some(reader) = &self.reader {
+                return reader.complete(req, cancel);
+            }
         }
         let Some((note, failed, media)) = results.next() else {
             return open("next", "next.png");
@@ -75,9 +78,7 @@ impl ModelExecutor for OpenPictures {
             return Err(ModelError::Invalid(format!("PNG pixels missing: {note}")));
         }
         if let Some(reader) = &self.reader {
-            let mut question = req.clone();
-            question.tools.clear();
-            return reader.complete(&question, cancel);
+            return reader.complete(req, cancel);
         }
         let events = [
             ModelEvent::TextDelta("PNG received".into()),
