@@ -7,7 +7,7 @@
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::scheduler::{resolve_habit_trust, resolve_task_trust, will_run_as_guest};
-use crate::heart::{hand_off, monitors};
+use crate::heart::{coding_tools, hand_off, monitors};
 use ouro_arc::{
     ArcStore, CronExpr, HabitReceipt, JobMonitor, KIND_HABITS, KIND_JOB_MONITORS, ScheduleExpr,
     ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, extract_habit_status, format_iso8601_utc,
@@ -399,9 +399,24 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn coding_tools(&self) -> Option<coding_tools::Tools> {
+        Some(coding_tools::Tools {
+            root: self.bundle_root.clone()?,
+            jobs: Arc::clone(self.jobs.as_ref()?),
+        })
+    }
+
+    fn hand_off(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         let now_ms = self.clock.now_ms();
-        let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx)?;
+        let tools = self.coding_tools();
+        let (store, redactor) = (&self.store, &self.redactor);
+        let done = hand_off::call(store, redactor, now_ms, input, ctx, tools.as_ref(), cancel)
+            .map_err(|e| redactor.redact(&e))?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -852,6 +867,13 @@ impl ScheduleTools {
                 });
             }
         }
+        if let Some(stopped) = hand_off::stop(&self.store, id, self.coding_tools().as_ref(), cancel)
+        {
+            job = Some(match stopped {
+                Ok(()) => "stopped".into(),
+                Err(e) => format!("may still be running, because it couldn't be stopped: {e}"),
+            });
+        }
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let _scanning = monitors::scanning();
@@ -1061,6 +1083,12 @@ impl ScheduleTools {
 
 impl ToolExecutor for ScheduleTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let to = match coding_tools::names(self.bundle_root.as_deref()).join(", ") {
+            none if none.is_empty() => {
+                "none is set up; `codingTools` in agent.json adds one".to_string()
+            }
+            names => names,
+        };
         vec![
             ToolDescriptor::new(
                 "schedule_task",
@@ -1097,6 +1125,8 @@ impl ToolExecutor for ScheduleTools {
                         "words": {"type": "string", "description": "With job: what the person wrote, copied letter for letter. Needed with answer_to."},
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
+                        "to": {"type": "string", "description": format!("With job: a coding tool to do it instead of you ({to}). Needs Family trust and cwd.")},
+                        "cwd": {"type": "string", "description": "With to: the full path of the folder it works in, such as a repository of its own copy."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
                         "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
@@ -1189,7 +1219,7 @@ impl ToolExecutor for ScheduleTools {
             "tune_watch" => self.tune_watch(&call.input, ctx),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
-            "hand_off" => self.hand_off(&call.input, ctx),
+            "hand_off" => self.hand_off(&call.input, ctx, cancel),
             "tune_habit" => self.tune_habit(&call.input, ctx),
             other => Err(format!(
                 "unknown schedule tool `{other}` in session {}",

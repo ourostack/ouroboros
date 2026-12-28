@@ -673,3 +673,228 @@ fn a_hand_off_it_cannot_carry_is_refused_with_why() {
     assert!(is_error, "{text}");
     assert_eq!(w.status(&id), TASK_WATCHING);
 }
+
+/// A coding tool made of files in its folder, each beginning with the job's id: `status` shows
+/// what the test wrote, and the others write down what they were given.
+#[cfg(unix)]
+struct Kit {
+    w: World,
+    folder: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl Kit {
+    fn new() -> Self {
+        let kit = Self {
+            w: world(model(|_, _| Ok(say("The strand did it.")))),
+            folder: tempfile::tempdir().unwrap(),
+        };
+        kit.set_up(
+            r#"printf %s "$OURO_TEXT" > "$OURO_JOB.brief" && echo "session-7""#,
+            r#"echo "$OURO_HANDLE" > "$OURO_JOB.stopped""#,
+        );
+        kit
+    }
+
+    fn set_up(&self, start: &str, stop: &str) {
+        let path = self.w.root.join("agent.json");
+        let mut agent: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        agent["codingTools"] = json!({"kit": {
+            "start": start,
+            "status": r#"cat "$OURO_JOB.status""#,
+            "say": r#"printf '%s: %s' "$OURO_HANDLE" "$OURO_TEXT" > "$OURO_JOB.said""#,
+            "stop": stop,
+        }});
+        std::fs::write(path, agent.to_string()).unwrap();
+    }
+
+    fn job(&self) -> Value {
+        let mut job = comparison();
+        job["to"] = json!("kit");
+        job["cwd"] = json!(self.folder.path());
+        job
+    }
+
+    fn shows(&self, id: &str, status: &Value) {
+        std::fs::write(self.file(id, "status"), status.to_string()).unwrap();
+    }
+
+    fn file(&self, id: &str, what: &str) -> PathBuf {
+        self.folder.path().join(format!("{id}.{what}"))
+    }
+
+    fn read(&self, id: &str, what: &str) -> String {
+        std::fs::read_to_string(self.file(id, what)).unwrap_or_default()
+    }
+
+    /// Lets the scheduler go on until `n` messages were sent, and returns the newest.
+    fn sent(&self, n: usize) -> String {
+        for _ in 0..600 {
+            self.w.settle();
+            let mut sent = self.w.sent();
+            assert!(sent.len() <= n, "{sent:#?}");
+            if sent.len() == n {
+                return sent.remove(n - 1);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{n} messages never came: {:#?}", self.w.sent());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_coding_tool_does_the_job_asks_and_hands_back_its_result() {
+    let mut kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    let brief = kit.read(&id, "brief");
+    assert!(
+        brief.contains(&format!("in their words:\n{WORDS}\n")),
+        "{brief}"
+    );
+    kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+    let asks = kit.sent(1);
+    assert!(asks.contains("It asks: Which year?"), "{asks}");
+
+    // The daemon restarts, and the tool goes on showing its question until it has read the answer.
+    let (daemon, scheduler) = open(&kit.w.root, &kit.w.clock, &kit.w.model);
+    let old = kit.w.teams.take().unwrap();
+    old.close(&kit.w.daemon);
+    kit.w.teams = Some(TeamsSense::connect(&daemon, &kit.w.root));
+    (kit.w.daemon, kit.w.scheduler) = (daemon, scheduler);
+    kit.w.say(&id, "2024, \"please\"\n— Nora");
+    assert_eq!(kit.read(&id, "said"), "session-7: 2024, \"please\"\n— Nora");
+    for _ in 0..10 {
+        kit.w.settle();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(kit.w.sent(), Vec::<String>::new());
+
+    kit.shows(
+        &id,
+        &json!({"state": "stopped", "text": "The 2024 fares are in."}),
+    );
+    let ended = kit.sent(1);
+    assert!(
+        ended.contains("It finished, and says:\nThe 2024 fares are in."),
+        "{ended}"
+    );
+    assert_eq!(kit.w.status(&id), "completed");
+    kit.w.say(&id, "Add tram C");
+    kit.shows(
+        &id,
+        &json!({"state": "stopped", "why": "out of credit", "text": "C is left."}),
+    );
+    let early = kit.sent(2);
+    assert!(early.contains("It stopped early: out of credit"), "{early}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_coding_tool_that_goes_quiet_or_cannot_be_read_is_told_of_once() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.w.settle();
+    kit.w.clock.advance(16 * MINUTE);
+    let quiet = kit.sent(1);
+    for part in ["gone quiet", "can't be read", "No such file"] {
+        assert!(quiet.contains(part), "{part}: {quiet}");
+    }
+    assert!(!quiet.contains("peek_session"), "{quiet}");
+    kit.w.clock.advance(16 * MINUTE);
+    kit.w.settle();
+    assert_eq!(kit.w.sent().len(), 1);
+    kit.shows(
+        &id,
+        &json!({"state": "stopped", "text": "All fares are in."}),
+    );
+    assert!(kit.sent(2).contains("All fares are in."));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_coding_tools_job_stops_the_tool_or_says_it_may_still_run() {
+    let kit = Kit::new();
+    let cancel = |id: &str| {
+        let (text, is_error) =
+            kit.w
+                .tool(Trust::Family, "cancel_scheduled_task", &json!({"id": id}));
+        assert!(!is_error, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()["job"].clone()
+    };
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    assert_eq!(cancel(&id), "stopped");
+    assert_eq!(kit.read(&id, "stopped"), "session-7\n");
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.set_up("true", "echo 'no such session' >&2; exit 3");
+    let job = cancel(&id).as_str().unwrap().to_string();
+    for part in ["may still be running", "exit 3", "no such session"] {
+        assert!(job.contains(part), "{part}: {job}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tries_by_a_coding_tool_come_back_together_with_the_one_that_did_not_start() {
+    let kit = Kit::new();
+    kit.set_up(
+        r#"case "$OURO_JOB" in *-2) echo "no room" >&2; exit 1;; esac; echo started"#,
+        "true",
+    );
+    let mut job = kit.job();
+    job["tries"] = json!(2);
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &job);
+    assert!(!is_error, "{text}");
+    let result: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        result["not_started"][0]
+            .as_str()
+            .unwrap()
+            .contains("no room"),
+        "{text}"
+    );
+    let first = result["handed_off"][0].as_str().unwrap();
+    kit.shows(first, &json!({"state": "stopped", "text": "Tram A."}));
+    let sent = kit.sent(1);
+    for part in ["All 2 tries are over", "Tram A.", "no room"] {
+        assert!(sent.contains(part), "{part}: {sent}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_no_coding_tool_can_take_is_refused_and_leaves_nothing() {
+    let kit = Kit::new();
+    let with = |key: &str, value: Value| {
+        let mut job = kit.job();
+        job[key] = value;
+        job
+    };
+    let refused = |trust: Trust, input: &Value, why: &str| {
+        let (text, is_error) = kit.w.hand_off_as(trust, input);
+        assert!(is_error && text.contains(why), "{input}: {text}");
+    };
+    refused(Trust::Friend, &kit.job(), "Family trust");
+    refused(Trust::Family, &with("to", json!("luna")), "there is `kit`");
+    refused(
+        Trust::Family,
+        &with("cwd", Value::Null),
+        "`cwd` is required",
+    );
+    refused(
+        Trust::Family,
+        &with("cwd", json!("/nowhere")),
+        "`/nowhere` isn't",
+    );
+    kit.set_up("echo 'sign in first' >&2; exit 4", "true");
+    refused(Trust::Family, &kit.job(), "exit 4: sign in first");
+    kit.w.settle();
+    assert_eq!(kit.w.sent(), Vec::<String>::new());
+    let (listed, _) = kit
+        .w
+        .tool(Trust::Family, "list_scheduled_tasks", &json!({}));
+    assert!(!listed.contains("handoff-"), "{listed}");
+    kit.set_up("true", "");
+    refused(Trust::Family, &kit.job(), "needs all four shell commands");
+}

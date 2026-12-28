@@ -205,6 +205,21 @@ A background job, a watch, a handed-off job (`hand_off`) and an unfinished turn 
 
 `hand_off` moves a long job out of the chat it was asked for in, so the agent can go on answering there. The job is a scheduled task with a session of its own, `scheduled:<id>`, so it survives a restart. It carries what to do, what done means, the person's exact words and the chat and thread to answer in. The agent is woken once each when the job ends, asks something or goes quiet, or is told in the turn it is already in. An answer (`hand_off` with `id` and `say`) starts the job again in the same session, and so does telling one that ended to go on. A job that stops early comes back with the reason. With `tries`, several copies do the same job, and their results come back together. A job is quiet when it finishes no step for `scheduler.detachedTurnIdleMinutes` in `agent.json`, 15 minutes unless set. `list_scheduled_tasks` shows the jobs, and `cancel_scheduled_task` stops one. When a turn has kept a chat busy for two minutes, the agent is offered once to move the job, with the call to make.
 
+**A coding tool can do the job instead.** Name one under `codingTools` in `agent.json`, as four shell commands, and `hand_off` takes its name as `to` and a folder as `cwd`:
+
+```json
+"codingTools": {
+  "kit": {"start": "kit-start", "status": "kit-status", "say": "kit-say", "stop": "kit-stop"}
+}
+```
+
+- Each command runs in `cwd` with the job's id in `OURO_JOB`, and has two minutes. It fails by exiting with anything but 0, and what it printed last goes back to the agent as the reason.
+- `start` gets the whole brief in `OURO_TEXT` and prints a name for the session it started, which the other three get as `OURO_HANDLE`. What it leaves in its own process group is ended with it, so have the tool run somewhere that lasts, such as `tmux` or the tool's own service.
+- `status` prints `{"state": "working", "text": "..."}`. `asking` puts the question in `text`. `stopped` puts the result there, and a `why` when it stopped early. It runs about every 10 seconds, and the job counts as moving when it prints something new, so add any key that changes as the tool works.
+- `say` gets an answer, or more to do after it stopped, in `OURO_TEXT`. `stop` ends the session when the job is cancelled.
+
+The agent is woken as it is for its own jobs. No sandbox confines these commands, so only a turn with Family trust can use them.
+
 **Pause a watch without cancelling it.** On the machine shown by `list_scheduled_tasks`, use `tune_watch {"id":"<watch-id>","status":"paused"}`. The scheduler saves the pause, stops the job and holds even an already queued wake across restarts. If a wake is running, wait for that turn to finish and try again. The board and task list say `paused`. Stopping a process by hand does not save a pause.
 
 Set `status` to `watching` with the same id to resume. The watch keeps its unread output or events, pending matches, remaining wakes and original expiry. The scheduler starts a stopped command afresh under its original policy, so scripts need their own checkpoint to keep progress outside the watch. If the deadline passed while paused, the scheduler settles the watch on resume without starting the command. An expired event watch keeps confirmed matches but skips the unread event backlog, whose lines may be undated. `cancel_scheduled_task` ends a paused watch permanently.

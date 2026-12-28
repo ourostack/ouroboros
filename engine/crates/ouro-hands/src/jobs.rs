@@ -4,10 +4,10 @@
 //! the ones that finished while it was down and marks only genuinely vanished ones `dead`.
 
 use ouro_arc::{ArcStore, JobRecord, JobStatus, NewJob};
-use ouro_core::{OsRng, random_hex};
+use ouro_core::{CancelToken, OsRng, random_hex};
 use ouro_sandbox::{
-    CommandSpec, ContainerHandle, ContainerRuntime, Sandbox, SandboxError, SandboxSpec, booted_at,
-    inspect_process, kill_tree, open_plain,
+    CommandSpec, ContainerHandle, ContainerRuntime, RunOutput, Sandbox, SandboxError, SandboxSpec,
+    booted_at, inspect_process, kill_tree, open_plain,
 };
 use serde_json::{Value, json};
 use std::io::Read;
@@ -164,6 +164,24 @@ impl JobManager {
         let id = self.store.shell_session_id(session)?;
         cmd.env.push(("OURO_SESSION_ID".into(), id));
         Ok(cmd)
+    }
+
+    /// Runs `command` to its end as the owner's own terminal would, with `env` added. No sandbox
+    /// confines it, so it must be one the owner set up.
+    pub fn run_as_owner(
+        &self,
+        command: &str,
+        cwd: &Path,
+        session: &str,
+        env: Vec<(String, String)>,
+        cancel: &CancelToken,
+    ) -> Result<RunOutput, JobError> {
+        let mut cmd = self.shell_command(session, command, cwd, None)?;
+        cmd.env.extend(env);
+        let mut spec = SandboxSpec::unsandboxed("owner");
+        // The caller reads the output whole, or it couldn't parse it.
+        spec.limits.max_output_chars = spec.limits.max_capture_bytes;
+        Ok(self.sandbox.run(&spec, &cmd, cancel, None)?)
     }
 
     /// Starts `command` in the background under `spec` and returns its job id. Of the job's
