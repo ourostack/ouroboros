@@ -2819,7 +2819,10 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
         }
     }
     // One copy is normal for somebody's first agent and stops nothing, so what does comes first.
-    if let Some(copies) = out.iter().position(|l| l.area == "copies" && !l.ok)
+    let one_copy = Some(ouro_daemon::heart::copies::COPIES_TOO_FEW);
+    if let Some(copies) = out
+        .iter()
+        .position(|l| l.area == "copies" && l.problem.as_deref() == one_copy)
         && let Some(last) = out.iter().rposition(|l| !l.ok)
     {
         out[copies..=last].rotate_left(1);

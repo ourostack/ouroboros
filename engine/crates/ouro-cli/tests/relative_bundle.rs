@@ -177,6 +177,12 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
         several["error"]["fix"],
         "run it again with `--agent 'my pal'` or `--agent twin`"
     );
+    // One on v1 may be running there, so nobody is told to start it here.
+    write(&agents.join("old.ouro/agent.json"), "{}");
+    write(&agents.join("old.ouro/bundle-meta.json"), "{}");
+    let old = typed(&home, &elsewhere, &["status", "--agent", "old"]);
+    assert_eq!(old["summary"], "agent old: not running on ouro-v2", "{old}");
+    assert!(!old["next"].to_string().contains("up"), "{old}");
     let nobody = typed(&home, &elsewhere, &["status", "--agent", "nobody"]);
     let fix = nobody["error"]["fix"].as_str().unwrap();
     assert!(fix.contains("--agent 'my pal'"), "{fix}");
@@ -225,6 +231,7 @@ fn up_synthetic_with_no_agent_makes_one_to_try_that_gives_way_to_a_real_one() {
     assert!(again["data"]["made"].is_null(), "{again}");
     assert_eq!(down["ok"], true, "{down}");
     assert_eq!(after["summary"], "agent tryout: stopped", "{after}");
+    assert_eq!(after["data"]["message"], "Agent `tryout` is stopped");
 
     let real = home.join("AgentBundles/pebble.ouro");
     write(&real.join("agent.json"), "{}");

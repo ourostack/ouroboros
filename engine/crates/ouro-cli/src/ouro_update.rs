@@ -155,6 +155,12 @@ pub(crate) fn runs_on_ouro_v2(bundle: &Path) -> bool {
             .is_some_and(|daemon| ouro_core::turn::is_os_pid_alive(daemon.pid))
 }
 
+/// Whether the bundle is an agent v1 runs: it has v1's metadata and no sign of ouro-v2.
+pub(crate) fn runs_on_v1(bundle: &Path) -> bool {
+    object(&bundle.join("bundle-meta.json")).is_some()
+        && !runs_on_ouro_v2(bundle)
+}
+
 /// The ouro-v2 agents in `folder` by name, each with its bundle and whether it is turned on. One
 /// whose agent.json doesn't parse counts as on, so a command about it says what is wrong with it.
 pub(crate) fn v2_agents(folder: &Path) -> BTreeMap<String, (PathBuf, bool)> {
