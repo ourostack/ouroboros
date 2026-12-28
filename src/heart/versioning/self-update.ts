@@ -53,7 +53,7 @@ export interface SelfUpdateDeps {
   /** An earlier pass can install a version and then wait to switch to it. */
   isInstalled?: (version: string) => boolean
   /** Calls `beforeNpm`, which throws when there is no room, only when it has to start npm. */
-  install: (version: string, lookup: ReleaseLookup, beforeNpm: () => void) => Promise<ReleaseSourceName>
+  install: (version: string, lookup: ReleaseLookup, beforeNpm: () => void, beforeUnpack: (donors: string[]) => void) => Promise<ReleaseSourceName>
   validate: (version: string) => { ok: boolean; message?: string }
   smokeTest: (version: string) => Promise<{ ok: boolean; detail?: string }>
   activate: (version: string) => void
@@ -82,14 +82,13 @@ export interface SelfUpdateDeps {
   /**
    * Free disk where versions are installed and roughly what one more version needs (with npm, its dependencies too),
    * or null when unknown. A pass that would fill the disk stops before installing; on a small device a half-written
-   * install can leave no room for anything else.
+   * install can leave no room for anything else. `installBytes` is the part of `neededBytes` the version itself takes.
    */
-  diskSpace?: (withNpm: boolean) => { freeBytes: number; neededBytes: number } | null
-  /**
-   * Remove spare versions. With `shortBytes`, how much is still missing after that, remove the previous version too, but
-   * only if that would free as much.
-   */
-  reclaimDisk?: (preserve: string[], shortBytes?: number) => void
+  diskSpace?: (withNpm: boolean) => { freeBytes: number; neededBytes: number; installBytes?: number } | null
+  /** Remove spare versions, and with `releasePrevious` the previous one too. The current release stays for rollback. */
+  reclaimDisk?: (preserve: string[], releasePrevious: boolean) => void
+  /** The disk that removing the previous version would free, in bytes. Comes with `reclaimDisk`. */
+  previousFrees?: (preserve: string[]) => number
   /** The version `previous` names when it isn't installed any more, and how to remove that link. */
   missingPrevious?: () => { version: string; forget: () => void } | null
   /**
@@ -226,11 +225,15 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   const previous = deps.readState()
   const failedVersions = [...(previous?.failedVersions ?? [])]
   const currentVersion = deps.getCurrentVersion()
+  // A version activated since the last pass has its own previous one.
+  let removedPrevious = previous?.currentVersion === currentVersion ? previous?.removedPrevious : undefined
 
   const finish = async (outcome: SelfUpdateOutcome, fields: Partial<SelfUpdateState> & { summary: string }): Promise<SelfUpdateResult> => {
     const { summary, ...rest } = fields
     const missingPrevious = deps.missingPrevious?.() ?? null
-    const removedPrevious = missingPrevious?.version ?? (outcome === "updated" ? undefined : previous?.removedPrevious)
+    if (missingPrevious) removedPrevious = missingPrevious.version
+    // A newly activated version has the one it replaced to go back to.
+    else if (outcome === "updated" && deps.getCurrentVersion() !== currentVersion) removedPrevious = undefined
     const state: SelfUpdateState = {
       schemaVersion: 1,
       lastRunAt: new Date(now).toISOString(),
@@ -449,19 +452,36 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
   }
 
   // 3. Install (when there is room), validate, smoke test.
+  /** Set when the release fits only without the previous version, and only if it needs no npm. */
+  let previousGoesUnlessNpm = false
+  const releasePrevious = () => {
+    deps.reclaimDisk!(preserve, true)
+    removedPrevious = deps.missingPrevious?.()?.version ?? removedPrevious
+  }
   /** Why another version doesn't fit now, or null. npm needs room for the dependencies too, so this is asked again before it runs. */
   const shortage = (withNpm: boolean): string | null => {
     let space = deps.diskSpace?.(withNpm) ?? null
+    let looksFirst = false
     if (space && space.freeBytes < space.neededBytes && deps.reclaimDisk) {
-      deps.reclaimDisk(preserve)
+      deps.reclaimDisk(preserve, false)
       space = deps.diskSpace!(withNpm)
-      // Shared files don't free their blocks until the last link goes. Measure before giving up the older copy.
       if (space && space.freeBytes < space.neededBytes && currentVersion) {
-        deps.reclaimDisk(preserve, space.neededBytes - space.freeBytes)
-        space = deps.diskSpace!(withNpm)
+        // The previous version goes only when that is sure to make room (#4427).
+        const room = space.freeBytes + deps.previousFrees!(preserve)
+        if (room >= space.neededBytes) {
+          const full = deps.diskSpace!(true)
+          if (full && room >= full.neededBytes) {
+            releasePrevious()
+            space = deps.diskSpace!(withNpm)
+          } else {
+            // Only the release itself says whether it needs npm, and its download is smaller than what it unpacks to.
+            looksFirst = space.freeBytes >= space.installBytes!
+          }
+        }
       }
     }
-    if (space && space.freeBytes < space.neededBytes) {
+    previousGoesUnlessNpm = looksFirst
+    if (!looksFirst && space && space.freeBytes < space.neededBytes) {
       return `not enough free disk to install ${latest}: ${mb(space.freeBytes)} MiB free, about ${mb(space.neededBytes)} MiB needed; staying on ${currentVersion}`
     }
     const memory = deps.memory?.() ?? null
@@ -478,6 +498,10 @@ async function runLocked(deps: SelfUpdateDeps, installedVersion?: string): Promi
       installSource = await deps.install(latest, lookup, () => {
         const short = shortage(true)
         if (short) throw new Error(short)
+      }, (donors) => {
+        if (!previousGoesUnlessNpm) return
+        if (!donors.includes(currentVersion!)) throw new Error("only the version that has to make room has the same dependencies")
+        releasePrevious()
       })
     }
   } catch (error) {

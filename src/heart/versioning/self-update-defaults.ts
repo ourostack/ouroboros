@@ -188,7 +188,7 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
     },
     lookupLatest: () => lookupLatestRelease(releaseSourceDeps),
     isInstalled: (version) => fs.existsSync(versionEntry(cliHome, version)) && validateInstalledVersionForActivation(version, { homeDir }).ok,
-    install: (version, lookup, beforeNpm) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, beforeNpm }),
+    install: (version, lookup, beforeNpm, beforeUnpack) => installRelease(version, lookup, cliHome, { ...releaseSourceDeps, beforeNpm, beforeUnpack }),
     validate: (version) => validateInstalledVersionForActivation(version, { homeDir }),
     smokeTest: async (version) => {
       try {
@@ -283,15 +283,15 @@ export function createDefaultSelfUpdateDeps(options: { homeDir?: string; socketP
             : directoryBytes(path.join(versionDir, "node_modules", "@ouro.bot", "cli"), "node_modules")
         const reserveBytes = (readHostSelfUpdateConfig(cliHome)?.reserveMb ?? 0) * 1024 * 1024
         // Another version is about the size of this one; without one to measure, assume a full install.
-        return { freeBytes: stats.bavail * stats.bsize, neededBytes: (currentBytes || 256 * 1024 * 1024) + INSTALL_HEADROOM_BYTES + reserveBytes }
+        const installBytes = currentBytes || 256 * 1024 * 1024
+        return { freeBytes: stats.bavail * stats.bsize, installBytes, neededBytes: installBytes + INSTALL_HEADROOM_BYTES + reserveBytes }
       } catch {
         return null
       }
     },
     missingPrevious: () => getMissingPrevious(homeDir),
-    reclaimDisk: (preserve, shortBytes) => {
-      const releasePrevious = shortBytes !== undefined
-      if (releasePrevious && bytesFreedWithoutPrevious(homeDir, preserve) < shortBytes) return
+    previousFrees: (preserve) => bytesFreedWithoutPrevious(homeDir, preserve),
+    reclaimDisk: (preserve, releasePrevious) => {
       const pruned = pruneOldVersions(0, { homeDir, preserve, releasePrevious })
       emitNervesEvent({ component: "daemon", event: "daemon.self_update_reclaimed_disk", message: "pruned unused versions to make room for an update", meta: { releasePrevious, deleted: pruned.deleted } })
     },

@@ -769,6 +769,7 @@ describe("runSelfUpdate", () => {
     const stillTight = machine()
     stillTight.deps.diskSpace = () => ({ freeBytes: 150 * 1024 * 1024, neededBytes: 287 * 1024 * 1024 })
     stillTight.deps.reclaimDisk = vi.fn()
+    stillTight.deps.previousFrees = () => 200 * 1024 * 1024
     const result = await runSelfUpdate(stillTight.deps)
     expect(result.outcome).toBe("install-failed")
     expect(stillTight.deps.reclaimDisk).toHaveBeenCalledTimes(2)
@@ -878,6 +879,9 @@ describe("runSelfUpdate", () => {
       expect(d.m.state?.removedPrevious).toBe(d.previous)
 
       expect((await runSelfUpdate(d.deps())).outcome).toBe("install-failed")
+      expect(d.m.state?.removedPrevious).toBe(d.previous)
+      // Naming the version already in use updates nothing, so the way back stays.
+      expect((await runSelfUpdate({ ...d.deps(), isInstalled: () => true }, d.current)).outcome).toBe("updated")
       expect(d.m.state?.removedPrevious).toBe(d.previous)
 
       d.m.deps.install = vi.fn(async () => "github" as const)

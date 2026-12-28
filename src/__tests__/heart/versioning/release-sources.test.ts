@@ -596,6 +596,46 @@ describe("installRelease beside a version with the same dependencies", () => {
     expect(fs.readdirSync(path.join(m.cliHome, "staging"))).toEqual([])
   })
 
+  // The release itself needs 160 MiB and npm 220; removing the previous version makes room for the first only.
+  it.each([
+    { title: "keeps the previous version and refuses when npm turns out to be needed", sqlite: "14.0.0", donor: INSTALLED, free: 140, outcome: "install-failed", keepsPrevious: true },
+    { title: "keeps the previous version and refuses when only it has the dependencies", sqlite: "13.0.2", donor: "0.1.0-alpha.893", free: 140, outcome: "install-failed", keepsPrevious: true },
+    { title: "keeps the previous version and refuses without room to look at the release", sqlite: "13.0.2", donor: INSTALLED, free: 129, outcome: "install-failed", keepsPrevious: true },
+    { title: "gives up the previous version when npm isn't needed", sqlite: "13.0.2", donor: INSTALLED, free: 140, outcome: "updated", keepsPrevious: false },
+  ])("$title", async ({ sqlite, donor, free, outcome, keepsPrevious }) => {
+    const m = machine({ lock: lock(VERSION, sqlite), ink: true })
+    const homeDir = path.dirname(m.cliHome)
+    const previous = "0.1.0-alpha.893"
+    const dir = (v: string) => path.join(m.cliHome, "versions", v)
+    if (donor === previous) {
+      fs.cpSync(dir(INSTALLED), dir(previous), { recursive: true, verbatimSymlinks: true })
+      write(path.join(root(m.cliHome, INSTALLED), "npm-shrinkwrap.json"), lock(INSTALLED, "12.0.0"))
+    }
+    fs.mkdirSync(dir(previous), { recursive: true })
+    fs.writeFileSync(path.join(dir(previous), "own"), Buffer.alloc(36 * 1024 ** 2, 1))
+    fs.symlinkSync(dir(INSTALLED), path.join(m.cliHome, "CurrentVersion"))
+    fs.symlinkSync(dir(previous), path.join(m.cliHome, "previous"))
+    const local = createDefaultSelfUpdateDeps({ homeDir, socketPath: path.join(homeDir, "no-daemon.sock") })
+    const result = await runSelfUpdate({
+      ...local,
+      lookupLatest: async () => m.github,
+      isDaemonRunning: async () => false,
+      runningDaemonVersion: async () => null,
+      memory: () => null,
+      diskSpace: (withNpm) => ({
+        freeBytes: (free + (fs.existsSync(dir(previous)) ? 0 : 36)) * 1024 ** 2,
+        neededBytes: (withNpm ? 220 : 160) * 1024 ** 2,
+        installBytes: 130 * 1024 ** 2,
+      }),
+      install: (version, found, beforeNpm, beforeUnpack) => installRelease(version, found, m.cliHome, { ...m.deps, beforeNpm, beforeUnpack }),
+      smokeTest: async () => ({ ok: true }),
+    })
+    expect(result.outcome).toBe(outcome)
+    expect(m.npm).not.toHaveBeenCalled()
+    expect(fs.existsSync(dir(previous))).toBe(keepsPrevious)
+    expect(path.basename(fs.readlinkSync(path.join(m.cliHome, "previous")))).toBe(keepsPrevious ? previous : INSTALLED)
+  })
+
   it.each([
     { free: 170, healthy: true, keepsPrevious: false, outcome: "updated" },
     { free: 170, healthy: false, keepsPrevious: false, outcome: "rolled-back" },
@@ -656,7 +696,10 @@ describe("installRelease beside a version with the same dependencies", () => {
     expect(restarts).toEqual(healthy ? [VERSION] : [VERSION, INSTALLED])
     expect(local.getCurrentVersion()).toBe(healthy ? VERSION : INSTALLED)
     expect(fs.existsSync(dir(INSTALLED))).toBe(true)
-    if (!healthy) expect(local.readIntent()).toMatchObject({ reason: "auto-rollback", targetVersion: INSTALLED })
+    if (!healthy) {
+      expect(local.readIntent()).toMatchObject({ reason: "auto-rollback", targetVersion: INSTALLED })
+      expect(result.state?.removedPrevious).toBe(previous)
+    }
   })
 })
 

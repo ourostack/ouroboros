@@ -58,10 +58,9 @@ function installedOuro(deps: OuroCliDeps): string | null {
 /** The version `ouro rollback` alone returns `ouro` to. */
 function earlierOuro(deps: OuroCliDeps): string | null {
   const state = readUpdateState({ homeDir: deps.homeDir })
-  const previous = deps.getPreviousCliVersion?.() ?? state?.removedPrevious ?? null
-  if (!previous || previous === installedOuro(deps)) return null
   // An update that failed its checks and was undone leaves itself as the previous version.
-  return state?.failedVersions.includes(previous) ? null : previous
+  return [deps.getPreviousCliVersion?.(), state?.removedPrevious]
+    .find((version) => version && version !== installedOuro(deps) && !state?.failedVersions.includes(version)) ?? null
 }
 
 function reason(error: unknown): string {
