@@ -234,9 +234,11 @@ impl Place {
         let is_checkout = |dir: &Path| dir.join(".git").exists();
         if let Some(bundle) = bundle {
             // A bundle is a checkout of its own, which doesn't count. One that a project ships is
-            // part of the project's checkout.
+            // part of the project's checkout. A repository that holds this agent's own bundle, such
+            // as the home folder's, is no project.
             let mut inside = there.ancestors().take_while(|dir| *dir != bundle);
-            let mut above = bundle.ancestors().skip(1);
+            let above = bundle.ancestors().skip(1);
+            let mut above = above.take_while(|dir| !own.starts_with(dir));
             return inside.any(is_checkout) || (bundle != own && above.any(is_checkout));
         }
         // A folder of the bundle may be a link to another disk.

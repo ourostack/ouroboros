@@ -301,7 +301,9 @@ fn linked_folders_and_other_agents_files_stay_private() {
     let top = dir.path().canonicalize().unwrap();
     let bundle = top.join("me.ouro");
     for made in [
-        "me.ouro",
+        "me.ouro/.git",
+        "me.ouro/backup/old.ouro",
+        ".git",
         "disk/diary",
         "disk/repo/.git",
         "other.ouro/state",
@@ -315,6 +317,7 @@ fn linked_folders_and_other_agents_files_stay_private() {
     for (path, mode) in [
         ("me.ouro/diary/today.md", 0o600),
         ("me.ouro/repo/main.rs", 0o644),
+        ("me.ouro/backup/old.ouro/note.md", 0o600),
         ("other.ouro/note.md", 0o600),
         ("other.ouro/state/token", 0o600),
         ("code/missing/../../me.ouro/note.md", 0o600),
