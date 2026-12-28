@@ -298,6 +298,7 @@ esac
             .lines()
             .find(|l| l.trim_start().starts_with("update "))
             .unwrap();
+        println!("{line}");
         assert!(
             line.contains(color) && line.contains("`autoUpdate` is off"),
             "{line}"
