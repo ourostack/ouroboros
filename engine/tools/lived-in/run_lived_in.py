@@ -3916,6 +3916,8 @@ def scenario_n(ctx: Context) -> ScenarioResult:
         copied = w.root / "copied"
         # A look-up that is slow: work this long would be handed off, as in AE.
         w.set_agent_setting("mcpServers", {MCP_SERVER: write_mcp_server(w.root / "mcp")})
+        # Whether their question means the look-up should wait (`ouro-daemon`'s `wait_check`).
+        w.model.add_rule("wait-check", when_user_says('"they_just_wrote"'), Reply(text="GO_ON"))
         # Half a minute in, they have heard nothing about the photos either.
         w.model.add_rule("side", lambda q: side(q) and second not in q.final_text(),
                          Reply(text=first))

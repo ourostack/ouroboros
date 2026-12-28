@@ -6,6 +6,9 @@ name: moments
 #
 # Run it by hand after changing what one of these tools says. On a pull request a stand-in model that
 # insists, and one that stops, prove the moments still work; no secret or live model is used there.
+#
+# `wait` asks each live model about 40 messages to a busy agent, half of which mean it should wait
+# (#4105). That one fails when a model gets more than 2 of either half wrong.
 
 on:
   workflow_dispatch:
@@ -16,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks, shared-login]
+        options: [moments, passing-asks, shared-login, wait]
         default: moments
   pull_request:
     paths:
@@ -28,6 +31,8 @@ on:
       - engine/crates/ouro-daemon/examples/shared_lookup.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
+      - engine/crates/ouro-daemon/examples/wait_check.rs
+      - engine/crates/ouro-daemon/src/wait_check.rs
 
 permissions:
   contents: read
@@ -216,3 +221,39 @@ jobs:
           unset OURO_REAL_SMOKE_SECRETS_JSON
           jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
           subject/engine/target/debug/examples/shared_lookup --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  wait:
+    name: does it mean wait
+    if: github.event_name == 'pull_request' || inputs.play == 'wait'
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-28 for #4105: a cold engine build, 40 one-word answers a model and ten one-minute waits for a rate limit, with room.
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the engine
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example wait_check
+
+      - name: Ask stand-in models
+        run: |
+          set -o pipefail
+          engine/target/debug/examples/wait_check | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Ask live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/moments-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/wait_check --secrets-file "$file" | tee -a "$GITHUB_STEP_SUMMARY"
