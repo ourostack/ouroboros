@@ -2478,10 +2478,12 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let uses_synthetic = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
+    let gets_minder = !uses_synthetic
+        && agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref())
+            .iter()
+            .any(|f| root.parent() == Some(f.as_path()));
     let minded = || {
-        let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
-        let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
-        if kept && !uses_synthetic {
+        if gets_minder {
             minder::for_up(&root, &agent)
         } else {
             String::new()
@@ -2723,12 +2725,18 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         if let Some(socket) = sense_socket_server {
             server.own_sense_socket(socket);
         }
-        // A service can start this process directly, with no `up` waiting for it to answer.
-        let minder = minded();
-        if !minder.is_empty() {
-            eprintln!("{TOOL_NAME}: {}", minder.trim());
-        }
         drop(starting);
+        // A service can start this process directly, with no `up` waiting for it to answer. Its job
+        // can be slow to load, and neither a stop nor the next `up` waits for that.
+        if gets_minder {
+            let (root, agent) = (root.clone(), agent.clone());
+            std::thread::spawn(move || {
+                let minder = minder::for_up(&root, &agent);
+                if !minder.is_empty() {
+                    eprintln!("{TOOL_NAME}: {}", minder.trim());
+                }
+            });
+        }
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
