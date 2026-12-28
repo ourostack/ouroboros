@@ -601,6 +601,8 @@ pub(crate) fn stopped(arc: &ArcStore, id: &str, now_ms: u64) -> Result<bool, Str
         let Some(tool) = &mut job.tool else {
             return Ok(false);
         };
+        // Another daemon was starting it, so its name went with that.
+        tool.cut_off |= tool.to_stop && tool.handle.is_none();
         tool.to_stop &= tool.busy_until_ms > now_ms;
         Ok(tool.to_stop)
     })
@@ -711,14 +713,17 @@ pub(crate) fn looked(
 }
 
 /// Cancels job `id` if a coding tool does it, and in the same save that the tool is still to stop,
-/// so a restart before [`stop`] can't leave it running.
-pub(crate) fn cancelled(arc: &ArcStore, id: &str) -> Result<(), String> {
+/// so a restart before [`stop`] can't leave it running. `held` is from before that.
+pub(crate) fn cancelled(arc: &ArcStore, held: &Held, id: &str) -> Result<(), String> {
     if of(arc, id).is_none_or(|job| job.tool.is_none()) {
         return Ok(());
     }
     update(arc, id, |job, task| {
         if let Some(tool) = &mut job.tool {
-            tool.to_stop |= tool.handle.is_some() || tool.cut_off || task.status == TASK_WATCHING;
+            let starts = tool.handle.is_none() && task.status == TASK_WATCHING;
+            // Nothing here is starting it, so a daemon that has stopped was.
+            tool.cut_off |= starts && !held.was_held;
+            tool.to_stop |= tool.handle.is_some() || tool.cut_off || starts;
         }
         (task.status, task.enabled) = ("cancelled".into(), false);
         Ok(())
@@ -744,6 +749,13 @@ pub(crate) fn stop(
         Some(tools) => run_stop(arc, now_ms, tools, id, &run, cancel),
         None => "may still be running: it can't be reached from here".into(),
     })
+}
+
+/// The coding tool of job `id`, unless the job is over.
+fn watched(arc: &ArcStore, id: &str) -> Result<Option<Run>, String> {
+    let task = arc.get_scheduled_task(id).map_err(|e| e.to_string())?;
+    let watching = task.is_some_and(|t| t.body.status == TASK_WATCHING);
+    Ok(of(arc, id).filter(|_| watching).and_then(|job| job.tool))
 }
 
 fn say(
@@ -789,6 +801,17 @@ fn say(
                 "job `{id}` never got going; hand it off again with `job`"
             )),
             _ if starts => Err(format!("job `{id}` hasn't started yet; say it once it has")),
+            _ if job
+                .tool
+                .as_ref()
+                .is_some_and(|run| run.busy_until_ms > now_ms)
+                && !is_held(id) =>
+            {
+                Err(format!(
+                    "Not told: the daemon stopped while job `{id}` was being told something else, \
+                     which may still be under way. Say it again in a few minutes."
+                ))
+            }
             _ => Ok(job.tool.clone().map(|run| (run, job.news_n))),
         }
     })?;
@@ -800,11 +823,25 @@ fn say(
              that is over."
         ));
     }
-    if let Some(run) = &tool {
+    let mut unread = None;
+    if tool.is_some() {
         let tools = tools.ok_or("its coding tool can't be reached from here")?;
-        // What it has shown by now isn't its reply to this.
-        if let Ok(now) = tools.status(id, run, redactor, cancel) {
-            looked(store, id, run, Ok(now), now_ms, now_ms, u64::MAX)?;
+        // What it has shown by now isn't its reply to this. A look that the scan had begun may be
+        // saved first, and then this one, which is newer, isn't kept: look again.
+        while let Some(run) = watched(store, id)? {
+            match tools.status(id, &run, redactor, cancel) {
+                Ok(now) => {
+                    let printed = now.printed.clone();
+                    looked(store, id, &run, Ok(now), now_ms, now_ms, u64::MAX)?;
+                    if watched(store, id)?.is_none_or(|run| run.shown == printed) {
+                        break;
+                    }
+                }
+                Err(why) => {
+                    unread = Some(why);
+                    break;
+                }
+            }
         }
     }
     let told = update(store, id, |job, task| {
@@ -906,6 +943,12 @@ fn say(
     });
     if let Some(result) = result {
         told["until_now"] = json!(result);
+    }
+    if let Some(why) = unread {
+        told["unread"] = json!(format!(
+            "Where it stood before this couldn't be read, so a question or a result from just \
+             before may be missing: {why}"
+        ));
     }
     Ok(told)
 }

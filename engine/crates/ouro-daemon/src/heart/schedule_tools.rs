@@ -883,7 +883,7 @@ impl ScheduleTools {
         // Never wait on another machine under the scan lock. Once cancelled locally a
         // concurrent scan must not be able to start the command again.
         let scanning = monitors::scanning();
-        hand_off::cancelled(&self.store, id)?;
+        hand_off::cancelled(&self.store, &held, id)?;
         let task = self
             .store
             .cancel_scheduled_task(id)

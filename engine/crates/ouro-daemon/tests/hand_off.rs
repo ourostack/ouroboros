@@ -1227,3 +1227,67 @@ fn a_start_that_was_cut_off_is_stopped_by_the_jobs_id() {
     let id = names[0].strip_suffix(".stopped").unwrap();
     assert_eq!(kit.read(id, "stopped"), format!("{id}\n"));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_question_is_not_missed_when_an_older_look_is_saved_first() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.set(
+        "status",
+        r#"if mkdir first 2>/dev/null; then
+            until [ -e second ]; do sleep 0.05; done; echo '{"state": "working", "at": 2}'
+        else
+            if mkdir second 2>/dev/null; then sleep 2; fi; cat "$OURO_JOB.status"
+        fi"#,
+    );
+    kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+    kit.w.settle();
+    while !kit.folder.path().join("first").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let more = json!({"id": id, "say": "Add tram C"});
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(is_error && text.contains("It asks: Which year?"), "{text}");
+    assert!(!kit.file(&id, "said").exists());
+}
+
+/// Leaves job `id` as a daemon that stopped in the middle of a `start` or `say` does.
+#[cfg(unix)]
+fn stopped_during(kit: &Kit, id: &str, handle: &Value) {
+    let arc = kit.w.arc();
+    let mut rec = arc.get_record("hand_offs", id).unwrap().unwrap();
+    rec.body["tool"]["handle"] = handle.clone();
+    rec.body["tool"]["busy_until_ms"] = json!(kit.w.clock.now_ms() + 4 * MINUTE);
+    arc.cas_update("hand_offs", id, rec.generation, &rec.body)
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn after_a_restart_a_tool_is_told_no_more_until_the_last_words_have_surely_arrived() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    kit.shows(&id, &json!({"state": "working"}));
+    stopped_during(&kit, &id, &json!("session-7"));
+    let more = json!({"id": id, "say": "And D"});
+    let (text, is_error) = kit.w.hand_off_as(Trust::Family, &more);
+    assert!(is_error && text.contains("in a few minutes"), "{text}");
+    kit.w.clock.advance(5 * MINUTE);
+    kit.w.say(&id, "And D");
+    assert_eq!(kit.read(&id, "said"), "session-7: And D");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_cancelled_after_a_restart_during_its_start_is_not_said_to_be_stopped() {
+    let kit = Kit::new();
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    stopped_during(&kit, &id, &Value::Null);
+    let input = json!({"id": id});
+    for _ in 0..2 {
+        let (text, _) = kit.w.tool(Trust::Family, "cancel_scheduled_task", &input);
+        assert!(text.contains("could only go by the job's id"), "{text}");
+        kit.w.clock.advance(5 * MINUTE);
+    }
+}
