@@ -445,7 +445,12 @@ fn a_promise_can_wait_on_a_reminder_that_wakes_only_me_and_its_run_never_closes_
             .ends_with("tell them if you haven't, then `close` it"),
         "{next}"
     );
-    let stored = h.store.get_record(KIND_OBLIGATIONS, &id).unwrap().unwrap();
+    let id = id
+        .trim_start_matches("[obligation:")
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let stored = h.store.get_record(KIND_OBLIGATIONS, id).unwrap().unwrap();
     assert_eq!(stored.body["status"], "pending");
 }
 
