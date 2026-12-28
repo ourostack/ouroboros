@@ -596,6 +596,45 @@ echo "self-update: updated: 0.1.0-alpha.2720 -> 0.1.0-alpha.2744""#;
     }
 
     #[test]
+    fn only_consecutive_all_source_install_timeouts_get_three_passes() {
+        let slow = "echo 'self-update: install-timed-out: every source timed out installing b; staying on a'; exit 1";
+        let mixed = "echo 'self-update: install-failed: npm-registry timed out; npmjs: permission denied'; exit 1";
+        let home = Home::new(slow, &[v2(json!({}))]);
+        let mut now = 0;
+        let mut pass = || {
+            now += 3_600_000;
+            run(home.path(), &[], &no_job, now).unwrap();
+            says(kept(home.path()).as_ref(), 0, now)
+        };
+        let lines = [pass(), pass(), pass(), pass()];
+        assert_eq!(
+            lines.each_ref().map(|line| line.ok),
+            [true, true, false, false]
+        );
+        assert!(lines[2].fix.as_ref().unwrap().contains("--at-lull"));
+        home.install("echo 'self-update: updated: a -> b'");
+        assert!(pass().ok);
+        home.install(slow);
+        assert!(pass().ok);
+        home.install(mixed);
+        let failed = pass();
+        assert!(!failed.ok && failed.says.contains("permission denied"));
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            use std::io::Write;
+            let rows = [&lines[0], &lines[1], &lines[2], &failed]
+                .map(|line| crate::doctor_report::row(line, AREA.len()));
+            writeln!(std::io::stdout(), "{}", rows.join("\n")).unwrap();
+        }
+        home.install(slow);
+        assert!(pass().ok);
+        assert!(pass().ok);
+        home.install("echo 'self-update: check-timed-out: --version timed out'; exit 1");
+        assert!(pass().ok);
+        home.install(slow);
+        assert!(pass().ok);
+    }
+
+    #[test]
     fn only_three_consecutive_version_check_timeouts_turn_doctor_red() {
         let slow = "echo 'self-update: check-timed-out: --version timed out'; exit 1";
         let home = Home::new(slow, &[v2(json!({}))]);
