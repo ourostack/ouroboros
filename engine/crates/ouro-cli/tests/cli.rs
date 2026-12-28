@@ -744,6 +744,32 @@ fn doctor_checks_live_imessage_health_for_healthy_rejected_webhooks_and_send_fai
             .contains("AppleEvent -1743")
     );
     assert!(!out3.stdout.contains("secret-pw-123"));
+
+    // An answering sense can still report Apple's retries. Check the actual
+    // human-readable warning, separately from the absent daemon in this fixture.
+    let (port, server) = spawn_health_server(
+        200,
+        "OK",
+        json!({"ok":true,"consecutive_send_failures":0,"rejected_webhooks":0,"apple_push":"retrying"}),
+    );
+    let root = imessage_bundle(dir.path(), "retrying-im", port);
+    let out = call(&["doctor", "--bundle", root.to_str().unwrap()]);
+    server.join().unwrap();
+    assert_eq!(out.exit, EXIT_FINDINGS);
+    let warning = out
+        .stdout
+        .lines()
+        .find(|l| l.contains("Apple push connection"))
+        .unwrap();
+    assert!(
+        warning.contains("red") && warning.contains("Texts may be waiting"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("cannot reconnect") && warning.contains("doctor"),
+        "{warning}"
+    );
+    writeln!(std::io::stdout().lock(), "Synthetic doctor: {warning}").unwrap();
 }
 
 #[test]

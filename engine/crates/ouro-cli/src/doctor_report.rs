@@ -2427,6 +2427,26 @@ fn silent_model(d: &Value) -> Option<String> {
     model.map(|model| format!("{model} can't answer"))
 }
 
+pub(crate) fn imessage_week(data: &Value) -> Option<String> {
+    let week = &data["self_healing"]["imessage_week"];
+    let total = week["of"].as_u64()?;
+    let late = week["count"].as_u64()?;
+    let handed = week["handed_over"].as_u64()?;
+    let after = imessage_health::age_text(week["late_after_ms"].as_u64()?);
+    let mut line = if total == 0 {
+        if handed == 0 && data["self_healing"]["imessage_probe"].is_null() {
+            return None;
+        }
+        "No local iMessages recorded in the last 7 days".to_string()
+    } else {
+        format!("Last 7 days: {late} of {total} local iMessages arrived over {after} late")
+    };
+    if handed > 0 {
+        line += &format!("; another Mac handed over {handed} more");
+    }
+    Some(line)
+}
+
 /// The report's lines, read from its JSON alone.
 pub(crate) fn lines(data: &Value) -> Vec<Line> {
     let empty = Vec::new();
@@ -2511,11 +2531,50 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     for d in diagnostics.iter().filter(finding) {
         if text(&d["code"]).starts_with("imessage_") {
+            if d["code"] == imessage_health::codes::IMESSAGE_PUSH_RETRYING {
+                out.retain(|l| !l.ok || !matches!(l.area.as_str(), "imessage" | "bluebubbles"));
+            }
             // Its count and last error change while it stays the same problem.
             out.push(Line {
                 problem: d["code"].as_str().map(str::to_string),
                 ..Line::red("imessage", d)
             });
+        }
+    }
+    let mut week = imessage_week(data);
+    let push = data["self_healing"]["imessage_probe"]["apple_push"].as_str();
+    let unproven = match push {
+        Some("quiet") => Some("Apple push is quiet; delivery is unproven"),
+        Some("connecting") => Some("Apple push is still connecting"),
+        Some("unavailable") => Some("this Mac's Apple push counters are unavailable"),
+        _ => None,
+    };
+    let problem = imessage_health::codes::IMESSAGE_PUSH_RETRYING;
+    if let Some(line) = out.iter_mut().find(|l| l.ok && l.area == "imessage") {
+        if let Some(reason) = unproven {
+            if !line.unread {
+                line.problem = Some(problem.into());
+            }
+            line.unread = true;
+            line.says += &format!("; {reason}");
+        }
+        if let Some(week) = week.take() {
+            line.says += &format!(". {week}");
+        }
+    } else if let Some(reason) = unproven {
+        // Another red finding must neither hide this check nor clear a prior push warning.
+        out.push(Line {
+            unread: true,
+            problem: Some(problem.into()),
+            ..Line::green("imessage", reason)
+        });
+    }
+    // Keep a red line's words identical to its finding so doctor --fix matches it.
+    if let Some(week) = week {
+        if let Some(line) = out.iter_mut().find(|l| l.area == "imessage arrivals") {
+            line.says += &format!(". {week}");
+        } else {
+            out.push(Line::green("imessage arrivals", week));
         }
     }
 
@@ -4323,6 +4382,50 @@ for line in sys.stdin:
         assert!(unproven.iter().all(|l| l.ok), "quiet wakes no one");
         d["self_healing"]["imessage_probe"]["unproven_for_ms"] = Value::Null;
         assert_eq!(render("a", &lines(&d))[0], "a: all green");
+    }
+
+    #[test]
+    fn a_quiet_push_connection_and_an_unreadable_one_are_not_outages() {
+        let mut d = data();
+        d["senses"] = json!([{"sense":"imessage","ok":true,"says":"connected"}]);
+        d["diagnostics"] = json!([]);
+        d["checks"] = json!([]);
+        d["self_healing"] = json!({
+            "imessage_probe":{"reachable":true,"ok":true},
+            "imessage_week":{"count":0,"of":17,"handed_over":0,"late_after_ms":60_000}
+        });
+        for state in ["quiet", "connecting", "unavailable", "receiving"] {
+            d["self_healing"]["imessage_probe"]["apple_push"] = json!(state);
+            let found = lines(&d);
+            let line = found.iter().find(|l| l.area == "imessage").unwrap();
+            assert!(line.ok);
+            assert_eq!(line.unread, state != "receiving");
+            assert!(line.says.contains("0 of 17"), "{}", line.says);
+            assert!(line.says.contains("7 days"), "{}", line.says);
+        }
+        d["diagnostics"] = json!([{"code":"imessage_push_retrying","severity":"warning",
+            "message":"Apple push keeps retrying", "repair":"check the connection"}]);
+        d["self_healing"]["imessage_probe"]["apple_push"] = json!("retrying");
+        let found = lines(&d);
+        let imessage: Vec<_> = found.iter().filter(|l| l.area == "imessage").collect();
+        assert_eq!(imessage.len(), 1);
+        assert!(!imessage[0].ok);
+        assert_eq!(imessage[0].says, "Apple push keeps retrying");
+        assert!(found.iter().any(|l| l.says.contains("0 of 17")));
+        d["senses"][0] = json!({"sense":"imessage","ok":false,"says":"one unanswered message"});
+        d["diagnostics"] = json!([]);
+        d["self_healing"]["imessage_probe"]["apple_push"] = json!("unavailable");
+        let found = lines(&d);
+        assert!(
+            found
+                .iter()
+                .any(|l| !l.ok && l.says == "one unanswered message")
+        );
+        assert!(
+            found.iter().any(|l| l.ok
+                && l.unread
+                && l.problem.as_deref() == Some("imessage_push_retrying"))
+        );
     }
 
     #[test]
