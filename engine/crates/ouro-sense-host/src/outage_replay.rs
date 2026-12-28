@@ -7,6 +7,9 @@
 //! all along. [`crate::host::Host::poll_outage_replays`] lists what holds a replay back. A
 //! reconnect still replays every pending turn of its sense at once, as before.
 //!
+//! A turn that keeps standing still waits the same way from its second time on; the first time it
+//! goes on at once.
+//!
 //! Waits are measured on the host's clock, so a test with a manual clock replays a turn the
 //! moment it moves the clock past the wait and polls. The host also polls on a small thread of
 //! its own, every [`OutageReplayPolicy::tick`] while any turn waits: the thread starts the
@@ -48,10 +51,9 @@ impl Default for OutageReplayPolicy {
 }
 
 impl OutageReplayPolicy {
-    /// How long a turn waits before its next replay once its `attempt`th attempt (counting
-    /// from 1) has failed. `None` when replay is off.
-    pub fn wait_after(&self, attempt: u32) -> Option<u64> {
-        let step = usize::try_from(attempt.saturating_sub(1)).unwrap_or(usize::MAX);
+    /// How long a turn waits before its `nth` replay (counting from 1). `None` when replay is off.
+    pub fn wait_after(&self, nth: u32) -> Option<u64> {
+        let step = usize::try_from(nth.saturating_sub(1)).unwrap_or(usize::MAX);
         self.backoff_ms
             .get(step)
             .or_else(|| self.backoff_ms.last())
