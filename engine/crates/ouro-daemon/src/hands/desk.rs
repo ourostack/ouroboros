@@ -758,6 +758,8 @@ mod tests {
         fs::rename(root(home.path()), &away).unwrap();
         let lane = json!({"provider": "synthetic", "model": "m"});
         let bundle = agent(json!({"name": "a", "outward": lane, "inner": lane}));
+        // With a desk of its own, the turn would start Desk's server, which downloads the real one.
+        fs::remove_dir(bundle.path().join("desk")).unwrap();
         let daemon = Daemon::open(bundle.path()).unwrap();
         let daemon = daemon.with_desk(Some(home.path().into()));
         let has = || daemon.extensions().skills.get("start-task").is_some();
