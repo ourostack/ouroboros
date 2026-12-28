@@ -1780,12 +1780,7 @@ impl Startup {
     }
 
     fn check(&self) -> Result<(), StartFailure> {
-        if self.remaining().is_zero()
-            || matches!(
-                *self.child.lock().unwrap_or_else(PoisonError::into_inner),
-                StartupChild::Cancelled
-            )
-        {
+        if self.remaining().is_zero() || self.aborted() {
             return Err(self.timeout_error());
         }
         Ok(())
@@ -1800,6 +1795,13 @@ impl Startup {
         }
         *child = StartupChild::Spawned(Arc::clone(stdio));
         Ok(())
+    }
+
+    fn aborted(&self) -> bool {
+        matches!(
+            *self.child.lock().unwrap_or_else(PoisonError::into_inner),
+            StartupChild::Cancelled
+        )
     }
 
     fn abort(&self) {
@@ -2454,7 +2456,9 @@ impl McpClientTools {
             drop(budget);
             let _ = tx.send(ConnectOutcome { result, notes });
         });
-        let outcome = match rx.recv_timeout(startup.remaining()) {
+        let answer = rx.recv_timeout(startup.remaining());
+        let abandoned = startup.aborted();
+        let outcome = match answer {
             Ok(outcome) => outcome,
             Err(error) => {
                 startup.abort();
@@ -2474,9 +2478,7 @@ impl McpClientTools {
         };
         // A deliberate abort on removal must not report a failure for a replacement.
         if let Err(failure) = &outcome.result
-            && self.lock_inner().slots.iter().any(|s| {
-                matches!(&s.state, ServerState::Starting(current) if Arc::ptr_eq(current, startup))
-            })
+            && !abandoned
         {
             self.startup_log.emit(
                 TelemetryEvent::new(

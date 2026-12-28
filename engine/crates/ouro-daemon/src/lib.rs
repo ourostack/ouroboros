@@ -5216,6 +5216,8 @@ impl Daemon {
                 if bundle.mcp_servers != latest.bundle.mcp_servers
                     || bundle.agent.desk != latest.bundle.agent.desk
                     || bundle.agent.desks != latest.bundle.agent.desks
+                    // Turned off, it no longer holds back a Friends version saved by hand.
+                    || bundle.agent.auto_update != latest.bundle.agent.auto_update
                 {
                     let (entries, diagnostics, updated) = self.configured_mcp(bundle);
                     instructions = updated;

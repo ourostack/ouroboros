@@ -242,9 +242,9 @@ struct Candidate {
 }
 
 impl ServerSlot {
-    /// Whether this server stays up although `entry` names another version of it. While it
-    /// updates by itself, a newer version saved in agent.json is tried beside it first. `entry`
-    /// can also be from before an update that has since saved this server's own version.
+    /// Whether this server stays although `entry` names another version of it. While it updates
+    /// by itself, a newer version saved in agent.json is tried beside it first, unless it isn't
+    /// running. `entry` can also be from before an update that has since saved its own version.
     pub(super) fn follows(&mut self, entry: &McpServerEntry, config: &Value) -> bool {
         let ours = &self.server.entry;
         let Some(package) = &mut self.package else {
@@ -262,7 +262,12 @@ impl ServerSlot {
             return false;
         };
         package.pending |= ahead.is_gt();
-        ahead.is_ge()
+        let running = match &self.state {
+            ServerState::Connected { client, .. } => client.gone().is_none(),
+            ServerState::Starting(_) => true,
+            ServerState::Pending | ServerState::Down => false,
+        };
+        ahead.is_eq() || ahead.is_gt() && running
     }
 
     fn candidate(
@@ -604,6 +609,7 @@ mod tests {
     fn an_update_and_an_edit_of_the_version_share_one_server() {
         use crate::credentials::CredentialManager;
         use ouro_core::redact::SecretRedactor;
+        use ouro_core::telemetry::MemorySink;
         use ouro_core::{ToolCall, ToolContext, ToolExecutor, Trust};
         use std::os::unix::fs::PermissionsExt;
 
@@ -616,6 +622,7 @@ mod tests {
             r#"#!/usr/bin/python3 -ISB
 import json, sys
 version = sys.argv[2].split('@')[-1]
+if 'broken' in version: sys.exit(3)
 for line in sys.stdin:
     req = json.loads(line)
     if 'id' not in req: continue
@@ -631,16 +638,25 @@ for line in sys.stdin:
         .unwrap();
         std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o700)).unwrap();
         let save = |version: &str, updates: bool| {
-            let config = json!({"mcpServers": {"friends": {"command": "npx",
+            let config = json!({"name": "ada", "mcpServers": {"friends": {"command": "npx",
                 "args": ["-y", format!("{FRIENDS}@{version}")], "env": {"PATH": root},
                 "autoUpdate": updates}}});
             std::fs::write(root.join("agent.json"), config.to_string()).unwrap();
             super::super::load_bundle_mcp_entries(root).0
         };
+        let log = Arc::new(MemorySink::default());
+        let errors = || {
+            let events = log.events();
+            events
+                .iter()
+                .filter(|e| e.name == "mcp_server_error")
+                .count()
+        };
         let open = || {
             let redactor = Arc::new(SecretRedactor::new());
             let credentials = Arc::new(CredentialManager::new("ada", Arc::clone(&redactor)));
-            Arc::new(McpClientTools::from_bundle(root, credentials, redactor))
+            let tools = McpClientTools::from_bundle(root, credentials, redactor);
+            Arc::new(tools.with_startup_log(log.clone()))
         };
         let release = |tools: &dyn ToolExecutor| {
             let call = ToolCall {
@@ -709,5 +725,38 @@ for line in sys.stdin:
         assert_eq!(release(&*tools.for_turn()), "1.2.0");
         assert!(tools.lock_inner().slots[0].package.is_some());
         assert!(release(&*turn).contains("removed or reconfigured"));
+
+        // With nothing running to keep, a newer one that fixes it is used at once too.
+        tools.reconcile(save("1.3.0-broken", false), Vec::new());
+        assert!(tools.for_turn().descriptors().is_empty());
+        tools.reconcile(save("1.3.0", true), Vec::new());
+        assert_eq!(release(&*tools.for_turn()), "1.3.0");
+
+        // A release that won't start leaves the working one, and the log says why.
+        let before = errors();
+        publish(&tools, "1.4.0-broken");
+        tools.lock_inner().slots[0]
+            .package
+            .as_mut()
+            .unwrap()
+            .pending = true;
+        tools.check_registry(None, Turn::Alone, || true);
+        assert_eq!(release(&*tools.for_turn()), "1.3.0");
+        assert_eq!(errors(), before + 1);
+
+        // Pausing every update uses a version that was waiting to be tried.
+        let daemon = crate::Daemon::open(root).unwrap();
+        let answers = || release(&*daemon.mcp_tools().for_turn());
+        assert_eq!(answers(), "1.3.0");
+        save("1.4.0", true);
+        daemon.refresh_bundle();
+        assert_eq!(answers(), "1.3.0");
+        let path = root.join("agent.json");
+        let mut config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["autoUpdate"] = json!(false);
+        std::fs::write(path, config.to_string()).unwrap();
+        daemon.refresh_bundle();
+        assert_eq!(answers(), "1.4.0");
     }
 }
