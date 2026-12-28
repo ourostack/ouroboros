@@ -2551,7 +2551,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let mut sense_socket_str: Option<String> = None;
         if let Some(ref host) = sense_host {
             ouro_daemon::clear_dead_sense_socket(&daemon, &sock_path);
-            match SenseSocketServer::bind(&sock_path, Arc::clone(host)) {
+            match bind_once_closed(|| SenseSocketServer::bind(&sock_path, Arc::clone(host))) {
                 Ok(srv) => {
                     sense_socket_str = Some(srv.path().to_string_lossy().into_owned());
                     sense_socket_server = Some(srv);
@@ -2853,6 +2853,26 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     ExecResult::Outcome {
         outcome: Box::new(o),
         text,
+    }
+}
+
+/// How long a new daemon waits for a stopping one to close its sense socket.
+// 5 s: slugger-mini 12-28, far above the 0.07 s a stopping daemon took on Ubuntu; a guess at a busy machine
+const SOCKET_CLOSES_WITHIN: Duration = Duration::from_secs(5);
+
+/// A stopping daemon removes its record just before it closes its sense socket, so `up` straight
+/// after `down` can find the socket still in use.
+fn bind_once_closed(
+    bind: impl Fn() -> std::io::Result<SenseSocketServer>,
+) -> std::io::Result<SenseSocketServer> {
+    let give_up = Instant::now() + SOCKET_CLOSES_WITHIN;
+    loop {
+        match bind() {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < give_up => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            bound => return bound,
+        }
     }
 }
 
@@ -3168,6 +3188,16 @@ fn run_down(daemon: &Daemon) -> ExecResult {
         );
         let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
         return refused(Box::new(failure("down", "still_running", problem, fix)));
+    }
+    // On Windows only that record shows whose the dead daemon's socket is, and `up` replaces no other.
+    #[cfg(windows)]
+    if let Some(sock) = desc.sense_socket.as_deref().map(Path::new) {
+        while !ouro_daemon::clear_dead_sense_socket(daemon, sock)
+            && sock.symlink_metadata().is_ok()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
     remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
