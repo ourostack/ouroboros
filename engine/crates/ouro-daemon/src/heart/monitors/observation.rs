@@ -31,11 +31,11 @@ fn known_source<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Wake
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Observation {
     state: State,
-    /// A wake it fired hasn't been dealt with, or a line it matched will wake the agent. It covers
-    /// its work even if its job is over.
+    /// A wake it fired hasn't been dealt with, or a matching line its job printed will wake the
+    /// agent. It covers its work even if its job is over.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     wake_due: bool,
-    /// Its job ended by itself or waits to be resumed: the next scan wakes the agent or starts the
+    /// Its job ended by itself, has no record or waits to be resumed: the next scan wakes the agent or starts the
     /// job again, so it covers its work until then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     next_scan_acts: bool,
@@ -95,12 +95,19 @@ impl Observation {
             let process = match arc.get_job(&m.job_id) {
                 Ok(Some(job)) if !arc.elsewhere()(job.machine_id.as_deref()) => {
                     let process = groups.observe(&job);
-                    // One stopped by hand wakes nobody.
+                    // One stopped by hand wakes nobody, except for a line it had printed.
                     result.next_scan_acts = process == JobProcess::Missing
                         && (job.status != JobStatus::Killed || m.resume_job);
+                    let over = matches!(process, JobProcess::Missing | JobProcess::Frozen);
+                    if over && !result.next_scan_acts && m.wake_on == WakeOn::Line {
+                        result.wake_due |= super::match_unread(m, &job);
+                    }
                     process
                 }
-                Ok(None) => JobProcess::Missing,
+                Ok(None) => {
+                    result.next_scan_acts = true;
+                    JobProcess::Missing
+                }
                 _ => JobProcess::Unknown,
             };
             result.state = match process {

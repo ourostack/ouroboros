@@ -1151,9 +1151,7 @@ fn the_full_board_finds_idle_cards_without_asks_and_skips_paused_and_live_work()
         assert_eq!(
             idle.and_then(|l| l.split_once("one): "))
                 .map(|(_, ids)| ids),
-            Some(
-                "trips/boat (updated 38h ago); trips/boat-trip (\"Check the route\": not looking: job gone; no scan recorded; updated 38h ago)"
-            ),
+            Some("trips/boat (updated 38h ago)"),
             "{seen}"
         );
         assert!(!seen.contains("- on trips/"), "{seen}");
@@ -1364,7 +1362,7 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     assert!(seen.contains(&line), "{seen}");
 
-    // The watch names the script's card but has no job. The pictures still wait on nobody.
+    // The next scan starts the script's lost job again. The pictures still wait on nobody.
     watch(
         "w-1",
         "The script session ended. Read card site/film.",
@@ -1379,12 +1377,12 @@ fn an_ask_says_what_is_live_on_its_card_and_what_nothing_will_wake() {
     );
     let seen = board(Trust::Family);
     for line in [
-        "site/film (\"The script session ended. Read card site/film.\": not looking: job gone; no scan recorded; last update unknown; ended, and no watch or task names them: look 2h ago, without a word)",
+        "- on site/film (\"The script session ended. Read card site/film.\": not looking: job gone, which the next scan deals with; no scan recorded; ended, and no watch or task names them: look 2h ago, without a word)",
         "- on site/launch (\"Ring the venue\" wakes me in 3h; ended, and no watch or task names them: posters 2h ago, without a word)",
     ] {
         assert!(seen.contains(line), "{seen}");
     }
-    assert!(seen.contains(&format!("{idle}site/film")), "{seen}");
+    assert!(!seen.contains(idle), "{seen}");
 
     // Once something waits on them, only that shows; what runs, runs.
     watch("w-1", "Session look ended. Read card site/film.", false);

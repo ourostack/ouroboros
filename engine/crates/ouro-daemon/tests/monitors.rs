@@ -1306,7 +1306,8 @@ fn a_gone_job_is_missing_on_the_board_and_both_lists_without_running_the_watch()
 #[cfg(unix)]
 #[test]
 fn a_job_stopped_by_hand_covers_its_step_only_while_a_match_waits() {
-    for matched in [false, true] {
+    // What the job printed counts whether or not a scan has read it.
+    for (matched, scanned) in [(false, true), (true, true), (false, false), (true, false)] {
         let w = world();
         w.card(false);
         let ask = json!({"status":"asked", "words":"cut the film", "keptBy":"site/film-day",
@@ -1327,8 +1328,11 @@ fn a_job_stopped_by_hand_covers_its_step_only_while_a_match_waits() {
         let job = w.record(&id).job_id;
         jobs.keep(&job);
         w.wait_output(&id, "news");
-        assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
-        assert_eq!(w.record(&id).matched.is_empty(), !matched);
+        if scanned {
+            assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+        }
+        let monitor = w.record(&id);
+        assert_eq!(monitor.matched.is_empty(), !(matched && scanned));
         w.daemon.job_manager().unwrap().kill(&job).unwrap();
         let board = w.board();
         let looks = if matched { "" } else { " (not looking)" };
@@ -1338,9 +1342,205 @@ fn a_job_stopped_by_hand_covers_its_step_only_while_a_match_waits() {
             "{board}"
         );
         assert_eq!(board.contains("- on site/film-day ("), matched, "{board}");
+        assert_eq!(w.record(&id), monitor, "reading changed the watch");
         // What the board said is what happens.
         let fired = scan(&w.daemon, w.daemon.clock().now_ms()).fired;
         assert_eq!(fired.len(), usize::from(matched));
+    }
+}
+
+/// A world whose only ask has one step, kept by an open card.
+#[cfg(unix)]
+fn asked_world() -> World {
+    let w = world();
+    w.card(false);
+    let ask = json!({"status":"asked", "words":"cut the film", "keptBy":"site/film-day",
+        "createdAt":"2026-12-20T11:00:00Z", "origin":{"friendId":"friend-owner"},
+        "steps":[{"step":"cut it"}]});
+    w.arc()
+        .put_record(ouro_arc::KIND_OBLIGATIONS, "cut", &ask)
+        .unwrap();
+    w
+}
+
+#[cfg(unix)]
+#[test]
+fn a_frozen_job_covers_its_step_only_when_it_printed_a_match() {
+    for matched in [false, true] {
+        let w = asked_world();
+        let mut jobs = WatchCleanup::new(&w.daemon);
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match": if matched { "^news" } else { "^other" },
+                    "max_wakes":3, "prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        let job = w.job(&id);
+        jobs.keep(&job.job_id);
+        w.wait_output(&id, "news");
+        let group = job.pgid.unwrap();
+        assert!(group > 1);
+        let mut stop = std::process::Command::new("/bin/kill");
+        stop.args(["-s", "STOP"]);
+        // Linux kill can parse a negative group id as another signal.
+        if cfg!(target_os = "linux") {
+            stop.arg("--");
+        }
+        assert!(stop.arg(format!("-{group}")).status().unwrap().success());
+        assert!(wait_for(|| w.listed(json!({}))["status"] == "frozen"));
+        let looks = if matched { "" } else { " (not looking)" };
+        let board = w.board();
+        assert!(
+            board.contains(&format!("watch {id}{looks}: #1 cut it"))
+                && board.contains("not looking: job frozen"),
+            "{board}"
+        );
+        w.clock.advance(60_000);
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        w.clock.advance(60_000);
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        assert_eq!(w.record(&id).wakes, u32::from(matched));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_match_waiting_past_the_expiry_still_covers_its_step() {
+    for matched in [false, true] {
+        let w = asked_world();
+        let mut jobs = WatchCleanup::new(&w.daemon);
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match": if matched { "^news" } else { "^other" },
+                    "max_wakes":3, "debounce_seconds":600, "expires_in_minutes":1,
+                    "prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        jobs.keep(&w.record(&id).job_id);
+        w.wait_output(&id, "news");
+        assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+        w.clock.advance(60_000);
+        let board = w.board();
+        let covered = format!("watch {id}: #1 cut it");
+        assert_eq!(board.contains(&covered), matched, "{board}");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        let reason = if matched { "matched" } else { "expired" };
+        assert_eq!(w.record(&id).wake.unwrap().reason, reason);
+        // An expiry notice isn't work on the step.
+        let board = w.board();
+        assert_eq!(board.contains(&covered), matched, "{board}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_end_kept_through_a_pause_covers_its_step_once_resumed() {
+    let w = asked_world();
+    let id = w
+        .monitor(
+            "exit 4",
+            json!({"wake_on":"exit","prompt":"Promise-Step: cut#1"}),
+        )
+        .unwrap();
+    assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+    let covered = format!("watch {id}: #1 cut it");
+    w.tune(&id, "paused");
+    assert!(!w.board().contains(&covered));
+    w.tune(&id, "watching");
+    assert_eq!(w.record(&id).ended.unwrap().reason, "exited");
+    let board = w.board();
+    assert!(board.contains(&covered), "{board}");
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()).fired, [id]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_standing_watch_covers_its_step_between_two_wakes() {
+    let w = asked_world();
+    let (made, error) = w.call(
+        "schedule_task",
+        json!({"title":"Film", "prompt":"Promise-Step: cut#1", "on_event":"^news", "max_wakes":2}),
+    );
+    assert!(!error, "{made}");
+    let id = made["watch_id"].as_str().unwrap();
+    ouro_daemon::senses::events::append(&w.root, &["news".into()]).unwrap();
+    assert_eq!(w.scheduler.tick().tasks_ran, [id]);
+    assert_eq!(w.status(id), "completed");
+    let board = w.board();
+    assert!(
+        board.contains(&format!("watch {id}: #1 cut it")) && !board.contains("wake due"),
+        "{board}"
+    );
+    assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+    assert_eq!(w.status(id), TASK_WATCHING);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_with_no_record_covers_its_step_and_the_next_scan_deals_with_it() {
+    for (relaunches, left) in [(0, true), (MAX_RELAUNCHES, false)] {
+        let w = asked_world();
+        let mut jobs = WatchCleanup::new(&w.daemon);
+        let id = w
+            .monitor(
+                "sleep 60",
+                json!({"wake_on":"exit","prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        jobs.keep(&w.record(&id).job_id);
+        let arc = w.arc();
+        let mut rec = arc.get_record(KIND_JOB_MONITORS, &id).unwrap().unwrap();
+        rec.body["job_id"] = json!("lost");
+        rec.body["relaunches"] = json!(relaunches);
+        arc.cas_update(KIND_JOB_MONITORS, &id, rec.generation, &rec.body)
+            .unwrap();
+        let board = w.board();
+        assert!(board.contains(&format!("watch {id}: #1 cut it")), "{board}");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        let after = w.record(&id);
+        assert_eq!(after.job_id != "lost", left);
+        assert_eq!(
+            after.wake.map(|w| w.reason),
+            (!left).then(|| "crashed".into())
+        );
+        if left {
+            jobs.keep(&after.job_id);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_scan_that_finds_a_job_over_is_its_last_check() {
+    for scanned in [false, true] {
+        let w = world();
+        w.card(true);
+        let id = w
+            .monitor(
+                "echo done; while [ ! -f go ]; do sleep 0.1; done",
+                json!({"wake_on":"line","match":"^other","max_wakes":3,
+                    "prompt":"Read site/film-day."}),
+            )
+            .unwrap();
+        w.wait_output(&id, "done");
+        if scanned {
+            assert_eq!(scan(&w.daemon, w.daemon.clock().now_ms()), Scan::default());
+        }
+        w.touch("go");
+        assert!(wait_for(|| w.job(&id).status == JobStatus::Exited));
+        w.clock.advance(3_600_000);
+        let found = w.daemon.clock().now_ms();
+        assert_eq!(scan(&w.daemon, found).fired, [id.clone()]);
+        for input in [json!({}), json!({"id":id})] {
+            assert_eq!(w.listed(input)["observation"]["last_scan_ms"], found);
+        }
+        let board = w.board();
+        assert!(
+            board.contains(&ouro_arc::format_iso8601_utc(found)),
+            "{board}"
+        );
     }
 }
 

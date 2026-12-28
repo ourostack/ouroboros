@@ -2118,7 +2118,28 @@ fn peer_watch_credits_only_the_named_step_until_expiry_and_old_notes_credit_no_s
     let board = |at| view.board(at, None).render().unwrap();
     let mut note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
     hear(note.clone());
-    // Its job doesn't exist, so the step has a watch that isn't looking.
+    // Its job has no record, so the next scan starts it again.
+    let seen = board(now);
+    assert!(
+        seen.contains("nobody linked: #1 front; watch print on studio: #2 back"),
+        "{seen}"
+    );
+    // Stopped by hand, nothing will wake the agent for the step.
+    let job = ouro_arc::NewJob {
+        job_id: "j".into(),
+        pid: 1,
+        pgid: None,
+        start_time_ns: 1,
+        command: "wait".into(),
+        sandbox_profile: String::new(),
+        log_path: String::new(),
+    };
+    peer.store.register_job(&job).unwrap();
+    peer.store
+        .set_job_status("j", 1, ouro_arc::JobStatus::Killed, None)
+        .unwrap();
+    note = serde_json::to_value(peer.note(now, false).unwrap()).unwrap();
+    hear(note.clone());
     let seen = board(now);
     assert!(
         seen.contains("nobody linked: #1 front; watch print on studio (not looking): #2 back"),

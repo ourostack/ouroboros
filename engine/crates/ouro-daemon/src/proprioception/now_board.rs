@@ -383,6 +383,8 @@ impl View<'_> {
                     TASK_PAUSED | TASK_WATCHING | "active" | "running"
                 )
             })
+            // Between two wakes a watch's task has ended and the watch goes on.
+            && (self.arc.list(KIND_JOB_MONITORS)?.iter()).all(|r| r.body["done"] == true)
         {
             return Ok(());
         }
@@ -487,7 +489,9 @@ impl View<'_> {
                 let now = match task.status.as_str() {
                     "active" => "wake queued; ",
                     "running" => "wake running; ",
-                    _ => "wake due; ",
+                    TASK_WATCHING => "wake due; ",
+                    // The wake's turn has ended.
+                    _ => "",
                 };
                 if let Some(rest) = watch.observation.strip_prefix("wake due; ") {
                     watch.observation = format!("{now}{rest}");

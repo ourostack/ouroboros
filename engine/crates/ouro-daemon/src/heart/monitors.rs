@@ -25,9 +25,9 @@ use crate::Daemon;
 use crate::heart::obligations;
 use crate::senses::events::{heard_to_ms, undated};
 use ouro_arc::{
-    ArcStore, JobMonitor, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS, MonitorEnd,
-    MonitorWake, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition, bundle_db_path,
-    format_iso8601_utc,
+    ArcStore, JobMonitor, JobRecord, JobStatus, KIND_JOB_MONITORS, KIND_SCHEDULED_TASKS,
+    MonitorEnd, MonitorWake, ScheduledTask, TASK_PAUSED, TASK_WATCHING, WakeOn, WatchPosition,
+    bundle_db_path, format_iso8601_utc,
 };
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::{Level, TelemetryEvent};
@@ -428,7 +428,8 @@ fn follow_job(
         monitor.first_seen_stopped_ms = None;
     }
     // A successful exit or output check is still a check where group inspection is unavailable.
-    if !monitor.scan_failed && matches!(process, Some(JobProcess::Running | JobProcess::Unknown)) {
+    // So is the one that finds the job over.
+    if !monitor.scan_failed && !matches!(process, Some(JobProcess::Frozen) | None) {
         monitor.last_scan_ms = Some(now_ms);
     }
     let end = |reason: &str, exit_code| {
@@ -549,13 +550,7 @@ fn read_lines(
         monitor.scan_failed = true;
         return true;
     };
-    let caught_up = (buf.len() as u64) < MAX_READ_BYTES;
-    let whole = match buf.iter().rposition(|b| *b == b'\n') {
-        _ if caught_up && !running => buf.len(),
-        Some(at) => at + 1,
-        None if buf.len() >= MAX_LINE_BYTES => buf.len(),
-        None => 0,
-    };
+    let (whole, caught_up) = whole_lines(&buf, running);
     let redactor = daemon.redactor();
     for line in String::from_utf8_lossy(&buf[..whole]).lines() {
         // An event the relay got before the monitor was set, or after it expired, is no news to
@@ -584,6 +579,43 @@ fn read_lines(
     monitor.matched.drain(..over);
     monitor.offset += whole as u64;
     caught_up
+}
+
+/// How much of `buf` is whole lines (all of it once its writer is no longer `running`), and whether
+/// it reaches the end of its file.
+fn whole_lines(buf: &[u8], running: bool) -> (usize, bool) {
+    let caught_up = (buf.len() as u64) < MAX_READ_BYTES;
+    let whole = match buf.iter().rposition(|b| *b == b'\n') {
+        _ if caught_up && !running => buf.len(),
+        Some(at) => at + 1,
+        None if buf.len() >= MAX_LINE_BYTES => buf.len(),
+        None => 0,
+    };
+    (whole, caught_up)
+}
+
+/// Whether the job printed a line the next scans will match. It changes nothing.
+fn match_unread(monitor: &JobMonitor, job: &JobRecord) -> bool {
+    let log: &Path = job.log_path.as_ref();
+    let Ok(pattern) = regex::Regex::new(monitor.pattern.as_deref().unwrap_or_default()) else {
+        return false;
+    };
+    let mut at = monitor.offset;
+    if std::fs::metadata(log).is_ok_and(|m| m.len() < at) {
+        at = 0;
+    }
+    while let Ok(buf) = read_from(log, at) {
+        let (whole, caught_up) = whole_lines(&buf, job.status == JobStatus::Running);
+        let text = String::from_utf8_lossy(&buf[..whole]);
+        if text.lines().any(|line| pattern.is_match(line)) {
+            return true;
+        }
+        if caught_up {
+            break;
+        }
+        at += whole as u64;
+    }
+    false
 }
 
 /// Up to [`MAX_READ_BYTES`] of the file at `path` from `offset`.
@@ -875,9 +907,19 @@ pub(crate) fn kept_here(arc: &ArcStore, tasks: &[ScheduledTask]) -> Vec<String> 
     live.map(|t| t.id.clone()).collect()
 }
 
-/// Expiry stops waiting for a match, not work on a wake already fired.
+/// Expiry stops waiting for a match, not work on a wake already fired or on what will fire one.
 pub(crate) fn deadline(m: &JobMonitor) -> Option<u64> {
-    m.wake.is_none().then_some(m.expires_at_ms)
+    (m.wake.is_none() && m.matched.is_empty() && m.ended.is_none()).then_some(m.expires_at_ms)
+}
+
+/// The turn of a wake that isn't its last has ended, and the next scan sets the watch going again.
+pub(crate) fn between_wakes(task: &ScheduledTask, m: &JobMonitor) -> bool {
+    !m.done
+        && m.wake.as_ref().is_some_and(|w| !w.last)
+        && !matches!(
+            task.status.as_str(),
+            "active" | "running" | "cancelled" | TASK_WATCHING | TASK_PAUSED
+        )
 }
 
 pub(crate) fn live_on_board(
@@ -885,10 +927,13 @@ pub(crate) fn live_on_board(
     watch: Option<&JobMonitor>,
     paused: bool,
 ) -> bool {
-    if !task.enabled
-        || (paused && task.status != "running")
-        || !matches!(task.status.as_str(), "active" | "running" | TASK_WATCHING)
-    {
+    if paused && task.status != "running" {
+        return false;
+    }
+    if watch.is_some_and(|m| between_wakes(task, m)) {
+        return true;
+    }
+    if !task.enabled || !matches!(task.status.as_str(), "active" | "running" | TASK_WATCHING) {
         return false;
     }
     let Some(m) = watch else {
@@ -897,7 +942,12 @@ pub(crate) fn live_on_board(
     if let Some(wake) = &m.wake {
         return wake.reason != "expired";
     }
-    m.ended.is_none() && m.wakes < m.max_wakes
+    // An end it hasn't told yet wakes the agent too, unless a person stopped the job.
+    let will_wake = !m.matched.is_empty()
+        || m.ended
+            .as_ref()
+            .is_none_or(|e| !matches!(e.reason.as_str(), "stopped" | "expired"));
+    will_wake && m.wakes < m.max_wakes
 }
 
 /// Only the prompt of a task that can still do the work can speak for a step.
