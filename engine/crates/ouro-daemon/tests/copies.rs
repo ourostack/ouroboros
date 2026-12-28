@@ -2514,9 +2514,17 @@ fn send_message_reaches_the_a2a_thread_named_by_peek_session() {
         assert_eq!(session, format!("a2a:{peer}#{thread}"));
         let mut req = TurnRequest::new("cli:board", "Which chat was that?");
         req.trust = Trust::Family;
-        a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
-        let call = a.model.asked.lock().unwrap().pop().unwrap();
-        let board = ouro_mind::prompt::turn_context_of(call.last.as_ref().unwrap()).unwrap();
+        req.inbound_key = Some(format!("look:{thread}"));
+        let next = a.model.asked.lock().unwrap().len();
+        let report = a.daemon.run_turn(&req, a.model.as_ref()).unwrap();
+        assert_eq!(report.status, "completed");
+        let board = {
+            let calls = a.model.asked.lock().unwrap();
+            let prompt = calls[next].last.as_ref().unwrap();
+            ouro_mind::prompt::turn_context_of(prompt)
+                .unwrap()
+                .to_string()
+        };
         let (_, address) = board.match_indices(session).next().unwrap();
         let receipt = send(address).unwrap();
         assert_eq!(receipt["delivered"], true, "{receipt}");
