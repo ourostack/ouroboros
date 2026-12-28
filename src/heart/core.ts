@@ -20,7 +20,7 @@ import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-
 import type { ValidatedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
 import { APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal } from "./session-events";
-import { digestApprovalToolDefinition } from "./tool-approval";
+import { digestApprovalToolDefinition, NO_ACTION_TAKEN } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
 import type { AssistantMessageWithReasoning, ResponseItem } from "./streaming";
@@ -1072,6 +1072,11 @@ const LAPSED_APPROVAL_RESULTS = new Set([
   APPROVAL_TERMINAL_TEXT.abandoned_before_attempt,
 ])
 
+/** Approved, or left waiting for approval, but the change itself was never tried. */
+function approvalEndedWithoutTrying(content: string): boolean {
+  return LAPSED_APPROVAL_RESULTS.has(content) || content.startsWith(NO_ACTION_TAKEN)
+}
+
 function toolResultIndicatesFailure(content: string): boolean {
   const normalized = content.trim().toLowerCase()
   return normalized.startsWith("error:")
@@ -1166,11 +1171,12 @@ function historicalFailedEffectsForExactRepeatedRequest(messages: OpenAI.ChatCom
         failedEffects.set(effect.fingerprint, effect)
         failedBefore.add(effect.fingerprint)
       }
-    } else if (!LAPSED_APPROVAL_RESULTS.has(content)) {
+    } else if (!approvalEndedWithoutTrying(content)) {
       // A different change the owner approved or refused for the current request is what the same words meant this time.
       if (index > current.index && !failedBefore.has(effect.fingerprint)) return []
       // A lapse leaves the earlier failure alone. A denial or a possible execution must end forced retries.
       failedEffects.delete(effect.fingerprint)
+      if (index < current.index) failedBefore.delete(effect.fingerprint)
     }
   }
   return [...failedEffects.values()]

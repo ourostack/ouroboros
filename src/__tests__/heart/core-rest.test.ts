@@ -1118,15 +1118,53 @@ describe("rest tool in runAgent", () => {
       expect(result).toMatchObject({ outcome: "settled" })
     })
 
-    it("doesn't force the old change again once an approved different one has run", async () => {
-      mockCreate.mockReturnValueOnce(makeStream(settleChunks("done.")))
+    it.each([
+      ["was approved and ran", JSON.stringify({ version: 2 }), false],
+      ["was refused by the owner", APPROVAL_TERMINAL_TEXT.denied, false],
+      ["lapsed before it ran", APPROVAL_TERMINAL_TEXT.expired, true],
+      ["was approved but rejected before it ran", "no action was taken: the tool server is not connected", true],
+    ] as const)("when a different change %s, holds the old one open only if nothing settled it", async (_what, content, held) => {
+      mockCreate.mockImplementation(() => makeStream(settleChunks("done.")))
       const result = await runAgent([
         { role: "user", content: request },
         { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: args("one") } }] },
         { role: "tool", tool_call_id: "call_failed", content: "error: busy" },
         { role: "user", content: request },
         { role: "assistant", tool_calls: [{ id: "call_approved", type: "function", function: { name: "house_chore", arguments: args("two") } }] },
-        { role: "tool", tool_call_id: "call_approved", content: JSON.stringify({ version: 2 }) },
+        { role: "tool", tool_call_id: "call_approved", content },
+      ] as any[], makeCallbacks(), "telegram", undefined, { tools: tools as any, execTool: vi.fn() })
+      expect(offered(0).includes("settle")).toBe(!held)
+      expect(result).toMatchObject({ outcome: held ? "blocked" : "settled" })
+    })
+
+    it("keeps the failed change open when its own approved retry was rejected before it ran", async () => {
+      mockCreate.mockImplementation(() => makeStream(settleChunks("done.")))
+      const result = await runAgent([
+        { role: "user", content: request },
+        { role: "assistant", tool_calls: [{ id: "call_failed", type: "function", function: { name: "house_chore", arguments: args("one") } }] },
+        { role: "tool", tool_call_id: "call_failed", content: "error: busy" },
+        { role: "user", content: request },
+        { role: "assistant", tool_calls: [{ id: "call_approved", type: "function", function: { name: "house_chore", arguments: args("one") } }] },
+        { role: "tool", tool_call_id: "call_approved", content: "no action was taken: the tool server is not connected" },
+      ] as any[], makeCallbacks(), "telegram", undefined, { tools: tools as any, execTool: vi.fn() })
+      expect(offered(0)).not.toContain("settle")
+      expect(result).toMatchObject({ outcome: "blocked" })
+    })
+
+    it("counts a change that failed and then worked as a different one when it is approved again", async () => {
+      mockCreate.mockImplementation(() => makeStream(settleChunks("done.")))
+      const call = (id: string, card: string) => ({ role: "assistant", tool_calls: [{ id, type: "function", function: { name: "house_chore", arguments: args(card) } }] })
+      const result = await runAgent([
+        { role: "user", content: request },
+        call("one_failed", "one"),
+        { role: "tool", tool_call_id: "one_failed", content: "error: busy" },
+        call("one_worked", "one"),
+        { role: "tool", tool_call_id: "one_worked", content: JSON.stringify({ version: 2 }) },
+        call("two_failed", "two"),
+        { role: "tool", tool_call_id: "two_failed", content: "error: busy" },
+        { role: "user", content: request },
+        call("one_approved", "one"),
+        { role: "tool", tool_call_id: "one_approved", content: JSON.stringify({ version: 3 }) },
       ] as any[], makeCallbacks(), "telegram", undefined, { tools: tools as any, execTool: vi.fn() })
       expect(offered(0)).toContain("settle")
       expect(result).toMatchObject({ outcome: "settled" })
