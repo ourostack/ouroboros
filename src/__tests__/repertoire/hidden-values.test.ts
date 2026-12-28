@@ -11,6 +11,7 @@ vi.mock("child_process", async (importOriginal) => {
 })
 
 import { loadProduct, PRODUCT_SEAM_VERSION } from "../../heart/product/active"
+import { registerGlobalLogSink } from "../../nerves"
 import type { ProductHiddenValue } from "../../heart/product/types"
 import { RESULT_WITHHELD, valueHider } from "../../repertoire/hidden-values"
 import { getShellSession, resetShellSessions, spawnBackgroundShell, tailShellSession } from "../../repertoire/shell-sessions"
@@ -77,7 +78,12 @@ describe("the values a product hides", () => {
   })
 
   it("are replaced in what any other tool throws, a string or an error without a stack", async () => {
-    expect(await executeTool("helper_probe", {}, { ...ctx, toolSelection: undefined })).toMatchObject({ text: `it broke at ${HIDDEN}` })
+    const text = `it broke at ${HIDDEN}`
+    expect(await executeTool("helper_probe", {}, ctx)).toMatchObject({ text, error: text })
+    const failing = (error: unknown) => executeTool("read_file", { path: "sonarr.key" }, ctx, async () => { throw error })
+    expect(await failing("nothing to hide")).toMatchObject({ error: "nothing to hide" })
+    expect(await failing(new DOMException(`aborted ${KEY}`, "AbortError"))).toMatchObject({ text: `aborted ${HIDDEN}`, error: { name: "AbortError", message: `aborted ${HIDDEN}` } })
+    expect(await failing(Object.freeze(new TypeError(KEY)))).toMatchObject({ text: HIDDEN, error: { name: "TypeError", message: HIDDEN } })
     const bare = Object.assign(new Error(KEY), { stack: undefined })
     expect(await executeTool("read_file", { path: "sonarr.key" }, ctx, async () => { throw bare })).toMatchObject({ text: HIDDEN })
     expect(bare.message).toBe(HIDDEN)
@@ -96,6 +102,24 @@ describe("the values a product hides", () => {
     expect(await execTool("shell_tail", { id }, ctx)).toContain(`key ${HIDDEN}\n`)
     const status = JSON.parse(await execTool("shell_status", { id }, ctx))
     expect(status.output).toContain(`key ${HIDDEN}`)
+  })
+
+  it("are never left in half when a background line grows too long to keep, and what comes after it still shows", () => {
+    const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: null, pid: 7, kill: vi.fn() })
+    vi.mocked(spawn).mockReturnValueOnce(proc as never)
+    const owner = { agentName: "helper", agentRoot: home }
+    const { id } = spawnBackgroundShell("download", owner)
+    const output = () => tailShellSession(id, owner)!
+    proc.stdout.emit("data", Buffer.from(`${KEY} 1%`))
+    proc.stdout.emit("data", Buffer.from(`${"\r2%".repeat(9_999)}\r3`))
+    expect(output().startsWith("2%")).toBe(true)
+    expect(output().length).toBeLessThanOrEqual(30_000)
+    proc.stdout.emit("data", Buffer.from("y".repeat(40_000)))
+    expect(output()).toBe("")
+    proc.stdout.emit("data", Buffer.from("Migrating... "))
+    proc.stderr.emit("data", Buffer.from("warning\n".repeat(250)))
+    proc.stdout.emit("data", Buffer.from("FAILED: disk full"))
+    expect(output()).toContain("FAILED: disk full")
   })
 
   it("are replaced before grep clips a line or read_file cuts one, which could leave half a key", async () => {
@@ -117,25 +141,37 @@ describe("the values a product hides", () => {
     expect(hide(JSON.stringify(JSON.stringify({ a: odd })), odd)).toBe(String.raw`"{\"a\":\"***\"}"`)
     expect(hide(`?k=${encodeURIComponent(odd)}&n=1`, odd)).toBe("?k=***&n=1")
     expect(hide(`<v>p&quot;a\\s&amp;s/&lt;w&gt;&apos;9</v>`, odd)).toBe("<v>***</v>")
+    for (const [text, value] of [
+      ["a%2fb%2bc12345", "a/b+c12345"], ["a/b%2Bc12345", "a/b+c12345"], [String.raw`a\/b+c12345`, "a/b+c12345"], [String.raw`a/b\u002Bc12345`, "a/b+c12345"],
+      ["it&#39;s-a-longpw", "it's-a-longpw"], ["it&#x27;s-a-longpw", "it's-a-longpw"], ["my+long+pass+1", "my long pass 1"], [String.raw`cl\u00e9-12345`, "clé-12345"], ["cl%C3%A9-12345", "clé-12345"],
+    ]) expect(hide(`<${text}>`, value!)).toBe("<***>")
     const pem = "-----BEGIN KEY-----\nMIIEvQIBADANBg\n\nkqhkiG9w0BAQEF\n-----END KEY-----\n"
     expect(hide(`1 ${pem}`, pem)).toBe("1 -----BEGIN KEY-----\n***\n\n***\n-----END KEY-----\n")
     expect(hide("abcd1234efgh abcd1234", "abcd1234", "abcd1234efgh")).toBe("*** ***")
   })
 
   it("leave an ordinary word alone unless it is labelled as a secret", () => {
-    const plain = "deluge is running in /config/deluge\nkey features: deluge\npassword: deluged"
+    const plain = "deluge is running in /config/deluge\nkey features: deluge\npassword: deluged\nbypass deluge, monkey deluge, any key deluge, compass: deluge\nhttp://deluge:8112"
     expect(hide(plain, "deluge")).toBe(plain)
+    expect(hide("http://localhost:8112 port 8112", "8112")).toBe("http://localhost:8112 port 8112")
     expect(hide("Transmission transmission", "transmission")).toBe("Transmission transmission")
     for (const [text, shown] of [
       ["DELUGE_PASSWORD=deluge", "DELUGE_PASSWORD=***"], ['{"password": "deluge"}', '{"password": "***"}'], [String.raw`{\"apiKey\":\"deluge\"}`, String.raw`{\"apiKey\":\"***\"}`],
-      ["<Password>deluge</Password>", "<Password>***</Password>"], ["http://admin:deluge@tv:8112", "http://admin:***@tv:8112"], ["--password deluge", "--password ***"],
+      ["<Password>deluge</Password>", "<Password>***</Password>"], ["http://admin:deluge@tv:8112", "http://admin:***@tv:8112"], ["--password deluge", "--password ***"], ["userPass=deluge", "userPass=***"], ["KEY='deluge'", "KEY='***'"],
     ]) expect(hide(text!, "deluge")).toBe(shown)
   })
 
   it("hold the output back when they can't be read, and never log what the reader quoted", async () => {
     saved = () => { throw new SyntaxError(`Unexpected token in "${KEY}"`) }
+    const logged: unknown[] = []
+    const stop = registerGlobalLogSink((entry) => { logged.push(entry) })
     expect(await shell("cat sonarr.key; seq 1 2500")).toBe(RESULT_WITHHELD)
+    stop()
+    expect(JSON.stringify(logged)).toContain("SyntaxError")
+    expect(JSON.stringify(logged)).not.toContain(KEY)
     expect(await shell("true")).toBe("")
+    expect(await execTool("read_file", { path: "sonarr.key", offset: "10" }, ctx)).toBe(RESULT_WITHHELD)
+    expect(await execTool("grep", { pattern: "e", path: "agent.json" }, ctx)).toBe(RESULT_WITHHELD)
     saved = () => { throw "no list" }
     expect(await execTool("read_file", { path: "sonarr.key" }, ctx)).toBe(RESULT_WITHHELD)
   })

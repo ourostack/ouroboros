@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "child_process"
 import { randomUUID } from "crypto"
 import { emitNervesEvent } from "../nerves/runtime"
+import { TOOL_MAX_CHARS } from "./tool-limits"
 
 export interface ShellSession {
   id: string
@@ -23,6 +24,14 @@ interface LiveSession {
 
 const sessions = new Map<string, LiveSession>()
 const MAX_OUTPUT_LINES = 200
+
+/** The end of a line too long to keep, such as a progress bar's. It starts at a space, so a saved key is dropped whole and not cut in half. */
+function lineTail(text: string): string {
+  if (text.length <= TOOL_MAX_CHARS) return text
+  const tail = text.slice(-TOOL_MAX_CHARS)
+  const space = tail.search(/\s/)
+  return space < 0 ? "" : tail.slice(space + 1)
+}
 
 /** Runs in `cwd` when given, else in the owner's home. */
 export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, cwd?: string): ShellSession {
@@ -51,7 +60,8 @@ export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, 
     let open: { text: string } | undefined
     return (data: Buffer) => {
       data.toString().split("\n").forEach((text, i) => {
-        if (i === 0 && open) open.text += text
+        // A line the cap below already dropped starts again, so what comes after isn't lost with it.
+        if (i === 0 && open && session.lines.includes(open)) open.text = lineTail(open.text + text)
         else if (text.length > 0 || session.lines.length > 0) session.lines.push(open = { text })
         else open = undefined
       })
