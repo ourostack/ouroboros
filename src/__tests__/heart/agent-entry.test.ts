@@ -112,6 +112,40 @@ describe("agent entrypoint", () => {
     argvSpy.mockRestore()
   })
 
+  it("ends its habits' commands before it exits, on a signal or when the daemon goes", async () => {
+    vi.resetModules()
+    mockWorkerModules()
+    vi.doMock("../../nerves/cli-logging", () => ({ configureCliRuntimeLogger: vi.fn() }))
+    vi.doMock("../../heart/runtime-credentials", () => runtimeCredentialMock())
+    let ended!: () => void
+    const endHabitCommands = vi.fn(() => new Promise<void>((resolve) => { ended = resolve }))
+    const endHabitCommandsOnTerm = vi.fn()
+    vi.doMock("../../repertoire/habit-commands", () => ({ endHabitCommands, endHabitCommandsOnTerm }))
+    vi.spyOn(process, "argv", "get").mockReturnValue(["node", "agent-entry.js", "--agent", "slugger"])
+    const exit = vi.spyOn(process, "exit").mockReturnValue(undefined as never)
+    // The entry listens once per process, so give it a process of its own.
+    const key = Symbol.for("ouro.agentEntry.ipcState")
+    const globals = globalThis as unknown as Record<symbol, unknown>
+    const state = globals[key]
+    delete globals[key]
+    const before = { message: process.listeners("message"), disconnect: process.listeners("disconnect") }
+    try {
+      await import("../../heart/agent-entry")
+      expect(endHabitCommandsOnTerm).toHaveBeenCalledOnce()
+      const onDisconnect = process.listeners("disconnect").find((each) => !before.disconnect.includes(each))!
+      onDisconnect()
+      await Promise.resolve()
+      expect(exit).not.toHaveBeenCalled()
+      ended()
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0))
+    } finally {
+      for (const each of process.listeners("message")) if (!before.message.includes(each)) process.removeListener("message", each)
+      for (const each of process.listeners("disconnect")) if (!before.disconnect.includes(each)) process.removeListener("disconnect", each)
+      globals[key] = state
+      vi.doUnmock("../../repertoire/habit-commands")
+    }
+  })
+
   it("starts unified agent runtime when --agent is present", async () => {
     vi.resetModules()
 
