@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::runner::{Beside, SILENT_REPLY};
+use ouro_arc::SIDE_TURN_PREFIX as SIDE;
 use ouro_core::waiting::BESIDE;
 
 /// How long nothing may reach the chat after a message.
@@ -65,17 +66,9 @@ pub const BRIEF: &str = "[You are answering beside yourself.";
 /// Starts the journal key of a message a side turn took, followed by the message's own.
 const BACK: &str = "back:";
 
-/// Starts the key a side turn sends under.
-const SIDE: &str = "side:";
-
 /// The journal key a message comes in again under once the side turn that took it ends.
 pub(super) fn back_key(key: &str) -> String {
     format!("{BACK}{key}")
-}
-
-/// The key a message first came in under, given that or its [`back_key`].
-fn own_key(key: &str) -> &str {
-    key.strip_prefix(BACK).unwrap_or(key)
 }
 
 /// The key a side turn that starts from message `key` sends under. One that follows up, `again_at`
@@ -87,12 +80,12 @@ fn side_key(key: &str, again_at: Option<u64>) -> String {
     }
 }
 
-/// The message that the side turn sending as `key` starts from, by the key it first came in under.
+/// The key of the message that the side turn sending as `key` starts from.
 pub(super) fn answered_beside(key: &str) -> Option<&str> {
     let first = key.strip_prefix(SIDE)?;
     let digits = |at: &str| !at.is_empty() && at.bytes().all(|b| b.is_ascii_digit());
     let again = first.rsplit_once('@').filter(|(_, at)| digits(at));
-    Some(own_key(again.map_or(first, |(first, _)| first)))
+    Some(again.map_or(first, |(first, _)| first))
 }
 
 /// The session a chat's side turns run in.
@@ -551,7 +544,7 @@ impl Host {
         }
         if let Some(to) = &request.reply_to {
             let receipt = receipt.unwrap_or_default();
-            let read = self.read_by(&errand.key, own_key(&first.key));
+            let read = self.read_by(&errand.key, &first.key);
             self.told_arrived(to, request.group.as_ref(), &text, &receipt, read.as_deref());
         }
         "said"
