@@ -15,7 +15,7 @@ use ouro_core::{
 };
 use ouro_daemon::{Daemon, MemoryTools, TurnRequest};
 use ouro_mind::prompt::turn_context_of;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
