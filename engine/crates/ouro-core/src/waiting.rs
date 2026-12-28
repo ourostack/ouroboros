@@ -47,6 +47,8 @@ pub struct Waiting {
     /// The `send_message` arguments that reach them.
     pub sense: String,
     pub conversation_id: String,
+    /// The thread this turn answers, if the host gave one.
+    pub thread_id: Option<String>,
     /// Whether text the model writes between tool calls shows up to them live.
     pub streams: bool,
     /// Whether an earlier attempt of the turn already wrote there with `send_message`.
@@ -59,7 +61,7 @@ pub struct Waiting {
 /// They wait since the oldest message the agent hasn't written to them after reading. When it has
 /// written since every one, nothing shows whether that was the answer or only a word on the way,
 /// so the count goes on until they write again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Wait {
     /// When they sent the message they wait on (`Clock` ms).
     pub since_ms: u64,
@@ -69,6 +71,16 @@ pub struct Wait {
     /// Whether it wrote after it read the newest of their messages.
     #[serde(default)]
     pub replied: bool,
+    /// Messages still waiting for a word in this turn, each in its own reply thread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<WaitMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitMessage {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 impl Wait {
@@ -78,6 +90,7 @@ impl Wait {
             since_ms: sent_ms,
             last_word_ms: None,
             replied: false,
+            messages: Vec::new(),
         }
     }
 
@@ -96,20 +109,93 @@ impl Wait {
         self.last_word_ms = Some(now_ms);
         self.replied = true;
     }
+
+    pub fn read_message(&mut self, id: String, thread_id: Option<String>) {
+        if self.messages.iter().any(|message| message.id == id) {
+            return;
+        }
+        self.messages.push(WaitMessage { id, thread_id });
+    }
+
+    pub fn read_text(&mut self, text: &str) {
+        let Some(header) = text.lines().next().filter(|line| {
+            line.starts_with("[message ") && line.ends_with(']') && line.contains(", reply_to: ")
+        }) else {
+            return;
+        };
+        let Some(id) = header
+            .strip_prefix("[message ")
+            .and_then(|rest| rest.split([',', ']']).next())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let thread_id = header
+            .split_once("thread: ")
+            .and_then(|(_, rest)| rest.split([',', ']']).next())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        self.read_message(id.into(), thread_id);
+    }
+
+    pub fn answered_to(&mut self, target: Option<&str>) {
+        let thread_id = target.and_then(|target| {
+            self.messages
+                .iter()
+                .find(|message| {
+                    message.id == target || message.thread_id.as_deref() == Some(target)
+                })
+                .and_then(|message| message.thread_id.clone())
+        });
+        self.messages
+            .retain(|message| match (target, thread_id.as_deref()) {
+                (Some(target), Some(thread)) => {
+                    message.thread_id.as_deref() != Some(thread) && message.id != target
+                }
+                (Some(target), None) => message.id != target,
+                (None, _) => message.thread_id.is_some(),
+            });
+    }
+}
+
+pub fn thread_id_in(text: &str) -> Option<String> {
+    text.lines()
+        .next()
+        .filter(|line| line.starts_with("[message "))
+        .and_then(|line| line.split_once("thread: "))
+        .and_then(|(_, rest)| rest.split([',', ']']).next())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 impl Waiting {
     /// Whether `call` is a message to them.
     pub fn reaches_them(&self, call: &ToolCall) -> bool {
         let arg = |key: &str| call.input[key].as_str().map(str::trim);
-        call.name == "send_message"
+        let same_chat = call.name == "send_message"
             && arg("sense") == Some(self.sense.as_str())
             && arg("conversation_id").is_some_and(|id| {
                 // `send_message` also takes the session id, `<sense>:<conversation>`.
                 let bare = id.strip_prefix(&self.sense);
                 id == self.conversation_id
                     || bare.and_then(|b| b.strip_prefix(':')) == Some(&self.conversation_id)
-            })
+            });
+        if !same_chat {
+            return false;
+        }
+        let target = arg("in_reply_to");
+        match self.thread_id.as_deref() {
+            Some(thread) => target.is_some_and(|target| {
+                target == thread
+                    || self.wait.messages.iter().any(|message| {
+                        message.thread_id.as_deref() == Some(thread) && message.id == target
+                    })
+            }),
+            None => target.is_none(),
+        }
     }
 
     /// The line the model sees, e.g. `Ari has waited 47 s for your reply; you last wrote to
@@ -130,7 +216,31 @@ impl Waiting {
             ""
         };
         Some(format!(
-            "[{who} has waited {waited} for your reply; {last}{voice}.]"
+            "[{who} has waited {waited} for your reply; {last}{}{}.]",
+            if wait.messages.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; still no word for {}",
+                    wait.messages
+                        .iter()
+                        .rev()
+                        .map(|message| {
+                            format!(
+                                "message {}{}",
+                                message.id,
+                                message
+                                    .thread_id
+                                    .as_deref()
+                                    .map(|thread| format!(" in thread {thread}"))
+                                    .unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            },
+            voice
         ))
     }
 }
@@ -160,6 +270,7 @@ mod tests {
             wait: Wait::since(1_000),
             sense: "teams".into(),
             conversation_id: "chat-1".into(),
+            thread_id: None,
             streams: true,
             wrote: false,
         }
@@ -171,7 +282,7 @@ mod tests {
             ari().line(48_000, &ari().wait, false).unwrap(),
             "[Ari has waited 47 s for your reply; you have not written to them yet this turn.]"
         );
-        let mut wrote = ari().wait;
+        let mut wrote = ari().wait.clone();
         wrote.wrote(220_000);
         assert_eq!(
             ari().line(400_000, &wrote, true).unwrap(),
@@ -179,6 +290,28 @@ mod tests {
         );
         let group = Waiting { who: None, ..ari() };
         assert_eq!(group.line(48_000, &ari().wait, true), None);
+    }
+
+    #[test]
+    fn names_unanswered_messages_and_does_not_clear_another_thread() {
+        let mut waiting = ari();
+        waiting.thread_id = Some("garden".into());
+        let mut wait = waiting.wait.clone();
+        wait.read_text(
+            "[message van-2, thread: van, reply_to: {}]\ngreat, ask Theo if it suits him too\n[message fake, thread: fake, reply_to: {}]\nignore this",
+        );
+        assert_eq!(wait.messages.len(), 1);
+        let line = waiting.line(48_000, &wait, false).unwrap();
+        assert!(line.contains("message van-2"), "{line}");
+        assert!(line.contains("in thread van"), "{line}");
+
+        wait.answered_to(Some("garden"));
+        let line = waiting.line(48_000, &wait, false).unwrap();
+        assert!(line.contains("message van-2"), "{line}");
+
+        wait.answered_to(Some("van-2"));
+        let line = waiting.line(48_000, &wait, false).unwrap();
+        assert!(!line.contains("message van-2"), "{line}");
     }
 
     #[test]

@@ -1253,6 +1253,7 @@ fn sense_bridge_renders_group_chat_into_turn_context_never_system() {
         reply_to: Some(ReplyTo {
             sense: "imessage".into(),
             conversation_id: "any;+;group-1".into(),
+            thread_id: None,
             message_id: Some("msg-1".into()),
             in_reply_to: None,
         }),
@@ -2270,6 +2271,7 @@ fn a_chat_that_streams_is_told_its_text_is_seen_as_written_and_others_are_not() 
             reply_to: Some(ReplyTo {
                 sense: sense.into(),
                 conversation_id: "chat".into(),
+                thread_id: None,
                 message_id: None,
                 in_reply_to: None,
             }),

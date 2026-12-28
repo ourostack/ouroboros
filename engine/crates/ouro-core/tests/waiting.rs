@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 struct Steps {
     clock: Arc<ManualClock>,
     /// When they send each message that joins the turn, during the step after it.
-    heard: Mutex<VecDeque<u64>>,
+    heard: Mutex<VecDeque<(u64, String)>>,
     steps: Mutex<VecDeque<(u64, Vec<ModelEvent>)>>,
 }
 
@@ -28,8 +28,8 @@ impl ModelExecutor for Steps {
         let now = self.clock.now_ms();
         self.clock.advance(at.saturating_sub(now));
         let mut heard = self.heard.lock().unwrap();
-        while let Some(sent) = heard.pop_front_if(|sent| *sent <= at) {
-            turn.steer_said("and this", Vec::new(), sent);
+        while let Some((sent, text)) = heard.pop_front_if(|(sent, _)| *sent <= at) {
+            turn.steer_said(text, Vec::new(), sent);
         }
         Ok(Box::new(events.into_iter().map(Ok)))
     }
@@ -66,6 +66,7 @@ fn ari(streams: bool) -> Waiting {
         wait: Wait::since(0),
         sense: "teams".into(),
         conversation_id: "c1".into(),
+        thread_id: None,
         streams,
         wrote: false,
     }
@@ -87,10 +88,23 @@ fn run_hearing(
     steps: Vec<(u64, Vec<ModelEvent>)>,
     heard: &[u64],
 ) -> (Vec<Message>, Vec<String>) {
+    let heard = heard
+        .iter()
+        .map(|sent| (*sent, "and this".to_string()))
+        .collect::<Vec<_>>();
+    run_hearing_text(waiting, streaming, steps, &heard)
+}
+
+fn run_hearing_text(
+    waiting: Option<Waiting>,
+    streaming: bool,
+    steps: Vec<(u64, Vec<ModelEvent>)>,
+    heard: &[(u64, String)],
+) -> (Vec<Message>, Vec<String>) {
     let clock = Arc::new(ManualClock::new(0));
     let model = Steps {
         clock: Arc::clone(&clock),
-        heard: Mutex::new(heard.iter().copied().collect()),
+        heard: Mutex::new(heard.iter().cloned().collect()),
         steps: Mutex::new(steps.into()),
     };
     let tools = Tools::default();
@@ -157,6 +171,19 @@ fn word(id: &str, fail: bool) -> (&str, &'static str, Value) {
     )
 }
 
+fn thread_word<'a>(id: &'a str, target: &str) -> (&'a str, &'static str, Value) {
+    (
+        id,
+        "send_message",
+        json!({
+            "sense": "teams",
+            "conversation_id": "c1",
+            "text": "on it",
+            "in_reply_to": target
+        }),
+    )
+}
+
 fn shell(id: &str) -> (&str, &'static str, Value) {
     (id, "shell", json!({"cmd": "ls"}))
 }
@@ -202,6 +229,41 @@ fn each_batch_says_how_long_they_have_waited_and_nothing_is_held() {
             "[Ari has waited 90 s for your reply; you last wrote to them 60 s ago. Only send_message reaches them now, so send anything more with it, then call rest.]",
         ]
     );
+}
+
+#[test]
+fn a_late_message_in_another_thread_stays_named_after_answering_this_thread() {
+    let mut waiting = ari(false);
+    waiting.thread_id = Some("garden".into());
+    let heard = [
+        (
+            5_000,
+            "[message garden-1, thread: garden, reply_to: {}]\nCan you water this?".into(),
+        ),
+        (
+            6_000,
+            "[message van-1, thread: van, reply_to: {}]\nWhat time does it arrive?".into(),
+        ),
+    ];
+    let (history, _) = run_hearing_text(
+        Some(waiting),
+        false,
+        vec![
+            (10_000, calls("", &[shell("s0")])),
+            (
+                20_000,
+                calls("", &[thread_word("garden-reply", "garden-1")]),
+            ),
+            (25_000, says("NO_REPLY")),
+        ],
+        &heard,
+    );
+    let line = lines(&history)
+        .into_iter()
+        .find(|line| line.contains("message van-1"))
+        .expect("the wait line names the unanswered van message");
+    assert!(line.contains("in thread van"), "{line}");
+    assert!(!line.contains("garden-1"), "{line}");
 }
 
 /// The wait of a message already answered went on counting when another came (ouroboros#3554).

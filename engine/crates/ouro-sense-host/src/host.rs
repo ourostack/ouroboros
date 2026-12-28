@@ -207,6 +207,7 @@ fn spoken(mime: &str) -> Option<&'static str> {
 
 /// The `transport_meta` key a burst's opening message keeps the id of its newest one under.
 const NEWEST_META: &str = "newest_message_id";
+const NEWEST_THREAD_META: &str = "newest_thread_id";
 
 /// The key that marks a burst not all written in one place: its messages answer different ones.
 const APART_META: &str = "written_apart";
@@ -2345,6 +2346,7 @@ impl Host {
             // A replay gathers them again, for the turn's saved steps may already hold them all.
             let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
             let (into, from) = (&mut job.params, next.params);
+            let newest_thread_id = from.thread_id.clone();
             let heading = heading(&from).map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(heading);
             let waited = next.waited.map(|text| ContentBlock::Text { text });
@@ -2361,9 +2363,11 @@ impl Host {
                 meta.insert(APART_META.into(), json!(true));
             }
             // Its newest message is the one to react to.
-            if let Some(id) = newer.remove("message_id") {
-                meta.insert(NEWEST_META.into(), id);
-            }
+            meta.insert(
+                NEWEST_META.into(),
+                newer.remove("message_id").unwrap_or(Value::Null),
+            );
+            meta.insert(NEWEST_THREAD_META.into(), json!(newest_thread_id));
             if let Some(Value::Array(lost)) = newer.remove("attachment_errors")
                 && let Value::Array(all) =
                     meta.entry("attachment_errors").or_insert_with(|| json!([]))
@@ -2988,17 +2992,25 @@ impl Host {
     /// The same for the message `p` that came in through `sense`.
     fn address(&self, sense: &str, p: &InboundParams, session_id: &str) -> Option<ReplyTo> {
         let sent_to = conv_key(&self.unprompted_transport(sense), &p.conversation_id);
-        let message_id = [NEWEST_META, "message_id"]
-            .iter()
-            .find_map(|key| p.transport_meta.get(*key).and_then(id_text));
+        let message_id = p
+            .transport_meta
+            .get(NEWEST_META)
+            .map(id_text)
+            .unwrap_or_else(|| p.transport_meta.get("message_id").and_then(id_text));
+        let thread_id = p
+            .transport_meta
+            .get(NEWEST_THREAD_META)
+            .map(id_text)
+            .unwrap_or_else(|| p.thread_id.clone());
         let threaded = p.transport_meta[APART_META] != true && reply_target(p).is_some();
         // A text another machine brought isn't in this one's Messages, so what it answers is all
         // its answer can go under.
         let brought = p.transport_meta.get("brought_by").and(reply_target(p));
         let under = message_id.clone().or(brought);
-        (session_id == sent_to).then(|| ReplyTo {
+        (session_id == session_of(&sent_to, p)).then(|| ReplyTo {
             sense: sense.into(),
             conversation_id: p.conversation_id.clone(),
+            thread_id,
             in_reply_to: under.filter(|_| threaded),
             message_id,
         })
@@ -3381,6 +3393,7 @@ impl Host {
         let to = ReplyTo {
             sense: ctx.job.sense_id.clone(),
             conversation_id: ctx.job.params.conversation_id.clone(),
+            thread_id: None,
             message_id: None,
             in_reply_to: None,
         };
@@ -4624,7 +4637,13 @@ impl Host {
         }
         let own = p.transport_meta.get("message_id").and_then(id_text);
         let own = own.map(|id| format!("message {id}"));
-        let said: Vec<_> = [own, edited.then(|| "edited".into()), answers]
+        let thread = p
+            .thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(|id| format!("thread: {id}"));
+        let said: Vec<_> = [own, thread, edited.then(|| "edited".into()), answers]
             .into_iter()
             .flatten()
             .collect();

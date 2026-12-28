@@ -54,6 +54,9 @@ pub struct TurnRequest {
 pub struct ReplyTo {
     pub sense: String,
     pub conversation_id: String,
+    /// The platform thread this message belongs to, distinct from the message it answers.
+    #[serde(default)]
+    pub thread_id: Option<String>,
     /// The platform id of the message the turn answers (the sense's `transport_meta.message_id`),
     /// which `in_reply_to` takes to answer it inline.
     pub message_id: Option<String>,

@@ -1616,8 +1616,8 @@ fn imessage_inline_replies_stay_in_the_conversation_and_say_what_they_answer() {
     let session = format!("imessage:{chat}");
     let expected: Vec<(String, String)> = [
         "what's for dinner?",
-        "[replying to message guid-1]\nand dessert?",
-        "[replying to message guid-1]\nstill that one",
+        "[thread: guid-1, replying to message guid-1]\nand dessert?",
+        "[thread: guid-1, replying to message guid-1]\n[replying to message guid-1]\nstill that one",
     ]
     .iter()
     .map(|t| (session.clone(), (*t).to_string()))
@@ -1702,6 +1702,7 @@ fn a_turn_gets_the_send_message_address_only_when_a_send_there_lands_in_its_sess
     let plain = ReplyTo {
         sense: "chat".into(),
         conversation_id: "c1".into(),
+        thread_id: None,
         message_id: Some("42".into()),
         in_reply_to: None,
     };

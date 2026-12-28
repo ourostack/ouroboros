@@ -85,7 +85,7 @@ pub(crate) fn waited(history: &[Message], key: &str) -> Option<ouro_core::waitin
         if let Some(turn) = turn_key(message) {
             own = turn == key;
         }
-        wait = message.wait.filter(|_| own).or(wait);
+        wait = message.wait.clone().filter(|_| own).or(wait);
     }
     wait
 }

@@ -205,11 +205,17 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("The person");
+    let thread_id = to.thread_id.clone();
+    let mut wait = ouro_core::waiting::Wait::since(since_ms);
+    if let Some(id) = to.message_id.as_ref() {
+        wait.read_message(id.clone(), thread_id.clone());
+    }
     Some(ouro_core::waiting::Waiting {
         who: waits.then(|| who.into()),
-        wait: ouro_core::waiting::Wait::since(since_ms),
+        wait,
         sense: to.sense.clone(),
         conversation_id: to.conversation_id.clone(),
+        thread_id,
         streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
     })
@@ -5451,6 +5457,9 @@ impl Daemon {
                 // What `in_reply_to` takes to answer this message inline.
                 lines.push(format!("message_id: {}", neutralize_turn_context_tags(id)));
             }
+            if let Some(id) = &to.thread_id {
+                lines.push(format!("thread_id: {}", neutralize_turn_context_tags(id)));
+            }
         }
         if seen_as_written(req) {
             lines.push(SEEN_AS_WRITTEN.into());
@@ -9296,6 +9305,7 @@ mod waiting_tests {
         req.reply_to = Some(ReplyTo {
             sense: sense.into(),
             conversation_id: "chat-1".into(),
+            thread_id: None,
             message_id: None,
             in_reply_to: None,
         });

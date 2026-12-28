@@ -36,6 +36,8 @@ pub(crate) struct Rest {
     clock: Arc<dyn Clock>,
     host: Option<Host>,
     reply: Option<ReplyTo>,
+    group: Option<ouro_sense_host::identity::GroupChat>,
+    agent: String,
     beside: bool,
     /// The phone call this turn is on. Whoever is on the line, the agent may leave it.
     call: Option<ReplyTo>,
@@ -49,6 +51,8 @@ pub(crate) struct Owed {
     message_id: Option<String>,
     /// Every message a burst joined, by the headings the host gave them.
     joined: Vec<String>,
+    /// The chat thread this message was written in, when there is one.
+    thread_id: Option<String>,
     inbound_key: Option<String>,
     text: String,
     ambiguous: bool,
@@ -66,6 +70,7 @@ impl Owed {
     pub(crate) fn new(
         message_id: Option<String>,
         inbound_key: Option<String>,
+        thread_id: Option<String>,
         who: &str,
         text: &str,
     ) -> Self {
@@ -73,6 +78,7 @@ impl Owed {
         Self {
             message_id,
             joined,
+            thread_id,
             inbound_key,
             text: format!("{who}: {text}"),
             // The host joins a burst with newlines.
@@ -82,13 +88,43 @@ impl Owed {
     }
 
     fn excerpt(&self, redactor: &SecretRedactor) -> String {
-        let text = redactor.redact(&self.text);
+        let identity = self
+            .message_id
+            .as_deref()
+            .map(|id| format!("message {id}"))
+            .into_iter()
+            .chain(
+                self.thread_id
+                    .as_deref()
+                    .map(|thread| format!("in thread {thread}")),
+            )
+            .collect::<Vec<_>>()
+            .join(" ");
+        let identity = if identity.is_empty() {
+            String::new()
+        } else {
+            format!("{identity}: ")
+        };
+        let text = redactor.redact(&format!("{identity}{}", self.text));
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        redactor
-            .redact(&neutralize_turn_context_tags(&flat))
-            .chars()
-            .take(180)
-            .collect()
+        let flat = redactor.redact(&neutralize_turn_context_tags(&flat));
+        let chars = flat.chars().collect::<Vec<_>>();
+        if chars.len() <= 180 {
+            return flat;
+        }
+        let marker_start = flat.find("[REDACTED");
+        let marker_end = marker_start
+            .and_then(|start| flat[start..].find(']').map(|end| (start, start + end + 1)));
+        if let Some((start, end)) = marker_end
+            && end > 180
+            && end - start < 180
+        {
+            let mut excerpt: String = chars.into_iter().take(180 - (end - start) - 1).collect();
+            excerpt.push('…');
+            excerpt.push_str(&flat[start..end]);
+            return excerpt;
+        }
+        chars.into_iter().take(180).collect()
     }
 }
 
@@ -172,6 +208,7 @@ impl ToolExecutor for WatchSends {
                 &outcome.content,
                 outcome.is_error,
                 Some((ctx, &call.id)),
+                None,
             );
         }
         outcome
@@ -202,11 +239,15 @@ impl Rest {
         content: &str,
         error: bool,
         live: Option<(&ToolContext, &str)>,
+        from_turn: Option<&str>,
     ) {
         let (Some(chat), Ok(to)) = (&self.reply, tools::destination(input)) else {
             return;
         };
         if to.sense != chat.sense || to.conversation_id != chat.conversation_id {
+            return;
+        }
+        if error && content.to_ascii_lowercase().starts_with("not sent") {
             return;
         }
         let confirmed = if error {
@@ -247,10 +288,33 @@ impl Rest {
                     || !receipt.is_some_and(|r| r["replayed"] == true))
         };
         let mut owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
+        let answered_thread = if confirmed {
+            to.in_reply_to.as_deref().and_then(|id| {
+                owed.iter()
+                    .find(|m| {
+                        !m.ambiguous
+                            && (m.message_id.as_deref() == Some(id)
+                                || m.joined.iter().any(|joined| joined == id)
+                                || m.thread_id.as_deref() == Some(id))
+                    })
+                    .and_then(|m| m.thread_id.clone())
+            })
+        } else {
+            None
+        };
         owed.retain_mut(|m| {
+            if confirmed && answered_thread.is_some() && m.thread_id == answered_thread {
+                return false;
+            }
             if let Some(id) = to.in_reply_to
                 && m.message_id.as_deref() != Some(id)
                 && !m.joined.iter().any(|joined| joined == id)
+            {
+                return true;
+            }
+            if confirmed
+                && to.in_reply_to.is_none()
+                && from_turn.is_some_and(|turn| m.inbound_key.as_deref() != Some(turn))
             {
                 return true;
             }
@@ -266,6 +330,48 @@ impl Rest {
             }
             true
         });
+    }
+
+    fn refresh_from_history(&self, session_id: &str) {
+        let Ok(Some(saved)) = self.store.session_history_blob(session_id) else {
+            return;
+        };
+        let Ok(history) = serde_json::from_str::<Vec<Message>>(&saved) else {
+            return;
+        };
+        let Some((_, latest, end)) = resume::span(&history, &self.key) else {
+            return;
+        };
+        let current = &history[latest..end];
+        let mut applied_sends = 0;
+        for end in 0..current.len() {
+            let additions = recent_exchange::owed_in_history(
+                &current[..=end],
+                self.reply.as_ref(),
+                self.group.as_ref(),
+                &self.agent,
+                self.clock.now_ms(),
+            );
+            {
+                let mut owed = self.owed.lock().unwrap_or_else(PoisonError::into_inner);
+                for message in additions {
+                    let duplicate =
+                        message.message_id.as_deref().is_some_and(|id| {
+                            owed.iter().any(|m| m.message_id.as_deref() == Some(id))
+                        }) || message.inbound_key.as_deref().is_some_and(|key| {
+                            owed.iter().any(|m| m.inbound_key.as_deref() == Some(key))
+                        });
+                    if !duplicate {
+                        owed.push(message);
+                    }
+                }
+            }
+            let sends = send_results(&current[..=end]).collect::<Vec<_>>();
+            for (input, content, error) in sends.iter().skip(applied_sends) {
+                self.note_send(input, content, *error, None, Some(&self.key));
+            }
+            applied_sends = sends.len();
+        }
     }
 
     pub(crate) fn decision(&self, hooks: &ouro_core::hooks::Hooks) -> Option<RestDecision> {
@@ -287,6 +393,8 @@ impl Rest {
             key,
             host: None,
             reply: None,
+            group: None,
+            agent: String::new(),
             beside: false,
             call: None,
             owed: Mutex::default(),
@@ -342,7 +450,8 @@ impl Rest {
                         Value::Number(id) => Some(id.to_string()),
                         _ => None,
                     };
-                    let mut pending = Owed::new(id, Some(m.inbound_key), who, text);
+                    let thread_id = p["thread_id"].as_str().map(str::to_string);
+                    let mut pending = Owed::new(id, Some(m.inbound_key), thread_id, who, text);
                     if m.last_error.as_deref() == Some(REPLY_UNCONFIRMED) {
                         pending.reply = Reply::Unconfirmed;
                     }
@@ -397,6 +506,8 @@ impl Rest {
             call: req.reply_to.clone().filter(on_call),
             host,
             reply: req.reply_to.clone().filter(|_| req.trust >= Trust::Friend),
+            group: req.group.clone(),
+            agent: daemon.bundle().agent.name.clone(),
             beside: req.beside.is_some(),
             owed: Mutex::new(owed),
             has_copies: daemon.copies().is_some(),
@@ -413,7 +524,7 @@ impl Rest {
                 .filter(|part| resume::turn_key(&part[0]) == Some(id))
             {
                 for (input, content, error) in send_results(attempt) {
-                    rest.note_send(input, content, error, None);
+                    rest.note_send(input, content, error, None, Some(id));
                 }
             }
         }
@@ -484,6 +595,7 @@ impl ToolExecutor for Rest {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.refresh_from_history(&ctx.session_id);
         let reason = call.input["reason"].as_str().unwrap_or_default();
         if call.input.as_object().is_some_and(|args| {
             args.keys()
@@ -556,5 +668,53 @@ impl ToolExecutor for Rest {
             via_hook: false,
         });
         ToolOutcome::ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ouro_core::{Role, waiting::Wait};
+    use ouro_mind::prompt::attach_turn_context;
+
+    #[test]
+    fn rest_names_a_message_steered_during_a_tool_result() {
+        let mut opening = attach_turn_context(
+            &Message::user_text("I will check."),
+            "time_utc: 2025-12-10T09:00:00Z\nsense: teams\nsender: Pat (friend_id: f-1)\ntrust: Friend",
+        );
+        opening.id = Some("turn:opening".into());
+        let mut wait = Wait::since(0);
+        wait.read_message("van-7".into(), Some("van-thread".into()));
+        let history = [
+            opening,
+            Message {
+                role: Role::User,
+                content: vec![
+                    ouro_core::ContentBlock::ToolResult {
+                        tool_use_id: "t1".into(),
+                        content: "tool finished".into(),
+                        is_error: false,
+                        cache_control: None,
+                        media: Vec::new(),
+                    },
+                    ouro_core::ContentBlock::text(
+                        "[message van-7, thread: van-thread, reply_to: van-thread]\nCan you tell me when the van arrives?",
+                    ),
+                ],
+                id: None,
+                read_notes: Vec::new(),
+                wait: Some(wait),
+                proactive_outbound: false,
+                removed: None,
+            },
+        ];
+        let owed = recent_exchange::owed_in_history(&history, None, None, "Blue", 0);
+        let output = reminders(&owed, &SecretRedactor::new(), true);
+        assert!(
+            output[0].1.contains("message van-7 in thread van-thread"),
+            "{}",
+            output[0].1
+        );
     }
 }

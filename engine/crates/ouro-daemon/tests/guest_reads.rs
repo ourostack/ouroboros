@@ -586,6 +586,7 @@ fn the_social_picture_is_for_the_agents_own_turns() {
         turn.reply_to = Some(ouro_sense_host::runner::ReplyTo {
             sense: "chat".into(),
             conversation_id: "sam".into(),
+            thread_id: None,
             message_id: None,
             in_reply_to: None,
         });

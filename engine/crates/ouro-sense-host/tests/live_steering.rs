@@ -1553,6 +1553,39 @@ fn a_turn_is_addressed_to_the_thread_it_was_written_in() {
 }
 
 #[test]
+fn an_apart_burst_keeps_the_newest_message_thread() {
+    let addressed = Arc::new(Mutex::new(Vec::new()));
+    let seen = addressed.clone();
+    let runner = Scripted::new(move |req, _| {
+        seen.lock().unwrap().push(req.reply_to.as_ref().map(|to| {
+            (
+                to.message_id.clone(),
+                to.thread_id.clone(),
+                to.in_reply_to.clone(),
+            )
+        }));
+        TurnReply::Text("noted".into())
+    });
+    let rig = rig_with(runner, |c| c.settle_ms = SETTLE_MS);
+    let (client, _) = connected(&rig, typing_caps());
+    for (id, thread, root) in [
+        ("garden-1", "garden", "garden-root"),
+        ("van-1", "van", "van-root"),
+    ] {
+        let mut message = inbound("imessage", "c1", "alice-ext", id, "Please check this.");
+        message.thread_id = Some(thread.into());
+        message.transport_meta = json!({"message_id": id, "reply_to": {"message_id": root}});
+        client.send_inbound(&message).unwrap();
+    }
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        *addressed.lock().unwrap(),
+        [Some((Some("van-1".into()), Some("van".into()), None))]
+    );
+    client.shutdown();
+}
+
+#[test]
 fn a_photo_and_its_question_are_one_turn() {
     let rig = burst_rig(SETTLE_MS);
     let (client, rec) = connected(&rig, typing_caps());

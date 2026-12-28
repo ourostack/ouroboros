@@ -5775,7 +5775,7 @@ fn deliver_steering(
     wait: &mut Option<Wait>,
 ) -> Result<(), TurnError> {
     let (count, read_before, blocks) = deps.cancel.preview_guidance();
-    let mut waits = *wait;
+    let mut waits = wait.clone();
     if let Some(waits) = &mut waits {
         let now_ms = deps.clock.now_ms();
         for sent_ms in deps.cancel.said(count) {
@@ -5786,10 +5786,16 @@ fn deliver_steering(
                 sent_ms.min(now_ms)
             });
         }
+        for text in blocks.iter().filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }) {
+            waits.read_text(text);
+        }
     }
     let before = history.len();
     let tail = history.last().map_or(0, |m| m.content.len());
-    let waited = history.last().and_then(|m| m.wait);
+    let waited = history.last().and_then(|m| m.wait.clone());
     push_user_blocks(history, blocks);
     let mut prior_ids = None;
     let result = (|| {
@@ -5808,7 +5814,7 @@ fn deliver_steering(
             ));
         }
         if let Some(last) = history.last_mut() {
-            last.wait = waits;
+            last.wait = waits.clone();
         }
         persist_step(history, dctx.commit_history, dctx.ownership_fence)?;
         // The host records which messages this checkpoint contains by counting
@@ -5861,7 +5867,7 @@ fn drive(
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
     // How long the person this turn answers (`cfg.waiting`) has waited.
-    let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
+    let mut wait = cfg.waiting.as_ref().map(|w| w.wait.clone());
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
     // An earlier attempt's word that its steps don't time.
@@ -6181,6 +6187,7 @@ fn drive(
                 ran_tool = true;
                 if let (Some(w), Some(wait)) = (&cfg.waiting, &mut wait) {
                     let now = deps.clock.now_ms();
+                    heard_waiting_messages(w, wait, &calls, &results);
                     if spoke_to(w, &calls, &results) {
                         wait.wrote(now);
                         wrote = true;
@@ -6189,7 +6196,7 @@ fn drive(
                 }
                 results.extend(go_on(&calls));
                 history.push(Message {
-                    wait,
+                    wait: wait.clone(),
                     ..Message::user(results)
                 });
                 commit_step(
@@ -6324,6 +6331,29 @@ fn spoke_to(w: &Waiting, calls: &[ToolCall], results: &[ContentBlock]) -> bool {
                 if *tool_use_id == c.id && !is_error)
         })
     })
+}
+
+fn heard_waiting_messages(
+    w: &Waiting,
+    wait: &mut Wait,
+    calls: &[ToolCall],
+    results: &[ContentBlock],
+) {
+    for call in calls.iter().filter(|call| {
+        call.name == "send_message"
+            && call.input["sense"]
+                .as_str()
+                .is_some_and(|s| s.trim() == w.sense)
+            && call.input["conversation_id"]
+                .as_str()
+                .is_some_and(|id| id.trim() == w.conversation_id)
+            && results.iter().any(|result| {
+                matches!(result, ContentBlock::ToolResult { tool_use_id, is_error: false, .. }
+                    if *tool_use_id == call.id)
+            })
+    }) {
+        wait.answered_to(call.input["in_reply_to"].as_str());
+    }
 }
 
 /// Whether the last batch in `history`, an approved call's among them, wrote to them.

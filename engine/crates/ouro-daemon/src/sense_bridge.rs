@@ -1221,6 +1221,7 @@ mod observation_tests {
         req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
             sense: "imessage".into(),
             conversation_id: "club".into(),
+            thread_id: None,
             message_id: Some("one".into()),
             in_reply_to: None,
         });

@@ -316,6 +316,7 @@ mod tests {
         req.reply_to = Some(ReplyTo {
             sense: "imessage".into(),
             conversation_id: "chat1".into(),
+            thread_id: None,
             message_id: Some("m1".into()),
             in_reply_to: None,
         });

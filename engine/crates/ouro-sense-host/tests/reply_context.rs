@@ -315,7 +315,10 @@ fn a_thread_without_reply_to_still_names_the_message() {
     p.thread_id = Some("root-9".into());
     chat.client.send_inbound(&p).unwrap();
     assert!(chat.rig.host.wait_idle(T));
-    assert_eq!(chat.last(), "[replying to message root-9]\nthat");
+    assert_eq!(
+        chat.last(),
+        "[thread: root-9, replying to message root-9]\nthat"
+    );
     chat.client.shutdown();
 }
 

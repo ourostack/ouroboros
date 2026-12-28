@@ -459,6 +459,7 @@ fn rest_hook_receives_the_bound_chat_and_the_decision_even_without_a_tapback_tra
     req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
         sense: "imessage".into(),
         conversation_id: "club".into(),
+        thread_id: None,
         message_id: Some("one".into()),
         in_reply_to: None,
     });
