@@ -712,6 +712,23 @@ fn a_planned_restart_wakes_nobody_and_one_that_hangs_still_does() {
 }
 
 #[test]
+fn a_finished_restart_does_not_hide_a_later_outage() {
+    let mut seen = Seen {
+        agent: Some("pip".into()),
+        link_broken: true,
+        planned: 15,
+        ..Seen::default()
+    };
+    let mut miss = |runs| observe(&mut seen, &mini(), false, &|| runs, &|_| None);
+    // The link stays broken and the daemon runs, then the machine freezes and says nothing.
+    for _ in 0..5 {
+        assert_eq!(miss(Some(true)), None);
+    }
+    let dark = (1..=30).find(|_| miss(None).is_some());
+    assert_eq!(dark, Some(DARK_AFTER));
+}
+
+#[test]
 fn a_restart_is_known_by_its_command_line_and_its_agent() {
     let of = |bundle: &str| format!("/opt/ouro-v2 restart --bundle {bundle} --replacing 12");
     for restart in [

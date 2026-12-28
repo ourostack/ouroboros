@@ -501,7 +501,12 @@ pub fn observe(
     // One that was down comes back daemon first, so its senses get time to follow.
     let up = if seen.dark { hold } else { SETTLED };
     if runs == Some(true) && seen.ran >= up {
-        if seen.link_broken || shipping(seen, peer, seen.misses, commands) {
+        if seen.link_broken {
+            // Its daemon runs, so planned work seen earlier doesn't explain a later silence.
+            seen.planned = 0;
+            return None;
+        }
+        if shipping(seen, peer, seen.misses, commands) {
             return None;
         }
         // Told already where to look, which the daemon's answer doesn't change.
