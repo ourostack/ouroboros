@@ -65,7 +65,7 @@ pub(super) fn buys(name: &str) -> bool {
     let has = |any: &[&str]| words.iter().any(|w| any.contains(&w.as_str()));
     let undoes = [
         "cancel", "refund", "delete", "remove", "void", "update", "edit", "preview", "quote",
-        "set", "sort", "change", "close",
+        "set", "sort", "change", "close", "link",
     ];
     // Not every server marks what only reads.
     let reads = [
@@ -770,6 +770,7 @@ mod tests {
             "order_status",
             "listPurchases",
             "send_payment_reminder",
+            "create_payment_link",
             "checkout-branch",
             "",
         ] {
