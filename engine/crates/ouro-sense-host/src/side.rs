@@ -106,6 +106,9 @@ struct Followed {
     wait_ms: u64,
     /// The side turns that were on it, by key, oldest first.
     sides: Vec<String>,
+    /// Whether the last of them stopped for something newer from its sender, whose answer is to
+    /// cover this too.
+    gave_way: bool,
 }
 
 impl Followed {
@@ -149,6 +152,7 @@ impl Unheard {
             since_ms,
             wait_ms,
             sides: job.side_turn.iter().cloned().collect(),
+            gave_way: false,
             job,
         });
     }
@@ -221,7 +225,8 @@ struct Errand {
     guessed: bool,
     /// Whether someone else told it to wait and it does.
     held_by_other: bool,
-    /// What else they wrote that waits for that paused turn, oldest first.
+    /// What else they wrote that this answer is to cover, oldest first: all that waits for a
+    /// paused turn, and what the side turn before gave way on.
     earlier: Vec<Job>,
 }
 
@@ -239,6 +244,13 @@ impl Errand {
 }
 
 impl Job {
+    /// Whether the same person wrote `other`, where the same session answers.
+    fn same_writer(&self, other: &Self, ck: &str) -> bool {
+        self.sense_id == other.sense_id
+            && self.params.sender_external_id == other.params.sender_external_id
+            && session_of(ck, &self.params) == session_of(ck, &other.params)
+    }
+
     /// Marks it as taken by a side turn, for whichever turn reads it. Returns the words it steered
     /// with, and those it does now. `None` when it steered with none, or was taken before.
     fn take(&mut self) -> Option<(String, String)> {
@@ -464,19 +476,15 @@ impl Conv {
     fn errand(&mut self, ck: &str, now_ms: u64) -> Option<Errand> {
         let (since_ms, first) = self.unheard.first()?;
         let (first, again) = (first.clone(), self.unheard.waiting.is_empty());
-        let theirs = session_of(ck, &first.params);
-        let same = |job: &Job| {
-            job.sense_id == first.sense_id
-                && job.params.sender_external_id == first.params.sender_external_id
-                && session_of(ck, &job.params) == theirs
-        };
+        let same = |job: &Job| job.same_writer(&first, ck);
         let (jobs, others) = std::mem::take(&mut self.unheard.waiting)
             .into_iter()
             .partition::<Vec<_>, _>(|(_, job)| same(job));
         self.unheard.waiting = others;
         let paused = self.turn.paused_for(&first, ck);
         let earlier = (self.unheard.followed.iter())
-            .filter(|followed| paused.is_some() && !again && same(&followed.job));
+            .filter(|followed| (paused.is_some() || followed.gave_way) && !again)
+            .filter(|followed| same(&followed.job));
         let (mut sides, mut had) = (Vec::<String>::new(), Vec::new());
         let mut had_by = |keys: &[String]| {
             for side in keys {
@@ -946,8 +954,6 @@ impl Host {
         let gave_way = ended == "gave way";
         let wait_ms = match ended {
             "said" | "said nothing" | "overtaken" => NEWS_AFTER_MS,
-            // They wrote again, and the answer to that covers these.
-            _ if gave_way && errand.paused.is_some() => NEWS_AFTER_MS,
             _ if went() => NEWS_AFTER_MS,
             _ => 0,
         };
@@ -957,6 +963,11 @@ impl Host {
         self.on_conv(ck, |conv| {
             conv.unheard.following = None;
             conv.unheard.answering_pause = None;
+            let first = &errand.jobs[0];
+            let mut waiting = conv.unheard.waiting.iter();
+            let newer = gave_way && waiting.any(|(_, job)| job.same_writer(first, ck));
+            // The answer to what they wrote since covers these.
+            let wait_ms = if newer { NEWS_AFTER_MS } else { wait_ms };
             // One that gave way said nothing since they wrote, so they don't wait any longer.
             for (came, _) in conv.unheard.waiting.iter_mut().filter(|_| !gave_way) {
                 *came = (*came).max(now + 1);
@@ -964,6 +975,7 @@ impl Host {
             for followed in &mut conv.unheard.followed {
                 followed.since_ms = now + 1;
                 if had.contains(&followed.job.key) {
+                    followed.gave_way = newer;
                     if gave_way && errand.again {
                         followed.wait_ms /= 2;
                     }

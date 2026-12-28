@@ -1394,6 +1394,94 @@ fn a_side_turn_about_a_pause_gives_way_to_what_they_write_next() {
     chat.end(&gate);
 }
 
+/// Her "carry on" is answered, but so is the question it cut short.
+#[test]
+fn a_question_that_carry_on_cut_short_is_still_answered() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    chat.nora("k1", "copy the photos over");
+    gate.wait_reached(1);
+    chat.nora("k2", "stop");
+    chat.beside.release();
+    wait_for("its end", || ended(&chat.rig) == ["said"]);
+    chat.nora("k3", "which photos are left?");
+    chat.beside.wait_reached(2);
+    chat.nora("k4", "carry on");
+    wait_for("it to be read", || told(&chat.rig) >= 4);
+    (0..9).for_each(|_| chat.beside.release());
+    wait_for("it to give way", || {
+        ended(&chat.rig) == ["said", "gave way"]
+    });
+    chat.pass(31);
+    let asked = chat.side(3);
+    assert!(wrote(&asked).contains("carry on"), "{asked}");
+    let question = "Earlier they wrote: \"which photos are left?\"";
+    assert!(asked.contains(question), "{asked}");
+    chat.end(&gate);
+}
+
+/// What Bob writes stops her side turn too, and his answer tells her nothing.
+#[test]
+fn whoever_paused_it_is_told_soon_though_someone_else_wrote() {
+    let (gate, beside) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let sides = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (busy, wait, asked) = (gate.clone(), beside.clone(), sides.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id != SIDE {
+            busy.pass();
+            return TurnReply::Silent;
+        }
+        let nth = {
+            let mut asked = asked.lock().unwrap();
+            asked.push(req.text.clone());
+            asked.len()
+        };
+        if nth == 1 {
+            return TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "the model is out".into(),
+            };
+        }
+        wait.pass();
+        TurnReply::Text(format!("side: {nth}"))
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| c.settle_ms = 0);
+    let (client, _) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let say = |from: &str, key: &str, text: &str| {
+        let mut said = inbound("chat-dm", "c1", from, key, text);
+        said.transport_meta = json!({"is_group": true});
+        client.send_inbound(&said).unwrap();
+    };
+    say("alice-ext", "k1", "testagent, copy the photos over");
+    gate.wait_reached(1);
+    say("alice-ext", "k2", "testagent, stop");
+    wait_for("the first to fail", || ended(&rig) == ["failed"]);
+    clock.advance(31 * SEC);
+    beside.wait_reached(1);
+    say("bob-ext", "k3", "testagent, book the van");
+    wait_for("it to be read", || told(&rig) >= 3);
+    (0..9).for_each(|_| beside.release());
+    wait_for("it to give way", || ended(&rig).len() == 2);
+    clock.advance(31 * SEC);
+    wait_for("his answer", || ended(&rig).len() == 3);
+    clock.advance(31 * SEC);
+    wait_for("hers", || ended(&rig).len() == 4);
+    assert_eq!(ended(&rig), ["failed", "gave way", "said", "said"]);
+    let sides = sides.lock().unwrap().clone();
+    assert!(wrote(&sides[2]).contains("book the van"), "{}", sides[2]);
+    assert!(wrote(&sides[3]).contains("testagent, stop"), "{}", sides[3]);
+    (0..9).for_each(|_| gate.release());
+    assert!(rig.host.wait_idle(T));
+    client.shutdown();
+}
+
 /// A sentence the turn was still writing doesn't say that the work waits.
 #[test]
 fn what_a_paused_turn_still_wrote_does_not_silence_its_side_turn() {
