@@ -867,8 +867,6 @@ fn a_command_a_signal_ended_has_the_code_a_shell_gives() {
     assert_eq!(out.exit_code, Some(137), "{out:?}");
 }
 
-/// As the owner and in a Friend's profile: exit codes are GNU's, and a command that starts others
-/// is stopped with them, so nothing holds the output open.
 /// The width and height are read outside the sandbox: `sips` exits 0 on a picture it broke.
 #[cfg(target_os = "macos")]
 #[test]
@@ -900,6 +898,8 @@ fn macos_commands_convert_an_iphone_photo() {
     }
 }
 
+/// As the owner and in a Friend's profile: exit codes are GNU's, and a command that starts others
+/// is stopped with them, so nothing holds the output open.
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_commands_have_a_timeout() {
