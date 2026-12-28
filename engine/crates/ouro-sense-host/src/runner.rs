@@ -283,6 +283,12 @@ pub trait TurnRunner: Send + Sync {
         true
     }
 
+    /// Whether the model's provider refused the agent's sign-in when a turn last asked it, so
+    /// messages wait unanswered. Senses are told with each heartbeat.
+    fn model_refused(&self) -> bool {
+        false
+    }
+
     /// A durable runner can confirm a prior send when a restart separated the turn's
     /// last model step from delivery of its receipt.
     fn already_sent(&self, _session: &str, _key: &str, _to: &ReplyTo) -> Result<bool, String> {

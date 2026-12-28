@@ -46,6 +46,8 @@ struct Net {
     cut: Mutex<HashSet<(String, String)>>,
     /// Machines whose own sense-teams fails its proof.
     broken: Mutex<HashSet<String>>,
+    /// Machines whose model provider refuses the agent's sign-in.
+    refused: Mutex<HashSet<String>>,
     /// Every address any copy asked.
     probed: Mutex<Vec<String>>,
 }
@@ -79,6 +81,10 @@ impl Look for Fake {
 
     fn controller(&self) -> Controller {
         *lock(&self.controller)
+    }
+
+    fn model_refused(&self) -> bool {
+        lock(&self.net.refused).contains(&self.machine)
     }
 
     fn read(&self, bot: &Bot) -> Result<String, Unread> {
@@ -721,4 +727,57 @@ fn a_lone_copy_tells_each_step_of_a_move_without_waiting_for_its_next_seldom_not
     let before = refs();
     w.pass(5 * MINUTE, &[&mini]);
     assert_eq!(refs(), before);
+}
+
+#[test]
+fn a_copy_whose_model_refuses_its_sign_in_says_so_and_is_named_for_no_handoff() {
+    let w = World::new();
+    let (mini, studio, attic) = (w.copy("mini"), w.copy("studio"), w.copy("attic"));
+    let all = [&mini, &studio, &attic];
+    w.pass(5 * MINUTE, &all);
+    lock(&w.net.refused).insert("mini".into());
+    w.pass(5 * MINUTE, &all);
+
+    // The holder's address works and still answers Teams, so it isn't lost: it isn't ready.
+    let word = w.says(&mini);
+    assert_eq!(word["verdict"]["kind"], "here");
+    assert_eq!(word["proved"], true);
+    assert_eq!(word["model_login_rejected"], true);
+    assert_eq!(word["why"], "sense_unhealthy");
+    assert_eq!(studio.verdict(), held("mini", Some(true), true));
+    // It says nothing when there is nothing to say, so older copies read the note as before.
+    assert!(w.says(&studio).get("model_login_rejected").is_none());
+
+    // First in line or not, a copy that would answer nobody isn't named to take Teams.
+    let first = first_of(&["studio", "attic"]);
+    let other = if first == "studio" { "attic" } else { "studio" };
+    lock(&w.net.refused).insert(first.into());
+    w.lose("mini");
+    let looks_from = if first == "studio" { &attic } else { &studio };
+    assert!(
+        w.until_lost(10 * MINUTE, looks_from, &[&studio, &attic])
+            .is_some()
+    );
+    let Verdict::Lost { first: named, .. } = looks_from.verdict() else {
+        panic!("{:?}", looks_from.verdict())
+    };
+    assert_eq!(named.as_deref(), Some(other));
+    // It can still tell that the holder is lost, and names the same one.
+    let refused = if first == "studio" { &studio } else { &attic };
+    let Verdict::Lost { first: named, .. } = refused.verdict() else {
+        panic!("{:?}", refused.verdict())
+    };
+    assert_eq!(named.as_deref(), Some(other));
+    // With every copy left refused, Teams is still said to be down, and nobody is named.
+    lock(&w.net.refused).insert(other.into());
+    w.pass(5 * MINUTE, &[&studio, &attic]);
+    assert!(matches!(
+        refused.verdict(),
+        Verdict::Lost { first: None, .. }
+    ));
+
+    lock(&w.net.refused).clear();
+    w.pass(5 * MINUTE, &[&studio, &attic]);
+    let back = if first == "studio" { &studio } else { &attic };
+    assert!(back.endpoint.word().unwrap().ready());
 }
