@@ -1107,6 +1107,16 @@ impl Host {
         open.map(|(chat, _)| chat.clone()).collect()
     }
 
+    /// The most trust a message through this sense can run with, whoever sent it. `None` for a
+    /// sense the host wasn't given.
+    pub fn most_trust(&self, sense_id: &str) -> Option<Trust> {
+        let binding = self.inner.config.binding(sense_id)?;
+        let ceilings = binding.transports.iter().map(|t| t.trust_ceiling);
+        ceilings
+            .max()
+            .map(|c| ouro_core::exec::effective_trust(Trust::Family, c))
+    }
+
     /// Whether the connected sense declared `action` at its handshake.
     pub fn offers(&self, sense_id: &str, action: ActionName) -> bool {
         lock(&self.inner.links).get(sense_id).is_some_and(|l| {

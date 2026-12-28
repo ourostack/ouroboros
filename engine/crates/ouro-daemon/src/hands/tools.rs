@@ -24,6 +24,7 @@ use crate::hands::mcp_client::McpClientTools;
 use crate::hands::memory_tools::MemoryTools;
 use crate::hands::messages::MessagesTools;
 use crate::hands::outbound_record::{OutboundRecorder, Sent, SessionRecord, note_read, sent_text};
+use crate::hands::self_facts::{self, LanesNow};
 use crate::heart::copies::{Copies, For, SessionMachine, same_chat};
 use crate::heart::monitors::OwnJobs;
 use crate::heart::schedule_tools::{HabitRunnerSlot, ScheduleTools, cards_of};
@@ -86,7 +87,7 @@ const ALLOWED_SANDBOX_PROFILES: &[&str] = &["inherit", "workspace", "strict", "d
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeIntrospection {
     pub agent_name: String,
-    pub lanes: Value,
+    pub(crate) lanes: Option<LanesNow>,
     pub configured_senses: BTreeMap<String, bool>,
     pub habit_runner: HabitRunnerSlot,
 }
@@ -177,6 +178,29 @@ fn handed_over(sense: &str, conversation_id: &str, note: &str) -> String {
         "note": note,
     })
     .to_string()
+}
+
+/// Takes out of `sense_status` what tells a guest of the owner's machines, folders and servers.
+fn without_private_details(status: &mut Value) {
+    let mut drop = |at: &str, keys: &[&str]| {
+        if let Some(Value::Object(part)) = status.pointer_mut(at) {
+            part.retain(|key, _| !keys.contains(&key.as_str()));
+        }
+    };
+    drop("/session", &["session_id"]);
+    drop("/senses", &["socket_path"]);
+    drop("/mcp_servers", &["servers", "diagnostics"]);
+    drop("/database", &["path"]);
+    for entry in status["senses"]["entries"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        entry["connected_on"] = json!(!entry["connected_on"].is_null());
+        if let Some(health) = entry["health"].as_object_mut() {
+            health.remove("detail");
+        }
+    }
 }
 
 fn infer_session_sense(session_id: &str) -> String {
@@ -1710,8 +1734,15 @@ impl DaemonTools {
             } else {
                 "disabled".into()
             };
+            let vouches = host
+                .as_ref()
+                .is_some_and(|h| h.offers(name, ActionName::PersonVouch));
+            let most_trust = host.as_ref().and_then(|h| h.most_trust(name));
             sense_entries.push(json!({
                 "id": name,
+                "let_in": ouro_sense_host::identity::let_in(name, vouches),
+                "most_trust": most_trust.map(Trust::as_str),
+                "carried_by": self_facts::carried_by(name, &self.bundle_root),
                 "enabled": enabled,
                 "connected": connected,
                 "status": status,
@@ -1755,7 +1786,9 @@ impl DaemonTools {
         } else {
             self.runtime_info.agent_name.clone()
         };
-        let payload = json!({
+        let lanes = self.runtime_info.lanes.as_ref();
+        let guest = ctx.trust.is_guest();
+        let mut payload = json!({
             "engine": {"name": ENGINE_NAME, "version": ENGINE_VERSION},
             "agent": agent,
             "session": {
@@ -1764,7 +1797,14 @@ impl DaemonTools {
                 "effective_trust": ctx.trust.as_str(),
                 "subagent_depth": ctx.subagent_depth,
             },
-            "lanes": self.runtime_info.lanes,
+            "lanes": lanes.map(LanesNow::report),
+            "who_can_reach_you": self_facts::who_can_reach(&PolicyEngine::default()),
+            "where_it_goes": self_facts::where_it_goes(
+                &self.bundle_root,
+                lanes,
+                self.clock.now_ms(),
+                guest,
+            ),
             "senses": {
                 "paused": paused,
                 "socket_path": sock_path.display().to_string(),
@@ -1776,6 +1816,9 @@ impl DaemonTools {
             "friction": crate::nerves::friction::Backlog::scan(&self.bundle_root).summary(),
             "database": db_stats,
         });
+        if guest {
+            without_private_details(&mut payload);
+        }
         let scrubbed = self.redactor.redact_value(&payload);
         Ok(self.redactor.redact(&scrubbed.to_string()))
     }
@@ -2044,7 +2087,7 @@ impl ToolExecutor for DaemonTools {
             .with_effect(Effect::Read, false),
             ToolDescriptor::new(
                 "sense_status",
-                "The daemon's live state as JSON: senses and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, the model lanes, the friction backlog, and `state/ouro.db` size and row counts. Secrets are redacted.",
+                "Look here before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up. The daemon's live state as JSON: who can start a turn and what each trust may do (`who_can_reach_you`), which companies and copies a chat reaches (`where_it_goes`), senses with who they let in and their health, pause switches, MCP servers, plugins and skills, this session's sense and trust, the model lanes, the friction backlog, and `state/ouro.db` size and row counts. `not_known` lists what it can't tell: say so instead of guessing. Secrets are redacted, and a guest's turn gets no paths or machine names.",
                 json!({
                     "type": "object",
                     "properties": {}
@@ -2297,8 +2340,15 @@ impl BundleExtensions {
             .collect()
     }
 
-    /// The plugins and skills, as `sense_status` shows them.
-    pub fn report(&self) -> Value {
+    /// The plugins and skills, as `sense_status` shows them. A guest gets only how many: their
+    /// problems and notes can name folders on this machine.
+    pub fn report(&self, guest: bool) -> Value {
+        if guest {
+            return json!({
+                "plugins_count": self.plugins.len(),
+                "skills_count": self.skill_names().len(),
+            });
+        }
         let plugins = self.plugins.iter().map(|p| {
             json!({
                 "name": p.name,
