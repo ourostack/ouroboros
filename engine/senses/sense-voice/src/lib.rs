@@ -1,5 +1,5 @@
 //! Voice sense (`sense-voice`): phone calls over Twilio Media Streams, with OpenAI Realtime as
-//! the call's ears and voice, built strictly on `ouro-sense-sdk` and `ouro-voice-sense`.
+//! the call's ears and, unless a speech model reads the replies, its voice, built strictly on `ouro-sense-sdk` and `ouro-voice-sense`.
 //!
 //! Places calls (`voice_place_call`) that land on the same media path as incoming ones, wires
 //! typed Sense Protocol host->plugin call-control frames (`voice_pass`, `voice_send_dtmf`,
@@ -22,6 +22,7 @@ pub mod media_stream;
 mod numbers;
 pub mod realtime;
 pub mod server;
+pub mod speech;
 pub mod twilio;
 
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
