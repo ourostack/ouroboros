@@ -45,7 +45,7 @@ echo "Replay exit: $?"
 ```
 
 1. **Replay succeeds, but the tips conflict.** Preserve both intents in a new commit on the PR branch. For example, if both sides picked the same default and a later PR commit changed it again, keep `main`'s default and move the PR's override to the caller. Run both checks again.
-2. **Both exit 0.** Compare the tree from `merge-tree` with the new commit in replay's `update <ref> <new> <old>` line: `git diff --exit-code <tree> <new>`. If there's no replay result or the trees differ, use a [replacement](#replacement). Only after an empty diff and the [publication checks](#before-publishing), push the follow-up with `git push origin HEAD:refs/heads/<PR-branch>`. If refused, don't force it.
+2. **Both exit 0.** If there's no replay result, use a [replacement](#replacement). Compare the tree from `merge-tree` with the new commit in replay's `update <ref> <new> <old>` line: `git diff --exit-code <tree> <new>`. If the trees differ, use a replacement unless replay skipped a [saved resolution you are authorized to preserve](#authorized-rewrite-on-the-same-pr). Only after an empty diff and the [publication checks](#before-publishing), push the follow-up with `git push origin HEAD:refs/heads/<PR-branch>`. If refused, don't force it.
 3. **Replay conflicts (exit 1).** A normal push retains the commit where replay stopped. The queue won't reach a later fix. Use a [replacement](#replacement) unless the following exception applies.
 
 ### Authorized rewrite on the same PR
@@ -56,7 +56,12 @@ Check the repository rules already on `main` and the [Desk `git-hygiene` rule](h
 
 Only the exclusive writer of this PR branch can use this route. Before rebasing, match your own last push receipt to the live PR head, the newest `update by push` in `git reflog show --format='%H %gs' refs/remotes/origin/<PR-branch>` and an entry in `git reflog show --format='%H' refs/heads/<PR-branch>`. Worktrees share the remote log. A login, a fetch or that log alone [can't identify the writer](https://github.com/ourostack/ouroboros/issues/4394#issuecomment-8139239869). If any evidence or permission is missing, use a [replacement](#replacement).
 
-If a merge holds a resolution, preserve it with the [replacement procedure](#replacement) instead. Otherwise keep a local copy of the original tip. Rebase onto the latest `origin/main`, resolve the conflicts and review the net diff against both intents. After the [publication checks](#before-publishing), use `git push --force-with-lease=refs/heads/<PR-branch>:<full-sha-you-last-pushed> origin HEAD:refs/heads/<PR-branch>`. The lease checks only the remote tip. If rejected, never refresh the expected SHA to retry. Use a replacement.
+Keep the original tip on a separate local branch before changing anything. **Only if a merge already holds the resolution**, prepare one ordinary commit containing the resolved files instead of replaying the merge. If the rules above don't permit this squash or combining the commits would lose necessary history or authors' credit, use a [replacement](#replacement).
+
+1. From a clean checkout, run `git merge-base --all <saved-tip> origin/main`. Require exactly one result. Start a new unpublished branch at that base, run `git merge --squash <saved-tip>` and commit once with the original credit.
+2. **Before rebasing**, compare `git rev-parse HEAD^{tree}` with `git rev-parse <saved-tip>^{tree}`. Require identical tree IDs, including any work after the merge. If the base or the saved result can't be verified, use a replacement.
+
+With or without a squash, rebase onto the latest `origin/main` with `--no-update-refs` to protect the saved tip. Resolve conflicts and compare the net change against current `main` and both sides' intent. Repeat the [publication checks](#before-publishing) on that result. If verified, use `git push --force-with-lease=refs/heads/<PR-branch>:<full-sha-you-last-pushed> origin HEAD:refs/heads/<PR-branch>`. The lease checks only the remote tip. If rejected, never refresh the expected SHA to retry. Preserve the latest remote work and use a replacement.
 
 ### Replacement
 
