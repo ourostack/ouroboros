@@ -82,8 +82,8 @@ pub use query::{
     resolve_queryable_table,
 };
 pub use runtime::{
-    FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit, SessionHistoryTail,
-    StoredSessionHistory,
+    ChatNote, FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit,
+    SessionHistoryTail, StoredSessionHistory,
 };
 pub use schedule::{
     ClaimedScheduledTask, CronExpr, HabitDue, HabitReceipt, ScheduleExpr, ScheduledTask,

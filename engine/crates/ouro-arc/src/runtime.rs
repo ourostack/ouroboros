@@ -34,6 +34,17 @@ fn session_history_blob_key(session_id: &str) -> String {
     format!("{SESSION_HISTORY_BLOB_PREFIX}{session_id}")
 }
 
+const CHAT_NOTE_PREFIX: &str = "chat-note:";
+
+/// A note waiting for the agent in a chat ([`ArcStore::leave_chat_note`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatNote {
+    /// The message it is about.
+    pub key: String,
+    pub note: String,
+    generation: i64,
+}
+
 /// A session history JSON row stored in SQLite `runtime_blobs`, carrying its monotonic
 /// generation and whether it is authoritative (`true` for v7+ commits and reconciled rows;
 /// `false` for pre-v7 legacy rows requiring one-time ordered reconciliation against disk).
@@ -552,6 +563,53 @@ impl ArcStore {
                 params![key, serde_json::to_string(&reading)?],
             )?;
             Ok(result)
+        })
+    }
+
+    /// Leaves the agent a note about the message `key`, for its next turn in `chat`. A later one
+    /// about the same message replaces it.
+    pub fn leave_chat_note(&self, chat: &str, key: &str, note: &str) -> Result<()> {
+        let body = serde_json::json!({"chat": chat, "note": note}).to_string();
+        self.transaction(|tx| {
+            tx.conn().execute(
+                "INSERT INTO runtime_blobs (key, body) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET body = excluded.body, generation = generation + 1",
+                params![format!("{CHAT_NOTE_PREFIX}{key}"), body],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The notes waiting for the agent in `chat`, oldest first. They stay until
+    /// [`Self::drop_chat_notes`], so a turn that stops before it finishes loses none.
+    pub fn chat_notes(&self, chat: &str) -> Result<Vec<ChatNote>> {
+        self.read_transaction(|tx| {
+            let mut notes = tx.conn().prepare(
+                "SELECT substr(key, length(?1) + 1), json_extract(body, '$.note'), generation \
+                 FROM runtime_blobs WHERE key >= ?1 AND key < ?1 || char(1114111) \
+                 AND json_extract(body, '$.chat') = ?2 ORDER BY rowid",
+            )?;
+            let rows = notes.query_map(params![CHAT_NOTE_PREFIX, chat], |r| {
+                Ok(ChatNote {
+                    key: r.get(0)?,
+                    note: r.get(1)?,
+                    generation: r.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Removes notes the agent has read, but none replaced since it read them.
+    pub fn drop_chat_notes(&self, read: &[ChatNote]) -> Result<()> {
+        self.transaction(|tx| {
+            for note in read {
+                tx.conn().execute(
+                    "DELETE FROM runtime_blobs WHERE key = ?1 AND generation = ?2",
+                    params![format!("{CHAT_NOTE_PREFIX}{}", note.key), note.generation],
+                )?;
+            }
+            Ok(())
         })
     }
 

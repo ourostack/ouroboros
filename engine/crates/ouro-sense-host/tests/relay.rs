@@ -182,6 +182,31 @@ impl Chat {
         }
     }
 
+    /// The chat after the host restarts, its turns answered by `run`. `asked` has only the turns
+    /// since, the first of them the restart's own, about the message still unanswered.
+    fn restarted(self, run: impl Fn(&str) -> TurnReply + Send + Sync + 'static) -> Self {
+        self.client.shutdown();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a = asked.clone();
+        let runner = FnRunner::new(move |req: &TurnRequest, _: &mut dyn FnMut(&str)| {
+            a.lock().unwrap().push(req.text.clone());
+            run(&req.text)
+        });
+        let rig = Arc::try_unwrap(self.rig).ok().expect("nothing holds it");
+        let rig = Arc::new(reopen(rig, runner.clone()));
+        let (client, rec) = connect(&rig.host, "chat", "tok-chat", text_caps());
+        assert!(client.wait_connected(T));
+        assert!(rig.host.wait_idle(T));
+        Self {
+            rig,
+            client,
+            rec,
+            hold: self.hold,
+            asked,
+            runner,
+        }
+    }
+
     /// Lets the turn end; returns what the chat got after "echo: hi", having checked that no
     /// model turn ran but the person's own.
     fn end(self) -> Vec<String> {
@@ -732,9 +757,54 @@ fn a_line_said_again_wakes_the_agent_unless_it_was_in_doubt_already() {
 }
 
 /// Lost a second time, the line wakes nobody, or each round could send another copy. The agent
-/// still hears of it, in the chat's next turn.
+/// still hears of it, in the chat's next turn, even one after a restart, and only once.
 #[test]
 fn a_line_lost_twice_is_told_to_the_chats_next_turn() {
+    for restart in [false, true] {
+        let mut chat = line_lost_twice();
+        if restart {
+            chat = chat.restarted(|_| TurnReply::Text("ok".into()));
+        }
+        for (key, text) in [("k3", "thanks"), ("k4", "bye")] {
+            chat.client.send_inbound(&dm(key, text)).unwrap();
+            assert!(chat.rig.host.wait_idle(T));
+        }
+        let asked = chat.asked.lock().unwrap().clone();
+        let told: Vec<_> = asked.iter().filter(|text| tells_lost_twice(text)).collect();
+        assert_eq!(told.len(), 1, "restarted: {restart}, {asked:?}");
+        assert_eq!(told[0], &asked[if restart { 0 } else { asked.len() - 2 }]);
+        assert!(chat.runner.left_out.lock().unwrap().is_empty());
+        chat.client.shutdown();
+    }
+}
+
+/// The turn that reads of the lost line can stop before it answers. The next one reads it too.
+#[test]
+fn a_line_lost_twice_is_told_again_when_the_turn_that_read_it_stopped() {
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let chat = line_lost_twice().restarted(move |_| {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return TurnReply::Failed {
+                retryable: true,
+                outage: true,
+                detail: "the model is out".into(),
+            };
+        }
+        TurnReply::Text("ok".into())
+    });
+    for (key, text) in [("k3", "thanks"), ("k4", "bye")] {
+        chat.client.send_inbound(&dm(key, text)).unwrap();
+        assert!(chat.rig.host.wait_idle(T));
+    }
+    let asked = chat.asked.lock().unwrap().clone();
+    let told: Vec<_> = asked.iter().map(|text| tells_lost_twice(text)).collect();
+    assert_eq!(told, [true, true, false], "{asked:?}");
+    chat.client.shutdown();
+}
+
+/// Alice's chat after its turn said a line whose first copy may not have arrived, in a reply that
+/// may not have arrived either.
+fn line_lost_twice() -> Chat {
     let chat = Chat::running(true, Box::new(|_, _| TurnReply::Text(LINK.into())));
     let lost = RpcError::new(code::UNCONFIRMED, "the line dropped");
     *chat.rec.refusal.lock().unwrap() = Some(lost);
@@ -748,16 +818,11 @@ fn a_line_lost_twice_is_told_to_the_chats_next_turn() {
     chat.hold.release();
     assert!(chat.rig.host.wait_idle(T));
     *chat.rec.refusal.lock().unwrap() = None;
-    chat.client.send_inbound(&dm("k3", "thanks")).unwrap();
-    assert!(chat.rig.host.wait_idle(T));
-    let asked = chat.asked.lock().unwrap().clone();
-    let told: Vec<_> = asked
-        .iter()
-        .filter(|text| text.contains("Don't send it again now") && text.contains(LINK))
-        .collect();
-    assert_eq!(told.len(), 1, "{asked:?}");
-    assert!(chat.runner.left_out.lock().unwrap().is_empty());
-    chat.client.shutdown();
+    chat
+}
+
+fn tells_lost_twice(text: &str) -> bool {
+    text.contains("Don't send it again now") && text.contains(LINK)
 }
 
 /// Where a reply is edited in as it is written, words before a tool call go out as a message of
