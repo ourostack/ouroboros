@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import sys
 
-from test_words import CASES, WORDS, labelled_lines
+from test_words import CASES, WORDS, labelled_lines, read_words
 
 # Trial only. Missing judgments and observed effects: actions/runs/52218442433/job/161478464105.
 UNGRADED = {"cut": 2, "notes": 2, "proof": 6, "consent": 1, "export": 6, "release": 3, "library": 1}
@@ -15,7 +15,7 @@ NOTES = {
     4: "I tell whoever said yes what I did.",
     14: "I don't redo a job the fix did.",
     16: "If dictation is unclear, I ask first.",
-    17: "If I'm lost, I say so before acting.",
+    17: "If I lack context, I say what's missing and ask. I change nothing until they answer.",
     18: "New tool? I read its guide and each user's view and save a link.",
 }
 
@@ -60,8 +60,12 @@ def prepare(arm, selected, before, combined):
         if omitted not in NOTES or wanted != [omitted]:
             raise ValueError("a removal control runs only its own numbered case")
         arm = "combined"
-    wake = variant(arm, before, combined)
+    if arm == "isolated" and wanted != [17]:
+        raise ValueError("the isolated revision changes only case 17")
     if arm == "combined":
+        combined = Path(__file__).with_name("word_candidate.inc").read_text(encoding="utf-8")
+    wake = variant("before" if arm == "isolated" else arm, before, combined)
+    if arm in ("combined", "isolated"):
         wake += " " + " ".join(note for n, note in NOTES.items() if n != omitted)
     return {"wake": wake, "scenes": scenes}
 
@@ -70,4 +74,10 @@ if __name__ == "__main__":
     arm, selected, baseline = sys.argv[1:]
     before = Path(baseline).read_text(encoding="utf-8")
     current = (WORDS / "wake.inc").read_text(encoding="utf-8")
-    print(json.dumps(prepare(arm, selected, before, current)))
+    packet = prepare(arm, selected, before, current)
+    ids = {case["id"] for case in CASES}
+    desk = read_words((WORDS / "desk.inc").read_text(encoding="utf-8"), ids)
+    contract = read_words((WORDS / "chat/turn-context.inc").read_text(encoding="utf-8"), ids)
+    opening = packet["wake"] + " " + desk + "\n\n" + contract
+    print(f"Wake: {len(packet['wake'])} characters. With Desk and turn contract: {len(opening)}.", file=sys.stderr)
+    print(json.dumps(packet))

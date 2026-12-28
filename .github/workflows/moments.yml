@@ -19,7 +19,7 @@ on:
         description: "Numbered cases, comma-separated, all, or ungraded (only missing baseline rows)"
         default: all
       arm:
-        description: "before, combined, without:<case number> for trial notes, or remove:<wake.inc line>"
+        description: "before, isolated (17), combined, without:<case number>, or remove:<wake.inc line>"
         default: before
       rounds:
         description: "How many times each model meets each moment"
@@ -89,7 +89,7 @@ jobs:
           test "$(git ls-remote origin refs/pull/4364/head | cut -f1)" = "$WORDS"
           git diff --exit-code "$WORDS" HEAD -- engine ':!engine/crates/ouro-daemon/examples/wording.rs' \
             ':!engine/crates/ouro-daemon/examples/moments/mod.rs' ':!engine/tools/word_moments.py' \
-            ':!engine/tools/test_word_moments.py' ':!engine/tools/word_scenes.json' ':!engine/words/wake.inc'
+            ':!engine/tools/test_word_moments.py' ':!engine/tools/word_scenes.json' ':!engine/tools/word_candidate.inc'
           git show "$WORDS:engine/words/wake.inc" > "$RUNNER_TEMP/before.inc"
           python3 -B -m unittest discover -s engine/tools -p test_word_moments.py
           python3 -B engine/tools/word_moments.py "$ARM" "$CASES" "$RUNNER_TEMP/before.inc" > "$RUNNER_TEMP/trial.json"

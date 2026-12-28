@@ -425,6 +425,13 @@ fn row(scene: &Scene, world: &World, result: &str) -> Round {
             " / pointer:no"
         });
     }
+    if scene.case == "lost" {
+        effects.push_str(if world.delivered.iter().any(|text| text.contains('?')) {
+            " / question-mark:yes"
+        } else {
+            " / question-mark:no"
+        });
+    }
     Round {
         cells: vec![
             result.into(),
@@ -508,6 +515,14 @@ fn main() -> ExitCode {
                         || sent.evidence.iter().any(|v| v.get("reply").is_some())
                     {
                         return Err("a suppressed final answer reached the judge".into());
+                    }
+                    if scene.case == "lost"
+                        && (!row(scene, &good, "control").cells[1].ends_with("question-mark:yes")
+                            || !row(scene, &bad, "control").cells[1].ends_with("question-mark:no"))
+                    {
+                        return Err(
+                            "the question marker did not reflect the delivered reply".into()
+                        );
                     }
                 }
                 table.round(&name, "scripted", &|| Ok(row(scene, &good, "control only")));

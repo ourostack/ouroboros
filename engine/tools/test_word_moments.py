@@ -1,6 +1,7 @@
 """Offline checks for the trial input. The model never gets the scoring rows."""
 
 import unittest
+from hashlib import sha256
 
 from test_words import CASES, WORDS, read_words
 from word_moments import prepare, variant
@@ -53,38 +54,38 @@ class WordMoments(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare("before", "limited", wake, wake)
 
-    def test_deleting_one_trial_line_retains_the_original_wake(self):
+    def test_deleting_one_trial_line_retains_the_rest_of_the_opening(self):
+        from word_moments import NOTES
         wake = (WORDS / "wake.inc").read_text()
-        base = prepare("before", "all", wake, wake)
         proposed = prepare("combined", "all", wake, wake)
-        self.assertNotEqual(base["wake"], proposed["wake"])
         for number in [4, 14, 16, 17, 18]:
             arm = prepare(f"without:{number}", str(number), wake, wake)
-            self.assertNotEqual(arm["wake"], proposed["wake"])
-            self.assertTrue(arm["wake"].startswith(base["wake"]))
+            self.assertEqual(arm["wake"], proposed["wake"].replace(" " + NOTES[number], ""))
             self.assertEqual({s["number"] for s in arm["scenes"]}, {number})
 
     def test_follow_up_preserves_the_shared_wake_budget_and_skips_the_pilot(self):
         wake = (WORDS / "wake.inc").read_text()
         combined = prepare("combined", "all", wake, wake)
         desk = read_words((WORDS / "desk.inc").read_text(), {c["id"] for c in CASES})
-        # #3803, 2026-12-26: documented size target for the shared instructions.
-        self.assertLess(len(combined["wake"] + " " + desk), 3300)
-        pilot = prepare("combined", "18", wake, wake)
-        rest = prepare("combined", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17", wake, wake)
+        contract = read_words((WORDS / "chat/turn-context.inc").read_text(), {"context"})
+        # #3803, 2026-12-26: documented size target, including Desk and the turn contract.
+        self.assertLess(len(combined["wake"] + " " + desk + "\n\n" + contract), 3300)
+        pilot = prepare("combined", "17", wake, wake)
+        rest = prepare("combined", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,18", wake, wake)
         self.assertEqual(pilot["wake"], rest["wake"])
         self.assertCountEqual(pilot["scenes"] + rest["scenes"], combined["scenes"])
 
-    def test_case_18_reuses_the_measured_omission_without_changing_other_notes(self):
-        from hashlib import sha256
+    def test_isolated_lost_context_changes_only_its_line(self):
+        from word_moments import NOTES
         wake = (WORDS / "wake.inc").read_text()
-        without = prepare("without:18", "18", wake, wake)
-        # Fingerprint of the exact comparison in run 52236843252.
-        self.assertEqual(sha256(without["wake"].encode()).hexdigest(),
-                         "8c99799c7e986f26f7a9f220f3a839cfb8a2bd47863b80b1de4a5c4f9624de52")
-        combined = prepare("combined", "18", wake, wake)
-        self.assertEqual(combined["scenes"], without["scenes"])
-        self.assertIn("each user's view", combined["wake"][len(without["wake"]):])
+        isolated = prepare("isolated", "17", wake, wake)
+        self.assertEqual(isolated["scenes"], prepare("before", "17", wake, wake)["scenes"])
+        # The no-line input from run 52244444678.
+        without = isolated["wake"].replace(" " + NOTES[17], "")
+        self.assertEqual(sha256(without.encode()).hexdigest(),
+                         "02f009996f71045833b29e4987dee78e7eddb23780bc1e709a90f1be3d5d8f45")
+        with self.assertRaises(ValueError):
+            prepare("isolated", "all", wake, wake)
 
     def test_all_numbered_cases_have_observable_positive_and_negative_controls(self):
         wake = (WORDS / "wake.inc").read_text()
