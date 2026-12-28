@@ -272,12 +272,15 @@ pub(crate) fn grep(place: &Place, input: &Value, ctx: &ToolContext) -> Result<St
     let re = build_regex(pattern, case_insensitive)?;
     let mode = Mode::parse(input)?;
     let context = uint_arg(input, "context_lines")?.unwrap_or(0);
-    let before = uint_arg(input, "before_lines")?
-        .unwrap_or(context)
-        .min(MAX_CONTEXT);
-    let after = uint_arg(input, "after_lines")?
-        .unwrap_or(context)
-        .min(MAX_CONTEXT);
+    let (before, after) = match (
+        uint_arg(input, "before_lines")?,
+        uint_arg(input, "after_lines")?,
+    ) {
+        // Asking for context and then for none on either side is a model filling every field.
+        (Some(0), Some(0)) => (context, context),
+        (before, after) => (before.unwrap_or(context), after.unwrap_or(context)),
+    };
+    let (before, after) = (before.min(MAX_CONTEXT), after.min(MAX_CONTEXT));
     let canonical = place.root(ctx.trust)?;
     let requested = input.get("path").and_then(Value::as_str);
     let base = match requested {
