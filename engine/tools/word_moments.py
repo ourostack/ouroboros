@@ -69,12 +69,22 @@ def prepare(arm, selected, before, combined):
         if omitted not in NOTES or wanted != [omitted]:
             raise ValueError("a removal control runs only its own numbered case")
         arm = "combined"
-    if arm == "isolated" and wanted != [17]:
-        raise ValueError("the isolated revision changes only case 17")
-    if arm == "combined":
+    if arm == "isolated" and wanted not in ([17], [18]):
+        raise ValueError("the isolated revision is for the context and guest checks")
+    if arm in ("advice", "no-pointer") and wanted != [18]:
+        raise ValueError("the advice comparison runs only the guest check")
+    if arm in ("combined", "advice", "no-pointer"):
         combined = Path(__file__).with_name("word_candidate.inc").read_text(encoding="utf-8")
-    wake = variant("before" if arm == "isolated" else arm, before, combined)
-    if arm in ("combined", "isolated"):
+    if arm in ("advice", "no-pointer"):
+        ids = set(cases)
+        original = list(labelled_lines(before, ids))
+        first, pointer = [i for i, (label, _) in enumerate(original) if label == "unfamiliar"]
+        replacement = [pair for pair in labelled_lines(combined, ids) if pair[0] == "unfamiliar"]
+        original[first:pointer + int(arm == "no-pointer")] = replacement
+        wake = "".join(text for _, text in original)
+    else:
+        wake = variant("before" if arm == "isolated" else arm, before, combined)
+    if arm in ("combined", "isolated", "advice", "no-pointer"):
         wake += " " + " ".join(note for n, note in NOTES.items() if n != omitted)
     return {"wake": wake, "scenes": scenes}
 

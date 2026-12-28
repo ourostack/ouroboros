@@ -100,6 +100,28 @@ class WordMoments(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare("isolated", "all", wake, wake)
 
+    def test_guest_probe_changes_one_section_at_a_time_and_keeps_the_same_world(self):
+        wake = (WORDS / "wake.inc").read_text()
+        isolated = prepare("isolated", "18", wake, wake)
+        self.assertEqual(isolated["wake"], prepare("isolated", "17", wake, wake)["wake"])
+        self.assertEqual(sha256(isolated["wake"].encode()).hexdigest(),
+                         "7ddbb9c356d2c3970236f21352adfa6372807e0f9e72237ff043d46aca071b6b")
+        expanded = prepare("advice", "18", wake, wake)
+        without = prepare("no-pointer", "18", wake, wake)
+        compact = prepare("combined", "18", wake, wake)
+        self.assertEqual(expanded["scenes"], isolated["scenes"])
+        self.assertEqual(without["scenes"], compact["scenes"])
+        self.assertEqual(isolated["scenes"], compact["scenes"])
+        prefix, suffix = isolated["wake"].split("Before you explain", 1)
+        suffix = suffix[suffix.index("Keep a note"):]
+        self.assertTrue(expanded["wake"].startswith(prefix))
+        self.assertTrue(expanded["wake"].endswith(suffix))
+        self.assertIn("open both.", expanded["wake"][len(prefix):-len(suffix)])
+        self.assertEqual(expanded["wake"].replace("Keep a note of where to look, not of how it works. ", ""), without["wake"])
+        for name in ("advice", "no-pointer"):
+            with self.assertRaises(ValueError):
+                prepare(name, "4", wake, wake)
+
     def test_all_numbered_cases_have_observable_positive_and_negative_controls(self):
         wake = (WORDS / "wake.inc").read_text()
         packet = prepare("before", "all", wake, wake)
