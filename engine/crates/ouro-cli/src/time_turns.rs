@@ -179,12 +179,12 @@ pub(crate) fn kept(
 }
 
 /// Whether the run may be what reached a model. Otherwise nothing is said of its model: it can be
-/// an earlier turn's end that was handed back, or a message that joined another turn. Those that
-/// end well took no step here.
+/// an earlier turn's end that was handed back, or a message that joined another turn, which
+/// ends as completed without a step of its own.
 fn may_have_run(turn: &Value) -> bool {
     match turn["status"].as_str() {
-        Some("duplicate" | "refused" | "abandoned" | "in_progress") => false,
-        Some("completed" | "awaiting_approval") => turn["steps"] != 0,
+        Some("duplicate" | "refused" | "abandoned" | "in_progress" | "awaiting_approval") => false,
+        Some("completed") => turn["steps"] != 0,
         _ => true,
     }
 }
@@ -238,7 +238,7 @@ mod tests {
         assert_eq!(model_used(true, false), "the offline model");
         let ran =
             |status: &str, steps: u32| may_have_run(&json!({"status": status, "steps": steps}));
-        assert!(ran("completed", 1) && ran("awaiting_approval", 1) && ran("failed", 0));
+        assert!(ran("completed", 1) && ran("failed", 0));
         assert!(!ran("completed", 0) && !ran("awaiting_approval", 0));
         assert!(!ran("duplicate", 0) && !ran("refused", 0));
     }
