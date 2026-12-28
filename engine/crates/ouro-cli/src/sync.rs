@@ -18,7 +18,7 @@ use std::{fs, thread};
 
 use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::heart::git::{address, bytes_until, git_in, run_until};
+use ouro_daemon::heart::git::{address, bytes_until, git_in};
 use serde_json::{Value, json};
 
 const EVERY: Duration = Duration::from_secs(15 * 60);
@@ -3376,7 +3376,7 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             });
             let mut c = Command::new("sleep");
             c.arg("600");
-            let said = run_until(c, None, LONG, &stop);
+            let said = ouro_daemon::heart::git::run_until(c, None, LONG, &stop);
             assert_eq!(said, Err("sleep: stopped".into()));
         });
         assert!(started.elapsed() < Duration::from_secs(60));
