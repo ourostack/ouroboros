@@ -352,17 +352,26 @@ pub struct JobMonitor {
     pub max_wakes: u32,
     #[serde(default)]
     pub debounce_ms: u64,
-    /// Wakes fired so far.
+    /// Wakes fired so far, of the `max_wakes` asked for.
     #[serde(default)]
     pub wakes: u32,
+    /// Wakes fired besides those, for nothing but lines an earlier run had printed.
+    #[serde(default)]
+    pub uncounted_wakes: u32,
     /// How far into the job's log lines have been read.
     #[serde(default)]
     pub offset: u64,
     /// Matching lines not yet woken for, the latest kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matched: Vec<String>,
+    /// The same, for lines an earlier run of the command had printed too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeats: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_since_ms: Option<u64>,
+    /// Hashes of the matching lines earlier runs printed, less those this run has printed again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to_repeat: Vec<String>,
     /// How the job ended, once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<MonitorEnd>,
@@ -399,6 +408,9 @@ pub struct MonitorWake {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
+    /// Lines an earlier run of the command had printed too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repeats: Vec<String>,
     #[serde(default)]
     pub exit_code: Option<i32>,
     #[serde(default)]
