@@ -143,13 +143,16 @@ impl SavedContacts {
         // Cards add nothing to a chat of people the records already name, so it doesn't wait.
         // Nor does it wait at length twice for contacts that don't answer: whoever else is in the
         // chat waits too.
-        if !is_known || (asks && !people.iter().all(known)) {
-            let patience = match (is_known, waited) {
-                (false, false) => source.patience,
-                (false, true) if asks => FOR_ANOTHER_TRY,
-                _ => FOR_NAMES,
+        if !is_known {
+            let patience = match waited {
+                false => source.patience,
+                true if asks => FOR_ANOTHER_TRY,
+                true => FOR_NAMES,
             };
-            self.wait_for(&people, patience);
+            self.wait_for(&people[..1], patience);
+        }
+        if asks && !people.iter().all(known) {
+            self.wait_for(&people, FOR_NAMES);
         }
         self.save_addresses(source, &people);
     }

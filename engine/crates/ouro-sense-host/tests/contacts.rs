@@ -278,6 +278,21 @@ fn a_chat_waits_at_length_once_for_contacts_that_dont_answer() {
 }
 
 #[test]
+fn a_strangers_message_waits_only_briefly_for_the_cards_of_others() {
+    let patience = Duration::from_secs(5);
+    let contacts = directory(patience, |asked| {
+        if asked.contains(&OTHER.to_string()) {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        Ok(Vec::new())
+    });
+    contacts.look_up(PHONE, &[], 0);
+    let from = Instant::now();
+    contacts.look_up(PHONE, &[OTHER.into()], 1);
+    assert!(from.elapsed() < patience);
+}
+
+#[test]
 fn the_same_person_by_email_or_phone_is_one_record() {
     let by_phone = friend("kit", Trust::Friend, "imessage-handle", PHONE);
     let (rig, book) = rig_with_cards(vec![by_phone], vec![card("Kit", &[PHONE, EMAIL])]);
