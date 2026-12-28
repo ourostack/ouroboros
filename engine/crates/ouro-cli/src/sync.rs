@@ -34,6 +34,10 @@ const BIG_PUSH: u64 = 200 * 1024 * 1024;
 /// An empty `index.lock` this old was left by a git that died: no step here takes so long.
 const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
 
+/// How long a step waits for another git command to let go of the index.
+// 10 s: slugger-mini-ouroboros-4104 2026-12-28, #4426 proposed it and three commits in a row there took 6; guess, not measured
+const INDEX_WAIT: Duration = Duration::from_secs(10);
+
 /// Where the files a merge is replacing have their second names meanwhile.
 const HOLD: &str = "state/bundle-sync-hold";
 /// A failed checkout can change files without changing the index. Survives daemon restarts.
@@ -2122,13 +2126,100 @@ exec git "$@"
             goes_on_after("--diff-filter=a", &commits);
         }
 
-        #[test]
-        fn another_git_command_holding_the_index_does_not_stop_sync() {
-            goes_on_after(
-                "merge --quiet",
-                "echo daemon > z.md
-                 echo \"fatal: Unable to create '$PWD/.git/index.lock': File exists.\" >&2; exit 128",
+        // Another git command: it holds the index for two seconds, and may commit held.md as
+        // `git commit -- held.md` does, before it lets go.
+        const HOLDS: &str = r#"cp .git/index .git/index.lock
+(sleep 2
+ if test -n "$commits"; then
+ echo held > held.md
+ GIT_INDEX_FILE="$PWD/.git/index.lock" git add held.md
+ export GIT_INDEX_FILE="$PWD/.git/next-index"
+ git read-tree HEAD && git add held.md
+ git -c user.name=h -c user.email=h@x commit -qm held
+ fi
+ mv .git/index.lock .git/index) >/dev/null 2>&1 &"#;
+
+        /// The index is held as sync reaches `step`. `before` runs ahead of another step.
+        fn waits_at(step: &str, before: (&str, &str), commits: bool) {
+            let commits = if commits { "yes" } else { "" };
+            let action = format!(
+                r#"case " $* " in *" {} "*) test -e state/before || {{ touch state/before; ({}); }} ;; esac
+case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits={commits}; {HOLDS}
+}} ;; esac"#,
+                before.0, before.1
             );
+            if !with_git("-C", &action) {
+                return;
+            }
+            let w = World::new();
+            w.diverge();
+            assert!(w.sync(), "{:?}", w.line());
+            w.sh("test -e twin.ouro/state/once");
+            assert!(last(&w.bundle()).get("problem").is_none());
+            assert_eq!(w.sh("git -C remote.git show main:diary.md"), "local");
+            assert_eq!(w.sh("git -C remote.git show main:b.md"), "remote");
+            if before.1 == WRITER {
+                assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
+            }
+            if !commits.is_empty() {
+                assert_eq!(w.sh("git -C remote.git show main:held.md"), "held");
+            }
+            let left = w.sh("git -C twin.ouro status --porcelain");
+            assert!(["", "?? inner/"].contains(&left.as_str()), "{left}");
+        }
+
+        const NOTHING: (&str, &str) = ("nothing", "true");
+        /// Moves the branch as sync's own commit is about to.
+        const MOVED: (&str, &str) = ("update-ref refs/heads/main", WRITER);
+        /// Stages a repository of its own, which sync takes out again.
+        const INNER: (&str, &str) = (
+            "ls-files -z -m -o --exclude-standard",
+            "git init -q inner && git -C inner -c user.name=i -c user.email=i@x commit -q --allow-empty -m i && git add inner 2>/dev/null",
+        );
+
+        #[test]
+        fn a_held_index_does_not_stop_staging() {
+            waits_at("add -A", NOTHING, false);
+        }
+
+        #[test]
+        fn a_commit_made_while_staging_waits_reaches_the_remote_too() {
+            waits_at("add -A", NOTHING, true);
+        }
+
+        #[test]
+        fn a_held_index_does_not_stop_leaving_a_path_out() {
+            waits_at("reset --quiet", INNER, false);
+        }
+
+        #[test]
+        fn a_commit_made_while_leaving_a_path_out_waits_reaches_the_remote_too() {
+            waits_at("reset --quiet", INNER, true);
+        }
+
+        #[test]
+        fn a_held_index_does_not_stop_starting_over() {
+            waits_at("reset --quiet", MOVED, false);
+        }
+
+        #[test]
+        fn a_commit_made_while_starting_over_waits_reaches_the_remote_too() {
+            waits_at("reset --quiet", MOVED, true);
+        }
+
+        #[test]
+        fn a_held_index_does_not_stop_the_merge() {
+            waits_at("merge --quiet", NOTHING, false);
+        }
+
+        #[test]
+        fn a_commit_made_while_the_merge_waits_reaches_the_remote_too() {
+            waits_at("merge --quiet", NOTHING, true);
+        }
+
+        #[test]
+        fn a_held_index_does_not_stop_recovery_from_a_moved_branch() {
+            waits_at("read-tree -m", ("--diff-filter=a", WRITER), false);
         }
 
         #[test]
@@ -2904,6 +2995,28 @@ exec git "$@"
         assert_eq!(w.sh("git -C remote.git rev-parse main"), there);
         assert!(w.sync(), "{}", w.line().1);
         assert_ne!(w.sh("git -C remote.git rev-parse main"), there);
+    }
+
+    #[test]
+    fn a_lock_that_stays_is_reported_and_left_alone_and_a_stop_ends_the_wait() {
+        let w = World::new();
+        w.sh("cd twin.ouro && echo hi > small.md && touch .git/index.lock");
+        let to = settings(&w.bundle()).unwrap();
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(500));
+                stop.store(true, Ordering::SeqCst);
+            });
+            assert!(!sync(&w.bundle(), &to, &stop));
+        });
+        assert!(started.elapsed() < INDEX_WAIT);
+        assert_eq!(last(&w.bundle()), Value::Null);
+
+        assert!(!w.sync());
+        assert!(w.line().1.contains("index.lock"), "{:?}", w.line());
+        assert!(w.bundle().join(".git/index.lock").exists());
     }
 
     #[test]
