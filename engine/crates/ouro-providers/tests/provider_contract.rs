@@ -323,6 +323,14 @@ fn a_change_of_effort_sends_the_earlier_thinking_back() {
     let refuses = Arc::new(FakeTransport::new());
     refuses.push(FakeResponse::sse(&thinks));
     refuses.push(FakeResponse::json(400, &json!({"error":{"message":"no"}})));
+    refuses.push(FakeResponse::sse(SSE_OK));
     let (_, outcome) = live::effort_change(&target, refuses).unwrap();
-    assert!(matches!(outcome, Outcome::Refused { status: 400, .. }));
+    assert!(matches!(
+        outcome,
+        Outcome::Refused {
+            status: 400,
+            repaired: true,
+            ..
+        }
+    ));
 }

@@ -6266,6 +6266,10 @@ fn loop_broken(
     TurnOutcome::LoopBroken { reason, usage }
 }
 
+/// How the id of the message that opens a turn starts, before the turn's key. A turn picked up
+/// again opens with the same id.
+pub const TURN_MARK: &str = "turn:";
+
 /// The tool an agent chooses its effort with. The host provides it.
 pub const SET_EFFORT: &str = "set_effort";
 
@@ -6283,10 +6287,13 @@ fn same_step(message: &Message) -> bool {
 
 /// The effort the turn running from `turn_start` asked its next request to have: the last
 /// [`SET_EFFORT`] call that worked, while it lasts. `None` leaves the lane's setting. A turn
-/// resumed at one of the harness's own prompts is read from the message it answers.
+/// resumed at one of the harness's own prompts is read from the message it answers, without the
+/// turns that ran in between.
 pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
+    let opened = |m: &Message| m.id.clone().filter(|id| id.starts_with(TURN_MARK));
     let mut start = turn_start;
     while let Some(message) = history.get(start)
+        && opened(message).is_none()
         && (same_step(message) || message.text().starts_with(NOT_SENT))
         && let Some(earlier) = history[..start]
             .iter()
@@ -6294,9 +6301,23 @@ pub fn chosen_effort(history: &[Message], turn_start: usize) -> Option<Effort> {
     {
         start = earlier;
     }
+    let this = history.get(start).and_then(opened);
+    if this.is_some() && same_step(&history[start]) {
+        start = history
+            .iter()
+            .position(|m| opened(m) == this)
+            .unwrap_or(start);
+    }
+    let mut own = true;
     let (mut step, mut rest, mut spent) = (None, None, None);
     let mut calls = Vec::new();
     for message in &history[start..] {
+        if let Some(turn) = opened(message) {
+            own = this.as_ref().is_none_or(|this| *this == turn);
+        }
+        if !own {
+            continue;
+        }
         if message.role == Role::Assistant {
             // A reply cut off by the token limit goes on in the same step.
             if message.has_tool_use() {
