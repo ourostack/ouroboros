@@ -256,7 +256,10 @@ impl Conv {
         };
         let (mut unread, token) = mailbox.unread();
         let words = unread.find(|job| job.key == key).and_then(Job::take);
-        words.is_some_and(|(was, now)| token.reword(&was, &now))
+        words.is_some_and(|(was, now)| {
+            let noted = |words: &str| format!("{JOINED_APART}\n{words}");
+            token.reword(&was, &now) || token.reword(&noted(&was), &noted(&now))
+        })
     }
 
     /// The errand the oldest unanswered message starts, with every other its sender left.

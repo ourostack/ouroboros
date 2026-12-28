@@ -438,6 +438,17 @@ fn a_reply_that_stopped_halfway_does_not_keep_her_waiting() {
 /// Whoever reads a message first does what it asks, so the same work never starts twice.
 #[test]
 fn the_side_strand_takes_only_what_the_busy_turn_has_not_read() {
+    takes_what_is_unread(Value::Null);
+}
+
+/// So too when the message says that its answer goes elsewhere than the busy turn's.
+#[test]
+fn the_side_strand_takes_a_message_written_in_a_thread() {
+    takes_what_is_unread(json!({"message_id": "m2", "reply_to": {"message_id": "a1"}}));
+}
+
+fn takes_what_is_unread(second: Value) {
+    let threaded = !second.is_null();
     let gate = Arc::new(Gate::default());
     let read = Arc::new(Mutex::new(Vec::new()));
     let (busy, reads) = (gate.clone(), read.clone());
@@ -455,7 +466,7 @@ fn the_side_strand_takes_only_what_the_busy_turn_has_not_read() {
     wait_for("the side's words", || chat.rec.texts() == ["side: 1"]);
 
     chat.pass(1);
-    chat.nora("k2", "and turn the porch light on");
+    chat.send("alice-ext", "k2", "and turn the porch light on", second);
     chat.pass(30);
     let asked = chat.side(2);
     assert!(!asked.contains("start nothing"), "{asked}");
@@ -468,6 +479,8 @@ fn the_side_strand_takes_only_what_the_busy_turn_has_not_read() {
     let read = read.lock().unwrap().join("\n");
     let at = |what: &str| read.find(what).unwrap_or_else(|| panic!("{what}: {read}"));
     assert!(at("[Your side turn is on this one") < at("and turn the porch light on"));
+    let elsewhere = "[This message's reply_to is not the one this turn opened with";
+    assert_eq!(read.contains(elsewhere), threaded, "{read}");
 
     chat.end(&gate);
 }

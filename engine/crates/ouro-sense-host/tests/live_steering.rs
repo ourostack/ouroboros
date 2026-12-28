@@ -548,6 +548,54 @@ fn messages_that_waited_out_a_restart_are_not_answered_one_turn_at_a_time() {
     client.shutdown();
 }
 
+/// It says when it was sent above its heading, and one another machine brought has no id there.
+#[test]
+fn a_threaded_message_that_waited_out_a_restart_says_its_answer_goes_elsewhere() {
+    for meta in [
+        json!({"message_id": "m2", "reply_to": {"message_id": "a1"}}),
+        json!({"message_guid": "m2", "brought_by": "studio", "reply_to": {"message_id": "a1"}}),
+    ] {
+        let gate = Arc::new(Gate::default());
+        let g = gate.clone();
+        let rig = rig_with(
+            Scripted::new(move |req, _| {
+                g.pass();
+                TurnReply::Text(req.cancel.take_steering().join("\n"))
+            }),
+            |_| {},
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let mut second = dm("k2", "two");
+        (second.sent_at, second.transport_meta) = (now - 60_000, meta);
+        for (id, params) in [("k1", dm("k1", "one")), ("k2", second)] {
+            let key = format!("chat:chat-dm:{id}");
+            let payload = json!({"sense_id": "chat", "key": key, "params": params,
+                "bound_approval": null});
+            let event = ouro_arc::InboundEvent {
+                transport: "chat-dm",
+                idempotency_key: &key,
+                payload: &payload,
+            };
+            rig.store.record_inbound(&event, 1).unwrap();
+        }
+        let (client, rec) = connected(&rig, text_caps());
+        gate.wait_reached(1);
+        wait_for("it to join", || {
+            counts(&host_events(&rig, "turn_steered")) == [json!(1)]
+        });
+        gate.release();
+        assert!(rig.host.wait_idle(T));
+        let texts = rec.texts();
+        let start = "[This message's reply_to is not the one this turn opened with";
+        assert!(texts[0].starts_with(start), "{texts:?}");
+        assert!(texts[0].contains("\n[Sent "), "{texts:?}");
+        client.shutdown();
+    }
+}
+
 #[test]
 fn barge_in_cancels_the_turn_and_its_mailbox_and_the_next_message_starts_fresh() {
     let gate = Arc::new(Gate::default());

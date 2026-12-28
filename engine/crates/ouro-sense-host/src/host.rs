@@ -234,18 +234,19 @@ const APART_META: &str = "written_apart";
 const JOINED_APART: &str = "[This message's reply_to is not the one this turn opened with (in turn_context). If both still wait on you, answer each with its own send_message to its own reply_to, and keep each topic out of the other.]";
 
 /// [`JOINED_APART`] for the messages of a burst, said under the last of them.
-const BURST_APART: &str = "[These messages have different reply_to addresses. Answer each with its own send_message to its own reply_to, and keep each topic out of the other.]";
+const BURST_APART: &str = "[These messages have different reply_to addresses. Answer at each address with its own send_message, and keep each topic out of the other.]";
+
+fn is_heading(line: &str) -> bool {
+    line.ends_with(']')
+        && ["[message ", "[edited", "[replying to "]
+            .iter()
+            .any(|start| line.starts_with(start))
+}
 
 /// The message ids in the headings (`Host::heading`) of a turn's text, and its other lines:
 /// what the person wrote.
 pub fn split_headings(text: &str) -> (Vec<String>, String) {
-    let heading = |line: &&str| {
-        [JOINED_APART, BURST_APART].contains(line)
-            || line.ends_with(']')
-                && ["[message ", "[edited", "[replying to "]
-                    .iter()
-                    .any(|start| line.starts_with(start))
-    };
+    let heading = |line: &&str| [JOINED_APART, BURST_APART].contains(line) || is_heading(line);
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
     let ids = ids.filter_map(|h| h.split([',', ']']).next().map(str::to_string));
@@ -2615,7 +2616,7 @@ impl Host {
             let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
             let (into, from) = (&mut job.params, next.params);
             let heading = heading(&from);
-            addressed = heading.as_deref().is_some_and(gives_address);
+            addressed |= heading.as_deref().is_some_and(gives_address);
             let heading = heading.map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(heading);
             let waited = next.waited.map(|text| ContentBlock::Text { text });
@@ -7743,10 +7744,12 @@ enum QuoteAuthor {
     Unknown,
 }
 
-/// Whether a message's words open with a heading that says where its answer goes
-/// (`Host::heading_with_address`).
+/// Whether a message's words have a heading that says where its answer goes
+/// (`Host::heading_with_address`). A message run again says when it was sent above it.
 fn gives_address(words: &str) -> bool {
-    (words.lines().next()).is_some_and(|line| line.starts_with("[message ") && line.ends_with("}]"))
+    words
+        .lines()
+        .any(|line| is_heading(line) && line.ends_with("}]"))
 }
 
 /// The id of the message an inbound replies to: the sense's `transport_meta.reply_to`, else,
