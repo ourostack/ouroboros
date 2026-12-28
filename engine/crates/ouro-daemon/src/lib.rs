@@ -6975,14 +6975,7 @@ impl Daemon {
         let private_notice = req.transport.as_deref() == Some("scheduler")
             && req.session.starts_with("scheduled:refusal-");
         // Another turn may have sent something in this chat between two attempts of this one.
-        let imessage = req.session.starts_with("imessage:");
-        let sent_in = |turn: &[Message]| {
-            if imessage {
-                resume::delivered(turn, key)
-            } else {
-                deliveries(turn)
-            }
-        };
+        let sent_in = |turn: &[Message]| resume::delivered(turn, key);
         // Friends hears what an earlier attempt wrote before it is asked who is owed an answer.
         let wrote = Cell::new(0);
         if let Some((start, _)) = &cut_off
