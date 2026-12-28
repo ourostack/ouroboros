@@ -20,8 +20,8 @@ use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_PAUSED, day_from_ms, lifecycle_open, record_due_ms,
-    record_time_ms,
+    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, day_from_ms, lifecycle_open,
+    record_due_ms, record_time_ms,
 };
 use ouro_core::{Message, Role, Trust};
 use ouro_mind::now::{
@@ -1094,6 +1094,9 @@ impl<'a> Labels<'a> {
         if self.arc.has_session_history(asked).unwrap_or(false) {
             return Ok((asked.to_string(), Vec::new()));
         }
+        if let Some(id) = self.waiting_task(asked) {
+            return Ok((format!("scheduled:{id}"), Vec::new()));
+        }
         let mut ids = self.arc.sessions().map_err(|e| e.to_string())?;
         for turn in running {
             if !ids.contains(&turn.session_id) {
@@ -1189,6 +1192,23 @@ impl<'a> Labels<'a> {
             "no session is called `{asked}`{which} are:\n{}",
             closest.join("\n")
         ))
+    }
+
+    /// The task or watch of this machine that `asked` names, by its id or its session's, and that
+    /// can still run. Its session begins with its first turn, which reads what was left for it. A
+    /// `refusal-` task never would: its turn starts from a clean history.
+    fn waiting_task<'n>(&self, asked: &'n str) -> Option<&'n str> {
+        let id = asked.strip_prefix("scheduled:").unwrap_or(asked);
+        let task = self.arc.get_scheduled_task(id).ok()??.body;
+        let waits = matches!(
+            task.status.as_str(),
+            "active" | "running" | TASK_WATCHING | TASK_PAUSED
+        );
+        let elsewhere = match monitors::of(self.arc, id) {
+            Some(watch) => monitors::kept_by(self.arc, &task, &watch).is_some(),
+            None => self.arc.elsewhere()(task.machine_id.as_deref()),
+        };
+        (waits && !elsewhere && !id.starts_with("refusal-")).then_some(id)
     }
 
     /// Which of `fit` `asker`'s board shows newest: in flight, else the last to speak or rest.

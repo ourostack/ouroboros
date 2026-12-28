@@ -2302,6 +2302,62 @@ fn one_part_of_an_id_is_enough_when_only_one_session_has_it() {
     );
 }
 
+/// A note for a task or watch still waiting for its first turn was refused and lost.
+#[test]
+fn a_note_for_a_task_that_has_not_run_yet_waits_for_its_first_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let d = Daemon::open(&root).unwrap();
+    let later = json!({"title": "Oven", "prompt": "Look at it", "in_minutes": 90});
+    let made = call(&d, "cli", "schedule_task", later);
+    let task = made["task"]["id"].as_str().unwrap().to_string();
+    let session = format!("scheduled:{task}");
+
+    let nothing_yet = call(&d, "cli", "peek_session", json!({"session": session}));
+    assert_eq!(nothing_yet["session"], session, "{nothing_yet}");
+    assert_eq!(nothing_yet["newest_first"], json!([]), "{nothing_yet}");
+    for name in [&session, &task] {
+        let note = json!({"session": name, "guidance": "Pat already took it out"});
+        let steered = call(&d, "cli", "steer_session", note);
+        assert_eq!(steered["steered"], session, "{steered}");
+    }
+
+    let model = Recording(Mutex::new(Vec::new()));
+    d.run_turn(&TurnRequest::new(&session, "Look at it"), &model)
+        .unwrap();
+    let read = serde_json::to_string(&model.0.lock().unwrap()[0].messages).unwrap();
+    assert!(read.contains("Pat already took it out"), "{read}");
+    let peeked = call(&d, "cli", "peek_session", json!({"session": session}));
+    let entries = peeked["newest_first"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["kind"] == "steer_delivered"),
+        "{peeked}"
+    );
+
+    // Only one that can still run, here, with its notes, takes one.
+    let arc = d.arc_store().unwrap();
+    arc.set_machine("mini").unwrap();
+    for (id, status, machine, takes) in [
+        ("watch-1", "watching", "mini", true),
+        ("watch-2", "paused", "mini", true),
+        ("task-over", "cancelled", "mini", false),
+        ("task-ran", "completed", "mini", false),
+        ("task-theirs", "active", "laptop", false),
+        ("refusal-1", "active", "mini", false),
+    ] {
+        let task = json!({"id": id, "title": "Bins", "prompt": "Look at them", "schedule": "once",
+            "status": status, "enabled": true, "one_shot": true, "machine_id": machine});
+        arc.put_record(ouro_arc::KIND_SCHEDULED_TASKS, id, &task)
+            .unwrap();
+        let note = json!({"session": format!("scheduled:{id}"), "guidance": "never mind"});
+        let said = call(&d, "cli", "steer_session", note);
+        assert_eq!(said["steered"].is_string(), takes, "{id}: {said}");
+        if !takes {
+            assert!(said.to_string().contains("no session is called"), "{said}");
+        }
+    }
+}
+
 #[test]
 fn a_steer_is_listed_as_pending_until_the_session_reads_it() {
     let dir = tempfile::tempdir().unwrap();
