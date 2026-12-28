@@ -319,6 +319,7 @@ fn harness_wrote(text: &str) -> bool {
         THOUGHT_ONLY_PROMPT,
         CUT_CALL_PROMPT,
         GO_ON,
+        crate::resume::ANSWERED_LATER,
         ouro_mind::now::NEWS_PREFIX,
         crate::outbound_record::NOTE_PREFIX,
         crate::outbound_record::UNSAVED_PREFIX,
@@ -387,7 +388,7 @@ pub(crate) fn left_in<'h>(
 }
 
 /// A turn's opening evidence, cut to when it was, who wrote and their trust.
-fn when_and_who(block: &str) -> Option<String> {
+pub(crate) fn when_and_who(block: &str) -> Option<String> {
     let kept = ["time_utc:", "sender:", "trust:"]
         .iter()
         .filter_map(|key| block.lines().find(|line| line.starts_with(key)));
@@ -1255,6 +1256,10 @@ mod tests {
         let mut history = turn("Family (saved)", "Apples?", None);
         history.push(Message::user_text(ouro_core::waiting::NOT_SENT));
         history.push(Message::assistant_text(ouro_core::SILENT_REPLY));
+        history.push(Message::user_text(format!(
+            "{} Your step that called `PRUNE` follows.]",
+            crate::resume::ANSWERED_LATER
+        )));
         for start in ouro_sense_host::host::CARRY_ON {
             history.push(Message::user_text(format!("{start}Run `PRUNE`.]")));
         }

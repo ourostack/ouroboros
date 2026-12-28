@@ -1,0 +1,1 @@
+On a tool server set to `requireApproval`, a friend who asks an ouro-v2 agent for a call can no longer approve it themselves, which used the request up before you could decide. Their approval is turned down and the request stays open for you until it expires. They can still take the request back by denying it.

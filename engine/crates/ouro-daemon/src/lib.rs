@@ -68,7 +68,7 @@ use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock, ToolContext,
     ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
-    estimate_tokens, random_hex, sort_tool_descriptors,
+    estimate_tokens, offered_tools, random_hex, sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
@@ -552,6 +552,32 @@ fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
     }
 }
 
+/// What the turn answering `req` is told of each call in its session that still waits for a
+/// person's approval, so it neither makes the call again nor takes it for dropped. A guest hears
+/// only of calls asked for with no more trust than theirs. `answered` is the approval the turn
+/// goes on from, if it does.
+fn still_waiting(
+    store: &ArcStore,
+    req: &TurnRequest,
+    answered: Option<&str>,
+    now_ms: u64,
+) -> Result<Vec<String>> {
+    Ok(store
+        .list_approvals(Some(now_ms))?
+        .iter()
+        .filter(|cp| cp.session_id == req.session && cp.stage.is_pending())
+        .filter(|cp| answered != Some(cp.id.as_str()))
+        .filter(|cp| !req.trust.is_guest() || cp.asker_trust <= req.trust)
+        .map(|cp| {
+            format!(
+                "Waiting for approval: the `{}` call you made in this conversation. It runs if \
+                 it is approved, so don't make the same call again.",
+                cp.tool_call.name
+            )
+        })
+        .collect())
+}
+
 /// The deliveries in `turn` (the messages one turn added to history): every `send_message`
 /// call whose result is a receipt saying `"delivered": true`. A failed send returns an error
 /// result, so it never counts.
@@ -672,7 +698,18 @@ struct BundleVersion {
     /// The agent's instructions, then its skills. The same on every turn until a skill changes,
     /// so it stays in the cached prefix.
     instructions: OnceLock<String>,
+    /// The same for a guest's turn, which isn't told of Desk.
+    guest_instructions: OnceLock<String>,
     next: OnceLock<Box<BundleVersion>>,
+}
+
+/// The agent's own `instructions` say how to use Desk, whose tools a guest's turn doesn't have.
+fn instructions_for(instructions: &str, trust: Trust) -> &str {
+    if trust.is_guest() {
+        STATIC_INSTRUCTIONS
+    } else {
+        instructions
+    }
 }
 
 impl BundleVersion {
@@ -682,6 +719,7 @@ impl BundleVersion {
             extensions,
             skill_tools: OnceLock::new(),
             instructions: OnceLock::new(),
+            guest_instructions: OnceLock::new(),
             next: OnceLock::new(),
         }
     }
@@ -701,9 +739,15 @@ impl BundleVersion {
         Arc::clone(tools)
     }
 
-    /// `instructions`, then what the agent's skills are and when each is for.
-    fn instructions(&self, instructions: &str) -> &str {
-        self.instructions.get_or_init(|| {
+    /// [`instructions_for`] a turn at `trust`, then what the agent's skills are and when each is for.
+    fn instructions(&self, instructions: &str, trust: Trust) -> &str {
+        let kept = if trust.is_guest() {
+            &self.guest_instructions
+        } else {
+            &self.instructions
+        };
+        let instructions = instructions_for(instructions, trust);
+        kept.get_or_init(|| {
             [instructions, &self.extensions.skills.for_prompt()]
                 .join("\n\n")
                 .trim_end()
@@ -5963,7 +6007,7 @@ impl Daemon {
         let version = self.versions.latest();
         ouro_mind::PromptInput::new(
             &version.bundle,
-            version.instructions(&self.instructions),
+            version.instructions(&self.instructions, cfg.trust),
             Vec::new(),
             &[],
             self.budget(&cfg.model),
@@ -6011,7 +6055,10 @@ impl Daemon {
             .psyche_for(trust)
             .map(|f| (format!("psyche/{}", f.name), f.content.len()))
             .collect();
-        sections.push(("instructions".into(), self.instructions.len()));
+        sections.push((
+            "instructions".into(),
+            instructions_for(&self.instructions, trust).len(),
+        ));
         sections.push(("skills".into(), self.extensions().skills.for_prompt().len()));
         sections.push((
             "turn-context".into(),
@@ -6340,7 +6387,7 @@ impl Daemon {
         if settled_at_retirement {
             // Only guidance that arrived between the retirement snapshot and
             // mailbox closure can still need recording. Never queue a second wake.
-            if missed > 0 {
+            if missed > 0 && arc.turn_origin(key)?.is_some() {
                 arc.refuse_turn(key, reason, None, &[], &notes, now)?;
             }
             self.mark_snapshots_dirty();
@@ -6609,7 +6656,11 @@ impl Daemon {
         let mut evidence = if private_notice {
             self.volatile_context(req)
         } else {
-            self.turn_evidence(req)
+            let mut evidence = self.turn_evidence(req);
+            for line in still_waiting(&shared.arc, req, None, self.clock.now_ms())? {
+                push_line(&mut evidence, &line);
+            }
+            evidence
         };
         // A send the caller couldn't confirm has no "you sent" record. Read its
         // one journal entry here, including a receipt found after that call ended.
@@ -6836,8 +6887,10 @@ impl Daemon {
                 "provider",
             ),
             None => (
-                request_overhead_tokens(&cfg.system, &active_tools.descriptors())
-                    + session_media_estimate_gap(&history)
+                request_overhead_tokens(
+                    &cfg.system,
+                    &offered_tools(active_tools.as_ref(), cfg.trust),
+                ) + session_media_estimate_gap(&history)
                     + estimate_tokens(&history)
                     + new_message,
                 "estimate",
@@ -7382,19 +7435,27 @@ impl Daemon {
         };
         // The turn goes on under the board it started with; what came since is its news.
         let mut evidence = self.turn_evidence(req);
+        if let Some(waiting) = &checkpoint {
+            resume::bring_back(&mut history, waiting, req.trust, self.clock.now_ms());
+        }
         let origin = checkpoint
             .as_ref()
-            .and_then(|cp| cp.assistant_message_id.as_deref())
-            .and_then(|id| {
-                history
-                    .iter()
-                    .rposition(|m| m.role == Role::Assistant && m.id.as_deref() == Some(id))
-            });
-        let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
-        let original_key = history
+            .and_then(|cp| resume::asked_at(&history, cp));
+        let asked = origin.map_or(&history[..], |i| &history[..=i]);
+        let opened = resume::opened(asked);
+        let original_key = asked
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
+        // What the turn did before it last stopped, which later turns can stand between.
+        let earlier = match &original_key {
+            Some(key) => resume::own_steps(&history[..opened], key),
+            None => Vec::new(),
+        };
+        let whole = |history: &[Message]| -> Vec<Message> {
+            let since = history.get(opened..).unwrap_or_default();
+            earlier.iter().chain(since).cloned().collect()
+        };
         let rest = Arc::new(rest::Rest::new(
             self,
             shared.arc.clone(),
@@ -7419,7 +7480,7 @@ impl Daemon {
         );
         // The resumed turn goes on under the evidence its own user message already carries.
         let mut cfg = self.conversation_turn_config(req, &model_name);
-        wrote_already(&mut cfg, &deliveries(&history[opened..]));
+        wrote_already(&mut cfg, &deliveries(&whole(&history)));
         let log = self.log_sink();
         let model = SessionMediaExecutor::new(
             model,
@@ -7529,8 +7590,15 @@ impl Daemon {
             req.trust,
             &cancel,
         );
+        let answered = Some(answer.checkpoint_id.as_str());
+        let mut others = match still_waiting(&shared.arc, req, answered, self.clock.now_ms()) {
+            Ok(others) => others,
+            Err(err) => return early_err(err),
+        };
         let mut news = |history: &[Message]| {
             let mut news = waiting(history)?;
+            let others = std::mem::take(&mut others).into_iter();
+            news.extend(others.map(|line| format!("{} {line}", ouro_mind::now::NEWS_PREFIX)));
             news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
@@ -7548,16 +7616,15 @@ impl Daemon {
         let wrote = Cell::new(0);
         if let Some((_, key)) = &answering {
             let steps = match &checkpoint {
-                Some(cp) => resume::with_cut_step(&history[opened..], cp),
-                None => history[opened..].to_vec(),
+                Some(cp) => resume::with_cut_step(&whole(&history), cp),
+                None => whole(&history),
             };
             self.tell_wrote(req, key, &steps, &wrote, true);
         }
         let mut saved_step = |history: &[Message]| {
             if let Some((host, key)) = &answering {
                 host.turn_saved(key);
-                let turn = history.get(opened..).unwrap_or_default();
-                self.tell_wrote(req, key, turn, &wrote, false);
+                self.tell_wrote(req, key, &whole(history), &wrote, false);
             }
         };
         let observer = TurnObserver {
@@ -7645,7 +7712,7 @@ impl Daemon {
         self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
         self.drain_outbound_records(&req.session);
         self.after_turn();
-        let delivered = delivered_by(history.get(opened..).unwrap_or_default(), &outcome);
+        let delivered = delivered_by(&whole(&history), &outcome);
         let mut report = self.render("resume", outcome, 0);
         looped.annotate(&mut report);
         report.delivered = delivered;

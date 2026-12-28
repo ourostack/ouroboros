@@ -3022,7 +3022,8 @@ impl ToolExecutor for McpClientTools {
                         tool_description(&slot.entry.name, tool),
                         normalize_input_schema(&tool.input_schema),
                     )
-                    .with_effect(effect, confirm),
+                    .with_effect(effect, confirm)
+                    .refusing_guests(),
                 );
             }
         }

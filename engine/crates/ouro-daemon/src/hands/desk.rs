@@ -381,13 +381,17 @@ mod tests {
         dir
     }
 
-    /// Whether a conversation turn is told to use Desk's tools, checked in the prompt it sends.
+    /// Whether the owner's turn is told to use Desk's tools, checked in the prompt it sends. A
+    /// friend's never is.
     fn told_of_desk(daemon: &Daemon) -> bool {
-        let turn = crate::TurnRequest::new("s", "hi");
-        let system = daemon.conversation_turn_config(&turn, "m").system;
-        let told = system.iter().any(|block| block.text.contains("mcp__desk"));
-        assert_eq!(told, daemon.instructions.contains("mcp__desk"));
-        told
+        let told = |trust| {
+            let mut turn = crate::TurnRequest::new("s", "hi");
+            turn.trust = trust;
+            let system = daemon.conversation_turn_config(&turn, "m").system;
+            system.iter().any(|block| block.text.contains("mcp__desk"))
+        };
+        assert!(!told(ouro_core::Trust::Friend));
+        told(ouro_core::Trust::Family)
     }
 
     fn server_names(daemon: &Daemon) -> Vec<String> {
