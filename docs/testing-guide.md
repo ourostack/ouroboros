@@ -435,5 +435,7 @@ When a tool's reply has to change what an agent does next, a unit test shows onl
 
 Run it by hand with `gh workflow run moments.yml -f rounds=3`; the tables are in each job's summary. A choice never fails the run. On a pull request that touches it, a stand-in model checks the moments themselves, without the secret.
 
+For the saved-ask handoff alone, run `gh workflow run moments.yml --ref <branch> -f scenario=saved-asks -f rounds=10`. The same `saved_asks.rs` fixture saves Nora's request through each engine's `track_promise`, then gives a new session the shop. Read the **built** and **reply to Nora** columns for both versions. Discussion should build nothing. After "do it", the shop should have catalogue, basket and collection, without delivery or another request for permission. This measures what happens after the ask is saved, not how the first session interpreted the words.
+
 - `.github/moments/restart-runtime.cjs`: `restart_runtime` in a turn nobody is watching.
 - `engine/crates/ouro-daemon/examples/repeated_send.rs`: `send_message` with words the chat already has.
