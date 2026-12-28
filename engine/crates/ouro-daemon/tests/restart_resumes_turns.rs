@@ -1185,6 +1185,21 @@ fn a_friends_behind_a_server_of_another_name_is_of_no_known_version() {
     });
 }
 
+/// An `agent.json` may name npx by its full path, and friends' version is known then too (#3850).
+#[test]
+#[cfg(unix)]
+fn a_friends_started_by_npxs_full_path_is_of_a_known_version() {
+    let jo_at = "2026-12-24T12:02:00.000Z";
+    two_messages_around_another_persons("full path", jo_at, |root| {
+        let heard = listened_on(root, "0.1.0-alpha.62");
+        let path = root.join("agent.json");
+        let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        agent["mcpServers"]["friends"]["command"] = json!(root.join("npx"));
+        std::fs::write(&path, agent.to_string()).unwrap();
+        Box::new(heard)
+    });
+}
+
 type Heard = Box<dyn Fn() -> Vec<(String, String, String)>>;
 
 fn two_messages_around_another_persons(
