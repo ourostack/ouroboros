@@ -12,7 +12,7 @@
 //! - The owner's turns are told of any chat that has owed a message for more than
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
-use super::{Ctx, Host, conv_key, lock};
+use super::{APART_META, Ctx, Host, conv_key, lock, reply_target};
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     ReplayTurn,
@@ -362,6 +362,21 @@ impl Host {
             let mut payload = newest.payload.clone();
             payload["key"] = json!(key);
             payload["came_from"] = json!(newest.machine);
+            // It answers them all, so when they answer different messages no one place is right.
+            let target = |payload: &Value| {
+                serde_json::from_value(payload["params"].clone())
+                    .ok()
+                    .and_then(|p: InboundParams| reply_target(&p))
+            };
+            let newest_target = target(&newest.payload);
+            if chat
+                .messages
+                .iter()
+                .any(|m| target(&m.payload) != newest_target)
+                && let Some(meta) = payload["params"]["transport_meta"].as_object_mut()
+            {
+                meta.insert(APART_META.into(), json!(true));
+            }
             let recorded = store.record_inbound(
                 &InboundEvent {
                     transport: &chat.transport,
