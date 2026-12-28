@@ -3477,7 +3477,7 @@ impl Daemon {
                 "friend_file_unusable",
                 format!("the agent can't tell who friends/{file} is, so that person counts as a stranger: {why}"),
                 RepairActor::AgentRunnable,
-                format!("read friends/{file} and its git history, and write it back as one whole record; ask the person to confirm any access or key the copies disagree on"),
+                format!("read friends/{file} and its git history, and write it back as one whole record; where the copies disagree, keep the lower access and leave the key out"),
             ))
         }));
         let mut checks = vec![
