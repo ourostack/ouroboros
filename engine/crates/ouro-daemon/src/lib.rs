@@ -5814,12 +5814,36 @@ impl Daemon {
     /// friends' picture of the room this turn happened in, when the bundle runs a `friends` server.
     fn social_picture(&self, req: &TurnRequest) -> Option<String> {
         let room = friends_living::room_of(req)?;
+        self.tell_roster(req, &room);
         let args = json!({ "room": room, "self": self.bundle().agent.name });
         let result = self
             .mcp_tools
             .call(friends_living::FRIENDS_SERVER, "perceive", args)?
             .ok()?;
         friends_living::picture(&result)
+    }
+
+    /// Tells friends everyone who is in the group `req` came from, so its picture has the people who
+    /// haven't spoken. A friends from before 0.1.0-alpha.68 has no way to hear it without raising
+    /// strangers' trust, so it isn't told.
+    fn tell_roster(&self, req: &TurnRequest, room: &str) {
+        use ouro_sense_host::friends::{BundleFriends, FriendDirectory};
+        let friends = BundleFriends::new(self.bundle().root()).records();
+        let Some(args) = friends_living::roster(req, room, &friends) else {
+            return;
+        };
+        let replaces = self.mcp_tools.listed_tools().iter().any(|tool| {
+            tool.server == friends_living::FRIENDS_SERVER
+                && tool.name == "upsert_group"
+                && tool.input_schema["properties"]
+                    .get("replaceMembers")
+                    .is_some()
+        });
+        if replaces {
+            let _ = self
+                .mcp_tools
+                .call(friends_living::FRIENDS_SERVER, "upsert_group", args);
+        }
     }
 
     /// Tells friends what the person said in a sense turn's room, one event for each message.
