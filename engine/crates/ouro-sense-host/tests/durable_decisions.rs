@@ -3544,7 +3544,10 @@ fn a_word_never_answers_the_older_card_while_a_newer_ones_delivery_is_unconfirme
     // The person may have seen the second card, so the word could mean either.
     let which = said("m3", "approve");
     assert!(
-        which.contains("- Run `deploy`: reply 1") && which.contains("- Run `publish`: reply 3"),
+        which.ends_with(
+            "- Run `deploy`: reply 1 to approve or 2 to deny\n\
+             - Run `publish`: I can't tell yet whether its card reached you"
+        ),
         "{which}"
     );
     let early = said("m4", "3");

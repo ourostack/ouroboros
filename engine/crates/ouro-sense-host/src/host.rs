@@ -7271,7 +7271,11 @@ fn which_request(waiting: &[&PendingApproval]) -> String {
             .map(|(i, a)| format!("{} to {}", p.first + i, a.label.to_lowercase()))
             .collect();
         let answers = answers.join(" or ");
-        out.push_str(&format!("\n- {}: reply {answers}", p.prompt.summary));
+        let answers = match p.delivered {
+            true => format!("reply {answers}"),
+            false => "I can't tell yet whether its card reached you".to_string(),
+        };
+        out.push_str(&format!("\n- {}: {answers}", p.prompt.summary));
     }
     out
 }

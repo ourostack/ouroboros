@@ -669,6 +669,11 @@ fn two_calls_waiting_in_one_session_are_answered_in_either_order() {
             let heard: Vec<Value> = serde_json::from_str(&model.0.lock().unwrap()).unwrap();
             let last = heard.last().unwrap().to_string();
             assert_eq!(last.contains("Waiting for approval"), done == 0, "{last}");
+            let mut guest = TurnRequest::new("s3", "anything new?");
+            guest.trust = Trust::Acquaintance;
+            d.run_turn(&guest, &model).unwrap();
+            let heard = model.0.lock().unwrap().clone();
+            assert!(!heard.contains("wire_money"), "{heard}");
             assert_eq!(ran.load(Ordering::SeqCst), done + 1, "{order:?}");
         }
     }
