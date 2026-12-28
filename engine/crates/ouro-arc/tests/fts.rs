@@ -426,3 +426,24 @@ fn recall_finds_a_friend_by_what_they_work_on_and_care_about() {
     assert!(find("lighthouse").is_empty());
     assert_eq!(find("biscuit")[0].id, "bot-1");
 }
+
+/// Git keeps both records of a friend two copies changed, and a search finds what either noted.
+#[test]
+fn a_friend_two_copies_changed_is_found_by_what_either_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let store = ArcStore::open(&root.join("state/ouro.db")).unwrap();
+    let merged = include_str!("../../ouro-core/tests/fixtures/merged-friend.jsonl");
+    write(root, "friends/pat.json", merged);
+    store.sync_memory_index(Some(root), 1).unwrap();
+    for query in ["tea", "chess"] {
+        let options = MemorySearchOptions {
+            kinds: vec![KIND_FRIENDS.into()],
+            limit: 5,
+            now_ms: 1,
+        };
+        let hits = store.search_memory(query, &options).unwrap();
+        assert_eq!(hits.len(), 1, "{query}: {hits:?}");
+        assert_eq!(hits[0].id, "pat");
+    }
+}

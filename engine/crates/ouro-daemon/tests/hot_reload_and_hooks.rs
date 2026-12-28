@@ -555,3 +555,31 @@ fn a_turn_running_when_its_lane_changes_finishes_on_the_model_it_started_with() 
     assert!(models.len() >= 2, "{models:?}");
     assert!(models.iter().all(|m| m == "synthetic-1"), "{models:?}");
 }
+
+/// Nobody else says that a friend has become a stranger, and the agent has to keep answering.
+#[test]
+fn a_friend_file_nobody_can_read_is_reported_and_stops_no_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let merged = include_str!("../../ouro-core/tests/fixtures/merged-friend.jsonl");
+    write(&root, "friends/pat.json", merged);
+    let conflict = format!("<<<<<<< ours\n{merged}>>>>>>> theirs\n");
+    write(&root, "friends/sam.json", &conflict);
+    let d = Daemon::open(&root).unwrap();
+    let r = d
+        .run_turn(&TurnRequest::new("s", "hello"), &SyntheticModel)
+        .unwrap();
+    assert!(r.text.contains("hello"), "{}", r.text);
+    let doctor = d.doctor();
+    let found = doctor["diagnostics"].as_array().unwrap();
+    let named: Vec<_> = (found.iter())
+        .filter(|x| x["code"] == "friend_file_unusable")
+        .collect();
+    assert_eq!(named.len(), 1, "{found:?}");
+    assert_eq!(named[0]["severity"], "error");
+    let says = named[0]["message"].as_str().unwrap();
+    assert!(
+        says.contains("friends/sam.json") && says.contains("git conflict"),
+        "{says}"
+    );
+}
