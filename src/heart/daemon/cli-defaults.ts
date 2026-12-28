@@ -61,8 +61,7 @@ import {
 import { defaultIsProcessAlive } from "./startup-tui"
 import { portableGitAsset } from "./portable-git"
 import { readDaemonTombstone } from "./daemon-tombstone"
-import { isV2Bundle, listChoosableAgents } from "./v2-daemon"
-import { askForProvider, askUntil, ouroHere, V2_PROVIDERS } from "./hatch-prompts"
+import { isV2Bundle, listChoosableAgents, ouroHere, V2_PROVIDERS } from "./v2-daemon"
 
 // ── Default implementations ──
 
@@ -641,6 +640,7 @@ export function defaultListDiscoveredAgents(): string[] {
 export async function defaultRunSerpentGuide(forV2?: GuideForV2): Promise<string | null> {
   const { runCliSession } = await import("../../senses/cli")
   const { setAgentName, setAgentConfigOverride } = await import("../identity")
+  const { askForProvider, askUntil } = await import("./hatch-prompts")
   const readlinePromises = await import("readline/promises")
   const crypto = await import("crypto")
 

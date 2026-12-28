@@ -10,7 +10,6 @@ import { resolveVaultConfig, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { createVaultAccount } from "../../repertoire/vault-setup"
 import { promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockSecretName } from "../../repertoire/vault-unlock"
-import { ouroHere } from "../daemon/hatch-prompts"
 
 const completeAdoptionTool: OpenAI.ChatCompletionFunctionTool = {
   type: "function",
@@ -73,7 +72,7 @@ export const specialistToolDefinitions: Array<Required<Pick<ToolDefinition, "too
       { code: "psyche-files-missing", means: "Some of the five psyche files aren't in the temp folder yet.", fix: "Write the listed files with write_file, then call again." },
       { code: "agent-json-missing", means: "agent.json isn't in the temp folder yet.", fix: "Write agent.json with write_file, then call again." },
       { code: "bundle-exists", means: "An agent bundle with this name already exists.", fix: "Choose a different name with the human and call again." },
-      { code: "no-secret-prompt", means: "This hatch isn't running in a terminal that can ask for the vault unlock secret.", fix: "Tell the human to run ouro hatch in an interactive terminal." },
+      { code: "no-secret-prompt", means: "This hatch isn't running in a terminal that can ask for the vault unlock secret.", fix: "Tell the human to run the hatch command the error names, in an interactive terminal." },
       { code: "no-unlock-store", means: "This machine has no local store for the vault unlock secret, so no vault was created.", fix: "Tell the human what the error says this machine is missing; nothing needs undoing." },
       { code: "secret-not-read", means: "The vault unlock secret prompt failed, or the secret was empty, too weak, or typed differently the second time.", fix: "Tell the human the rule in the error, then call complete_adoption again so they can enter the secret twice." },
       { code: "vault-not-created", means: "The vault account couldn't be created, so the files went back to the temp folder.", fix: "Tell the human the error, fix its cause together, then call complete_adoption again." },
@@ -207,7 +206,7 @@ async function execCompleteAdoption(
   }
 
   if (!deps.promptSecret) {
-    return withCode(`error: complete_adoption requires an interactive vault unlock secret prompt. Re-run \`${ouroHere()} hatch\` in a terminal so the human can enter a hatchling vault unlock secret without echoing it.`, "no-secret-prompt")
+    return withCode(`error: complete_adoption requires an interactive vault unlock secret prompt. Re-run \`${(await import("../daemon/v2-daemon")).ouroHere()} hatch\` in a terminal so the human can enter a hatchling vault unlock secret without echoing it.`, "no-secret-prompt")
   }
 
   const vault = resolveVaultConfig(name)
@@ -225,7 +224,7 @@ async function execCompleteAdoption(
       promptSecret: deps.promptSecret,
       question: `Choose ${vaultUnlockSecretName({ agentName: name, email: vault.email })}: `,
       confirmQuestion: `Confirm ${vaultUnlockSecretName({ agentName: name, email: vault.email })}: `,
-      emptyError: `hatchling vault creation requires an unlock secret. Re-run \`${ouroHere()} hatch\` in an interactive terminal and enter a human-chosen unlock secret.`,
+      emptyError: `hatchling vault creation requires an unlock secret. Re-run \`${(await import("../daemon/v2-daemon")).ouroHere()} hatch\` in an interactive terminal and enter a human-chosen unlock secret.`,
     })
   } catch (error) {
     return withCode(`error: failed to read hatchling vault unlock secret: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`, "secret-not-read")

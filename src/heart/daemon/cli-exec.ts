@@ -252,8 +252,7 @@ import {
   vaultItemTemplateSecretFields,
 } from "./vault-items"
 import { buildMcpBridgeRepairGuidance, buildMcpDoctorNextSteps, formatMcpStatusCanaryResult, formatMcpStatusDoctorResult, runMcpStatusCanary, SETUP_CANARY_TIMEOUT_MS, shellArg } from "./mcp-canary"
-import { agentsOnV2OnlyMachine, anyAgentIn, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, runsOnOuroV2, runV2Command, startV2Chat, v2AuthArgs } from "./v2-daemon"
-import { askForProvider, askUntil, commandsHere, ouroHere, V2_PROVIDERS } from "./hatch-prompts"
+import { agentsOnV2OnlyMachine, anyAgentIn, findLiveV2Daemon, findOuroV2Binary, hasNoModel, isV2Bundle, listChoosableAgents, ouroHere, runsOnOuroV2, runV2Command, startV2Chat, V2_PROVIDERS, v2AuthArgs } from "./v2-daemon"
 import { activatePortableGit } from "./portable-git"
 import { productTopLevelConfigKeys } from "../product/active"
 import {
@@ -2626,6 +2625,7 @@ const hatchAnswersHelp = (deps: OuroCliDeps): string => `${ouroCommand(deps)} ha
 
 /** Who to hatch on ouro-v2 and with which credential, all of it settled before anything is written. */
 async function resolveHatchOnV2(command: Extract<OuroCliCommand, { kind: "hatch.start" }>, deps: OuroCliDeps): Promise<import("../hatch/hatch-flow").HatchFlowInput> {
+  const { askForProvider, askUntil } = await import("./hatch-prompts")
   const answers = command.answersFile ? readHatchAnswers(command.answersFile) : {}
   const ask = !command.answersFile && deps.promptInput && canAskPerson(deps)
     ? async (question: string): Promise<string> => (await deps.promptInput!(question)).trim()
@@ -2740,7 +2740,7 @@ async function bringUpOnV2(agent: string, provider: AgentProvider, credentialKep
   const progress = createHumanCommandProgress(deps, "up")
   const up = await startV2Agents(agent, { ...deps, setExitCode: (code) => { started = false; deps.setExitCode?.(code) } }, progress)
   progress.end()
-  deps.writeStdout(commandsHere(up!.text, ouro))
+  deps.writeStdout((await import("./hatch-prompts")).commandsHere(up!.text, ouro))
   if (!started) {
     const message = `${agent} is hatched in ${agentBundleRoot(agent, deps)}. To see what is wrong: ${ouro} doctor --agent ${name}`
     deps.writeStdout(message)
@@ -8692,7 +8692,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
       const homeActions = buildOuroHomeActions(discovered, onlyTryouts)
       let homeAction = resolveOuroHomeAction(await deps.promptInput!(homePrompt), homeActions)
       while (!homeAction) {
-        homeAction = resolveOuroHomeAction(await deps.promptInput!(`That isn't one of these. Type a number from 1 to ${homeActions.length}: `), homeActions)
+        homeAction = resolveOuroHomeAction(await deps.promptInput!(`That isn't one of these. Type a number from 1 to ${homeActions.length}, or q to leave: `), homeActions)
       }
       if (homeAction.kind === "chat" && homeAction.agent) {
         if (await openV2Chat(homeAction.agent, deps)) return ""
