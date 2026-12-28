@@ -1,0 +1,46 @@
+name: probe 4264 released fixes
+on:
+  push:
+    branches: ["probe/4264-released-fixes"]
+permissions:
+  contents: read
+jobs:
+  chat:
+    name: ${{ matrix.part }} ${{ matrix.release }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [v2-2.0.12, v2-2.0.15]
+        part: [handoff, names, heartbeat]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash probe/install.sh "${{ matrix.release }}" "$RUNNER_TEMP/got"
+      - run: python3 probe/probe.py "${{ matrix.part }}" --bin-dir "$RUNNER_TEMP/got/installed" --out "$RUNNER_TEMP/out" --summary "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.part }}-${{ matrix.release }}
+          path: ${{ runner.temp }}/out
+  jobs:
+    name: jobs ${{ matrix.release }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [v2-2.0.12, v2-2.0.15]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash probe/install.sh "${{ matrix.release }}" "$RUNNER_TEMP/got"
+      - run: python3 probe/probe.py jobs --bin-dir "$RUNNER_TEMP/got/installed" --out "$RUNNER_TEMP/out" --summary "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jobs-${{ matrix.release }}
+          path: ${{ runner.temp }}/out
