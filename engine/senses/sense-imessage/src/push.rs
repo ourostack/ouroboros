@@ -255,7 +255,8 @@ mod tests {
         assert_eq!(watch.observe(None, 45_000), "retrying");
         assert_eq!(watch.observe(None, 50_000), "unavailable");
         assert_eq!(watch.observe(Some(&counters(24, 4)), 51_000), "quiet");
-        assert_eq!(watch.observe(Some(&counters(32, 5)), 61_000), "receiving");
+        // The other process is still receiving. That doesn't prove recovery here.
+        assert_eq!(watch.observe(Some(&counters(32, 5)), 61_000), "quiet");
         watch.observe(None, 71_000);
         assert_eq!(watch.observe(Some(&counters(40, 6)), 120_000), "quiet");
     }
