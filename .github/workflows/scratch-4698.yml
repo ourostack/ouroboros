@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        fix: ["with", "without", "4593 alone", "4593 with"]
+        fix: ["4593 alone", "4593 with"]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -21,15 +21,18 @@ jobs:
           node-version: 22
           cache: npm
       - run: bash scripts/ci-install.sh
-      - if: matrix.fix == 'without'
-        run: git fetch -q origin main && git checkout origin/main -- src/heart/core.ts
-      - if: startsWith(matrix.fix, '4593')
+      - if: matrix.fix == '4593 with'
         run: |
           git config user.name scratch && git config user.email scratch@example.com
           git fetch -q origin 396400a775bd4b09e23af81ed614ee0f586b1652
-          git merge -q --no-edit 396400a775bd4b09e23af81ed614ee0f586b1652
+          git merge -q --no-edit -X ours 396400a775bd4b09e23af81ed614ee0f586b1652
+          sed -i 's/^import { digestApprovalToolDefinition } from/import { digestApprovalToolDefinition, NO_ACTION_TAKEN } from/' src/heart/core.ts
       - if: matrix.fix == '4593 alone'
-        run: git checkout 396400a775bd4b09e23af81ed614ee0f586b1652 -- src/heart/core.ts
+        run: |
+          git fetch -q origin 396400a775bd4b09e23af81ed614ee0f586b1652
+          MINE=$(git rev-parse HEAD)
+          git checkout -q 396400a775bd4b09e23af81ed614ee0f586b1652
+          git checkout -q $MINE -- src/__tests__/heart/core-rest.test.ts
       - if: endsWith(matrix.fix, 'with')
         run: npx tsc --noEmit
       - run: npx vitest run src/__tests__/heart/core-rest.test.ts src/__tests__/heart/tool-images.test.ts src/__tests__/senses/pipeline.test.ts src/__tests__/senses/pipeline-integration.test.ts
