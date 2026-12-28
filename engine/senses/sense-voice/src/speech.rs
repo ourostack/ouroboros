@@ -81,8 +81,11 @@ const LEADS_ON: &str = " approx e.g i.e vs Mr Mrs Ms ";
 /// Leads on to a number.
 const DATED: &str = " Jan Feb Mar Apr Jun Jul Aug Sep Sept Oct Nov Dec Mon Tue Tues Wed Thu Thur \
     Thurs Fri Sat Sun ";
-/// Leads on to a word in lowercase.
+/// Leads on to one of [`JOINS`].
 const SHORT: &str = " St Ave Rd Dr Jr Sr Inc Ltd Co etc ";
+
+/// Hardly ever starts a sentence.
+const JOINS: &str = " and at from in on or to until with ";
 
 /// The loudness that is a voice. 80 answers to "No." and "Sorry." were under 60 throughout when
 /// silent and reached 2,900 when not. Chosen by the agent on issue 3862 on 2026-12-28.
@@ -104,9 +107,6 @@ pub fn has_voice(mulaw: &[u8]) -> bool {
 pub fn sentences(reply: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut start = 0;
-    // Some agents start sentences in lowercase, and then it says nothing about where one ends.
-    let first = reply.chars().find(|c| c.is_alphabetic());
-    let cased = first.is_some_and(char::is_uppercase);
     let listed = |n: usize| reply.split_whitespace().any(|w| w == format!("{n}."));
     let mut chars = reply.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
@@ -126,7 +126,7 @@ pub fn sentences(reply: &str) -> Vec<&str> {
             || wide
             // An emoji may come straight after the mark.
             || rest.starts_with(|c: char| !c.is_alphanumeric() && !c.is_ascii_punctuation())
-                && !goes_on(sentence, rest, cased, listed);
+                && !goes_on(sentence, rest, listed);
         // A line of dashes goes with what follows.
         if ends && sentence.contains(char::is_alphanumeric) {
             found.push(sentence.trim());
@@ -141,12 +141,12 @@ pub fn sentences(reply: &str) -> Vec<&str> {
 }
 
 /// Whether a sentence surely goes on after the mark that `before` ends with.
-fn goes_on(before: &str, after: &str, cased: bool, listed: impl Fn(usize) -> bool) -> bool {
-    let next = after.trim_start().chars().next();
-    let lowercase = cased && next.is_some_and(char::is_lowercase);
+fn goes_on(before: &str, after: &str, listed: impl Fn(usize) -> bool) -> bool {
+    let next = after.split_whitespace().next().unwrap_or_default();
+    let joins = JOINS.contains(&format!(" {next} "));
     let Some(words) = before.strip_suffix('.') else {
-        // `"Are you coming?" she asked.`
-        return lowercase && before.ends_with(['"', '”', '’', '»', ')']);
+        // `She asked "Are you coming?" and left.`
+        return joins && before.ends_with(['"', '”', '’', '»', ')']);
     };
     let mut words = words
         .split_whitespace()
@@ -157,7 +157,7 @@ fn goes_on(before: &str, after: &str, cased: bool, listed: impl Fn(usize) -> boo
     if let Ok(n) = word.parse::<usize>() {
         return previous.is_none() && listed(1) && listed(if n == 1 { 2 } else { n.max(1) - 1 });
     }
-    let digit = next.is_some_and(char::is_numeric);
+    let digit = next.starts_with(char::is_numeric);
     let one_of = |list: &str| list.contains(&format!(" {word} "));
     // "Ask Dr. Lee", but not "It's at 12 Oak Dr."
     let a_name = |w: &str| !w.starts_with(char::is_lowercase);
@@ -166,7 +166,7 @@ fn goes_on(before: &str, after: &str, cased: bool, listed: impl Fn(usize) -> boo
         || doctor
         || digit && (one_of(DATED) || word == "No" && previous.is_some())
         // "p.m.", "U.S." and "J." too.
-        || lowercase
+        || joins
             && (one_of(SHORT)
                 || one_of(DATED)
                 || word.split('.').all(|part| part.chars().count() == 1))
@@ -312,8 +312,8 @@ mod tests {
                 ],
             ),
             (
-                "i asked Sam at 4.30 p.m. want me to book it?",
-                vec!["i asked Sam at 4.30 p.m.", "want me to book it?"],
+                "I asked Sam for 4.30 p.m. want me to book it?",
+                vec!["I asked Sam for 4.30 p.m.", "want me to book it?"],
             ),
             (
                 "I checked with Sam... want me to book it?",

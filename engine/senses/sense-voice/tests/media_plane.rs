@@ -1349,9 +1349,12 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
     );
     assert_eq!(inbound_text(&host), "Go on.");
     caller.heard.clear();
-    // A failure before any sound costs the caller nothing but the wait.
+    // A failure before any sound costs the caller nothing but the wait, long enough for a model
+    // that is down to come back.
+    let failed = Instant::now();
     say(3, "again", "Here's the time.", vec![Said::Outage]);
     assert!(caller.hear_until(|h| heard_mark(h, "resp:again")));
+    assert!(failed.elapsed() >= Duration::from_secs(1));
     assert_eq!(played(&caller.heard), whole, "only the new reply played");
     assert!(!heard_mark(&caller.heard, "resp:stopped"));
     caller.acknowledge_mark(&host);
