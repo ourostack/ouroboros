@@ -661,7 +661,7 @@ impl Coming {
                 return Ok(Channels::of(out, "", command));
             }
         };
-        let bring = || match sense_connect::bring(&daemon, false) {
+        let bring = || match sense_connect::bring(&daemon, None) {
             ExecResult::Outcome { outcome, text } => (*outcome, text),
             _ => (OutcomeBuilder::done("senses", ""), String::new()),
         };
@@ -672,7 +672,9 @@ impl Coming {
         if brought.state == OutcomeState::Queued
             && wait(COMES_BACK, Duration::from_millis(500), came_back)
         {
+            let before = brought.data;
             (brought, lines) = bring();
+            keep_warnings(before, &mut brought, &mut lines);
         }
         Ok(Channels::of(brought, &lines, command))
     }
@@ -714,6 +716,33 @@ impl Coming {
             }
             std::thread::sleep(Duration::from_secs(1));
         }
+    }
+}
+
+/// A channel set up by the first try is simply there for the second, which no longer knows that
+/// it came from another computer.
+fn keep_warnings(mut before: Option<Value>, now: &mut OutcomeBuilder, lines: &mut String) {
+    let of = |data: Option<&mut Value>| match data.map(|data| data["channels"].take()) {
+        Some(Value::Array(channels)) => channels,
+        _ => Vec::new(),
+    };
+    let before = of(before.as_mut());
+    let mut channels = of(now.data.as_mut());
+    for channel in &mut channels {
+        let was = before.iter().find(|was| was["sense"] == channel["sense"]);
+        let Some(warning) = was.and_then(|was| was["warning"].as_str()) else {
+            continue;
+        };
+        if channel["state"] != "here" || !channel["warning"].is_null() {
+            continue;
+        }
+        channel["warning"] = json!(warning);
+        let sense = channel["sense"].as_str().unwrap_or_default();
+        *lines = lines.trim_end().to_string();
+        lines.push_str(&format!("\n{sense}: {warning}"));
+    }
+    if let Some(data) = now.data.as_mut() {
+        data["channels"] = json!(channels);
     }
 }
 
@@ -839,6 +868,28 @@ mod tests {
             failed.text,
             "Its channels couldn't be set up: its vault is shut. Fix: open it\n"
         );
+    }
+
+    #[test]
+    fn a_channel_that_waited_for_the_restart_still_warns_of_its_old_computer() {
+        let tried = |state: &str, warning: Value| {
+            let mut out = OutcomeBuilder::done("senses", "");
+            out.data = Some(json!({"channels": [
+                {"sense": "mail", "state": state, "warning": warning},
+                {"sense": "voice", "state": "elsewhere", "warning": null}]}));
+            out
+        };
+        let first = tried("restarting", json!("Remove `ada` from old Mac."));
+        let mut second = tried("here", Value::Null);
+        let mut lines = "mail: it works here already.\nvoice: it stays.\n".to_string();
+        keep_warnings(first.data, &mut second, &mut lines);
+        assert_eq!(
+            lines,
+            "mail: it works here already.\nvoice: it stays.\nmail: Remove `ada` from old Mac."
+        );
+        let now = &second.data.unwrap()["channels"];
+        assert_eq!(now[0]["warning"], "Remove `ada` from old Mac.");
+        assert!(now[1]["warning"].is_null());
     }
 
     #[test]
