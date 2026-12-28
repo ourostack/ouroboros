@@ -35,7 +35,7 @@ beforeEach(() => {
 afterEach(() => { resetShellSessions(); fs.rmSync(root, { recursive: true, force: true }) })
 
 const turn = (trustLevel?: string, more: object = {}, id = "f-1") => ({
-  signin: async () => undefined, agentName: "ada", agentRoot: root,
+  signin: async () => undefined, agentName: "ada", agentRoot: root, signal: new AbortController().signal,
   ...(trustLevel ? { context: { friend: { id, name: "Maya", trustLevel }, isGroupChat: false } } : {}), ...more,
 }) as never
 
@@ -113,5 +113,10 @@ describe("ouro mcp call from a turn's shell", () => {
     expect(JSON.parse(details)).toEqual({ trust: "friend", rung: "friend", replay: false, group: false, id: "f-1", name: "Maya" })
     expect((await call(details, "media_quality_profile")).ok).toBe(false)
     expect(JSON.parse(await shellTurn(turn("friend"))).until).toBeGreaterThan(Date.now())
+  })
+
+  it("gives a command its turn when nothing can cancel it, and no end time when it has no limit", async () => {
+    expect(JSON.parse(await shellTurn(turn("friend", { signal: undefined })))).toMatchObject({ trust: "friend", id: "f-1" })
+    expect(JSON.parse(turnEnv(turn("friend"), 0)[TURN_ENV]!)).not.toHaveProperty("until")
   })
 })
