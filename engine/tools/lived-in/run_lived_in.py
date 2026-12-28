@@ -847,6 +847,12 @@ class ModelRequest:
         msgs = self.body.get("messages")
         return [m for m in msgs if isinstance(m, dict)] if isinstance(msgs, list) else []
 
+    def is_quick_question(self) -> bool:
+        """Whether this is the daemon asking what a chat message wants (`room.rs`), not a turn."""
+        system = [str(m.get("content")) for m in self.messages if m.get("role") == "system"]
+        return not self.body.get("tools") and any(
+            "judge what the newest message wants" in text for text in system)
+
     def sent(self) -> Dict[str, str]:
         """Each top-level member of the body exactly as it was sent ({} if it cannot be read)."""
         try:
@@ -1023,12 +1029,14 @@ def cut_stream(reply: Reply, request_id: str) -> bytes:
 class ModelMock:
     """Loopback OpenAI-compatible model (`/models`, `/chat/completions`) the Copilot provider
     reaches through a loopback `base_url`. Records every request; replies by the first matching
-    rule, else `default`."""
+    rule, else `default`. The quick question asked before a chat's turn is answered at once and
+    kept in `quick_questions`, so `requests` holds turns only."""
 
     def __init__(self, default: Optional[Reply] = None) -> None:
         self.default = default or Reply(text="Noted.")
         self.rules: List[Rule] = []
         self.requests: List[ModelRequest] = []
+        self.quick_questions: List[ModelRequest] = []
         self.lock = threading.Lock()
         self.server = LoopbackServer(self)
 
@@ -1099,8 +1107,9 @@ class ModelMock:
         headers = {k.lower(): v for k, v in h.headers.items() if k.lower() != "authorization"}
         with self.lock:
             request = ModelRequest(len(self.requests) + 1, path, body, headers, raw=raw)
-            self.requests.append(request)
-        reply = self._pick(request)
+            quick = request.is_quick_question()
+            (self.quick_questions if quick else self.requests).append(request)
+        reply = Reply(text="A") if quick else self._pick(request)
         if reply.hold is not None:
             reply.hold.wait(HOLD_LIMIT_SECONDS if reply.hold_s is None else reply.hold_s)
         request.answered = True
@@ -1934,6 +1943,7 @@ class World:
             "model_requests": [{"seq": r.seq, "rule": r.rule, "headers": r.headers,
                                 "body": r.body, "status": r.status, "cut": r.cut}
                                for r in self.model.requests],
+            "quick_questions": [r.body for r in self.model.quick_questions],
         }, indent=2))
         if self.ctx.artifacts_dir:
             dest = self.ctx.artifacts_dir / self.label
