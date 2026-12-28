@@ -2143,6 +2143,12 @@ fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
             })
         };
     });
+    rig.host.get_ready_for_files();
+    wait_for("photo setup before the first attachment", || {
+        rig.host
+            .photo_setup()
+            .is_some_and(|state| state.failure.as_deref() == Some("no network"))
+    });
     let (client, _rec) = connected(&rig, text_caps());
     let mut p = dm("pictures", "look");
     for (name, mime, bytes) in [
@@ -2174,11 +2180,6 @@ fn linux_photos_wait_for_the_decoder_but_an_ordinary_picture_does_not() {
     assert_eq!(first.1, ["image/png"]);
     // The older pair was used right away for the video. This stand-in can't run.
     assert!(first.0.contains("ffprobe could not start"), "{first:?}");
-    wait_for("the daemon's setup failure", || {
-        rig.host
-            .photo_setup()
-            .is_some_and(|state| state.failure.as_deref() == Some("no network"))
-    });
     let stand_in = crate::transcribe::script(
         rig.dir.path(),
         "ffmpeg",

@@ -1709,6 +1709,31 @@ impl Host {
         format!("[{what}: no picture of it, {why}]")
     }
 
+    /// The daemon's last check, without starting any programs on the status path.
+    pub fn photo_setup(&self) -> Option<PhotoSetup> {
+        lock(&self.inner.photo_setup).clone()
+    }
+
+    fn checked_photos(&self, missing: Option<String>) {
+        *lock(&self.inner.photo_setup) = Some(PhotoSetup {
+            missing,
+            failure: None,
+        });
+    }
+
+    /// Only startup and a photo need the newer pair. An actual video can still use
+    /// an older installation, even if it waited for a transcript.
+    fn no_ffmpeg_yet(&self, m: &StagedMedia) -> bool {
+        let media = &self.inner.config.media;
+        if cfg!(target_os = "linux") && media::needs_photo_decoder(&m.mime) {
+            let missing = (media.ffmpeg)().err();
+            let waiting = missing.is_some() && media.get_ffmpeg.is_some();
+            self.checked_photos(missing);
+            return waiting;
+        }
+        media.get_ffmpeg.is_some() && needs_ffmpeg(m) && media.decoder(&m.mime).is_err()
+    }
+
     /// Whether hearing `m` takes something this computer is still getting.
     fn no_ear_yet(&self, m: &StagedMedia) -> bool {
         let transcriber = self.inner.config.media.transcriber.as_ref();
@@ -1791,53 +1816,39 @@ impl Host {
         Some(transcribe::transcript_line(what, &heard))
     }
 
-    /// The daemon's last check, without starting any programs on the status path.
-    pub fn photo_setup(&self) -> Option<PhotoSetup> {
-        lock(&self.inner.photo_setup).clone()
-    }
-
-    fn checked_photos(&self, missing: Option<String>) {
-        *lock(&self.inner.photo_setup) = Some(PhotoSetup {
-            missing,
-            failure: None,
-        });
-    }
-
-    /// Gets what opening photos, voice notes and videos needs before the first one comes.
+    /// Gets what opening voice notes and videos needs before the first one comes.
     pub fn get_ready_for_files(&self) {
-        if self.inner.config.senses.is_empty() {
+        // A video takes all of it: something to hear with and something to see with.
+        const ALL: &str = media::ALL_PREVIEWS;
+        let all = StagedMedia::of_type(ALL);
+        if self.inner.config.senses.is_empty()
+            || !(self.no_ffmpeg_yet(&all) || self.no_ear_yet(&all))
+        {
             return;
         }
         let host = self.clone();
         std::thread::spawn(move || {
-            if host.wait_to_open(None) {
+            if host.wait_to_open(ALL) {
                 host.emit("files_ready", Level::Info, &[]);
             }
         });
     }
 
-    /// Wait for this file, or at startup (`None`) prepare for every kind of file.
-    pub(super) fn wait_to_open(&self, mime: Option<&str>) -> bool {
+    /// Returns once a file of type `mime` can be opened, getting what that needs and trying again
+    /// when it can't (a Mac that just started may have no network yet). False when the host closed
+    /// first.
+    pub(super) fn wait_to_open(&self, mime: &str) -> bool {
         let media = &self.inner.config.media;
         let closed = || self.inner.closed.load(Ordering::SeqCst);
-        let m = StagedMedia::of_type(mime.unwrap_or("video/quicktime"));
+        let m = StagedMedia::of_type(mime);
         loop {
-            let photos = mime.is_none_or(media::needs_photo_decoder);
-            let see = if photos && cfg!(target_os = "linux") {
-                let checked = (media.ffmpeg)().map(drop);
-                let missing = checked.is_err();
-                self.checked_photos(checked.err());
-                missing && media.get_ffmpeg.is_some()
-            } else {
-                media.get_ffmpeg.is_some() && needs_ffmpeg(&m) && media.decoder(&m.mime).is_err()
-            };
-            let hear = self.no_ear_yet(&m);
+            let (see, hear) = (self.no_ffmpeg_yet(&m), self.no_ear_yet(&m));
             if !(see || hear) || closed() {
                 break;
             }
             // ffmpeg first: it comes in seconds, the model that hears in minutes.
             let sees = media.get_ffmpeg.filter(|_| see).map_or(Ok(()), |get| get());
-            if photos
+            if media::needs_photo_decoder(mime)
                 && see
                 && let Some(setup) = lock(&self.inner.photo_setup).as_mut()
             {

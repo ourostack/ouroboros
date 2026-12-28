@@ -77,8 +77,14 @@ impl MediaPolicy {
     }
 }
 
+// The startup probe asks for every preview, not just a particular video's contact sheet.
+pub(crate) const ALL_PREVIEWS: &str = "video/*";
+
 pub(crate) fn needs_photo_decoder(mime: &str) -> bool {
-    matches!(mime, "image/heic" | "image/heif" | "image/avif")
+    matches!(
+        mime,
+        ALL_PREVIEWS | "image/heic" | "image/heif" | "image/avif"
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
