@@ -1,0 +1,1 @@
+On a tool server set to `requireApproval`, a friend who asks an ouro-v2 agent for a call can no longer answer the approval themselves, which used the request up before you could decide. Their answer is turned down and the request waits for you.
