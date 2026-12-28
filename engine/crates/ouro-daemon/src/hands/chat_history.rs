@@ -18,17 +18,20 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub const NAME: &str = "chat_history";
+/// The number an agent gives for the first item. It isn't 0, because some models fill a number
+/// they don't use with 0, and that would remove the first item.
+pub(crate) const FIRST: usize = 1;
 /// Items shown on each side of the one asked about.
 const AROUND: usize = 2;
 const PREVIEW_CHARS: usize = 160;
 
 pub struct ChatHistory {
-    /// The stored history as the turn loaded it; its indexes are the items' numbers.
+    /// The stored history as the turn loaded it; item [`FIRST`] is its index 0.
     stored: Vec<Message>,
     /// The same items as this turn may see them ([`heard_by`]).
     shown: Vec<Message>,
     guest: bool,
-    /// Item number to its new mark: `Some(why)` removes it, `None` puts it back.
+    /// Index in `stored` to its new mark: `Some(why)` removes it, `None` puts it back.
     edits: Mutex<BTreeMap<usize, Option<String>>>,
     redactor: Arc<SecretRedactor>,
 }
@@ -98,7 +101,7 @@ impl ChatHistory {
             Some(why) => format!(" [removed: {why}]"),
             None => String::new(),
         };
-        format!("{item} {role}{removed}: {}", self.preview(m))
+        format!("{} {role}{removed}: {}", item + FIRST, self.preview(m))
     }
 
     fn preview(&self, m: &Message) -> String {
@@ -144,16 +147,23 @@ impl ChatHistory {
             .join("\n")
     }
 
+    /// The index in `stored` of the item `key` names; 0 names none.
     fn item(&self, input: &Value, key: &str) -> Result<Option<usize>, String> {
-        let Some(value) = input.get(key).filter(|v| !v.is_null()) else {
+        let Some(value) = input
+            .get(key)
+            .filter(|v| !v.is_null() && v.as_f64() != Some(0.0))
+        else {
             return Ok(None);
         };
         let count = self.stored.len();
         let range = match count {
             0 => "it has no items".to_string(),
-            n => format!("its items are 0 to {}", n - 1),
+            n => format!("its items are {FIRST} to {n}"),
         };
-        match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+        let index = value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok()?.checked_sub(FIRST));
+        match index {
             Some(n) if n < count => Ok(Some(n)),
             _ => Err(format!(
                 "`{key}` {value} isn't an item of this chat's stored history: {range}. Nothing \
@@ -185,14 +195,18 @@ impl ChatHistory {
             (Some(item), None) => {
                 self.edits().insert(item, Some(why.to_string()));
                 format!(
-                    "Removed item {item}. It stays in this chat's history, marked removed, and \
+                    "Removed item {}. It stays in this chat's history, marked removed, and \
                      is no longer sent to the model, from this chat's next turn on. `restore` \
-                     puts it back.\n"
+                     puts it back.\n",
+                    item + FIRST
                 )
             }
             (None, Some(item)) => {
                 self.edits().insert(item, None);
-                format!("Put item {item} back: it is sent again from this chat's next turn on.\n")
+                format!(
+                    "Put item {} back: it is sent again from this chat's next turn on.\n",
+                    item + FIRST
+                )
             }
             (None, None) => String::new(),
         };
@@ -204,8 +218,9 @@ impl ChatHistory {
             return Ok("This chat has no stored history.".into());
         };
         Ok(format!(
-            "{said}This chat's stored history has {} items. Around item {at}:\n{}",
+            "{said}This chat's stored history has {} items. Around item {}:\n{}",
             self.stored.len(),
+            at + FIRST,
             self.around(at)
         ))
     }
@@ -231,13 +246,13 @@ impl ToolExecutor for ChatHistory {
         vec![
             ToolDescriptor::new(
                 NAME,
-                "This chat's stored history, by item number: shows the items around one, and removes an item that keeps the chat failing (such as one a provider refuses) or puts a removed one back. A removed item stays in history, marked removed, and is no longer sent to the model. With no arguments, shows the latest items.",
+                "This chat's stored history, by item number, counting from 1: shows the items around one, and removes an item that keeps the chat failing (such as one a provider refuses) or puts a removed one back. A removed item stays in history, marked removed, and is no longer sent to the model. With no arguments, shows the latest items.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "around": {"type": "integer", "minimum": 0, "description": "Item to show, with the items next to it."},
-                        "remove": {"type": "integer", "minimum": 0, "description": "Item to remove."},
-                        "restore": {"type": "integer", "minimum": 0, "description": "Removed item to put back."},
+                        "around": {"type": "integer", "minimum": FIRST, "description": "Item to show, with the items next to it."},
+                        "remove": {"type": "integer", "minimum": FIRST, "description": "Item to remove."},
+                        "restore": {"type": "integer", "minimum": FIRST, "description": "Removed item to put back."},
                         "why": {"type": "string", "description": "Why the item is removed, kept with it."}
                     }
                 }),
@@ -273,7 +288,7 @@ mod tests {
             let tool = ChatHistory::new(stored.clone(), redactor, viewer, None);
             let said = tool.run(&json!({})).unwrap();
             assert!(
-                said.contains("0 user: Apples?") && said.contains("1 user"),
+                said.contains("1 user: Apples?") && said.contains("2 user"),
                 "{said}"
             );
             assert_eq!(said.contains("FOUND"), told, "{viewer:?}: {said}");
@@ -297,27 +312,27 @@ mod tests {
         let history = tool(vec![private]);
         assert!(
             !history
-                .run(&json!({"around":0}))
+                .run(&json!({"around":1}))
                 .unwrap()
                 .contains("PRIVATE")
         );
-        assert!(history.run(&json!({"remove":0, "why":"other"})).is_err());
-        assert!(history.run(&json!({"restore":0})).is_err());
+        assert!(history.run(&json!({"remove":1, "why":"other"})).is_err());
+        assert!(history.run(&json!({"restore":1})).is_err());
     }
 
     #[test]
     fn an_item_out_of_range_is_refused_and_nothing_changes() {
         let t = tool(stored());
-        let err = t.run(&json!({"remove": 4})).unwrap_err();
+        let err = t.run(&json!({"remove": 5})).unwrap_err();
         assert_eq!(
             err,
-            "`remove` 4 isn't an item of this chat's stored history: its items are 0 to 3. \
+            "`remove` 5 isn't an item of this chat's stored history: its items are 1 to 4. \
              Nothing changed."
         );
         assert!(t.run(&json!({"around": -1})).is_err());
         assert!(
             tool(Vec::new())
-                .run(&json!({"remove": 0}))
+                .run(&json!({"remove": 1}))
                 .unwrap_err()
                 .contains("it has no items")
         );
@@ -333,17 +348,17 @@ mod tests {
     #[test]
     fn a_removal_shows_what_it_removed_and_is_kept_with_the_item_until_restored() {
         let t = tool(stored());
-        let said = t.run(&json!({"remove": 2, "why": "refused"})).unwrap();
-        assert!(said.starts_with("Removed item 2."), "{said}");
+        let said = t.run(&json!({"remove": 3, "why": "refused"})).unwrap();
+        assert!(said.starts_with("Removed item 3."), "{said}");
         assert!(
-            said.contains("2 user [removed: refused]: the refused one"),
+            said.contains("3 user [removed: refused]: the refused one"),
             "{said}"
         );
         assert!(
-            said.contains("0 user: hello") && said.contains("3 assistant: ok"),
+            said.contains("1 user: hello") && said.contains("4 assistant: ok"),
             "{said}"
         );
-        assert!(t.run(&json!({"remove": 1, "restore": 2})).is_err());
+        assert!(t.run(&json!({"remove": 2, "restore": 3})).is_err());
 
         // A trim since moved it: it is found as the same message.
         let mut saved = stored()[1..].to_vec();
@@ -351,11 +366,32 @@ mod tests {
         assert_eq!(saved[1].removed.as_deref(), Some("refused"));
         assert_eq!(saved[1].text(), "the refused one");
 
-        let said = t.run(&json!({"restore": 2})).unwrap();
-        assert!(said.contains("2 user: the refused one"), "{said}");
+        let said = t.run(&json!({"restore": 3})).unwrap();
+        assert!(said.contains("3 user: the refused one"), "{said}");
         t.apply(&mut saved);
         assert_eq!(saved[1].removed, None);
-        assert!(t.run(&json!({})).unwrap().contains("Around item 3:"));
+        assert!(t.run(&json!({})).unwrap().contains("Around item 4:"));
+    }
+
+    #[test]
+    fn an_unused_number_filled_with_0_changes_nothing_and_the_first_item_can_still_go() {
+        let t = tool(stored());
+        let shown = t.run(&json!({"around": 2})).unwrap();
+        for filled in [
+            json!({"around": 2, "remove": 0}),
+            json!({"around": 2, "remove": 0, "restore": 0}),
+        ] {
+            assert_eq!(t.run(&filled).unwrap(), shown, "{filled}");
+        }
+        let mut saved = stored();
+        t.apply(&mut saved);
+        assert_eq!(saved, stored());
+
+        let said = t.run(&json!({"around": 0, "remove": 1, "restore": 0}));
+        assert!(said.unwrap().starts_with("Removed item 1."));
+        t.apply(&mut saved);
+        assert!(saved[0].removed.is_some());
+        assert_eq!(saved[1..], stored()[1..]);
     }
 
     #[test]
@@ -364,6 +400,6 @@ mod tests {
             json!({"type": "later"}),
         )])]);
         let said = t.run(&json!({})).unwrap();
-        assert!(said.contains("0 user: [unknown block \"later\"]"), "{said}");
+        assert!(said.contains("1 user: [unknown block \"later\"]"), "{said}");
     }
 }

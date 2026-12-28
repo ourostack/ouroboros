@@ -7023,7 +7023,7 @@ impl Daemon {
         };
         match chat_history::locate(&history, &message, before + at) {
             Some(item) => TurnError::Model(ModelError::InvalidRequest(
-                ouro_core::message::with_stored_item(detail, item),
+                ouro_core::message::with_stored_item(detail, item + chat_history::FIRST),
             )),
             None => error,
         }
