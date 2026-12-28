@@ -167,6 +167,20 @@ ouro-v2 acp-serve --bundle ~/AgentBundles/<agent>.ouro --synthetic
 ouro-v2 down --bundle ~/AgentBundles/<agent>.ouro --json
 ```
 
+### Preview scheduled history compaction
+
+`ouro-v2 db compact --bundle <bundle> --dry-run --json` previews scheduled working output without changing records. If histories qualify, the result gives the command with `--apply-history <confirmation>`. Apply needs sole access to the database and mirror writers. It checks the selection again before writing. If the database is busy or the selection changed, preview again when it is idle.
+
+History confirmation never prunes flight events. Ordinary `db compact` continues to prune only flight events and vacuum the database. To preview that operation, include `--retain-days` or `--max-rows` with `--dry-run`. Neither option can be combined with `--apply-history`.
+
+After [14 full days](https://github.com/ourostack/ouroboros/issues/3604#issuecomment-8115941852) from the recorded end of a local task or its last watch, whichever was later, compaction replaces what the agent's own working tools printed (files, searches, shell commands, web pages), failed or not, with a short note. It keeps every message, including guidance, sent messages, replies, delivery results, receipts and outcomes, and whatever an MCP server or sense answered. A history saved before this version has no local creation record, so it stays whole. It leaves ordinary, active, ambiguous and resumable sessions alone. A task needs a local creation record and a matching receipt for every turn. A job watch also needs the same finished job recorded when the watch ended.
+
+`state/history-custody.json` says which database file this machine writes, and holds a number that goes up in both each time a scheduled task is created or ends here. A database put back from an older copy has a lower number, and one put back as a new file or on another machine has a different identity, so the histories it brought stay whole, even after it's used again. A restart or a crash changes neither. A disk that can't identify files leaves every history whole.
+
+The report separates changes in stored JSON and mirror lengths from reusable SQLite pages and the change in allocated bytes for the database, its WAL and SHM files and the mirrors. Allocated space may increase or be unknown. A conflicting mirror stays intact without blocking unrelated histories. A busy checkpoint, failed vacuum or pending mirror means the operation only partly succeeded. SQLite remains authoritative. Preview again to retry a matching or missing pending mirror without shortening the history twice. If a different file wins during publication, keep it and inspect any displaced copy named in the error before retrying.
+
+Keep answered A2A messages' `transport_meta` whole. The [peer board](crates/ouro-arc/src/now.rs) still reads the newest board and the latest contact time, which can come from different messages. Answering a message does not retire that evidence.
+
 ### Daemon lifecycle & OS supervision (`ouro-v2`)
 
 For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.

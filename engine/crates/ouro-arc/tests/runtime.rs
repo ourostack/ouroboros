@@ -552,7 +552,7 @@ fn side_effect_attempt_survives_crash_before_receipt() {
     assert_eq!(rec[0].decision, RecoveryDecision::Unknown);
 }
 
-fn checkpoint(now: u64) -> ApprovalCheckpoint {
+pub(super) fn checkpoint(now: u64) -> ApprovalCheckpoint {
     let call = ToolCall {
         id: "call-1".into(),
         name: "send".into(),

@@ -1,0 +1,1 @@
+`ouro-v2 db compact --dry-run` shows how much the saved histories of finished scheduled tasks and watches could shrink. `--apply-history` then replaces the working output in the ones that ended over 14 days ago, and says how much disk it freed. Messages, replies, receipts and outcomes stay. Tasks created before this version stay whole.

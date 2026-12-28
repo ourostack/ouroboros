@@ -165,6 +165,8 @@ fn parse_body<T: DeserializeOwned>(table: &str, id: &str, text: &str) -> Result<
 /// Operations inside one open transaction. Obtained from [`ArcStore::transaction`].
 pub struct Tx<'a> {
     conn: &'a Connection,
+    /// Written beside the database once this transaction commits.
+    pub(crate) custody: std::cell::Cell<Option<crate::retention::Custody>>,
 }
 
 impl<'a> Tx<'a> {
@@ -723,8 +725,17 @@ impl ArcStore {
     pub fn transaction<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         let mut guard = self.lock();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let out = f(&Tx { conn: &tx })?;
+        let inner = Tx {
+            conn: &tx,
+            custody: Default::default(),
+        };
+        let out = f(&inner)?;
+        let custody = inner.custody.take();
         tx.commit()?;
+        if let Some(custody) = custody {
+            // Without it, the histories so far stay whole.
+            let _ = custody.save(&self.path);
+        }
         Ok(out)
     }
 
@@ -735,7 +746,10 @@ impl ArcStore {
         let idle = self.readers().pop();
         let mut conn = idle.map_or_else(|| open_readonly_connection(&self.path), Ok)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let out = f(&Tx { conn: &tx })?;
+        let out = f(&Tx {
+            conn: &tx,
+            custody: Default::default(),
+        })?;
         tx.commit()?;
         self.readers().push(conn);
         Ok(out)

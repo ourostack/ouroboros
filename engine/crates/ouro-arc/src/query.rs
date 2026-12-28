@@ -209,6 +209,8 @@ pub struct CompactReceipt {
     pub before_bytes: u64,
     pub after_bytes: u64,
     pub vacuumed: bool,
+    pub checkpoint_busy: bool,
+    pub reusable_bytes_before_vacuum: u64,
 }
 
 pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
@@ -221,10 +223,53 @@ fn file_size_or_zero(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-fn db_total_disk_bytes(db_path: &Path) -> u64 {
-    file_size_or_zero(db_path)
-        + file_size_or_zero(&sidecar_path(db_path, "-wal"))
-        + file_size_or_zero(&sidecar_path(db_path, "-shm"))
+/// Observed file lengths and, where available, allocated bytes including WAL and SHM.
+/// Only absent sidecars count as zero.
+pub fn database_footprint(path: &Path) -> Result<(u64, Option<u64>)> {
+    let mut bytes = 0;
+    #[cfg(unix)]
+    let mut allocated = Some(0);
+    #[cfg(not(unix))]
+    let allocated = None;
+    for suffix in ["", "-wal", "-shm"] {
+        let file = sidecar_path(path, suffix);
+        let meta = match std::fs::symlink_metadata(&file) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => {
+                return Err(ArcError::Invalid {
+                    what: "database",
+                    detail: "expected regular database files".into(),
+                });
+            }
+            Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(crate::error::io_err(&file, e)),
+        };
+        bytes += meta.len();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // POSIX st_blocks counts 512-byte units, independently of the filesystem block size.
+            allocated = allocated.map(|n| n + meta.blocks() * 512);
+        }
+    }
+    Ok((bytes, allocated))
+}
+
+/// The same UTC age and row cap as compact, without opening the database for writing.
+pub fn preview_flight_events(
+    path: &Path,
+    now_ms: u64,
+    retain_days: u32,
+    max_rows: Option<u64>,
+) -> Result<u64> {
+    let db = open_readonly_connection(path)?;
+    let cutoff = day_from_ms(now_ms.saturating_sub(u64::from(retain_days) * 86_400_000));
+    let (total, recent): (u64, u64) = db.query_row(
+        "SELECT count(*),count(*) FILTER (WHERE day>=?1) FROM flight_events",
+        [cutoff],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(total - recent.min(max_rows.unwrap_or(recent)))
 }
 
 /// Opens a dedicated SQLite connection strictly locked to read-only queries.
@@ -924,7 +969,7 @@ impl ArcStore {
         let cutoff_ms = now_ms.saturating_sub(u64::from(retain_days).saturating_mul(86_400_000));
         let cutoff_day = day_from_ms(cutoff_ms);
         let mut guard = self.lock_conn();
-        let before_bytes = db_total_disk_bytes(self.path());
+        let before_bytes = database_footprint(self.path())?.0;
 
         let (before_rows, after_rows, deleted_by_age, deleted_by_cap) = {
             let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -963,9 +1008,34 @@ impl ArcStore {
             (before_rows, after_rows, deleted_by_age, deleted_by_cap)
         };
 
-        guard.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let committed = |e: rusqlite::Error| ArcError::Invalid {
+            what: "db compact",
+            detail: format!(
+                "{} flight events already removed; space reclamation failed: {e}",
+                before_rows - after_rows
+            ),
+        };
+        let reusable_bytes_before_vacuum = guard
+            .query_row(
+                "SELECT page_size*freelist_count FROM pragma_page_size,pragma_freelist_count",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(committed)?;
+        guard.execute_batch("VACUUM;").map_err(committed)?;
+        let checkpoint_busy = guard
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(committed)?;
         drop(guard);
-        let after_bytes = db_total_disk_bytes(self.path());
+        let after_bytes = database_footprint(self.path())
+            .map_err(|e| ArcError::Invalid {
+                what: "db compact",
+                detail: format!(
+                    "{} flight events removed; final measurement failed: {e}",
+                    before_rows - after_rows
+                ),
+            })?
+            .0;
 
         Ok(CompactReceipt {
             before_rows,
@@ -977,6 +1047,8 @@ impl ArcStore {
             before_bytes,
             after_bytes,
             vacuumed: true,
+            checkpoint_busy,
+            reusable_bytes_before_vacuum,
         })
     }
 }
