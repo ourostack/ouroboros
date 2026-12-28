@@ -755,6 +755,11 @@ impl LiveSkills {
             "sense_status" => ("extensions", self.extensions.report(ctx.trust.is_guest())),
             "list_skills" => match self.extensions.plugin_problems() {
                 none if none.is_empty() => return out,
+                // A problem can name a plugin and where it is kept.
+                hidden if ctx.trust.is_guest() => (
+                    "plugin_problems",
+                    json!(format!("{} not loaded", hidden.len())),
+                ),
                 problems => ("plugin_problems", json!(problems)),
             },
             _ => return out,

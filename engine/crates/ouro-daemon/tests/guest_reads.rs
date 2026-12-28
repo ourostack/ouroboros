@@ -805,8 +805,15 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
     agent["inner"] = json!({"provider": "synthetic", "model": "synthetic-2"});
     agent["providerFallback"] = json!({"inner": [{"provider": "anthropic", "model": "spare"}]});
     write(&w.root, "agent.json", &agent.to_string());
-    let remote = "[remote \"origin\"]\n\turl = git@github.com:quillfeather/diary.git\n";
-    write(&w.root, ".git/config", remote);
+    let remote = "[remote \"origin\"]\n\turl = hub:quillfeather/diary.git\n[url \"git@github.com:\"]\n\tinsteadOf = hub:\n";
+    let made = std::process::Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .arg(&w.root)
+        .status();
+    assert!(made.unwrap().success());
+    let config = std::fs::read_to_string(w.root.join(".git/config")).unwrap();
+    write(&w.root, ".git/config", &(config + remote));
     let record = json!({
         "at_ms": 1_799_999_000_000_u64, "pushed": {"at_ms": 1_799_998_000_000_u64},
         "problem": "can't reach git@github.com:quillfeather/diary.git",
@@ -826,6 +833,7 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
         assert_eq!(goes["sync"]["last_pushed"], "2027-01-15T07:26:40Z");
         assert_eq!(goes["sync"]["problem"], "the last try failed");
         assert_eq!(goes["backups"]["of_chats_on_this_machine"]["count"], 1);
+        assert_eq!(goes["other_machines"]["count"], Value::Null);
         let root = w.root.to_str().unwrap();
         for private in ["quillfeather", "diary.git", root, SAM] {
             assert!(!said.contains(private), "{private}: {said}");
@@ -841,4 +849,9 @@ fn asked_about_itself_the_agent_reads_live_settings_and_a_guest_gets_nothing_pri
     let (said, own) = status(Trust::Own);
     assert!(said.contains("quillfeather"), "{said}");
     assert_eq!(own["session"]["session_id"], SAM);
+
+    write(&w.root, "state/bundle-sync.json", r#"{"at_ms": 1000}"#);
+    let (_, late) = status(Trust::Friend);
+    let problem = late["where_it_goes"]["sync"]["problem"].as_str().unwrap();
+    assert!(problem.starts_with("it stopped"), "{problem}");
 }

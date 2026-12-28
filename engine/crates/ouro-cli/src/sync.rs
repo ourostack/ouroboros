@@ -18,7 +18,7 @@ use std::{fs, thread};
 
 use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
-use ouro_daemon::heart::git::{address, git_in, run_until};
+use ouro_daemon::heart::git::{SYNC_STALE_MS, address, git_in, run_until};
 use serde_json::{Value, json};
 
 const EVERY: Duration = Duration::from_secs(15 * 60);
@@ -31,8 +31,6 @@ const LONG: Duration = Duration::from_secs(15 * 60);
 const FILE_LIMIT: u64 = 50 * 1024 * 1024;
 /// A push this big is worth a look before it meets GitHub's 2 GB limit.
 const BIG_PUSH: u64 = 200 * 1024 * 1024;
-/// Without a finished try for this long, sync has stopped.
-const STALE_MS: u64 = 60 * 60 * 1000;
 /// An empty `index.lock` this old was left by a git that died: no step here takes so long.
 const DEAD_LOCK: Duration = Duration::from_secs(30 * 60);
 
@@ -937,7 +935,7 @@ pub(crate) fn report(root: &Path, now_ms: u64) -> Option<Value> {
     settings(root)?;
     let mut last = last(root);
     let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
-    if age.is_none_or(|age| age > STALE_MS) {
+    if age.is_none_or(|age| age > SYNC_STALE_MS) {
         last = json!({"pushed": last["pushed"], "problem": match age {
             None => "it has not run yet: the daemon syncs when it starts and every 15 minutes".to_string(),
             Some(age) => format!("it last ran {} h ago", age / 3_600_000),
@@ -2368,7 +2366,7 @@ exec git "$@"
     fn sync_that_stopped_is_red_and_sync_turned_off_says_nothing() {
         let w = World::new();
         assert!(w.sync());
-        let later = SystemClock.now_ms() + STALE_MS + 1;
+        let later = SystemClock.now_ms() + SYNC_STALE_MS + 1;
         assert!(!says(&report(&w.bundle(), later).unwrap()).0);
         fs::write(w.bundle().join("agent.json"), "{}").unwrap();
         assert!(report(&w.bundle(), later).is_none());

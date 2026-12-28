@@ -347,6 +347,7 @@ fn a_stranger_already_let_in_is_an_acquaintance_and_never_more() {
         let let_in = trust("teams", "teams", "nobody", none(), vouches) != Trust::Stranger;
         assert_eq!(told(vouches), let_in);
     }
+    assert!(let_in("events", false).starts_with("nobody"));
 }
 
 #[test]

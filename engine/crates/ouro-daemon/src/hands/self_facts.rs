@@ -3,6 +3,7 @@
 //! the rule that decides it. What this machine can't see is listed as not known, so nobody has to
 //! guess it.
 
+use crate::heart::git::{SYNC_STALE_MS, git_in, run_until};
 use crate::providers::{LiveLanes, parse_lane_fallbacks};
 use ouro_arc::format_iso8601_utc;
 use ouro_core::policy::{PolicyDecision, PolicyEngine};
@@ -11,8 +12,13 @@ use ouro_mind::LaneName;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
+
+/// Chosen 2026-12-27 by slugger-mini-ouroboros-4254, a guess: git only reads its settings here, so
+/// a longer wait means it hangs, and the answer says the address isn't known.
+const GIT_ANSWERS_IN: Duration = Duration::from_secs(5);
 
 /// The lanes a turn starts on now, shared with the daemon that changes them.
 #[derive(Clone)]
@@ -68,13 +74,19 @@ impl LanesNow {
 /// Who carries a sense's messages, besides this machine. `None` for a sense not built in.
 pub(crate) fn carried_by(sense: &str, bundle: &Path) -> Option<Vec<&'static str>> {
     Some(match sense {
-        "imessage" => vec!["Apple", "the owner's own BlueBubbles server"],
+        "imessage" => vec![
+            "Apple, or a phone company for a chat that goes as SMS",
+            "the owner's own BlueBubbles server",
+        ],
         "teams" => vec!["Microsoft"],
         "telegram" => vec!["Telegram"],
         "voice" => vec!["Twilio (the phone line)", "OpenAI (the voice)"],
         "mail" => vec!["the agent's mail service"],
         "a2a" if json_file(&bundle.join("state/senses/a2a/peers.json"))["relay"].is_string() => {
             vec!["a relay between agents, which sees only sealed messages"]
+        }
+        "events" => {
+            vec!["the relay in the agent's settings, which hears of outside events and of no chat"]
         }
         "a2a" | "ahp" | "cli" | "mcp" => Vec::new(),
         _ => return None,
@@ -107,7 +119,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
             "read_private_notes_and_other_chats": ctx.needs_own("any").is_ok(),
             "run_commands": match trust {
                 Trust::Family => "yes, on the whole machine, like its owner",
-                _ if changes => "yes, in a sandbox: the workspace and files sent in that chat, no network and no keychain",
+                _ if changes => "yes, in a sandbox with no network and no keychain; of the agent's own folder it reads only `skills` and files sent in that chat",
                 _ => "no",
             },
             "tools_marked_for_approval": match allows(Effect::Consequential, true) {
@@ -119,6 +131,7 @@ pub(crate) fn who_can_reach(policy: &PolicyEngine) -> Value {
     });
     json!({
         "a_stranger": "Anyone may find an address and write to it, but a stranger's message starts no turn: the harness stops it before any model runs. It is kept, and the owner can be told of it.",
+        "without_anyone": "The agent's own schedules and watches also start turns: one can wake it at a time, when a command ends, or when an outside event it asked for arrives, such as activity on GitHub.",
         "each_way_in": "`let_in` and `most_trust` on each of `senses.entries`",
         "can_do": serde_json::Map::from_iter(can_do),
         "still_a_risk": "Text from outside can reach a turn someone else started: quotes and forwards, attachments, web pages, tool servers' answers, mail and other agents. It can try to give orders, and no check catches every such try; what a turn can then do is held to `can_do` for whoever started it.",
@@ -149,13 +162,13 @@ pub(crate) fn where_it_goes(
         ],
         "kept_here": "chats are kept in the agent's database on this machine",
         "backups": backups(bundle),
-        "sync": sync(bundle, guest),
+        "sync": sync(bundle, now_ms, guest),
         "other_machines": other_machines(bundle, now_ms),
         "not_known": [
             "what each provider and messaging service keeps, for how long, and which other companies they use",
             "what the other people in a chat keep or pass on",
             "who can open the git repository that sync uses",
-            "copies made outside the engine, such as Time Machine or a cloud drive",
+            "copies kept elsewhere: a backup saved with `--out`, Time Machine or a cloud drive",
         ],
     })
 }
@@ -192,7 +205,7 @@ fn backups(bundle: &Path) -> Value {
         "of_chats_on_this_machine": {
             "count": made.len(),
             "newest": made.iter().max().copied().map(format_iso8601_utc),
-            "note": "made by `ouro-v2 backup`, only when someone runs or schedules it; on the same disk unless moved",
+            "note": "made by `ouro-v2 backup`, only when someone runs or schedules it, and kept on the same disk. One saved elsewhere with `--out` isn't counted, so none here doesn't mean none exists",
         },
         "first_files_on_github": {
             "made": first["confirmed"] == true,
@@ -203,26 +216,27 @@ fn backups(bundle: &Path) -> Value {
 
 /// What sync pushes, to which kind of host, and how its last try went. The repository's name can
 /// name people, so it is never said.
-fn sync(bundle: &Path, guest: bool) -> Value {
+fn sync(bundle: &Path, now_ms: u64, guest: bool) -> Value {
     let settings = json_file(&bundle.join("agent.json"))["sync"].take();
     if settings["enabled"] != true {
         return json!({"on": false, "note": "sync copies nothing off this machine"});
     }
     let remote = settings["remote"].as_str().unwrap_or("origin");
-    let config = std::fs::read_to_string(bundle.join(".git/config")).unwrap_or_default();
-    let url = if remote.contains(['/', ':']) {
-        Some(remote)
-    } else {
-        push_url(&config, remote)
-    };
     let last = json_file(&bundle.join("state/bundle-sync.json"));
-    let problem = last["problem"].as_str().map(|why| match guest {
-        true => "the last try failed",
-        false => why,
-    });
+    let age = last["at_ms"].as_u64().map(|at| now_ms.saturating_sub(at));
+    let problem = match age {
+        None => Some("it hasn't run yet".to_string()),
+        Some(age) if age > SYNC_STALE_MS => {
+            Some(format!("it stopped: it last ran {} h ago", age / 3_600_000))
+        }
+        Some(_) => last["problem"].as_str().map(|why| match guest {
+            true => "the last try failed".into(),
+            false => why.into(),
+        }),
+    };
     json!({
         "on": true,
-        "to": url.map_or("nowhere: its git remote isn't set up", git_host),
+        "to": push_url(bundle, remote).map_or("not known: git names no address for it", |url| git_host(&url)),
         "copies": "the agent's files: its notes, friend records and `arc/` snapshots. Notes can hold what was said in a chat. The chat database itself is not pushed. When the agent runs on more machines, sealed messages between them pass through the same repository. Who can open that repository isn't known here, so don't call it private",
         "last_tried": when(&last["at_ms"]),
         "last_pushed": when(&last["pushed"]["at_ms"]),
@@ -230,20 +244,15 @@ fn sync(bundle: &Path, guest: bool) -> Value {
     })
 }
 
-/// Where git pushes to for `remote`: its `pushurl`, else its `url`.
-fn push_url<'c>(config: &'c str, remote: &str) -> Option<&'c str> {
-    let header = format!("[remote \"{remote}\"]");
-    let section = config
-        .lines()
-        .map(str::trim)
-        .skip_while(|line| *line != header)
-        .skip(1)
-        .take_while(|line| !line.starts_with('['));
-    let pairs: Vec<_> = section.filter_map(|line| line.split_once('=')).collect();
-    ["pushurl", "url"].iter().find_map(|key| {
-        let found = pairs.iter().find(|(k, _)| k.trim() == *key);
-        found.map(|(_, url)| url.trim())
-    })
+/// Where git pushes to for `remote`, a name or an address, with git's own rewriting applied.
+fn push_url(bundle: &Path, remote: &str) -> Option<String> {
+    if remote.contains(['/', ':']) {
+        return Some(remote.into());
+    }
+    let mut git = git_in(bundle);
+    git.args(["remote", "get-url", "--push", remote]);
+    let url = run_until(git, None, GIT_ANSWERS_IN, &AtomicBool::new(false)).ok()?;
+    Some(url.trim().to_string()).filter(|url| !url.is_empty())
 }
 
 /// The kind of place a git address is, saying no more than a public host's name.
@@ -262,16 +271,23 @@ fn git_host(url: &str) -> &'static str {
     }
 }
 
-/// How many other machines run this agent, and when the last of them was heard from.
+/// How many other machines keep notes of running this agent, and when the last of them was heard from.
 fn other_machines(bundle: &Path, now_ms: u64) -> Value {
     let report = crate::heart::copies::report(bundle, now_ms);
     let Some(copies) = report.as_array() else {
         return json!({"count": null, "note": "not known: machines hear of each other only through sync"});
     };
-    let others: Vec<_> = copies.iter().filter(|c| c["here"] != true).collect();
+    if !copies.iter().any(|c| c["here"] == true) {
+        return json!({"count": null, "note": "not known: this machine has no readable notes of the others"});
+    }
+    let others = copies
+        .iter()
+        .filter(|c| c["here"] != true && c["stopped"] != true);
+    let others: Vec<_> = others.collect();
     let heard = others.iter().filter_map(|c| c["seen_s_ago"].as_u64()).min();
     json!({
         "count": others.len(),
+        "note": "machines that share its notes and haven't said they stopped; one silent for long is dropped",
         "last_heard": heard.map(|s| format_iso8601_utc(now_ms.saturating_sub(s * 1000))),
     })
 }
@@ -299,13 +315,5 @@ mod tests {
         ] {
             assert_eq!(git_host(url), says, "{url}");
         }
-    }
-
-    #[test]
-    fn the_push_address_wins_and_other_remotes_are_not_read() {
-        let config = "[remote \"other\"]\n\turl = /other\n[remote \"origin\"]\n\turl = /fetch\n\tpushurl = /push\n[branch \"main\"]\n\turl = /no\n";
-        assert_eq!(push_url(config, "origin"), Some("/push"));
-        assert_eq!(push_url(config, "other"), Some("/other"));
-        assert_eq!(push_url(config, "gone"), None);
     }
 }
