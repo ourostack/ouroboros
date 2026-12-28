@@ -106,3 +106,24 @@ pub(crate) fn explain(root: &Path, out: &mut OutcomeBuilder, text: &mut String) 
         ),
     ];
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tryout_that_did_not_start_offers_no_chat() {
+        let mut out = super::super::failure("up", "x", "no answer".into(), "try again".into());
+        let mut text = String::from("up: no answer");
+        explain(Path::new("/a/tryout.ouro"), &mut out, &mut text);
+        assert!(!text.contains(" chat "), "{text}");
+        assert!(text.contains("Remove it:"), "{text}");
+        assert!(text.ends_with("up: no answer"), "{text}");
+        let problem = out.error.unwrap().problem;
+        assert!(
+            problem.ends_with("but it didn't start: no answer"),
+            "{problem}"
+        );
+        assert!(out.next.is_empty());
+    }
+}
