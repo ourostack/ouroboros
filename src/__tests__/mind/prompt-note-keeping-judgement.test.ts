@@ -97,6 +97,10 @@ describe("note-keeping judgement", () => {
     expect(system).toContain("stay ephemeral")
   })
 
+  it("credits a rule in TACIT to whoever said it", async () => {
+    expect(await cliPrompt()).toContain("names the person who said it, and it is my owner's only when my owner said it")
+  })
+
   it("makes a promise to remember a write in the same turn", async () => {
     const system = await cliPrompt()
     expect(system).toContain("a promise to remember is a write")
