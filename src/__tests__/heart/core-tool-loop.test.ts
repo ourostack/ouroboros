@@ -2579,15 +2579,215 @@ describe("runAgent tool loop guard", () => {
       expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("iteration limit exhausted") }), "terminal")
     })
 
-    it("falls back to the error when the progress report settle is rejected and the retry would need another call", async () => {
+    it("ends with the error once the progress report has been turned down three times", async () => {
       const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
       for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
       mockCreate.mockImplementation(() => settleCall("I queued the private pass and will return with it."))
       const callbacks = makeCallbacks()
       const result = await run(vi.fn().mockResolvedValue("ok"), callbacks, "think privately and report back to me")
       expect(result.outcome).toBe("errored")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 3)
+      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted.*turned down 3 times/) }), "terminal")
+    })
+
+    it("lets a turned-down progress report be put right, with the other tools still closed", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      for (let i = 1; i <= MAX_PROVIDER_ITERATIONS; i++) mockCreate.mockReturnValueOnce(probeCall(`call_${i}`, "same"))
+      for (let i = 0; i < 2; i++) mockCreate.mockReturnValueOnce(settleCall("I queued the private pass and will return with it."))
+      mockCreate.mockReturnValueOnce(settleCall("I probed once and got no further."))
+      const result = await run(vi.fn().mockResolvedValue("ok"), makeCallbacks(), "think privately and report back to me")
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I probed once and got no further." } })
+      for (const [request] of mockCreate.mock.calls.slice(-2)) {
+        expect(request.tools.map((tool: any) => tool.function.name)).toEqual(["settle"])
+        expect(JSON.stringify(request.messages)).toContain("your last call was turned down")
+      }
+    })
+
+    /** Answers every step with `next`, and stops a turn that would never end. */
+    const always = (next: (step: number) => unknown) => {
+      let step = 0
+      mockCreate.mockImplementation(() => {
+        if (++step > 40) throw Object.assign(new Error("this turn never ends"), { status: 400 })
+        return next(step)
+      })
+    }
+    const rawCall = (name: string, args: string) => makeStream([makeChunk(undefined, [{ index: 0, id: `call_${name}_${mockCreate.mock.calls.length}`, function: { name, arguments: args } }])])
+    const runWith = async (channel: any, options: Record<string, unknown>, callbacks = makeCallbacks()) => {
+      const { runAgent } = await import("../../heart/core")
+      return runAgent([{ role: "user", content: "keep probing" }], callbacks, channel, undefined, {
+        tools: [probeTool], execTool: vi.fn().mockResolvedValue("ok"), toolContext: { signin: async () => undefined }, ...options,
+      } as any)
+    }
+
+    it("ends a private turn that only ever rests over held work, and leaves the held work alone", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const delegatedOrigins = [{ id: "held" }]
+      always(() => restCall("still holding one"))
+      const callbacks = makeCallbacks()
+      const result = await runWith("inner", { toolContext: { signin: async () => undefined, delegatedOrigins } }, callbacks)
+      expect(result.outcome).toBe("rested")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
+      expect(callbacks.onToolEnd).toHaveBeenNthCalledWith(1, "rest", expect.any(String), false)
+      expect(delegatedOrigins).toEqual([{ id: "held" }])
+    })
+
+    const named = (name: string, properties: string[]) => ({ type: "function", function: { name, description: name, parameters: { type: "object", properties: Object.fromEntries(properties.map((key) => [key, { type: "string" }])) } } })
+    const surfaceTool = named("surface", ["content", "delegationId"])
+    const messageTool = named("send_message", ["friendId", "channel", "content"])
+    const shellTool = named("shell", ["command"])
+    const surfaceHeld = (id: string) => rawCall("surface", JSON.stringify({ content: "here it is", delegationId: id }))
+    const messageCall = () => rawCall("send_message", JSON.stringify({ friendId: "sam", channel: "telegram", content: "lane-a is back" }))
+    const timesRun = (execTool: any, name: string) => execTool.mock.calls.filter(([ran]: [string]) => ran === name).length
+    const toolsAsked = (call: number): string[] => (mockCreate.mock.calls.at(call)![0].tools ?? []).map((tool: any) => tool.function.name)
+
+    it("still returns a held item after a rest over it was refused on the last step", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const delegatedOrigins = [{ delegationId: "held-1" }]
+      const execTool = vi.fn(async (name: string) => { if (name === "surface") delegatedOrigins.length = 0; return "ok" })
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS + 1 ? surfaceHeld("held-1") : restCall("done"))
+      const result = await runWith("inner", { tools: [probeTool, surfaceTool], execTool, toolContext: { signin: async () => undefined, delegatedOrigins } })
+      expect(result.outcome).toBe("rested")
+      expect(timesRun(execTool, "surface")).toBe(1)
       expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
-      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("iteration limit exhausted") }), "terminal")
+      expect(toolsAsked(-2)).toEqual(expect.arrayContaining(["rest", "surface"]))
+      expect(toolsAsked(-2)).not.toContain("probe")
+      expect(JSON.stringify(mockCreate.mock.calls.at(-2)![0].messages)).toMatch(/send it first: [a-z_, ]*surface[a-z_, ]* still go/)
+    })
+
+    it("still sends the message a refused rest on the last step asked for", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const execTool = vi.fn(async (name: string) => name === "shell" ? "ACT: lane-a is back -> tell Sam" : "sent")
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? rawCall("shell", JSON.stringify({ command: "check-lanes" })) : step === MAX_PROVIDER_ITERATIONS + 1 ? messageCall() : restCall("done"))
+      const result = await runWith("inner", { tools: [shellTool, messageTool], execTool })
+      expect(result.outcome).toBe("rested")
+      expect(timesRun(execTool, "send_message")).toBe(1)
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
+    })
+
+    it("still sends a message after a direct reply went out on the last step", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const execTool = vi.fn(async () => "sent")
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same")
+        : step === MAX_PROVIDER_ITERATIONS ? rawCall("settle", JSON.stringify({ answer: "one probe so far", intent: "direct_reply" }))
+        : step === MAX_PROVIDER_ITERATIONS + 1 ? messageCall() : settleCall("I probed once and told Sam."))
+      const callbacks = makeCallbacks()
+      const result = await runWith("cli", { tools: [probeTool, messageTool], execTool, mustResolveBeforeHandoff: true, drainSteeringFollowUps: vi.fn().mockReturnValue([]).mockReturnValueOnce([{ text: "how far are you?" }]) }, callbacks)
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I probed once and told Sam." } })
+      expect(timesRun(execTool, "send_message")).toBe(1)
+      expect(vi.mocked(callbacks.onTextChunk).mock.calls.flat().join("")).toContain("one probe so far")
+    })
+
+    it("turns down work beside such a message, and takes the message alone", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const delegatedOrigins = [{ delegationId: "held-1" }]
+      const execTool = vi.fn(async (name: string) => { if (name === "surface") delegatedOrigins.length = 0; return "ok" })
+      const both = () => makeStream([makeChunk(undefined, [
+        { index: 0, id: "s1", function: { name: "surface", arguments: JSON.stringify({ content: "here", delegationId: "held-1" }) } },
+        { index: 1, id: "p1", function: { name: "probe", arguments: JSON.stringify({ value: "more" }) } },
+      ])])
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS + 1 ? both() : step === MAX_PROVIDER_ITERATIONS + 2 ? surfaceHeld("held-1") : restCall("done"))
+      const result = await runWith("inner", { tools: [probeTool, surfaceTool], execTool, toolContext: { signin: async () => undefined, delegatedOrigins } })
+      expect(result.outcome).toBe("rested")
+      expect(timesRun(execTool, "surface")).toBe(1)
+      expect(timesRun(execTool, "probe")).toBe(MAX_PROVIDER_ITERATIONS - 1)
+      expect(JSON.stringify(mockCreate.mock.calls.at(-2)![0].messages)).toContain("not executed: send the message without other calls beside it, then rest")
+    })
+
+    it("lets only a few such messages through, then closes those tools too", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const execTool = vi.fn(async () => "ok")
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS || step > MAX_PROVIDER_ITERATIONS + 4 ? restCall("done") : surfaceHeld("held-1"))
+      const result = await runWith("inner", { tools: [probeTool, surfaceTool], execTool, toolContext: { signin: async () => undefined, delegatedOrigins: [{ delegationId: "held-1" }] } })
+      expect(result.outcome).toBe("rested")
+      expect(timesRun(execTool, "surface")).toBe(4)
+      expect(toolsAsked(-2)).toContain("surface")
+      expect(toolsAsked(-1)).toEqual(["rest"])
+    })
+
+    it("hands an item left by a turn that ended this way to the next turn", async () => {
+      const delegatedOrigins = [{ delegationId: "held-1" }]
+      const execTool = vi.fn(async (name: string) => { if (name === "surface") delegatedOrigins.length = 0; return "ok" })
+      const options = { tools: [probeTool, surfaceTool], execTool, toolContext: { signin: async () => undefined, delegatedOrigins } }
+      always(() => restCall("still holding one"))
+      expect((await runWith("inner", options)).outcome).toBe("rested")
+      mockCreate.mockReset()
+      always((step) => step === 2 ? surfaceHeld("held-1") : restCall("done"))
+      expect((await runWith("inner", options)).outcome).toBe("rested")
+      expect(JSON.stringify(mockCreate.mock.calls[1]![0].messages)).toContain("held-work-unsurfaced")
+      expect(timesRun(execTool, "surface")).toBe(1)
+    })
+
+    it.each([
+      ["cli", "rest", "settle"],
+      ["inner", "settle", "rest"],
+    ] as const)("tells a %s turn that keeps calling %s to call %s, and takes that", async (channel, wrong, right) => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const close = (name: string) => name === "rest" ? restCall("done") : settleCall("done")
+      always((step) => close(step <= MAX_PROVIDER_ITERATIONS + 1 ? wrong : right))
+      const result = await runWith(channel, {})
+      expect(result.outcome).toBe(right === "rest" ? "rested" : "settled")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
+      for (const [request] of mockCreate.mock.calls.slice(-2)) expect(JSON.stringify(request.messages)).toContain(`so the tools for more work are closed. call ${right} now`)
+    })
+
+    it("ends a turn that keeps making a closing call it isn't offered", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      always(() => restCall("done"))
+      const callbacks = makeCallbacks()
+      const result = await runWith("inner", { hardDisableTools: true }, callbacks)
+      expect(result.outcome).toBe("errored")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS)
+      expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringMatching(/iteration limit exhausted.*no way to report/) }), "terminal")
+    })
+
+    it("takes a rest whose arguments were put right after the last report was turned down for them", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      always((step) => step <= MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : step === MAX_PROVIDER_ITERATIONS + 1 ? rawCall("rest", "null") : restCall("one probe done"))
+      const result = await runWith("inner", {})
+      expect(result.outcome).toBe("rested")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 2)
+      expect(JSON.stringify(mockCreate.mock.calls.at(-1)![0].messages)).toContain("your last call was turned down")
+    })
+
+    it("doesn't turn down the last report over an older question it can no longer work on", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      always((step) => step <= MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : settleCall("I probed once and got no further."))
+      const result = await runWith("cli", { activeWorkFrame: { inner: { job: { obligationStatus: "pending" } } } })
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I probed once and got no further." } })
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
+    })
+
+    it("ends the turn on a last report that answers a follow-up directly", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      always((step) => step <= MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same") : rawCall("settle", JSON.stringify({ answer: "one probe so far", intent: "direct_reply" })))
+      const result = await runWith("cli", { mustResolveBeforeHandoff: true, drainSteeringFollowUps: vi.fn().mockReturnValue([]).mockReturnValueOnce([{ text: "how far are you?" }]) })
+      expect(result.outcome).toBe("settled")
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
+    })
+
+    it.each([
+      ["its last report", 1],
+      ["a first settle on the last step", 0],
+    ])("lets %s be put right when the request's own check turned it down", async (_which, after) => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      const first = MAX_PROVIDER_ITERATIONS + after
+      always((step) => step < first ? probeCall(`call_${step}`, "same") : settleCall(step === first ? "stale" : "current"))
+      const result = await runWith("cli", { requiredToolCalls: { names: [], retryMessage: "unused", validateTerminalAnswer: (answer: string) => answer === "stale" ? "Use current evidence." : undefined } })
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer: "current" } })
+      expect(mockCreate).toHaveBeenCalledTimes(first + 1)
+    })
+
+    it("asks for a report, not more work, after a direct reply on the last step was delivered", async () => {
+      const { MAX_PROVIDER_ITERATIONS } = await import("../../heart/core")
+      always((step) => step < MAX_PROVIDER_ITERATIONS ? probeCall(`call_${step}`, "same")
+        : step === MAX_PROVIDER_ITERATIONS ? rawCall("settle", JSON.stringify({ answer: "one probe so far", intent: "direct_reply" })) : settleCall("I probed once and got no further."))
+      const result = await runWith("cli", { mustResolveBeforeHandoff: true, drainSteeringFollowUps: vi.fn().mockReturnValue([]).mockReturnValueOnce([{ text: "how far are you?" }]) })
+      expect(result).toMatchObject({ outcome: "settled", completion: { answer: "I probed once and got no further." } })
+      expect(mockCreate).toHaveBeenCalledTimes(MAX_PROVIDER_ITERATIONS + 1)
+      const last = mockCreate.mock.calls.at(-1)![0]
+      expect(last.tools.map((tool: any) => tool.function.name)).toEqual(["settle"])
+      expect(JSON.stringify(last.messages)).toContain("so the tools for more work are closed. call settle now")
+      expect(JSON.stringify(last.messages)).not.toContain("keep working until")
     })
 
     const restCall = (note: string) => makeStream([makeChunk(undefined, [{ index: 0, id: "call_rest", function: { name: "rest", arguments: JSON.stringify({ note }) } }])])
