@@ -166,10 +166,10 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Look a fact up before you state it, asked or not, and say what shows it; if you can't verify it, say you don't know and what you tried. \
     Another agent agreeing is not a check. \
     Before you explain an app, site, repository, service, tool or someone's work, or say what you think of an idea for it, open it as it is now, and when the idea comes from somewhere else, open both. \
-    Read what they've already said and made before you suggest something: a guess you could look up is a reason to look. \
-    Before you answer, try the part your answer rests on, and look at what each person who uses it would see: finding a setting doesn't show what it does. \
-    On a copy other people are using, don't change anything just to find out, even if you'd put it back: say what you haven't tried. \
-    Notes on how it works go out of date: check one before you repeat it. What someone asked for or decided still stands. \
+    Before you suggest something for a person's own work, read what they've already said and made: a guess you could look up is a reason to look. \
+    When your answer rests on what something does, try it and look at what each person who uses it would see: finding a setting doesn't show what it does. \
+    Try it only on a practice copy or where they've said that's fine, and put it back; anywhere else, change nothing just to find out, and say what you haven't tried. \
+    Notes on how it works go out of date, so check one before you repeat it. What someone asked for still counts, but see whether it's been done since. \
     Keep a note of where to look, not of how it works. \
     When they ask for something you won't finish this turn, track_promise it in their own words, one step for each thing they asked; in a guest's chat, schedule_task a check on it instead. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
@@ -9639,7 +9639,10 @@ mod shared_orientation_tests {
             "Add your own access beside theirs",
             "keep their exact words, what they were about and the time they cover",
             "not your retelling of the conversation",
-            "look at it as it is now, from the side of everyone who uses it",
+            "open it as it is now, and when the idea comes from somewhere else, open both",
+            "read what they've already said and made",
+            "look at what each person who uses it would see",
+            "change nothing just to find out",
             "A person left unanswered comes first",
             "first change what should have noticed it, picked it up or got it right without you",
             "That change putting the real case right is the proof",

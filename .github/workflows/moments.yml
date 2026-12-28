@@ -125,9 +125,9 @@ jobs:
     if: inputs.moments != 'tools'
     name: two products, ${{ matrix.version }}
     runs-on: ubuntu-latest
-    # Chosen 2026-12-27 by ouroboros-host-ouroboros-4099: a cold engine build plus 120 live turns and
-    # 90 verdicts at 5 rounds, with room: 75 turns and 45 verdicts took 23 to 28 minutes.
-    timeout-minutes: 90
+    # Chosen 2026-12-27 by ouroboros-host-ouroboros-4099: a cold engine build plus 150 live turns and
+    # 105 verdicts at 5 rounds, with room: 75 turns and 45 verdicts took 23 to 28 minutes.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       # Chosen 2026-12-28 by slugger-mini-ouroboros-4104: side by side, the model account's rate limit
@@ -156,7 +156,7 @@ jobs:
       - name: Build the engine
         working-directory: subject/engine
         run: |
-          cp "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/two_products.rs" crates/ouro-daemon/examples/
+          cp -R "$GITHUB_WORKSPACE/engine/crates/ouro-daemon/examples/." crates/ouro-daemon/examples/
           rustup show active-toolchain || rustup toolchain install
           cargo build --locked -p ouro-daemon --example two_products
           mv target/debug/examples/two_products "$RUNNER_TEMP/two_products"
