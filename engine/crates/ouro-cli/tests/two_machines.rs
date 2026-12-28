@@ -609,3 +609,57 @@ fn up_says_why_the_daemon_it_started_stopped() {
     assert!(said.contains("stopped while it was starting"), "{said}");
     assert!(said.contains("cannot bind sense socket"), "{said}");
 }
+
+/// launchd and systemd stop a daemon with SIGTERM, as `ouro-v2 down` and a shutdown do through them.
+#[test]
+fn a_daemon_ended_by_a_signal_tells_its_other_machines_unless_a_turn_is_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "remote.git"],
+    );
+    let mut first = Machine::new(dir.path(), "old-mac", "old-mac");
+    let mut second = Machine::new(dir.path(), "new-mac", "old-mac");
+    second.start();
+    let now = || ouro_core::Clock::now_ms(&ouro_core::SystemClock);
+    let seen = |alive: bool| {
+        let copies = ouro_daemon::heart::copies::report(&second.root(), now());
+        let mut all = copies.as_array().into_iter().flatten().cloned();
+        all.find(|c| c["machine"] == "machine_old-mac" && c["alive"] == alive)
+    };
+    let end = |machine: &mut Machine| {
+        let mut daemon = machine.daemon.take().unwrap();
+        let pid = daemon.id().to_string();
+        let kill = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        assert!(kill.success());
+        daemon.wait().unwrap();
+    };
+
+    first.start();
+    wait_for("its first note", Duration::from_secs(90), || seen(true));
+    end(&mut first);
+    // Going quiet takes three minutes to count, so only its own word shows this soon.
+    let gone = wait_for("its goodbye", Duration::from_secs(60), || seen(false));
+    assert_eq!(gone["stopped"], true, "{gone}");
+
+    first.start();
+    wait_for("its note after a start", Duration::from_secs(90), || {
+        seen(true)
+    });
+    let asked = dir.path().join("asked");
+    let command = format!("echo started >> {}; sleep 60", asked.display());
+    let desc = read_descriptor(&first.root()).unwrap();
+    let message = json!({"message": format!("/tool shell {}", json!({"command": command})),
+        "trust": "family", "inbound_key": "asked"});
+    let turn = std::thread::spawn(move || {
+        ControlClient::from_descriptor(&desc).post_message("terminal", &message)
+    });
+    wait_for("the command runs", Duration::from_secs(30), || {
+        (starts(&asked) == 1).then_some(())
+    });
+    end(&mut first);
+    assert!(turn.join().unwrap().is_err(), "it was cut off");
+    // The other machine reads the notes every 30 seconds.
+    std::thread::sleep(Duration::from_secs(40));
+    assert!(seen(true).is_some(), "it goes on with that turn itself");
+}

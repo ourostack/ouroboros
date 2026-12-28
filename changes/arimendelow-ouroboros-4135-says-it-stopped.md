@@ -1,0 +1,1 @@
+An agent that a computer stops (`ouro-v2 down`, a shutdown or a logout) now tells its copies on other computers at once. Before, they waited for it to go quiet, and an agent just moved found the old computer still running it. One stopped in the middle of a turn doesn't say so, because it goes on with that turn when it starts again.
