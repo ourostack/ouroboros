@@ -26,7 +26,22 @@ impl AgentVault {
             VaultErrorKind::NotSetUp => e,
             kind => VaultError::new(kind, format!("Shared logins couldn't be read: {e}")),
         };
-        let client = self.sharing_account().map_err(couldnt)?;
+        let client = match self.sharing_account() {
+            // With no account to share with, nothing is shared: that answers the list.
+            Err(e)
+                if e.kind == VaultErrorKind::NotSetUp
+                    && login.is_empty()
+                    && self.no_sharing_account()? =>
+            {
+                return Ok(pretty(&json!({
+                    "account": null,
+                    "organizations": [],
+                    "items": [],
+                    "next": format!("Nobody can share anything with you yet. {e}"),
+                })));
+            }
+            client => client.map_err(couldnt)?,
+        };
         let items = self
             .asking_again(&client, |client| client.items())
             .map_err(couldnt)?;
@@ -60,6 +75,15 @@ impl AgentVault {
             "items": items,
             "next": next,
         })))
+    }
+
+    /// Whether neither item that names the account is there. With one of the two, an account may
+    /// exist and hold what people shared.
+    fn no_sharing_account(&self) -> Result<bool, VaultError> {
+        let items = self.read()?;
+        let account = format!("ops/bitwarden/{}", self.agent());
+        Ok(item_in(&items, &account)?.is_none()
+            && item_in(&items, &format!("{account}/api-key"))?.is_none())
     }
 
     fn sharing_account(&self) -> Result<Arc<Mutex<Client>>, VaultError> {
