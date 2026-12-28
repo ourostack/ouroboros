@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import * as crypto from "node:crypto"
 import { readFileSync } from "node:fs"
 
@@ -15,6 +16,7 @@ vi.mock("../../repertoire/credential-access", async (original) => ({
   })),
 }))
 
+import { gateCommandArgs } from "../../heart/daemon/cli-gate"
 import { decryptCipherString, type VaultHttpRequest } from "../../repertoire/bitwarden-native"
 import { SHARED_LOGINS_SERVER_URL, SharedLoginsNotSetUpError, findSharedLogin, listSharedLogins, shareSecret, sharedPasskeySignIn } from "../../repertoire/shared-logins"
 import "../../repertoire/tools-base" // assembles every tool module, so it loads first, as at runtime
@@ -316,7 +318,13 @@ describe("sharing a secret", () => {
     const said = await refusal("Cipher.Login.Password", 5000)
     expect(said).toContain("the password is too long. It is 4368 bytes, and at most 3695 fit (5000 characters once encrypted). Nothing was changed in Bitwarden.")
     // Its own item: `vault item set` would replace everything else this one holds.
-    expect(said).toContain(`ouro vault item set --agent ${agent} --item 'parts/${ITEM}' --secret-field password --secret-field password-part-2\nouro vault share --agent ${agent} --item 'parts/${ITEM}'`)
+    // The lines are run as printed, up to the gate that refuses a command without its --why.
+    const commands = said.split("\n").filter((line) => line.startsWith("ouro ")).map((line) =>
+      execFileSync("sh", ["-c", `ouro() { printf '%s\\0' "$@"; }\n${line}`], { encoding: "utf8" }).split("\0").slice(0, -1))
+    expect(commands.map(gateCommandArgs)).toEqual([
+      { kind: "pass", args: ["vault", "item", "set", "--agent", agent, "--item", `parts/${ITEM}`, "--secret-field", "password", "--secret-field", "password-part-2"] },
+      { kind: "pass", args: ["vault", "share", "--agent", agent, "--item", `parts/${ITEM}`] },
+    ])
     expect(said).toContain("secure note in Bitwarden, which holds up to 7439 bytes")
     expect(said).not.toContain("made-up")
 

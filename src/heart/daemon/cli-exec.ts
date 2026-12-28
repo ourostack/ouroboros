@@ -4240,7 +4240,7 @@ async function executeVaultShare(
         : `${where} already has the same values; nothing was written`,
     `from: vault:${command.agent}:${command.item}`,
     ...(shared.website ? [`website: ${shared.website}`] : []),
-    ...(shared.username && !shared.website ? [`no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent ${command.agent} --item ${command.item} --website <url>`] : []),
+    ...(shared.username && !shared.website ? [`no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent ${command.agent} --item ${command.item} --website <url> --why "<who asked you, and what they said>"`] : []),
     ...(shared.kept ? [`kept the copy's own ${shared.kept.join(" and ")}, not the one given: a person may have chosen it, so ask them before it changes`] : []),
     ...(shared.outcome === "unchanged" ? [] : ["read back from Bitwarden: the values match"]),
     "secret values were not printed",

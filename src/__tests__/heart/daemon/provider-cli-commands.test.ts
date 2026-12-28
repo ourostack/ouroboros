@@ -6069,7 +6069,7 @@ describe("provider CLI command execution", () => {
     shareSecret.mockResolvedValueOnce({ ...shared, username: "me", outcome: "updated" })
     const bare = await run("Slugger")
     expect(bare).toContain(`updated ${where}`)
-    expect(bare).toContain("no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent Slugger --item ops/box --website <url>")
+    expect(bare).toContain('no website, so no password manager will offer it. If people sign in with it, add one: ouro vault share --agent Slugger --item ops/box --website <url> --why "<who asked you, and what they said>"')
     shareSecret.mockResolvedValueOnce({ ...shared, username: "me", website: "box.example.test", outcome: "updated" })
     expect(await run("Slugger")).toMatch(/^website: box\.example\.test$/m)
     shareSecret.mockResolvedValueOnce({ ...shared, kept: ["website", "name"], outcome: "unchanged" })
