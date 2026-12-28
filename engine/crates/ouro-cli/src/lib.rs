@@ -2580,7 +2580,13 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let watching = Arc::downgrade(&daemon);
         std::thread::spawn(move || Daemon::watch_for_newer_models(watching));
         ouro_daemon::heart::sign_ins::keep(&daemon);
-        if kept {
+        // launchd starts it without the variable that says where else agents are kept.
+        let from_launchd = || {
+            use ouro_daemon::heart::launchd;
+            let agents = launchd::agents_dir();
+            launchd::runs_daemon(&launchd::system, &agents, &agent, &root).unwrap_or(false)
+        };
+        if kept || (cfg!(target_os = "macos") && !uses_synthetic && from_launchd()) {
             ouro_daemon::hands::messages::keep_current(&daemon);
         }
         let sense_host = build_sense_host(Arc::clone(&daemon), Arc::clone(&model), lane, vec![])
