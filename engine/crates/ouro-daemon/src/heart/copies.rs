@@ -2046,6 +2046,18 @@ pub fn report_at(place: &Place, now: u64) -> Value {
     json!(copies)
 }
 
+/// Whether the last word of `machine` was that it stopped, however long ago. One that was only
+/// put to sleep, or that keeps no notes, never says so.
+pub fn has_stopped(bundle: &Path, machine: &str) -> bool {
+    Place::find(bundle).is_ok_and(|place| has_stopped_at(&place, machine))
+}
+
+/// [`has_stopped`] for a place given by hand, as [`report_at`].
+pub fn has_stopped_at(place: &Place, machine: &str) -> bool {
+    let (notes, _) = read_notes(place).unwrap_or_default();
+    notes.iter().any(|n| n.machine == machine && n.stopped)
+}
+
 /// What the agent's other machines had working when they last said, however long ago that was: a
 /// machine that is gone for good still tells here what it could do.
 pub fn had_elsewhere(bundle: &Path, now: u64) -> Elsewhere {

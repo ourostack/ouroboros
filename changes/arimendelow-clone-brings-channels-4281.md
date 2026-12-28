@@ -1,0 +1,1 @@
+On a Mac, `ouro clone` now sets up the agent's Telegram, iMessage, mail, Teams and Voice from its vault, so they answer on the new computer without anyone connecting them again. It says which ones work, what any other still needs, and which stay on the old computer because the agent still runs there.

@@ -14,7 +14,7 @@ use ouro_daemon::credentials::{CredentialLookup, CredentialManager};
 use ouro_daemon::hands::mcp_client::{McpClientTools, McpEntryTransport, McpServerEntry};
 use ouro_daemon::heart::copies::{
     AskVault, COPIES_ONE_MACHINE, COPIES_TOO_FEW, Copies, For, Here, Kind, Place, Turn,
-    had_elsewhere_at, health, report, report_at, turn_of,
+    had_elsewhere_at, has_stopped_at, health, report, report_at, turn_of,
 };
 use ouro_daemon::{
     BackgroundScheduler, ControlConfig, ControlServer, Daemon, SchedulerConfig, SyntheticModel,
@@ -1609,6 +1609,16 @@ fn doctor_hears_of_the_copies_and_a_clean_stop() {
         (&json!(true), &json!(false))
     );
     assert_eq!(studio["senses"], json!(["imessage"]));
+
+    // Weeks later the list leaves it out, and its last word still counts.
+    w.clock.advance(30 * 24 * 60 * MINUTE);
+    let place = w.place("mini", "mini", "host-mini");
+    let listed = report_at(&place, w.clock.now_ms());
+    assert!(!listed.to_string().contains("studio"), "{listed}");
+    let machine = studio["machine"].as_str().unwrap();
+    assert!(has_stopped_at(&place, machine));
+    a.copies.beat();
+    assert!(!has_stopped_at(&place, "mini") && !has_stopped_at(&place, "nobody"));
 }
 
 /// The read it cuts off itself doesn't mean that its last note can't get through.

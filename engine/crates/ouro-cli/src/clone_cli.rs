@@ -6,13 +6,18 @@
 //! unless it came from the same remote, and a clone that turns out not to be an ouro-v2 agent
 //! leaves nothing behind.
 
-use crate::ax::{AxRef, OutcomeBuilder, Postcondition, TOOL_NAME, next_step};
+use crate::ax::{
+    AxRef, NextStep, OutcomeBuilder, OutcomeState, Postcondition, TOOL_NAME, next_step,
+};
 use crate::backup_cli::reply;
 use crate::memory_cli::shell_word;
+use crate::restart_cli::{COMES_BACK, answering_since, wait};
 use crate::{
     AgentResolveError, ExecResult, Parsed, Usage, absolute, agent_folders, arg, env_agent_home,
-    execute, failure, flag, ouro_update, parse, resolve_agent_bundle, shortest_name, user_home_dir,
+    execute, failure, flag, ouro_update, parse, resolve_agent_bundle, sense_connect, shortest_name,
+    user_home_dir,
 };
+use ouro_daemon::Daemon;
 use ouro_daemon::control_api::{ControlClient, read_descriptor};
 use ouro_daemon::heart::copies;
 use ouro_daemon::heart::git::{git_in, run_until};
@@ -563,6 +568,7 @@ impl Coming {
             }
         }
         let notes = self.settle(here.others > 0);
+        let channels = self.channels()?;
         let (found, list) = self.on_it(&["doctor", "--moved"])?;
         if found.error.is_some() {
             let what = "is here and running, but what it can do here couldn't be checked";
@@ -570,7 +576,7 @@ impl Coming {
         }
         let data = found.data.unwrap_or_default();
         let headline = format!("`{}` is here and running.", self.name);
-        let mut text = format!("{headline}\n{list}");
+        let mut text = format!("{headline}\n{}{list}", channels.text);
         let mut next = found.next;
         match notes {
             Notes::Read | Notes::None => {}
@@ -606,9 +612,14 @@ impl Coming {
                 )];
             }
         }
-        let mut out = OutcomeBuilder::done("clone", format!("{headline} {}", found.summary));
+        next.extend(channels.next);
+        let mut summary = format!("{headline} {}", found.summary);
+        if !channels.waiting.is_empty() {
+            summary += &format!(" Not answering here yet: {}.", channels.waiting.join(", "));
+        }
+        let mut out = OutcomeBuilder::done("clone", summary);
         let mut abilities = data["abilities"].as_array().into_iter().flatten();
-        out.findings = abilities.any(|a| a["state"] == "not_here");
+        out.findings = channels.findings || abilities.any(|a| a["state"] == "not_here");
         out.target = Some(AxRef {
             kind: "bundle".into(),
             id: self.name.clone(),
@@ -619,15 +630,51 @@ impl Coming {
             holds: Some(true),
             how: "the daemon answers here; `moved` is what `doctor --moved` found".into(),
         };
-        out.data = Some(json!({
+        let mut told = json!({
             "agent": self.name,
             "path": self.bundle,
             "fetched": here.fetched,
             "compared": notes == Notes::Read,
+            "channels": channels.data,
             "moved": data,
-        }));
+        });
+        if let Some(problem) = channels.problem {
+            told["channels_problem"] = problem;
+        }
+        out.data = Some(told);
         out.next = next;
         Ok(reply(out, text))
+    }
+
+    /// Sets up the agent's channels, such as Telegram, from what its vault keeps of them. One that
+    /// can't come along is no reason to stop.
+    fn channels(&self) -> Result<Channels, Usage> {
+        if !cfg!(target_os = "macos") || AgentVault::of(&self.bundle).is_none() {
+            return Ok(Channels::default());
+        }
+        let command = format!("{TOOL_NAME} senses --bring {}", shortest_name(&self.bundle));
+        let daemon = match Daemon::open(&self.bundle) {
+            Ok(daemon) => daemon,
+            Err(e) => {
+                let again = format!("run `{command}`");
+                let out = failure("senses", "sense_connect_failed", e.to_string(), again);
+                return Ok(Channels::of(out, "", command));
+            }
+        };
+        let bring = || match sense_connect::bring(&daemon, false) {
+            ExecResult::Outcome { outcome, text } => (*outcome, text),
+            _ => (OutcomeBuilder::done("senses", ""), String::new()),
+        };
+        let old = answering_since(&self.bundle);
+        let (mut brought, mut lines) = bring();
+        // It was in the middle of something, so its restart is still to come.
+        let came_back = || answering_since(&self.bundle) > old;
+        if brought.state == OutcomeState::Queued
+            && wait(COMES_BACK, Duration::from_millis(500), came_back)
+        {
+            (brought, lines) = bring();
+        }
+        Ok(Channels::of(brought, &lines, command))
     }
 
     /// Waits for what the first list needs: the other computers' notes, when they left any, and
@@ -670,6 +717,57 @@ impl Coming {
     }
 }
 
+/// What became of the agent's channels: nothing to say when it has none.
+#[derive(Default)]
+struct Channels {
+    text: String,
+    /// What became of each.
+    data: Vec<Value>,
+    /// Why none could be set up.
+    problem: Option<Value>,
+    /// Those that don't answer here.
+    waiting: Vec<String>,
+    findings: bool,
+    next: Vec<NextStep>,
+}
+
+impl Channels {
+    /// `command` is what brings them later.
+    fn of(brought: OutcomeBuilder, lines: &str, command: String) -> Self {
+        if let Some(error) = brought.error {
+            let fix = error.fix.unwrap_or_default();
+            return Self {
+                text: format!(
+                    "Its channels couldn't be set up: {}. Fix: {fix}\n",
+                    error.problem.trim_end_matches('.')
+                ),
+                problem: Some(json!({"problem": error.problem, "fix": fix})),
+                findings: true,
+                next: vec![next_step(
+                    command,
+                    "set up its channels, once that is fixed",
+                )],
+                ..Self::default()
+            };
+        }
+        let data = brought.data.map(|mut data| data["channels"].take());
+        let Some(Value::Array(data)) = data.filter(|data| data != &json!([])) else {
+            return Self::default();
+        };
+        let waiting = data.iter().filter(|c| c["state"] != "here");
+        let waiting = waiting.filter_map(|c| c["sense"].as_str().map(String::from));
+        let lines = lines.trim_end().lines().map(|line| format!("  {line}\n"));
+        Self {
+            text: format!("Its channels:\n{}", lines.collect::<String>()),
+            waiting: waiting.collect(),
+            problem: None,
+            data,
+            findings: brought.findings,
+            next: brought.next,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -708,6 +806,39 @@ mod tests {
         ] {
             assert_eq!(without_secret(remote), shown);
         }
+    }
+
+    #[test]
+    fn what_became_of_its_channels_is_said_only_when_it_has_some() {
+        let brought = |channels: Value| {
+            let mut out = OutcomeBuilder::done("senses", "");
+            out.data = Some(json!({"channels": channels}));
+            out
+        };
+        let of = |brought, lines| Channels::of(brought, lines, "bring them".into());
+        let none = of(brought(json!([])), "`ada` has no channels to bring.");
+        assert!(none.text.is_empty() && none.data.is_empty() && none.problem.is_none());
+
+        let mut one = brought(json!([{"sense": "imessage", "state": "needs_you"},
+            {"sense": "mail", "state": "here"}]));
+        one.findings = true;
+        let one = of(one, "imessage: it needs BlueBubbles.\n");
+        assert_eq!(
+            one.text,
+            "Its channels:\n  imessage: it needs BlueBubbles.\n"
+        );
+        assert!(one.findings && one.data[0]["sense"] == "imessage");
+        assert_eq!(one.waiting, ["imessage"]);
+
+        let failed = failure("senses", "x", "its vault is shut.".into(), "open it".into());
+        let failed = of(failed, "");
+        assert!(failed.findings, "the clone still says so");
+        assert!(failed.data.is_empty() && failed.problem.is_some());
+        assert_eq!(failed.next.len(), 1);
+        assert_eq!(
+            failed.text,
+            "Its channels couldn't be set up: its vault is shut. Fix: open it\n"
+        );
     }
 
     #[test]
