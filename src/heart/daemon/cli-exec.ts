@@ -8488,8 +8488,6 @@ function resolveClonePath(
 }
 /* v8 ignore stop */
 
-const HOOK_SENTINEL_LOCK_TIMEOUT_MS = 500
-
 function hookSentinelGitStatus(): ContextLossSentinelGitStatus {
   return {
     ok: false,
@@ -8504,7 +8502,6 @@ async function refreshHookSentinel(command: HookCliCommand, deps: OuroCliDeps): 
   try {
     await refreshContextLossSentinel(command.agent, bundleRoot, {
       trigger: "session_start",
-      lockTimeoutMs: HOOK_SENTINEL_LOCK_TIMEOUT_MS,
       gitStatus: hookSentinelGitStatus,
     })
   } catch (error) {
@@ -8516,7 +8513,6 @@ async function refreshHookSentinel(command: HookCliCommand, deps: OuroCliDeps): 
       meta: {
         agent: command.agent,
         eventType: command.event,
-        lockTimeoutMs: HOOK_SENTINEL_LOCK_TIMEOUT_MS,
         error: error instanceof Error ? error.message : String(error),
       },
     })

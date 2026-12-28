@@ -790,9 +790,14 @@ describe("disk-space check on a large volume", () => {
     expect(await diskResult(91, 42 * GB)).toEqual({ name: "disk-space", status: "warn", message: "disk usage high (91%, 42.0 GB free)" })
   })
 
-  it("is critical once free space drops under 5 GB, whatever the percent", async () => {
+  it("is critical once a nearly full disk has under 5 GB free", async () => {
     expect(await diskResult(99, 2.1 * GB)).toEqual({ name: "disk-space", status: "critical", message: "disk space critical (2.1 GB free, 99% used)" })
-    expect(await diskResult(70, 4 * GB)).toEqual({ name: "disk-space", status: "critical", message: "disk space critical (4.0 GB free, 70% used)" })
+  })
+
+  it("judges a 1 GB disk by how full it is", async () => {
+    expect((await diskResult(70, 0.3 * GB))?.status).toBe("ok")
+    expect((await diskResult(85, 0.15 * GB))?.status).toBe("warn")
+    expect((await diskResult(93, 0.07 * GB))?.status).toBe("critical")
   })
 
   it("names free space when healthy", async () => {

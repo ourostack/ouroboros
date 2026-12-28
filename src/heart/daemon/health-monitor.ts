@@ -25,7 +25,7 @@ export interface HealthMonitorOptions {
   }
   alertSink?: (message: string) => Promise<void> | void
   diskUsagePercent?: () => number | null
-  /** Bytes free on the bundles volume. With it, disk space is critical only when little is actually left. */
+  /** Bytes free on the bundles volume. With it, a nearly full disk is critical only when little is actually left. */
   diskFreeBytes?: () => number | null
   sentinelChecker?: (resultsSoFar: DaemonHealthResult[]) => Promise<DaemonHealthResult[]> | DaemonHealthResult[]
   /** Reports bundles whose git sync keeps failing or skips oversized files. */
@@ -203,9 +203,9 @@ export class HealthMonitor {
 
     const diskPercent = this.diskUsagePercent()
     const diskFree = this.diskFreeBytes()
-    // 91% of a 460 GB disk is 42 GB free: high, not critical. Judge by what is left when it can be read.
+    // 91% of a 460 GB disk is 42 GB free: high, not critical. A 1 GB disk never has 5 GB free, so it must also be nearly full.
     if (diskPercent !== null && diskFree !== null) {
-      if (diskFree < DISK_CRITICAL_FREE_BYTES) {
+      if (diskFree < DISK_CRITICAL_FREE_BYTES && diskPercent >= 90) {
         results.push({ name: "disk-space", status: "critical", message: `disk space critical (${gigabytes(diskFree)} free, ${diskPercent}% used)` })
       } else if (diskPercent >= 80) {
         results.push({ name: "disk-space", status: "warn", message: `disk usage high (${diskPercent}%, ${gigabytes(diskFree)} free)` })

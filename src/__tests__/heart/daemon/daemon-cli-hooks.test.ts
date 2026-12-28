@@ -62,7 +62,6 @@ describe("daemon CLI hook execution", () => {
         agentRoot,
         expect.objectContaining({
           trigger: "session_start",
-          lockTimeoutMs: 500,
           gitStatus: expect.any(Function),
         }),
       )
@@ -118,7 +117,6 @@ describe("daemon CLI hook execution", () => {
           agent: "slugger",
           eventType: "session-start",
           error: "sentinel unavailable",
-          lockTimeoutMs: 500,
         }),
       }))
       expect(deps.sendCommand).not.toHaveBeenCalled()
@@ -186,7 +184,6 @@ describe("daemon CLI hook execution", () => {
         agentRoot,
         expect.objectContaining({
           trigger: "session_start",
-          lockTimeoutMs: 500,
           gitStatus: expect.any(Function),
         }),
       )
