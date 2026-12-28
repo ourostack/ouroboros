@@ -341,6 +341,8 @@ struct ServerState {
     lanes: LaneExecutorRegistry,
     sense_host: Option<Host>,
     sense_socket: Option<String>,
+    /// The server of `sense_socket`, once [`ControlServer::own_sense_socket`] has it.
+    sense_socket_server: Mutex<Option<crate::SenseSocketServer>>,
     token: String,
     default_lane: LaneName,
     started_at_ms: u64,
@@ -357,6 +359,18 @@ impl ServerState {
     fn full_disk_access(&self) -> Option<&'static str> {
         let home = ouro_mind::bundle::user_home_dir()?;
         crate::installation::full_disk_access(&home, self.daemon.bundle().root())
+    }
+
+    /// A second caller waits for the first: once the descriptor is gone, the next daemon binds
+    /// this path, and it fails to start while anything still answers there.
+    fn stop_sense_socket(&self) {
+        let mut held = self
+            .sense_socket_server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut server) = held.take() {
+            server.stop();
+        }
     }
 
     fn request_shutdown(&self) {
@@ -376,6 +390,7 @@ impl ServerState {
         {
             sched.stop();
         }
+        self.stop_sense_socket();
         let _ = self.daemon.flush_snapshots_now();
         self.daemon.detach_sense_host();
         self.events.publish(
@@ -455,6 +470,7 @@ impl ControlServer {
             lanes: lanes.clone(),
             sense_host,
             sense_socket: sense_socket.clone(),
+            sense_socket_server: Mutex::new(None),
             token: token.clone(),
             default_lane: config.default_lane,
             started_at_ms,
@@ -580,6 +596,18 @@ impl ControlServer {
 
     pub fn client(&self) -> ControlClient {
         ControlClient::new(self.base_url(), self.token.clone())
+    }
+
+    /// Stops `server` with this one, before the descriptor goes.
+    pub fn own_sense_socket(&self, server: crate::SenseSocketServer) {
+        *self
+            .state
+            .sense_socket_server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(server);
+        if self.is_stopped() {
+            self.state.stop_sense_socket();
+        }
     }
 
     pub fn shutdown(&mut self) {

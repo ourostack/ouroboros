@@ -580,3 +580,24 @@ fn a_task_and_a_habit_stay_on_their_machine_until_it_stops() {
         assert_eq!(second.ran(chat), 1, "{chat} ran again");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn up_says_why_the_daemon_it_started_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = Machine::new(dir.path(), "mac", "mac");
+    let taken = dir.path().join("taken.sock");
+    std::fs::write(&taken, "someone's").unwrap();
+    let up = Command::new(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["up", "--synthetic", "--json", "--sense-socket"])
+        .arg(&taken)
+        .arg("--bundle")
+        .arg(machine.root())
+        .env("HOME", &machine.home)
+        .output()
+        .unwrap();
+    assert!(!up.status.success(), "{up:?}");
+    let said = String::from_utf8_lossy(&up.stdout);
+    assert!(said.contains("stopped while it was starting"), "{said}");
+    assert!(said.contains("cannot bind sense socket"), "{said}");
+}
