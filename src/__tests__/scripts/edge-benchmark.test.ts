@@ -25,6 +25,12 @@ describe("edge-benchmark", () => {
     expect(bench.median([Number.NaN])).toBeNull()
   })
 
+  it("takes the lowest finite value", () => {
+    expect(bench.lowest([5, 1, 3])).toBe(1)
+    expect(bench.lowest([null, 4])).toBe(4)
+    expect(bench.lowest([null, null])).toBeNull()
+  })
+
   it("reads ps output and walks a process tree, root first", () => {
     const table = bench.parsePsTable([
       "  10     1  1000 /usr/bin/node /x/dist/heart/daemon/daemon-entry.js --socket /tmp/s",
@@ -310,7 +316,7 @@ describe("edge-benchmark same-runner baseline", () => {
     expect(bench.interleaveOrder(1, 1)).toEqual([0])
   })
 
-  it("keeps one noisy stack start from failing the ratchet, but flags sustained growth above 5%", async () => {
+  it("keeps two noisy stack starts of three from failing the ratchet, but flags sustained growth above 5%", async () => {
     const sides = ["base", "head"].map((root) => ({ name: root, root, workDir: `/${root}`, result: { host: linuxArm } }))
     const compare = async (head: [number, number][]) => {
       const starts: string[] = []
@@ -335,11 +341,11 @@ describe("edge-benchmark same-runner baseline", () => {
       expect(current).toMatchObject({ stack: { processes: 1, modules: 207 }, turn: { modelRequests: 1 } })
       return bench.ratchetViolations({ host: linuxArm, ...current }, { host: linuxArm, ...baseline }).map((row: { key: string }) => row.key)
     }
-    expect(await compare([[76_188, 52_360], [68_000, 44_000], [68_100, 44_100]])).toEqual([])
-    expect(await compare([[68_000, 44_000], [71_401, 46_201], [71_401, 46_201]])).toEqual(["stack.idleRssKb", "stack.idlePssKb"])
+    expect(await compare([[76_188, 52_360], [77_000, 53_000], [68_100, 44_100]])).toEqual([])
+    expect(await compare([[76_188, 52_360], [71_401, 46_201], [71_401, 46_201]])).toEqual(["stack.idleRssKb", "stack.idlePssKb"])
   })
 
-  it("fails the stack scenario rather than taking a partial Linux median", async () => {
+  it("fails the stack scenario rather than taking a partial Linux reading", async () => {
     const side = { name: "current", root: "head", workDir: "/head", result: { host: linuxArm } }
     const take = async () => ({ idle: { processes: 1, rssKb: 68_000, pssKb: null } })
     await expect(bench.measureStacks([side], {}, take)).rejects.toThrow(/idle memory for current stack, reading 1/)
