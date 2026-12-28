@@ -7,6 +7,7 @@ pub(crate) mod chat_history;
 pub mod desk;
 mod friction_issue;
 pub mod mcp_client;
+pub mod memory_reader;
 pub mod memory_tools;
 pub mod messages;
 pub mod outbound_record;

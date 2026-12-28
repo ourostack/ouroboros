@@ -334,6 +334,18 @@ fn the_newest_entry_on_a_subject_leads_and_older_ones_say_so() {
         store.search_memory(query, &options).unwrap()
     };
 
+    // Nor does it take the place a model must leave for the newest entry.
+    let options = MemorySearchOptions {
+        kinds: Vec::new(),
+        limit: 1,
+        now_ms,
+    };
+    let found = store
+        .recall_candidates("gatefold", &[], &options, &|_| true)
+        .unwrap();
+    assert_eq!(found.hits[0].kind, KIND_FRIENDS);
+    assert_eq!(found.hits[found.newest.unwrap()].id, "2026-12-21.md");
+
     // The last word on the subject wins over an earlier line that matches more of the query.
     let review = search("gatefold review", 25);
     let live = review.iter().find(|h| h.id == "2026-12-21.md").unwrap();

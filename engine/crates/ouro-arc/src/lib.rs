@@ -55,7 +55,7 @@ pub use export::{
 };
 pub use family_requests::{FamilyDecision, FamilyRequest, FamilyReview, TargetSession};
 pub use fts::{
-    DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
+    Candidates, DEFAULT_MEMORY_LIMIT, FoundAs, KIND_DIARY, KIND_FRIENDS, KIND_NOTES, MAX_MEMORY_LIMIT,
     MEMORY_INDEXED_SQLITE_KINDS, MEMORY_KINDS, MemoryHit, MemorySearchOptions, MemorySyncReceipt,
     build_fts_query_candidates, dated_lines, lifecycle_open, record_due_ms, record_file_ms,
     record_time_ms, without_forgotten,

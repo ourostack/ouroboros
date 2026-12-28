@@ -79,6 +79,7 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
     };
     let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut found: BTreeMap<(&str, bool), (usize, usize)> = BTreeMap::new();
+    let mut to_read: BTreeMap<bool, usize> = BTreeMap::new();
     for case in cases {
         let also: Vec<String> = serde_json::from_value(case["also"].clone()).unwrap();
         let hits = store
@@ -87,6 +88,15 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
         let needed = plain(case["needed"].as_str().unwrap());
         let start: String = needed.chars().take(60).collect();
         let shown = hits.iter().any(|hit| plain(&hit.snippet).contains(&start));
+        let candidates = store
+            .recall_candidates(case["query"].as_str().unwrap(), &also, &options, &|_| true)
+            .unwrap()
+            .hits;
+        assert!(candidates.len() <= 1_000);
+        let given = candidates
+            .iter()
+            .any(|hit| plain(&hit.snippet).contains(&start));
+        *to_read.entry(case["lang"] == "en").or_insert(0) += usize::from(given);
         let key = (
             case["lang"].as_str().unwrap(),
             case["warning"].as_bool().unwrap(),
@@ -101,4 +111,8 @@ fn a_big_pile_gives_up_what_matters_and_every_warning() {
     assert!(of_fifty("en") >= 41, "{found:?}");
     assert!(of_fifty("es") + of_fifty("he") >= 16, "{found:?}");
     assert!(found[&("en", true)].0 >= 9, "{found:?}");
+    // A model can only pick what it is given.
+    println!("among what a model reads, English or not: {to_read:?}");
+    assert!(to_read[&true] >= 48, "{to_read:?}");
+    assert!(to_read[&false] >= 19, "{to_read:?}");
 }
