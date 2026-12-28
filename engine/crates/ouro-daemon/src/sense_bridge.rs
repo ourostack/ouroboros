@@ -582,7 +582,8 @@ impl TurnRunner for DaemonTurnRunner {
         } else {
             "left-out-"
         };
-        let woken = (self.daemon).wake_agent_as(format!("{of}{hash}"), trust, title, prompt);
+        let id = format!("{of}{hash}");
+        let woken = (self.daemon).wake_agent_as(id, handed.from, trust, title, prompt);
         woken.map_err(|error| error.to_string())
     }
 

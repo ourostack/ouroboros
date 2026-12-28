@@ -1062,6 +1062,10 @@ impl Host {
         open.map(|(chat, _)| chat.clone()).collect()
     }
 
+    pub(crate) fn friend_records(&self) -> Vec<crate::friends::FriendRecord> {
+        self.inner.friends.records()
+    }
+
     /// Whether the connected sense declared `action` at its handshake.
     pub fn offers(&self, sense_id: &str, action: ActionName) -> bool {
         lock(&self.inner.links).get(sense_id).is_some_and(|l| {

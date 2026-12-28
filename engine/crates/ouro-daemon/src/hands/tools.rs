@@ -1908,7 +1908,7 @@ impl DaemonTools {
         DeskRecord::check_name(name).map_err(|e| e.to_string())?;
         if let Some(store) = &self.store {
             let source = store.tool_source(ctx, self.clock.now_ms());
-            if (source.and_then(|source| store.keep_line_sources(text, &source))).is_ok()
+            if store.keep_line_sources(text, &source).is_ok()
                 && let Some(hook) = &self.on_arc_write
             {
                 hook();

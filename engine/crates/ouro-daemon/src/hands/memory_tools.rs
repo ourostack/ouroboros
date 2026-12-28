@@ -450,10 +450,7 @@ impl MemoryTools {
         });
         let source = match quoted {
             Some(source) => source,
-            None => self
-                .store
-                .tool_source(ctx, now_ms)
-                .map_err(|e| e.to_string())?,
+            None => self.store.tool_source(ctx, now_ms),
         };
         self.store
             .transaction(|tx| tx.put_record_from(KIND_OBLIGATIONS, &id, &body, &source))

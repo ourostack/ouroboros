@@ -1467,6 +1467,10 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
         };
         assert_eq!(woken.trust.as_deref(), Some(trust.as_str()));
         assert!(woken.id.starts_with("left-out-"), "{woken:?}");
+        let store = chat.daemon.arc_store().unwrap();
+        let source = store.record_source(ouro_arc::KIND_SCHEDULED_TASKS, &woken.id);
+        let from = ouro_arc::Place::Chat("imessage:chat-iris".into());
+        assert_eq!(source.unwrap().place, from);
         assert!(woken.prompt.contains(TRAIN), "{woken:?}");
         assert_eq!(woken.prompt.contains(table), shown, "{woken:?}");
         // It is told that it can't check, and which way to lean.
