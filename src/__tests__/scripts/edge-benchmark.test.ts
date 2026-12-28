@@ -31,6 +31,15 @@ describe("edge-benchmark", () => {
     expect(bench.lowest([null, null])).toBeNull()
   })
 
+  it("keeps every idle reading and refuses one from a process that had exited", () => {
+    const alive = { processes: 1, rssKb: 68_000, pssKb: 44_000, anonKb: 21_000 }
+    const high = { processes: 1, rssKb: 75_000, pssKb: 51_000, anonKb: 28_000 }
+    expect(bench.idleMemory("a daemon", [high, alive, high], "linux")).toMatchObject({ idleRssKb: 68_000, idlePssKb: 44_000, idleAnonKb: 21_000, idleTakes: [{ rssKb: 75_000 }, { rssKb: 68_000 }, { rssKb: 75_000 }] })
+    const gone = { processes: 0, rssKb: 0, pssKb: 0, anonKb: 0 }
+    expect(() => bench.idleMemory("a daemon", [alive, gone, alive], "linux")).toThrow("incomplete idle memory for a daemon, reading 2")
+    expect(bench.idleMemory("a daemon", [{ ...alive, pssKb: null }], "darwin").idlePssKb).toBeNull()
+  })
+
   it("reads ps output and walks a process tree, root first", () => {
     const table = bench.parsePsTable([
       "  10     1  1000 /usr/bin/node /x/dist/heart/daemon/daemon-entry.js --socket /tmp/s",

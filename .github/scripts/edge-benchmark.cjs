@@ -584,6 +584,22 @@ async function idleReadings(count, take) {
   return idles
 }
 
+/** The idle figures from one build's readings. A process that had exited reads as 0, which would win as the lowest, so it fails the run. */
+function idleMemory(name, readings, platform) {
+  const idleTakes = readings.map(({ processes, rssKb, pssKb, anonKb }, i) => {
+    if (!processes || !Number.isFinite(rssKb) || (platform === "linux" && !Number.isFinite(pssKb))) {
+      throw new Error(`incomplete idle memory for ${name}, reading ${i + 1}`)
+    }
+    return { rssKb, pssKb, anonKb }
+  })
+  return {
+    idleTakes,
+    idleRssKb: lowest(idleTakes.map((take) => take.rssKb)),
+    idlePssKb: lowest(idleTakes.map((take) => take.pssKb)),
+    idleAnonKb: lowest(idleTakes.map((take) => take.anonKb)),
+  }
+}
+
 /** An agentless daemon per package root: idle memory as the lowest of several readings, time to socket in takes that alternate between the roots. */
 async function measureDaemon(roots, workDirs, idleSeconds) {
   const idles = await idleReadings(roots.length, (side, i) => measureIdleDaemon(roots[side], workDirs[side], idleSeconds, i))
@@ -598,10 +614,7 @@ async function measureDaemon(roots, workDirs, idleSeconds) {
       readyMs: median(takes[side]),
       takes: takes[side],
       processes: first.memory.processes,
-      idleTakes: readings.map(({ memory: { rssKb, pssKb, anonKb } }) => ({ rssKb, pssKb, anonKb })),
-      idleRssKb: lowest(readings.map((reading) => reading.memory.rssKb)),
-      idlePssKb: lowest(readings.map((reading) => reading.memory.pssKb)),
-      idleAnonKb: lowest(readings.map((reading) => reading.memory.anonKb)),
+      ...idleMemory("the agentless daemon", readings.map((reading) => reading.memory), process.platform),
       modules: first.snapshot?.modules ?? null,
       topPackages: topPackages(first.snapshot?.byPackage),
     }
@@ -904,24 +917,16 @@ async function measureStack(root, stackDir, options, withTurn) {
 // Start fresh each time, serially so the stacks don't share pages. Only the first runs a turn.
 async function measureStacks(sides, options, take = measureStack) {
   const readings = await idleReadings(sides.length, async (side, i) => {
-    const { root, workDir, result } = sides[side]
-    const reading = await take(root, path.join(workDir, `s${i}`), options, i === 0)
-    const { processes, rssKb, pssKb } = reading.idle
-    if (!processes || !Number.isFinite(rssKb) || (result.host.platform === "linux" && !Number.isFinite(pssKb))) {
-      throw new Error(`incomplete idle memory for ${sides[side].name} stack, reading ${i + 1}`)
-    }
-    return reading
+    const { root, workDir } = sides[side]
+    return take(root, path.join(workDir, `s${i}`), options, i === 0)
   })
-  const parts = readings.map((takes) => {
+  const parts = readings.map((takes, side) => {
     const { stack, turn } = takes[0]
-    const idleTakes = takes.map(({ idle: { rssKb, pssKb, anonKb } }) => ({ rssKb, pssKb, anonKb }))
+    const { name, result } = sides[side]
     return {
       stack: {
         ...stack,
-        idleTakes,
-        idleRssKb: lowest(idleTakes.map((take) => take.rssKb)),
-        idlePssKb: lowest(idleTakes.map((take) => take.pssKb)),
-        idleAnonKb: lowest(idleTakes.map((take) => take.anonKb)),
+        ...idleMemory(`${name} stack`, takes.map((reading) => reading.idle), result.host.platform),
       },
       turn,
     }
@@ -1003,4 +1008,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, unixSocketPath, lowest, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
+module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, idleMemory, unixSocketPath, lowest, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
