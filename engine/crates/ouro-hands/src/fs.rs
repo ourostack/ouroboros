@@ -10,6 +10,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
+use std::fs::Permissions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -136,6 +137,85 @@ impl Place {
     /// Whether `path` is in the bundle and isn't [`SHARED`] with guests.
     fn is_private(&self, path: &Path) -> bool {
         self.top(path).is_some_and(|t| t != SHARED)
+    }
+
+    /// Whether a new file at `path` gets a checkout's usual modes, as one a shell command makes
+    /// does (#3610). An agent's own files keep the daemon's umask, but for a checkout among them.
+    pub(crate) fn is_shareable(&self, path: &Path) -> bool {
+        // The file isn't there yet, and nor may its folder be.
+        let Some(there) = path.ancestors().skip(1).find(|dir| dir.is_dir()) else {
+            return false;
+        };
+        // Where `..` leads from a folder that isn't there can't be told.
+        let missing = path.strip_prefix(there).unwrap_or(path);
+        if missing
+            .components()
+            .any(|part| part == Component::ParentDir)
+        {
+            return false;
+        }
+        let Ok(there) = there.canonicalize() else {
+            return false;
+        };
+        // This agent's bundle, or another's.
+        let own = self.bundle();
+        let is_bundle = |dir: &&Path| *dir == own || dir.extension().is_some_and(|e| e == "ouro");
+        let bundle = there.ancestors().find(is_bundle);
+        let in_state = |bundle: &Path| {
+            let state = bundle.join("state");
+            there.starts_with(state.canonicalize().unwrap_or(state))
+        };
+        if in_state(&own) || bundle.is_some_and(in_state) {
+            return false;
+        }
+        let is_checkout = |dir: &Path| dir.join(".git").exists();
+        if let Some(bundle) = bundle {
+            // A bundle is a checkout of its own, which doesn't count. One that a project ships is
+            // part of the project's checkout.
+            let mut inside = there.ancestors().take_while(|dir| *dir != bundle);
+            let mut above = bundle.ancestors().skip(1);
+            return inside.any(is_checkout) || (bundle != own && above.any(is_checkout));
+        }
+        // A folder of the bundle may be a link to another disk.
+        let entries = std::fs::read_dir(&own).into_iter().flatten().flatten();
+        let links = entries.map(|e| e.path()).filter(|p| p.is_symlink());
+        let mut targets = links.filter_map(|link| link.canonicalize().ok());
+        match targets.find(|target| there.starts_with(target)) {
+            Some(target) => {
+                let mut inside = there.ancestors().take_while(|d| d.starts_with(&target));
+                inside.any(is_checkout)
+            }
+            None => true,
+        }
+    }
+
+    /// Makes the file about to be written at `path` when it is missing and gets a checkout's usual
+    /// modes. One of the agent's own files is left to the write.
+    fn make(&self, path: &Path, trust: Trust) -> std::io::Result<()> {
+        if !self.is_shareable(path) {
+            return Ok(());
+        }
+        plain::make(path, trust, true, false)
+    }
+
+    /// Replaces what `path` holds, making it when it is missing. It gets `mode`, or without one
+    /// keeps its own or gets a new file's.
+    pub(crate) fn replace(
+        &self,
+        path: &Path,
+        trust: Trust,
+        content: &[u8],
+        mode: Option<&Permissions>,
+    ) -> std::io::Result<()> {
+        let Some(mode) = mode else {
+            self.make(path, trust)?;
+            return plain::replace(path, trust, content);
+        };
+        plain::make(path, trust, self.is_shareable(path), true)?;
+        let mut file = plain::open(path, trust, How::Replace)?;
+        // Before the content is in it. Best effort: a disk that keeps no modes still keeps the file.
+        let _ = file.set_permissions(mode.clone());
+        file.write_all(content)
     }
 
     fn chat(&self, ctx: &ToolContext) -> String {
@@ -693,6 +773,8 @@ impl FsTools {
     fn write_file(&self, a: &Value, ctx: &ToolContext, append: bool) -> Result<String, String> {
         let path = reach(&self.place, str_arg(a, "path")?, ctx, Access::Write)?;
         let content = str_arg(a, "content")?;
+        let made = self.place.make(&path, ctx.trust);
+        made.map_err(|e| e.to_string())?;
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
         let (bytes, shown) = (content.len(), rel(&self.place.root(ctx.trust)?, &path));
         let said = if append {

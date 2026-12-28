@@ -11,6 +11,7 @@ use crate::plain;
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fs::Permissions;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +108,9 @@ enum StagedContent {
     Deleted,
 }
 
+/// A file as it was before the patch: its bytes and its mode.
+type Original = (Vec<u8>, Permissions);
+
 pub struct PatchTools {
     place: Place,
 }
@@ -131,6 +135,8 @@ impl PatchTools {
         // Phase 1: Validate every path, read existing files, and compute final file states in
         // memory without touching disk.
         let mut staged: BTreeMap<PathBuf, StagedContent> = BTreeMap::new();
+        // The mode each file takes from the one that was moved there; `None` for one that was added.
+        let mut modes: BTreeMap<PathBuf, Option<Permissions>> = BTreeMap::new();
         let mut summary_files: Vec<TouchedFile> = Vec::new();
         let mut total_hunks: usize = 0;
 
@@ -152,6 +158,7 @@ impl PatchTools {
                     staged.insert(target.clone(), StagedContent::Present(content));
                     let hunks = (*hunk_count).max(1);
                     total_hunks += hunks;
+                    modes.insert(target.clone(), None);
                     summary_files.push(TouchedFile {
                         kind: FileChangeKind::Added,
                         path: rel_path(&canonical_root, &target),
@@ -223,6 +230,22 @@ impl PatchTools {
                             moved_from: Some(rel_path(&canonical_root, &src)),
                             hunks: applied,
                         });
+                        // A moved file keeps its mode, so a private one stays private. One from a
+                        // checkout becomes private among the agent's own files.
+                        let mut mode = match modes.remove(&src) {
+                            Some(mode) => mode,
+                            None => {
+                                let held = plain::read_with_mode(&src, ctx.trust);
+                                Some(held.map_err(|e| e.to_string())?.1)
+                            }
+                        };
+                        if let Some(mode) = &mut mode
+                            && self.place.is_shareable(&src)
+                            && !self.place.is_shareable(&dst)
+                        {
+                            plain::close(mode);
+                        }
+                        modes.insert(dst, mode);
                     } else {
                         staged.insert(src.clone(), StagedContent::Present(updated));
                         total_hunks += hunks.len();
@@ -238,11 +261,11 @@ impl PatchTools {
         }
 
         // Phase 2: Commit staged writes and deletes with rollback on I/O failure.
-        let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(staged.len());
+        let mut backups: Vec<(PathBuf, Option<Original>)> = Vec::with_capacity(staged.len());
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         for path in staged.keys() {
-            let prev = match plain::read(path, ctx.trust) {
-                Ok(bytes) => Some(bytes),
+            let prev = match plain::read_with_mode(path, ctx.trust) {
+                Ok(held) => Some(held),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
                     return Err(format!(
@@ -262,7 +285,9 @@ impl PatchTools {
                         if let Some(parent) = path.parent() {
                             record_missing_dirs(&canonical_root, parent, &mut created_dirs);
                         }
-                        if let Err(e) = plain::replace(path, ctx.trust, content.as_bytes()) {
+                        let mode = modes.get(path).and_then(Option::as_ref);
+                        let bytes = content.as_bytes();
+                        if let Err(e) = self.place.replace(path, ctx.trust, bytes, mode) {
                             return Some(format!(
                                 "cannot write `{}`: {e}",
                                 rel_path(&canonical_root, path)
@@ -288,8 +313,13 @@ impl PatchTools {
         if let Some(err) = commit_err {
             for (path, prev) in backups.into_iter().take(committed).rev() {
                 match prev {
-                    Some(bytes) => {
-                        let _ = plain::replace(&path, ctx.trust, &bytes);
+                    Some((bytes, mode)) => {
+                        let restore = || self.place.replace(&path, ctx.trust, &bytes, Some(&mode));
+                        // A read-only file the patch moved here can't be written over.
+                        if restore().is_err() {
+                            let _ = plain::remove(&path, ctx.trust, false);
+                            let _ = restore();
+                        }
                     }
                     None => {
                         let _ = plain::remove(&path, ctx.trust, false);
