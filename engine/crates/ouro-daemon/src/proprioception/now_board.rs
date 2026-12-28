@@ -20,12 +20,13 @@ use crate::proprioception::related::{Desk, OpenCards, about};
 use crate::proprioception::steering::Steering;
 use ouro_arc::{
     ArcStore, JobMonitor, KIND_JOB_MONITORS, KIND_OBLIGATIONS, Mark, Moment, MomentKind,
-    RunningInbound, ScheduledTask, Span, TASK_PAUSED, day_from_ms, lifecycle_open, record_due_ms,
-    record_time_ms,
+    RunningInbound, ScheduledTask, Span, TASK_PAUSED, TASK_WATCHING, day_from_ms, lifecycle_open,
+    record_due_ms, record_time_ms,
 };
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
-    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Step, Work, Working,
+    Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Step, WatchLine,
+    Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
@@ -337,8 +338,8 @@ impl View<'_> {
     /// What is live on open cards and tasks keeping asks, by what a turn, a task or a watch leaves in
     /// the store anyway. A task or watch counts for each card it names, and for the card of a
     /// session it names or was started by. A habit runs whatever happens, so it counts for none.
-    /// Of the agent's other machines it knows only the watches. Beside it come the standing
-    /// watches that name no card, on any machine: each may cover any of them.
+    /// Of the agent's other machines it knows only the watches. Show a watch separately if
+    /// none of the cards shown name it. Only a standing watch with no card may cover others.
     fn work(
         &self,
         board: &mut NowBoard,
@@ -373,7 +374,16 @@ impl View<'_> {
             !w.paused && !w.held && w.expires_at_ms.is_none_or(|at| now_ms < at)
         });
         let nothing_asked = board.asked.iter().all(|a| a.left.is_empty());
-        if targets.is_empty() && nothing_asked && !tasks.iter().any(|t| t.status == TASK_PAUSED) {
+        if targets.is_empty()
+            && nothing_asked
+            && there.is_empty()
+            && !tasks.iter().any(|t| {
+                matches!(
+                    t.status.as_str(),
+                    TASK_PAUSED | TASK_WATCHING | "active" | "running"
+                )
+            })
+        {
             return Ok(());
         }
         // A malformed row must not silently disappear and make a card look idle.
@@ -422,9 +432,6 @@ impl View<'_> {
                 |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
             monitors::live_on_board(t, watch, paused) && !watch.is_some_and(over)
         });
-        if targets.is_empty() && nothing_asked {
-            return Ok(());
-        }
         tasks.sort_by_key(|t| t.next_run_ms.unwrap_or(u64::MAX));
         let live: Vec<(&ScheduledTask, String)> = tasks
             .iter()
@@ -435,7 +442,11 @@ impl View<'_> {
                 (t, words)
             })
             .collect();
-        let mut sessions = self.sessions(&targets, active, running, &live)?;
+        let mut sessions = if targets.is_empty() && nothing_asked {
+            Vec::new()
+        } else {
+            self.sessions(&targets, active, running, &live)?
+        };
         {
             let own = self.steering.own();
             for s in sessions.iter_mut().filter(|s| s.running) {
@@ -447,39 +458,75 @@ impl View<'_> {
                 }
             }
         }
+        let groups = ouro_hands::jobs::JobGroups::default();
+        let line = |what: String, obs: monitors::Observation, standing: bool| WatchLine {
+            what,
+            observation: if obs.wake_due() {
+                format!("wake due; {}", obs.words())
+            } else {
+                obs.words()
+            },
+            stopped: obs.stopped(),
+            may_cover_others: standing && !obs.stopped(),
+        };
+        let mut local = BTreeMap::new();
+        for (task, _) in &live {
+            let monitor = watches.get(&task.id);
+            let waking = monitor
+                .and_then(|m| m.wake.as_ref())
+                .is_some_and(|w| !w.last || monitor.is_some_and(monitors::standing));
+            if task.status == TASK_WATCHING || waking {
+                let obs = monitor.map_or_else(monitors::Observation::default, |m| {
+                    monitors::Observation::here(self.arc, &groups, &task.id, m)
+                });
+                let mut watch = line(
+                    task.prompt.clone(),
+                    obs,
+                    monitor.is_some_and(monitors::standing),
+                );
+                let now = match task.status.as_str() {
+                    "active" => "wake queued; ",
+                    "running" => "wake running; ",
+                    _ => "wake due; ",
+                };
+                if let Some(rest) = watch.observation.strip_prefix("wake due; ") {
+                    watch.observation = format!("{now}{rest}");
+                }
+                local.insert(&task.id, watch);
+            }
+        }
+        // A watch that has stopped looking still belongs to its step, but doesn't cover it.
+        let linked = |by: String, stopped: bool| {
+            if stopped { by + " (not looking)" } else { by }
+        };
         for (on, watch) in &mut there {
             for key in &watch.steps {
-                if let Some(id) = mark(key, format!("watch {} on {on}", watch.id)) {
+                let by = format!("watch {} on {on}", watch.id);
+                if let Some(id) = mark(key, linked(by, watch.observation.stopped())) {
                     watch.cards.push(id.clone());
                 }
             }
         }
         let mut assigned = HashSet::new();
-        for (task, words) in &live {
-            let watch = watches.get(&task.id);
-            let kind = if watch.is_some() { "watch" } else { "task" };
-            let mut named_card = false;
+        for (task, _) in &live {
+            let kind = if watches.contains_key(&task.id) {
+                "watch"
+            } else {
+                "task"
+            };
+            let stopped = local.get(&task.id).is_some_and(|w| w.stopped);
             for key in monitors::assigned_steps(task) {
-                if let Some(id) = mark(key, format!("{kind} {}", task.id)) {
+                if let Some(id) = mark(key, linked(format!("{kind} {}", task.id), stopped)) {
                     assigned.insert((&task.id, id));
-                    named_card |= open.updated.contains_key(id);
                 }
             }
-            if !named_card
-                && watch.is_some_and(|m| m.max_wakes > 1)
-                && !open.updated.keys().any(|id| names(words, id))
-            {
-                board.unnamed.push(task.prompt.clone());
-            }
         }
-        for (on, watch) in &there {
-            if watch.standing && watch.cards.is_empty() {
-                board.unnamed.push(place(on, &watch.what));
-            }
-        }
+        let mut shown = HashSet::<&String>::new();
+        let mut shown_cards = HashSet::new();
         board.work = targets
             .iter()
             .filter_map(|(id, asked)| {
+                let mut on_card = Vec::new();
                 let on: Vec<&Session> = sessions.iter().filter(|s| s.on.contains(&id)).collect();
                 let mut work = Work {
                     id: id.clone(),
@@ -501,7 +548,11 @@ impl View<'_> {
                     // A watch's title is only its job's id.
                     let watch = watches.contains_key(&task.id);
                     let what = if watch { &task.prompt } else { &task.title };
-                    if task.status == "running" {
+                    if let Some(watch) = local.get_mut(&task.id) {
+                        watch.may_cover_others = false;
+                        on_card.push(&task.id);
+                        work.watches.push(watch.clone());
+                    } else if task.status == "running" {
                         work.running.push(what.clone());
                     } else {
                         let at = task.next_run_ms.map(|at| at.saturating_sub(now_ms));
@@ -509,7 +560,8 @@ impl View<'_> {
                     }
                 }
                 for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
-                    work.wakes.push((place(on, &w.what), None));
+                    work.watches
+                        .push(line(place(on, &w.what), w.observation, false));
                 }
                 for s in on {
                     if s.running {
@@ -524,9 +576,30 @@ impl View<'_> {
                         });
                     }
                 }
-                (asked.is_some() || work.idle()).then_some(work)
+                if asked.is_some() || work.idle() || work.watches.iter().any(|w| w.stopped) {
+                    shown.extend(on_card);
+                    shown_cards.insert(id);
+                    Some(work)
+                } else {
+                    None
+                }
             })
             .collect();
+        board.unnamed = local
+            .into_iter()
+            .filter(|(id, _)| !shown.contains(id))
+            .map(|(_, watch)| watch)
+            .collect();
+        for (on, watch) in &there {
+            // Older copies sent the cards but not the watch id.
+            if !watch.cards.iter().any(|id| shown_cards.contains(id)) {
+                board.unnamed.push(line(
+                    place(on, &watch.what),
+                    watch.observation,
+                    watch.standing && watch.cards.is_empty(),
+                ));
+            }
+        }
         Ok(())
     }
 
