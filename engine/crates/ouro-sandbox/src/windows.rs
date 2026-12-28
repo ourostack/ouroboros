@@ -1,8 +1,8 @@
-//! Windows. A Job Object gives process-tree termination and memory limits; it is not network
-//! isolation. Filesystem and network confinement need an AppContainer launch (and, for the
-//! network, a firewall rule scoped to the container SID). This build ships no native
-//! AppContainer launcher, so the probe reports those guarantees as missing and a profile that
-//! needs them fails closed (or falls back to a verified container).
+//! Windows. A Job Object gives process-tree termination; this build sets no memory limit on it,
+//! and it is not network isolation. Filesystem and network confinement need an AppContainer
+//! launch (and, for the network, a firewall rule scoped to the container SID). This build ships
+//! no native AppContainer launcher, so the probe reports those guarantees as missing and a
+//! profile that needs them fails closed (or falls back to a verified container).
 
 use crate::exec::Launch;
 use crate::probe::WindowsProbe;

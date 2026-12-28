@@ -28,9 +28,18 @@
 
 You need Node.js 22.12 or newer.
 
-On Linux and in WSL2 you also need an unlocked keyring, where the agent keeps its API key: `sudo apt install gnome-keyring libsecret-tools` on Ubuntu. A desktop unlocks it when you sign in; a server or WSL2 without one needs you to unlock it. Without an unlocked keyring, a new agent is made but [doesn't start](https://github.com/ourostack/ouroboros/issues/4150).
+On Linux and in WSL2 you also need an unlocked keyring, where the agent keeps its API key: `sudo apt update && sudo apt install gnome-keyring libsecret-tools` on Ubuntu. A desktop unlocks it when you sign in. Without an unlocked keyring, a new agent is made but [doesn't start](https://github.com/ourostack/ouroboros/issues/4150).
 
-1. Download the file for your machine from the [newest v2 release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) and unpack it. A Mac with Apple silicon is `aarch64-apple-darwin` and an Intel Mac is `x86_64-apple-darwin`. Linux and WSL2 are `x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu` on Arm.
+On a server or in WSL2 with no desktop, run these before the steps below. The first keeps your agent running after you log out of a server. The second makes a keyring with the password you type, or unlocks the one you have. It asks once, doesn't show what you type and doesn't say if it's wrong, so type with care.
+
+```sh
+loginctl enable-linger
+read -rsp "Keyring password: " pw && printf %s "$pw" | gnome-keyring-daemon --replace --unlock --components=secrets
+```
+
+When the machine restarts, or Windows stops WSL2, the keyring locks again. Run the second command again with the same password, then `~/.local/bin/ouro-v2 restart --agent <agent>`. If your agent then says it needs a credential, the password was wrong: run both again.
+
+1. Download the file for your machine from the [newest v2 release](https://github.com/ourostack/ouroboros/releases?q=%22Ouroboros+v2%22&expanded=true) and unpack it. A Mac with Apple silicon is `aarch64-apple-darwin` and an Intel Mac is `x86_64-apple-darwin`. Linux and WSL2 are `x86_64-unknown-linux-gnu`, or `aarch64-unknown-linux-gnu` on Arm. On Windows, take the Linux file and work inside WSL2: the Windows one can't save your agent's API key yet. From a terminal, copy the file's link and run `curl -LO <link>`, then `tar xzf <file>`.
 2. In the unpacked folder, put `ouro-v2` where `ouro` looks for it. This fetches the newest release and checks it:
 
    ```sh
@@ -44,7 +53,7 @@ On Linux and in WSL2 you also need an unlocked keyring, where the agent keeps it
    npx ouro.bot@latest
    ```
 
-If an update breaks something, `ouro-v2 rollback` puts back the release you had before it.
+If an update breaks something, `~/.local/bin/ouro-v2 rollback` puts back the release you had before it.
 
 ## Try v2 from source
 
