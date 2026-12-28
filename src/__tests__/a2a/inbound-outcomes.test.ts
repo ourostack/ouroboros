@@ -29,6 +29,7 @@ beforeAll(async () => {
 })
 
 afterEach(async () => {
+  vi.useRealTimers()
   for (const close of closers.splice(0).reverse()) await close()
   for (const bundle of bundles.splice(0)) bundle.cleanup()
 })
@@ -465,16 +466,26 @@ describe("A2A inbound outcomes", () => {
 
   it("does not count time spent waiting for the turn ahead against the turn's own deadline", async () => {
     const tmp = bundle("a2a-outcome-deadline-queue")
+    const deadline = 1_000
+    let arrive!: (input: A2ATurnRunnerInput) => void
+    const arrived = new Promise<A2ATurnRunnerInput>((resolve) => { arrive = resolve })
+    let answer!: (output: { response: string }) => void
+    const answered = new Promise<{ response: string }>((resolve) => { answer = resolve })
     const server = await start({
-      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnTimeoutMs: 1_000,
-      turnRunner: async (input) => {
-        await sleep(600)
-        input.onTurnStart?.()
-        await sleep(600)
-        return { response: "made it" }
-      },
+      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0, turnTimeoutMs: deadline,
+      turnRunner: (input) => { arrive(input); return answered },
     })
-    expect(taskOf(await postRpc(server, "SendMessage", textMessage("queued"))).status.state).toBe("TASK_STATE_COMPLETED")
+    // The server starts the deadline before it writes the task, so on a real clock a slow disk could use up the wait.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const sent = postRpc(server, "SendMessage", textMessage("queued"))
+    const turn = await arrived
+    vi.advanceTimersByTime(deadline - 1)
+    expect(turn.signal?.aborted).toBe(false)
+    turn.onTurnStart?.()
+    vi.advanceTimersByTime(deadline - 1)
+    expect(turn.signal?.aborted).toBe(false)
+    answer({ response: "made it" })
+    expect(taskOf(await sent).status.state).toBe("TASK_STATE_COMPLETED")
   })
 
   it("records a turn that never got its place in the queue as failed once it has waited a full deadline", async () => {
