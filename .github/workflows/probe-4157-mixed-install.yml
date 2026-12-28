@@ -1,0 +1,65 @@
+# A probe for ourostack/ouroboros#4157, run only by a push to its own branch and never merged: packs and installs
+# `ouro` from this commit, builds `ouro-v2` from it, and runs probe/mixed_install.py on made-up agents in throwaway homes.
+name: probe 4157 mixed install
+
+on:
+  push:
+    branches: [probe/4157-mixed-install]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-4157-mixed-install
+  cancel-in-progress: true
+
+jobs:
+  mixed-install:
+    name: mixed install (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Pack and install ouro from this commit
+        run: |
+          bash scripts/ci-install.sh
+          mkdir -p "$RUNNER_TEMP/pack"
+          npm pack --pack-destination "$RUNNER_TEMP/pack"
+          nodedir="$(dirname "$(dirname "$(command -v node)")")"
+          npm install -g --nodedir="$nodedir" --prefix "$RUNNER_TEMP/v1" "$RUNNER_TEMP"/pack/*.tgz
+          "$RUNNER_TEMP/v1/bin/ouro" version
+
+      - name: Install pinned toolchain
+        working-directory: engine
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Restore cargo cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: rust-v2-${{ matrix.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/rust-toolchain.toml') }}
+          restore-keys: rust-v2-${{ matrix.os }}-
+
+      - name: Build ouro-v2 from this commit
+        working-directory: engine
+        run: |
+          cargo build -p ouro-cli --bin ouro-v2 --locked
+          target/debug/ouro-v2 version
+
+      - name: The five mixed-install checks
+        run: python3 probe/mixed_install.py "$RUNNER_TEMP/v1/bin/ouro" engine/target/debug/ouro-v2
