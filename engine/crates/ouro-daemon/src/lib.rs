@@ -7463,6 +7463,25 @@ impl Daemon {
         } else {
             None
         };
+        // Before the answer is used up too: a server still starting lists no tools yet, so the
+        // call would be refused as unknown.
+        let approved = checkpoint
+            .as_ref()
+            .filter(|cp| answer.approved && cp.stage.is_pending());
+        let active_tools = match approved {
+            Some(cp) => hands::approved_call::once_started(
+                &self.mcp_tools,
+                active_tools,
+                &cp.tool_call,
+                &|| cancel.is_cancelled() || self.stopping.is_cancelled(),
+            ),
+            None => active_tools,
+        };
+        if approved.is_some() && self.stopping.is_cancelled() {
+            return early_err(DaemonError::ControlApi(
+                "the daemon is stopping; the approval still waits for an answer".into(),
+            ));
+        }
         let deps = self.deps(
             &looped,
             active_tools.as_ref(),
