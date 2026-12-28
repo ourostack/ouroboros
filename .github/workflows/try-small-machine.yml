@@ -16,6 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         round: [1]
+        chat: [writing, done]
     steps:
       - uses: actions/checkout@v4
       - name: Start the 1 GB machine
@@ -28,18 +29,18 @@ jobs:
       - name: Build the versions
         working-directory: small-machine
         run: |
-          npm pack --silent @ouro.bot/cli@0.1.0-alpha.3295; mv ouro.bot-cli-*.tgz ouro.tgz
+          npm pack --silent @ouro.bot/cli@0.1.0-alpha.3306; mv ouro.bot-cli-*.tgz ouro.tgz
           docker build -q -t ouro-standin:release .
           docker run --rm ouro-standin:release sh -c 'P=/ouro/node_modules/@ouro.bot/cli; grep -m1 "\"version\"" $P/package.json; cat $P/vendor/desk/.ouro-desk.json' | tee -a "$GITHUB_STEP_SUMMARY"
           docker save ouro-standin:release | limactl shell --workdir / small sudo docker load
       - name: Run the released version
-        run: bash small-machine/rounds.sh 310 ${{ matrix.round }}
+        run: bash small-machine/rounds.sh 310 ${{ matrix.round }} ${{ matrix.chat }}
       - name: Show the runs
         if: always()
         run: cd small-machine; for f in g*.txt; do echo "::group::$f"; cat $f; echo "::endgroup::"; done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: round-${{ matrix.round }}
+          name: round-${{ matrix.round }}-${{ matrix.chat }}
           path: small-machine/out-*
           include-hidden-files: true
