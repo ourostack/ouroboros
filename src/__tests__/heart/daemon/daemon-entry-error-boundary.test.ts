@@ -160,6 +160,7 @@ vi.mock("../../../heart/daemon/presence", () => ({
 
 vi.mock("../../../heart/sync", () => ({
   abortInFlightSync: vi.fn(),
+  queueBundleSyncNotices: vi.fn(),
   syncNow: vi.fn(async () => ({ ok: true })),
 }))
 

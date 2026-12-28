@@ -325,7 +325,7 @@ function pendingStem(name: string): string {
  * so it can neither spoil a good message's turn nor be set aside for a bad one's fault. `allTogether` is for a queue that
  * one summary reads out to a friend: its messages are always read together, and it gets no note, which is for the agent.
  */
-export function claimPending(pendingDir: string, options: { allTogether?: boolean } = {}): PendingClaim {
+export function claimPending(pendingDir: string, options: { allTogether?: boolean; advisory?: boolean } = {}): PendingClaim {
   installExitHandlers()
   let held: HeldMessage[] = []
   const releaseHeld = (failed: boolean, entries = held): void => {
@@ -402,7 +402,8 @@ export function claimPending(pendingDir: string, options: { allTogether?: boolea
         continue
       }
       const { failedTries: earlierFailedTries, ...message } = stored
-      const failedTries = (earlierFailedTries ?? 0) + (leftByCrash ? 1 : 0)
+      // Passive advisories never execute a job; a process crash before prompt delivery cannot exhaust one.
+      const failedTries = options.advisory ? 0 : (earlierFailedTries ?? 0) + (leftByCrash ? 1 : 0)
       if (failedTries >= MAX_PENDING_FAILED_TRIES) {
         // The note is written first, so a message is never out of sight with nobody told. A note that fails too gets none.
         let notePath: string | null = null

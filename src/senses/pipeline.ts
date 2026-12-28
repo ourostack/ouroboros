@@ -48,10 +48,10 @@ import { deriveTempo } from "../heart/tempo"
 import { buildTemporalView } from "../heart/temporal-view"
 import { buildStartOfTurnPacket, renderStartOfTurnPacket, buildCapabilitiesSection } from "../heart/start-of-turn-packet"
 import { detectBundleState } from "../heart/bundle-state"
-import { preTurnPull, postTurnPush } from "../heart/sync"
+import { preTurnPull, postTurnPush, reconcileSyncNotices } from "../heart/sync"
 import type { SyncConfig } from "../heart/config"
 import { readAgentHomeElsewhere } from "../heart/daemon/agent-discovery"
-import { describeSyncFailure, parseBundleSyncFailure } from "../heart/sync-health"
+import { describeSyncFailure, isBundlePushFailure, pushReason, pushStreak, readBundleSyncFailure, repeatsPushFailure, syncNoticeDir } from "../heart/sync-health"
 import { getSyncConfig } from "../heart/config"
 import { describeCurrentSessionTiming, stampIngressTime, type SessionEvent } from "../heart/session-events"
 import { describeSessionActivityTiming, selectFreshestFriendFacingActivity } from "../heart/session-activity"
@@ -562,7 +562,7 @@ export interface InboundTurnInput {
    * A turn handled them when it finished and its postTurn ran, was suspended for approval, or reached a tool call,
    * even one that was then refused (a retry could repeat what it did). Any other turn puts them back for the next one.
    */
-  claimPending?: (pendingDir: string) => PendingClaim
+  claimPending?: typeof import("../mind/pending").claimPending
   drainDeferredReturns?: (friendId: string) => PendingMessage[]
   /**
    * Routine notices held for the friend's return summary. They reach the turn once, as context for one summary, and
@@ -1157,10 +1157,12 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   // Step 3b: Pre-turn sync pull (opt-in) — MUST happen before any continuity state reads
   // so that obligations, episodes, cares, etc. reflect the latest remote state.
   let syncFailure: string | undefined
+  let pendingPush: string | undefined
   let syncConfig: import("../heart/config").SyncConfig = { enabled: false, remote: "origin" }
   const liveLatencyMode = input.latencyMode === "live"
   let declinedForHome = false
   let pendingClaim: PendingClaim | undefined
+  let syncClaim: PendingClaim | undefined
   let heldNoticeClaim: PendingClaim | undefined
   let handedOffHeldNotices = false
   let turnActed = false
@@ -1170,29 +1172,24 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   // Wrap the turn body in try/finally so postTurnPush always runs — even on
   // error or early-return failover paths.
   try {
-  /* v8 ignore start -- sync-enabled branches tested in sync.test.ts, pipeline tests mock at module boundary @preserve */
   if (syncConfig.enabled && !liveLatencyMode) {
-    const pullResult = await preTurnPull(getAgentRoot(), syncConfig)
+    const agentRoot = getAgentRoot()
+    const pullResult = await preTurnPull(agentRoot, syncConfig)
     if (!pullResult.ok) {
       syncFailure = pullResult.error
     }
-    // Check for pending-sync from a prior failed push. The record stays
-    // until a sync succeeds, so every turn sees a failure that persists.
-    if (!syncFailure) {
-      const pendingSyncPath = path.join(getAgentRoot(), "state", "pending-sync.json")
-      try {
-        if (fs.existsSync(pendingSyncPath)) {
-          const failure = parseBundleSyncFailure(JSON.parse(fs.readFileSync(pendingSyncPath, "utf-8")))
-          syncFailure = failure
-            ? `bundle ${describeSyncFailure(failure)}`
-            : "bundle sync failed earlier; state/pending-sync.json is unreadable"
-        }
-      } catch {
-        // Ignore read errors for pending-sync
+    // A matching fetch failure is already covered by the private push incident.
+    if (fs.existsSync(path.join(agentRoot, "state", "pending-sync.json"))) {
+      const failure = readBundleSyncFailure(agentRoot)
+      const push = pushStreak(failure)
+      if (failure && push && isBundlePushFailure(failure)) {
+        pendingPush = pushReason(push)
+        if (syncFailure && repeatsPushFailure(syncFailure, failure)) syncFailure = undefined
+      } else if (!syncFailure) {
+        syncFailure = failure ? `bundle ${describeSyncFailure(failure)}` : "bundle sync failed earlier; state/pending-sync.json is unreadable"
       }
     }
   }
-  /* v8 ignore stop */
 
   // Each agent runs on one machine. If the (just pulled) lease names another
   // machine, this machine must not act for the agent, even before its daemon
@@ -1217,7 +1214,8 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     channel: input.channel,
     friendStore: input.friendStore,
   })
-  // Propagate sync failure from pre-turn pull
+  // A stale daemon socket isn't evidence that the private runtime is running. The local CLI keeps its status hint.
+  if (input.channel === "cli" && !syncFailure) syncFailure = pendingPush
   ctx.syncFailure = syncFailure
   const { activeBridges, sessionActivity, pendingObligations, codingSessions, otherCodingSessions, backgroundOperations } = ctx
   const bridgeContext = formatBridgeContext(activeBridges) || undefined
@@ -1255,6 +1253,16 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     ? [renderHeldNoticeSummary(heldNoticeClaim.messages)]
     : []
   pendingClaim = input.claimPending?.(input.pendingDir)
+  // Scoped prompts omit pending messages. Never claim or charge a retry for an advisory they cannot see.
+  if (input.channel === "inner" && !input.runAgentOptions?.toolContext?.relationshipAuthorization) {
+    // A transient outage can outlast its grace period between health checks, including across a restart.
+    if (syncConfig.enabled && !liveLatencyMode && input.claimPending && !input.runAgentOptions?.habitSession) {
+      const agentRoot = getAgentRoot()
+      if (fs.existsSync(path.join(agentRoot, "state", "pending-sync.json"))) reconcileSyncNotices(agentRoot, "turn")
+    }
+    const notices = syncNoticeDir(input.pendingDir)
+    if (fs.existsSync(notices)) syncClaim = input.claimPending?.(notices, { advisory: true })
+  }
   const sessionPending = pendingClaim ? pendingClaim.messages : input.drainPending(input.pendingDir)
   // A deferred return was saved for the friend's next message, whenever that comes, so a
   // sense's freshness window for its own pending never drops it.
@@ -1299,6 +1307,10 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
   const backgroundPendingMessages = promotedPendingUserMessages.length > 0
     ? pending.filter((message) => message.from !== "ouro-cli")
     : pending
+  const promptMessages = [
+    ...backgroundPendingMessages.map(({ from, content }) => ({ from, content })),
+    ...(syncClaim?.messages ?? []).map(({ from, content }) => ({ from, content, advisory: true })),
+  ]
 
   // Assemble messages: session messages + pending + inbound user messages
   // NOTE: live world-state checkpoint and pending messages are rendered via buildSystem (system prompt sections)
@@ -1377,20 +1389,15 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
       recoverySentinel: ctx.recoverySentinel,
       careEvidenceNow,
     })
-    /* v8 ignore next 3 -- syncFailure propagation tested in sync.test.ts @preserve */
     if (syncFailure) {
       startOfTurnPacket.syncFailure = syncFailure
     }
     if (ctx.providerVisibility) {
       startOfTurnPacket.providerSelection = formatAgentProviderVisibilityForStartOfTurn(ctx.providerVisibility)
     }
-    // Structured bundle state detection — surfaces discrete issues the
-    // agent can remediate via the bundle_* tools. Runs independently of
-    // syncFailure so the two signals coexist during the transition away
-    // from the legacy free-form syncFailure string. Always assigned; the
-    // packet renderer's empty-filter handles the empty-array case without
-    // a separate branch here.
-    startOfTurnPacket.bundleState = detectBundleState(agentRoot)
+    startOfTurnPacket.bundleState = detectBundleState(agentRoot).filter((issue) =>
+      !pendingPush || (issue !== "pending_sync_exists" && issue !== "remote_push_failed"),
+    )
     const capabilities = buildCapabilitiesSection(agentRoot)
     if (capabilities) {
       startOfTurnPacket.capabilities = capabilities
@@ -1432,7 +1439,8 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     activeWorkFrame,
     delegationDecision,
     startOfTurnPacket: renderedStartOfTurnPacket,
-    pendingMessages: backgroundPendingMessages.length > 0 ? backgroundPendingMessages.map((msg) => ({ from: msg.from, content: msg.content })) : undefined,
+    pendingMessages: promptMessages.length ? promptMessages : undefined,
+    ...(syncClaim?.messages.length ? { onAdvisoriesDelivered: () => syncClaim?.settle() } : {}),
     currentSessionKey: currentSession.key,
     currentObligation,
     mustResolveBeforeHandoff,
@@ -1834,6 +1842,7 @@ async function handleInboundTurnExclusive(input: InboundTurnInput): Promise<Inbo
     // error fails the whole turn, whatever the batch holds, and must not use up every message in it.
     // Once a tool has started, only a throw puts them back, marked; any other ending was saved, so they are done.
     pendingClaim?.release({ failed: turnThrew })
+    syncClaim?.release()
     if (!(handedOffHeldNotices && !turnThrew)) heldNoticeClaim?.release()
     // Step 6b: Post-turn sync (opt-in). The commit is synchronous, so the
     // turn's edits are recorded before the reply goes out; the push runs on

@@ -41,6 +41,16 @@ function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4)
 }
 
+function renderTurnSentinel(view: ContextLossSentinelView): string {
+  // The daemon's sync row aggregates every managed bundle. Keep it in the receipt and CLI,
+  // not in every agent's prompt: each gets its own incident through its private queue.
+  const latest = view.latest
+  return formatContextLossSentinelText({
+    ...view,
+    latest: latest && { ...latest, signals: latest.signals.filter((signal) => signal.id !== "daemon:bundle-sync") },
+  })
+}
+
 // --- Section builders (pure derivation from authored data, no embellishment) ---
 
 function buildPlotLine(episodes: EpisodeRecord[], tempo: TempoMode): string {
@@ -279,7 +289,7 @@ export function renderStartOfTurnPacket(
     { label: "bundleState", content: renderBundleStateHint(packet.bundleState ?? []), priority: 7 },
     { label: "syncFailure", content: packet.syncFailure ?? "", priority: 7 },
     { label: "arc", content: packet.arcResume ?? "", priority: 7 },
-    { label: "recoverySentinel", content: packet.recoverySentinel ? formatContextLossSentinelText(packet.recoverySentinel) : "", priority: 7 },
+    { label: "recoverySentinel", content: packet.recoverySentinel ? renderTurnSentinel(packet.recoverySentinel) : "", priority: 7 },
     { label: "resume", content: packet.resumeHint, priority: 6 },
     { label: "friendContact", content: packet.friendContactTiming ?? "", priority: 6 },
     { label: "sessionTiming", content: packet.currentSessionTiming ?? "", priority: 5 },

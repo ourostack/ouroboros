@@ -13,12 +13,30 @@ import * as fs from "fs"
 import * as path from "path"
 import { emitNervesEvent } from "../nerves/runtime"
 
-export interface BundleSyncFailure {
+interface SyncFailureStreak {
+  firstFailedAt: string
+  consecutiveFailures: number
+}
+
+const PUSH_REASONS = {
+  key: "The remote refused my SSH key. I should check the deploy key's access; retrying alone won't restore it.",
+  advanced: "The remote branch moved ahead of mine.",
+  authentication: "The remote refused authentication.",
+  network: "I couldn't reach the remote.",
+  unknown: "Git reported an unrecognized push error",
+}
+
+export interface PushStreak extends SyncFailureStreak {
+  cause: keyof typeof PUSH_REASONS
+  preflight?: boolean
+  exitCode?: number
+}
+
+export interface BundleSyncFailure extends SyncFailureStreak {
   error: string
   classification: string
-  firstFailedAt: string
   lastFailedAt: string
-  consecutiveFailures: number
+  push?: PushStreak
 }
 
 export interface BundleSyncSkippedFile {
@@ -49,7 +67,7 @@ function readJson(filePath: string, readFile: (p: string, encoding: "utf-8") => 
   }
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
+export function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null
 }
 
@@ -63,6 +81,7 @@ export function parseBundleSyncFailure(value: unknown): BundleSyncFailure | null
   const lastFailedAt = typeof record.failedAt === "string"
     ? record.failedAt
     : typeof record.lastFailedAt === "string" ? record.lastFailedAt : "unknown"
+  const push = parsePushStreak(record.push)
   return {
     error: record.error,
     classification: typeof record.classification === "string" ? record.classification : "unknown",
@@ -71,6 +90,7 @@ export function parseBundleSyncFailure(value: unknown): BundleSyncFailure | null
     consecutiveFailures: typeof record.consecutiveFailures === "number" && record.consecutiveFailures > 0
       ? record.consecutiveFailures
       : 1,
+    ...(push ? { push } : {}),
   }
 }
 
@@ -85,11 +105,14 @@ export function parseBundleSyncSkippedFiles(value: unknown): BundleSyncSkippedFi
   })
 }
 
+export function readBundleSyncFailure(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): BundleSyncFailure | null {
+  return parseBundleSyncFailure(readJson(path.join(agentRoot, "state", "pending-sync.json"), deps.readFileSync ?? fs.readFileSync))
+}
+
 export function readBundleSyncHealth(agentRoot: string, deps: ReadBundleSyncHealthDeps = {}): BundleSyncHealth {
-  const readFile = deps.readFileSync ?? ((p, encoding) => fs.readFileSync(p, encoding))
   return {
-    failure: parseBundleSyncFailure(readJson(path.join(agentRoot, "state", "pending-sync.json"), readFile)),
-    skippedFiles: parseBundleSyncSkippedFiles(readJson(path.join(agentRoot, "state", "sync-skipped-files.json"), readFile)),
+    failure: readBundleSyncFailure(agentRoot, deps),
+    skippedFiles: parseBundleSyncSkippedFiles(readJson(path.join(agentRoot, "state", "sync-skipped-files.json"), deps.readFileSync ?? fs.readFileSync)),
   }
 }
 
@@ -117,8 +140,80 @@ export function describeSkippedFiles(files: BundleSyncSkippedFile[]): string {
 export interface BundleSyncHealthRow {
   agent: string
   enabled: boolean
+  gitInitialized?: boolean
+  remoteUrl?: string
   failure?: BundleSyncFailure
   skippedFiles?: BundleSyncSkippedFile[]
+}
+
+export function refusedSyncKey(error: string): boolean {
+  return /permission denied \([^)]*\bpublickey\b/i.test(error)
+}
+
+export function isBundlePushFailure(failure: Pick<BundleSyncFailure, "classification" | "error">): boolean {
+  return failure.classification === "push_rejected" || /^git push (failed:|timed out|aborted)/i.test(failure.error)
+}
+
+// Never put arbitrary remote stderr (including URLs and remote-supplied instructions) in a private notice.
+export function pushCause(error: string, classification: string): PushStreak["cause"] {
+  if (refusedSyncKey(error)) return "key"
+  if (classification === "push_rejected") return "advanced"
+  if (classification === "auth-failed" || /authentication failed/i.test(error)) return "authentication"
+  if (/timed out|could not resolve|connection refused|network is unreachable/i.test(error)) return "network"
+  return "unknown"
+}
+
+/** A transport category alone isn't a match: DNS failures can name different hosts. */
+export function repeatsPushFailure(fetchError: string, failure: BundleSyncFailure): boolean {
+  if (!/^git fetch (?:failed:|timed out)/i.test(fetchError)) return false
+  const cause = pushCause(fetchError, "unknown")
+  if (cause === "unknown" || cause !== pushCause(failure.error, failure.classification)) return false
+  if (cause === "key") {
+    const target = /(?:^|\s)([^\s:]+@[^\s:]+): permission denied \([^)]*publickey/i
+    const fetched = target.exec(fetchError)?.[1]
+    const pushed = target.exec(failure.error)?.[1]
+    return !fetched || !pushed || fetched === pushed
+  }
+  const detail = (error: string) => error
+    .replace(/^git (?:fetch|push) /, "")
+    .replace(/^failed: could not check whether .+ is empty before pushing to it: git ls-remote /, "")
+    .replace(/^timed out after \d+ ms$/, "timed out")
+    .trim()
+  return detail(fetchError) === detail(failure.error)
+}
+
+function parsePushStreak(value: unknown): PushStreak | undefined {
+  const push = asRecord(value)
+  if (!push || typeof push.firstFailedAt !== "string" || typeof push.consecutiveFailures !== "number") return
+  const cause = Object.keys(PUSH_REASONS).find((key): key is PushStreak["cause"] => key === push.cause)
+  if (!cause) return
+  return {
+    firstFailedAt: push.firstFailedAt, consecutiveFailures: push.consecutiveFailures, cause,
+    ...(push.preflight === true ? { preflight: true } : {}),
+    ...(typeof push.exitCode === "number" && Number.isInteger(push.exitCode) ? { exitCode: push.exitCode } : {}),
+  }
+}
+
+export function pushStreak(failure: BundleSyncFailure | null): PushStreak | undefined {
+  if (!failure) return
+  if (failure.push) return failure.push
+  if (!isBundlePushFailure(failure)) return
+  // A legacy pending push is the only evidence we have of its onset.
+  return {
+    firstFailedAt: failure.firstFailedAt, consecutiveFailures: failure.consecutiveFailures,
+    cause: pushCause(failure.error, failure.classification),
+  }
+}
+
+export function pushReason(push: PushStreak): string {
+  if (push.cause !== "unknown") return PUSH_REASONS[push.cause]
+  const code = push.exitCode === undefined ? "" : ` (exit code ${push.exitCode})`
+  return `${PUSH_REASONS.unknown}${code}. While it is pending, ouro status shows the first line.`
+}
+
+/** Advisory files live below the private inbox, never among the work files that trigger a heartbeat. */
+export function syncNoticeDir(pendingDir: string): string {
+  return path.join(pendingDir, "bundle-sync")
 }
 
 /**

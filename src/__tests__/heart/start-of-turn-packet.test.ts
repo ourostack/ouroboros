@@ -444,12 +444,19 @@ describe("start-of-turn packet", () => {
         activeObligations: [makeObligation({ content: "ship Recovery Sentinel prompt context" })],
       })
       const sentinelView = makeSentinelView()
+      sentinelView.latest.signals.push({
+        id: "daemon:bundle-sync", kind: "daemon", status: "warn", severity: "warn", verdictImpact: "watch",
+        summary: "another agent's push failure", source: { kind: "daemon-health", locator: "bundle-sync" },
+      })
       const packet = buildStartOfTurnPacket(view, { recoverySentinel: sentinelView } as any)
 
       expect((packet as any).recoverySentinel).toEqual(sentinelView)
 
       const rendered = renderStartOfTurnPacket(packet)
       expect(rendered).toContain("**Recovery Sentinel:**")
+      expect(rendered).not.toContain("another agent's push failure")
+      expect(rendered).toContain("outward provider live check failed")
+      expect(sentinelView.latest.signals).toHaveLength(2)
       expect(rendered).toContain("verdict: blocked")
       expect(rendered).toContain("current latest is blocked")
       expect(rendered).toContain("latest-ready: arc/flight-recorder/context-loss-sentinel/latest-ready.json")

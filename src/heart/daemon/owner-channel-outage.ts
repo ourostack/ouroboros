@@ -2,6 +2,7 @@ import * as fs from "fs"
 import * as path from "path"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { DaemonHealthResult } from "./daemon"
+import { formatOutageDuration, OUTAGE_NOTICE_THRESHOLD_MS as OWNER_OUTAGE_THRESHOLD_MS } from "./daemon-health"
 import type { DaemonSenseRow } from "./sense-manager"
 
 /**
@@ -27,7 +28,7 @@ export type OwnerAlertRoute = OwnerChannelSense | "mail"
  * first restart (10 minutes of stale proof) get their chance first, and short enough that the owner hears within the
  * quarter hour, not after 13 hours.
  */
-export const OWNER_OUTAGE_THRESHOLD_MS = 15 * 60_000
+export { OWNER_OUTAGE_THRESHOLD_MS, formatOutageDuration }
 /** At most one outage alert per channel an hour, so a flapping channel never floods the fallback channel. */
 export const OWNER_OUTAGE_ALERT_MIN_INTERVAL_MS = 60 * 60_000
 /** After every route failed, wait this long before trying again. */
@@ -138,15 +139,6 @@ function writeState(agent: string, file: string, state: OwnerOutageState): void 
       meta: { agent, error: errorText(error) },
     })
   }
-}
-
-/** "4 min", "2 h 14 min", "13 h". */
-export function formatOutageDuration(ms: number): string {
-  const minutes = Math.max(1, Math.round(ms / 60_000))
-  if (minutes < 60) return `${minutes} min`
-  const hours = Math.floor(minutes / 60)
-  const rest = minutes % 60
-  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`
 }
 
 function plainDetail(detail: string): string {
