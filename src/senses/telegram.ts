@@ -859,7 +859,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     }
     return authorization
   }
-  let recordAcceptedEffects!: (sessionPath: string, artifacts: TelegramEffectArtifact[], bootstrapInbound?: { text: string; reference: string; attachmentIds?: readonly string[] }, causalEventIds?: Readonly<Record<string, string>>, groundedReplyTo?: string) => Promise<void>
+  let recordAcceptedEffects!: (sessionPath: string, artifacts: TelegramEffectArtifact[], bootstrapInbound?: { text: string; reference: string; attachmentIds?: readonly string[] }, causalEventIds?: Readonly<Record<string, string>>) => Promise<void>
   const configuredOwnerTarget = (): Extract<TelegramEffectTarget, { kind: "approved_relationship" }> => ({ kind: "approved_relationship", friendId: configuredOwnerFriendId, sessionKey: configuredOwnerSessionKey })
   // Read only for an agent that has a route: they come from the product's own settings.
   const routeWords = (): OwnerRouteWords => options.ownerRoute?.words ?? ownerRouteWords(options.agentName)
@@ -1086,7 +1086,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   }
 
   const deliverButlerEffect = async (
-    text: string,
+    reply: string | { text: string; groundedReplyTo: string },
     idempotencyKey: string,
     signal?: AbortSignal,
     onMessageDelivered?: (messageId: number, chunk: string) => void,
@@ -1094,12 +1094,13 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     replyToMessageId?: number,
     silent = false,
   ): Promise<TelegramEffectArtifact> => {
+    const text = typeof reply === "string" ? reply : reply.text
     const presentedText = productSenseOwnerReply(options.agentName, "telegram", { request: ownerRequest, text })
     return executeAuthorizedEffect({
       idempotencyKey,
       target: configuredOwnerTarget(),
       authorClass: "butler",
-      effect: { kind: "text", text: presentedText, ...(replyToMessageId ? { replyToMessageId } : {}), ...(silent ? { silent: true as const } : {}) },
+      effect: { kind: "text", text: presentedText, ...(typeof reply === "string" ? {} : { groundedReplyTo: reply.groundedReplyTo }), ...(replyToMessageId ? { replyToMessageId } : {}), ...(silent ? { silent: true as const } : {}) },
       ...(signal ? { signal } : {}),
       ...(onMessageDelivered ? { onMessageDelivered } : {}),
     })
@@ -1265,12 +1266,12 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
       return "failed"
     }
   }
-  recordAcceptedEffects = async (sessionPath, artifacts, bootstrapInbound, causalEventIds, groundedReplyTo) => {
-    await recordEffectsNow(sessionPath, artifacts, bootstrapInbound, causalEventIds, groundedReplyTo)
+  recordAcceptedEffects = async (sessionPath, artifacts, bootstrapInbound, causalEventIds) => {
+    await recordEffectsNow(sessionPath, artifacts, bootstrapInbound, causalEventIds)
     await recordWaitingEffects(sessionPath)
   }
-  const recordEffectsNow: typeof recordAcceptedEffects = async (sessionPath, artifacts, bootstrapInbound, causalEventIds, groundedReplyTo) => {
-    await recordTelegramEffectsInSession({ store: getEffectJournal(), sessionPath, artifacts, groundedReplyTo, ...(bootstrapInbound ? { inbound: bootstrapInbound } : {}), ...(causalEventIds ? { causalEventIds } : {}) })
+  const recordEffectsNow = async (sessionPath: string, artifacts: TelegramEffectArtifact[], bootstrapInbound?: { text: string; reference: string; attachmentIds?: readonly string[] }, causalEventIds?: Readonly<Record<string, string>>): Promise<void> => {
+    await recordTelegramEffectsInSession({ store: getEffectJournal(), sessionPath, artifacts, ...(bootstrapInbound ? { inbound: bootstrapInbound } : {}), ...(causalEventIds ? { causalEventIds } : {}) })
     for (const artifact of artifacts) {
       if (artifact.target.kind !== "approved_relationship" || !artifact.target.requestId || artifact.effect.kind !== "text") continue
       const recorded = getEffectJournal().read(artifact.id)
@@ -1728,7 +1729,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         if (!grounding || grounding.toolName !== groundingIntentTool || bufferedGroundedDeliveries.length > 1
           || (bufferedGroundedDeliveries.length === 1 && bufferedGroundedDeliveries[0] !== "settle")) throw new Error("The question did not produce exactly one matching grounded settle")
         const canonical = options.ownerSession!.groundedReply(grounding.toolName, grounding.facts)
-        turnEffects.push(await deliverButlerEffect(canonical, `turn:${subject}:${message.updateId}:delivery:${deliveryOrdinal++}`, undefined, (messageId, chunk) => { deliveredMessageIds.push(messageId); deliveredChunks.push(chunk) }))
+        // A product answer has no model event to bind. Journal its request before sending so recovery can bind it too.
+        turnEffects.push(await deliverButlerEffect({ text: canonical, groundedReplyTo: inboundReference }, `turn:${subject}:${message.updateId}:delivery:${deliveryOrdinal++}`, undefined, (messageId, chunk) => { deliveredMessageIds.push(messageId); deliveredChunks.push(chunk) }))
       } else {
         const responseFallback = responseFallbackAfterDeliveries(result, turnEffects.length)
         if (responseFallback) {
@@ -1745,8 +1747,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
             ? [[artifact.id, result.responseCausalSessionEventId]]
             : []
         }))
-        // The product supplied the answer, so the model's draft has no receipt. Bind the words sent to the request.
-        await recordAcceptedEffects(result.sessionPath, turnEffects, undefined, causalEventIds, groundingIntentTool ? inboundReference : undefined)
+        await recordAcceptedEffects(result.sessionPath, turnEffects, undefined, causalEventIds)
       }
       emitNervesEvent({
         component: "senses",

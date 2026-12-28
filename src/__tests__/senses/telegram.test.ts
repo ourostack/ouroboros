@@ -1281,6 +1281,34 @@ describe("Telegram sense", () => {
     expect(missing.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "I couldn't complete that turn. The failure was recorded; please try again.", parse_mode: "HTML" }, undefined)
   })
 
+  it("recovers a grounded answer accepted before its chat was updated without sending it again", async () => {
+    const first = fixture({
+      agentName: "caretaker",
+      acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST, label: "whats-up" }),
+      acceptanceReceiptRoot: fs.mkdtempSync(path.join(os.tmpdir(), "telegram-recovery-receipt-")),
+      runWithToolReceiptCollection: collectHouseStatus,
+      // Stop at acceptance: without a returned session path the first process cannot record the effect in the chat.
+      runTurn: async () => ({ response: "ignored", deliveries: [], deliveryFailures: [], ponderDeferred: false }),
+    })
+    const subject = opaqueTelegramSubject("k".repeat(43), "test-token", "42", "42")
+    const file = getSenseSessionPath("caretaker", `telegram-user:${subject}`, "telegram", `telegram:${subject}`, first.agentRoot)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, JSON.stringify({ version: 2, projection: {}, events: [
+      { role: "user", content: "what's up?", relations: { references: [inboundReference(24, "25")] } },
+    ] }))
+    await first.getOnMessage()({ updateId: 24, messageId: "25", userId: "42", chatId: "42", text: "what's up?" })
+    expect(sent(first.api.request)).toHaveLength(1)
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(file)!.events).unansweredInboundCount).toBe(1)
+    await first.app.stop()
+
+    const restarted = fixture({ agentName: "caretaker", agentRoot: first.agentRoot })
+    await restarted.app.run()
+    expect(sent(restarted.api.request)).toHaveLength(0)
+    const { events } = loadSessionEnvelopeFile(file)!
+    expect(events.filter((event) => event.content === "house_status: the house is well.")).toHaveLength(1)
+    expect(deriveSessionChronology(events).unansweredInboundCount).toBe(0)
+  })
+
   it("records partial chunk delivery as an error without sending a duplicate fallback", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "telegram-partial-receipt-"))
     const api = deliveryApi({ message_id: 71 }, new Error("second chunk failed"))
