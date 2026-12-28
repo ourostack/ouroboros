@@ -732,6 +732,20 @@ fn obligations_show_gives_one_promise_whole() {
             .unwrap();
     };
 
+    // Made up: it opens nothing. Any session can run the command, so the key is hidden.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    put(
+        "obligations",
+        json!({"id": "plan-link", "content": format!("Update {link}"), "status": "pending",
+               "createdAt": "2026-12-02T09:00:00Z"}),
+    );
+    let (out, v) = show("plan-link");
+    assert!(!out.stdout.contains(link), "{v}");
+    assert_eq!(
+        v["data"]["promise"],
+        "Update https://plans.example/s/[REDACTED:link-key]"
+    );
+
     // The list leads to it, and it leads to the conversation it was made in.
     let (_, v) = call_json(&["obligations", "--friend", "jordan", "--bundle", b]);
     let next = v["next"][0]["command"].as_str().unwrap();
@@ -846,7 +860,7 @@ fn obligations_show_gives_one_promise_whole() {
     assert!(fix.contains("--show obl-coffee --bundle "), "{fix}");
     let (_, v) = show("nothing-like-it");
     let valid = v["error"]["valid"].as_array().unwrap();
-    assert_eq!(valid.len(), 7, "{valid:?}");
+    assert_eq!(valid.len(), 8, "{valid:?}");
     let (_, v) = show("[episode:ep-coffee 2026-12-01]");
     let problem = v["error"]["problem"].as_str().unwrap();
     assert!(problem.contains("record, not a promise"), "{problem}");

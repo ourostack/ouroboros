@@ -220,11 +220,15 @@ impl MemoryTools {
     }
 
     /// `payload` about the promise `body`, for `session` to read. The session that made it keeps
-    /// its working links.
+    /// its working links. [`Self::told`] has already hidden what `session` may not read in `told`.
     fn redacted_json(&self, payload: &Value, body: &Value, session: &str) -> String {
         let mut shown = self.redactor.redact_value(payload);
-        if !made_in(body, session) {
+        if !reads_whole(body, session) {
+            let told = shown.get_mut("told").map(Value::take);
             shown = hide_link_keys_in(&shown);
+            if let Some(told) = told {
+                shown["told"] = told;
+            }
         }
         self.explained(shown)
     }
@@ -263,7 +267,7 @@ impl MemoryTools {
         let own = [KIND_DIARY, KIND_NOTES, KIND_FRIENDS].contains(&hit.kind.as_str())
             || PROMISE_KINDS.contains(&hit.kind.as_str())
                 && matches!(self.store.get_record(&hit.kind, &hit.id),
-                    Ok(Some(record)) if made_in(&record.body, session));
+                    Ok(Some(record)) if reads_whole(&record.body, session));
         let shown = |text: &str| match own {
             true => self.redactor.redact(text),
             false => self.redactor.redact_elsewhere(text),
@@ -555,7 +559,9 @@ impl MemoryTools {
         let wanted = required_str(input, "step", "which step, as the now board words it")?;
         let steps = body["steps"].as_array_mut().map_or(&mut [][..], |s| s);
         let left = |s: &Value| s["done"].is_null();
-        let fits = |s: &&mut Value| left(s) && s["step"].as_str() == Some(wanted);
+        // Another session was shown the step with a link's key hidden.
+        let named = |step: &str| step == wanted || hide_link_keys(step) == wanted;
+        let fits = |s: &&mut Value| left(s) && s["step"].as_str().is_some_and(named);
         let Some(step) = steps.iter_mut().find(fits) else {
             let open: Vec<&str> = steps
                 .iter()
@@ -851,6 +857,9 @@ impl MemoryTools {
                     this again with that message as `told`";
         let words = body["words"].as_str().or_else(|| title(body));
         let mut said = json!({"they_asked": words, "steps_left": steps_left(body)});
+        if !reads_whole(body, session) {
+            said = hide_link_keys_in(&said);
+        }
         if let Some(m) = named {
             said["you_sent"] = json!(text(&m));
             said["next"] = json!(read);
@@ -890,9 +899,19 @@ impl MemoryTools {
     }
 }
 
-/// Whether `session` made the promise `body`.
-fn made_in(body: &Value, session: &str) -> bool {
-    body["origin"]["key"] == session
+/// Whether `session` may read the links in the promise `body` whole: it made the promise, and what
+/// was written in it since, which any session may do, holds no link's key.
+fn reads_whole(body: &Value, session: &str) -> bool {
+    let mut since = body.clone();
+    if let Some(record) = since.as_object_mut() {
+        record.remove("content");
+        record.remove("words");
+    }
+    let steps = since.get_mut("steps").and_then(Value::as_array_mut);
+    for step in steps.into_iter().flatten() {
+        *step = step["done"].clone();
+    }
+    body["origin"]["key"] == session && !hide_link_keys_in(&since).to_string().contains(LINK_KEY)
 }
 
 /// The `steps` in `input`, none of them done.
@@ -987,7 +1006,8 @@ impl ToolExecutor for MemoryTools {
         };
         match result {
             Ok(text) => ToolOutcome::ok(text),
-            Err(err) => ToolOutcome::error(err),
+            // It can quote what another session wrote in a promise.
+            Err(err) => ToolOutcome::error(hide_link_keys(&err)),
         }
     }
 }

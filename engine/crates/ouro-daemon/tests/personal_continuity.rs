@@ -236,6 +236,36 @@ fn only_the_session_that_made_a_promise_reads_its_private_link_whole() {
     assert!(text.contains(hidden) && !text.contains(link), "{theirs}");
     let how = theirs["hidden"].as_str().unwrap();
     assert!(how.contains("sessions --message"), "{how}");
+
+    // Another session's note is not the maker's to read whole.
+    let opened = json!({"action": "open", "friend": "Jordan", "promise": "Send Jordan the menu"});
+    let id = h.ok("track_promise", opened)["id"].clone();
+    let close = json!({"action": "close", "id": id, "outcome": "moot",
+                       "note": format!("They have the menu at {link}")});
+    h.call_in("mcp:worker-3", "track_promise", close).unwrap();
+    let seen = h.ok("recall_memory", json!({"query": "menu"})).to_string();
+    assert!(seen.contains(hidden) && !seen.contains(link), "{seen}");
+}
+
+#[test]
+fn a_session_finishes_a_step_by_the_name_it_was_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Harness::new(dir.path());
+    // Made up: it opens nothing.
+    let link = "https://plans.example/s/q7Zt0VbX3nLrK9dYwP2mHs5GfTcJ8uEaR4iNoB1xQ";
+    let open = json!({"action": "open", "friend": "Jordan", "words": "fix the plan",
+                      "steps": [format!("update {link}"), "tell Sam"]});
+    let id = h.ok("track_promise", open)["id"].clone();
+    let step = |name: &str| json!({"action": "step", "id": id, "step": name, "note": "did it"});
+    let other = |name: &str| h.call_in("mcp:worker-3", "track_promise", step(name));
+
+    let refused = other("sing").unwrap_err();
+    let shown = "update https://plans.example/s/[REDACTED:link-key]";
+    assert!(
+        refused.contains(shown) && !refused.contains(link),
+        "{refused}"
+    );
+    assert_eq!(other(shown).unwrap()["left"], 1);
 }
 
 #[test]
