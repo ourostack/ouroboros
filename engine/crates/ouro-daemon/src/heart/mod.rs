@@ -14,6 +14,8 @@ pub mod scheduler;
 pub mod sign_ins;
 pub mod upkeep;
 
+pub(crate) mod hand_off;
+
 use ouro_arc::ArcError;
 use ouro_core::exec::Trust;
 use ouro_core::{OsRng, random_hex};

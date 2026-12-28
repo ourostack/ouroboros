@@ -1194,10 +1194,12 @@ impl ArcStore {
     ) -> Result<Option<ClaimedScheduledTask>> {
         self.transaction(|tx| {
             let here = remembered(tx)?;
-            // A monitor's wake is for the machine whose job or events it watches.
+            // A monitor's wake is for the machine whose job or events it watches, and a handed-off
+            // job is told of only by the machine it was handed off on.
             let watched_elsewhere = |t: &ScheduledTask| {
                 let elsewhere = t.machine_id.is_some() && here.is_some() && t.machine_id != here;
-                elsewhere && matches!(tx.get_record(KIND_JOB_MONITORS, &t.id), Ok(Some(_)))
+                let kept = |kind| matches!(tx.get_record(kind, &t.id), Ok(Some(_)));
+                elsewhere && (kept(KIND_JOB_MONITORS) || kept(crate::jobs::KIND_HAND_OFFS))
             };
             let mut candidates: Vec<(ScheduledTask, u64)> = tx
                 .list_records(KIND_SCHEDULED_TASKS)?

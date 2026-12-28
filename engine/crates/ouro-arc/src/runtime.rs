@@ -603,6 +603,23 @@ impl ArcStore {
             .map(|row| row.body))
     }
 
+    /// How often the history of `session_id` has been saved, without reading it: 0 for none. A turn
+    /// saves it after each step.
+    pub fn session_history_generation(&self, session_id: &str) -> Result<u64> {
+        let key = session_history_blob_key(session_id);
+        self.read_transaction(|tx| {
+            let generation: Option<i64> = tx
+                .conn()
+                .query_row(
+                    "SELECT generation FROM runtime_blobs WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            from_i64(generation.unwrap_or(0), "runtime_blobs", &key, "generation")
+        })
+    }
+
     /// Whether the store has a history for `session_id`, without reading it.
     pub fn has_session_history(&self, session_id: &str) -> Result<bool> {
         let key = session_history_blob_key(session_id);
