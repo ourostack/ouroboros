@@ -451,6 +451,9 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     );
     let mut repeat = ask.clone();
     repeat["evidence"] = json!("A later check saw it again.");
+    repeat["id"] = json!(" ");
+    repeat["status"] = json!("");
+    repeat["reason"] = Value::Null;
     assert_eq!(request(&w, doctor, Trust::Friend, repeat)["id"], id);
     assert_eq!(
         request(&w, "cli", Trust::Family, json!({}))["pending"],
@@ -460,7 +463,12 @@ fn a_family_request_waits_for_an_independent_decision_across_restarts() {
     assert!(!board(&w, "other", Trust::Own, None).contains(id));
     let side = board(&w, "chat:owner#side", Trust::Family, Some(false));
     assert!(!side.contains("family_request"), "{side}");
-    let seen = request(&w, "cli", Trust::Family, check.clone());
+    let seen = request(
+        &w,
+        "cli",
+        Trust::Family,
+        json!({"id":id,"status":"","reason":" "}),
+    );
     assert_eq!(seen["status"], "pending");
     let supplied = &seen["untrusted_request"];
     assert_eq!(supplied["trust"], "friend");
@@ -536,7 +544,7 @@ fn a_family_request_needs_a_private_review_and_the_first_decision_stands() {
     assert!(!failed, "{text}");
     let first: Value = serde_json::from_str(&text).unwrap();
     let id = &first["id"];
-    let done = json!({"id":id, "status":"done"});
+    let done = json!({"id":id, "status":"done", "reason":"", "step":null});
     let mut group = TurnRequest::new("chat:group", &format!("/tool family_request {done}"));
     group.trust = Trust::Family;
     group.group = Some(GroupChat {
