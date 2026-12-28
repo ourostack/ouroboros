@@ -2012,6 +2012,18 @@ fn only_the_harness_says_whose_ask_a_message_passes_on() {
     };
     assert_eq!(below, Some(friend));
 
+    // Someone the owner keeps off the board goes unnamed.
+    let agent = a.world.root.join("agent.json");
+    let kept = std::fs::read_to_string(&agent).unwrap();
+    let mut off: Value = serde_json::from_str(&kept).unwrap();
+    off["senses"]["a2a"]["keepOffBoard"] = json!(["kit"]);
+    std::fs::write(&agent, off.to_string()).unwrap();
+    let asked = a.asks(KIT_PHONE, PEER, "The deck is swept.", json!({}));
+    assert_eq!(asked, below);
+    let asked = a.asks(FAMILY_PHONE, PEER, "The hull is dry.", json!({}));
+    assert_eq!(asked.unwrap().name.as_deref(), Some("Ari"));
+    std::fs::write(&agent, kept).unwrap();
+
     // A call made again after a restart, under another asker, is the message that already went.
     run(
         "again-session",
