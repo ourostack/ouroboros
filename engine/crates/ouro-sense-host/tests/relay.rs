@@ -11,7 +11,7 @@ use ouro_sense_host::friends::StaticFriends;
 use ouro_sense_host::host::{Copies, Host, HostParts, REPEAT_WINDOW_MS, Say};
 use ouro_sense_host::relay::{Handed, IN_DOUBT, Relayed};
 use ouro_sense_host::runner::{ApprovalPrompt, TurnReply, TurnRequest};
-use ouro_sense_sdk::{Capabilities, RpcError, code};
+use ouro_sense_sdk::{AskedBy, Capabilities, RpcError, code};
 use serde_json::json;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -1542,6 +1542,10 @@ fn the_same_text_goes_again_and_the_host_knows_it_went_before() {
     // Its own send, other words, another chat and an inline answer are none of them a repeat.
     let own = host.sent_already("chat", "c1", None, "Thanks, that did it.", "a", None);
     assert_eq!(own, None);
+    let somebodys = AskedBy::default();
+    let words = "Thanks, that did it.";
+    let theirs = host.sent_already("chat", "c1", None, words, "b", Some(&somebodys));
+    assert_eq!(theirs, None, "somebody else's ask is another message");
     assert_eq!(went("c1", None, "One more thing."), None);
     assert_eq!(went("c2", None, "Thanks, that did it."), None);
     assert_eq!(went("c1", Some("m9"), "Thanks, that did it."), None);

@@ -5763,6 +5763,7 @@ impl Host {
              AND json_extract(p.payload, '$.transport') = {transport} \
              AND json_extract(p.payload, '$.conversation_id') IN ({conversations}) \
              AND coalesce(json_extract(p.payload, '$.in_reply_to'), '') = {answers} \
+             AND (json_type(p.payload, '$.asked_by') IS NOT NULL) = {asked} \
              AND coalesce(json_extract(p.payload, '$.asked_by.name'), '') = {name} \
              AND coalesce(json_extract(p.payload, '$.asked_by.trust'), '') = {trust} \
              AND coalesce(json_extract(p.payload, '$.asked_by.chat'), '') = {chat} \
@@ -5774,6 +5775,7 @@ impl Host {
             transport = sql_text(transport),
             conversations = conversations.join(", "),
             answers = sql_text(answers),
+            asked = u8::from(asked_by.is_some()),
             name = sql_text(name),
             trust = sql_text(trust),
             chat = sql_text(chat),

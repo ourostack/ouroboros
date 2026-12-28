@@ -1241,7 +1241,10 @@ impl DaemonTools {
             let mut input = deed("send_message", input).into_owned();
             if let Some(input) = input.as_object_mut() {
                 input.remove("asked_by");
-                if let Some(asked) = self.passes_on(sense, conversation_id, ctx) {
+                // Null when it passes on nobody's: a copy that says nothing is an older one (see
+                // `carried_asker`).
+                if sense == receipts::PEERS {
+                    let asked = self.passes_on(sense, conversation_id, ctx);
                     input.insert("asked_by".into(), json!(asked));
                 }
             }
@@ -2445,8 +2448,10 @@ fn carried_asker(sense: &str, input: &Value, trust: Trust) -> Option<AskedBy> {
         trust: Some(trust.as_str().into()),
         ..AskedBy::default()
     };
-    AskedBy::read(&input["asked_by"])
-        .or_else(|| (sense == receipts::PEERS && trust.is_guest()).then(below))
+    match input.get("asked_by") {
+        Some(asked) => AskedBy::read(asked),
+        None => (sense == receipts::PEERS && trust.is_guest()).then(below),
+    }
 }
 
 /// What a `send_message` sends besides its files, as its idempotency key digests it.
@@ -3513,6 +3518,9 @@ mod carried_asker_tests {
         assert_eq!(carried(receipts::PEERS, Trust::Friend), friend);
         assert_eq!(carried(receipts::PEERS, Trust::Family), None);
         assert_eq!(carried("teams", Trust::Friend), None);
+        // One that says it passes on nobody's ask, such as an answer to that peer, stays so.
+        let own = json!({"asked_by": null});
+        assert_eq!(carried_asker(receipts::PEERS, &own, Trust::Friend), None);
         let kit = json!({"asked_by": {"name": "Kit", "trust": "friend"}});
         let named = carried_asker(receipts::PEERS, &kit, Trust::Friend).unwrap();
         assert_eq!(named.name.as_deref(), Some("Kit"));
