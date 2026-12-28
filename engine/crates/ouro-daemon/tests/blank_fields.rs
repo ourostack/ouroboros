@@ -16,6 +16,7 @@ fn calls() -> Vec<(&'static str, Value)> {
         // First, because it reads back the calls made before it.
         ("peek_session", json!({})),
         ("arc_query", json!({"table": "obligations"})),
+        ("family_request", json!({})),
         ("grep", json!({"pattern": "Keep the wor[k]"})),
         ("list_scheduled_tasks", json!({})),
         ("list_skills", json!({})),

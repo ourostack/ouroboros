@@ -154,6 +154,10 @@ pub(super) fn harness_gap(text: impl std::fmt::Display) -> String {
 /// How many entries `peek_session` returns when the call doesn't say.
 const PEEK_DEFAULT: u64 = 20;
 
+fn blank_field(value: &Value) -> bool {
+    value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty())
+}
+
 /// A required, non-blank string argument.
 fn required_str<'v>(input: &'v Value, key: &str) -> Result<&'v str, String> {
     input[key]
@@ -1793,9 +1797,8 @@ impl DaemonTools {
         };
         if let Some(id) = text("accept").or(text("check")) {
             let machine = machine.ok_or("Check or accept on the original machine in a top-level session where only Family reads the now board.")?;
-            let blank = |v: &Value| v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty());
             let given = input.as_object().into_iter().flatten();
-            if given.filter(|(_, value)| !blank(value)).count() != 1 {
+            if given.filter(|(_, value)| !blank_field(value)).count() != 1 {
                 return Err(
                     "Send only `check` or `accept` with the offer id, separate from a new report."
                         .into(),
