@@ -668,8 +668,8 @@ fn read_aloud(inner: &Inner, leg: &Leg, model: &str, reading: &Arc<Reading>) {
 }
 
 /// One request to the speech model, played as it arrives. `Ok` too when the reply was cancelled,
-/// and then nothing is asked if it wasn't yet. A model that is busy or down says in `hold_off` how
-/// long to leave it.
+/// and then nothing is asked if it wasn't yet. If the model is busy or out of reach, `hold_off`
+/// is how long to leave it.
 fn read_once(
     inner: &Inner,
     leg: &Leg,
@@ -705,7 +705,10 @@ fn read_once(
                 }
                 format!("the speech model answered HTTP {status}")
             }
-            e => format!("could not reach the speech model: {e}"),
+            e => {
+                *hold_off = Duration::from_secs(1);
+                format!("could not reach the speech model: {e}")
+            }
         })?;
     if answer.status() >= 300 {
         return Err(format!(
