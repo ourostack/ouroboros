@@ -614,6 +614,12 @@ impl ControlServer {
     pub fn shutdown(&mut self) {
         self.state.request_shutdown();
     }
+
+    /// [`Self::shutdown`] for another thread, since it waits for the work that runs.
+    pub fn closer(&self) -> impl FnOnce() + Send + 'static {
+        let state = Arc::clone(&self.state);
+        move || state.request_shutdown()
+    }
 }
 
 impl Drop for ControlServer {
