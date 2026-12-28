@@ -57,6 +57,12 @@ enum Said {
     Halfway(Receiver<()>),
     /// Half of [`spoken`], then a dropped connection.
     BrokenOff,
+    /// An outage, once the test says so.
+    LateOutage(Receiver<()>),
+    /// A few samples now and then, for as long as anyone listens.
+    Trickle,
+    /// Sent on to this address.
+    Elsewhere(String),
 }
 
 /// A fake of the clouds the media plane talks to: OpenAI (`/v1/models/...` and the `/v1/realtime`
@@ -265,6 +271,21 @@ impl FakeCloud {
             Some(Said::BrokenOff) => {
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.write_all(now).unwrap();
+            }
+            Some(Said::LateOutage(go_on)) => {
+                go_on.recv_timeout(WAIT).unwrap();
+                let _ = write_response(stream, &answer(503, vec![]));
+            }
+            Some(Said::Trickle) => {
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                while stream.write_all(&[0; 6]).is_ok() {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            Some(Said::Elsewhere(url)) => {
+                let head =
+                    format!("HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n");
+                stream.write_all(head.as_bytes()).unwrap();
             }
             Some(Said::Halfway(go_on)) => {
                 stream.write_all(head.as_bytes()).unwrap();
@@ -1353,6 +1374,41 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
     assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:mute")));
     assert_eq!(asked(), before + 3);
     assert!(wait_until(WAIT, || logged("reply_not_completed") == 2));
+    caller.acknowledge_mark(&host);
+
+    // The key never follows a redirect to another host.
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/", elsewhere.local_addr().unwrap());
+    let away = vec![Said::Elsewhere(url.clone()), Said::Elsewhere(url)];
+    say(7, "away", "See you soon.", away);
+    assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:away")));
+    assert!(elsewhere.accept().is_err());
+    caller.acknowledge_mark(&host);
+
+    // Once the caller talks over a reply, its words aren't sent again.
+    let before = asked();
+    let (go_on, rest) = mpsc::channel();
+    say(
+        8,
+        "dropped",
+        "One more thing.",
+        vec![Said::LateOutage(rest)],
+    );
+    assert!(wait_until(WAIT, || asked() == before + 1));
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "again"}));
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    go_on.send(()).unwrap();
+    cloud.push(
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "again", "transcript": "Yes?"}),
+    );
+    assert_eq!(inbound_text(&host), "Yes?");
+
+    // A reply that only trickles in ends too, so the call isn't left silent.
+    say(9, "trickle", "Nearly done.", vec![Said::Trickle]);
+    assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
+    assert_eq!(asked(), before + 2);
 
     assert!(cloud.frames_of("response.create").is_empty());
     assert!(cloud.frames_of("response.cancel").is_empty());
