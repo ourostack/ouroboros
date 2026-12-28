@@ -3269,16 +3269,20 @@ impl Host {
                 self.typing(ctx.link, &ctx.job.params, TypingState::Start);
                 *lock(typing) = true;
             }
-            stream.id = Some(stream_id(ctx));
+            let id = stream_id(ctx);
+            stream.began_ms = self.now();
+            if let Err(e) = self.inner.store.stream_began(&id, stream.began_ms) {
+                self.alert("stream_start_unrecorded", &id, &e.to_string());
+            }
+            stream.id = Some(id);
             OutboundKind::StreamStart
         } else {
             OutboundKind::StreamUpdate
         };
         // Streamed pieces are display only: the journaled final carries the whole text.
-        let began = self.now();
         let sent = self.send_outbound_unjournaled(ctx, kind, stream.id.clone(), &stream.buffer);
         if sent.is_ok() {
-            self.note_writing(ctx.job, true, Some(began));
+            self.note_writing(ctx.job, true, Some(stream.began_ms));
         }
     }
 
@@ -7337,6 +7341,8 @@ struct Ctx<'a> {
 struct StreamState {
     id: Option<String>,
     buffer: String,
+    /// When it started to show.
+    began_ms: u64,
 }
 
 /// The stream a turn's next message is written in. Each one closed before the turn's last took a

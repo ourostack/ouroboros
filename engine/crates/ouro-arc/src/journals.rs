@@ -554,34 +554,38 @@ impl ArcStore {
         })
     }
 
-    /// What this machine sent to `conversation_id` and first tried since `since_ms`. A later try
-    /// doesn't count as a new start: its words were written before whatever came between.
+    /// What this machine sent to `conversation_id` that arrived since `since_ms`. Neither another
+    /// try nor the close of a streamed message ([`Self::stream_began`]) counts as a new start:
+    /// its words were written before whatever came between.
     pub fn last_reached(&self, conversation_id: &str, since_ms: u64) -> Result<Option<Reached>> {
         let since = to_i64(since_ms, "since_ms")?;
         self.read_transaction(|tx| {
             let (began, landed): (Option<i64>, Option<i64>) = tx.conn().query_row(
-                "SELECT max(began), max(landed) FROM (
-                   SELECT coalesce(f.changed_at_ms, j.attempted_at_ms) AS began,
-                          j.resolved_at_ms AS landed
-                   FROM side_effect_journal j
-                   JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
-                   LEFT JOIN control_flags f ON f.name = 'began:' || j.idempotency_key
-                   WHERE j.attempted_at_ms >= ?1 AND j.receipt IS NOT NULL
-                   AND json_extract(p.payload, '$.conversation_id') = ?2)
-                 WHERE began >= ?1",
+                "SELECT max(coalesce(s.changed_at_ms, f.changed_at_ms, j.attempted_at_ms)),
+                        max(j.resolved_at_ms)
+                 FROM side_effect_journal j
+                 JOIN side_effect_payloads p ON p.idempotency_key = j.idempotency_key
+                 LEFT JOIN control_flags f ON f.name = 'began:' || j.idempotency_key
+                 LEFT JOIN control_flags s
+                   ON s.name = 'began:' || json_extract(p.payload, '$.stream_id')
+                 WHERE j.resolved_at_ms >= ?1 AND j.receipt IS NOT NULL
+                 AND json_extract(p.payload, '$.conversation_id') = ?2",
                 params![since, conversation_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let ms = |at: i64| u64::try_from(at).ok();
-            Ok(
-                (began.and_then(ms).zip(landed.and_then(ms))).map(|(began_ms, landed_ms)| {
-                    Reached {
-                        began_ms,
-                        landed_ms,
-                    }
-                }),
-            )
+            let ms = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
+            Ok(ms(began)
+                .zip(ms(landed))
+                .map(|(began_ms, landed_ms)| Reached {
+                    began_ms,
+                    landed_ms,
+                }))
         })
+    }
+
+    /// Records that the streamed message `stream_id` started to show at `now_ms`.
+    pub fn stream_began(&self, stream_id: &str, now_ms: u64) -> Result<()> {
+        self.set_flag(&format!("began:{stream_id}"), true, now_ms)
     }
 
     /// A snapshot may prolong a wait, never end it. A writer could be recording the turn,
@@ -2264,7 +2268,9 @@ mod tests {
                 landed_ms: 15,
             };
             assert_eq!(store.last_reached("c1", 0).unwrap(), Some(landed));
-            assert_eq!(store.last_reached("c1", 6).unwrap(), None);
+            assert_eq!(store.last_reached("c1", 15).unwrap(), Some(landed));
+            assert_eq!(store.last_reached("c1", 16).unwrap(), None);
+            assert_eq!(store.last_reached("c2", 0).unwrap(), None);
         }
     }
 

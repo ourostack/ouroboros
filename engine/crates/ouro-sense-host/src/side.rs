@@ -200,6 +200,9 @@ struct Errand {
     stop: CancelToken,
     /// When the first came.
     since_ms: u64,
+    /// When the last came. 0 once a side turn has been on them, since any word that lands then
+    /// puts the next one off.
+    last_ms: u64,
     /// How many of them, from the first, the busy turn hadn't read, so they are marked as taken.
     taken: usize,
     /// The busy turn's session, and what it runs on.
@@ -274,6 +277,7 @@ impl Conv {
             .into_iter()
             .partition::<Vec<_>, _>(|(_, job)| same(job));
         self.unheard.waiting = others;
+        let last_ms = jobs.last().map_or(0, |(came, _)| *came);
         let mut jobs: Vec<Job> = jobs.into_iter().map(|(_, job)| job).collect();
         let taken = jobs.iter().take_while(|job| self.take(&job.key)).count();
         // What it takes is followed once it comes back.
@@ -310,6 +314,7 @@ impl Conv {
             sides,
             stop,
             since_ms,
+            last_ms,
             taken,
             chat: busy.session_id,
             ran_ms: now_ms.saturating_sub(busy.started_ms),
@@ -424,7 +429,7 @@ impl Host {
         let _ = self.steer_active_note(&transport, conversation_id, &words, None, false);
     }
 
-    /// What reached the chat of `p`, of what was first sent since `since_ms`.
+    /// What reached the chat of `p` since `since_ms`.
     fn reached(&self, p: &InboundParams, since_ms: u64) -> Option<Reached> {
         let sent = self.inner.store.last_reached(&p.conversation_id, since_ms);
         sent.ok().flatten()
@@ -449,8 +454,13 @@ impl Host {
             return;
         };
         if let Some(sent) = self.reached(&params, came) {
-            self.on_conv(ck, |conv| conv.unheard.heard(sent));
-            return;
+            let still = self.on_conv(ck, |conv| {
+                conv.unheard.heard(sent);
+                conv.unheard.due().is_some_and(|due| due <= now)
+            });
+            if still != Some(true) {
+                return;
+            }
         }
         if !lock(&self.inner.active_keys).insert(key.clone()) {
             return;
@@ -502,7 +512,15 @@ impl Host {
             chat: errand.chat.clone(),
             takes: errand.takes(),
         };
-        let text = match self.inner.runner.run_beside(&request, &beside) {
+        let reply = self.inner.runner.run_beside(&request, &beside);
+        // Seen before this side turn's own words go out, which answer nothing that came meanwhile.
+        let landed = (reply != TurnReply::Sent)
+            .then(|| self.reached(p, began))
+            .flatten();
+        if let Some(sent) = landed {
+            self.on_conv(&ck, |conv| conv.unheard.heard(sent));
+        }
+        let text = match reply {
             TurnReply::Sent => return "said",
             _ if errand.stop.is_cancelled() => return "gave way",
             TurnReply::Text(text) => text,
@@ -510,7 +528,7 @@ impl Host {
             _ => return "failed",
         };
         // The busy turn had these too, and has spoken: a second answer would only repeat it.
-        if !errand.takes() && self.reached(p, began).is_some() {
+        if !errand.takes() && landed.is_some_and(|sent| sent.began_ms >= errand.last_ms) {
             return "overtaken";
         }
         let handed = Handed {
