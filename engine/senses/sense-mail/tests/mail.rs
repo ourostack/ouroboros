@@ -1102,3 +1102,54 @@ fn a_sender_decision_goes_to_the_mail_worker_and_its_answer_comes_back() {
     let hey = hey.decide_sender("bo@example.com", allow, "x").unwrap_err();
     assert!(hey.message.contains("only a hosted mailbox"), "{hey:?}");
 }
+
+#[test]
+fn one_senders_waiting_mail_is_read_a_part_at_a_time() {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // `waitingMailFrom` in ouro-work-substrate apps/mail-worker/src/control.ts.
+        let message = r#"{"messageId":"m1","sender":"bo@example.com","recipient":"assistant@ouro.bot","receivedAtMs":7,"rawSize":42,"authentication":null,"encrypted":null}"#;
+        for (status, answer) in [
+            (
+                200,
+                format!(r#"{{"ok":true,"messages":[{message}],"next":"81__native__m1.json"}}"#),
+            ),
+            (200, r#"{"ok":true,"messages":[],"next":null}"#.to_string()),
+            (404, r#"{"ok":false,"error":"not found"}"#.to_string()),
+        ] {
+            let req = server.recv().unwrap();
+            tx.send(req.url().to_string()).unwrap();
+            let resp = tiny_http::Response::from_string(answer).with_status_code(status);
+            req.respond(resp).unwrap();
+        }
+    });
+    let mail = WorkSubstrateAdapter::new(WorkSubstrateConfig {
+        base_url: format!("http://{addr}"),
+        bearer_token: "substrate-tok".into(),
+        agent_id: "assistant".into(),
+        allow_loopback_http: true,
+        timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let first = mail.waiting_from("bo@example.com", None).unwrap();
+    assert_eq!(first.messages[0].message_id, "m1");
+    let door = "/v1/mail/assistant/senders/bo@example.com/messages";
+    assert_eq!(rx.recv().unwrap(), door);
+    let rest = mail.waiting_from("bo@example.com", first.next.as_deref());
+    assert_eq!(rest.unwrap().next, None);
+    assert_eq!(
+        rx.recv().unwrap(),
+        format!("{door}?after=81__native__m1.json")
+    );
+    let refused = mail.waiting_from("bo@example.com", None).unwrap_err();
+    assert!(
+        refused.message.contains("HTTP 404: not found"),
+        "{refused:?}"
+    );
+
+    let hey = HeyAdapter::new("hey", "ari@example.com");
+    let hey = hey.waiting_from("bo@example.com", None).unwrap_err();
+    assert!(hey.message.contains("only a hosted mailbox"), "{hey:?}");
+}
