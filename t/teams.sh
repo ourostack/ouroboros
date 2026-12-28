@@ -15,3 +15,4 @@ web $T_/_deliver -d port=$PT -d user=robin-1 -d name=Robin --data-urlencode "tex
 echo "--- again; new port; new secret; address"; run ouro connect teams --agent $A </dev/null | tail -8; run ouro connect teams --agent $A --port 18666 </dev/null | tail -8; web $T_/_secret -d s=second-secret; run ouro connect teams --agent $A </dev/null | tail -5; PW=second-secret; con "new secret" | tail -5
 rm -f ../w/tunnel; run ouro connect teams --agent $A --public-url https://bot.example.com </dev/null | tail -8; echo 18666 > ../w/tunnel; run ouro connect teams --agent $A --public-url https://bot.example.com </dev/null | tail -8
 echo "--- restart"; run ouro restart --agent $A | tail -1; sleep 8; web $T_/_deliver -d port=18666 -d user=robin-1 -d name=Robin --data-urlencode "text=after restart"; sleep 14; web $T_/_chat; run ouro doctor --agent $A | grep -i -A2 teams; run ouro stop --agent $A | tail -1; off; which_
+grep -B1 -A12 Traceback ../w/net.out | tail -30

@@ -16,7 +16,17 @@ def handle(r, host, m, path, body):
     if host == "api.twilio.com": return twilio(r, p, {**q, **j}, m)
     if host == "api.openai.com":
         if "sk-made-up-key" not in str(dict(r.headers)): return 401, {"error": {"message": "Incorrect API key provided.", "type": "invalid_request_error", "code": "invalid_api_key"}}
+        if p.startswith("/v1/realtime") and "upgrade" in (r.headers.get("Connection") or "").lower(): return realtime(r, q.get("model", "openai"))
         if p.startswith("/v1/models"): n = p.split("/")[-1]; return 200, {"object": "list", "data": [{"id": x, "object": "model"} for x in ("gpt-realtime", "gpt-realtime-2", "gpt-4o-transcribe", "whisper-1")]} if n == "models" else {"id": n, "object": "model"}
+    if host == "api.tavily.com":
+        k = str(dict(r.headers)) + body.decode("latin1")
+        if "tvly-right-made-up" not in k: return 401, {"detail": {"error": "Unauthorized: missing or invalid API key."}}
+        if S.get("down") or os.path.exists(W + "/tavily-down"): return 503, {"detail": {"error": "busy"}}
+        return 200, {"query": j.get("query", ""), "follow_up_questions": None, "answer": None, "images": [], "results": [{"title": "Tavily made-up result", "url": "https://example.com/tavily", "content": "FROM-TAVILY words", "score": 0.9, "raw_content": None}], "response_time": 0.1}
+    if host == "api.search.brave.com":
+        if "BSA-right-made-up" not in str(dict(r.headers)): return 422, {"type": "ErrorResponse", "error": {"id": "x", "status": 422, "code": "SUBSCRIPTION_TOKEN_INVALID", "detail": "The provided subscription token is invalid."}, "time": 1}
+        return 200, {"type": "search", "query": {"original": q.get("q", "")}, "web": {"type": "search", "results": [{"title": "Brave made-up result", "url": "https://example.com/brave", "description": "FROM-BRAVE words"}]}}
+    if host.endswith(".openai.azure.com"): return azure(r, p, q, m, body)
     return 404, {"error": "no stand-in for " + host}
 import urllib.request, urllib.error, base64, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[0]))); import lived
@@ -25,6 +35,44 @@ def proxy(port, r, m, path, body):
     try: a = urllib.request.urlopen(q, timeout=30)
     except urllib.error.HTTPError as e: a = e
     return a.status if hasattr(a, "status") else a.code, a.read(), {"Content-Type": a.headers.get("Content-Type", "text/plain")}
+import hashlib, struct
+def realtime(r, name):
+    """A made-up realtime session: says it was created and updated, answers a request to speak with a second of silence, and logs what it was asked."""
+    c = r.connection; key = r.headers["Sec-WebSocket-Key"]; acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+    r.close_connection = True; r.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n" % acc).encode()); r.wfile.flush()
+    def send(o, op=1):
+        d = o if isinstance(o, bytes) else json.dumps({"event_id": "e", **o}).encode(); n = len(d)
+        r.wfile.write(bytes([128 | op]) + (bytes([n]) if n < 126 else b"~" + struct.pack(">H", n) if n < 65536 else b"\x7f" + struct.pack(">Q", n)) + d); r.wfile.flush()
+    def note(t): open(W + "/rt.log", "a").write(json.dumps({"at": round(time.time(), 1), "who": name, "got": t}) + "\n")
+    note("opened"); ses = {"type": "realtime", "object": "realtime.session", "id": "s1", "model": name}; send({"type": "session.created", "session": ses})
+    try:
+        while True:
+            a = r.rfile.read(2)
+            if len(a) < 2: break
+            n = a[1] & 127; n = struct.unpack(">H", r.rfile.read(2))[0] if n == 126 else struct.unpack(">Q", r.rfile.read(8))[0] if n == 127 else n
+            k = r.rfile.read(4) if a[1] & 128 else b"\0\0\0\0"; d = bytes(x ^ k[i % 4] for i, x in enumerate(r.rfile.read(n))); op = a[0] & 15
+            if op == 8: send(d, 8); break
+            if op == 9: send(d, 10); continue
+            if op != 1: continue
+            e = json.loads(d); t = e.get("type"); note(t if "append" not in t else "audio")
+            if t == "session.update": send({"type": "session.updated", "session": {**ses, **e.get("session", {})}})
+            if t == "response.create":
+                R = {"id": "r1", "object": "realtime.response"}; send({"type": "response.created", "response": {**R, "status": "in_progress", "output": []}})
+                for ty in ("response.output_audio.delta",): send({"type": ty, "response_id": "r1", "item_id": "i1", "output_index": 0, "content_index": 0, "delta": base64.b64encode(b"\xff" * 8000).decode()})
+                send({"type": "response.output_audio_transcript.done", "response_id": "r1", "item_id": "i1", "output_index": 0, "content_index": 0, "transcript": "Hello from the stand-in."}); send({"type": "response.output_audio.done", "response_id": "r1", "item_id": "i1", "output_index": 0, "content_index": 0})
+                send({"type": "response.done", "response": {**R, "status": "completed", "output": []}})
+    except (OSError, ValueError, struct.error) as x: note("ended " + str(x))
+    note("closed")
+def azure(r, p, q, m, body):
+    if r.headers.get("api-key") != "azure-right-made-up-key": return 401, {"error": {"code": "401", "message": "Access denied due to invalid subscription key or wrong API endpoint."}}
+    if "realtime" in p:
+        n = q.get("model") or q.get("deployment") or ""
+        if n != "rt-made-up": return 400, {"error": {"code": "OperationNotSupported", "message": "The realtime operation does not work with the specified model"}}
+        return realtime(r, "azure " + n)
+    if "transcriptions" in p:
+        if "transcribe-made-up" not in p and b"transcribe-made-up" not in body: return 404, {"error": {"code": "DeploymentNotFound", "message": "The API deployment for this resource does not exist."}}
+        return 400, {"error": {"message": "file is required", "type": "invalid_request_error"}}
+    return 404, {"error": {"code": "404", "message": "Resource not found"}}
 def twilio(r, p, j, m):
     N = S.setdefault("nums", [{"sid": "PN%032d" % 1, "phone_number": "+12025550101", "friendly_name": "The shop", "voice_url": "https://shop.example.org/ring", "voice_method": "POST", "status_callback": "", "voice_application_sid": "", "trunk_sid": None, "capabilities": {"voice": True, "sms": True}}, {"sid": "PN%032d" % 2, "phone_number": "+12025550102", "friendly_name": "Free", "voice_url": "", "voice_method": "POST", "status_callback": "", "voice_application_sid": "", "trunk_sid": None, "capabilities": {"voice": True, "sms": True}}])
     if p == "/_numbers": return 200, [(n["phone_number"], n["voice_url"]) for n in N]
