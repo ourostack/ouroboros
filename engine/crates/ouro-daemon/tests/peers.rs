@@ -45,8 +45,13 @@ fn unasked(_: &str, _: &str) -> Option<bool> {
     None
 }
 
-fn idle(_: &str) -> String {
-    String::new()
+fn idle(_: &str) -> Option<String> {
+    Some(String::new())
+}
+
+/// A machine where Ouro is being upgraded.
+fn upgrade() -> Option<String> {
+    Some("/Users/me/.local/bin/ouro-v2 update --version v2-alpha.68".into())
 }
 
 fn no_kvm(_: &str) -> bool {
@@ -301,7 +306,10 @@ fn a_broken_link_to_a_running_peer_is_not_a_dark_machine() {
 #[test]
 fn a_ship_wakes_nobody_while_the_new_daemon_waits_for_its_senses() {
     let mut seen = Seen::default();
-    let mut miss = |runs, ships: bool| observe(&mut seen, &mini(), false, &|| runs, &|_| ships);
+    let mut miss = |runs, ships: bool| {
+        let commands = |host: &str| if ships { upgrade() } else { idle(host) };
+        observe(&mut seen, &mini(), false, &|| runs, &commands)
+    };
     for runs in [None, Some(false), Some(false), Some(true), Some(true)] {
         assert_eq!(miss(runs, true), None);
     }
@@ -606,8 +614,8 @@ fn a_planned_ship_wakes_nobody_and_one_that_hangs_still_does() {
             false => Err("connection refused".to_string()),
         };
         let upgrading = |host: &str| match host == "sanctuary" && shipping.get() {
-            true => "/Users/me/.local/bin/ouro-v2 update --version v2-alpha.68".to_string(),
-            false => String::new(),
+            true => upgrade(),
+            false => idle(host),
         };
         (0..times)
             .flat_map(|_| {
@@ -671,7 +679,7 @@ fn a_planned_restart_wakes_nobody_and_one_that_hangs_still_does() {
             agent: Some("Pip".into()),
             ..Seen::default()
         };
-        let commands = |_: &str| format!("/sbin/launchd\n{running}\n");
+        let commands = |_: &str| Some(format!("/sbin/launchd\n{running}\n"));
         (1..=60).find(|_| observe(&mut seen, &mini(), false, &|| daemon, &commands).is_some())
     };
     let limit = (RESTART_TAKES.as_secs() / CHECK_EVERY.as_secs()) as u32;
@@ -687,15 +695,18 @@ fn a_planned_restart_wakes_nobody_and_one_that_hangs_still_does() {
         agent: Some("pip".into()),
         ..Seen::default()
     };
-    let commands = |_: &str| restart("pip");
+    let commands = |_: &str| Some(restart("pip"));
     for _ in 0..5 {
         let line = observe(&mut seen, &mini(), false, &|| Some(false), &commands);
         assert_eq!(line, None);
     }
     assert_eq!(observe(&mut seen, &mini(), true, &|| None, &commands), None);
-    // It ends and leaves him down: dark at the next check.
-    for _ in 0..5 {
-        observe(&mut seen, &mini(), false, &|| Some(false), &commands);
+    // It ends and leaves him down: dark at the next check. Until then a check at which his machine
+    // is too loaded to say changes nothing.
+    for n in 0..6 {
+        let asked = |host: &str| (n < 4).then(|| commands(host)).flatten();
+        let line = observe(&mut seen, &mini(), false, &|| None, &asked);
+        assert_eq!(line, None);
     }
     assert!(observe(&mut seen, &mini(), false, &|| Some(false), &idle).is_some());
 }
@@ -713,7 +724,7 @@ fn a_restart_is_known_by_its_command_line_and_its_agent() {
     for other in [
         of("/Users/me/AgentBundles/tulip.ouro"),
         "/opt/ouro-v2 up --foreground --bundle /b/pip.ouro".into(),
-        // Only asks for one, and then waits.
+        // Hands it to a process of its own.
         "/opt/ouro-v2 restart --bundle /b/pip.ouro".into(),
         format!("vi {}", of("/b/pip.ouro")),
         "/opt/other restart --bundle /b/pip.ouro --replacing 12".into(),
