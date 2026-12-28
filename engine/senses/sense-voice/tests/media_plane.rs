@@ -51,8 +51,11 @@ struct HeldHandshake {
 
 /// How the speech model answers one request. Without one it says [`spoken`] at once.
 enum Said {
+    Whole,
     Outage,
     NoSound,
+    /// As long as [`spoken`], with nothing in it.
+    Silence,
     /// Half of [`spoken`], and the rest once the test says so.
     Halfway(Receiver<()>),
     /// Half of [`spoken`], then a dropped connection.
@@ -265,20 +268,23 @@ impl FakeCloud {
         let (now, later) = pcm.split_at(pcm.len() / 2);
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", pcm.len());
         match said {
-            None => write_response(stream, &answer(200, pcm)).unwrap(),
+            None | Some(Said::Whole) => write_response(stream, &answer(200, pcm)).unwrap(),
             Some(Said::Outage) => write_response(stream, &answer(503, vec![])).unwrap(),
+            Some(Said::Silence) => {
+                write_response(stream, &answer(200, vec![0; pcm.len()])).unwrap()
+            }
             Some(Said::NoSound) => write_response(stream, &answer(200, vec![])).unwrap(),
             Some(Said::BrokenOff) => {
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.write_all(now).unwrap();
             }
             Some(Said::LateOutage(go_on)) => {
-                go_on.recv_timeout(WAIT).unwrap();
+                go_on.recv_timeout(2 * WAIT).unwrap();
                 let _ = write_response(stream, &answer(503, vec![]));
             }
             Some(Said::Trickle) => {
                 stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
-                while stream.write_all(&[0; 6]).is_ok() {
+                while stream.write_all(&[0, 64, 0, 64, 0, 64]).is_ok() {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
@@ -1343,7 +1349,7 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
     );
     assert_eq!(inbound_text(&host), "Go on.");
     caller.heard.clear();
-    // One failure before any sound costs the caller nothing but the wait.
+    // A failure before any sound costs the caller nothing but the wait.
     say(3, "again", "Here's the time.", vec![Said::Outage]);
     assert!(caller.hear_until(|h| heard_mark(h, "resp:again")));
     assert_eq!(played(&caller.heard), whole, "only the new reply played");
@@ -1370,9 +1376,14 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
     assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:broken")));
     assert_eq!(asked(), before + 1);
     caller.acknowledge_mark(&host);
-    say(6, "mute", "Goodbye.", vec![Said::NoSound, Said::Outage]);
+    say(
+        6,
+        "mute",
+        "Goodbye.",
+        vec![Said::NoSound, Said::Outage, Said::Silence],
+    );
     assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:mute")));
-    assert_eq!(asked(), before + 3);
+    assert_eq!(asked(), before + 4);
     assert!(wait_until(WAIT, || logged("reply_not_completed") == 2));
     caller.acknowledge_mark(&host);
 
@@ -1380,8 +1391,8 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
     let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     elsewhere.set_nonblocking(true).unwrap();
     let url = format!("http://{}/", elsewhere.local_addr().unwrap());
-    let away = vec![Said::Elsewhere(url.clone()), Said::Elsewhere(url)];
-    say(7, "away", "See you soon.", away);
+    let away = std::iter::repeat_with(|| Said::Elsewhere(url.clone()));
+    say(7, "away", "See you soon.", away.take(3).collect());
     assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:away")));
     assert!(elsewhere.accept().is_err());
     caller.acknowledge_mark(&host);
@@ -1409,6 +1420,67 @@ fn a_speech_model_reads_each_reply_and_the_realtime_model_is_never_asked_to() {
     say(9, "trickle", "Nearly done.", vec![Said::Trickle]);
     assert!(caller.hear_within(3 * WAIT, |h| heard_mark(h, "cut:resp:trickle")));
     assert_eq!(asked(), before + 2);
+    caller.acknowledge_mark(&host);
+
+    // A longer reply is asked for a sentence at a time, and is one reply to the caller. One that
+    // comes back silent is asked for again, and the caller doesn't sit through the silence.
+    let since = |n: usize| -> Vec<Value> {
+        let asked = cloud.speech.lock().unwrap();
+        asked[n..].iter().map(|a| a["input"].clone()).collect()
+    };
+    caller.heard.clear();
+    let before = asked();
+    let long = "Yes. It leaves at 4.30 today. Bring the blue ticket. Shall I book it?";
+    let answers = vec![Said::Silence, Said::Silence];
+    say(10, "long", long, answers);
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:long")));
+    assert_eq!(
+        since(before),
+        [
+            "Yes.",
+            "Yes.",
+            "Yes.",
+            "It leaves at 4.30 today.",
+            "Bring the blue ticket.",
+            "Shall I book it?"
+        ]
+    );
+    assert_eq!(played(&caller.heard), 4 * whole);
+    caller.acknowledge_mark(&host);
+
+    // A request that gets stuck is given up on in time for another.
+    let before = asked();
+    let (unstick, stuck) = mpsc::channel();
+    say(13, "stuck", "Hold on.", vec![Said::LateOutage(stuck)]);
+    assert!(caller.hear_within(2 * WAIT, |h| heard_mark(h, "resp:stuck")));
+    assert_eq!(since(before), ["Hold on.", "Hold on."]);
+    unstick.send(()).unwrap();
+    caller.acknowledge_mark(&host);
+
+    // It ends where a sentence can't be finished, without skipping to the next.
+    let before = asked();
+    say(11, "part", long, vec![Said::Whole, Said::BrokenOff]);
+    assert!(caller.hear_until(|h| heard_mark(h, "cut:resp:part")));
+    assert_eq!(asked(), before + 2);
+    caller.acknowledge_mark(&host);
+
+    // Talking over one sentence stops the rest from being asked for.
+    caller.heard.clear();
+    let before = asked();
+    let (go_on, rest) = mpsc::channel();
+    say(12, "over", long, vec![Said::Whole, Said::Halfway(rest)]);
+    assert!(caller.hear_until(|h| played(h) > whole));
+    cloud.push(json!({"type": "input_audio_buffer.speech_started", "item_id": "over"}));
+    assert!(host.recv_method(method::BARGE_IN, WAIT).is_some());
+    go_on.send(()).unwrap();
+    cloud.push(
+        json!({"type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "over", "transcript": "Yes, book it."}),
+    );
+    assert_eq!(inbound_text(&host), "Yes, book it.");
+    say(13, "booked", "Booked.", vec![]);
+    assert!(caller.hear_until(|h| heard_mark(h, "resp:booked")));
+    assert_eq!(since(before)[2..], ["Booked."]);
 
     assert!(cloud.frames_of("response.create").is_empty());
     assert!(cloud.frames_of("response.cancel").is_empty());
