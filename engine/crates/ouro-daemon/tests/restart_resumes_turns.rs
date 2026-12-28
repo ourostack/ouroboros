@@ -1132,7 +1132,7 @@ fn friends_hears_who_is_in_a_group_before_its_picture() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let root = chat_bundle(dir.path());
-        listened(&root);
+        let _heard = listened(&root);
         let sam = json!({"id": "sam", "name": "Sam", "kind": "human", "trustLevel": "family",
             "externalIds": [{"provider": provider, "externalId": kept}]});
         std::fs::write(root.join("friends/sam.json"), sam.to_string()).unwrap();
