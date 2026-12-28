@@ -4,11 +4,6 @@ import * as path from "path"
 import { execFileSync, spawn } from "child_process"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-vi.mock("fs", async original => {
-  const actual = await original<typeof import("fs")>()
-  return { ...actual, readFileSync: vi.fn(actual.readFileSync), renameSync: vi.fn(actual.renameSync), linkSync: vi.fn(actual.linkSync) }
-})
-
 import {
   readFlightRecorderResume,
   recordFlightRecorderEvent,
@@ -361,89 +356,6 @@ afterEach(() => {
   }
 })
 
-describe("context-loss Sentinel lock left by a dead process", () => {
-  const deadPid = (): number => {
-    const child = spawn(process.execPath, ["-e", ""])
-    return child.pid!
-  }
-  const refresh = (root: string, id: string, lockTimeoutMs = 1) => refreshContextLossSentinel("slugger", root, {
-    trigger: "daemon_health", now: () => new Date("2026-06-08T20:20:45.000Z"), createReceiptId: () => id,
-    providerVisibility: providerVisibility(), daemonHealthResults: okHealth(), gitStatus: () => ({ ok: true, porcelain: "" }), lockTimeoutMs,
-  })
-  const exited = async (pid: number) => {
-    for (let attempt = 0; attempt < 200; attempt++) {
-      try { process.kill(pid, 0) } catch { return }
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
-  }
-
-  it("takes the lock over and refreshes, leaving no lock behind", async () => {
-    const root = makeAgentRoot()
-    const paths = contextLossSentinelPaths(root)
-    fs.mkdirSync(paths.rootDir, { recursive: true })
-    const pid = deadPid()
-    await exited(pid)
-    fs.writeFileSync(paths.lock, `${pid}\n`, "utf-8")
-    await refresh(root, "sentinel-after-dead-owner", 1_000)
-    expect(readContextLossSentinelView(root).latest?.id).toBe("sentinel-after-dead-owner")
-    expect(fs.existsSync(paths.lock)).toBe(false)
-    expect(fs.readdirSync(paths.rootDir).filter(name => name.endsWith(".stale"))).toEqual([])
-  })
-
-  it("leaves a lock that another waiter took over or replaced, and waits", async () => {
-    const root = makeAgentRoot()
-    const paths = contextLossSentinelPaths(root)
-    fs.mkdirSync(paths.rootDir, { recursive: true })
-    const pid = deadPid()
-    await exited(pid)
-    const actual = await vi.importActual<typeof import("fs")>("fs")
-    const onLock = <A extends unknown[], R>(fn: (...args: A) => R, real: (...args: A) => R, match: (path: unknown) => boolean) =>
-      vi.mocked(fn).mockImplementation(((...args: A) => match(args[0]) && fakes.length ? (fakes.shift() as () => R)() : real(...args)) as never)
-    const fakes: Array<() => unknown> = []
-    const isLock = (value: unknown) => value === paths.lock
-    const isAside = (value: unknown) => typeof value === "string" && value.endsWith(".stale")
-    try {
-      // Another waiter renamed it aside first.
-      fs.writeFileSync(paths.lock, `${pid}\n`, "utf-8")
-      fakes.push(() => { actual.writeFileSync(paths.lock, `${process.pid}\n`, "utf-8"); throw Object.assign(new Error("gone"), { code: "ENOENT" }) })
-      onLock(fs.renameSync, actual.renameSync, isLock)
-      await expect(refresh(root, "sentinel-raced")).rejects.toThrow("lock timed out")
-      vi.mocked(fs.renameSync).mockImplementation(actual.renameSync)
-
-      // A live owner wrote the lock between the read and the rename: it is put back, and that owner keeps it.
-      actual.writeFileSync(paths.lock, `${process.pid}\n`, "utf-8")
-      fakes.push(() => `${pid}\n`)
-      onLock(fs.readFileSync as (...args: unknown[]) => unknown, actual.readFileSync as (...args: unknown[]) => unknown, isLock)
-      await expect(refresh(root, "sentinel-new-owner")).rejects.toThrow("lock timed out")
-      expect(actual.readFileSync(paths.lock, "utf-8")).toBe(`${process.pid}\n`)
-
-      // When yet another lock already holds the path, the put-back leaves it alone.
-      actual.writeFileSync(paths.lock, `${pid}\n`, "utf-8")
-      fakes.push(() => "someone-else\n")
-      onLock(fs.readFileSync as (...args: unknown[]) => unknown, actual.readFileSync as (...args: unknown[]) => unknown, isAside)
-      const linkFakes = [() => { actual.writeFileSync(paths.lock, `${process.pid}\n`, "utf-8"); throw Object.assign(new Error("exists"), { code: "EEXIST" }) }]
-      vi.mocked(fs.linkSync).mockImplementation(((...args: Parameters<typeof actual.linkSync>) => linkFakes.length ? linkFakes.shift()!() : actual.linkSync(...args)) as never)
-      await expect(refresh(root, "sentinel-third-owner")).rejects.toThrow("lock timed out")
-      expect(actual.readFileSync(paths.lock, "utf-8")).toBe(`${process.pid}\n`)
-      vi.mocked(fs.readFileSync).mockImplementation(actual.readFileSync)
-      vi.mocked(fs.linkSync).mockImplementation(actual.linkSync)
-      expect(actual.readdirSync(paths.rootDir).filter(name => name.endsWith(".stale"))).toEqual([])
-
-      // A lock that disappears before it can be read is simply retried.
-      actual.rmSync(paths.lock, { force: true })
-      actual.writeFileSync(paths.lock, `${pid}\n`, "utf-8")
-      fakes.push(() => { actual.rmSync(paths.lock, { force: true }); throw Object.assign(new Error("gone"), { code: "ENOENT" }) })
-      onLock(fs.readFileSync as (...args: unknown[]) => unknown, actual.readFileSync as (...args: unknown[]) => unknown, isLock)
-      await refresh(root, "sentinel-vanished", 1_000)
-      expect(readContextLossSentinelView(root).latest?.id).toBe("sentinel-vanished")
-    } finally {
-      vi.mocked(fs.readFileSync).mockImplementation(actual.readFileSync)
-      vi.mocked(fs.renameSync).mockImplementation(actual.renameSync)
-      vi.mocked(fs.linkSync).mockImplementation(actual.linkSync)
-    }
-  })
-})
-
 describe("context-loss Sentinel core", () => {
   it("names the signals that blocked it instead of claiming recovery failed", async () => {
     const agentRoot = makeAgentRoot()
@@ -580,6 +492,9 @@ describe("context-loss Sentinel core", () => {
     const wrongShapePath = path.join(paths.receiptsDir, "sentinel-retention-wrong-shape.json")
     fs.writeFileSync(wrongShapePath, "[]\n", "utf-8")
     fs.utimesSync(wrongShapePath, new Date("2026-06-08T20:10:31.000Z"), new Date("2026-06-08T20:10:31.000Z"))
+
+    // Listed but gone by the time it is read, as when another process prunes at the same moment.
+    fs.symlinkSync(path.join(paths.receiptsDir, "nowhere"), path.join(paths.receiptsDir, "sentinel-retention-vanished.json"))
 
     const pruned = await refreshContextLossSentinel("slugger", agentRoot, {
       trigger: "manual_cli",
@@ -2426,7 +2341,6 @@ describe("context-loss Sentinel core", () => {
         SENTINEL_AGENT_ROOT: agentRoot,
         SENTINEL_RECEIPT_ID: testCase.receiptId,
         SENTINEL_GENERATED_AT: testCase.generatedAt,
-        SENTINEL_DELAY_MS: "0",
         SENTINEL_TRIGGER: testCase.trigger,
         SENTINEL_PROVIDER_SCENARIO: testCase.scenario,
       })
@@ -2992,7 +2906,6 @@ describe("context-loss Sentinel core", () => {
     const sessionReceipt = await refreshContextLossSentinel("slugger", agentRoot, {
       trigger: "session_start",
       now: () => new Date("2026-06-09T20:16:00.000Z"),
-      lockTimeoutMs: 1_000,
       homeDir: agentRoot,
     })
 
@@ -3264,32 +3177,6 @@ describe("context-loss Sentinel core", () => {
     })
     expect(readContextLossSentinelView(ascendingTieRoot).latest?.id).toBe("sentinel-z")
 
-    const lockedRoot = makeAgentRoot()
-    const paths = contextLossSentinelPaths(lockedRoot)
-    fs.mkdirSync(paths.rootDir, { recursive: true })
-    fs.writeFileSync(paths.lock, "stale-owner\n", "utf-8")
-
-    await expect(refreshContextLossSentinel("slugger", lockedRoot, {
-      trigger: "daemon_health",
-      now: () => new Date("2026-06-08T20:20:45.000Z"),
-      createReceiptId: () => "sentinel-lock-timeout",
-      providerVisibility: providerVisibility(),
-      daemonHealthResults: okHealth(),
-      gitStatus: () => ({ ok: true, porcelain: "" }),
-      lockTimeoutMs: 1,
-    })).rejects.toThrow("context-loss Sentinel lock timed out")
-    expect(fs.existsSync(paths.lock)).toBe(true)
-
-    // A lock that names a live process, or one this process cannot signal, still waits.
-    for (const owner of [String(process.pid), "1"]) {
-      fs.writeFileSync(paths.lock, `${owner}\n`, "utf-8")
-      await expect(refreshContextLossSentinel("slugger", lockedRoot, {
-        trigger: "daemon_health", now: () => new Date("2026-06-08T20:20:45.000Z"), createReceiptId: () => `sentinel-live-${owner}`,
-        providerVisibility: providerVisibility(), daemonHealthResults: okHealth(), gitStatus: () => ({ ok: true, porcelain: "" }), lockTimeoutMs: 1,
-      })).rejects.toThrow("context-loss Sentinel lock timed out")
-      expect(fs.readFileSync(paths.lock, "utf-8")).toBe(`${owner}\n`)
-    }
-
     const errorRoot = makeAgentRoot()
     const errorPaths = contextLossSentinelPaths(errorRoot)
     fs.mkdirSync(errorPaths.rootDir, { recursive: true })
@@ -3298,7 +3185,7 @@ describe("context-loss Sentinel core", () => {
       await expect(refreshContextLossSentinel("slugger", errorRoot, {
         trigger: "daemon_health",
         now: () => new Date("2026-06-08T20:20:55.000Z"),
-        createReceiptId: () => "sentinel-lock-error",
+        createReceiptId: () => "sentinel-write-error",
         providerVisibility: providerVisibility(),
         daemonHealthResults: okHealth(),
         gitStatus: () => ({ ok: true, porcelain: "" }),
@@ -3412,31 +3299,47 @@ describe("context-loss Sentinel core", () => {
     ])
   })
 
-  it("keeps independent child-process refreshes monotonic through file-backed sequence protection", async () => {
+  it("lets two processes refresh at the same time past a leftover lock, and the next refresh is the latest", async () => {
     const agentRoot = makeAgentRoot()
+    const paths = contextLossSentinelPaths(agentRoot)
     const helperPath = path.join(process.cwd(), "src", "__tests__", "heart", "context-loss-sentinel-child-process.test.ts")
+    const refresh = (id: string, at: string) => refreshContextLossSentinel("slugger", agentRoot, {
+      trigger: "post_turn", now: () => new Date(at), createReceiptId: () => id,
+      providerVisibility: providerVisibility(), daemonHealthResults: okHealth(), gitStatus: () => ({ ok: true, porcelain: "" }),
+    })
+    const seed = await refresh("sentinel-overlap-seed", "2026-06-08T20:00:00.000Z")
+    // At the retention limit, so both processes prune on every refresh.
+    for (let index = 0; index < 512; index += 1) {
+      const id = `sentinel-overlap-old-${String(index).padStart(3, "0")}`
+      const receipt = copySentinelReceipt(seed, id, new Date(Date.parse("2026-06-08T19:00:00.000Z") + index * 1_000).toISOString())
+      fs.writeFileSync(path.join(paths.receiptsDir, `${id}.json`), JSON.stringify(receipt), "utf-8")
+    }
+    fs.writeFileSync(path.join(paths.rootDir, ".write.lock"), "", "utf-8")
 
-    await Promise.all([
-      runChildVitest(helperPath, {
-        SENTINEL_AGENT_ROOT: agentRoot,
-        SENTINEL_RECEIPT_ID: "sentinel-process-a",
-        SENTINEL_GENERATED_AT: "2026-06-08T20:30:00.000Z",
-        SENTINEL_DELAY_MS: "70",
-        SENTINEL_TRIGGER: "post_turn",
-      }),
-      runChildVitest(helperPath, {
-        SENTINEL_AGENT_ROOT: agentRoot,
-        SENTINEL_RECEIPT_ID: "sentinel-process-b",
-        SENTINEL_GENERATED_AT: "2026-06-08T20:31:00.000Z",
-        SENTINEL_DELAY_MS: "0",
-        SENTINEL_TRIGGER: "daemon_health",
-      }),
-    ])
+    const rounds = 12
+    const names = ["sentinel-process-a", "sentinel-process-b"]
+    await Promise.all(names.map((id, index) => runChildVitest(helperPath, {
+      SENTINEL_AGENT_ROOT: agentRoot,
+      SENTINEL_RECEIPT_ID: id,
+      SENTINEL_GENERATED_AT: `2026-06-08T20:30:00.${index}00Z`,
+      SENTINEL_TRIGGER: "post_turn",
+      SENTINEL_ROUNDS: String(rounds),
+      SENTINEL_PEER_ID: names[1 - index],
+    })))
 
-    const view = readContextLossSentinelView(agentRoot, { limit: 10 })
-    expect(view.latest?.id).toBe("sentinel-process-b")
-    expect(view.latestReady?.id).toBe("sentinel-process-b")
-  }, 20_000)
+    const view = readContextLossSentinelView(agentRoot, { limit: 100 })
+    expect(view.degraded.issues).toEqual([])
+    expect(view.latest?.id).toMatch(/^sentinel-process-[ab]-/)
+    expect(view.latestReady?.id).toMatch(/^sentinel-process-[ab]-/)
+    expect(view.history).toHaveLength(1 + 2 * rounds)
+    expect(fs.readdirSync(paths.rootDir).filter((name) => name.endsWith(".tmp"))).toEqual([])
+
+    await refresh("sentinel-after-overlap", "2026-06-08T21:00:00.000Z")
+    const after = readContextLossSentinelView(agentRoot, { limit: 1 })
+    expect(after.latest?.id).toBe("sentinel-after-overlap")
+    expect(after.latestReady?.id).toBe("sentinel-after-overlap")
+    expect(sentinelReceiptDetailFileNames(agentRoot)).toHaveLength(512)
+  }, 60_000)
 
   it("does not self-poison future refreshes on Sentinel-authored blocker events", async () => {
     const agentRoot = makeAgentRoot()
