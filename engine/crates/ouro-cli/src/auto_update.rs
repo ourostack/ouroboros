@@ -877,34 +877,35 @@ pub(crate) fn line(on: bool, installed: Option<&str>, state: &State, hold: Optio
         .went_back
         .as_ref()
         .filter(|back| on && installed == Some(back.to.as_str()));
-    let leaving = state
+    let here = state
         .marked
         .as_ref()
-        .filter(|bad| installed == Some(bad.tag.as_str()))
-        .map(|bad| {
+        .filter(|bad| installed == Some(bad.tag.as_str()));
+    // On a marked build a failed step off it is what matters, whatever holds newer ones, unless
+    // someone has installed that build by name since.
+    let stuck = on
+        && here.is_some()
+        && hold.is_none_or(|hold| hold.named.is_none())
+        && state
+            .failed
+            .as_ref()
+            .is_some_and(|f| installed == Some(f.from.as_str()));
+    let leaving = here.map(|bad| {
             // By hand it would install one that failed here again.
             let now = if state.all_failed().is_empty() {
                 format!("; `{TOOL_NAME} update` installs the newest good one now")
             } else {
                 String::new()
             };
-            // A newer one that waits says this itself.
-            let held = if waiting(installed, state).is_none() && state.candidate.is_some() {
-                last_check(state)
-            } else {
+            // Unless the line also names a newer release that waits, which says this itself.
+            let named = hold.is_none() && !stuck && waiting(installed, state).is_some();
+            let held = if named || state.candidate.is_none() {
                 String::new()
+            } else {
+                last_check(state)
             };
             format!("{bad}, so at its hourly check this install leaves it for a good release that hasn't failed here, as soon as there is one{now}{held}")
         });
-    // On a marked build a failed step off it is what matters, whatever holds newer ones, unless
-    // someone has installed that build by name since.
-    let stuck = on
-        && leaving.is_some()
-        && hold.is_none_or(|hold| hold.named.is_none())
-        && state
-            .failed
-            .as_ref()
-            .is_some_and(|f| installed == Some(f.from.as_str()));
     if let Some(hold) = hold.filter(|_| on && went_back.is_none() && !stuck) {
         let leaving = leaving
             .filter(|_| hold.named.is_none())
@@ -1844,6 +1845,38 @@ mod tests {
                 says.contains("v2-alpha.47 was put back for now: neighbour"),
                 "{says}"
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn doctor_says_once_what_keeps_an_install_on_a_marked_build() {
+        let why = "slugger does not answer";
+        let waits = State {
+            candidate: Some(NEWER.into()),
+            held: Some(why.into()),
+            marked: Some(bad(NEW, OLD)),
+            ..State::default()
+        };
+        let stuck = State {
+            failed: Some(Failure {
+                tag: OLD.into(),
+                from: NEW.into(),
+                at_ms: 0,
+                why: "it failed".into(),
+                rolled_back: true,
+                agents: vec!["slugger".into()],
+            }),
+            ..waits.clone()
+        };
+        let hold = Hold {
+            from: NEWER.into(),
+            until_ms: 1,
+            named: None,
+        };
+        for (state, hold) in [(&waits, None), (&waits, Some(&hold)), (&stuck, None)] {
+            let says = line(true, Some(NEW), state, hold).says;
+            assert_eq!(says.matches(why).count(), 1, "{says}");
         }
     }
 
