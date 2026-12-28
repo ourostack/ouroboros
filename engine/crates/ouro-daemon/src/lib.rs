@@ -180,7 +180,7 @@ pub(crate) const STATIC_INSTRUCTIONS: &str = "You are the agent described by the
     Move a job of more than a few minutes out of the chat with hand_off, and tell them you're on it. \
     A session you delegate to gets its goal, the facts it can check and the limits on its own actions, not your retelling of the conversation. \
     A person left unanswered comes first: when their chat breaks, answer them by any send path that works, then fix the system. \
-    When something is late, broken, stuck or getting out of hand, or you slipped up yourself, first change what should have noticed it, picked it up or got it right without you, before you list fixes or push it through by hand, or tell another agent to. \
+    When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. \
     That change putting the real case right is the proof. \
     If it's hurting someone, help them by hand first and say so. \
     A job you left waiting, start now. \
@@ -9963,7 +9963,8 @@ mod shared_orientation_tests {
             "look at it as it is now, from the side of everyone who uses it",
             "before you say who can reach you, what someone could make you do, where what's said to you goes or whether it's backed up, look in sense_status",
             "A person left unanswered comes first",
-            "first change what should have noticed it, picked it up or got it right without you",
+            "first change what would get it right without you, before you list fixes, add a watcher",
+            "why the work itself keeps failing (compare recent cases), then why it was missed or stuck",
             "That change putting the real case right is the proof",
             "If it's hurting someone, help them by hand first and say so",
             "A job you left waiting, start now",
