@@ -146,7 +146,7 @@ fn the_daemon_after_one_that_was_killed_ends_the_command_it_left() {
 #[cfg(windows)]
 #[test]
 fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
-    use ouro_arc::{ArcStore, TurnStatus};
+    use ouro_arc::ArcStore;
 
     let dir = tempfile::tempdir().unwrap();
     let root = bundle(dir.path());
@@ -218,14 +218,17 @@ fn killing_a_daemon_ends_its_foreground_shell_and_child_before_resume() {
     daemon.0.wait().unwrap();
     let (_next, _) = start(&root);
     let store = ArcStore::open_bundle(&root).unwrap();
+    // As last saved. `turn_attempt` waits for the write lock, and repeating that while the new
+    // daemon is saving can fail with "database is locked".
+    let sql = "SELECT json_array(status, attempts) FROM turn_attempts WHERE inbound_key = ?1";
+    let turn = || store.find_payload(sql, &["k"]).unwrap();
     wait_for("the new daemon resumes the interrupted turn", || {
-        (store.turn_attempt("k").unwrap()?.attempts == 2).then_some(())
+        (turn()?[1] == 2).then_some(())
     });
     // Let a surviving command finish, so even a failing run waits for both processes.
     std::fs::write(root.join("release"), "now").unwrap();
     wait_for("attempt 2 completes while both handles remain open", || {
-        let turn = store.turn_attempt("k").unwrap().unwrap();
-        (turn.status == TurnStatus::Completed && turn.attempts == 2).then_some(())
+        (turn()? == json!(["completed", 2])).then_some(())
     });
     std::fs::write(root.join("replayed"), "now").unwrap();
     assert!(asked.join().unwrap().is_err());
