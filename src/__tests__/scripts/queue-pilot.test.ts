@@ -47,7 +47,7 @@ function fixture() {
       return JSON.stringify({ data: { repository: { defaultBranchRef: { name: "main", target: { oid: base } }, pullRequest: pulls[number - 1].pull } } })
     }
     if (args[0] === "ouro-pr" && path === "status") return pulls[Number(args[2].split("/").at(-1)) - 1].status
-    if (path === `repos/${repo}/rules/branches/main`) return JSON.stringify(rules)
+    if (path === `repos/${repo}/rules/branches/main`) return JSON.stringify(args.includes("--slurp") ? [rules] : rules)
     if (path === `repos/${repo}/branches/main`) return JSON.stringify({
       protected: true, commit: { sha: base }, protection: { required_status_checks: { checks: [], contexts: [] } },
     })
@@ -59,6 +59,21 @@ function fixture() {
 }
 
 describe("live queue pilot inspection", () => {
+  it("requires checks from the second rules page as well as the first", () => {
+    const f = fixture()
+    const report = inspectPilot(targets, args => {
+      if (args[1].includes("/rules/") && args.includes("--paginate") && args.includes("--slurp")) {
+        return JSON.stringify([f.rules, [{ type: "required_status_checks", parameters: {
+          required_status_checks: [{ context: "extra", integration_id: 12 }],
+        } }]])
+      }
+      return f.read(args)
+    })
+    expect(report.originals.every(p => p.problems.includes("checks missing, stale or not green"))).toBe(true)
+    expect(() => inspectPilot(targets, args =>
+      args[1].includes("/rules/") ? JSON.stringify([f.rules, null]) : f.read(args))).toThrow(/Incomplete GitHub rules/)
+  })
+
   it("prints a read-only report, reads the canonical status on stderr, and fails visibly on a lost read", async () => {
     const f = fixture()
     const argv = process.argv
@@ -118,10 +133,15 @@ describe("live queue pilot inspection", () => {
     const observed = structuredClone(selected)
     const members = selected.originals.map(({ number, head, author, issues }) => ({ number, head, author, issues }))
     const head = sha(200)
+    const owners = members.map(m => ({ number: m.number, head: m.head, worker: `independent-owner-${m.number}` }))
+    const prepared = { repository: repo, base: selected.base, number: 200, head, members: structuredClone(members) }
+    const notices = members.map(m => `${repo}:200@${head}:${m.number}@${m.head}:notice`)
     const state: LiveState = {
-      current: observed, approved: members.map(m => ({ ...m, worker: `worker-${m.number}` })),
+      current: observed, owners, prepared,
+      approved: owners.map(o => ({ ...o, active: true, selection: selected.selection })),
+      delivery: Object.fromEntries(notices.map(key => [key, "present"])),
       combined: {
-        number: 200, head, base: selected.base, members, waiting: false, notices: [], phase: "held", closingReferences: [],
+        number: 200, head, base: selected.base, members, waiting: false, phase: "held", closingReferences: [],
         checks: { head, rollup: { state: "SUCCESS", contexts: page(...f.pulls[0].checks) }, runs: {
           total_count: 3, check_runs: f.pulls[0].runs.check_runs.map(c => ({ ...c, head_sha: head })),
         } },
@@ -134,12 +154,12 @@ describe("live queue pilot inspection", () => {
         ({ ...c, checkSuite: { workflowRun: { event: "merge_group" } } }))) },
       runs: { total_count: 3, check_runs: f.pulls[0].runs.check_runs.map(c => ({ ...c, head_sha: sha(500) })) },
     }
-    return { run, state, selected, members, head, group }
+    return { run, state, selected, members, head, group, notices }
   }
 
   describe("five-entry pilot handoff", () => {
     it("requires atomic observation, bound consent, a held candidate and one notice for each exact head", () => {
-      const { run, state, selected, head } = pilot()
+      const { run, state, selected, head, notices } = pilot()
       expect(advancePilot(selected, null)).toMatchObject({ kind: "blocked", reason: expect.stringMatching(/atomic/) })
       const saved = state.approved[0]
       state.approved[0] = { ...saved, head: sha(300) }
@@ -149,11 +169,15 @@ describe("live queue pilot inspection", () => {
       saved.worker = " "
       expect(run().kind).toBe("blocked")
       saved.worker = worker
-      const combined = state.combined!
+      const { combined, prepared } = state
+      if (!combined || !prepared) throw new Error("missing pilot")
       state.combined = null
+      expect(run().kind).toBe("blocked")
+      state.prepared = null
       expect(run()).toMatchObject({ kind: "prepare-held", base: selected.base, members: expect.any(Array) })
       state.combined = combined
-      combined.notices.push({ number: 1, head: sha(201), combined: 200 })
+      state.prepared = prepared
+      state.delivery = Object.fromEntries(notices.map(key => [key, "absent"]))
       for (const { number } of selected.originals) {
         const notice = run()
         expect(notice).toMatchObject({ kind: "notice", number, combined: 200, head })
@@ -162,18 +186,54 @@ describe("live queue pilot inspection", () => {
         expect(notice.body).toContain("#200")
         expect(notice.body).toContain("gh ouro-pr wait")
         expect(notice.body).not.toMatch(/closes|fixes|resolves/i)
-        combined.notices.push({ number, head, combined: 200 })
+        expect(notice.key).toBe(notices[number - 1])
+        expect(notice.body).toContain(notice.key)
+        state.delivery[notice.key] = "present"
       }
       expect(run()).toMatchObject({ kind: "enqueue", head, number: 200 })
       combined.checks.runs.check_runs[0].conclusion = "failure"
       expect(run().kind).toBe("blocked")
     })
 
+    it("rejects owner substitution, revoked or stale selection grants and a different pilot", () => {
+      const { run, state } = pilot()
+      const original = state.approved[1]
+      for (const fields of [{ worker: state.owners[0].worker }, { active: false }, { selection: "stale" }]) {
+        state.approved[1] = { ...original, ...fields }
+        expect(run().kind).toBe("blocked")
+      }
+      state.approved[1] = original
+      state.owners[1].worker = "replacement"
+      expect(run().kind).toBe("blocked")
+      state.owners[1].worker = original.worker
+      const combined = state.combined!
+      combined.phase = "queued"
+      combined.number = 777
+      combined.head = sha(777)
+      combined.members[0].head = sha(300)
+      expect(run().kind).toBe("blocked")
+    })
+
+    it("does not resend after a lost acknowledgement or accept a notice for another original head", () => {
+      const { state, run, selected, notices } = pilot()
+      const key = notices[0]
+      state.delivery[key] = "absent"
+      expect(run()).toMatchObject({ kind: "notice", key })
+      const restart = structuredClone(state)
+      const resume = () => advancePilot(selected, { transaction: decide => decide(restart) })
+      restart.delivery[key] = "unknown"
+      expect(resume().kind).toBe("blocked")
+      delete restart.delivery[key]
+      restart.delivery[key.replace(sha(1), sha(90))] = "present"
+      expect(resume().kind).toBe("blocked")
+      restart.delivery[key] = "present"
+      expect(resume().kind).toBe("enqueue")
+    })
+
     it("withdraws only the combined entry on a last-moment hold, push, early landing, lost notice or lost consent", () => {
       const { state, selected, head, group } = pilot()
       const combined = state.combined!
       combined.phase = "queued"
-      combined.notices = selected.originals.map(o => ({ number: o.number, combined: 200, head }))
       expect(advancePilot(selected, { transaction: decide => decide(state) }).kind).toBe("watch")
       state.group = group
       expect(advancePilot(selected, { transaction: decide => decide(state) })).toEqual({ kind: "admit-group", head: group.head })
@@ -184,10 +244,9 @@ describe("live queue pilot inspection", () => {
         (s: LiveState) => { s.current.originals[3].issues = [999] },
         (s: LiveState) => { s.current.originals[4].position = 2 },
         (s: LiveState) => { s.approved.pop() },
-        (s: LiveState) => { s.combined!.notices.pop() },
+        (s: LiveState) => { s.delivery = {} },
         (s: LiveState) => { s.combined!.waiting = true },
         (s: LiveState) => { s.combined!.closingReferences.push(11) },
-        (s: LiveState) => { s.combined!.members[1].author = "changed" },
         (s: LiveState) => { s.current.required.pop() },
         (s: LiveState) => { s.current.base = sha(201) },
         (s: LiveState) => { s.group!.combinedHead = sha(202) },
@@ -201,22 +260,39 @@ describe("live queue pilot inspection", () => {
         } })
         expect(result).toMatchObject({ kind: "withdraw-combined", number: 200, head })
       }
+      combined.members[1].author = "changed"
+      expect(advancePilot(selected, { transaction: decide => decide(state) }).kind).toBe("blocked")
       combined.number = 2
       expect(advancePilot(selected, { transaction: decide => decide(state) }).kind).toBe("blocked")
     })
 
     it("reconciles only verified rebased commits, never guesses after partial completion, and resumes without duplicates", () => {
-      const { run, state, members, head, group } = pilot()
+      const { run, state, members, group } = pilot()
       const combined = state.combined!
-      combined.notices = members.map(m => ({ number: m.number, combined: 200, head }))
       combined.phase = "merged"
       expect(run().kind).toBe("blocked")
-      state.current.base = sha(501)
+      state.current.base = sha(502)
       state.group = group
+      let ancestor = sha(501)
+      let tree = sha(999)
       state.landing = {
-        main: state.current.base, groupHead: group.head,
+        main: sha(501), groupHead: group.head,
+        git: ([command, arg]) => {
+          if (command === "merge-base") return arg === sha(501) ? ancestor : sha(100)
+          if (command === "rev-parse" && arg === `${group.head}^{tree}`) return tree
+          if (command === "rev-parse" && arg === `${sha(501)}^{tree}`) return sha(999)
+          throw new Error(`Unexpected Git operation: ${command} ${arg}`)
+        },
         receipts: members.map(m => ({ ...m, commit: sha(300 + m.number) })),
       }
+      for (const m of members) state.delivery[`${repo}:${m.number}:${m.head}:${sha(300 + m.number)}:comment`] = "absent"
+      expect(run().kind).toBe("comment")
+      ancestor = sha(102)
+      expect(run().kind).toBe("blocked")
+      ancestor = sha(501)
+      tree = sha(993)
+      expect(run().kind).toBe("blocked")
+      tree = sha(999)
       const first = state.landing.receipts[0]
       first.commit = sha(302)
       expect(run().kind).toBe("blocked")
@@ -241,12 +317,23 @@ describe("live queue pilot inspection", () => {
           if (action.kind === "close-issue") expect(action.issue).toBe(m.number + 10)
           expect(run()).toEqual(action)
           state.completed.push(action.key)
+          if (action.kind === "comment") state.delivery[action.key] = "present"
           if (action.kind === "close-issue") row.closedIssues.push(action.issue)
         }
+        row.state = "CLOSED"
         row.problems.push("already closed by this pilot")
+        row.state = "OPEN"
+        expect(run().kind).toBe("blocked")
+        row.state = "CLOSED"
+        row.closedIssues.pop()
+        expect(run().kind).toBe("blocked")
+        row.closedIssues.push(m.number + 10)
       }
       expect(new Set(state.completed).size).toBe(15)
       expect(run()).toEqual({ kind: "complete" })
+      state.delivery[state.completed[0]] = "absent"
+      expect(run().kind).toBe("blocked")
+      state.delivery[state.completed[0]] = "present"
       state.completed.pop()
       expect(run().kind).toBe("blocked")
       state.completed.push(`${repo}:5:${sha(5)}:${sha(305)}:closed`)
