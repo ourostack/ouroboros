@@ -23,6 +23,7 @@ pub mod format;
 pub mod health;
 mod late_files;
 pub mod outbound;
+mod sent_row;
 pub mod server;
 pub mod webhook;
 
