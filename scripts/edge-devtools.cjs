@@ -68,7 +68,8 @@ async function launchEdge({ profile, beforeClose = async () => {}, app = EDGE })
  * send that same number (shared.next() does the read-save-readback and returns it; it throws, and arm() with it, if the
  * save did not land, so a lost save never signs). The authenticator adds one to a credential's count for each assertion,
  * so to send exactly `n` the stored count is set to n - 1; a plain re-add of a key that already exists fails, so the
- * reset removes it first. Returns the tab's page(method, params), evaluate(expression), credentials() and arm().
+ * reset removes it first. When an earlier press signs while the count is being saved, arm() leaves the key alone and
+ * returns "signed": don't press again. Returns the tab's page(method, params), evaluate(expression), credentials() and arm().
  */
 async function openTab(browser, { credential, transport = "usb", shared } = {}) {
   const { targetId } = await browser.send("Target.createTarget", { url: "about:blank" })
@@ -91,7 +92,10 @@ async function openTab(browser, { credential, transport = "usb", shared } = {}) 
     if (!credential || !shared) return
     // Pass the count the key has already reached so a stray assertion since the last press is caught up, then save the
     // next number and read it back before letting the press fire; a save that did not land throws and stops the press.
-    const send = await shared.next((await count()) ?? 0)
+    const reached = (await count()) ?? 0
+    const send = await shared.next(reached)
+    // The save takes a while, and an earlier press can sign during it. Resetting the key would lose sight of that.
+    if (((await count()) ?? 0) > reached) return "signed"
     await page("WebAuthn.removeCredential", { authenticatorId, credentialId: credential.credentialId }).catch(() => {})
     await page("WebAuthn.addCredential", { authenticatorId, credential: { ...credential, signCount: send - 1 } })
   }
