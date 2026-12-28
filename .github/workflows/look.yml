@@ -1,0 +1,28 @@
+name: probe 4603 look
+on: { push: { branches: ["probe/4603-look"] } }
+permissions: { contents: read }
+jobs:
+  look:
+    name: "help ${{ matrix.w }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { w: new, v2: v2-2.0.33, npm: 0.1.0-alpha.3340 }
+          - { w: old, v2: v2-alpha.111, npm: 0.1.0-alpha.2994 }
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: bash t/setup.sh ${{ matrix.v2 }} ${{ matrix.npm }}
+      - run: |
+          set +e
+          sw_vers; id -un; launchctl print gui/$(id -u) | head -5; security default-keychain; security list-keychains
+          ouro --help 2>&1
+          for c in connect up restart hatch a2a "a2a onboard" "connect telegram" "connect search" "connect a2a" "connect imessage" "connect teams" "connect mail" "connect voice" friend status doctor repair; do echo "=== ouro $c --help"; ouro $c --help 2>&1 </dev/null| head -60; done
+          ouro-v2 help 2>&1
+          for c in up auth; do echo "=== ouro-v2 $c --help"; ouro-v2 $c --help 2>&1 | head -80; done
+          for s in telegram imessage a2a teams mail voice; do echo "=== sense-$s"; sense-$s --help 2>&1 | head -80; done
+          true
