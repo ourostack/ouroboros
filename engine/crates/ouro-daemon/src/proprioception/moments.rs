@@ -123,11 +123,6 @@ fn source(root: &Path, store: &ArcStore, session: &str, message: &str) -> Result
     let found = store
         .moments_named(message, Some(session))
         .map_err(|e| e.to_string())?;
-    let mut incoming = found.into_iter().filter(|m| m.kind == MomentKind::Received);
-    let event = incoming.next().ok_or(missing)?;
-    if incoming.next().is_some() {
-        return Err(missing.into());
-    }
     // The timeline includes placeholders for refused messages and attachments.
     // Only the actual inbound text can be someone's words.
     let sql = "SELECT json_extract(payload, '$.params') FROM inbound_journal
@@ -136,10 +131,21 @@ fn source(root: &Path, store: &ArcStore, session: &str, message: &str) -> Result
                AND json_type(payload, '$.params.transport_meta.relay') IS NULL
                AND json_type(payload, '$.params.transport_meta.late_transcript') IS NULL
                AND NOT EXISTS (SELECT 1 FROM control_flags WHERE name = 'turn-refused:' || ?1 AND value = 1)";
-    let raw = store
-        .find_payload(sql, &[&event.key])
-        .map_err(|e| e.to_string())?;
-    let p: InboundParams = serde_json::from_value(raw.ok_or(missing)?).map_err(|_| missing)?;
+    let mut original = None;
+    for event in found.into_iter().filter(|m| m.kind == MomentKind::Received) {
+        let raw = store
+            .find_payload(sql, &[&event.key])
+            .map_err(|e| e.to_string())?;
+        let p: InboundParams = serde_json::from_value(raw.ok_or(missing)?).map_err(|_| missing)?;
+        // A late file has the caption's message id and a new key of its own.
+        if p.transport == "imessage" && p.idempotency_key.starts_with("late-file:") {
+            continue;
+        }
+        if original.replace((event, p)).is_some() {
+            return Err(missing.into());
+        }
+    }
+    let (event, p) = original.ok_or(missing)?;
     if !p.content_blocks.iter().any(
         |b| matches!(b, ouro_sense_sdk::ContentBlock::Text { text } if !text.trim().is_empty()),
     ) {
@@ -149,7 +155,7 @@ fn source(root: &Path, store: &ArcStore, session: &str, message: &str) -> Result
     // Both Teams and iMessage supply text when only a file arrived.
     if matches!(
         event.text.as_str(),
-        "[attachment]" | "[attachment could not be fetched]"
+        "[attachment]" | "[attachment could not be fetched]" | "[a file that is still on its way]"
     ) {
         return Err(missing.into());
     }

@@ -531,6 +531,7 @@ fn generated_attachment_text_is_not_feedback() {
         json!({"attachment_errors":[{"guid":"file-2","name":"cover.png","reason":"offline"}]});
     for (id, words) in [
         ("failed-photo", "[attachment could not be fetched]"),
+        ("pending-photo", "[a file that is still on its way]"),
         ("captioned-photo", "I love the cover"),
     ] {
         pip.said("book", "nora", id, words, NOON, errors.clone());
@@ -541,12 +542,52 @@ fn generated_attachment_text_is_not_feedback() {
                 "message":id, "lasts":"once"
             }),
         );
-        if id == "failed-photo" {
-            assert!(result.is_err());
-        } else {
+        if id == "captioned-photo" {
             assert_eq!(pip.read(&result.unwrap()["saved"])["said"], words);
+        } else {
+            assert!(result.is_err());
         }
     }
+}
+
+#[test]
+fn late_file_notices_share_the_message_id_but_are_not_the_caption() {
+    let pip = Pip::new();
+    let caption = "I like this cover";
+    pip.said("book", "nora", "photo", caption, NOON, json!({}));
+    let ask = |id: &str| {
+        let input = json!({
+            "kind":"praise", "about":"Book cover", "did":"Made the cover",
+            "message":id, "lasts":"once"
+        });
+        pip.call("book", input)
+    };
+    let notices = [
+        "[the file from their earlier message, here now]",
+        "[the file from their earlier message never came; tell them, so they can send it again]",
+    ];
+    for (n, text) in notices.iter().enumerate() {
+        let key = format!("late-file:bb:msg:photo:{n}");
+        let journal = format!("imessage:imessage:{key}");
+        let payload = json!({"params":{
+            "transport":"imessage", "conversation_id":"book", "sender_external_id":"nora@example.test",
+            "content_blocks":[{"kind":"text","text":text}], "transport_meta":{"message_id":"photo"},
+            "sent_at":NOON, "idempotency_key":key
+        }});
+        pip.store
+            .record_inbound(
+                &InboundEvent {
+                    idempotency_key: &journal,
+                    transport: "imessage",
+                    payload: &payload,
+                },
+                NOON,
+            )
+            .unwrap();
+        assert!(ask(&journal).is_err());
+    }
+    let receipt = ask("photo").unwrap();
+    assert_eq!(pip.read(&receipt["saved"])["said"], caption);
 }
 
 #[test]
