@@ -3023,7 +3023,10 @@ async function runCountedTurn(
         if (invalidCall) {
           streamCallbackBuffer?.discard()
           const unadvertisedCall = validatedCalls.find((entry) => !callableToolNames.has(entry.call.name))
-          const refusedForEarlierFailure = unadvertisedCall !== undefined && forcingHistoricalEffect && stepReportIteration === null && [...candidateActiveTools, ...deferralPool].some((tool) => tool.function.name === unadvertisedCall.call.name)
+          // A tool whose server is still starting counts as another change too: once refused, the next call to it waits for the server.
+          const heldBack = (name: string) => !callableToolNames.has(name)
+            && ([...candidateActiveTools, ...deferralPool].some((tool) => tool.function.name === name) || (!refusedAnotherChange && missingServerFor(name) !== undefined))
+          const refusedForEarlierFailure = forcingHistoricalEffect && stepReportIteration === null && validatedCalls.some((entry) => heldBack(entry.call.name))
           if (refusedForEarlierFailure) refusedAnotherChange = true
           const waitsForServer = validatedCalls.some((entry) => missingServerFor(entry.call.name))
           const rejections: string[] = []
