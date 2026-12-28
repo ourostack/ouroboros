@@ -6612,6 +6612,7 @@ mod tests {
                 ),
             );
             doctor_report::report_with(
+                None,
                 daemon,
                 agent,
                 probe,

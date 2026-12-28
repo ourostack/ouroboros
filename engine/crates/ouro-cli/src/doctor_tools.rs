@@ -27,7 +27,7 @@ enum State {
     Optional(&'static str),
 }
 
-pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
+pub(crate) fn missing(daemon: &Daemon, home: Option<&Path>) -> Vec<Missing> {
     let agent = &daemon.bundle().agent;
     let ear = voice_note_transcriber(&daemon.bundle().root().join("state"));
     let mut found = Vec::new();
@@ -57,7 +57,7 @@ pub(crate) fn missing(daemon: &Daemon) -> Vec<Missing> {
     let how = "get it from cli.github.com, then `gh auth login`";
     let gh = ear.tools.find("gh").is_err();
     add("gh", "reading GitHub", gh.then_some(State::Optional(how)));
-    let no_ouro = crate::user_home_dir().is_some_and(|h| !h.join(".ouro-cli/bin/ouro").exists());
+    let no_ouro = home.is_some_and(|h| !h.join(".ouro-cli/bin/ouro").exists());
     let how = "`npx ouro.bot@latest` installs it";
     let ouro = (no_ouro && agent.vault.email.is_some()).then_some(State::Optional(how));
     add(
@@ -78,6 +78,7 @@ pub(crate) struct OneMac {
 /// `copies` is what the report says of the agent's machines.
 pub(crate) fn one_mac(
     daemon: &Daemon,
+    home: Option<&Path>,
     status: Option<&Value>,
     copies: &Value,
     probe: bool,
@@ -85,7 +86,7 @@ pub(crate) fn one_mac(
     let senses = &daemon.bundle().agent.senses;
     let texts = senses.get("imessage").is_some_and(|s| s.enabled);
     let people = texts.then(|| whereabouts(status, copies)).flatten();
-    let chats = crate::user_home_dir().and_then(|home| read_chat(&home, copies, probe, texts));
+    let chats = home.and_then(|home| read_chat(home, copies, probe, texts));
     people.into_iter().chain(chats).collect()
 }
 

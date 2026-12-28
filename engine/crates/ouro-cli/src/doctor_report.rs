@@ -9,17 +9,25 @@
 
 use ouro_core::ouro_cli::{agent_word, shell_word};
 use ouro_daemon::credentials::SECOND_COPILOT;
+use ouro_daemon::heart::launchd;
 use ouro_daemon::providers::{LaneProbe, Silence, lane_probe_diagnostics};
 use ouro_daemon::{Daemon, HABIT_CANNOT_RUN, nerves::imessage_health};
 use ouro_mind::{Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
+use std::path::Path;
 
 /// Every finding a doctor report can hold, gathered: bundle, lanes and their live `/models`
 /// offer, plugins, sandbox, launchd, each enabled sense and stuck runtime work.
 /// With `probe`, each model in each lane's chain is also called once, live, and each green
 /// sense runs its own round trip ([`probe_senses`]).
 pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
+    report_in(crate::user_home_dir().as_deref(), daemon, agent, probe)
+}
+
+/// [`report`] for a machine whose home is `home`.
+pub(crate) fn report_in(home: Option<&Path>, daemon: &Daemon, agent: &str, probe: bool) -> Value {
     report_with(
+        home,
         daemon,
         agent,
         probe,
@@ -29,7 +37,40 @@ pub(crate) fn report(daemon: &Daemon, agent: &str, probe: bool) -> Value {
     )
 }
 
+/// How `ouro-v2` and `ouro` keep themselves up to date on this machine.
+fn add_updates(
+    daemon: &Daemon,
+    home: Option<&Path>,
+    launchctl: launchd::Runner<'_>,
+    data: &mut Value,
+) {
+    let installed = std::env::current_exe()
+        .ok()
+        .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
+        .and_then(|record| record.tag);
+    let update = crate::auto_update::line(
+        daemon.bundle().agent.auto_update,
+        installed.as_deref(),
+        &crate::auto_update::read_state(home),
+        crate::updater::default_install_dir()
+            .ok()
+            .and_then(|dir| crate::previous::hold(&dir, daemon.clock().now_ms()))
+            .as_ref(),
+    );
+    if !update.ok {
+        data["ok"] = json!(false);
+    }
+    data["auto_update"] = update.to_json();
+    if let Some(ouro) = home.and_then(|home| crate::ouro_update::line(home, launchctl)) {
+        if !ouro.ok {
+            data["ok"] = json!(false);
+        }
+        data["auto_update_ouro"] = ouro.to_json();
+    }
+}
+
 pub(super) fn report_with(
+    home: Option<&Path>,
     daemon: &Daemon,
     agent: &str,
     probe: bool,
@@ -68,31 +109,7 @@ pub(super) fn report_with(
         }
         crate::doctor_fix::add_findings(&mut data, &[failed]);
     }
-    let installed = std::env::current_exe()
-        .ok()
-        .and_then(|exe| ouro_daemon::installation::Record::read(&exe))
-        .and_then(|record| record.tag);
-    let update = crate::auto_update::line(
-        daemon.bundle().agent.auto_update,
-        installed.as_deref(),
-        &crate::auto_update::read_state(),
-        crate::updater::default_install_dir()
-            .ok()
-            .and_then(|dir| crate::previous::hold(&dir, daemon.clock().now_ms()))
-            .as_ref(),
-    );
-    if !update.ok {
-        data["ok"] = json!(false);
-    }
-    data["auto_update"] = update.to_json();
-    if let Some(ouro) = crate::user_home_dir()
-        .and_then(|home| crate::ouro_update::line(&home, &ouro_daemon::heart::launchd::system))
-    {
-        if !ouro.ok {
-            data["ok"] = json!(false);
-        }
-        data["auto_update_ouro"] = ouro.to_json();
-    }
+    add_updates(daemon, home, &launchd::system, &mut data);
     let held = status.as_ref().map(|s| &s["credentials_held"]);
     let over_ssh = std::env::var_os("SSH_CONNECTION").is_some();
     let unoffered: Vec<_> = offers(daemon)
@@ -117,7 +134,7 @@ pub(super) fn report_with(
         // After the probe opened the vault, which makes the second copy.
         if let Some(kept) = UnlockKept::find(
             &agent_cfg.vault,
-            crate::user_home_dir().as_deref(),
+            home,
             daemon.bundle().root(),
             &keychain_has_vault_unlock,
         ) {
@@ -213,8 +230,9 @@ pub(super) fn report_with(
     // An agent on the stand-in model has no work to be missing anything for.
     let real = agent_cfg.outward.provider.as_deref() != Some(crate::SYNTHETIC_PROVIDER);
     if cfg!(target_os = "macos") && real {
-        let missing = crate::doctor_tools::missing(daemon);
-        let one_mac = crate::doctor_tools::one_mac(daemon, status.as_ref(), &data["copies"], probe);
+        let missing = crate::doctor_tools::missing(daemon, home);
+        let one_mac =
+            crate::doctor_tools::one_mac(daemon, home, status.as_ref(), &data["copies"], probe);
         let tools = crate::doctor_tools::line(&missing);
         if !tools.ok || one_mac.iter().any(|t| !t.line.ok) {
             data["ok"] = json!(false);
@@ -2814,6 +2832,46 @@ mod tests {
         keychain_has: &dyn Fn(&str) -> bool,
     ) -> Option<Diagnostic> {
         UnlockKept::find(vault, home, bundle, keychain_has)?.custody(agent, bundle)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_ouro_update_is_red_only_in_the_home_it_failed_in() {
+        let home = |ok: bool| {
+            let home = tempfile::tempdir().unwrap();
+            let root = home.path().join("AgentBundles/me.ouro");
+            std::fs::create_dir_all(root.join("psyche")).unwrap();
+            std::fs::create_dir_all(home.path().join(".ouro-cli/bin")).unwrap();
+            let write = |file: &str, text: String| {
+                std::fs::write(home.path().join(file), text).unwrap();
+            };
+            let lane = json!({"provider": "synthetic", "model": "m"});
+            let agent = json!({"name": "me", "outward": lane, "inner": lane});
+            write("AgentBundles/me.ouro/agent.json", agent.to_string());
+            write("AgentBundles/me.ouro/psyche/SOUL.md", "hi".into());
+            let meta = json!({"engine": "rust-v2"});
+            write("AgentBundles/me.ouro/bundle-meta.json", meta.to_string());
+            write(".ouro-cli/bin/ouro", String::new());
+            let kept = crate::ouro_update::Kept {
+                at_ms: ouro_core::Clock::now_ms(&ouro_core::SystemClock),
+                ok,
+                says: "npm said so".into(),
+                ..Default::default()
+            };
+            let kept = serde_json::to_string(&kept).unwrap();
+            write(".ouro-cli/auto-update-ouro.json", kept);
+            home
+        };
+        let (failed, fine) = (home(false), home(true));
+        let daemon = Daemon::open(failed.path().join("AgentBundles/me.ouro")).unwrap();
+        let read = |home: &Path| {
+            let mut data = json!({"ok": true});
+            let no_job = |_: &str, _: &[&str]| Err("no such job".to_string());
+            add_updates(&daemon, Some(home), &no_job, &mut data);
+            (data["ok"].clone(), data["auto_update_ouro"]["ok"].clone())
+        };
+        assert_eq!(read(failed.path()), (json!(false), json!(false)));
+        assert_eq!(read(fine.path()), (json!(true), json!(true)));
     }
 
     #[test]

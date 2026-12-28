@@ -517,10 +517,9 @@ fn state_dir() -> Option<PathBuf> {
     crate::user_home_dir().map(|home| home.join(".ouro-cli"))
 }
 
-/// What the job last kept, or nothing.
-pub(crate) fn read_state() -> State {
-    state_dir()
-        .and_then(|dir| std::fs::read_to_string(dir.join("auto-update.json")).ok())
+/// What the job last kept in `home`, or nothing.
+pub(crate) fn read_state(home: Option<&Path>) -> State {
+    home.and_then(|home| std::fs::read_to_string(home.join(".ouro-cli/auto-update.json")).ok())
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
