@@ -686,10 +686,10 @@ def update(hours, minutes):
     """The installed build updates itself while two turns are always running. `hours` is how long
     the release has been waiting already; `minutes` how long to watch."""
     home = pathlib.Path.home()
-    a = Agent(senses=False, home=home, update=True)
+    a = Agent(senses=False, home=home, update=False)
     kept = home / ".ouro-cli/auto-update.json"
     kept.parent.mkdir(exist_ok=True)
-    kept.write_text(json.dumps({"candidate": "v2-2.0.24", "seen_ms": int((time.time() - hours * 3600) * 1000), "failed": None}))
+    waiting = lambda: kept.write_text(json.dumps({"candidate": "v2-2.0.24", "seen_ms": int((time.time() - hours * 3600) * 1000), "failed": None}))
     ended = threading.Event()
     asked, finals = {}, {}
 
@@ -738,19 +738,26 @@ def update(hours, minutes):
     try:
         before = installed()
         subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", plist], check=True)
-        until("the daemon", lambda: commit(status()), 90)
+        if not until("the daemon", lambda: status().get("data", {}).get("daemon_running"), 120):
+            raise RuntimeError("the daemon did not start")
         was = commit(status())
         log("status:", json.dumps(status())[:1500])
         said = {}
         for name in ("long1", "long2"):
             threading.Thread(target=lambda n=name: said.update({n: a.ask(f"DO:{n}", n, limit=7200)[-800:]}), daemon=True).start()
-        until("both turns", lambda: len(asked) == 2, 60)
+        turns = lambda: json.dumps(status().get("data", {}).get("active_turns"))
+        if not until("both turns in the daemon", lambda: all(n in turns() for n in ("long1", "long2")), 60):
+            raise RuntimeError("the turns are not in the daemon: " + turns())
+        log("active turns:", turns()[:600])
+        waiting()
+        config = a.root / "agent.json"
+        config.write_text(json.dumps({**json.loads(config.read_text()), "autoUpdate": True}))
         log("update --at-lull:", a.ouro("update", "--at-lull")[:600])
         end, seen, moved = time.time() + minutes * 60, None, None
         while time.time() < end:
             now = (installed(), commit(status()), update_line(), kept.read_text() if kept.exists() else None)
             if now != seen:
-                log("installed, running, doctor's update line, kept:", *now)
+                log("installed, running, doctor's update line, kept:", *now, "active turns:", turns()[:400])
                 seen = now
             if now[0] != before and now[1] not in (None, was) and not moved:
                 moved = round(time.time() - T0)
