@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { spawn, type ChildProcess } from "node:child_process"
 import { once } from "node:events"
 
-import { commandsAreLeftRunning, endWithUs, groupRemains, leaveCommandsRunning, listProcesses, parseProcStat, parsePsRow, stopProcessTree } from "../../repertoire/stop-process-tree"
+import { commandsAreLeftRunning, endWithUs, groupRemains, leaveCommandsRunning, listProcesses, parseProcStat, parsePsRow, processTree, stopProcessTree } from "../../repertoire/stop-process-tree"
 
 const started: ChildProcess[] = []
 afterEach(() => {
@@ -121,6 +121,13 @@ describe.skipIf(process.platform === "win32")("stopping a command and what it st
 })
 
 describe("reading the process list", () => {
+  it("finds all a command holds, even through the group of something below it whose parent has ended", () => {
+    const row = (pid: number, parent: number, group: number, ended = false) => ({ pid, parent, group, ended })
+    // 10 runs `timeout` (11), which leads a group. In it an `ouro up` (12) lost its parent and started a daemon (13).
+    const rows = [row(13, 12, 13), row(12, 1, 11), row(11, 10, 11), row(10, 5, 10), row(5, 1, 5), row(14, 10, 10, true), row(20, 1, 20)]
+    expect([...processTree(10, rows)].sort()).toEqual([10, 11, 12, 13])
+  })
+
   it("reads a Linux row whose name holds spaces and brackets", () => {
     expect(parseProcStat("812 (tricky) name) S 40 41 42 0")).toEqual({ pid: 812, parent: 40, group: 41, ended: false })
     expect(parseProcStat("813 (sh) Z 40 41 42 0").ended).toBe(true)

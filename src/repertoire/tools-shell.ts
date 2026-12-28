@@ -6,6 +6,7 @@ import { spawnBackgroundShell, getShellSession, listShellSessions, tailShellSess
 import { getAgentName, getAgentRoot, loadAgentConfig } from "../heart/identity";
 import { emitNervesEvent } from "../nerves/runtime";
 import type { ToolContext, ToolDefinition } from "./tools-base";
+import { habitCommandStarted, habitCommandsHaveEnded } from "./habit-commands";
 import { commandsAreLeftRunning, endWithUs, groupRemains, stopProcessTree } from "./stop-process-tree";
 import { withCode } from "./tool-error-code";
 import { assertRelationshipToolOwner } from "./tool-arguments";
@@ -29,8 +30,8 @@ type ShellCallback = (error: (Error & ShellFailure) | null, stdout: string, stde
 const TASKKILL_MS = 10_000
 
 // exec can't create a private process group. Killing just its shell leaves children running with the pipes open.
-function runTurnCommand(command: string, cwd: string, timeout: number, signal: AbortSignal, finish: ShellCallback): void {
-  if (signal.aborted) {
+function runTurnCommand(command: string, cwd: string, timeout: number, signal: AbortSignal, habit: { agent: string; name: string } | undefined, finish: ShellCallback): void {
+  if (signal.aborted || (habit && habitCommandsHaveEnded())) {
     finish(Object.assign(new Error(), { code: "ABORT_ERR" }), "", "")
     return
   }
@@ -86,6 +87,8 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
     stopProcessTree(pid).then(settle, stopFailed)
   }
   const cancel = () => { if (!commandsAreLeftRunning()) stop("ABORT_ERR") }
+  // Unlike a chat's, a habit's command never outlives a planned stop.
+  const habitOver = habit && grouped && child.pid ? habitCommandStarted(habit.agent, habit.name, child.pid, () => stop("ABORT_ERR")) : undefined
   const timer = timeout === 0 ? undefined : setTimeout(() => stop("ETIMEDOUT"), timeout)
   signal.addEventListener("abort", cancel, { once: true })
   const collect = (stream: NodeJS.ReadableStream | null) => {
@@ -107,6 +110,7 @@ function runTurnCommand(command: string, cwd: string, timeout: number, signal: A
     ended?.()
     signal.removeEventListener("abort", cancel)
     if (code !== 0) failure ??= Object.assign(new Error(), { code, signal: exitSignal })
+    habitOver?.(!failure?.stopError)
     finish(failure ?? null, stdout(), stderr())
   }
   child.once("close", closed)
@@ -255,7 +259,10 @@ export const shellToolDefinitions: ToolDefinition[] = [
           }
           else resolve(stdout)
         }
-        if (ctx?.signal) return runTurnCommand(a.command, runIn ?? home, timeout, ctx.signal, finish)
+        const habitName = ctx?.habitSession?.habitName
+        const habit = habitName ? { agent: ctx.agentName ?? getAgentName(), name: habitName } : undefined
+        const signal = ctx?.signal ?? (habit ? new AbortController().signal : undefined)
+        if (signal) return runTurnCommand(a.command, runIn ?? home, timeout, signal, habit, finish)
         const child = exec(a.command, { encoding: "utf-8", timeout, cwd: runIn ?? home, maxBuffer: MAX_BUFFER }, finish)
         child.stdin?.end()
       })

@@ -5,6 +5,7 @@ import * as path from "node:path"
 import type { ChildProcess } from "node:child_process"
 import { emitNervesEvent } from "../nerves/runtime"
 import type { PrivateRuntimeWorkerController } from "../senses/private-runtime-worker"
+import { stopHabitCommands } from "../repertoire/habit-commands"
 import { getAgentRoot, runAsAgent } from "./identity"
 import { JobCrashedError, runBesideTurnQueue } from "./turn-execution-lease"
 
@@ -136,6 +137,7 @@ export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | 
   }
   const events = new EventEmitter()
   const stop = new AbortController()
+  let habitsStopped = Promise.resolve()
   let running = 0
   let exited = false
   let crashed = false
@@ -202,13 +204,14 @@ export function startPrivateRuntimeInProcess(agentName: string): ChildProcess | 
           running -= 1
           if (running > 0) return
           if (!stop.signal.aborted || crashed) mark(agentName, false)
-          if (stop.signal.aborted) exit(crashed ? 1 : 0, null)
+          if (stop.signal.aborted) void habitsStopped.then(() => exit(crashed ? 1 : 0, null))
         })
       sent?.(null)
       return true
     },
     kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
       stop.abort(new Error("the daemon is stopping its private runtime"))
+      habitsStopped = stopHabitCommands(agentName)
       if (!crashed) mark(agentName, false) // a stop on purpose, even if a job outlasts it
       if (signal === "SIGKILL") setImmediate(() => exit(null, "SIGKILL"))
       else if (running === 0) setImmediate(() => exit(0, null))

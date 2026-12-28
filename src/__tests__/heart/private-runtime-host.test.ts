@@ -40,6 +40,12 @@ function manager() {
   }
 }
 
+const stopHabitCommands = vi.hoisted(() => vi.fn(async (_agent: string) => undefined))
+vi.mock("../../repertoire/habit-commands", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../repertoire/habit-commands")>(),
+  stopHabitCommands,
+}))
+
 describe("a private runtime inside the daemon", () => {
   let home: string
   beforeEach(() => {
@@ -236,6 +242,24 @@ describe("a private runtime inside the daemon", () => {
     giveUp()
     timers.mockRestore()
     expect(restartDaemon).not.toHaveBeenCalled()
+  })
+
+  it("ends its habits' commands before it says it has stopped", async () => {
+    const [job, started, commands] = [gate(), gate(), gate()]
+    stopHabitCommands.mockImplementationOnce(() => commands.opened as Promise<undefined>)
+    runPrivateRuntimeTurn.mockImplementation(async () => { started.open(); await job.opened })
+    const child = startPrivateRuntimeInProcess("butler")!
+    const exited = vi.fn()
+    child.once("exit", exited)
+    child.send({ type: "message" })
+    await started.opened
+    child.kill()
+    expect(stopHabitCommands).toHaveBeenLastCalledWith("butler")
+    job.open()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(exited).not.toHaveBeenCalled()
+    commands.open()
+    await vi.waitFor(() => expect(exited).toHaveBeenCalledWith(0, null))
   })
 
   it("asks for a new daemon when that job won't stop, and leaves its mark for it", async () => {
