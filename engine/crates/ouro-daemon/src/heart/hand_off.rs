@@ -253,7 +253,7 @@ pub(crate) fn call(
     ctx: &ToolContext,
 ) -> Result<Value, String> {
     ctx.needs_friend("hand_off")?;
-    let given = |key: &str| input.get(key).is_some_and(|v| !v.is_null());
+    let given = |key: &str| text(input, key).is_some();
     match (given("job"), given("say") || given("id"), given("ask")) {
         (true, false, false) => start(store, now_ms, input, ctx),
         (false, true, false) => say(store, input, ctx),
@@ -293,11 +293,11 @@ fn start(store: &ArcStore, now_ms: u64, input: &Value, ctx: &ToolContext) -> Res
         return Err("`words` is required with `answer_to`: copy what the person wrote".into());
     }
     let tries = match &input["tries"] {
-        Value::Null => 1,
+        // Some models write 0 for a number they don't use.
+        n if n.is_null() || *n == 0 => 1,
         n => n
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n > 0)
             .ok_or("`tries` is how many copies of the job run side by side, from 1")?,
     };
     let asker = ouro_hands::chat_of(Some(store), ctx);
