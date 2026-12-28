@@ -290,7 +290,7 @@ pub(crate) fn truncate_summary(redacted: &str) -> String {
     if trimmed.chars().count() <= MAX_SUMMARY_CHARS {
         return trimmed.to_string();
     }
-    format!("{}…", cut_before_key(trimmed, MAX_SUMMARY_CHARS))
+    format!("{}...", cut_before_key(trimmed, MAX_SUMMARY_CHARS))
 }
 
 pub(crate) fn report_is_paid_turn(report: &TurnReport) -> bool {
