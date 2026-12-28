@@ -547,12 +547,11 @@ export function createMcpServer(options: McpServerOptions): McpServer {
         // it into this agent's toolset for the turn. Per-turn parameter data only.
         ...(runtimeMcp ? { runtimeMcp } : {}),
       })
-      /* v8 ignore next -- branch: ?? fallback for empty daemon response @preserve */
-      const text = response.message ?? "(empty response)"
       if (!response.ok) {
-        writeToolError(request, toolName, "turn-failed", text)
+        writeToolError(request, toolName, "turn-failed", response.error ?? response.message ?? "The daemon gave no reason.")
         return
       }
+      const text = response.message ?? "(empty response)"
       writeResponse({
         jsonrpc: "2.0",
         id: request.id!,
@@ -787,7 +786,7 @@ function turnErrors(tool: string, arg: string, argMeans: string): McpErrorCard[]
     { code: `missing-${arg}`, means: `${arg} is empty or missing, so no turn ran.`, fix: `Call ${tool} again with ${arg} set to ${argMeans}.` },
     { code: "daemon-not-running", means: "The Ouro daemon isn't running, so the agent never got this.", fix: `Start it with \`ouro up\` (or \`ouro dev\` in a harness checkout), then call ${tool} again.` },
     { code: "turn-timed-out", means: "The agent's turn ran past 10 minutes; it may still be running and may already have acted.", fix: `Don't call ${tool} again with the same request; call send_message to ask whether it finished, since this session keeps its turns.` },
-    { code: "turn-failed", means: "The agent's turn failed; the line below is the reason.", fix: `If the reason names a provider, credential or vault, the agent's human must fix it (\`ouro doctor\` shows what is wrong); otherwise call ${tool} again once.` },
+    { code: "turn-failed", means: "The agent's turn failed; the line below is the reason.", fix: `If the reason names agent.json, a provider, credential or vault, fix that first or ask the agent's human (\`ouro doctor\` shows what is wrong); otherwise call ${tool} again once.` },
   ]
 }
 
