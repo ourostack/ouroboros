@@ -118,6 +118,35 @@ fn follows_a_trusted_peer_across_every_change_it_missed() {
     assert_eq!(follow(&bundle.files, &third.did, &carried), Ok(None));
 }
 
+/// Another copy of the agent noted something about the peer meanwhile, and git kept both records.
+#[test]
+fn a_followed_key_change_outlives_a_merge_with_another_copy() {
+    let [old, new] = ids();
+    let bundle = Bundle::new(&old.did, "friend");
+    let mut base = bundle.record();
+    base["recordIncarnation"] = json!("one");
+    base["recordGeneration"] = json!(0);
+    base["kind"] = json!("agent");
+    base["_sync"] = json!({"v": 1, "uses": {}, "versions": {},
+        "copies": {"base": {"writes": 0, "tokens": 0, "familiarity": 0}}});
+    let mut other = base.clone();
+    other["recordGeneration"] = json!(1);
+    other["_sync"]["copies"]["b"] = json!({"writes": 1, "tokens": 5, "familiarity": 0});
+    let file = bundle.friend_file("peer");
+    std::fs::write(&file, format!("{base}\n")).unwrap();
+    let carried = json!([KeyHandoff::sign(&old, &new, &at(0))]);
+    assert!(follow(&bundle.files, &new.did, &carried).unwrap().is_some());
+
+    let here = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(here.lines().count(), 1, "git keeps whole lines: {here}");
+    let merged = ouro_core::friend_files::read_friend(&format!("{here}{other}\n"), "peer").unwrap();
+    let ids = merged["externalIds"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "{merged}");
+    assert_eq!(ids[0]["externalId"], new.did);
+    assert_eq!(merged["trustLevel"], "friend");
+    assert_eq!(merged["retiredDids"][&old.did], new.did);
+}
+
 #[test]
 fn moves_nothing_for_a_handoff_it_should_not_follow() {
     let [old, new, thief] = ids();

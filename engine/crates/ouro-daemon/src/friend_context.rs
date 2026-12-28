@@ -19,6 +19,7 @@ use ouro_arc::{
     KIND_OBLIGATIONS, KIND_OBLIGATIONS_INNER, KIND_PACKETS, MAX_MEMORY_LIMIT, MemoryHit,
     MemorySearchOptions, day_from_ms,
 };
+use ouro_core::friend_files::read_friends;
 use ouro_sense_host::friends::ExternalId;
 use serde_json::Value;
 use std::path::Path;
@@ -200,29 +201,12 @@ pub(crate) struct FriendRoster {
 }
 
 impl FriendRoster {
-    /// Reads `<bundle>/friends/*.json` in file-name order; unreadable or non-object files are
+    /// Reads `<bundle>/friends/*.json` in file-name order; files it can't use are
     /// skipped, and a record without an `id` takes its file stem.
     pub(crate) fn load(bundle_root: &Path) -> Self {
         let mut entries = Vec::new();
-        let Ok(rd) = std::fs::read_dir(bundle_root.join("friends")) else {
-            return Self { entries };
-        };
-        let mut files: Vec<_> = rd.flatten().map(|e| e.path()).collect();
-        files.sort();
-        for path in files {
-            if !path.is_file()
-                || path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_none_or(|e| !e.eq_ignore_ascii_case("json"))
-            {
-                continue;
-            }
-            let Some(profile) = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .filter(Value::is_object)
-            else {
+        for (path, record) in read_friends(&bundle_root.join("friends")) {
+            let Ok(profile) = record else {
                 continue;
             };
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");

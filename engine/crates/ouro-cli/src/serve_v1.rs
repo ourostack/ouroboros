@@ -5,6 +5,7 @@
 //! down. `--friend` binds the conversation to a friend record, as v1's did.
 
 use ouro_core::exec::effective_trust;
+use ouro_core::friend_files::read_friends;
 use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::{OsRng, Trust, random_hex};
 use ouro_daemon::{ControlClient, Daemon, DaemonDescriptor, TrustSource, read_descriptor};
@@ -46,15 +47,8 @@ pub struct FriendBinding {
 pub fn resolve_friend(bundle_root: &Path, raw: &str) -> FriendBinding {
     let raw = raw.trim();
     let local = raw.strip_prefix("local-").unwrap_or(raw);
-    let records = std::fs::read_dir(bundle_root.join("friends"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .filter_map(|t| serde_json::from_str::<Value>(&t).ok());
-    for record in records {
+    let records = read_friends(&bundle_root.join("friends"));
+    for record in records.into_iter().filter_map(|(_, record)| record.ok()) {
         let Some(id) = record["id"].as_str() else {
             continue;
         };
