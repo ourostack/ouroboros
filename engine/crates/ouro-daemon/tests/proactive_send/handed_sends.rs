@@ -527,7 +527,13 @@ fn a_delayed_live_push_cannot_duplicate_a_checkpoint_in_clean_recovery() {
                         .find(|id| id.starts_with("send:"))
                         .unwrap();
                     producer
-                        .steer_active_note("imessage", "bridge", &sent_by("cli:w", LINE), Some(id))
+                        .steer_active_note(
+                            "imessage",
+                            "bridge",
+                            &sent_by("cli:w", LINE),
+                            Some(id),
+                            false,
+                        )
                         .unwrap();
                     Ok(vec![
                         ModelEvent::Block(ContentBlock::tool_use(
