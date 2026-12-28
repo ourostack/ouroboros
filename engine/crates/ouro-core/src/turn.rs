@@ -5993,6 +5993,7 @@ fn rested_anyway(
         before_rest: None,
         replied: false,
         calls: std::slice::from_ref(&call),
+        turn_clock: dctx.turn_clock.as_ref(),
         start: 0,
         results: Vec::new(),
         forced: None,
