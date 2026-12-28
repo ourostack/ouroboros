@@ -2,7 +2,6 @@ import * as fs from "node:fs"
 import * as os from "node:os"
 import * as path from "node:path"
 
-import Database from "better-sqlite3"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { openApprovalStore, type ApprovalStore, type JsonObject, type PrepareApprovalInput } from "../../heart/approval-store"
@@ -19,6 +18,7 @@ import {
   type ApprovalSuspensionCheckpointStore,
   type ApprovalTokenStore,
 } from "../../heart/tool-approval"
+import { openDatabase } from "../../heart/sqlite"
 import { digestJson, validateAdvertisedToolArguments } from "../../repertoire/tool-arguments"
 import { approvalPolicyForToolName, executeTool, preflightToolCall } from "../../repertoire/tools"
 import { shellToolDefinitions } from "../../repertoire/tools-shell"
@@ -28,6 +28,21 @@ import { materializeApprovalTerminal } from "../../heart/session-events"
 import type { McpToolBinding } from "../../repertoire/mcp-manager"
 import { makeMcpView, MCP_CONTEXT, shutdownMcpFixtures } from "../repertoire/mcp-fixture"
 import { telegramApprovalDecisionBarrierHooks } from "../../senses/telegram-approval-runtime"
+
+// Every case opens its own approval database in a temp folder that afterEach removes, and nothing here
+// simulates a power cut. Skipping the wait for the disk keeps the real schema, transactions and WAL,
+// and stops a busy runner's disk from using up a case's time limit.
+vi.mock("../../heart/sqlite", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../heart/sqlite")>()
+  return {
+    ...actual,
+    openDatabase: (filename: string, options?: Parameters<typeof actual.openDatabase>[1]) => {
+      const database = actual.openDatabase(filename, options)
+      if (!options?.readonly) database.pragma("synchronous = OFF")
+      return database
+    },
+  }
+})
 
 const UUID = "11111111-1111-4111-8111-111111111111"
 const BASE_REVISION = "d".repeat(64)
@@ -206,7 +221,7 @@ function expectLiveContext(context: any, fixture: ReturnType<typeof ready>): voi
 function resignCheckpointEvidence(fixture: ReturnType<typeof ready>): void {
   const checkpoint = fixture.checkpoints.records.get(UUID)!
   checkpoint.checkpointDigest = digestApprovalSuspensionCheckpointPayload(checkpoint)
-  const database = new Database(fixture.databasePath)
+  const database = openDatabase(fixture.databasePath)
   const row = database.prepare("SELECT record_json FROM approval_actions WHERE approval_id = ?").get(UUID) as { record_json: string }
   const record = JSON.parse(row.record_json)
   record.checkpointDigest = checkpoint.checkpointDigest
@@ -845,7 +860,7 @@ describe("approval decision and crash-safe execution", () => {
     ["boolean", true],
   ])("fails closed on structurally corrupt recovered arguments: %s", async (_label, argumentsValue) => {
     const fixture = ready()
-    const database = new Database(fixture.databasePath)
+    const database = openDatabase(fixture.databasePath)
     const row = database.prepare("SELECT record_json FROM approval_actions WHERE approval_id = ?").get(UUID) as { record_json: string }
     const record = JSON.parse(row.record_json)
     record.arguments = argumentsValue
