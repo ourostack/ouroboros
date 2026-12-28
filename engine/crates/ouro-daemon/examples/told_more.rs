@@ -30,7 +30,7 @@ use ouro_core::{
 };
 use ouro_daemon::{Daemon, TurnRequest, build_sense_host, ensure_sense_token};
 use ouro_mind::LaneName;
-use ouro_sense_host::Host;
+use ouro_sense_host::host::Host;
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
     Capabilities, ClientConfig, DeliveryReceipt, InboundParams, NullSink, OutboundParams, RpcError,
