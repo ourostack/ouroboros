@@ -2610,7 +2610,11 @@ fn a_daemon_frozen_with_sigstop_is_brought_back_by_its_minder() {
         .unwrap()
         .unwrap();
     let told = store.list_scheduled_tasks().unwrap();
-    assert_eq!(told.iter().filter(|t| t.prompt == summary).count(), 1);
+    assert_eq!(
+        told.iter().filter(|t| t.prompt == summary).count(),
+        1,
+        "{told:#?}"
+    );
     assert_ne!(back.pid, frozen.pid);
     assert!(
         ouro_daemon::ControlClient::from_descriptor(&back)
