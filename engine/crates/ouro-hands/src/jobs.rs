@@ -346,6 +346,7 @@ mod tests {
                     command: "test".into(),
                     sandbox_profile: "test".into(),
                     log_path: "out.log".into(),
+                    source: Source::default(),
                 })
                 .unwrap();
         };
