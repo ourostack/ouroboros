@@ -280,17 +280,9 @@ fn planned(commands: &str, agent: &str) -> Duration {
     }
 }
 
-/// Whether planned work on `peer`'s machine explains `misses` checks without an answer. A loaded
-/// machine may not say at every check, so what it said last holds until it says otherwise.
-fn shipping(
-    seen: &mut Seen,
-    peer: &Peer,
-    misses: u32,
-    commands: &dyn Fn(&str) -> Option<String>,
-) -> bool {
-    if CHECK_EVERY * misses >= READ_EVERY {
-        return false;
-    }
+/// Notes the planned work running on `peer`'s machine. A loaded machine may not say at every check,
+/// so what it said last holds until it says otherwise.
+fn note_work(seen: &mut Seen, peer: &Peer, commands: &dyn Fn(&str) -> Option<String>) {
     if let Some(commands) = commands(&peer.host) {
         let agent = seen.agent.as_deref().unwrap_or(&peer.name);
         let checks = planned(&commands, agent).as_secs() / CHECK_EVERY.as_secs();
@@ -299,7 +291,17 @@ fn shipping(
             seen.worked = seen.misses;
         }
     }
-    misses < seen.planned
+}
+
+/// Whether planned work explains `waited` checks without an answer.
+fn shipping(seen: &Seen, waited: u32) -> bool {
+    CHECK_EVERY * waited < READ_EVERY && waited < seen.planned
+}
+
+/// Whether planned work ended so lately that the new daemon may still be coming up. A restart ends
+/// once its senses are loaded, so the peer then gets as long to answer as any silence.
+fn settling(seen: &Seen) -> bool {
+    seen.planned == 0 && seen.worked > 0 && seen.misses - seen.worked < DARK_AFTER
 }
 
 /// Whether one of these command lines is the process that replaces `agent`'s daemon: what
@@ -579,6 +581,21 @@ pub fn observe(
         }
         None => {}
     }
+    let silent = seen.misses.saturating_sub(seen.ran_at_miss);
+    let waited = if seen.link_broken {
+        silent
+    } else {
+        seen.misses
+    };
+    // Asked at each check while something may still be said: a short restart shows at only one.
+    let settled = if runs == Some(true) {
+        seen.link_broken
+    } else {
+        seen.dark
+    };
+    if !settled && CHECK_EVERY * waited < READ_EVERY {
+        note_work(seen, peer, commands);
+    }
     if seen.misses < DARK_AFTER {
         return None;
     }
@@ -591,12 +608,7 @@ pub fn observe(
             seen.planned = 0;
             return None;
         }
-        if shipping(seen, peer, seen.misses, commands) {
-            return None;
-        }
-        // A restart ends once its senses are loaded, so they get as long to answer as any silence.
-        let ended = seen.planned == 0 && seen.worked > 0;
-        if ended && seen.misses - seen.worked < DARK_AFTER {
+        if shipping(seen, waited) || settling(seen) {
             return None;
         }
         // Told already where to look, which the daemon's answer doesn't change.
@@ -611,16 +623,17 @@ pub fn observe(
         seen.daemon_down |= down;
         return None;
     }
-    let silent = seen.misses.saturating_sub(seen.ran_at_miss);
     // A daemon that keeps crashing is caught running now and then, so how often it was down counts
     // too, and a peer nothing was said of yet isn't left in doubt for long.
-    let (gone, waited) = if seen.link_broken {
-        (silent >= hold || seen.down >= DARK_AFTER, silent)
+    let gone = if seen.link_broken {
+        silent >= hold || seen.down >= DARK_AFTER
     } else {
         let unsettled = seen.misses >= 2 * DARK_AFTER;
-        (silent >= DARK_AFTER || down || unsettled, seen.misses)
+        silent >= DARK_AFTER || down || unsettled
     };
-    if runs == Some(true) || !gone || shipping(seen, peer, waited, commands) {
+    // Right after planned work, a machine that could say until now has a daemon slow to come up.
+    let slow = runs.is_none() && seen.ran + seen.down > 0 && settling(seen);
+    if runs == Some(true) || !gone || shipping(seen, waited) || slow {
         return None;
     }
     // Only if that was the last it said: it may have run since, and then gone silent.
