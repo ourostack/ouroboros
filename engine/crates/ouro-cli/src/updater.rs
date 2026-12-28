@@ -665,7 +665,7 @@ impl ReleaseTransport for HttpsReleaseTransport {
                         resp,
                         &current,
                         self.github_token.is_some(),
-                        SystemClock.now_ms() / 1000,
+                        (SystemClock.now_ms() / 1000) as i64,
                     ));
                 }
                 Err(e) => {
@@ -2211,6 +2211,30 @@ mod tests {
         // A release that can't be read now isn't one that isn't there.
         let err = run_update(&check, &Offline(&transport, "tags/v2-2.0.23")).unwrap_err();
         assert_eq!(err, "connection reset");
+    }
+
+    #[test]
+    fn a_limit_that_runs_out_between_requests_is_not_called_a_missing_release() {
+        struct RunsOut(std::cell::Cell<u32>);
+        impl ReleaseTransport for RunsOut {
+            fn get_json(&self, url: &str) -> Result<Value, String> {
+                self.0.set(self.0.get() + 1);
+                if url.ends_with("tags/v2-") {
+                    return Ok(json!([
+                        {"ref": "refs/tags/v2-alpha.6"},
+                        {"ref": "refs/tags/v2-alpha.7"}
+                    ]));
+                }
+                Err(format!("{RATE_LIMITED} is used up"))
+            }
+            fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>, String> {
+                unreachable!()
+            }
+        }
+        let transport = RunsOut(std::cell::Cell::new(0));
+        let problem = latest_release(&transport, DEFAULT_REPO).unwrap_err();
+        assert!(problem.starts_with(RATE_LIMITED), "{problem}");
+        assert_eq!(transport.0.get(), 2, "it asks no more once refused");
     }
 
     #[test]
