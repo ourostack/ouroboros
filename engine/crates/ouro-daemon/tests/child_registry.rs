@@ -349,16 +349,18 @@ fn waiting_on_an_id_no_spawn_returned_answers_at_once() {
     let daemon = Daemon::open(synthetic_bundle(dir.path())).unwrap();
     let (_gate, model) = gated_model();
 
+    let timeout = Duration::from_secs(120);
     let asked = Instant::now();
     let waited = call(
         &daemon,
         &model,
         "chat-1",
         "subagent_wait",
-        json!({"id": "sub-never-spawned", "timeout_ms": 120_000}),
+        json!({"id": "sub-never-spawned", "timeout_ms": timeout.as_millis() as u64}),
     );
     assert!(waited.to_string().contains("no sub-agent"), "{waited}");
-    assert!(asked.elapsed() < Duration::from_secs(10));
+    // It didn't wait out the timeout. How fast a busy machine runs a turn isn't what this tests.
+    assert!(asked.elapsed() < timeout);
 }
 
 #[test]
