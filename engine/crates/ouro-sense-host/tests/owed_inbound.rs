@@ -350,6 +350,41 @@ fn a_recovery_turn_quotes_the_chats_other_owed_messages_and_answers_by_default()
     stop(d, client);
 }
 
+/// A turn that answers several owed messages has one address, so it names a thread only when they
+/// all answer the same message.
+#[test]
+fn an_owed_turn_names_a_thread_only_when_every_message_is_in_it() {
+    for (first, newest, address) in [
+        (None, Some("t1"), None),
+        (Some("t1"), None, None),
+        (Some("t1"), Some("t2"), None),
+        (Some("t1"), Some("t1"), Some("m2")),
+    ] {
+        let d = start(None, "v1", poisoned_build().0, T15);
+        let (client, _) = connected(&d);
+        for (key, id, thread) in [("e1", "m1", first), ("e2", "m2", newest)] {
+            let mut p = in_group(key, "juno-ext", "Still there?");
+            p.transport_meta["message_id"] = json!(id);
+            if let Some(thread) = thread {
+                p.transport_meta["reply_to"] = json!({"message_id": thread});
+            }
+            send(&d, &client, &p);
+        }
+        assert_eq!(owed(&d), [(GROUP.to_string(), 2)]);
+        let dir = stop(d, client);
+
+        let (runner, seen) = fixed_build();
+        let d = start(Some(dir), "v2", runner, T15 + HOUR);
+        let (client, rec) = connected(&d);
+        wait_for("answered", || sent_to(&rec, GROUP).len() == 1);
+        let to = seen.lock().unwrap().last().unwrap().reply_to.clone();
+        let to = to.expect("the chat can be written to");
+        assert_eq!(to.in_reply_to.as_deref(), address, "{first:?} {newest:?}");
+        assert_eq!(to.message_id.as_deref(), Some("m2"));
+        stop(d, client);
+    }
+}
+
 #[test]
 fn a_later_turn_in_the_chat_is_shown_its_owed_messages_and_answers_them() {
     let (runner, seen) = model(|req| {
