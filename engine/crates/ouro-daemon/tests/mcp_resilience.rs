@@ -1072,6 +1072,14 @@ fn servers_that_can_say_whether_they_are_signed_in_are_asked() {
     let dir = tempfile::tempdir().unwrap();
     let entries = [
         ("in", r#"auth:{"authenticated": true}"#),
+        (
+            "dated",
+            r#"auth:{"authenticated": true, "signInEndsAt": "2027-01-15T08:00:00Z"}"#,
+        ),
+        (
+            "endless",
+            r#"auth:{"authenticated": true, "signInEndsAt": null}"#,
+        ),
         ("out", r#"auth:{"authenticated": false}"#),
         ("odd", "auth:hello"),
         ("refused", "auth:401"),
@@ -1090,6 +1098,8 @@ fn servers_that_can_say_whether_they_are_signed_in_are_asked() {
         mcp.sign_ins(),
         json!({
             "in": {"authenticated": true},
+            "dated": {"authenticated": true, "ends_at": "2027-01-15T08:00:00Z"},
+            "endless": {"authenticated": true, "ends_at": null},
             "out": {"authenticated": false},
             "odd": {"error": "`auth_status` didn't say"},
             "refused": {"error": "401"},
