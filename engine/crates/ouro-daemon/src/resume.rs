@@ -260,12 +260,15 @@ pub(crate) fn bring_back(
         }
         None => return,
     };
-    let opening = step.and_then(|at| history.get(opened(&history[..=at])));
+    let opening = step.and_then(|at| {
+        let asked = &history[..=at];
+        asked.get(opened(asked))
+    });
     let who = opening
         .and_then(turn_context_of)
         .and_then(crate::recent_exchange::when_and_who);
     let note = Message::user_text(format!(
-        "{ANSWERED_LATER} That approval has now been answered. Your step that called `{}` \
+        "{ANSWERED_LATER} It waits no longer: your step that called `{}` \
          follows, with what came of it. Go on from there, and mind what was said since you asked.]",
         waiting.tool_call.name
     ));
@@ -483,6 +486,13 @@ mod tests {
         assert_eq!(own.len(), 5);
         assert_eq!(own[1], asked[1]);
         assert!(own.iter().all(|m| m.text() != "Dry."));
+
+        // A step whose own opening is gone never passes for the turn that came after it.
+        let mut cut = vec![asked[3].clone(), opening("what's the weather", "later")];
+        bring_back(&mut cut, &waiting, Trust::Family, 1);
+        let note = &cut[cut.len() - 2];
+        assert_eq!(turn_key(note), None);
+        assert!(note.text().contains("trust: Family"), "{}", note.text());
     }
 
     #[test]

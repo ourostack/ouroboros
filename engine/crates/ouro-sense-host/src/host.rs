@@ -149,6 +149,15 @@ struct InboundApprovalBinding {
     /// The number its replies start at.
     #[serde(default = "decisions::first_reply")]
     first: usize,
+    /// Whether the chat was known to have it. Only then can a typed reply answer it, but one that
+    /// isn't confirmed may still be the one the person means.
+    #[serde(default = "known_delivered")]
+    delivered: bool,
+}
+
+/// An older version kept only cards the chat was known to have.
+fn known_delivered() -> bool {
+    true
 }
 
 impl InboundApprovalBinding {
@@ -2349,14 +2358,21 @@ impl Host {
         self.settle_cards(&[id], reason);
     }
 
+    /// The cards a message arriving now could be answering: none until one is known to have
+    /// reached the chat, then every one that waits.
     fn capture_approval_bindings(&self, ck: &str) -> IngressApprovalContext {
-        let cards = self.waiting_cards(ck).into_iter().filter(|p| p.delivered);
+        let cards = self.waiting_cards(ck);
+        if !cards.iter().any(|p| p.delivered) {
+            return IngressApprovalContext::NoneOpen;
+        }
         IngressApprovalContext::new(
             cards
+                .into_iter()
                 .map(|p| InboundApprovalBinding {
                     checkpoint_id: p.prompt.checkpoint_id,
                     digest: p.prompt.digest,
                     first: p.first,
+                    delivered: p.delivered,
                 })
                 .collect(),
         )
@@ -3966,8 +3982,8 @@ impl Host {
     }
 
     /// Handles `text` when it reads as a typed answer to an approval card ("3", "approve"), and
-    /// returns whether the turn is settled. Only a card that was open when the message was sent
-    /// can take it, and a word that fits several asks which.
+    /// returns whether the turn is settled. Only a card the chat was known to have when the
+    /// message was sent can take it, and a word that fits several that waited then asks which.
     fn typed_answer(&self, ctx: &mut Ctx<'_>, ck: &str, text: &str) -> Option<bool> {
         let open = self.waiting_cards(ck);
         let now = self.now();
@@ -3979,9 +3995,10 @@ impl Host {
         let several = meant.len() > 1;
         let waiting: Vec<_> = open
             .iter()
-            .filter(|p| p.delivered && meant.iter().any(|b| b.is(p)))
+            .filter(|p| meant.iter().any(|b| b.is(p)))
             .collect();
-        if let ([pending], false) = (waiting.as_slice(), several) {
+        let known = meant.iter().all(|b| b.delivered) && waiting.iter().all(|p| p.delivered);
+        if let ([pending], false, true) = (waiting.as_slice(), several, known) {
             let action = compose::match_reply(&pending.ui, pending.first, text)?;
             let decision = if action.id == "approve" {
                 Decision::Granted

@@ -554,12 +554,19 @@ fn wrote_already(cfg: &mut TurnConfig, sent: &[Delivered]) {
 
 /// What the turn answering `req` is told of each call in its session that still waits for a
 /// person's approval, so it neither makes the call again nor takes it for dropped. A guest hears
-/// only of calls asked for with no more trust than theirs.
-fn still_waiting(store: &ArcStore, req: &TurnRequest, now_ms: u64) -> Result<Vec<String>> {
+/// only of calls asked for with no more trust than theirs. `answered` is the approval the turn
+/// goes on from, if it does.
+fn still_waiting(
+    store: &ArcStore,
+    req: &TurnRequest,
+    answered: Option<&str>,
+    now_ms: u64,
+) -> Result<Vec<String>> {
     Ok(store
         .list_approvals(Some(now_ms))?
         .iter()
         .filter(|cp| cp.session_id == req.session && cp.stage.is_pending())
+        .filter(|cp| answered != Some(cp.id.as_str()))
         .filter(|cp| !req.trust.is_guest() || cp.asker_trust <= req.trust)
         .map(|cp| {
             format!(
@@ -6660,7 +6667,7 @@ impl Daemon {
             self.volatile_context(req)
         } else {
             let mut evidence = self.turn_evidence(req);
-            for line in still_waiting(&shared.arc, req, self.clock.now_ms())? {
+            for line in still_waiting(&shared.arc, req, None, self.clock.now_ms())? {
                 push_line(&mut evidence, &line);
             }
             evidence
@@ -7443,8 +7450,9 @@ impl Daemon {
         let origin = checkpoint
             .as_ref()
             .and_then(|cp| resume::asked_at(&history, cp));
-        let opened = resume::opened(origin.map_or(&history[..], |i| &history[..=i]));
-        let original_key = history
+        let asked = origin.map_or(&history[..], |i| &history[..=i]);
+        let opened = resume::opened(asked);
+        let original_key = asked
             .get(opened)
             .and_then(resume::turn_key)
             .map(str::to_owned);
@@ -7592,8 +7600,14 @@ impl Daemon {
             req.trust,
             &cancel,
         );
+        let answered = Some(answer.checkpoint_id.as_str());
+        let mut others = match still_waiting(&shared.arc, req, answered, self.clock.now_ms()) {
+            Ok(others) => others,
+            Err(err) => return early_err(err),
+        };
         let mut news = |history: &[Message]| {
             let mut news = waiting(history)?;
+            news.append(&mut others);
             news.extend(own_jobs.news(history));
             let said = view.news(self.clock.now_ms());
             news.extend(said.map(|text| self.redactor.redact(&text)));
