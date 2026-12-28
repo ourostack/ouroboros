@@ -404,10 +404,10 @@ impl ouro_core::ModelExecutor for Scripted {
     }
 }
 
-fn thinker(dir: &Path, model: &str) -> ouro_daemon::Daemon {
+fn thinker(dir: &Path, provider: &str, model: &str) -> ouro_daemon::Daemon {
     let root = dir.join("thinker.ouro");
     std::fs::create_dir_all(root.join("psyche")).unwrap();
-    let lane = json!({"provider": "synthetic", "model": model, "effort": "low"});
+    let lane = json!({"provider": provider, "model": model, "effort": "low"});
     let agent = json!({"name": "thinker", "outward": lane, "inner": lane});
     std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
     std::fs::write(root.join("psyche/SOUL.md"), "I keep promises.").unwrap();
@@ -424,7 +424,7 @@ fn pip_asks(d: &ouro_daemon::Daemon, model: &Scripted) -> String {
 #[test]
 fn a_turn_can_raise_its_own_effort() {
     let dir = tempfile::tempdir().unwrap();
-    let d = thinker(dir.path(), "synthetic-1");
+    let d = thinker(dir.path(), "synthetic", "synthetic-1");
     let model = Scripted::new(vec![
         ("set_effort", json!({"effort": "high"})),
         ("list_skills", json!({})),
@@ -434,7 +434,9 @@ fn a_turn_can_raise_its_own_effort() {
     ]);
     let said = pip_asks(&d, &model);
     assert!(
-        said.contains("Effort is high for your next step, then low again."),
+        said.contains(
+            "Effort on synthetic-1 is high for your next step, then back to what it was."
+        ),
         "{said}"
     );
     let (low, medium, high) = (Some(Effort::Low), Some(Effort::Medium), Some(Effort::High));
@@ -444,7 +446,7 @@ fn a_turn_can_raise_its_own_effort() {
 #[test]
 fn the_next_turn_starts_from_the_lanes_setting() {
     let dir = tempfile::tempdir().unwrap();
-    let d = thinker(dir.path(), "synthetic-1");
+    let d = thinker(dir.path(), "synthetic", "synthetic-1");
     let model = Scripted::new(vec![(
         "set_effort",
         json!({"effort": "high", "for": "turn"}),
@@ -457,18 +459,22 @@ fn the_next_turn_starts_from_the_lanes_setting() {
 
 #[test]
 fn a_model_without_effort_says_so() {
-    let dir = tempfile::tempdir().unwrap();
-    let d = thinker(dir.path(), "gpt-4o");
-    let model = Scripted::new(vec![("set_effort", json!({"effort": "high"}))]);
-    let said = pip_asks(&d, &model);
-    assert!(said.contains("gpt-4o has no effort setting"), "{said}");
-    assert_eq!(model.efforts(), [Some(Effort::Low); 2]);
+    // The second model may have one, but its provider's requests carry none.
+    for (provider, name) in [("openai", "gpt-4o"), ("minimax", "MiniMax-M3")] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = thinker(dir.path(), provider, name);
+        let model = Scripted::new(vec![("set_effort", json!({"effort": "high"}))]);
+        let said = pip_asks(&d, &model);
+        let none = format!("{name} has no effort setting");
+        assert!(said.contains(&none), "{said}");
+        assert_eq!(model.efforts(), [Some(Effort::Low); 2]);
+    }
 }
 
 #[test]
 fn a_childs_effort_is_its_own() {
     let dir = tempfile::tempdir().unwrap();
-    let d = thinker(dir.path(), "synthetic-1");
+    let d = thinker(dir.path(), "synthetic", "synthetic-1");
     let model = Arc::new(Scripted::new(vec![
         ("set_effort", json!({"effort": "high", "for": "turn"})),
         ("subagent_spawn", json!({"task": "Look at Kit's list."})),

@@ -8,13 +8,15 @@ use serde_json::{Value, json};
 
 /// Answers for the model and effort setting a turn, or a child it starts, runs with.
 pub struct EffortTool {
+    provider: String,
     model: String,
     usual: Option<Effort>,
 }
 
 impl EffortTool {
-    pub fn new(model: &str, usual: Option<Effort>) -> Self {
+    pub fn new(provider: Option<&str>, model: &str, usual: Option<Effort>) -> Self {
         Self {
+            provider: provider.unwrap_or_default().into(),
             model: model.into(),
             usual,
         }
@@ -42,13 +44,18 @@ impl ToolExecutor for EffortTool {
         let Some(asked) = call.input["effort"].as_str().and_then(Effort::parse) else {
             return ToolOutcome::error("`effort` is low, medium, high, xhigh or max.");
         };
+        let usual = self.usual.map_or("the model's default", Effort::as_str);
         let span = match &call.input["for"] {
-            Value::Null => "your next step",
-            Value::String(s) if s.is_empty() || s == "step" => "your next step",
-            Value::String(s) if s == "turn" => "the rest of this turn",
+            Value::String(s) if s == "turn" => {
+                format!("the rest of this turn. Your next turn starts from {usual}")
+            }
+            Value::Null => "your next step, then back to what it was".into(),
+            Value::String(s) if s.is_empty() || s == "step" => {
+                "your next step, then back to what it was".into()
+            }
             _ => return ToolOutcome::error("`for` is step or turn."),
         };
-        let Some(taken) = effort_taken(&self.model, asked) else {
+        let Some(taken) = effort_taken(&self.provider, &self.model, asked) else {
             return ToolOutcome::error(format!(
                 "{} has no effort setting, so nothing changed. Carry on without it.",
                 self.model
@@ -57,11 +64,11 @@ impl ToolExecutor for EffortTool {
         let nearest = if taken == asked.as_str() {
             String::new()
         } else {
-            format!(" ({} has no {})", self.model, asked.as_str())
+            format!(" (it has no {})", asked.as_str())
         };
-        let usual = self.usual.map_or("the model's default", Effort::as_str);
         ToolOutcome::ok(format!(
-            "Effort is {taken}{nearest} for {span}, then {usual} again."
+            "Effort on {} is {taken}{nearest} for {span}.",
+            self.model
         ))
     }
 }

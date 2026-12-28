@@ -1,5 +1,6 @@
 //! Live `/models` discovery with a bounded TTL cache and per-field static fallback.
 
+use crate::chat::OpenAiCompatConfig;
 use crate::transport::{HttpRequest, HttpTransport};
 use crate::wire::{
     anthropic_effort, anthropic_effort_levels, openai_effort, retry_after_hint_ms, send_checked,
@@ -160,10 +161,11 @@ pub fn model_supports_effort(model: &str) -> bool {
     }
 }
 
-/// The level `model` works at when `asked` for an effort: `asked`, or the nearest below it that the
-/// model has. `None` when it has no effort setting.
-pub fn effort_taken(model: &str, asked: Effort) -> Option<String> {
-    if !model_supports_effort(model) {
+/// The level `model` works at when `provider`, as `agent.json` names it, is `asked` for an effort:
+/// `asked`, or the nearest below it that the model has. `None` when no effort reaches it.
+pub fn effort_taken(provider: &str, model: &str, asked: Effort) -> Option<String> {
+    let sent = provider != "minimax" || OpenAiCompatConfig::minimax("", None).send_reasoning_effort;
+    if !sent || !model_supports_effort(model) {
         return None;
     }
     if let Some(levels) = listed(model).and_then(|d| d.supported_reasoning_efforts) {

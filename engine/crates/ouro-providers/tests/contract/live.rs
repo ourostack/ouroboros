@@ -13,7 +13,7 @@ use ouro_core::exec::{
 };
 use ouro_core::message::{ContentBlock, Message};
 use ouro_core::telemetry::NullSink;
-use ouro_providers::catalog::model_supports_effort;
+use ouro_providers::catalog::effort_taken;
 use ouro_providers::{
     AnthropicConfig, BuildContext, CopilotConfig, HttpRequest, HttpResponse, HttpTransport,
     OpenAiCompatConfig, ProviderSettings, ResponsesConfig, TransportError, build_executor,
@@ -210,9 +210,7 @@ pub fn effort_change(
     target: &Target,
     transport: Arc<dyn HttpTransport>,
 ) -> Option<(&'static str, Outcome)> {
-    if !model_supports_effort(&target.model) {
-        return None;
-    }
+    effort_taken(&target.provider, &target.model, Effort::High)?;
     let mut name = "effort_changed_mid_turn_without_earlier_thinking";
     let recording = Arc::new(Recording::new(transport));
     let ctx = BuildContext {

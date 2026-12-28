@@ -1901,6 +1901,7 @@ impl HabitRunner for LiveHabitRunner {
         let tools: Arc<dyn ToolExecutor> = Arc::new(ouro_hands::CompositeTools::new(vec![
             Arc::new(rest),
             Arc::new(crate::hands::effort::EffortTool::new(
+                lane_cfg.provider.as_deref(),
                 &model_name,
                 lane_cfg.effort,
             )),

@@ -7173,8 +7173,17 @@ impl Daemon {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
+        let bundle = self.bundle();
+        let lane = [LaneName::Outward, LaneName::Inner]
+            .into_iter()
+            .find(|lane| lane.as_str() == cfg_preview.lane)
+            .map(|lane| bundle.agent.lane(lane));
         let base: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
-            Arc::new(EffortTool::new(&cfg_preview.model, cfg_preview.effort)),
+            Arc::new(EffortTool::new(
+                lane.and_then(|lane| lane.provider.as_deref()),
+                &cfg_preview.model,
+                cfg_preview.effort,
+            )),
             self.live_tools(shared),
         ]));
         let Some(model) = child_model else {

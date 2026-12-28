@@ -2093,3 +2093,49 @@ fn a_call_has_the_same_key_whenever_the_same_message_is_worked_on() {
     assert_ne!(first, keys(Some("imessage:m2"), ["a1", "a2", "a3"]));
     assert_eq!(keys(None, ["a1", "a2", "a3"]), [None, None, None]);
 }
+
+#[test]
+fn a_chosen_effort_lasts_through_a_cut_off_and_a_pickup() {
+    let set = |id: &str, input: Value| {
+        [
+            Message::assistant(vec![ContentBlock::tool_use(id, SET_EFFORT, input)]),
+            Message::user(vec![ContentBlock::tool_result(id, "ok", false)]),
+        ]
+    };
+    let looked = [
+        Message::assistant(vec![ContentBlock::tool_use("look", "look", json!({}))]),
+        Message::user(vec![ContentBlock::tool_result("look", "seen", false)]),
+    ];
+    let (medium, high) = (Some(Effort::Medium), Some(Effort::High));
+    let mut history = vec![Message::user_text("Nora's puzzle")];
+    history.extend(set("a", json!({"effort": "medium", "for": "turn"})));
+    history.extend(set("b", json!({"effort": "high"})));
+    assert_eq!(chosen_effort(&history, 0), high);
+
+    // The step it was raised for is still under way, wherever the turn is read from.
+    for prompt in [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON] {
+        let mut cut = history.clone();
+        cut.push(Message::user_text(format!("{prompt} And more.")));
+        assert_eq!(chosen_effort(&cut, 0), high, "{prompt}");
+        assert_eq!(chosen_effort(&cut, cut.len() - 1), high, "{prompt}");
+        cut.extend(looked.clone());
+        assert_eq!(chosen_effort(&cut, 0), medium, "{prompt}");
+        // That step is done, so a later pickup doesn't bring its effort back.
+        cut.push(Message::user_text(GO_ON));
+        assert_eq!(chosen_effort(&cut, cut.len() - 1), medium, "{prompt}");
+    }
+    let mut cut_call = history.clone();
+    cut_call.push(looked[0].clone());
+    cut_call.push(Message::user(vec![
+        ContentBlock::tool_result("look", "cut", true),
+        ContentBlock::text(CUT_CALL_PROMPT),
+    ]));
+    assert_eq!(chosen_effort(&cut_call, 0), high);
+
+    // Handing an answer back is a new step of the same turn.
+    history.push(Message::assistant_text("four"));
+    history.push(Message::user_text(ouro_core::waiting::NOT_SENT));
+    assert_eq!(chosen_effort(&history, history.len() - 1), medium);
+    history.push(Message::user_text("Kit's next question"));
+    assert_eq!(chosen_effort(&history, history.len() - 1), None);
+}
