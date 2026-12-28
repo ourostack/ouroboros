@@ -313,7 +313,7 @@ fn plain_messages(messages: &[Message], reply: Option<&ReplyTo>) -> Vec<Said> {
 }
 
 /// Whether the harness, not a person, put `text` on the user side.
-fn harness_wrote(text: &str) -> bool {
+pub(crate) fn harness_wrote(text: &str) -> bool {
     [
         CONTINUE_PROMPT,
         THOUGHT_ONLY_PROMPT,

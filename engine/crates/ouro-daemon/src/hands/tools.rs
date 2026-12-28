@@ -2899,7 +2899,7 @@ pub fn build_base_tools_with_credentials(
             .with_store(Arc::clone(&spec.store))
             .with_sense_host(spec.sense_host)
             .with_session_locks(spec.session_locks)
-            .with_steering(spec.steering)
+            .with_steering(spec.steering.clone())
             .with_copies(Arc::clone(&spec.copies))
             .with_mcp_tools(Arc::clone(&spec.mcp_tools))
             .with_runtime_info(spec.runtime_info);
@@ -2918,7 +2918,8 @@ pub fn build_base_tools_with_credentials(
         Arc::clone(&spec.store),
         Arc::clone(&spec.clock),
         Arc::clone(&spec.redactor),
-    );
+    )
+    .with_steering(spec.steering);
     let skill_tools = SkillTools::new(spec.skills);
     let place = Place::new(spec.workspace_root, spec.bundle_root, Some(spec.store));
     let fs = FsTools::new(place.clone());

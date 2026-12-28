@@ -4,6 +4,9 @@ name: moments
 # that let them through, and on this version, and lists what they did next. The first call of each moment is scripted; what the model
 # does after reading the tool's reply is its own. What a model chooses never fails the run.
 #
+# `week` is another kind: it has live models read a made-up week back and marks the lines they keep
+# against answers written beforehand. Run it alone after changing a prompt of the daily read.
+#
 # Run it by hand after changing what one of these tools says. On a pull request a stand-in model that
 # insists, and one that stops, prove the moments still work; no secret or live model is used there.
 
@@ -16,7 +19,7 @@ on:
       play:
         description: "Which to play"
         type: choice
-        options: [moments, passing-asks]
+        options: [moments, passing-asks, week]
         default: moments
   pull_request:
     paths:
@@ -27,6 +30,8 @@ on:
       - engine/crates/ouro-daemon/examples/repeated_send.rs
       - engine/crates/ouro-daemon/examples/passing_asks.rs
       - engine/crates/ouro-daemon/examples/asks/**
+      - engine/crates/ouro-daemon/examples/daily_read.rs
+      - engine/crates/ouro-daemon/src/heart/daily*
 
 permissions:
   contents: read
@@ -34,7 +39,7 @@ permissions:
 jobs:
   moment:
     name: ${{ matrix.tool }}, ${{ matrix.version }}
-    if: inputs.play != 'passing-asks'
+    if: inputs.play == 'moments' || !inputs.play
     runs-on: ubuntu-latest
     # Chosen 2026-12-26 by ax-and-harness-show: a cold engine build plus 18 to 27 short live turns, with room.
     timeout-minutes: 40
@@ -123,7 +128,7 @@ jobs:
   # Made-up messages, 40 holding an ask and 60 holding none: what comes of them (#4111).
   passing-asks:
     name: passing asks
-    if: inputs.play != 'moments'
+    if: inputs.play == 'passing-asks' || !inputs.play
     runs-on: ubuntu-latest
     # Chosen 2026-12-27 by the #4111 trial: a cold engine build plus 100 live turns a round, two at
     # a time for each model. A guess, not measured.
@@ -167,3 +172,42 @@ jobs:
         with:
           name: passing-asks
           path: ${{ runner.temp }}/passing-asks.jsonl
+
+  week:
+    name: a made-up week, read back
+    if: inputs.play == 'week' || !inputs.play
+    runs-on: ubuntu-latest
+    # Chosen 2026-12-27 by the author of #4114: a cold engine build plus some 30 short requests for
+    # each model and round, with room; a guess, not measured.
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+      ROUNDS: ${{ inputs.rounds }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the daily read
+        working-directory: engine
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked -p ouro-daemon --example daily_read
+
+      - name: Read the week with a stand-in model
+        run: |
+          set -o pipefail
+          engine/target/debug/examples/daily_read | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Same secret and pattern as above.
+      - name: Read it with live models
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OURO_REAL_SMOKE_SECRETS_JSON: ${{ secrets.OURO_REAL_SMOKE_SECRETS_JSON }}
+        run: |
+          set -o pipefail
+          umask 077
+          file="$RUNNER_TEMP/week-secrets.json"
+          printf '%s' "$OURO_REAL_SMOKE_SECRETS_JSON" > "$file"
+          unset OURO_REAL_SMOKE_SECRETS_JSON
+          jq -r '.. | strings | select(length >= 20) | "::add-mask::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' "$file"
+          engine/target/debug/examples/daily_read --secrets-file "$file" --rounds "$ROUNDS" | tee -a "$GITHUB_STEP_SUMMARY"
