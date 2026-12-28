@@ -2634,7 +2634,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             host.get_ready_for_files();
         }
         // Before anything can arrive or fall due.
-        let beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
+        let mut beating = ouro_daemon::heart::copies::meet(&daemon, sense_host.as_ref());
         let custom_sock = flag(p, "sense-socket");
         let sock_path = custom_sock
             .map(PathBuf::from)
@@ -2684,7 +2684,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         // Before any turn runs, so a stop leaves none of their commands behind.
         ouro_daemon::watch_for_stop();
         let bind_addr = flag(p, "addr").unwrap_or("127.0.0.1:0").to_string();
-        let server = match ControlServer::start(
+        let mut server = match ControlServer::start(
             Arc::clone(&daemon),
             model,
             sense_host.as_ref().map(|h| (**h).clone()),
@@ -2728,7 +2728,18 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         let syncing = sync::start(daemon.bundle().root());
         while !server.is_stopped() {
             std::thread::sleep(Duration::from_millis(50));
-            ouro_daemon::stop_if_told(|| drop(daemon.flush_snapshots_now()));
+            ouro_daemon::stop_if_told(|| {
+                drop(daemon.flush_snapshots_now());
+                // A turn cut off here goes on in the next daemon, so another copy must not take it.
+                let idle = || daemon.active_turns(sense_host.as_deref()).is_empty();
+                if idle() {
+                    // Nothing may start once the others hear that this one stopped.
+                    server.shutdown();
+                    if idle() {
+                        say_goodbye(beating.take());
+                    }
+                }
+            });
             let _ = daemon.flush_snapshots_if_due();
         }
         let _ = daemon.flush_snapshots_now();
@@ -3277,6 +3288,23 @@ fn daemon_log(path: &Path) -> std::io::Result<(std::fs::File, std::fs::File)> {
 fn after(sentence: &str) -> String {
     let stop = if sentence.is_empty() { "" } else { "." };
     format!("{stop}{sentence}")
+}
+
+/// Tells the agent's copies on other machines that this one stops, for as long as whoever stops it
+/// is likely to wait.
+fn say_goodbye(beating: Option<ouro_daemon::heart::copies::Beating>) {
+    /// 10 s: Claude 12-28, launchd kills a job 20 s after it asks it to stop, and a note takes a
+    /// second or two to push; a guess.
+    const GOODBYE: Duration = Duration::from_secs(10);
+    let Some(beating) = beating else {
+        return;
+    };
+    let (said, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(beating);
+        let _ = said.send(());
+    });
+    let _ = heard.recv_timeout(GOODBYE);
 }
 
 fn run_down(daemon: &Daemon) -> ExecResult {
