@@ -96,7 +96,7 @@ function unixSocketPath(dir) {
   return socket
 }
 
-/** The lowest finite value: idle memory a build needs is in every reading, and a noisy reading only adds to it. */
+/** The lowest finite value: memory a build needs is in every reading, and a noisy reading only adds to it. */
 function lowest(values) {
   const finite = values.filter((value) => Number.isFinite(value))
   return finite.length ? Math.min(...finite) : null
@@ -178,6 +178,7 @@ const METRICS = [
   ["cli.maxRssKb", "`ouro --version` peak RSS", "kB"],
   ["cli.modules", "`ouro --version` modules loaded", "count"],
   ["daemon.readyMs", "daemon (no agents) time to socket (median of 3)", "ms"],
+  ["daemon.processes", "daemon (no agents) processes", "count"],
   ["daemon.idleRssKb", "daemon (no agents) idle RSS", "kB"],
   ["daemon.idlePssKb", "daemon (no agents) idle PSS", "kB"],
   ["daemon.modules", "daemon (no agents) modules loaded", "count"],
@@ -258,7 +259,7 @@ function compare(current, baseline) {
  * (eight runs, 2026-11-10): counts never vary; install size and Linux idle memory vary under 3% (idle PSS reached 3.1% on 2026-11-17); timings vary 7-12% on
  * linux-arm64 but 24-140% on linux-x64 and macOS, and macOS memory up to 31%; macOS turn peak processes flip 2/3.
  */
-const COUNTS = ["install.packages", "stack.processes", "stack.vaultCalls", "stack.vaultLogins", "stack.vaultSyncs", "turn.modelRequests", "turn.vaultCalls", "turn.vaultLogins", "turn.vaultSyncs"]
+const COUNTS = ["install.packages", "daemon.processes", "stack.processes", "stack.vaultCalls", "stack.vaultLogins", "stack.vaultSyncs", "turn.modelRequests", "turn.vaultCalls", "turn.vaultLogins", "turn.vaultSyncs"]
 const MODULES = ["cli.modules", "daemon.modules", "stack.modules"]
 const MEMORY = ["cli.maxRssKb", "daemon.idleRssKb", "daemon.idlePssKb", "stack.idleRssKb", "stack.idlePssKb", "turn.peakRssKb", "turn.peakPssKb"]
 const TURN_PEAKS = ["turn.peakRssKb", "turn.peakPssKb"]
@@ -584,16 +585,23 @@ async function idleReadings(count, take) {
   return idles
 }
 
-/** The idle figures from one build's readings. A process that had exited reads as 0, which would win as the lowest, so it fails the run. */
+/**
+ * The idle figures from one build's readings. A process that had exited would make its reading the lowest, and one that
+ * is only sometimes there would be left out, so on Linux, where these are compared, either one fails the run.
+ */
 function idleMemory(name, readings, platform) {
+  const linux = platform === "linux"
   const idleTakes = readings.map(({ processes, rssKb, pssKb, anonKb }, i) => {
-    if (!processes || !Number.isFinite(rssKb) || (platform === "linux" && !Number.isFinite(pssKb))) {
+    if (!processes || !Number.isFinite(rssKb) || (linux && !Number.isFinite(pssKb))) {
       throw new Error(`incomplete idle memory for ${name}, reading ${i + 1}`)
     }
-    return { rssKb, pssKb, anonKb }
+    return { processes, rssKb, pssKb, anonKb }
   })
+  const counts = idleTakes.map((take) => take.processes)
+  if (linux && new Set(counts).size > 1) throw new Error(`the idle readings of ${name} found different numbers of processes: ${counts.join(", ")}`)
   return {
     idleTakes,
+    processes: counts[0],
     idleRssKb: lowest(idleTakes.map((take) => take.rssKb)),
     idlePssKb: lowest(idleTakes.map((take) => take.pssKb)),
     idleAnonKb: lowest(idleTakes.map((take) => take.anonKb)),
@@ -601,24 +609,27 @@ function idleMemory(name, readings, platform) {
 }
 
 /** An agentless daemon per package root: idle memory as the lowest of several readings, time to socket in takes that alternate between the roots. */
-async function measureDaemon(roots, workDirs, idleSeconds) {
-  const idles = await idleReadings(roots.length, (side, i) => measureIdleDaemon(roots[side], workDirs[side], idleSeconds, i))
+async function measureDaemon(roots, workDirs, idleSeconds, takeIdle = measureIdleDaemon, takeSocket = takeTimeToSocket) {
+  const idles = await idleReadings(roots.length, (side, i) => takeIdle(roots[side], workDirs[side], idleSeconds, i))
   // The extra takes start only after every idle daemon is gone, so they never compete with one.
   const takes = idles.map((readings) => [readings[0].firstMs])
   for (let i = 1; i <= EXTRA_SOCKET_TAKES; i += 1) {
-    for (const side of interleaveOrder(i, roots.length)) takes[side].push(await takeTimeToSocket(roots[side], workDirs[side], i))
+    for (const side of interleaveOrder(i, roots.length)) takes[side].push(await takeSocket(roots[side], workDirs[side], i))
   }
-  return idles.map((readings, side) => {
+  const parts = idles.map((readings, side) => {
     const first = readings[0]
+    const name = side < roots.length - 1 ? "baseline daemon" : "current daemon"
     return {
       readyMs: median(takes[side]),
       takes: takes[side],
-      processes: first.memory.processes,
-      ...idleMemory("the agentless daemon", readings.map((reading) => reading.memory), process.platform),
+      ...idleMemory(name, readings.map((reading) => reading.memory), process.platform),
       modules: first.snapshot?.modules ?? null,
       topPackages: topPackages(first.snapshot?.byPackage),
     }
   })
+  // CI keeps only the change's file.
+  if (parts.length === 2) parts[1].baselineIdleTakes = parts[0].idleTakes
+  return parts
 }
 
 function writeExecutable(file, body) {
@@ -1008,4 +1019,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureStacks, idleMemory, unixSocketPath, lowest, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
+module.exports = { SOCKET_POLL_MS, nothingPacked, parseArgs, interleaveOrder, runSides, measureCli, measureDaemon, measureStacks, idleMemory, unixSocketPath, lowest, median, medianBaseline, readBaseline, parsePsTable, processRole, treePids, procField, latestSnapshots, topPackages, compare, renderReport, formatValue, metricValue, METRICS, ratchetLimit, ratchetViolations, renderRatchet, report }
