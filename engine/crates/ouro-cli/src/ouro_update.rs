@@ -95,7 +95,7 @@ fn name(bundle: &Path) -> String {
         .into_owned()
 }
 
-fn object(file: &Path) -> Option<Value> {
+pub(crate) fn object(file: &Path) -> Option<Value> {
     let text = std::fs::read_to_string(file).ok()?;
     serde_json::from_str(&text).ok().filter(Value::is_object)
 }
