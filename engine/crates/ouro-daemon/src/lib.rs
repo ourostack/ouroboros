@@ -5376,6 +5376,12 @@ impl Daemon {
         if let Some(text) = self.social_picture(req) {
             push_line(&mut evidence, &self.redactor.redact(&text));
         }
+        // What other copies sent from this chat, shown only here and never to a guest.
+        let sessions = [req.session.as_str(), &self.canonical_session(&req.session)];
+        let sends = self.copies().filter(|_| !req.trust.is_guest());
+        if let Some(text) = sends.and_then(|copies| copies.sends_from(&sessions)) {
+            push_line(&mut evidence, &self.redactor.redact(&text));
+        }
         if let Some(arc) = arc_ref {
             let session = self.canonical_session(&req.session);
             let view = self.view(req, arc, &session);
@@ -5405,6 +5411,9 @@ impl Daemon {
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
             whole: req.trust == Trust::Family
+                && self
+                    .copies()
+                    .is_none_or(heart::copies::Copies::promises_current)
                 && req.group.as_ref().is_none_or(|g| self.all_family(g)),
             hours: self.bundle().agent.context.now_board_hours,
         }

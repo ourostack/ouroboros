@@ -60,7 +60,8 @@ pub struct Record<T = Value> {
 }
 
 /// Obligation lane: human-facing (`outward`) or agent-facing (`inner`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Lane {
     Outward,
     Inner,
@@ -247,7 +248,7 @@ impl<'a> Tx<'a> {
                 detail: format!("outward obligation id `{id}` would collide with the inner lane"),
             });
         }
-        if self.get_raw(&t, id)?.is_some() {
+        if self.get_raw(&t, id)?.is_some() || self.retired_promise(kind, id)?.is_some() {
             return Err(ArcError::AlreadyExists {
                 kind: kind.into(),
                 id: id.into(),
@@ -314,6 +315,7 @@ impl<'a> Tx<'a> {
     /// Compare-and-swap delete: removes the record only if its stored generation is `expected`.
     pub fn delete_record(&self, kind: &str, id: &str, expected: u64) -> Result<()> {
         let t = Target::resolve(kind)?;
+        let retired = self.closing_record(kind, id)?;
         let sql = format!(
             "DELETE FROM {} WHERE id = ?1 AND generation = ?2{}",
             t.table,
@@ -325,6 +327,9 @@ impl<'a> Tx<'a> {
         ];
         args.extend(t.scope_param());
         if self.conn.execute(&sql, params_from_iter(args))? == 1 {
+            if let Some(ended) = retired {
+                self.keep_ending(&ended)?;
+            }
             return Ok(());
         }
         match self.get_raw(&t, id)? {

@@ -262,6 +262,12 @@ pub(super) struct Calls {
 type Files = (tempfile::TempDir, Value);
 
 impl Calls {
+    pub(super) fn promises_changed(&self) {
+        if let Some(daemon) = self.makes.get().and_then(std::sync::Weak::upgrade) {
+            daemon.mark_snapshots_dirty();
+        }
+    }
+
     /// Whether this copy makes other copies' calls.
     pub(super) fn made_here(&self) -> bool {
         self.makes.get().is_some()

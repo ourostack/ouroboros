@@ -1264,7 +1264,9 @@ impl DaemonTools {
         {
             let call = (ctx.session_id.clone(), sent_content(&to, text));
             let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
-            if told.remove(&call).as_ref() != Some(&message_id) {
+            // Cleared once the call passes every check below, so another refusal there doesn't
+            // bring this one back.
+            if told.get(&call) != Some(&message_id) {
                 let note = format!(
                     "not sent yet: these exact words went to this chat {}s ago (message \
                      {message_id}), so they have them. To send them again anyway, make the same \
@@ -1274,6 +1276,29 @@ impl DaemonTools {
                 told.insert(call, message_id);
                 return Err(note);
             }
+        }
+        // Another copy must know of a send to somebody outside the chat this turn answers before
+        // it goes; a plain answer in that chat waits for nothing.
+        let elsewhere = made_here && !in_chat(&ctx.session_id, sense, conversation_id);
+        let copies = self.copies.get().filter(|_| elsewhere);
+        if let Some(copies) = copies.filter(|_| !tried)
+            && let Some((key, note)) = copies.sent_elsewhere(sense, conversation_id)
+        {
+            let call = (
+                ctx.session_id.clone(),
+                format!("copy\0{}", sent_content(&to, text)),
+            );
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            if told.get(&call) != Some(&key) {
+                told.insert(call, key);
+                return Err(note);
+            }
+        }
+        {
+            let content = sent_content(&to, text);
+            let mut told = (self.told_sent.lock()).unwrap_or_else(PoisonError::into_inner);
+            told.remove(&(ctx.session_id.clone(), format!("copy\0{content}")));
+            told.remove(&(ctx.session_id.clone(), content));
         }
         // One voice per chat: a message from any other session goes out through the turn running
         // there (see `Host::relay`). Files can't be handed over, so those are sent directly.
@@ -1295,34 +1320,41 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
-        let sent = self
-            .recorder()
-            .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    sense,
-                    conversation_id,
-                    to.in_reply_to,
-                    goes,
-                    &attachments,
-                    &idempotency_key,
-                )?;
-                Ok(Sent {
-                    message_id,
-                    replayed,
-                    said: sent_text(text, &attachments),
-                })
-            })
-            .map_err(|error| {
-                // Only when it certainly didn't go out: "carry on another way" after a send that
-                // may have would send it twice.
-                let never_tried = !host.is_connected(sense)
-                    && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
-                if never_tried {
-                    harness_gap(error)
-                } else {
-                    error
-                }
-            })?;
+        let unannounced = copies.and_then(|copies| {
+            let from = &ctx.session_id;
+            (copies.before_send(&idempotency_key, sense, conversation_id, from)).err()
+        });
+        let sent =
+            self.recorder()
+                .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                    let (message_id, replayed) = host.send_proactive_with_receipt(
+                        sense,
+                        conversation_id,
+                        to.in_reply_to,
+                        goes,
+                        &attachments,
+                        &idempotency_key,
+                    )?;
+                    Ok(Sent {
+                        message_id,
+                        replayed,
+                        said: sent_text(text, &attachments),
+                    })
+                });
+        if let Some(copies) = copies {
+            copies.after_send(&idempotency_key, sent.is_err());
+        }
+        let sent = sent.map_err(|error| {
+            // Only when it certainly didn't go out: "carry on another way" after a send that
+            // may have would send it twice.
+            let never_tried = !host.is_connected(sense)
+                && matches!(host.store().get_side_effect(&idempotency_key), Ok(None));
+            if never_tried {
+                harness_gap(error)
+            } else {
+                error
+            }
+        })?;
         if !sent.replayed
             && sent.record == SessionRecord::SkippedCurrentSession
             && !text.trim().is_empty()
@@ -1338,6 +1370,12 @@ impl DaemonTools {
                 .iter()
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
                 .collect();
+        }
+        if let Some(why) = unannounced {
+            receipt["other_copies"] = json!(format!(
+                "your other copies don't know of this send yet ({why}); it went anyway, and they \
+                 hear of it with the next note"
+            ));
         }
         Ok(receipt.to_string())
     }
@@ -2273,6 +2311,16 @@ pub(crate) struct Destination<'a> {
     pub(crate) sense: &'a str,
     pub(crate) conversation_id: &'a str,
     pub(crate) in_reply_to: Option<&'a str>,
+}
+
+/// Whether `sense` conversation `conversation_id` is the chat the turn in `session`
+/// (`transport:conversation`, maybe with `#thread`) answers. Unsure counts as elsewhere.
+fn in_chat(session: &str, sense: &str, conversation_id: &str) -> bool {
+    let chat = session.split('#').next().unwrap_or(session);
+    chat.split_once(':')
+        .is_some_and(|(transport, conversation)| {
+            transport == sense && same_chat(conversation) == same_chat(conversation_id)
+        })
 }
 
 /// The key every retry of call `call_id` of `tool` shares (see [`DaemonTools::call_key`]).
