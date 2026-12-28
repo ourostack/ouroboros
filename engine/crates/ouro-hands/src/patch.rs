@@ -230,8 +230,8 @@ impl PatchTools {
                             moved_from: Some(rel_path(&canonical_root, &src)),
                             hunks: applied,
                         });
-                        // A moved file keeps its mode, so a private one stays private. One from a
-                        // checkout becomes private among the agent's own files.
+                        // A moved file keeps its mode, so a private one stays private. One that
+                        // comes from elsewhere becomes private among an agent's own files.
                         let mut mode = match modes.remove(&src) {
                             Some(mode) => mode,
                             None => {
