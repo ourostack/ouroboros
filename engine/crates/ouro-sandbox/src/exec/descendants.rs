@@ -3,12 +3,13 @@
 
 use std::collections::HashSet;
 use std::io;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::stop::GRACE;
 
 pub(super) struct Workers {
-    outside: Vec<Worker>,
+    outside: Vec<Rc<Worker>>,
     result: io::Result<()>,
 }
 
@@ -37,30 +38,28 @@ impl Workers {
     ) -> io::Result<()> {
         let deadline = Instant::now() + GRACE;
         let mut seen = HashSet::from([root]);
-        let mut pending = vec![(root, None::<(Worker, u32)>)];
+        let mut pending = vec![(root, None::<Rc<Worker>>)];
         while let Some((parent, owner)) = pending.pop() {
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "listing command workers",
-                ));
-            }
+            check_deadline(deadline)?;
             let pids = list(parent, deadline)?;
             // The shell is still unreaped. For any other parent, discard the list if its
             // pid changed hands while we were reading it.
-            if let Some((worker, group)) = owner {
-                if !worker.current()? {
-                    continue;
-                }
-                if group != root {
-                    self.outside.push(worker);
-                }
+            if let Some(worker) = owner
+                && !worker.current()?
+            {
+                continue;
             }
             for pid in pids {
+                check_deadline(deadline)?;
                 if pid <= 1 || !seen.insert(pid) {
                     continue;
                 }
-                if let Some(child) = Worker::child(pid, parent)? {
+                if let Some((worker, group)) = Worker::child(pid, parent)? {
+                    let child = Rc::new(worker);
+                    // Cleanup owns the identity before another lookup can fail or time out.
+                    if group != root {
+                        self.outside.push(Rc::clone(&child));
+                    }
                     pending.push((pid, Some(child)));
                 }
             }
@@ -76,19 +75,31 @@ impl Workers {
     }
 }
 
+fn check_deadline(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "listing command workers",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
-fn children(parent: u32, _deadline: Instant) -> io::Result<Vec<u32>> {
+fn children(parent: u32, deadline: Instant) -> io::Result<Vec<u32>> {
     let mut pids = Vec::new();
     let tasks = match std::fs::read_dir(format!("/proc/{parent}/task")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(pids),
         other => other?,
     };
     for task in tasks {
+        check_deadline(deadline)?;
         let list = match std::fs::read_to_string(task?.path().join("children")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             other => other?,
         };
         for pid in list.split_whitespace() {
+            check_deadline(deadline)?;
             pids.push(pid.parse::<u32>().map_err(io::Error::other)?);
         }
     }
@@ -167,16 +178,18 @@ impl Worker {
 }
 
 #[cfg(target_os = "macos")]
-fn children(parent: u32, _deadline: Instant) -> io::Result<Vec<u32>> {
+fn children(parent: u32, deadline: Instant) -> io::Result<Vec<u32>> {
     // SAFETY: a null buffer requests the space needed, in pids.
     #[allow(unsafe_code)]
     let count = unsafe { libc::proc_listchildpids(parent as i32, std::ptr::null_mut(), 0) };
+    check_deadline(deadline)?;
     let mut pids = vec![0u32; usize::try_from(count).map_err(io::Error::other)?];
     let size = std::mem::size_of_val(pids.as_slice());
     // SAFETY: `pids` has space for exactly `size` bytes. The result counts pids, not bytes.
     #[allow(unsafe_code)]
     let found =
         unsafe { libc::proc_listchildpids(parent as i32, pids.as_mut_ptr().cast(), size as i32) };
+    check_deadline(deadline)?;
     pids.truncate(usize::try_from(found).map_err(io::Error::other)?);
     Ok(pids)
 }

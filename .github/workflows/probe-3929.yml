@@ -16,6 +16,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ec6cb94ef2a76be8202394fe4ca2c35c76c654a6
+          path: before
+          persist-credentials: false
       - name: Check the synthetic fixture prerequisites
         run: |
           set -eu
@@ -27,9 +32,23 @@ jobs:
           fi
           test -x /usr/bin/timeout || test -x /opt/homebrew/bin/gtimeout || test -x /usr/local/bin/gtimeout
           git rev-parse HEAD
+      - name: Verify the failure on the reviewed code with the same fixture
+        working-directory: before/engine
+        run: |
+          set -eu
+          code=0
+          cargo test --locked -p ouro-sandbox --lib -- exec::descendants::partial_discovery_still_stops_the_known_worker --exact --nocapture > "$RUNNER_TEMP/red.log" 2>&1 || code=$?
+          cat "$RUNNER_TEMP/red.log"
+          test "$code" = 101
+          grep -F 'known worker escaped cleanup' "$RUNNER_TEMP/red.log"
+          grep -F 'discovery=Err(PermissionDenied)' "$RUNNER_TEMP/red.log"
+          grep -F 'unrelated_alive=true' "$RUNNER_TEMP/red.log"
       - name: Run the bounded foreground fixtures and existing stop cases
         working-directory: engine
         run: |
+          set -eo pipefail
+          cargo test --locked -p ouro-sandbox --lib -- exec::descendants::partial_discovery_still_stops_the_known_worker --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/green.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/green.log"
           cargo test --locked -p ouro-sandbox --no-fail-fast -- foreground:: exec::tests:: macos_stopping_a_call_stops_what_timeout_runs macos_commands_have_a_timeout our_timeout_runs_host_commands a_guest_can_run_the_timeout --nocapture
       - name: Check formatting and lint on the same runner
         if: ${{ !cancelled() }}
