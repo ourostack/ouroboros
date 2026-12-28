@@ -1543,6 +1543,113 @@ fn a_vanished_job_is_started_again_then_reported_crashed() {
     );
 }
 
+/// Loses the job `id` watches, as a reboot does.
+fn lose_job(w: &World, id: &str) {
+    let job_id = w.job(id).job_id;
+    w.daemon.job_manager().unwrap().kill(&job_id).unwrap();
+    let job = w.arc().get_job(&job_id).unwrap().unwrap();
+    w.arc()
+        .set_job_status(&job_id, job.generation, JobStatus::Dead, None)
+        .unwrap();
+}
+
+/// Its last wake went on a line it had already been woken for, and the news it waited for was missed.
+#[test]
+fn what_a_command_prints_again_when_started_again_uses_up_no_wake() {
+    for paused in [false, true] {
+        let w = world();
+        let Some(id) = w.monitor(
+            "echo A closed; while [ ! -f go ]; do sleep 0.1; done; echo B closed; sleep 60",
+            json!({"wake_on": "line", "match": "closed$", "max_wakes": 2}),
+        ) else {
+            return;
+        };
+        w.wait_output(&id, "A closed");
+        assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+        let first_job = w.record(&id).job_id;
+        if paused {
+            w.tune(&id, "paused");
+            w.tune(&id, "watching");
+        } else {
+            lose_job(&w, &id);
+        }
+        assert!(w.scheduler.tick().tasks_ran.is_empty());
+        assert_ne!(w.record(&id).job_id, first_job);
+
+        // It may be news, so the agent is told, but not at the cost of a wake it asked for.
+        w.wait_output(&id, "A closed");
+        w.clock.advance(1_000);
+        assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+        let told = w.model.all().pop().unwrap();
+        assert!(told.contains("maybe old news:\nA closed\n"), "{told}");
+        assert!(told.contains("1 of 2 wakes used"), "{told}");
+        assert_eq!(told.contains("started again from the top"), !paused);
+
+        w.touch("go");
+        w.wait_output(&id, "B closed");
+        w.clock.advance(1_000);
+        assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+        let told = w.model.all().pop().unwrap();
+        assert!(told.contains("Matched lines:\nB closed\n"), "{told}");
+        assert!(!told.contains("old news:"), "{told}");
+        assert!(told.contains("The watch is finished"), "{told}");
+    }
+}
+
+/// "It failed again" is news. Only as many as earlier runs printed count as repeats.
+#[test]
+fn a_line_one_run_prints_twice_wakes_twice_before_and_after_a_relaunch() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "for i in 1 2 3; do while [ ! -f s$i ]; do sleep 0.1; done; echo RED; echo \"past $i\"; done; sleep 60",
+        json!({"wake_on": "line", "match": "^RED", "max_wakes": 9}),
+    ) else {
+        return;
+    };
+    let printed = |step: &str| {
+        w.touch(&format!("s{step}"));
+        w.wait_output(&id, &format!("past {step}"));
+        w.clock.advance(1_000);
+        assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+        let monitor = w.record(&id);
+        (monitor.wakes, monitor.wake.unwrap().lines.len())
+    };
+    assert_eq!(printed("1"), (1, 1));
+    assert_eq!(printed("2"), (2, 1));
+    // The second loss comes with nothing left over from the first: each run's lines count once.
+    for _ in 0..2 {
+        lose_job(&w, &id);
+        assert!(w.scheduler.tick().tasks_ran.is_empty());
+        assert_eq!(printed("2"), (2, 0));
+        assert!(w.scheduler.tick().tasks_ran.is_empty());
+    }
+    assert_eq!(printed("3"), (3, 1));
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
+}
+
+#[test]
+fn lines_a_lost_job_had_printed_are_read_before_it_is_started_again() {
+    let w = world();
+    let Some(id) = w.monitor(
+        "[ -f ran ] || { touch ran; head -c 9000000 /dev/zero | tr '\\0' x; echo; echo FOUND it; }; sleep 60",
+        json!({"wake_on": "line", "match": "^FOUND", "max_wakes": 2}),
+    ) else {
+        return;
+    };
+    w.wait_output(&id, "FOUND it");
+    lose_job(&w, &id);
+    // The first scan reads only part of the log, so the new job waits for the rest.
+    assert!(w.scheduler.tick().tasks_ran.is_empty());
+    assert_eq!(w.record(&id).relaunches, 0);
+    assert_eq!(w.scheduler.tick().tasks_ran, [id.as_str()]);
+    let monitor = w.record(&id);
+    assert_eq!(monitor.relaunches, 1);
+    assert_eq!(monitor.wake.unwrap().lines, ["FOUND it"]);
+    w.call("cancel_scheduled_task", json!({"id": id}));
+    w.scheduler.tick();
+}
+
 /// A shutdown signals every process, and the job's shell may still write its command's end down.
 #[test]
 fn a_job_the_machines_restart_ended_is_started_again_and_any_other_end_is_told() {
@@ -1991,6 +2098,7 @@ fn tools_that_spend_a_turn_per_wake_point_to_a_shell_script() {
         ("schedule_task", "cron", "a model turn"),
         ("tune_habit", "cadence", "a model turn"),
         ("shell", "wake_on", "only when something changed"),
+        ("shell", "wake_on", "started again from the top"),
     ] {
         let tool = tools.iter().find(|t| t.name == tool).unwrap();
         let text = tool.input_schema["properties"][param]["description"].as_str();
