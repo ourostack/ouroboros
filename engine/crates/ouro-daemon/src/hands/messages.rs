@@ -1388,7 +1388,7 @@ mod tests {
             *breaking.lock().unwrap() = None;
             ended = update(&run, home.path(), &sha);
         }
-        assert!(!ended.is_ok() || !unfinished(&folder(home.path())).exists());
+        assert!(ended.is_err() || !unfinished(&folder(home.path())).exists());
         let ran = ran.lock().unwrap().join("\n");
         (ended, std::fs::read_to_string(program).unwrap(), ran)
     }
