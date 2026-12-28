@@ -1,7 +1,10 @@
 //! Live `/models` discovery with a bounded TTL cache and per-field static fallback.
 
 use crate::transport::{HttpRequest, HttpTransport};
-use crate::wire::{retry_after_hint_ms, send_checked, with_remaining_wait};
+use crate::wire::{
+    anthropic_effort, anthropic_effort_levels, openai_effort, retry_after_hint_ms, send_checked,
+    with_remaining_wait,
+};
 use ouro_core::exec::{Clock, Effort, ModelError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -155,6 +158,23 @@ pub fn model_supports_effort(model: &str) -> bool {
     } else {
         true
     }
+}
+
+/// The level `model` works at when `asked` for an effort: `asked`, or the nearest below it that the
+/// model has. `None` when it has no effort setting.
+pub fn effort_taken(model: &str, asked: Effort) -> Option<String> {
+    if !model_supports_effort(model) {
+        return None;
+    }
+    if let Some(levels) = listed(model).and_then(|d| d.supported_reasoning_efforts) {
+        return negotiate_effort(asked, &levels);
+    }
+    let level = match anthropic_effort_levels(model) {
+        Some([]) => return None,
+        Some(_) => anthropic_effort(asked, model),
+        None => openai_effort(asked, model),
+    };
+    Some(level.to_string())
 }
 
 /// What the live listings this process has read said of each model, by lowercased id without a

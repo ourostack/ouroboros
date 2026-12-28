@@ -29,6 +29,7 @@ mod signed_in;
 pub mod synthetic;
 mod waiting;
 
+use hands::effort::EffortTool;
 use hands::{chat_history, outbound_record};
 use heart::monitors::OwnJobs;
 use nerves::{experiments, imessage_health, surface_usage};
@@ -7241,7 +7242,10 @@ impl Daemon {
         if self.custom_tools.is_some() {
             return Arc::clone(&shared.base_tools);
         }
-        let base = self.live_tools(shared);
+        let base: Arc<dyn ToolExecutor> = Arc::new(CompositeTools::new(vec![
+            Arc::new(EffortTool::new(&cfg_preview.model, cfg_preview.effort)),
+            self.live_tools(shared),
+        ]));
         let Some(model) = child_model else {
             return base;
         };
