@@ -275,9 +275,13 @@ impl JobManager {
 
     /// Kills the whole process tree and records `killed`; a finished job is left as it ended.
     pub fn kill(&self, id: &str) -> Result<JobRecord, JobError> {
+        self.kill_if_running(id).map(|(job, _)| job)
+    }
+
+    pub(crate) fn kill_if_running(&self, id: &str) -> Result<(JobRecord, bool), JobError> {
         let job = self.status(id)?;
         if job.status != JobStatus::Running {
-            return Ok(job);
+            return Ok((job, false));
         }
         if let Some(machine) = job.machine_id.as_deref()
             && self.store.elsewhere()(Some(machine))
@@ -285,11 +289,16 @@ impl JobManager {
             return Err(JobError::Elsewhere(id.into(), machine.into()));
         }
         // Record first so the monitor thread cannot relabel the death as an ordinary exit.
-        let _ = self
+        match self
             .store
-            .set_job_status(id, job.generation, JobStatus::Killed, None);
+            .set_job_status(id, job.generation, JobStatus::Killed, None)
+        {
+            Ok(_) => {}
+            Err(ouro_arc::ArcError::Conflict { .. }) => return Ok((self.status(id)?, false)),
+            Err(error) => return Err(error.into()),
+        }
         kill_tree(job.pid, container_of(&job).as_ref());
-        self.status(id)
+        Ok((self.status(id)?, true))
     }
 
     /// The last `max_bytes` of the job's log without loading the full file into memory.

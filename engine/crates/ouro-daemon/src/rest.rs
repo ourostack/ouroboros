@@ -407,14 +407,20 @@ impl Rest {
     }
 
     /// Ends the call after `last_words`, if there are any. An error leaves the line open, or in doubt.
-    fn hang_up(&self, last_words: &str) -> Result<&'static str, String> {
+    fn hang_up(&self, last_words: &str, cancel: &CancelToken) -> Result<&'static str, String> {
         let (Some(call), Some(host)) = (&self.call, &self.host) else {
             return Err("You're not on a phone call, so there's nothing to hang up.".into());
         };
         let words = self.redactor.redact(last_words.trim());
         match host.end_call(&call.sense, &call.conversation_id, &words, "agent hung up") {
-            Ok(true) if words.is_empty() => Ok("; you hung up"),
-            Ok(true) => Ok("; they heard your last words, then you hung up"),
+            Ok(true) => {
+                cancel.acted();
+                Ok(if words.is_empty() {
+                    "; you hung up"
+                } else {
+                    "; they heard your last words, then you hung up"
+                })
+            }
             Ok(false) => Ok("; they had already hung up"),
             Err(e) => {
                 if !words.is_empty() {
@@ -479,6 +485,15 @@ impl ToolExecutor for Rest {
     }
 
     fn execute(&self, call: &ToolCall, ctx: &ToolContext) -> ToolOutcome {
+        self.execute_cancellable(call, ctx, &CancelToken::new())
+    }
+
+    fn execute_cancellable(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> ToolOutcome {
         let reason = call.input["reason"].as_str().unwrap_or_default();
         if call
             .input
@@ -507,6 +522,7 @@ impl ToolExecutor for Rest {
             receipt["react"] = json!(self.redactor.redact(name));
             match self.react(name, &call.input["react_to"], ctx.trust) {
                 Ok(id) => {
+                    cancel.acted();
                     receipt["reacted"] = json!(true);
                     result.push_str(&format!("; reacted with {name} to message {id}"));
                     receipt["react_to"] = json!(id);
@@ -533,7 +549,7 @@ impl ToolExecutor for Rest {
         if !last_words.is_empty() || silently {
             // With both, the words are said, unless that has already failed.
             let give_up = silently && self.words_failed.load(Ordering::SeqCst);
-            match self.hang_up(if give_up { "" } else { last_words }) {
+            match self.hang_up(if give_up { "" } else { last_words }, cancel) {
                 Ok(how) => result.push_str(how),
                 Err(e) => return ToolOutcome::error(e),
             }

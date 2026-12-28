@@ -290,9 +290,8 @@ impl RetryingStream {
             }
             let request = continuation.as_ref().unwrap_or(&self.request);
             match self
-                .executor
-                .inner
-                .complete(request, &self.cancel)
+                .cancel
+                .call_model(self.executor.inner.as_ref(), request, None)
                 .and_then(prime_stream)
             {
                 Ok(stream) => {

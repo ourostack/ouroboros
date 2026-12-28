@@ -576,6 +576,7 @@ fn starter_still_runs(arc: &ArcStore, monitor: &JobMonitor, task: &ScheduledTask
 pub(crate) struct OwnJobs<'a> {
     arc: &'a ArcStore,
     redactor: &'a SecretRedactor,
+    inline: Option<&'a Mutex<Vec<ouro_arc::ModelWake>>>,
     key: (PathBuf, String),
     /// The matched lines settled at a step so far, by monitor.
     told: RefCell<Vec<(String, Vec<String>)>>,
@@ -593,19 +594,31 @@ impl<'a> OwnJobs<'a> {
         Self {
             arc,
             redactor,
+            inline: None,
             key,
             told: RefCell::default(),
         }
     }
 
+    pub(crate) fn recording(mut self, inline: &'a Mutex<Vec<ouro_arc::ModelWake>>) -> Self {
+        self.inline = Some(inline);
+        self
+    }
+
     /// The wakes held for this turn that `history` doesn't show yet, to call at each step.
     pub(crate) fn news(&self, history: &[Message]) -> Vec<String> {
         let mut news = Vec::new();
+        let mut wakes = Vec::new();
         for (id, monitor, wake, task) in self.held() {
-            let head = wake_head(&id, &monitor);
+            let head = wake_head(&id, monitor.wakes);
             match answered(history, &head) {
                 None => {
                     let said = wake_lines(&monitor, &wake, &id);
+                    wakes.push(ouro_arc::ModelWake {
+                        habit_id: id.clone(),
+                        wake_number: monitor.wakes,
+                        wake_ms: wake.at_ms,
+                    });
                     let text = format!("{head}\n{said}{}", task.prompt.trim());
                     news.push(self.redactor.redact(&text));
                 }
@@ -616,6 +629,9 @@ impl<'a> OwnJobs<'a> {
                 }
                 Some(_) => {}
             }
+        }
+        if let Some(inline) = self.inline {
+            *inline.lock().unwrap_or_else(PoisonError::into_inner) = wakes;
         }
         news
     }
@@ -628,7 +644,7 @@ impl<'a> OwnJobs<'a> {
             self.put_back(&id, lines);
         }
         for (id, monitor, _, _) in self.held() {
-            if finished && answered(history, &wake_head(&id, &monitor)) == Some(true) {
+            if finished && answered(history, &wake_head(&id, monitor.wakes)) == Some(true) {
                 self.settle(&id, monitor.wakes);
             }
         }
@@ -697,23 +713,27 @@ impl<'a> OwnJobs<'a> {
 }
 
 /// How the news of a monitor's current wake begins, which is how the history is seen to hold it.
-fn wake_head(id: &str, monitor: &JobMonitor) -> String {
-    format!(
-        "{NEWS_PREFIX} a job this turn started woke you (watch `{id}`, wake {}).",
-        monitor.wakes
-    )
+pub(crate) fn wake_head(id: &str, number: u32) -> String {
+    format!("{NEWS_PREFIX} a job this turn started woke you (watch `{id}`, wake {number}).")
 }
 
 /// Whether the model has answered since `history` showed the news beginning with `head`; `None`
 /// when it doesn't show it.
 fn answered(history: &[Message], head: &str) -> Option<bool> {
+    Some(
+        after_wake(history, head)?
+            .iter()
+            .any(|m| m.role == Role::Assistant),
+    )
+}
+
+pub(crate) fn after_wake<'a>(history: &'a [Message], head: &str) -> Option<&'a [Message]> {
     let shows =
         |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(head));
-    let mut rest = history
+    let index = history
         .iter()
-        .skip_while(|m| m.role != Role::User || !m.content.iter().any(shows));
-    rest.next()?;
-    Some(rest.any(|m| m.role == Role::Assistant))
+        .position(|m| m.role == Role::User && m.content.iter().any(shows))?;
+    Some(&history[index + 1..])
 }
 
 impl Drop for OwnJobs<'_> {

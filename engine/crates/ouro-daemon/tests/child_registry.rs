@@ -271,6 +271,12 @@ fn a_later_turn_waits_for_the_child_an_earlier_turn_started_in_one_call() {
 
     let finished = record(&daemon, &id);
     assert_eq!(finished["state"], "finished");
+    let calls = daemon.arc_store().unwrap().query_readonly(
+        "SELECT count(DISTINCT turn_id) AS turns, count(DISTINCT session) AS sessions \
+         FROM model_calls WHERE turn_id IN (SELECT turn_id FROM model_calls WHERE session LIKE 'chat-1/sub-%') \
+         AND outcome = 'acted'", Default::default(),
+    ).unwrap();
+    assert_eq!(calls.rows, [json!({"turns":1,"sessions":2})]);
     assert_eq!(finished["result"]["status"], "completed");
     assert_eq!(
         finished["result"]["summary"],

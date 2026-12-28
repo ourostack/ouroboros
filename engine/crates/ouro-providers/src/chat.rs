@@ -229,12 +229,17 @@ pub(crate) fn run(
     let body = build_body(request, &options)?;
     let mut h = headers.to_vec();
     h.push(("accept".into(), "text/event-stream".into()));
+    let call = cancel.dispatch_model(&request.model, None, None);
     let resp = send_checked(transport, HttpRequest::post_json(url, h, &body))?;
-    Ok(DecodedStream::boxed(
+    let stream = DecodedStream::boxed(
         resp.body,
-        ChatDecoder::default(),
+        ChatDecoder {
+            report: call.report(),
+            ..Default::default()
+        },
         cancel.clone(),
-    ))
+    );
+    Ok(call.stream(stream))
 }
 
 fn image_url_part(handle: &str, mime_type: &str) -> Result<Value, ModelError> {
@@ -413,6 +418,7 @@ struct PartialCall {
 
 #[derive(Default)]
 pub struct ChatDecoder {
+    report: ouro_core::CallReport,
     calls: BTreeMap<u64, PartialCall>,
     finish: Option<String>,
     flushed: bool,
@@ -480,6 +486,14 @@ impl ChatDecoder {
 }
 
 impl Decoder for ChatDecoder {
+    fn on_json(&self, response: &Value) {
+        self.report.response(
+            response["id"].as_str(),
+            response["model"].as_str(),
+            crate::responses::ResponsesDecoder::usage(&response["usage"]),
+        );
+    }
+
     fn on_event(&mut self, ev: &SseEvent) -> Result<Vec<ModelEvent>, ModelError> {
         if ev.is_done() {
             return self.tail();
@@ -505,6 +519,8 @@ impl Decoder for ChatDecoder {
                 get("/prompt_tokens_details/cached_tokens"),
             ));
         }
+        self.report
+            .response(v["id"].as_str(), v["model"].as_str(), self.usage);
         let Some(choice) = v["choices"].get(0) else {
             return Ok(out);
         };

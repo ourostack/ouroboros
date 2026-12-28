@@ -224,6 +224,122 @@ fn open_sets_wal_and_schema_version_and_reopen_is_idempotent() {
 }
 
 #[test]
+fn an_existing_store_gains_model_calls_without_blocking_rollback() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let version = store.schema_version().unwrap();
+    store.put_record("cares", "keep", &json!({"a":1})).unwrap();
+    drop(store);
+    let raw = Connection::open(bundle_db_path(b.path())).unwrap();
+    raw.execute_batch("DROP VIEW monitor_usage; DROP TABLE model_call_wakes; DROP TABLE model_turn_actions; DROP TABLE model_calls").unwrap();
+    drop(raw);
+    let upgraded = store_in(b.path());
+    assert_eq!(upgraded.schema_version().unwrap(), version);
+    assert_eq!(upgraded.list("cares").unwrap().len(), 1);
+    assert_eq!(
+        upgraded
+            .query_table_readonly("model_calls", &Default::default(), Default::default())
+            .unwrap()
+            .row_count,
+        0
+    );
+}
+
+#[test]
+fn a_replayed_call_refines_cache_counts_and_keeps_an_earlier_approved_write() {
+    let b = bundle();
+    let store = store_in(b.path());
+    store.note_model_call_outcome("turn", true).unwrap();
+    let mut call = ouro_core::ModelCall {
+        started_ms: 1,
+        requested_model: None,
+        model: "tried".into(),
+        account: Some("provider".into()),
+        id: "first".into(),
+        response_id: None,
+        actual_model: None,
+        usage: None,
+    };
+    let record = |store: &ArcStore, call: &ouro_core::ModelCall, end| {
+        store
+            .record_model_call("turn", "scheduled:watch", "requested", call, end, &[])
+            .unwrap();
+    };
+    record(&store, &call, None);
+    call.response_id = Some("answer".into());
+    call.usage = Some(ouro_core::Usage {
+        input_tokens: 100,
+        ..Default::default()
+    });
+    record(&store, &call, None);
+    drop(store);
+    let store = store_in(b.path());
+    let partial = store
+        .query_readonly(
+            "SELECT input_tokens, ended_ms FROM model_calls",
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(partial.rows, [json!({"input_tokens":100,"ended_ms":null})]);
+    call.id = "retry".into();
+    call.usage = Some(ouro_core::Usage {
+        input_tokens: 20,
+        cache_read_tokens: 80,
+        output_tokens: 5,
+        ..Default::default()
+    });
+    record(&store, &call, Some(3));
+    store.note_model_call_outcome("turn", false).unwrap();
+    let rows = store.query_readonly("SELECT input_tokens, cached_input_tokens, output_tokens, outcome, ended_ms FROM model_calls",Default::default()).unwrap();
+    assert_eq!(
+        rows.rows,
+        [
+            json!({"input_tokens":20,"cached_input_tokens":80,"output_tokens":5,"outcome":"acted","ended_ms":3})
+        ]
+    );
+}
+
+#[test]
+fn a_turns_earlier_delivery_and_its_childs_later_wake_have_separate_outcomes() {
+    let b = bundle();
+    let store = store_in(b.path());
+    let call = ouro_core::ModelCall {
+        id: "late".into(),
+        started_ms: 9,
+        model: "m".into(),
+        requested_model: None,
+        response_id: None,
+        actual_model: None,
+        account: None,
+        usage: None,
+    };
+    let wake = ouro_arc::ModelWake {
+        habit_id: "watch".into(),
+        wake_number: 1,
+        wake_ms: 8,
+    };
+    store
+        .record_model_call("parent", "chat/sub-1", "m", &call, Some(10), &[wake])
+        .unwrap();
+    store.note_model_call_outcome("parent", true).unwrap();
+    store
+        .note_inline_outcome("parent", "chat", true, None)
+        .unwrap();
+    store
+        .note_inline_outcome("parent", "chat/sub-1", false, None)
+        .unwrap();
+    let read = |sql| store.query_readonly(sql, Default::default()).unwrap().rows;
+    assert_eq!(
+        read("SELECT outcome FROM model_calls"),
+        [json!({"outcome":"acted"})]
+    );
+    assert_eq!(
+        read("SELECT outcome FROM monitor_usage"),
+        [json!({"outcome":"rested"})]
+    );
+}
+
+#[test]
 fn newer_schema_is_refused() {
     let b = bundle();
     drop(store_in(b.path()));
