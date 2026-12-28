@@ -292,6 +292,8 @@ fn when_nothing_gets_through_the_agent_is_told_on_its_next_turn_there() {
         _ => Ok(()),
     });
     let client = connect_scripted(&rig, sense.clone());
+    // Connecting ends by answering what is owed. Run late, that would answer t1 a second time.
+    assert!(rig.host.wait_idle(T));
     client.send_inbound(&dm("t1", "tell me")).unwrap();
     assert!(rig.host.wait_idle(T));
 
