@@ -1,0 +1,1 @@
+Another program calling iMessage's port by mistake no longer turns iMessage red in `ouro-v2 doctor`. The sense logs such a request as `stray_request`, with the caller's `User-Agent` and address, so you can find it. BlueBubbles set up with a wrong path or secret still shows red, and the red now clears once one of its webhooks is accepted.
