@@ -3087,7 +3087,10 @@ mod tests {
         // when the daemon is too old to say what it has.
         let named = ["people-skills", "wit"];
         assert_eq!(red(Some(&status("old", both.clone())), None), named);
-        assert_eq!(red(Some(&status("new", json!([]))), Some(&update)), named);
+        assert_eq!(
+            red(Some(&status("new", both.clone())), Some(&update)),
+            named
+        );
         assert_eq!(red(None, Some(&update)), named);
         assert_eq!(red(Some(&status("old", Value::Null)), Some(&update)), named);
         // Someone installed another build since the job did.
