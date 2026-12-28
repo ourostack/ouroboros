@@ -6778,13 +6778,6 @@ impl Daemon {
             cut_off.as_ref().map(|(start, _)| *start),
             &mut evidence,
         ));
-        // A held approval may restore part of this snapshot after the prompt is
-        // trimmed. Don't restore notices this turn already took from it.
-        let unseen = if req.clean_context {
-            None
-        } else {
-            TrimNotice::unseen(&mut history, req.trust)
-        };
         let chat_history = Arc::new(chat_history::ChatHistory::new(
             history.clone(),
             Arc::clone(&self.redactor),
@@ -6913,6 +6906,8 @@ impl Daemon {
                 "estimate",
             ),
         };
+        // Before the trim, which may drop the message that carries it.
+        let unseen = TrimNotice::unseen(&mut history, req.trust);
         let trim = trim_messages(&mut history, &budget, measured, own);
         if trim.trimmed() {
             log.emit(
@@ -6975,7 +6970,13 @@ impl Daemon {
             let mut saved = if dropped == 0 {
                 kept.clone()
             } else {
-                resume::held_before(&shared.arc, &req.session, chat_history.stored(), dropped)?
+                let mut held =
+                    resume::held_before(&shared.arc, &req.session, chat_history.stored(), dropped)?;
+                // This snapshot predates unseen(). Only keep_untold may put a notice back.
+                for message in &mut held {
+                    message.pending_trim = None;
+                }
+                held
             };
             saved.extend_from_slice(&turn);
             chat_history.apply(&mut saved);
