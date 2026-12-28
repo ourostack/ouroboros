@@ -357,6 +357,12 @@ describe("query_active_work tool", () => {
     const old = now - 8 * 24 * 60 * 60 * 1000
     const question = { role: "user", content: "(replay) what time is it?" }
     const reply = { role: "assistant", content: "10:02" }
+    const settle = { role: "assistant", content: null, toolCalls: [
+      { id: "final", type: "function", function: { name: "settle", arguments: '{"answer":"10:02","intent":"complete"}' } },
+    ] }
+    const delivered = { role: "tool", toolCallId: "final", content: "(delivered)" }
+    const prepared = { ...delivered, content: "(reply prepared; delivery unconfirmed)" }
+    const fromPeer = (id: string, answered: boolean) => ({ ...question, provenance: { inbound: { messageId: `a2a:${id}`, answered } } })
     const root = "/mock/agent-root/state/sessions"
     const files = new Map<string, { mtime: Date; data: string }>()
     function chat(path: string, events: object[], at = now) {
@@ -377,23 +383,26 @@ describe("query_active_work tool", () => {
     onTestFinished(() => { for (const mock of Object.values(sessionFs)) mock.mockReset() })
     const { sessionToolDefinitions } = await import("../../repertoire/tools-session")
     const tool = sessionToolDefinitions.find((entry) => entry.tool.function.name === "query_active_work")!
-    chat("peer/a2a/finished", [question, reply])
+    chat("peer/a2a/finished", [question, settle, delivered])
     chat("peer/a2a/filed", [{ role: "user", content: "file an await named replay_plain_sample" }, reply])
     chat("peer/telegram/settled", [question, reply])
     chat("peer/cli/empty", [])
     expect(await tool.handler({})).not.toMatch(/other active sessions|contact timing|peer\//)
 
     // Match the size of the release peer's directory in #3795.
-    for (let i = 0; i < 3842; i++) chat(`peer/a2a/release-${i}`, [question, reply])
+    for (let i = 0; i < 3842; i++) chat(`peer/a2a/release-${i}`, [fromPeer(`release-${i}`, true), settle, prepared])
     chat("peer/a2a/waiting", [question])
-    chat("peer/teams/reopened", [question, reply, question])
+    chat("peer/a2a/refused", [question, settle, { ...delivered, content: "rejected: nothing was sent." }])
+    chat("peer/a2a/unconfirmed", [fromPeer("lost", false), settle, prepared])
+    chat("peer/a2a/disconnected", [fromPeer("disconnected", false), reply])
+    chat("peer/teams/reopened", [question, settle, delivered, question])
     chat("other/a2a/last-week", [question], old)
     chat("other/telegram/older", [question], old)
     chat("peer/mcp/checking", [question, { role: "assistant", content: null, toolCalls: [
       { id: "call", type: "function", function: { name: "lookup", arguments: "{}" } },
     ] }, { role: "tool", toolCallId: "call", content: "10:02" }])
     chat("peer/cli/notice", [question, { ...reply, provenance: { outbound: { origin: "proactive", deliveryId: "notice" } } }])
-    chat("peer/telegram/promised_result", [question, reply], old)
+    chat("peer/telegram/promised_result", [question, settle, delivered], old)
     const origin = { friendId: "peer", channel: "telegram", key: "promised:result" }
     readPendingObligationsMock.mockReturnValue([{
       id: "owed", origin, owedTo: origin, status: "pending", content: "send the report", createdAt: new Date(old).toISOString(),
@@ -405,7 +414,8 @@ describe("query_active_work tool", () => {
     expect(result).toContain("send the report")
     const sessions = result.split("## other active sessions\n")[1]!.split("\n\n")[0]!
     expect(sessions.split("\n").map((row) => row.split(": [")[0]).sort()).toEqual([
-      "- other/a2a/last-week", "- other/telegram/older", "- peer/a2a/waiting", "- peer/cli/notice",
+      "- other/a2a/last-week", "- other/telegram/older", "- peer/a2a/disconnected", "- peer/a2a/refused", "- peer/a2a/unconfirmed",
+      "- peer/a2a/waiting", "- peer/cli/notice",
       "- peer/mcp/checking", "- peer/teams/reopened", "- peer/telegram/promised:result",
     ])
   })

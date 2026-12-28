@@ -1086,7 +1086,7 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
   }
 
   const deliverButlerEffect = async (
-    text: string,
+    reply: string | { text: string; groundedReplyTo: string },
     idempotencyKey: string,
     signal?: AbortSignal,
     onMessageDelivered?: (messageId: number, chunk: string) => void,
@@ -1094,12 +1094,13 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
     replyToMessageId?: number,
     silent = false,
   ): Promise<TelegramEffectArtifact> => {
+    const text = typeof reply === "string" ? reply : reply.text
     const presentedText = productSenseOwnerReply(options.agentName, "telegram", { request: ownerRequest, text })
     return executeAuthorizedEffect({
       idempotencyKey,
       target: configuredOwnerTarget(),
       authorClass: "butler",
-      effect: { kind: "text", text: presentedText, ...(replyToMessageId ? { replyToMessageId } : {}), ...(silent ? { silent: true as const } : {}) },
+      effect: { kind: "text", text: presentedText, ...(typeof reply === "string" ? {} : { groundedReplyTo: reply.groundedReplyTo }), ...(replyToMessageId ? { replyToMessageId } : {}), ...(silent ? { silent: true as const } : {}) },
       ...(signal ? { signal } : {}),
       ...(onMessageDelivered ? { onMessageDelivered } : {}),
     })
@@ -1728,7 +1729,8 @@ export function createTelegramSenseApp(options: CreateTelegramSenseAppOptions): 
         if (!grounding || grounding.toolName !== groundingIntentTool || bufferedGroundedDeliveries.length > 1
           || (bufferedGroundedDeliveries.length === 1 && bufferedGroundedDeliveries[0] !== "settle")) throw new Error("The question did not produce exactly one matching grounded settle")
         const canonical = options.ownerSession!.groundedReply(grounding.toolName, grounding.facts)
-        turnEffects.push(await deliverButlerEffect(canonical, `turn:${subject}:${message.updateId}:delivery:${deliveryOrdinal++}`, undefined, (messageId, chunk) => { deliveredMessageIds.push(messageId); deliveredChunks.push(chunk) }))
+        // A product answer has no model event to bind. Journal its request before sending so recovery can bind it too.
+        turnEffects.push(await deliverButlerEffect({ text: canonical, groundedReplyTo: inboundReference }, `turn:${subject}:${message.updateId}:delivery:${deliveryOrdinal++}`, undefined, (messageId, chunk) => { deliveredMessageIds.push(messageId); deliveredChunks.push(chunk) }))
       } else {
         const responseFallback = responseFallbackAfterDeliveries(result, turnEffects.length)
         if (responseFallback) {

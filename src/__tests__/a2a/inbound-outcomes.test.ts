@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest"
 import * as fs from "node:fs"
 import * as http from "node:http"
 import * as path from "node:path"
@@ -6,12 +6,16 @@ import { ready, didKeyIdentityFromEd25519, sealEnvelope, wrapInDataPart, type Di
 import { FileFriendStore, upsertAgentPeer } from "@ouro.bot/friends"
 import { createTmpBundle, type TmpBundleHandle } from "../test-helpers/tmpdir-bundle"
 import { startA2AServer, type A2AServerHandle, type A2ATurnRunner, type A2ATurnRunnerInput } from "../../a2a/server"
+import { a2aPeerSessionId } from "../../a2a/config"
+import { getSenseSessionPath } from "../../heart/session-path"
+import { deriveSessionChronology, loadSessionEnvelopeFile, parseSessionEnvelope } from "../../heart/session-events"
+import * as sessionTransactions from "../../mind/session-transaction"
 import { openChatMessage, sealChatMessage } from "../../a2a/sealed-chat"
 import { FileA2ATaskStore } from "../../a2a/task-store"
 import * as nervesRuntime from "../../nerves/runtime"
 import type { A2AIdentity } from "../../a2a/identity"
 import type { A2AJsonRpcResponse, A2ATask } from "../../a2a/types"
-import { openInboundJournal, readInboundOutcome } from "../../senses/inbound-journal"
+import { INBOUND_OUTCOME_RETENTION_MS, openInboundJournal, readInboundOutcome } from "../../senses/inbound-journal"
 import * as failureReports from "../../heart/failure-reports"
 import * as relationshipAuthorization from "../../repertoire/relationship-authorization"
 import * as net from "node:net"
@@ -55,7 +59,7 @@ async function postRpc(server: A2AServerHandle, method: string, params: unknown)
   return await response.json() as A2AJsonRpcResponse
 }
 
-function textMessage(text: string, extra: Record<string, unknown> = {}): unknown {
+function textMessage(text: string, extra: Record<string, unknown> = {}) {
   return { message: { role: "ROLE_USER", messageId: `m-${text}`, parts: [{ text }], ...extra } }
 }
 
@@ -116,6 +120,71 @@ function heldTurn(): { runner: A2ATurnRunner; started: Promise<A2ATurnRunnerInpu
 }
 
 describe("A2A inbound outcomes", () => {
+  it.each(["direct", "accepted", "disconnected", "busy"])("keeps a prepared answer pending until its own transport confirms it: %s", async (mode) => {
+    const tmp = bundle("a2a-active-work")
+    let file: string
+    let socket: http.ServerResponse
+    if (mode === "busy") {
+      const lock = vi.spyOn(sessionTransactions, "withSessionTurnLease").mockRejectedValueOnce(new sessionTransactions.SessionTurnBusyError("busy"))
+      onTestFinished(() => lock.mockRestore())
+    }
+    const timing = () => deriveSessionChronology(loadSessionEnvelopeFile(file)!.events)
+    const server = await start({
+      agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+      turnRunner: async ({ peerAgentId, sessionKey, message, inboundId }) => {
+        file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(peerAgentId), "a2a", sessionKey, tmp.agentRoot)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        const events = [
+          { role: "user", content: message, provenance: { inbound: { messageId: `a2a:${inboundId}` } } },
+          { role: "assistant", content: null, toolCalls: [
+            { id: "final", type: "function", function: { name: "settle", arguments: '{"answer":"10:02"}' } },
+          ] },
+          { role: "tool", toolCallId: "final", content: "(reply prepared; delivery unconfirmed)" },
+          { role: "user", content: message, provenance: { inbound: { messageId: "a2a:another-request" } } },
+        ]
+        fs.writeFileSync(file, JSON.stringify(parseSessionEnvelope({ version: 2, projection: {}, events })))
+        expect(timing().unansweredInboundCount).toBe(2)
+        if (mode === "disconnected") socket.destroy()
+        return { response: "10:02" }
+      },
+    })
+    server.server.once("request", (_req, res) => { socket = res })
+    const request = postRpc(server, "SendMessage", {
+      ...textMessage("what time is it?"),
+      configuration: { returnImmediately: mode === "accepted" },
+    })
+    if (mode === "disconnected") await expect(request).rejects.toThrow()
+    else expect(taskOf(await request).status.state).toBe(mode === "accepted" ? "TASK_STATE_WORKING" : "TASK_STATE_COMPLETED")
+    await vi.waitFor(() => expect(outcomes(tmp.agentRoot)[0]?.outcome).toBe(mode === "disconnected" ? "failed" : "answered"))
+    await vi.waitFor(() => expect(timing().unansweredInboundCount).toBe(mode === "disconnected" ? 2 : 1))
+    openInboundJournal(tmp.agentRoot, "a2a", { now: () => Date.now() + INBOUND_OUTCOME_RETENTION_MS + 1 })
+    expect(outcomes(tmp.agentRoot)).toHaveLength(mode === "busy" ? 1 : 0)
+    expect(timing().unansweredInboundCount).toBe(mode === "disconnected" ? 2 : 1)
+  })
+
+  it.each(["{}", '{"version":2,"events":[]}'])("leaves an unreadable or unrelated chat untouched after the reply arrives: %s", async (raw) => {
+    const tmp = bundle("a2a-unmatched")
+    const nerves = vi.spyOn(nervesRuntime, "emitNervesEvent")
+    let file = ""
+    try {
+      const server = await start({
+        agentName: tmp.agentName, agentRoot: tmp.agentRoot, port: 0,
+        turnRunner: async ({ peerAgentId, sessionKey }) => {
+          file = getSenseSessionPath(tmp.agentName, a2aPeerSessionId(peerAgentId), "a2a", sessionKey, tmp.agentRoot)
+          fs.mkdirSync(path.dirname(file), { recursive: true })
+          fs.writeFileSync(file, raw)
+          return { response: "10:02" }
+        },
+      })
+      expect(taskOf(await postRpc(server, "SendMessage", textMessage("when?"))).status.state).toBe("TASK_STATE_COMPLETED")
+      await vi.waitFor(() => expect(nerves).toHaveBeenCalledWith(expect.objectContaining({ event: "channel.a2a_answer_record_error" })))
+      expect(outcomes(tmp.agentRoot)[0]?.outcome).toBe("answered")
+      expect(fs.readFileSync(file, "utf8")).toBe(raw)
+    } finally {
+      nerves.mockRestore()
+    }
+  })
+
   it("records a message before its turn runs and settles it as answered", async () => {
     const tmp = bundle("a2a-outcome-answered")
     let pendingDuringTurn: string[] = []
