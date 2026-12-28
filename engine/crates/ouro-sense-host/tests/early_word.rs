@@ -240,6 +240,25 @@ fn an_answer_on_its_way_drops_the_word() {
     }
 }
 
+/// A slow send is no slow answer, so the model isn't asked for a line it would only drop.
+#[test]
+fn an_answer_on_its_way_asks_for_no_word() {
+    let (gate, receipt) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let held = receipt.clone();
+    let chat = Chat::slow(&gate, Some(LOOKING));
+    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(7);
+    gate.release();
+    receipt.wait_reached(1);
+    chat.pass(13);
+    assert_eq!(chat.words(), 0);
+    receipt.release();
+    chat.got(&["At two."]);
+    chat.end(&gate);
+}
+
 #[test]
 fn an_answer_being_written_needs_no_word() {
     let gate = Arc::new(Gate::default());
@@ -519,6 +538,30 @@ fn a_restart_says_it_no_second_time() {
     chat.pass(20);
     assert_eq!(chat.words(), 0);
     chat.got(&[LOOKING]);
+    chat.end(&gate);
+}
+
+/// A slow send doesn't hide that word, or a side turn would follow it 90 seconds early.
+#[test]
+fn a_restart_knows_of_the_word_while_the_answer_is_on_its_way() {
+    let (gate, receipt) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let held = receipt.clone();
+    let chat = Chat::slow(&gate, Some(LOOKING));
+    let key = format!("{EARLY_WORD}chat:chat-dm:k1");
+    let host = &chat.rig.host;
+    host.send_proactive("chat", "c1", LOOKING, &key).unwrap();
+    *chat.rec.during.lock().unwrap() = Some(Box::new(move || held.pass()));
+    chat.nora("k1", "what time's the van?");
+    gate.wait_reached(1);
+    chat.pass(7);
+    gate.release();
+    receipt.wait_reached(1);
+    chat.pass(13);
+    assert_eq!(chat.words(), 0);
+    chat.pass(20);
+    assert!(chat.sides().is_empty());
+    receipt.release();
+    chat.got(&[LOOKING, "At two."]);
     chat.end(&gate);
 }
 
