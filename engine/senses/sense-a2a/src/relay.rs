@@ -3,13 +3,14 @@
 //! An agent's address on the relay is its own DID, so its peers know it already. Each credential
 //! is worked out from the agents' keys, so none is stored or handed over: to send, an agent
 //! shows a hash of the X25519 secret only it and the recipient can compute, and the recipient
-//! tells the relay which ones to take (as digests, one for each peer in its peers file). Two
+//! tells the relay which ones to take (as digests for each listed peer and message type). Two
 //! agents that have never reached each other can therefore start here, given each other's DID
 //! and the same relay.
 //!
 //! The relay holds sealed envelopes only. One collected from it goes through the same intake as
 //! one posted here ([`Intake::take`]), and is removed from the relay once the daemon has it.
 
+use crate::MAX_A2A_REQUEST_BYTES;
 use crate::crypto::{
     A2AIdentity, SealedEnvelope, decode_did_key, message_send_request, scalarmult,
     x25519_public_from_ed25519,
@@ -118,11 +119,20 @@ impl RelayClient {
     }
 
     /// What `peer` and this agent show the relay to send to `recipient`, one of the two.
-    fn send_credential(&self, peer: &str, recipient: &str) -> Option<Zeroizing<String>> {
+    fn send_credential(
+        &self,
+        peer: &str,
+        recipient: &str,
+        files: bool,
+    ) -> Option<Zeroizing<String>> {
         let theirs = x25519_public_from_ed25519(&decode_did_key(peer)?)?;
         let shared = Zeroizing::new(scalarmult(self.me.x25519_secret(), &theirs)?);
         Some(secret(
-            "ouro-relay-send-v1",
+            if files {
+                "ouro-relay-files-v1"
+            } else {
+                "ouro-relay-send-v1"
+            },
             [shared.as_slice(), recipient.as_bytes()],
         ))
     }
@@ -147,9 +157,21 @@ impl RelayClient {
             request = request.set("Authorization", &format!("Bearer {bearer}"));
         }
         let sent = match body {
-            Some(body) => request
-                .set("Content-Type", "application/json")
-                .send_string(&body.to_string()),
+            Some(body) => {
+                let text = body.to_string();
+                if path.starts_with("a2a/") && text.len() > MAX_A2A_REQUEST_BYTES {
+                    return Err(fault(
+                        Some(413),
+                        format!(
+                            "the sealed message is {} bytes; the relay limit is 1 MiB. Send less text or smaller files",
+                            text.len()
+                        ),
+                    ));
+                }
+                request
+                    .set("Content-Type", "application/json")
+                    .send_string(&text)
+            }
             None => request.call(),
         };
         match sent {
@@ -160,9 +182,23 @@ impl RelayClient {
                 serde_json::from_str(&text).map_err(|_| fault(None, NOT_A_RELAY.into()))
             }
             Err(ureq::Error::Status(status, r)) => {
+                if status == 413 && path.starts_with("a2a/") {
+                    return Err(fault(Some(status), "the relay refused the size (HTTP 413). Its limit is below the 1 MiB default. Send a smaller message".into()));
+                }
                 let said = r.into_string().ok();
                 let said = said.and_then(|t| serde_json::from_str::<Value>(&t).ok());
                 let said = said.and_then(|v| Some(v.get("error")?.as_str()?.to_owned()));
+                // Only the relay's own refusal of this credential allows a caption
+                // fallback. Never downgrade on an arbitrary proxy's 403.
+                if status == 403
+                    && path.starts_with("a2a/")
+                    && said.as_deref() != Some("bad_send_credential")
+                {
+                    return Err(fault(
+                        None,
+                        "HTTP 403 without a relay credential verdict".into(),
+                    ));
+                }
                 Err(match said {
                     Some(said) => fault(Some(status), format!("it answered {status} {said}")),
                     None => fault(None, format!("it answered HTTP {status}")),
@@ -224,12 +260,32 @@ impl RelayClient {
         left
     }
 
-    /// The digests of what each of `peers` shows the relay to send here.
+    /// The full set to restore if leaving the relay fails.
     pub fn sender_digests<'a>(&self, peers: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
-        peers
-            .filter_map(|peer| self.send_credential(peer, &self.me.did))
-            .map(|credential| format!("{:x}", Sha256::digest(credential.as_bytes())))
-            .collect()
+        self.digests(peers, true)
+    }
+
+    /// The relay has no delivery receipt from the peer. A second, independently scoped
+    /// credential lets a receiver opt its listed senders into files even while it is offline.
+    /// Old receivers list only the original credential, which still carries their text.
+    pub(crate) fn digests<'a>(
+        &self,
+        peers: impl Iterator<Item = &'a String>,
+        files: bool,
+    ) -> BTreeSet<String> {
+        let peers: Vec<_> = peers.collect();
+        // #4015, 2026-12-27: friends-relay caps PUT /senders at 64 KiB. Each
+        // quoted hex digest with its comma adds 67 bytes. Never crowd out text.
+        let files = files && peers.len() * 2 * 67 + r#"{"senders":[]}"#.len() <= 64 * 1024;
+        let mut digests = BTreeSet::new();
+        for peer in peers {
+            for kind in std::iter::once(false).chain(files.then_some(true)) {
+                if let Some(credential) = self.send_credential(peer, &self.me.did, kind) {
+                    digests.insert(format!("{:x}", Sha256::digest(credential.as_bytes())));
+                }
+            }
+        }
+        digests
     }
 
     /// Has the relay take messages from exactly the senders with these digests.
@@ -265,7 +321,17 @@ impl RelayClient {
 
     /// Leaves `sealed` at the relay for `peer` to collect.
     pub fn send(&self, peer: &str, id: &str, sealed: &SealedEnvelope) -> Result<(), RelayError> {
-        let Some(credential) = self.send_credential(peer, peer) else {
+        self.enqueue(peer, id, sealed, false)
+    }
+
+    pub(crate) fn enqueue(
+        &self,
+        peer: &str,
+        id: &str,
+        sealed: &SealedEnvelope,
+        files: bool,
+    ) -> Result<(), RelayError> {
+        let Some(credential) = self.send_credential(peer, peer, files) else {
             let why = "the peer's DID is not a valid Ed25519 did:key".into();
             return Err(RelayError { status: None, why });
         };
@@ -283,6 +349,7 @@ impl RelayClient {
                     Some(403) => {
                         e.why = "the peer doesn't take messages from this agent's DID there; it needs that DID in its own peers file".into();
                     }
+                    Some(507) => e.why = "the peer's relay inbox is full. Try again after the peer collects its messages".into(),
                     _ => {}
                 }
                 e
@@ -322,7 +389,9 @@ fn collect_once(
     shutdown: &ShutdownSignal,
     told: &mut Option<BTreeSet<String>>,
 ) -> Result<(), RelayError> {
-    let senders = intake.handler.relay_senders(relay);
+    let senders = intake
+        .handler
+        .relay_senders(relay, intake.staging_dir.is_some());
     if told.as_ref() != Some(&senders) {
         relay.set_senders(&senders)?;
         *told = Some(senders);

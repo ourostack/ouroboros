@@ -25,7 +25,7 @@ use crate::seen::SeenLedger;
 use crate::server::{
     A2AHttpServer, Intake, REPLAYED, RateLimitConfig, ServerStartParams, valid_conversation_id,
 };
-use crate::{SENSE_ID, TRANSPORT};
+use crate::{MAX_A2A_REQUEST_BYTES, SENSE_ID, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::transport::Connector;
 use ouro_sense_sdk::{
@@ -57,7 +57,9 @@ fn event(name: &'static str, level: Level) -> TelemetryEvent {
 /// What a direct send came to.
 enum Direct {
     /// The peer took the message; `state` is the task state it reported.
-    Accepted { state: String },
+    Accepted { state: String, files: Option<u64> },
+    /// A legacy A2A server rejects requests over 128 KiB before reading any part.
+    LegacySizeRefusal,
     /// The peer answered and did not take it: `code` and `reason` are its own.
     Refused {
         code: i64,
@@ -139,7 +141,12 @@ fn judge_result(result: &Value) -> Direct {
         "rejected" => "rejected the message",
         "failed" => "could not process the message",
         "canceled" | "cancelled" => "canceled the message",
-        _ => return Direct::Accepted { state },
+        _ => {
+            return Direct::Accepted {
+                state,
+                files: result["acceptedAttachments"].as_u64(),
+            };
+        }
     };
     Direct::Refused {
         code: code::TERMINAL,
@@ -148,9 +155,13 @@ fn judge_result(result: &Value) -> Direct {
     }
 }
 
-/// A2A carries whole messages only: no threads, typing, edits or media.
+/// A peer's conversation id travels as the thread on each whole message.
 pub fn capabilities() -> Capabilities {
-    Capabilities::default()
+    Capabilities {
+        threading: true,
+        media_upload: true,
+        ..Capabilities::default()
+    }
 }
 
 #[derive(Default)]
@@ -206,6 +217,8 @@ pub struct A2AConfig {
     pub peers_file: Option<std::path::PathBuf>,
     /// The daemon's board file (see [`crate::peers::board_for`]).
     pub board_file: Option<std::path::PathBuf>,
+    /// The private directory for inbound files. Without it, accept text only.
+    pub staging_dir: Option<std::path::PathBuf>,
     /// The files to move when a trusted peer changes its key; without them no key change is followed.
     pub peer_files: Option<PeerFiles>,
     /// The handoffs between this agent's own keys, sent with every message so peers follow.
@@ -226,6 +239,7 @@ impl A2AConfig {
             peers: HashMap::new(),
             peers_file: None,
             board_file: None,
+            staging_dir: None,
             peer_files: None,
             own_handoffs: Vec::new(),
             collect_every: relay::COLLECT_EVERY,
@@ -406,8 +420,8 @@ impl A2AHandler {
     }
 
     /// Who the relay should take messages from: the peers, by the digests of their credentials.
-    pub(crate) fn relay_senders(&self, relay: &RelayClient) -> BTreeSet<String> {
-        relay.sender_digests(self.peers().keys())
+    pub(crate) fn relay_senders(&self, relay: &RelayClient, files: bool) -> BTreeSet<String> {
+        relay.digests(self.peers().keys(), files)
     }
 
     /// `did`'s name in the peers file, or its DID.
@@ -427,6 +441,21 @@ impl A2AHandler {
         &self.health
     }
 
+    // Older peers reject a large body before they can even read the caption. Only a
+    // card for this DID can opt them out; a missing card proves nothing.
+    fn peer_takes_files(&self, url: &str, did: &str) -> Option<bool> {
+        let card = own_card_url(url)?;
+        // #4015, 2026-12-27: a quarter of the existing direct budget for the
+        // optional card lookup. An estimate; an unreachable card needn't block a send.
+        let answer = self
+            .agent
+            .get(&card)
+            .timeout(DIRECT_BEFORE_RELAY / 4)
+            .call();
+        let card: Value = serde_json::from_str(&answer.ok()?.into_string().ok()?).ok()?;
+        (card["did"] == did).then(|| card["metadata"]["ouro"]["maxAttachmentBytes"].is_u64())
+    }
+
     /// Posts the sealed message as `message/send`, and once more as `SendMessage` when the
     /// peer does not know the first name.
     fn post_direct(&self, url: &str, did: &str, id: &str, sealed: &SealedEnvelope) -> Direct {
@@ -438,11 +467,22 @@ impl A2AHandler {
             if let Some(card) = self.public_url.get().and_then(|url| own_card_url(url)) {
                 body["params"]["message"]["metadata"] = json!({"senderCardUrl": card});
             }
+            let body = body.to_string();
+            if body.len() > MAX_A2A_REQUEST_BYTES {
+                return Direct::Refused {
+                    code: code::TERMINAL,
+                    reason: format!(
+                        "the sealed message is {} bytes; the direct limit is 1 MiB. Send less text or smaller files",
+                        body.len()
+                    ),
+                    handoffs: Value::Null,
+                };
+            }
             let sent = self
                 .agent
                 .post(url)
                 .set("Content-Type", "application/json")
-                .send_string(&body.to_string());
+                .send_string(&body);
             let (status, text) = match sent {
                 Ok(r) => (r.status(), r.into_string().unwrap_or_default()),
                 Err(ureq::Error::Status(status, r)) => {
@@ -455,6 +495,21 @@ impl A2AHandler {
                     };
                 }
             };
+            if status == 413 {
+                // #4015, 2026-12-27: the previous MAX_A2A_REQUEST_BYTES and its
+                // exact pre-parse response, not a gateway's generic size error.
+                if body.len() > 128 * 1024
+                    && serde_json::from_str::<Value>(&text)
+                        .is_ok_and(|v| v == json!({"error":"payload_too_large"}))
+                {
+                    return Direct::LegacySizeRefusal;
+                }
+                return Direct::Refused {
+                    code: code::TERMINAL,
+                    reason: "HTTP 413: the receiver's size limit is below the 1 MiB default. Send a smaller message".into(),
+                    handoffs: Value::Null,
+                };
+            }
             match json_rpc_answer(status, &text, id) {
                 Some(Err((METHOD_NOT_FOUND, ..))) if method == "message/send" => {
                     method = "SendMessage";
@@ -462,7 +517,10 @@ impl A2AHandler {
                 // It took this message before: it remembers only what its host accepted. An agent
                 // on the v1 engine also says "replayed" of what it refused, so that is a refusal.
                 Some(Err((_, reason, _))) if reason == REPLAYED => {
-                    return Direct::Accepted { state: reason };
+                    return Direct::Accepted {
+                        state: reason,
+                        files: None,
+                    };
                 }
                 Some(Err((code, reason, handoffs))) => {
                     return Direct::Refused {
@@ -482,13 +540,18 @@ impl A2AHandler {
         }
     }
 
-    fn settle(&self, key: String, external_message_id: String, now: u64) -> DeliveryReceipt {
+    fn settle(&self, key: &str, route: &str, text_only: bool, now: u64) -> DeliveryReceipt {
+        let prefix = if text_only {
+            ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX
+        } else {
+            ""
+        };
         let receipt = DeliveryReceipt {
-            external_message_id,
+            external_message_id: format!("{prefix}{route}:{key}"),
             delivered_at: now,
             other_message_ids: vec![],
         };
-        lock(&self.receipts).insert(key, receipt.clone());
+        lock(&self.receipts).insert(key.into(), receipt.clone());
         receipt
     }
 }
@@ -685,30 +748,76 @@ impl A2AHandler {
             &p.idempotency_key,
             &p.text,
         );
-        let sealed = seal_envelope_as(
-            &plain,
-            FriendsKind::Message,
-            &self.identity,
-            &peer.peer_did,
-            &x_pub,
-            &id,
-        )
-        .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))?;
+        let seal = |body: &Value| {
+            seal_envelope_as(
+                body,
+                FriendsKind::Message,
+                &self.identity,
+                &peer.peer_did,
+                &x_pub,
+                &id,
+            )
+            .map_err(|e| RpcError::new(code::INTERNAL_ERROR, e))
+        };
+        let files = !p.attachments.is_empty();
+        if files {
+            plain["attachments"] = attachments::encode(&p.attachments)?;
+        }
+        let sealed = seal(&plain)?;
+        if let Some(fields) = plain.as_object_mut() {
+            fields.remove("attachments");
+        }
+        let caption = || {
+            if p.text.trim().is_empty() {
+                return Err(RpcError::new(
+                    code::TERMINAL,
+                    "This peer doesn't take files. Nothing was sent. Update the receiving agent or send text alone.",
+                ));
+            }
+            seal(&plain)
+        };
 
         let did = peer.peer_did.as_str();
         let key = &p.idempotency_key;
 
         let mut unreached = None;
+        let mut text_only = false;
         if let Some(url) = &peer.direct_url {
-            match self.post_direct(url, did, key, &sealed) {
-                Direct::Accepted { state } => {
+            let support = files.then(|| self.peer_takes_files(url, did)).flatten();
+            text_only = support == Some(false);
+            let text = text_only.then(caption).transpose()?;
+            let mut answer = self.post_direct(url, did, key, text.as_ref().unwrap_or(&sealed));
+            if matches!(answer, Direct::LegacySizeRefusal) && files && support.is_none() {
+                text_only = true;
+                answer = self.post_direct(url, did, key, &caption()?);
+            }
+            match answer {
+                Direct::LegacySizeRefusal => {
+                    return Err(RpcError::new(
+                        code::TERMINAL,
+                        "The peer refused the sealed message (HTTP 413). Older peers take up to 128 KiB. Send a smaller message.",
+                    ));
+                }
+                Direct::Accepted {
+                    state,
+                    files: accepted,
+                } => {
+                    if files && !text_only && accepted != Some(p.attachments.len() as u64) {
+                        if state == REPLAYED || p.text.trim().is_empty() {
+                            return Err(RpcError::new(
+                                code::UNCONFIRMED,
+                                "The peer took the message but did not confirm the files. Check with the peer before resending.",
+                            ));
+                        }
+                        text_only = true;
+                    }
                     self.health.record_route(&self.name_of(did), "direct");
                     self.telemetry.emit(
                         event("a2a_delivered", Level::Info)
                             .attr("rung", "direct")
                             .attr("state", state.as_str()),
                     );
-                    return Ok(self.settle(key.clone(), format!("direct:{key}"), now));
+                    return Ok(self.settle(key, "direct", text_only, now));
                 }
                 Direct::Refused {
                     code: peer_code,
@@ -756,13 +865,13 @@ impl A2AHandler {
         }
         let (detail, may_have_arrived) =
             unreached.unwrap_or_else(|| ("it has no url".into(), false));
-        let fate = if may_have_arrived {
-            "it may have been delivered"
-        } else {
-            "it was not delivered"
-        };
-
-        let unsent = |code, why: String| {
+        let unsent = |code, why: String, uncertain: bool| {
+            let may_have_arrived = may_have_arrived || uncertain;
+            let fate = if may_have_arrived {
+                "it may have been delivered"
+            } else {
+                "it was not delivered"
+            };
             let mut err = RpcError::new(
                 code,
                 format!("peer `{did}` not reachable directly ({detail}){why}; {fate}"),
@@ -772,19 +881,31 @@ impl A2AHandler {
         };
         let Some(relay) = &self.relay else {
             let why = ", and this sense uses no relay".into();
-            return Err(unsent(code::RETRYABLE, why));
+            return Err(unsent(code::RETRYABLE, why, false));
         };
-        // The same sealed bytes: if the direct copy did arrive, the peer drops this one.
-        if let Err(e) = relay.send(did, &id, &sealed) {
+        // Keep the same binding id on both routes: if the direct copy arrived, the
+        // peer drops the repeat. Only an explicit rejection permits a text-only retry.
+        let queued = if text_only {
+            relay.send(did, &id, &caption()?)
+        } else {
+            match relay.enqueue(did, &id, &sealed, files) {
+                Err(e) if files && e.status == Some(403) && !may_have_arrived => {
+                    text_only = true;
+                    relay.send(did, &id, &caption()?)
+                }
+                result => result,
+            }
+        };
+        if let Err(e) = queued {
             // Only a peer with no address of its own has nothing better to wait for.
             let turned_away = matches!(e.status, Some(400..=428 | 430..=499));
-            let code = if turned_away && peer.direct_url.is_none() {
+            let code = if e.status == Some(413) || (turned_away && peer.direct_url.is_none()) {
                 code::TERMINAL
             } else {
                 code::RETRYABLE
             };
             let why = format!(" or through the relay at {} ({})", relay.url(), e.why);
-            return Err(unsent(code, why));
+            return Err(unsent(code, why, files && e.status.is_none()));
         }
         self.health.record_route(&self.name_of(did), "relay");
         self.telemetry.emit(
@@ -792,7 +913,7 @@ impl A2AHandler {
                 .attr("rung", "relay")
                 .attr("direct_may_have_arrived", may_have_arrived),
         );
-        Ok(self.settle(key.clone(), format!("relay:{key}"), now))
+        Ok(self.settle(key, "relay", text_only, now))
     }
 }
 
@@ -877,6 +998,7 @@ impl A2ASense {
             client: Arc::clone(&client),
             telemetry,
             handler: Arc::clone(&handler),
+            staging_dir: cfg.staging_dir,
         });
         let server = A2AHttpServer::start(ServerStartParams {
             listen: cfg.listen,

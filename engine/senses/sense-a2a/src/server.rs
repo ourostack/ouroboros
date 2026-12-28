@@ -1,6 +1,6 @@
 //! Hardened HTTP-edge A2A JSON-RPC server:
 //! - Serves `GET /.well-known/agent-card.json` & `/agent-card.json` carrying our `did:key`.
-//! - Enforces 128 KiB request body cap (HTTP 413) before parsing.
+//! - Enforces the shared 1 MiB request body cap (HTTP 413) before parsing.
 //! - Enforces per-IP token-bucket rate limiting (HTTP 429).
 //! - Rejects unsigned/plain-text `message/send` at the HTTP edge (HTTP 401 — zero
 //!   unauthenticated fallthrough!).
@@ -19,7 +19,7 @@ use crate::crypto::{
 use crate::handoff::KEY_HANDOFFS_FIELD;
 use crate::seen::SeenLedger;
 use crate::sense::A2AHandler;
-use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT};
+use crate::{MAX_A2A_REQUEST_BYTES, TRANSPORT, attachments};
 use ouro_sense_sdk::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_sdk::{ClientError, ContentBlock, Decision, InboundParams, SenseClient, now_ms};
 use serde_json::{Value, json};
@@ -112,18 +112,19 @@ pub struct Intake {
     pub telemetry: Arc<dyn TelemetrySink>,
     /// Knows the peers file and keeps the counters `GET /health` reports.
     pub handler: Arc<A2AHandler>,
+    pub staging_dir: Option<std::path::PathBuf>,
 }
 
 impl Intake {
-    /// Hands `sealed` to the daemon and returns the id it goes by there, or the status and
+    /// Hands `sealed` to the daemon and returns its id and file count, or the status and
     /// reason it was refused with. `origin` is the route it came by, `direct` or `relay`.
     pub fn take(
         &self,
         sealed: &SealedEnvelope,
         origin: &'static str,
-    ) -> Result<String, (u16, &'static str)> {
+    ) -> Result<(String, usize), (u16, &'static str)> {
         let now = now_ms();
-        let (mut inbound, seen_key) = verify_and_build_inbound(
+        let (mut inbound, seen_key, files) = verify_message(
             sealed,
             &self.identity,
             self.seen.as_ref(),
@@ -148,9 +149,9 @@ impl Intake {
         {
             return Err((503, KEY_CHANGE_UNSAVED));
         }
-        if inbound.content_blocks.is_empty() {
+        if inbound.content_blocks.is_empty() && files.is_none() {
             // Heard, whoever it is. The daemon has nothing to answer.
-            return Ok(inbound.idempotency_key);
+            return Ok((inbound.idempotency_key, 0));
         }
         // Its answer was lost and the sender changed its key before it tried again.
         let signer = &inbound.sender_external_id;
@@ -162,6 +163,15 @@ impl Intake {
         // Only a peer in the peers file may be trusted above Friend.
         if self.handler.knows(&inbound.sender_external_id) {
             inbound.transport_meta["peer"] = json!(true);
+            if let Some(parts) = files {
+                let dir = self
+                    .staging_dir
+                    .as_deref()
+                    .ok_or((400, "attachments_unsupported"))?;
+                inbound.attachments = attachments::receive(dir, parts)?;
+            }
+        } else if files.is_some() {
+            return Err((403, "attachments_require_a_listed_peer"));
         } else {
             inbound.transport_meta["board"] = Value::Null;
         }
@@ -173,7 +183,7 @@ impl Intake {
                 self.seen.mark_seen(&seen_key, now);
                 self.handler
                     .record_inbound(&inbound.sender_external_id, origin);
-                Ok(inbound.idempotency_key)
+                Ok((inbound.idempotency_key, inbound.attachments.len()))
             }
             Err(ClientError::Backpressure) => Err((429, "host_backpressure")),
             Err(_) => Err((503, "host_unavailable")),
@@ -254,8 +264,8 @@ pub fn valid_conversation_id(id: &str) -> bool {
     !id.trim().is_empty() && id.encode_utf16().count() <= MAX_CONVERSATION_ID_CHARS
 }
 
-/// Verifies a sealed envelope and converts it into Sense Protocol `InboundParams`.
-/// Shared by both the HTTP endpoint and the offline relay inbox. The conversation is the
+/// Verifies a text-only envelope. Use [`Intake::take`] for messages with files.
+/// The conversation is the
 /// signer, so a reply reaches it through the peer directory; the envelope's conversation id
 /// becomes the thread.
 pub fn verify_and_build_inbound(
@@ -266,7 +276,24 @@ pub fn verify_and_build_inbound(
     now: u64,
     origin: &str,
 ) -> Result<(InboundParams, String), (u16, &'static str)> {
-    let opened = open_sealed_envelope(sealed, identity).map_err(|_| (401, UNSEAL_FAILED))?;
+    let (inbound, key, files) = verify_message(sealed, identity, seen, opts, now, origin)?;
+    if files.is_some() {
+        return Err((400, "attachments_require_intake"));
+    }
+    Ok((inbound, key))
+}
+
+// Keep file data out of InboundParams. Only Intake can check the signer's peer entry
+// after a key change and stage the files under this agent's own state directory.
+fn verify_message(
+    sealed: &SealedEnvelope,
+    identity: &A2AIdentity,
+    seen: &dyn SeenLedger,
+    opts: &BindingOptions,
+    now: u64,
+    origin: &str,
+) -> Result<(InboundParams, String, Option<Value>), (u16, &'static str)> {
+    let mut opened = open_sealed_envelope(sealed, identity).map_err(|_| (401, UNSEAL_FAILED))?;
     let Some(sender_ed25519_pub) = decode_did_key(&opened.signer_did) else {
         return Err((401, "invalid_signer_did"));
     };
@@ -298,11 +325,15 @@ pub fn verify_and_build_inbound(
         .filter(|id| *id != opened.signer_did && *id != identity.did)
         .map(str::to_string);
 
+    let files = opened.envelope.get_mut("attachments").map(Value::take);
     let content_blocks = if let Some(ans) = opened
         .envelope
         .get("approvalAnswer")
         .and_then(Value::as_object)
     {
+        if files.is_some() {
+            return Err((400, "approval_cannot_have_attachments"));
+        }
         let req_id = ans
             .get("requestId")
             .and_then(Value::as_str)
@@ -333,7 +364,7 @@ pub fn verify_and_build_inbound(
         // With no text, a changed key's handoffs are all it says: [`Intake::take`] ends it there.
         let tells = opened.envelope.get(KEY_HANDOFFS_FIELD).is_some();
         match text.is_empty() {
-            true if tells => vec![],
+            true if tells || files.is_some() => vec![],
             true => return Err((400, "empty_message")),
             false => vec![ContentBlock::Text { text }],
         }
@@ -358,7 +389,7 @@ pub fn verify_and_build_inbound(
             KEY_HANDOFFS_FIELD: opened.envelope.get(KEY_HANDOFFS_FIELD),
         }),
     };
-    Ok((params, seen_key))
+    Ok((params, seen_key, files))
 }
 
 /// The refusal of a message issued later than now: one of the two clocks is wrong, and it can be
@@ -409,7 +440,7 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
             return;
         }
         if path == "/.well-known/agent-card.json" || path == "/agent-card.json" {
-            let card = json!({
+            let mut card = json!({
                 "name": ctx.agent_name,
                 "description": "Ouroboros v2 signed A2A agent",
                 "version": "2.0.0",
@@ -432,6 +463,9 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                     "daemonAnswers": ctx.intake.client.wait_connected(Duration::ZERO),
                 }}
             });
+            if ctx.intake.staging_dir.is_some() {
+                card["metadata"]["ouro"]["maxAttachmentBytes"] = json!(attachments::MAX_BYTES);
+            }
             respond_json(req, 200, &card);
             return;
         }
@@ -491,15 +525,17 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
     };
 
     match ctx.intake.take(&sealed, "direct") {
-        Ok(message) => respond_json(
-            req,
-            200,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {"status": {"state": "TASK_STATE_SUBMITTED"}, "id": message}
-            }),
-        ),
+        Ok((message, files)) => {
+            let mut result = json!({"status": {"state": "TASK_STATE_SUBMITTED"}, "id": message});
+            if files > 0 {
+                result["acceptedAttachments"] = json!(files);
+            }
+            respond_json(
+                req,
+                200,
+                &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            );
+        }
         Err((status, reason)) => {
             let (code, said) = match reason {
                 UNKNOWN_SENDER => (
@@ -508,6 +544,13 @@ fn serve_one(mut req: tiny_http::Request, ctx: &ServerContext) {
                 ),
                 "host_backpressure" => (-32012, "host backpressure"),
                 "host_unavailable" => (-32010, "host unavailable"),
+                attachments::STAGING_FAILED => {
+                    (-32010, "couldn't save the attached files; try again later")
+                }
+                "attachments_require_a_listed_peer" => (
+                    -32001,
+                    "add the sender's DID to the receiving agent's peers file before sending files",
+                ),
                 KEY_CHANGE_UNSAVED => (-32010, "couldn't save your new key"),
                 other => (-32001, other),
             };
