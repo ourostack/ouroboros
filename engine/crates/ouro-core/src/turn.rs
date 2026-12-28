@@ -46,6 +46,10 @@ pub const THOUGHT_ONLY_PROMPT: &str = "[harness: cut off] Your last step used it
 /// model often gave up there (15 of 16 replays with gpt-oss-20b; none with this).
 pub const CUT_CALL_PROMPT: &str = "[harness: cut off] Your last call was cut off at the output token limit and did not run, so nothing in it was saved. Go on with the task now: make that call again from its start, in smaller parts.";
 
+/// How the id of a turn's opening message starts; the rest names the turn. One that goes on after
+/// it was cut off opens again with the same id.
+pub const TURN_MARK: &str = "turn:";
+
 /// Opens the message that has a turn go on after the daemon restarted or the model failed.
 pub const GO_ON: &str = "[You were cut off before you finished. The steps you completed are saved above. Go on from there without repeating them, until they have the reply you owe.]";
 
@@ -5872,8 +5876,8 @@ struct DriveContext<'a, 'b, 'c> {
     suspended_successor_generation: Option<u64>,
 }
 
-/// Runs the turn's steps. A reply that was only waiting for a second look goes out even when that
-/// look fails or runs out of time or budget.
+/// Runs the turn's steps. When a second look fails or runs out of time or budget, the turn still
+/// ends the way it was about to: its reply goes out, or the `rest` that waited runs.
 fn drive(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -5891,8 +5895,17 @@ fn drive(
         Ok(TurnOutcome::LoopBroken { reason, .. }) => reason.to_string(),
         _ => return outcome,
     };
-    let Some(text) = held_reply(history) else {
+    // Someone who wrote again since the look is still owed an answer, so the turn is recovered.
+    let unread = |theirs: TheirWords<'_>| !theirs(history).is_empty();
+    if last_look(history, |_, _| ()).is_none() || dctx.observer.their_words.is_some_and(unread) {
         return outcome;
+    }
+    let text = match held_reply(history) {
+        Some(text) => text,
+        None if rested_anyway(deps, cfg, history, dctx, &mut breaker)? => {
+            crate::SILENT_REPLY.into()
+        }
+        None => return outcome,
     };
     deps.telemetry
         .emit(event(deps, cfg, "second_look_failed", Level::Warn).attr("error", cut_short));
@@ -5901,6 +5914,54 @@ fn drive(
         steps: breaker.steps(),
         usage: *usage,
     })
+}
+
+/// Runs the `rest` a second look put off, heart and all. False when none waits.
+fn rested_anyway(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    dctx: &mut DriveContext<'_, '_, '_>,
+    breaker: &mut LoopBreaker,
+) -> Result<bool, TurnError> {
+    let Some(input) = put_off_rest(history) else {
+        return Ok(false);
+    };
+    let call = ToolCall {
+        id: format!("rest_{}", random_hex(deps.rng, 8)),
+        name: "rest".into(),
+        input,
+    };
+    let asked = Message::assistant(vec![ContentBlock::tool_use(
+        &call.id,
+        "rest",
+        call.input.clone(),
+    )]);
+    let batch = CallBatch {
+        before_rest: None,
+        replied: false,
+        calls: std::slice::from_ref(&call),
+        start: 0,
+        results: Vec::new(),
+        forced: None,
+        assistant_message: Some(&asked),
+        assistant_message_id: None,
+        assistant_message_index: None,
+        predecessor_id: dctx.predecessor_id,
+        predecessor_disposition: dctx.predecessor_disposition,
+        ownership_fence: dctx.ownership_fence,
+    };
+    let Step::Rested(results) = process_calls(deps, cfg, batch, breaker).step else {
+        return Ok(false);
+    };
+    history.extend([asked, Message::user(results)]);
+    commit_step(
+        history,
+        dctx.observer,
+        dctx.commit_history,
+        dctx.ownership_fence,
+    )?;
+    Ok(true)
 }
 
 fn drive_steps(
@@ -5917,7 +5978,9 @@ fn drive_steps(
     // How long the person this turn answers (`cfg.waiting`) has waited.
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
-    let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
+    // A reply held for a second look came first, and goes out whatever was sent since.
+    let mut wrote = held_reply(history).is_none()
+        && (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
     // An earlier attempt's word that its steps don't time.
     if let Some(wait) = wait.as_mut().filter(|_| wrote) {
         wait.replied |= wait.last_word_ms.is_none();
@@ -6165,14 +6228,15 @@ fn drive_steps(
                 }
                 continue;
             }
-            // Hand an unsent answer back, unless that is what it was just answering.
+            // Hand an unsent answer back, unless that is what it was just answering. Beside a look
+            // it always is, or the look would read as holding it.
             let answered = mid_reply(history).1.last();
-            let handed_back = answered.is_some_and(|m| has_text(m, NOT_SENT));
+            let handed_back = answered.is_some_and(only_hands_back);
             let replied = !crate::is_silent_reply(&text) || held.is_some();
-            let hand_back = wrote && !handed_back && steps_left && replied;
             let look = (steps_left && !blank)
-                .then(|| look_again(cfg, dctx.observer, history, replied, wrote))
+                .then(|| look_again(cfg, dctx.observer, history, wait.as_ref(), replied, wrote))
                 .flatten();
+            let hand_back = wrote && replied && steps_left && (!handed_back || look.is_some());
             if hand_back || look.is_some() {
                 let mut back = Vec::new();
                 if hand_back {
@@ -6218,13 +6282,12 @@ fn drive_steps(
         }
         dctx.observer.step_end(said);
         let rests = cfg.rest_enabled && steps_left && calls.iter().any(|c| c.name == "rest");
-        let before_rest = if rests && wrote && held.is_some() {
-            Some(NOT_SENT.into())
-        } else if rests {
-            look_again(cfg, dctx.observer, history, held.is_some(), wrote)
-        } else {
-            None
-        };
+        let before_rest = rests
+            .then(|| {
+                let replied = held.is_some();
+                look_again(cfg, dctx.observer, history, wait.as_ref(), replied, wrote)
+            })
+            .flatten();
         let assistant_message_index = history.len() - 1;
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
@@ -6251,7 +6314,7 @@ fn drive_steps(
                     dctx.ownership_fence,
                 )?;
                 return Ok(TurnOutcome::Completed {
-                    text: held.unwrap_or_else(|| crate::SILENT_REPLY.into()),
+                    text: finished_reply(history).unwrap_or_else(|| crate::SILENT_REPLY.into()),
                     steps: breaker.steps(),
                     usage: *usage,
                 });
@@ -6262,9 +6325,12 @@ fn drive_steps(
                     let now = deps.clock.now_ms();
                     if spoke_to(w, &calls, &results) {
                         wait.wrote(now);
-                        wrote = true;
+                        wrote = held.is_none();
                     }
-                    results.extend(w.line(now, wait, wrote).map(ContentBlock::text));
+                    // The line would say they still wait for the reply that is held.
+                    if held.is_none() {
+                        results.extend(w.line(now, wait, wrote).map(ContentBlock::text));
+                    }
                 }
                 results.extend(go_on(&calls));
                 history.push(Message {
@@ -6332,12 +6398,25 @@ fn look_again(
     cfg: &TurnConfig,
     observer: &TurnObserver<'_>,
     history: &[Message],
+    wait: Option<&Wait>,
     replied: bool,
     wrote: bool,
 ) -> Option<String> {
     let theirs = observer.their_words?;
     let w = cfg.waiting.as_ref().filter(|w| w.who.is_some())?;
-    w.look_again(&theirs(history), replied, wrote)
+    let streamed = wait.is_some_and(|w| w.last_word_ms.is_some());
+    w.look_again(&theirs(history), replied, wrote, streamed)
+}
+
+/// Whether `message` hands an unsent answer back and says nothing else but a second look.
+fn only_hands_back(message: &Message) -> bool {
+    has_text(message, NOT_SENT)
+        && message.content.iter().all(|b| match b {
+            ContentBlock::Text { text, .. } => {
+                text.starts_with(NOT_SENT) || text.starts_with(LOOK_AGAIN)
+            }
+            _ => true,
+        })
 }
 
 /// Whether a text of `message` starts with `start`.
@@ -6348,25 +6427,63 @@ fn has_text(message: &Message, start: &str) -> bool {
 }
 
 /// The reply the turn `history` ends in had written when it was shown the person's words again
-/// ([`Waiting::look_again`]), unless it was handed back unsent since.
+/// ([`Waiting::look_again`]), with what it wrote beside its calls since. `None` when it had written
+/// none, or it was handed back unsent.
 pub fn held_reply(history: &[Message]) -> Option<String> {
-    let theirs = history.iter().enumerate().rev();
-    for (at, message) in theirs.filter(|(_, m)| m.role == Role::User) {
-        if has_text(message, NOT_SENT) {
-            return None;
+    let mut added = Vec::new();
+    let look = last_look(history, |at, step| {
+        let text = mid_reply(&history[..at]).0.unwrap_or_default() + &step.text();
+        if !text.trim().is_empty() && !crate::is_silent_reply(&text) {
+            added.push(text);
         }
-        if has_text(message, LOOK_AGAIN) {
-            let before = &history[..at];
-            return finished_reply(before)
-                .filter(|text| !crate::is_silent_reply(text))
-                .or_else(|| held_reply(before));
+    })?;
+    if has_text(&history[look], NOT_SENT) {
+        return None;
+    }
+    let before = &history[..look];
+    let held = finished_reply(before)
+        .filter(|text| !crate::is_silent_reply(text))
+        .or_else(|| held_reply(before))?;
+    added.reverse();
+    Some(with_held(Some(held), added.join("\n\n")))
+}
+
+/// Where the turn `history` ends in was last shown the person's words again, if it still answers
+/// that. `step` gets each step with calls since, the newest first.
+fn last_look(history: &[Message], mut step: impl FnMut(usize, &Message)) -> Option<usize> {
+    let mut end = history.len();
+    while let Some(at) = end.checked_sub(1) {
+        let message = &history[at];
+        end = at;
+        if message.proactive_outbound {
+            continue;
         }
-        let goes_on = [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON];
-        if !is_tool_result_message(message) && !goes_on.iter().any(|p| has_text(message, p)) {
+        if message.role == Role::Assistant {
+            if message.has_tool_use() {
+                step(at, message);
+            }
+        } else if has_text(message, LOOK_AGAIN) {
+            return Some(at);
+        } else if has_text(message, GO_ON) {
+            end = earlier_attempt(history, at)?;
+        } else if has_text(message, NOT_SENT)
+            || !is_tool_result_message(message)
+                && ![CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT]
+                    .iter()
+                    .any(|p| has_text(message, p))
+        {
             return None;
         }
     }
     None
+}
+
+/// The input of the `rest` that the second look `history` still answers put off.
+fn put_off_rest(history: &[Message]) -> Option<serde_json::Value> {
+    let look = last_look(history, |_, _| ())?;
+    let asked = history[..look].last()?.tool_uses();
+    let (.., input) = asked.into_iter().find(|(_, name, _)| *name == "rest")?;
+    Some(input.clone())
 }
 
 /// The whole reply: the one `held`, then what a second look added. A model that writes its reply
@@ -6431,6 +6548,18 @@ pub(crate) fn mid_reply(mut history: &[Message]) -> (Option<String>, &[Message])
         };
     }
     (reply, history)
+}
+
+/// Where the attempt before the one that opens at `at` ends. Other turns may have run in the chat
+/// between the two, and theirs is not this turn's. `None` when that attempt isn't in `history`.
+fn earlier_attempt(history: &[Message], at: usize) -> Option<usize> {
+    let opens = |m: &Message| m.id.as_deref().is_some_and(|id| id.starts_with(TURN_MARK));
+    if !opens(&history[at]) {
+        return Some(at);
+    }
+    let start = history[..at].iter().rposition(|m| m.id == history[at].id)?;
+    let other = history[start + 1..at].iter().position(opens);
+    Some(other.map_or(at, |n| start + 1 + n))
 }
 
 /// The line and the sentence a cut reply stopped in. A model asked to go on often starts one of
@@ -6516,6 +6645,11 @@ fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why
 
 /// Why a `rest` waits for a second look at what they wrote.
 const LOOK_FIRST: &str = "read this first. If nothing is missing, call rest again the same way";
+
+/// Why a call that needs a person's yes doesn't run while a finished reply waits for the look.
+const REPLY_FIRST: &str = "this needs a person's approval and your finished reply would wait for \
+                           it, so it didn't run. Ask them for it in your reply, and call it once \
+                           they answer";
 
 /// A call after its pre-tool hook and the policy check.
 struct Prepared {
@@ -7023,6 +7157,19 @@ fn process_calls(
         let Some(call) = approval else {
             continue;
         };
+        if replied {
+            // Waiting for a yes here would keep back a reply that is already finished.
+            results.push(ContentBlock::tool_result(&call.id, REPLY_FIRST, true));
+            i += 1;
+            if let Some(reason) = note_repeat(breaker, &call, Duration::ZERO, &mut results) {
+                skipped(calls, i, &mut results, "tool loop broken");
+                return CallStep {
+                    step: Step::Broken(reason, results),
+                    forced_disposition,
+                };
+            }
+            continue;
+        }
         if let Some(fence) = ownership_fence
             && let Err(err) = fence.verify_still_owner()
         {
