@@ -527,7 +527,7 @@ impl Host {
         }
         if let Some(to) = &request.reply_to {
             let receipt = receipt.unwrap_or_default();
-            self.told_arrived(to, request.group.as_ref(), &text, &receipt);
+            self.told_arrived(to, request.group.as_ref(), &text, &receipt, None);
         }
         "said"
     }

@@ -231,14 +231,18 @@ fn wrote(said: &Said, reply_to: Option<&str>, now_ms: u64) -> Value {
 }
 
 /// `observe` arguments for a message the turn just wrote in its room, answering `reply_to`, the
-/// last message it had read.
+/// last message it had read. Without `read`, friends takes it to have read all it was told so far.
 pub fn wrote_observation(
     req: &TurnRequest,
     said: &Said,
     reply_to: Option<&str>,
+    read: Option<&[String]>,
     now_ms: u64,
 ) -> Option<Value> {
-    let event = wrote(said, reply_to, now_ms);
+    let mut event = wrote(said, reply_to, now_ms);
+    if let Some(read) = read {
+        event["read"] = json!(read);
+    }
     Some(room_args(req, room_of(req)?, vec![event]))
 }
 
@@ -392,7 +396,7 @@ mod tests {
                 at_ms,
                 ..sent("chat1", Some("a1"))
             };
-            let args = wrote_observation(&turn(true), &wrote.said(), None, NOW).unwrap();
+            let args = wrote_observation(&turn(true), &wrote.said(), None, None, NOW).unwrap();
             assert_eq!(args["events"][0]["at"], at);
             let said = Said {
                 at_ms,
@@ -459,7 +463,7 @@ mod tests {
             at_ms: ago(2),
             ..opening(&turn(true))
         };
-        let wrote = wrote_observation(&turn(true), &wrote, None, NOW).unwrap();
+        let wrote = wrote_observation(&turn(true), &wrote, None, None, NOW).unwrap();
         told.note(&wrote, NOW);
         let last = told.in_room(room, || None);
         assert_eq!(times(&last, [ago(2), ago(1)]), [true, true]);

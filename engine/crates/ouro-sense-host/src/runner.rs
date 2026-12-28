@@ -369,7 +369,16 @@ pub trait TurnRunner: Send + Sync {
 
     /// `said`, the words a turn ended with, reached the chat at `to`. Called once a receipt says
     /// so, which can be after a restart, and never for words that were dropped or never confirmed.
-    fn arrived(&self, _to: &ReplyTo, _group: Option<&GroupChat>, _said: &Said) {}
+    /// When the chat has had messages since that the turn hadn't read, `read` has the ids of those
+    /// it had.
+    fn arrived(
+        &self,
+        _to: &ReplyTo,
+        _group: Option<&GroupChat>,
+        _said: &Said,
+        _read: Option<&[String]>,
+    ) {
+    }
 
     /// Sends a message another session handed to a chat whose turn ended without saying it. A
     /// runner that keeps histories records it there too.
