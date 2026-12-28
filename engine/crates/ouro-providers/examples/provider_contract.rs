@@ -1,5 +1,6 @@
 //! Sends every stored-history shape in `tests/contract/shapes.rs` to each live provider the
-//! secrets file has credentials for, and reports which shapes a provider refuses.
+//! secrets file has credentials for, and reports which shapes a provider refuses. Then it changes
+//! a live model's effort between two steps of one turn, and reports whether that is refused.
 //!
 //! ```text
 //! cargo run -p ouro-providers --example provider_contract -- --secrets-file <path>
@@ -44,7 +45,13 @@ fn main() -> ExitCode {
     let transport = Arc::new(UreqTransport::new(&TransportConfig::default()));
     let reports: Vec<live::Report> = targets
         .iter()
-        .map(|t| live::run(t, transport.clone()))
+        .map(|t| {
+            let mut report = live::run(t, transport.clone());
+            report
+                .outcomes
+                .extend(live::effort_change(t, transport.clone()));
+            report
+        })
         .collect();
     println!("## Provider contract");
     if reports.is_empty() {
