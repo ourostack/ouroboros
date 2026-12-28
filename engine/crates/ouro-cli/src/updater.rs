@@ -1887,6 +1887,24 @@ mod tests {
         std::fs::read(&archive_path).unwrap()
     }
 
+    /// GitHub, when its limit runs out after it has listed the tags.
+    struct RunsOut(std::cell::Cell<u32>);
+    impl ReleaseTransport for RunsOut {
+        fn get_json(&self, url: &str) -> Result<Value, String> {
+            self.0.set(self.0.get() + 1);
+            if url.ends_with("tags/v2-") {
+                return Ok(json!([
+                    {"ref": "refs/tags/v2-alpha.6"},
+                    {"ref": "refs/tags/v2-alpha.7"}
+                ]));
+            }
+            Err(format!("{RATE_LIMITED} is used up"))
+        }
+        fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>, String> {
+            unreachable!()
+        }
+    }
+
     #[test]
     fn a_first_install_uses_the_unpacked_release_when_github_cant_be_asked() {
         let target = current_target().unwrap();
@@ -1906,10 +1924,7 @@ mod tests {
             std::fs::write(file(name), stamp(name, "v2-alpha.7")).unwrap();
         }
         std::fs::write(unpacked.join("README.md"), "notes").unwrap();
-        let offline = MockTransport {
-            json_map: BTreeMap::new(),
-            bytes_map: BTreeMap::new(),
-        };
+        let refusing = RunsOut(std::cell::Cell::new(0));
         let bin = dir.path().join("bin");
         let mut opts = UpdateOptions {
             current_version: "v2-alpha.7".into(),
@@ -1919,7 +1934,7 @@ mod tests {
             install_dir: Some(bin.clone()),
             target,
         };
-        let run = |opts: &UpdateOptions| run_update_beside(opts, &offline, Some(&unpacked));
+        let run = |opts: &UpdateOptions| run_update_beside(opts, &refusing, Some(&unpacked));
 
         // Neither a chosen version, another repository nor a check gets what is at hand.
         opts.requested_version = Some("v2-alpha.8".into());
@@ -1935,7 +1950,7 @@ mod tests {
         // Nor does a folder with a program missing or from another release.
         let mail = file("sense-mail");
         std::fs::remove_file(&mail).unwrap();
-        assert!(run(&opts).unwrap_err().contains(NOT_THERE));
+        assert!(run(&opts).unwrap_err().starts_with(RATE_LIMITED));
         std::fs::write(&mail, stamp("sense-mail", "v2-alpha.6")).unwrap();
         assert!(run(&opts).is_err());
         assert!(!bin.exists());
@@ -1954,7 +1969,7 @@ mod tests {
         };
         assert_eq!(done.version, "v2-alpha.7");
         assert_eq!(done.from, unpacked);
-        assert!(done.lookup_problem.contains(NOT_THERE));
+        assert!(done.lookup_problem.starts_with(RATE_LIMITED));
         for name in ouro_core::build::release_binaries() {
             let installed = bin.join(format!("{name}{}", target.exe_suffix));
             assert_eq!(
@@ -2215,22 +2230,6 @@ mod tests {
 
     #[test]
     fn a_limit_that_runs_out_between_requests_is_not_called_a_missing_release() {
-        struct RunsOut(std::cell::Cell<u32>);
-        impl ReleaseTransport for RunsOut {
-            fn get_json(&self, url: &str) -> Result<Value, String> {
-                self.0.set(self.0.get() + 1);
-                if url.ends_with("tags/v2-") {
-                    return Ok(json!([
-                        {"ref": "refs/tags/v2-alpha.6"},
-                        {"ref": "refs/tags/v2-alpha.7"}
-                    ]));
-                }
-                Err(format!("{RATE_LIMITED} is used up"))
-            }
-            fn get_bytes(&self, _: &str, _: usize) -> Result<Vec<u8>, String> {
-                unreachable!()
-            }
-        }
         let transport = RunsOut(std::cell::Cell::new(0));
         let problem = latest_release(&transport, DEFAULT_REPO).unwrap_err();
         assert!(problem.starts_with(RATE_LIMITED), "{problem}");
