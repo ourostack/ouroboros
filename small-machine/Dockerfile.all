@@ -1,3 +1,4 @@
 FROM ouro-standin:fix
 COPY slow/mcp-client.js /ouro/node_modules/@ouro.bot/cli/dist/repertoire/mcp-client.js
-COPY overdesk/sync-worker.js overdesk/fast-refs.js /ouro/node_modules/@ouro.bot/cli/vendor/desk/mcp/src/runtime/
+RUN rm -rf /ouro/node_modules/@ouro.bot/cli/vendor/desk
+COPY desk /ouro/node_modules/@ouro.bot/cli/vendor/desk

@@ -1,0 +1,3 @@
+FROM ouro-standin:all
+COPY trace.cjs /t/
+RUN f=/ouro/node_modules/@ouro.bot/cli/vendor/desk/mcp/idle-proxy.cjs && sed -i 's#"--max-semi-space-size=4", indexFile#"--max-semi-space-size=4", "--require", "/t/trace.cjs", indexFile#' $f && grep -c /t/trace.cjs $f

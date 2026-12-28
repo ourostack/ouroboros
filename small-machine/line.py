@@ -1,11 +1,38 @@
-# line.py <file without .txt> <target MB> <version> <load>: one line for a run; exit 0 = valid stall, 1 = valid and no stall, 2 = not valid
-import re,sys
-f,e,v,load=sys.argv[1:]; t=open(f+'.txt').read()
-def r(p):
-    m=re.search(p,t); return m[1] if m else '?'
-def n(s): return len([l for l in t.splitlines() if re.match(r'\s+-?[\d.]+-',l) and s in l])
-g=r(r'longest gap between looks ([\d.]+)'); gap=float(g) if g!='?' else None; last=r(r'recorder lasted to (\d+)'); kills=r(r'memory kills: (\d+)')
-valid=gap is not None and 'cards done: 2 of 2' in t and kills=='0' and last!='?' and int(last)>=150
-stall=valid and gap>20
-print(' '.join([e,'MB',v,f+':','valid' if valid else 'INVALID','STALL' if stall else 'ok' if valid else '-','gap',str(gap),'s, job',r(r'JOB cold done in ([0-9.]+)'),'s, held at fullest',r(r'fullest moment [\d.]+ s: (\d+) MB'),'MB with',r(r'(\d+) Node processes'),'Node processes, lowest free',r(r'lowest (\d+) MB'),'MB, re-read',r(r'read back in: (.*)'),', push workers',str(n('sync-push')),', bridge checks',str(n('mcp-serve')),',',r(r'(cards done: .*)'),', kills',kills,', recorder to',last,'s, load',load]),flush=True)
-sys.exit(0 if stall else 1 if valid else 2)
+# line.py <run folder's name> <target MB> <version>: one line for a run. The pass mark, set before the runs (2026-12-27):
+#   a run fails when any look comes over 20 s after the one before (one still waiting at the end counts), when anything is killed for memory,
+#   when a card is missing, or when a save has not reached the remote. Only a fault of the recorder or of its memory hold makes a run invalid.
+#   The fixed version passes with at least 5 valid runs at 310 MB and no failed one.
+import json,os,re,sys
+f,e,v=sys.argv[1:]; O='out-'+f; t=open(f+'.txt').read() if os.path.exists(f+'.txt') else ''
+def num(p,d=None):
+    m=re.search(p,t); return float(m[1]) if m else d
+def rd(x):
+    try: return open(O+'/'+x).read()
+    except OSError: return ''
+rows=[]
+for l in rd('procs.txt').splitlines():
+    try: rows.append(json.loads(l))
+    except ValueError: pass
+bad=[]; t0=float(rd('t0') or 0); ended=float(rd('t1') or 0); rows=[r for r in rows if t0 and r['t']>=t0-1]
+looks=[float(l.split()[0]) for l in rd('looks.txt').splitlines() if l.strip()]
+if not t0 or len(rows)<2 or not looks: print(json.dumps({'run':f,'mb':e,'version':v,'result':'INVALID','why':['no recording']})); sys.exit(2)
+end=ended or rows[-1]['t']; rows=[r for r in rows if r['t']<=end+1]
+if end-rows[-1]['t']>5: bad.append('recorder ended %.0f s early'%(end-rows[-1]['t']))
+if 'locked in memory: True' not in rd('hold.txt'): bad.append('recorder not locked')
+if abs(rows[0]['avail']-int(e))>25: bad.append('%d MB available when sent'%rows[0]['avail'])
+marks=[x for x in looks if x<t0][-1:]+[x for x in looks if t0<=x<=end]+[end]
+def span(a,b):
+    i=[r for r in rows if r['t']<=a][-1:] or rows[:1]; j=[r for r in rows if r['t']>=b][:1] or rows[-1:]; i,j=i[0],j[0]; d=max(.1,j['t']-i['t'])
+    return {'at':round(a-t0),'s':round(b-a,1),'reread_MB':(j['vm']['workingset_refault_file']-i['vm']['workingset_refault_file'])*4//1024,'major':j['vm']['pgmajfault']-i['vm']['pgmajfault'],
+      'low':min([r['avail'] for r in rows if a<=r['t']<=b] or [i['avail']]),**{'wait_'+k:'%d%%'%((j['psi'][k]-i['psi'][k])/d/1e4) for k in i['psi']}}
+gaps=[(a,b) for a,b in zip(marks,marks[1:])]; longest=max(b-a for a,b in gaps); hole=max(b['t']-a['t'] for a,b in zip(rows,rows[1:]))
+why=[]
+if max(longest,hole)>20: why.append('stall %.0f s'%max(longest,hole))
+k=rows[-1]['kills']-rows[0]['kills']
+if k: why.append('%d killed for memory'%k)
+m=re.search(r'cards done: (\d)',t)
+if not m or m[1]!='2': why.append('cards done %s of 2'%(m[1] if m else '?'))
+m=re.search(r'commits (\d+) pushed (\d+)',t)
+if not m or m[1]!=m[2]: why.append('saves pushed %s of %s'%((m[2],m[1]) if m else ('?','?')))
+res='INVALID' if bad else 'FAIL' if why else 'pass'
+print(json.dumps({'run':f,'mb':e,'version':v,'result':res,'why':bad+why,'longest_look_gap_s':round(longest,1),'recorder_hole_s':round(hole,1),'job_s':num(r'JOB cold done in ([0-9.]+)'),'most_held_MB':max(r['anon'] for r in rows),'whole_run':span(t0,end),'gaps_over_5s':[span(a,b) for a,b in gaps if b-a>5]}),flush=True)

@@ -1,0 +1,10 @@
+// Loaded into Desk's server: notes its memory every 250 ms, each program it starts, and, at each new high, which code holds what was allocated.
+const fs=require('fs'),wt=require('worker_threads'),cp=require('child_process'),out='/out/trace.txt'
+const who=process.pid+(wt.isMainThread?'':'/w'+wt.threadId),anon=()=>+(/RssAnon:\s+(\d+)/.exec(fs.readFileSync('/proc/self/status','utf8'))||[0,0])[1]>>10
+const w=(m)=>{const u=process.memoryUsage();fs.appendFileSync(out,`${new Date().toISOString().slice(11,23)} ${who} own=${anon()} heap=${u.heapUsed>>20}/${u.heapTotal>>20} ext=${u.external>>20} ab=${u.arrayBuffers>>20} ${m}\n`)}
+w('START '+process.execArgv.join(' ')+' '+process.argv.slice(1).join(' ').slice(0,200)+' arena='+process.env.MALLOC_ARENA_MAX)
+const {Session}=require('inspector'),s=new Session();s.connect();s.post('HeapProfiler.enable');s.post('HeapProfiler.startSampling',{samplingInterval:65536,includeObjectsCollectedByMajorGC:true,includeObjectsCollectedByMinorGC:true})
+const top=()=>s.post('HeapProfiler.getSamplingProfile',(e,r)=>{if(e)return;const f={};const walk=(n,path)=>{const c=n.callFrame,l=`${c.functionName||'?'}@${c.url.split('/').slice(-2).join('/')}:${c.lineNumber+1}`,p=[...path,l],b=n.selfSize;if(b){const k=p.filter(x=>!/^\?@:|\(root\)/.test(x)).slice(-5).reverse().join(' < ');f[k]=(f[k]||0)+b}for(const x of n.children)walk(x,p)};walk(r.profile.head,[]);for(const[k,b]of Object.entries(f).sort((a,b)=>b[1]-a[1]).slice(0,14))w('   ALLOC '+(b/1048576).toFixed(1)+' MB '+k)})
+let hi=0,last=0;setInterval(()=>{const a=anon();if(Math.abs(a-last)>=5){last=a;w('now')}if(a>hi+15){hi=a;top()}},250).unref()
+if(wt.isMainThread){for(const k of ['spawn','spawnSync','execFile','execFileSync']){const o=cp[k];cp[k]=function(c,a,...r){w(k+' '+String(c).split('/').pop()+' '+(Array.isArray(a)?a:[]).join(' ').slice(0,140));return o.call(this,c,a,...r)}}
+const W=wt.Worker;wt.Worker=class extends W{constructor(u,o){super(u,o);w('WORKER '+String(u).split('/').pop()+' '+JSON.stringify(o?.workerData??null).slice(0,80))}};require('module').syncBuiltinESMExports()}

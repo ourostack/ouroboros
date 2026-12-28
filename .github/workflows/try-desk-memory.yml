@@ -1,24 +1,23 @@
-# A measurement on a throwaway branch, never for main: what Desk's server holds during one card job.
-name: Try Desk memory
+# A measurement on a throwaway branch, never for main: what Desk's server allocates during a real Ouro job.
+name: Try Desk's memory
 on:
   push:
     branches: [arimendelow/try-desk-memory]
 permissions:
   contents: read
-concurrency:
-  group: try-desk-memory
-  cancel-in-progress: true
 jobs:
-  run:
+  trace:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [main, arimendelow/lighter-server]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          cd small-machine; npm pack --silent @ouro.bot/cli@0.1.0-alpha.3159; mv ouro.bot-cli-*.tgz ouro.tgz; docker build -q -t ouro-standin:base .
-          cd ../desk-memory; git clone -q --depth 1 -b "${{ matrix.ref }}" https://github.com/ourostack/desk /tmp/desk; mkdir -p desk; cp -a /tmp/desk/plugins/desk/. desk/; docker build -q -f Dockerfile.desk -t deskmem .
-      - run: docker run --rm --init --cap-add SYS_PTRACE deskmem sh /t/variant.sh base
+      - name: Build
+        working-directory: small-machine
+        run: |
+          npm pack --silent @ouro.bot/cli@0.1.0-alpha.3159; mv ouro.bot-cli-*.tgz ouro.tgz
+          git clone -q --depth 1 https://github.com/ourostack/desk /tmp/desk; cp -a /tmp/desk/plugins/desk desk; printf '{"repository":"ourostack/desk","version":"0.0.0-try","commit":"%s","tree":"%s"}\n' "$(git -C /tmp/desk rev-parse HEAD)" "$(git -C /tmp/desk rev-parse HEAD:plugins/desk)" > desk/.ouro-desk.json
+          docker build -q -t ouro-standin:base .; docker build -q -f Dockerfile.fix -t ouro-standin:fix .; docker build -q -f Dockerfile.all -t ouro-standin:all .; docker build -f ../desk-memory/Dockerfile.trace -t trace ../desk-memory 2>&1 | tail -5
+      - name: Run the job
+        run: mkdir -m 777 /tmp/out; touch /tmp/out/go; docker run --init --cpus=0.5 -v /tmp/out:/out trace node /t/job.cjs 2>&1 | cut -c1-200
+      - if: always()
+        run: sed 's#/[^ ]*versions/v/##g' /tmp/out/trace.txt | cut -c1-420
