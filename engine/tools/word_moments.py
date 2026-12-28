@@ -21,7 +21,7 @@ NOTES = {
 
 # Exact reviewed sentence from #4482 (5d01c5247); the old filing arm changes this line alone.
 REPAIR = "When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. "
-ROLE_CHECK = "New tool? I read its guide, compare every listed role's view read-only and save the guide link."
+ROLE_CHECK = "New tool? I read its guide, save the link and check each user's view, even the most limited."
 
 
 def integrated(old_repair=False, omitted=None):
