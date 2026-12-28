@@ -82,7 +82,12 @@ pub struct WindowsDaemonProcess {
 /// The id of the folder `path` leads to, the same through a link to it.
 #[cfg(windows)]
 fn folder_id(path: &Path) -> Option<String> {
-    let folder = path.canonicalize().ok()?;
+    let folder = match path.canonicalize() {
+        Ok(folder) => folder,
+        // Some virtual drives can't resolve a path, but still give a folder its id.
+        Err(_) if !path.is_symlink() => path.to_path_buf(),
+        Err(_) => return None,
+    };
     Some(ouro_sandbox::windows_file(&folder).ok()?.id_text())
 }
 
