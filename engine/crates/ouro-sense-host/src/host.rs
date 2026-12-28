@@ -33,9 +33,9 @@ use crate::runner::{
 use crate::steer::{self, ActiveTurn, SteerError, SteerReceipt};
 use crate::transcribe;
 use ouro_arc::{
-    ApprovalStop, ArcStore, ChatNote, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS,
-    InboundEvent, InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision,
-    ReplayTurn, SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
+    ApprovalStop, ArcStore, DEFAULT_QUERY_MAX_BYTES, DEFAULT_QUERY_MAX_ROWS, InboundEvent,
+    InboundOutcome, Moment, MomentKind, OwedMessage, QueryOptions, RecoveryDecision, ReplayTurn,
+    SideEffectAttempt, SideEffectPayloadKind, SideEffectRecord, SideEffectStatus,
     SideEffectWithPayloadOutcome, StoredSideEffectPayload, TurnRecovery, TurnStart, TurnStatus,
 };
 use ouro_core::exec::{CancelToken, Clock, Progress, Trust};
@@ -2588,7 +2588,6 @@ impl Host {
             refusal_settled: false,
             wrote: false,
             preface: None,
-            notes: Vec::new(),
         };
         let store = &self.inner.store;
         // A hangup refusal already completed the turn alongside its journal entry,
@@ -2608,14 +2607,10 @@ impl Host {
                 })
             },
         );
-        let settled = ctx.refusal_settled
+        ctx.refusal_settled
             || (finished && store.complete_turn(&job.key).is_ok())
             || (job.sense_id == "voice"
-                && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed));
-        if settled {
-            self.drop_notes(&ctx);
-        }
-        settled
+                && matches!(store.turn_attempt(&job.key), Ok(Some(t)) if t.status == TurnStatus::Completed))
     }
 
     /// Asks a sense that can check its senders whether it knows this one. `Err` says why it
@@ -5273,28 +5268,20 @@ impl Host {
     }
 
     /// The notes left for the agent in a conversation ([`Self::leave_note`]), one per line,
-    /// without those about a message in `owed`, which the turn is shown as owed instead. They go
-    /// once the turn is finished ([`Self::drop_notes`]).
-    fn take_notes(&self, ctx: &mut Ctx<'_>, ck: &str, owed: &[OwedMessage]) -> String {
-        ctx.notes = self.inner.store.chat_notes(ck).unwrap_or_else(|e| {
-            self.alert("chat_notes_not_read", &ctx.job.key, &e.to_string());
+    /// without those about a message in `owed`, which the turn is shown as owed instead.
+    fn take_notes(&self, ctx: &Ctx<'_>, ck: &str, owed: &[OwedMessage]) -> String {
+        let (store, key) = (&self.inner.store, &ctx.job.key);
+        let notes = store.take_chat_notes(ck, key, ctx.attempt > 1);
+        let notes = notes.unwrap_or_else(|e| {
+            self.alert("chat_notes_not_read", key, &e.to_string());
             Vec::new()
         });
         let told = |key: &str| {
             let of = |m: &OwedMessage| key.starts_with(&format!("out:{}:", m.inbound_key));
             owed.iter().any(of)
         };
-        let left = ctx.notes.iter().filter(|note| !told(&note.key));
-        left.map(|note| format!("{}\n", note.note)).collect()
-    }
-
-    fn drop_notes(&self, ctx: &Ctx<'_>) {
-        if ctx.notes.is_empty() {
-            return;
-        }
-        if let Err(e) = self.inner.store.drop_chat_notes(&ctx.notes) {
-            self.alert("chat_notes_not_dropped", &ctx.job.key, &e.to_string());
-        }
+        let left = notes.into_iter().filter(|note| !told(&note.key));
+        left.map(|note| note.note + "\n").collect()
     }
 
     /// Broadcasts a pause/resume notification to all connected senses.
@@ -6981,8 +6968,6 @@ struct Ctx<'a> {
     /// What the model is told before the turn's message (the chat's owed messages); never
     /// part of what a recovery turn quotes as the message.
     preface: Option<String>,
-    /// The notes the turn read ([`Host::take_notes`]).
-    notes: Vec<ChatNote>,
 }
 
 #[derive(Default)]

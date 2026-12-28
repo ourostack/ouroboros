@@ -1030,6 +1030,9 @@ impl ArcStore {
                 |r| r.get(0),
             )?;
             let counted = attempt - u32::from(stepped != Some(attempt));
+            if counted < attempt {
+                crate::runtime::unread_chat_notes(tx.conn(), key)?;
+            }
             set_turn(tx, key, TurnStatus::Pending, counted, None, None)
         })
     }
