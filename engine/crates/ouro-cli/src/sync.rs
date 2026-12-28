@@ -808,8 +808,9 @@ impl Repo<'_> {
     }
 
     /// Whether the merge is done, by the pass that stopped or by somebody else, so that what
-    /// differs now is newer edits. A branch only pointed at the remote's commit has the index of
-    /// the commit before for every file. With only some, somebody staged them that way.
+    /// differs now is newer edits. A file that is missing, cut short or still as it was before the
+    /// merge was changed since, or the branch was only pointed at the remote's commit. Nobody can
+    /// tell which, so that stops.
     fn finished(&self, half: &Half, local: &str) -> Result<bool, String> {
         if self.count(&format!("{local}..{}", half.theirs))? > 0 {
             return Ok(false);
@@ -819,7 +820,24 @@ impl Repo<'_> {
         let index = self.entries(&["ls-files", "-s", "-z"])?;
         let mut merged = differ(&old, &target);
         merged.retain(|path| now.get(*path) != old.get(*path));
-        Ok(merged.is_empty() || merged.iter().any(|path| index.get(*path) != old.get(*path)))
+        let disk = self.on_disk(&merged)?;
+        let earlier: Vec<Entries> = half.seen.iter().filter_map(|tree| of(tree).ok()).collect();
+        let mut written = vec![&now, &target];
+        written.extend(&earlier);
+        let mut unsure = Vec::new();
+        for path in merged {
+            let (has, before) = (disk.get(path), old.get(path));
+            if index.get(path) == before
+                || !same(has, now.get(path))
+                    && (has.is_none() || same(has, before) || self.cut_short(path, &written)?)
+            {
+                unsure.push(format!("`{path}`"));
+            }
+        }
+        if unsure.is_empty() {
+            return Ok(true);
+        }
+        Err(half_done(&unsure.join(", ")))
     }
 
     /// Whether a file's text and the change from `old` to `target` merge without a conflict.
@@ -1006,14 +1024,21 @@ impl Repo<'_> {
 
     /// Whether the file has only the start of what a checkout was writing.
     fn cut_short(&self, path: &str, known: &[&Entries]) -> Result<bool, String> {
-        let has = not_live_db(&self.root.join(path))
+        let file = self.root.join(path);
+        if file.is_symlink() {
+            return Ok(false);
+        }
+        let has = not_live_db(&file)
             .and_then(fs::read)
             .map_err(|e| format!("could not read {path}: {e}"))?;
+        // `run` replaces what isn't UTF-8, and the cut can be inside a character.
+        let has = String::from_utf8_lossy(&has);
+        let has = has.trim_end_matches(char::REPLACEMENT_CHARACTER);
         let ids: BTreeSet<&str> = known.iter().filter_map(|k| k.get(path)?.get(7..)).collect();
         for id in ids {
             let as_file = ["cat-file", "--filters", &format!("--path={path}"), id];
             let whole = self.run(&as_file, None, SHORT, self.stopped)?;
-            if whole.as_bytes().starts_with(&has) {
+            if whole.starts_with(has) {
                 return Ok(true);
             }
         }
@@ -1856,35 +1881,115 @@ exec cat
         assert_eq!(w.sh("cat twin.ouro/b.md"), "base");
     }
 
+    const FINISHED: &str = "git checkout -q -- a.md
+        git -c user.name=w -c user.email=w@x merge -q --no-edit origin/main";
+
     #[test]
     fn an_edit_made_after_the_merge_finished_is_kept_though_its_marker_stayed() {
+        let w = stopped_partway("files $at $to $to");
+        w.sh(&format!(
+            "cd twin.ouro && {FINISHED}
+             echo newer > b.md"
+        ));
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(
+            w.sh("git -C remote.git show main:a.md main:b.md"),
+            "remote\nnewer"
+        );
+    }
+
+    #[test]
+    fn a_file_put_back_after_the_merge_finished_waits_for_somebody_to_say_so() {
         for staged in ["", "git add b.md"] {
             let w = stopped_partway("files $at $to $to");
             w.sh(&format!(
-                "cd twin.ouro && git checkout -q -- a.md
-                 git -c user.name=w -c user.email=w@x merge -q --no-edit origin/main
+                "cd twin.ouro && {FINISHED}
                  echo base > b.md
                  {staged}"
             ));
+            assert!(!w.sync());
+            assert!(w.line().1.contains("`b.md`"), "{staged}: {:?}", w.line());
+            assert_eq!(w.sh("cat twin.ouro/b.md"), "base", "{staged}");
+            w.sh("rm twin.ouro/state/bundle-sync-interrupted");
             assert!(w.sync(), "{staged}: {:?}", w.line());
-            assert_eq!(w.sh("git -C remote.git show main:b.md"), "base", "{staged}");
             assert_eq!(
-                w.sh("git -C remote.git show main:a.md"),
-                "remote",
+                w.sh("git -C remote.git show main:a.md main:b.md"),
+                "remote\nbase",
                 "{staged}"
             );
         }
     }
 
     #[test]
-    fn a_branch_only_pointed_at_the_remote_publishes_no_deletion() {
+    fn a_branch_only_pointed_at_the_remote_publishes_nothing_half_done() {
+        let written = "echo remote > b.md; echo remote > c.md";
+        for (file, reset) in [
+            ("c.md", "git reset -q --soft origin/main".to_string()),
+            (
+                "c.md",
+                "git reset -q --soft origin/main; git add a.md".into(),
+            ),
+            ("c.md", "git reset -q --mixed origin/main".into()),
+            (
+                "b.md",
+                format!("{written}; rm b.md; git reset -q --mixed origin/main"),
+            ),
+            (
+                "b.md",
+                format!("{written}; printf rem > b.md; git reset -q --mixed origin/main"),
+            ),
+            // The remote moved on after the checkout that was cut short.
+            (
+                "b.md",
+                format!(
+                    "{written}; printf rem > b.md
+                     (cd ../other; echo newer > b.md; git commit -qam newer; git push -q)
+                     git fetch -q; git reset -q --mixed origin/main"
+                ),
+            ),
+        ] {
+            let w = stopped_partway("files $at $to $to");
+            w.sh(&format!("cd twin.ouro; {reset}"));
+            let remote = w.sh("git -C remote.git rev-parse main");
+            assert!(!w.sync(), "{reset}");
+            assert!(
+                w.line().1.contains(&format!("`{file}`")),
+                "{reset}: {:?}",
+                w.line()
+            );
+            assert_eq!(w.sh("git -C remote.git rev-parse main"), remote, "{reset}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_recovery_was_writing_when_it_was_cut_short_is_not_published() {
         let w = stopped_partway("files $at $to $to");
-        w.sh("cd twin.ouro && git reset -q --soft origin/main && git rm -q --cached card.md");
-        assert!(w.sync(), "{:?}", w.line());
-        assert_eq!(
-            w.sh("git -C remote.git show main:b.md main:c.md"),
-            "remote\nremote"
-        );
+        // A tree an earlier try worked with, whose b.md is neither the remote's nor the branch's.
+        w.sh("cd twin.ouro && echo remote > c.md && echo 'card and remote' > b.md && git add b.md
+              echo \"$(cat state/bundle-sync-interrupted) $(git write-tree)\" > state/bundle-sync-interrupted
+              printf 'card a' > b.md && git reset -q --mixed origin/main");
+        let remote = w.sh("git -C remote.git rev-parse main");
+        assert_eq!(w.sh("git -C twin.ouro rev-parse HEAD"), remote);
+        assert!(!w.sync());
+        assert!(w.line().1.contains("`b.md`"), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
+    }
+
+    #[test]
+    fn a_binary_file_cut_short_is_not_published() {
+        let w = World::new();
+        w.sh(r"cd other && printf 'old\377' > a.bin && git add -A && git commit -qm base && git push -q
+               cd ../twin.ouro && git pull -q origin main
+               cd ../other && printf 'new\377\376\303\251end' > a.bin && git commit -qam remote && git push -q
+               cd ../twin.ouro && git fetch -q
+               at=$(git rev-parse HEAD) to=$(git rev-parse origin/main)
+               echo files $at $to $to > state/bundle-sync-interrupted
+               printf 'new\377\376\303' > a.bin && git reset -q --mixed origin/main");
+        let remote = w.sh("git -C remote.git rev-parse main");
+        assert_eq!(w.sh("git -C twin.ouro rev-parse HEAD"), remote);
+        assert!(!w.sync());
+        assert!(w.line().1.contains("`a.bin`"), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git rev-parse main"), remote);
     }
 
     #[test]
