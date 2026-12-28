@@ -2004,7 +2004,7 @@ type Reach = (ouro_daemon::DaemonDescriptor, ControlClient);
 /// The daemon a bundle's `state/daemon.json` names.
 pub(crate) enum Reached {
     Live(ouro_daemon::DaemonDescriptor, ControlClient),
-    /// It runs and didn't answer in time, and why.
+    /// It runs but couldn't serve the request, and why.
     Silent(ouro_daemon::DaemonDescriptor, String),
     /// None runs.
     Gone,
@@ -2013,23 +2013,33 @@ pub(crate) enum Reached {
 impl Reached {
     /// The daemon of the bundle at `root`, given `wait` to answer.
     pub(crate) fn look(root: &Path, wait: Duration) -> Self {
+        Self::probe(root, wait).unwrap_or_else(|stopping| {
+            let why = format!("the daemon is stopping (pid {})", stopping.pid);
+            Self::Silent(*stopping, why)
+        })
+    }
+
+    /// `status` distinguishes a daemon that explicitly refused new work during shutdown.
+    /// Other callers treat it like any daemon that still runs but can't take their request.
+    fn probe(root: &Path, wait: Duration) -> Result<Self, Box<ouro_daemon::DaemonDescriptor>> {
         let Some(desc) = read_descriptor(root) else {
-            return Self::Gone;
+            return Ok(Self::Gone);
         };
         #[cfg(windows)]
         if !desc.may_contact(root) {
-            return Self::Gone;
+            return Ok(Self::Gone);
         }
         let client = ControlClient::from_descriptor(&desc);
-        match client.clone().with_read_timeout(wait).health() {
-            Ok(_) => Self::Live(desc, client),
-            Err(_) if !still_runs(&desc) => Self::Gone,
+        match client.clone().with_read_timeout(wait).is_stopping() {
+            Ok(false) => Ok(Self::Live(desc, client)),
+            Ok(true) => Err(Box::new(desc)),
+            Err(_) if !still_runs(&desc) => Ok(Self::Gone),
             Err(why) => {
                 let pid = desc.pid;
-                Self::Silent(
+                Ok(Self::Silent(
                     desc,
-                    format!("the daemon is running (pid {pid}) but didn't answer: {why}"),
-                )
+                    format!("the daemon is running (pid {pid}) but isn't ready: {why}"),
+                ))
             }
         }
     }
@@ -2038,6 +2048,13 @@ impl Reached {
         match self {
             Self::Live(desc, client) => Some((desc, client)),
             _ => None,
+        }
+    }
+
+    fn available(self) -> Result<Option<Reach>, String> {
+        match self {
+            Self::Silent(_, why) => Err(why),
+            reached => Ok(reached.live()),
         }
     }
 }
@@ -2077,14 +2094,20 @@ pub(crate) fn daemon_for(
     p: &Parsed,
     root: &Path,
 ) -> std::result::Result<Option<(ouro_daemon::DaemonDescriptor, ControlClient)>, Box<ExecResult>> {
-    wait_for_daemon(root, ANSWERS_WITHIN).map_err(|problem| {
-        let fix = format!(
-            "nothing was done; try again once `{TOOL_NAME} status --bundle {}` answers",
-            root.display()
-        );
-        let failed = failure(&p.command, "daemon_not_answering", problem, fix);
-        Box::new(backup_cli::reply(failed, String::new()))
-    })
+    wait_for_daemon(root, ANSWERS_WITHIN).map_err(|problem| unavailable(p, root, problem))
+}
+
+fn unavailable(p: &Parsed, root: &Path, problem: String) -> Box<ExecResult> {
+    let fix = format!(
+        "try again when `{TOOL_NAME} status {} --json` shows `data.daemon_running` is false or `data.ready` is true",
+        shortest_name(root)
+    );
+    Box::new(refused(Box::new(failure(
+        &p.command,
+        "daemon_not_answering",
+        problem,
+        fix,
+    ))))
 }
 
 fn wait_for_daemon(
@@ -2096,9 +2119,9 @@ fn wait_for_daemon(
     loop {
         let left = give_up.saturating_duration_since(Instant::now());
         // Looked for each time: a restart puts another daemon in its place.
-        let silent = match Reached::look(root, left.max(Duration::from_secs(1))) {
-            Reached::Silent(_, why) => why,
-            reached => return Ok(reached.live()),
+        let silent = match Reached::look(root, left.max(Duration::from_secs(1))).available() {
+            Err(why) => why,
+            Ok(running) => return Ok(running),
         };
         if Instant::now() >= give_up {
             return Err(silent);
@@ -2394,20 +2417,37 @@ fn previous_daemon_exited(root: &Path) -> bool {
     read_descriptor(root).is_some_and(|desc| process_exited(&desc))
 }
 
-fn starting_status(agent: String) -> ExecResult {
-    let text = format!("agent {agent}: daemon is starting");
+fn transition_status(
+    agent: String,
+    root: &Path,
+    stopping: Option<&ouro_daemon::DaemonDescriptor>,
+) -> ExecResult {
+    let state = if stopping.is_some() {
+        "stopping"
+    } else {
+        "starting"
+    };
+    let text = format!("agent {agent}: daemon is {state}");
     let mut out = OutcomeBuilder::done("status", &text);
-    out.data = Some(json!({
-        "agent": agent, "status": "starting", "ready": false, "daemon_running": false,
-    }));
+    let mut data = json!({
+        "agent": agent, "status": state, "ready": false, "daemon_running": stopping.is_some(),
+    });
+    if let Some(sock) = stopping.and_then(|desc| desc.sense_socket.as_ref()) {
+        data["sense_socket"] = json!(sock);
+    }
+    out.data = Some(data);
     out.target = Some(AxRef {
         kind: "agent".into(),
         id: agent,
         name: None,
     });
     out.next.push(next_step(
-        format!("{TOOL_NAME} status --json"),
-        "check whether the daemon is ready",
+        format!("{TOOL_NAME} status {} --json", shortest_name(root)),
+        if stopping.is_some() {
+            "check whether the daemon has stopped"
+        } else {
+            "check whether the daemon is ready"
+        },
     ));
     if let Some(data) = &mut out.data {
         can_answer::settle(data);
@@ -2447,26 +2487,37 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             String::new()
         }
     };
-    // Never a second daemon beside one that is only slow.
-    let running = if previous_daemon_exited(&root) {
-        None
-    } else if has(p, "foreground") {
-        match Reached::look(&root, SOON) {
-            Reached::Silent(_, why) => {
+    let mut starting = None;
+    let running = loop {
+        let running = if previous_daemon_exited(&root) {
+            None
+        } else if has(p, "foreground") {
+            match Reached::look(&root, SOON).available() {
+                Ok(running) => running,
+                Err(why) => return *unavailable(p, &root, why),
+            }
+        } else {
+            match daemon_for(p, &root) {
+                Ok(running) => running,
+                Err(silent) => return *silent,
+            }
+        };
+        if running.is_some() || !has(p, "foreground") || starting.is_some() {
+            break running;
+        }
+        // Another start could have published its descriptor since our first look. Check
+        // again with the startup lock held before touching the bundle or the sense socket.
+        starting = Some(match Startup::begin(&root) {
+            Ok(starting) => starting,
+            Err(e) => {
                 return refused(Box::new(failure(
                     "up",
-                    "daemon_not_answering",
-                    why,
-                    format!("check `{TOOL_NAME} status` before starting another daemon"),
+                    "control_api_error",
+                    format!("cannot take the daemon startup lock: {e}"),
+                    format!("check `{TOOL_NAME} status` and that state/ is writable"),
                 )));
             }
-            reached => reached.live(),
-        }
-    } else {
-        match daemon_for(p, &root) {
-            Ok(running) => running,
-            Err(silent) => return *silent,
-        }
+        });
     };
     let custom = UP_SETUP.iter().any(|name| has(p, name));
     let managed = !custom
@@ -2535,18 +2586,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         };
     }
 
-    if has(p, "foreground") {
-        let starting = match Startup::begin(&root) {
-            Ok(starting) => starting,
-            Err(e) => {
-                return refused(Box::new(failure(
-                    "up",
-                    "control_api_error",
-                    format!("cannot take the daemon startup lock: {e}"),
-                    format!("check `{TOOL_NAME} status` and that state/ is writable"),
-                )));
-            }
-        };
+    if let Some(starting) = starting {
         let daemon = if uses_synthetic {
             daemon
         } else {
@@ -3228,8 +3268,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     if read_descriptor(root).is_some_and(|now| now.pid == desc.pid) && still_runs(&desc) {
         let pid = desc.pid;
         let fix = format!(
-            "it was asked to stop and may do so once it catches up; check with `{TOOL_NAME} status --bundle {}`. If it never does, end process {pid}",
-            root.display()
+            "wait until `{TOOL_NAME} status {} --json` shows `data.daemon_running` is false before starting another daemon",
+            shortest_name(root)
         );
         let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");
         return refused(Box::new(failure("down", "still_running", problem, fix)));
@@ -4819,7 +4859,7 @@ fn execute_for_bundle(
     let trust = parse_trust(p);
     let agent = daemon.bundle().agent.name.clone();
     if p.command == "status" && Startup::in_progress(daemon.bundle().root()) {
-        return Ok(starting_status(agent));
+        return Ok(transition_status(agent, daemon.bundle().root(), None));
     }
     let offline = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
@@ -4835,7 +4875,10 @@ fn execute_for_bundle(
             let mut reached = if previous_daemon_exited(root) {
                 Reached::Gone
             } else {
-                Reached::look(root, SOON)
+                match Reached::probe(root, SOON) {
+                    Ok(reached) => reached,
+                    Err(stopping) => return Ok(transition_status(agent, root, Some(&stopping))),
+                }
             };
             let mut answer = None;
             if let Reached::Live(desc, client) = &reached {
