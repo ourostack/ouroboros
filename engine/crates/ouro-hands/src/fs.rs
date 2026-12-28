@@ -1014,6 +1014,9 @@ mod tests {
         assert_eq!(opens("mail:sam#7", 0), ["state/t/plan.pdf"]);
         assert_eq!(opens("mail:sam/sub-1/sub-2", 2), ["state/s/plan.pdf"]);
         assert_eq!(opens("mail:sam#side", 0), ["state/s/plan.pdf"]);
+        let side = ouro_core::waiting::beside_session("mail:sam", Some("van"));
+        assert_eq!(opens(&side, 0), ["state/s/plan.pdf"]);
+        assert!(opens("mail:sam#side:other", 0).is_empty());
         // A chat that only looks like a child of another opens nothing.
         assert!(opens("mail:sam/sub-1", 0).is_empty());
         // A reminder opens what the chat that asked for it does.

@@ -1254,9 +1254,7 @@ impl ToolContext {
             .rsplitn(self.subagent_depth as usize + 1, "/sub-")
             .last()
             .unwrap_or_default();
-        started
-            .strip_suffix(crate::waiting::BESIDE)
-            .unwrap_or(started)
+        crate::waiting::beside_chat(started).unwrap_or(started)
     }
 
     /// Refuses `tool` to a turn below Friend trust.
