@@ -192,6 +192,8 @@ After the install the job restarts each agent that was running. It checks that e
 
 On a Mac where every agent runs on `ouro-v2`, the job first updates `ouro`, through `ouro self-update --unattended`, and writes none of v1's launchd jobs. It leaves `ouro` alone where a v1 agent runs or where v1's own update job, `bot.ouro.updater`, is loaded. A failed `ouro` update never stops, rolls back or restarts `ouro-v2`. Doctor's `ouro` line turns red after three lost connections in a row, three `--version` timeouts in a row, or four days without a check. Other failures turn it red immediately. A successful run turns it green again. After a timeout the job checks the installed copy again. After a rejection or rollback it waits for a newer release. The last result is in `~/.ouro-cli/auto-update-ouro.json`.
 
+Between the install and the restart, doctor's `build` line isn't red for the agent still running the old build: it names the release, says when it was installed, and says the job restarts the agent when its turn ends.
+
 `"autoUpdate": false` in `agent.json` turns this off. Agents that start one install share its binaries, so any of them turning it off holds updates for all of them, and for `ouro` on a Mac with no v1 agent. The first build with this feature has to be installed once with `ouro-v2 update`; each release after it installs itself. On Linux and Windows, `ouro-v2 status` shows `auto_update: unsupported` and doctor's `update` line says to run `ouro-v2 update` by hand.
 
 ### Going back to an earlier build

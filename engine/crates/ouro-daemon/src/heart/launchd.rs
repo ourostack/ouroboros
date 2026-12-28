@@ -586,6 +586,19 @@ pub fn submit_restart(
 /// they share the binaries it replaces.
 pub const UPDATE_JOB: &str = "bot.ouro.v2.auto-update";
 
+/// The process launchd runs [`UPDATE_JOB`] in now, if it runs. One asked for over ssh is in the
+/// user's domain instead of the desktop's.
+pub fn update_pid(run: Runner<'_>) -> Option<u32> {
+    let uid = run("id", &["-u"]).ok()?;
+    ["gui", "user"].iter().find_map(|domain| {
+        let job = format!("{domain}/{}/{UPDATE_JOB}", uid.trim());
+        let text = run("launchctl", &["print", &job]).ok()?;
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix("pid = "))
+            .and_then(|pid| pid.parse().ok())
+    })
+}
+
 /// Where that job writes what it did, in the bundle of the agent that started it.
 pub fn update_log(bundle: &Path) -> PathBuf {
     bundle.join("state/auto-update.log")
