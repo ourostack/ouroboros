@@ -737,10 +737,14 @@ pub fn needs_person(problem: &str) -> bool {
 }
 
 /// Puts `imsg` in its own folder and has launchd start it for each reader, now and after every
-/// restart. Says what the Mac can read, or what is still in the way.
+/// restart. Says what the Mac can read, or what is still in the way. A newer `imsg` stays, as
+/// another agent here may have put it there.
 pub fn install(run: Runner<'_>, home: &Path, kvm: Kvm, now_ms: u64) -> Result<String, String> {
     let _updating = lock(home)?;
-    fetch(run, &folder(home), RELEASE_SHA256)?;
+    let ours = read_version(VERSION)?;
+    if !installed(run, home).is_ok_and(|version| version > ours) {
+        fetch(run, &folder(home), RELEASE_SHA256)?;
+    }
     start(run, home)?;
     let chats = Chats::read(home, kvm)?;
     Ok(format!(
@@ -780,27 +784,38 @@ pub fn keep_current(daemon: &Arc<Daemon>) {
         });
 }
 
-/// Replaces an `imsg` older than [`VERSION`], and starts one an earlier update left stopped.
+/// Replaces an `imsg` older than [`VERSION`], and finishes an update that was cut short.
 /// Whether it did either. A newer one stays: another agent's daemon here may be ahead of this one.
 fn update(run: Runner<'_>, home: &Path, sha256: &str) -> Result<bool, String> {
-    let program = folder(home).join("imsg");
-    if !program.exists() {
+    if !folder(home).join("imsg").exists() {
         return Ok(false);
     }
     let _updating = lock(home)?;
-    let said = run(&program.to_string_lossy(), &["--version"])?;
-    let read = |version: &str| {
-        semver::Version::parse(version.trim())
-            .map_err(|e| format!("can't read `imsg`'s version {version:?}: {e}"))
-    };
-    let older = read(&said)? < read(VERSION)?;
-    if older {
+    if installed(run, home)? < read_version(VERSION)? {
         fetch(run, &folder(home), sha256)?;
-    } else if Service::new(run, LABEL, plist(home))?.loaded(run) {
+    } else if !unfinished(&folder(home)).exists()
+        && Service::new(run, LABEL, plist(home))?.loaded(run)
+    {
         return Ok(false);
     }
     start(run, home)?;
     Ok(true)
+}
+
+fn installed(run: Runner<'_>, home: &Path) -> Result<semver::Version, String> {
+    let program = folder(home).join("imsg");
+    read_version(&run(&program.to_string_lossy(), &["--version"])?)
+}
+
+fn read_version(version: &str) -> Result<semver::Version, String> {
+    semver::Version::parse(version.trim())
+        .map_err(|e| format!("can't read `imsg`'s version {version:?}: {e}"))
+}
+
+/// The file kept from before `imsg` is replaced until launchd has started the new one: launchd may
+/// refuse a program that was replaced after it was loaded.
+fn unfinished(folder: &Path) -> PathBuf {
+    folder.join("update.unfinished")
 }
 
 /// Keeps every other daemon and `connect-messages` from replacing `imsg` until it is dropped.
@@ -847,7 +862,11 @@ fn fetch(run: Runner<'_>, folder: &Path, sha256: &str) -> Result<(), String> {
             &program.to_string_lossy(),
         ],
     )?;
-    for entry in std::fs::read_dir(&new).map_err(io)?.flatten() {
+    std::fs::write(unfinished(folder), "").map_err(io)?;
+    let mut entries: Vec<_> = std::fs::read_dir(&new).map_err(io)?.flatten().collect();
+    // The program goes last: once it says the new version, everything it needs is in place.
+    entries.sort_by_key(|entry| entry.file_name() == "imsg");
+    for entry in entries {
         let to = folder.join(entry.file_name());
         let _ = std::fs::remove_dir_all(&to);
         std::fs::rename(entry.path(), to).map_err(io)?;
@@ -876,7 +895,9 @@ fn start(run: Runner<'_>, home: &Path) -> Result<(), String> {
     let (to, from) = (plist.to_string_lossy(), source.to_string_lossy());
     run("plutil", &["-convert", "xml1", "-o", &to, &from])?;
     let _ = std::fs::remove_file(&source);
-    Service::new(run, LABEL, plist.clone())?.reload(run, Duration::from_millis(200))
+    Service::new(run, LABEL, plist.clone())?.reload(run, Duration::from_millis(200))?;
+    let _ = std::fs::remove_file(unfinished(&folder));
+    Ok(())
 }
 
 // Unix only: the reader answers on a Unix socket.
@@ -1312,22 +1333,36 @@ mod tests {
 
     /// How updating a Mac whose `imsg` says it is `version` ended, that program after it, and
     /// what ran.
-    fn updating(version: &str, loaded: bool) -> (Result<bool, String>, String, String) {
+    /// `breaks` fails the first time, and the update is then tried again.
+    fn updating(
+        version: &str,
+        loaded: bool,
+        breaks: Option<&str>,
+    ) -> (Result<bool, String>, String, String) {
         let home = tempfile::tempdir().unwrap();
         let program = folder(home.path()).join("imsg");
         std::fs::create_dir_all(folder(home.path())).unwrap();
         std::fs::write(&program, version).unwrap();
+        // A folder can't be moved onto a file.
+        let in_the_way = folder(home.path()).join("a.bundle");
+        if breaks == Some("move") {
+            std::fs::write(&in_the_way, "").unwrap();
+        }
         let (ran, up) = (Mutex::new(Vec::new()), Mutex::new(loaded));
+        let breaking = Mutex::new(breaks);
         let run = |name: &str, args: &[&str]| {
+            if *breaking.lock().unwrap() == Some(name) {
+                return Err("broke".to_string());
+            }
             ran.lock()
                 .unwrap()
                 .push(format!("{name} {}", args.join(" ")));
             match (name, args[0]) {
-                (_, "--version") => return Ok(format!("{version}\n")),
+                (_, "--version") => return Ok(std::fs::read_to_string(&program).unwrap() + "\n"),
                 ("curl", _) => std::fs::write(args[2], "zip").unwrap(),
                 ("ditto", _) => {
-                    std::fs::create_dir_all(args[3]).unwrap();
-                    std::fs::write(Path::new(args[3]).join("imsg"), "new").unwrap();
+                    std::fs::create_dir_all(Path::new(args[3]).join("a.bundle")).unwrap();
+                    std::fs::write(Path::new(args[3]).join("imsg"), VERSION).unwrap();
                 }
                 ("plutil", _) => std::fs::copy(args[4], args[3]).map(drop).unwrap(),
                 ("launchctl", "bootout") => *up.lock().unwrap() = false,
@@ -1343,15 +1378,25 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let ended = update(&run, home.path(), &sha);
+        let mut ended = update(&run, home.path(), &sha);
+        if breaks.is_some() {
+            assert!(ended.is_err(), "{ended:?}");
+            if in_the_way.is_file() {
+                assert_eq!(std::fs::read_to_string(&program).unwrap(), version);
+                std::fs::remove_file(&in_the_way).unwrap();
+            }
+            *breaking.lock().unwrap() = None;
+            ended = update(&run, home.path(), &sha);
+        }
+        assert!(!ended.is_ok() || !unfinished(&folder(home.path())).exists());
         let ran = ran.lock().unwrap().join("\n");
         (ended, std::fs::read_to_string(program).unwrap(), ran)
     }
 
     #[test]
     fn an_older_imsg_is_replaced_and_started_again() {
-        let (ended, program, ran) = updating("0.9.0", true);
-        assert_eq!((ended, program.as_str()), (Ok(true), "new"), "{ran}");
+        let (ended, program, ran) = updating("0.9.0", true, None);
+        assert_eq!((ended, program.as_str()), (Ok(true), VERSION), "{ran}");
         let at = |what: &str| ran.find(what).unwrap();
         assert!(at("codesign") < at("bootout") && at("bootout") < at("bootstrap"));
     }
@@ -1359,7 +1404,7 @@ mod tests {
     #[test]
     fn the_same_or_a_newer_imsg_is_left_running() {
         for version in [VERSION, "99.0.0"] {
-            let (ended, program, ran) = updating(version, true);
+            let (ended, program, ran) = updating(version, true, None);
             assert_eq!((ended, program.as_str()), (Ok(false), version), "{ran}");
             assert!(!ran.contains("curl") && !ran.contains("bootout"), "{ran}");
         }
@@ -1367,9 +1412,30 @@ mod tests {
 
     #[test]
     fn an_imsg_an_update_left_stopped_is_started() {
-        let (ended, program, ran) = updating(VERSION, false);
+        let (ended, program, ran) = updating(VERSION, false, None);
         assert_eq!((ended, program.as_str()), (Ok(true), VERSION), "{ran}");
         assert!(!ran.contains("curl") && ran.contains("bootstrap"), "{ran}");
+    }
+
+    #[test]
+    fn an_update_cut_short_is_finished_the_next_time() {
+        for breaks in ["move", "plutil"] {
+            let (ended, program, ran) = updating("0.9.0", true, Some(breaks));
+            assert_eq!((ended, program.as_str()), (Ok(true), VERSION), "{ran}");
+            assert!(ran.contains("bootstrap"), "{breaks}: {ran}");
+        }
+    }
+
+    #[test]
+    fn setting_messages_up_keeps_a_newer_imsg() {
+        let home = tempfile::tempdir().unwrap();
+        let run = |name: &str, _: &[&str]| match name {
+            "curl" => panic!("a newer imsg was replaced"),
+            "plutil" => Err("got as far as starting it".to_string()),
+            _ => Ok("99.0.0".to_string()),
+        };
+        let why = install(&run, home.path(), || None, 0).unwrap_err();
+        assert_eq!(why, "got as far as starting it");
     }
 
     #[test]
