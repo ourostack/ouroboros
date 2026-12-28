@@ -463,6 +463,7 @@ const READ_KEYS: &[&str] = &[
     "sync",
     "mcpServers",
     "integrations",
+    "codingTools",
     "smtp",
     "origins",
     // `ouro` writes these two when it makes an agent, and reads them.
@@ -605,6 +606,57 @@ pub fn user_home_dir() -> Option<PathBuf> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
     })
+}
+
+/// A program on this machine that can do a handed-off job, as four shell commands.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct CodingTool {
+    pub start: String,
+    pub status: String,
+    pub say: String,
+    pub stop: String,
+}
+
+impl CodingTool {
+    fn all(bundle_root: &Path) -> Map<String, Value> {
+        let agent = fs::read(bundle_root.join("agent.json")).ok();
+        let agent = agent.and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());
+        let tools = agent.and_then(|mut agent| Some(agent.get_mut("codingTools")?.take()));
+        match tools {
+            Some(Value::Object(tools)) => tools,
+            _ => Map::new(),
+        }
+    }
+
+    /// The names under `codingTools` in `agent.json`.
+    pub fn names(bundle_root: &Path) -> Vec<String> {
+        Self::all(bundle_root).keys().cloned().collect()
+    }
+
+    /// The coding tool `name`, or what to put in `agent.json` to have it.
+    pub fn find(bundle_root: &Path, name: &str) -> Result<Self, String> {
+        const SHAPE: &str = r#"{"start": "...", "status": "...", "say": "...", "stop": "..."}"#;
+        let mut tools = Self::all(bundle_root);
+        let Some(tool) = tools.remove(name) else {
+            let have: Vec<String> = tools.keys().map(|name| format!("`{name}`")).collect();
+            return Err(if have.is_empty() {
+                format!(
+                    "no coding tool is set up here; `agent.json` can hold one, as \"codingTools\": \
+                     {{\"{name}\": {SHAPE}}}, each a shell command"
+                )
+            } else {
+                format!("no coding tool `{name}` here; there is {}", have.join(", "))
+            });
+        };
+        let tool: Option<Self> = serde_json::from_value(tool).ok();
+        let whole = |t: &Self| {
+            let commands = [&t.start, &t.status, &t.say, &t.stop];
+            commands.iter().all(|c| !c.trim().is_empty())
+        };
+        tool.filter(whole).ok_or_else(|| {
+            format!("coding tool `{name}` in `agent.json` needs all four shell commands: {SHAPE}")
+        })
+    }
 }
 
 /// The desks holding the agent's cards: its bundle's own, which has no name, then each folder

@@ -4,7 +4,7 @@
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
-use super::hand_off;
+use super::{coding_tools, hand_off};
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::obligations::is_card;
@@ -233,6 +233,11 @@ impl ScheduleTools {
             "target_conversation_id": task.target_conversation_id,
             "machine": machine,
             "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+            "coding_tool": hand_off::of(&self.store, &task.id).and_then(|job| job.tool).map(|run| said(json!({
+                "name": run.name,
+                "cwd": run.cwd,
+                "shows": (!run.text.is_empty()).then(|| self.brief(&run.text)),
+            }))),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -443,9 +448,41 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
-    fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+    fn coding_tools(&self) -> Option<coding_tools::Tools> {
+        Some(coding_tools::Tools {
+            root: self.bundle_root.clone()?,
+            jobs: Arc::clone(self.jobs.as_ref()?),
+        })
+    }
+
+    /// Cancels job `id`, which a coding tool does, and stops the tool.
+    fn cancel_coding_tool(&self, id: &str, cancel: &CancelToken) -> Result<String, String> {
+        let held = coding_tools::hold(id);
+        let scanning = monitors::scanning();
+        hand_off::cancelled(&self.store, &held, id)?;
+        let task = self.store.cancel_scheduled_task(id);
+        let task = task.map_err(|e| e.to_string())?;
+        // The tool may take minutes to stop, and no scan can start it again now.
+        drop(scanning);
+        let (now_ms, tools) = (self.clock.now_ms(), self.coding_tools());
+        let job = hand_off::stop(&self.store, &held, now_ms, id, tools.as_ref(), cancel);
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+        Ok(self.scrub(&json!({"cancelled": true, "task": task, "job": job})))
+    }
+
+    fn hand_off(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+        cancel: &CancelToken,
+    ) -> Result<String, String> {
         let now_ms = self.clock.now_ms();
-        let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx)?;
+        let tools = self.coding_tools();
+        let (store, redactor) = (&self.store, &self.redactor);
+        let done = hand_off::call(store, redactor, now_ms, input, ctx, tools.as_ref(), cancel)
+            .map_err(|e| redactor.redact(&e))?;
         if let Some(hook) = &self.on_arc_write {
             hook();
         }
@@ -597,6 +634,11 @@ impl ScheduleTools {
                 "job": unconfirmed,
                 "last_receipt": last_receipt,
                 "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
+                "coding_tool": hand_off::of(&self.store, &task.id).and_then(|job| job.tool).map(|run| json!({
+                    "name": run.name,
+                    "cwd": run.cwd,
+                    "shows": run.text,
+                })),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -912,6 +954,9 @@ impl ScheduleTools {
                 .cancel_scheduled_task(id)
                 .map_err(|e| e.to_string())?;
             return Ok(self.scrub(&done));
+        }
+        if hand_off::of(&self.store, id).is_some_and(|job| job.tool.is_some()) {
+            return self.cancel_coding_tool(id, cancel);
         }
         let mut job = None;
         if let Some(monitor) = monitor {
@@ -1247,6 +1292,12 @@ impl ScheduleTools {
 
 impl ToolExecutor for ScheduleTools {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
+        let to = match coding_tools::names(self.bundle_root.as_deref()).join(", ") {
+            none if none.is_empty() => {
+                "none is set up; `codingTools` in agent.json adds one".to_string()
+            }
+            names => names,
+        };
         vec![
             ToolDescriptor::new(
                 "schedule_task",
@@ -1285,6 +1336,8 @@ impl ToolExecutor for ScheduleTools {
                         "part_of": {"type": "string", "description": "With job: the plan this belongs to, so it's done as part of that and not beside it. Always give it. Look before you hand off: an open card, or a bigger ask of theirs, that this helps finish or would change. Give its `track/slug` and which part, once you've opened it. If nothing covers it, say where you looked."},
                         "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
                         "by": {"type": "string", "description": "With job: when they want it, if they said."},
+                        "to": {"type": "string", "description": format!("With job: a coding tool to do it instead of you ({to}). Needs Family trust and cwd.")},
+                        "cwd": {"type": "string", "description": "With to: the full path of the folder it works in, such as its own copy of a repository."},
                         "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
                         "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on."},
                         "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
@@ -1410,7 +1463,7 @@ impl ToolExecutor for ScheduleTools {
                 ),
             },
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
-            "hand_off" => self.hand_off(&call.input, ctx),
+            "hand_off" => self.hand_off(&call.input, ctx, cancel),
             "tune_habit" => self.tune_habit(&call.input, ctx),
             other => Err(format!(
                 "unknown schedule tool `{other}` in session {}",

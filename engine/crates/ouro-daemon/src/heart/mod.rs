@@ -16,6 +16,7 @@ pub mod scheduler;
 pub mod sign_ins;
 pub mod upkeep;
 
+pub(crate) mod coding_tools;
 pub(crate) mod hand_off;
 
 use ouro_arc::ArcError;
