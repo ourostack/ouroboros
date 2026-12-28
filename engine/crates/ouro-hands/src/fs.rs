@@ -224,6 +224,7 @@ impl Place {
         // A repository of the whole home folder, or of all its agents, isn't a project.
         let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
         let agents = home.as_ref().map(|home| home.join("AgentBundles"));
+        let agents = agents.and_then(|agents| agents.canonicalize().ok());
         let is_checkout = |dir: &Path| {
             let is_project = ![home.as_deref(), agents.as_deref()].contains(&Some(dir));
             is_project && dir.join(".git").exists()

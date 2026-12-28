@@ -306,6 +306,9 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
     // In a home folder that is a repository, on another disk, and in a project.
     let user = std::env::home_dir().unwrap().canonicalize().unwrap();
     let top = user.parent().unwrap();
+    // All the agents' folder may be a link too.
+    std::fs::create_dir_all(top.join("disk/AgentBundles/.git")).unwrap();
+    std::os::unix::fs::symlink(top.join("disk/AgentBundles"), user.join("AgentBundles")).unwrap();
     let homes = ["home/me.ouro", "disk/me.ouro", "home/project/me.ouro"];
     // Each makes files of its own, since one that's there keeps its mode.
     for (n, home) in homes.into_iter().enumerate() {
@@ -318,7 +321,6 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
             "home/other.ouro/work/.git",
             "home/cloned.ouro/.git",
             "home/new.ouro/psyche",
-            "home/AgentBundles/.git",
             "home/AgentBundles/new.ouro/psyche",
             "home/journal",
             "home/project/.git",
@@ -330,7 +332,7 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
         ] {
             std::fs::create_dir_all(top.join(made)).unwrap();
         }
-        // One that lives in a project has no need of a link to it.
+        // A project that this agent lives in isn't a checkout it links to.
         let in_project = home == "home/project/me.ouro";
         for (link, to) in [
             ("diary", "disk/diary"),
@@ -338,7 +340,7 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
             ("repo", "home/project"),
             ("docs", "home/project/docs"),
         ] {
-            if !in_project || !to.starts_with("home/project") {
+            if !in_project || link != "repo" {
                 std::os::unix::fs::symlink(top.join(to), bundle.join(link)).unwrap();
             }
         }
@@ -370,7 +372,10 @@ fn an_agents_own_files_stay_private_wherever_it_lives() {
             ("home/AgentBundles/new.ouro/psyche/SOUL.md".into(), 0o600),
             ("disk/new.ouro/psyche/SOUL.md".into(), 0o600),
             ("home/notes.md".into(), 0o644),
-            ("home/project/docs/direct.md".into(), 0o644),
+            (
+                "home/project/docs/direct.md".into(),
+                if in_project { 0o600 } else { 0o644 },
+            ),
             ("home/project/guide.ouro/psyche/SOUL.md".into(), 0o644),
             ("disk/diary/direct.md".into(), 0o600),
             ("plain/file".into(), 0o644),
