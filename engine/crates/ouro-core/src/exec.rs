@@ -1228,6 +1228,11 @@ impl Trust {
     pub fn is_guest(self) -> bool {
         self < Self::Own
     }
+
+    /// Guests share one tool list, not execution rights.
+    pub fn catalog_level(self) -> Self {
+        self.max(Self::Friend)
+    }
 }
 
 /// What a person's turn runs with. Never [`Trust::Own`], whatever a record says.

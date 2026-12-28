@@ -328,11 +328,6 @@ impl Chats {
     /// and they have a 1:1 chat for each of their addresses, that is the newest; the rest follow.
     fn find(&self, wanted: &str) -> Result<(&Value, Vec<&Value>), String> {
         let wanted = wanted.trim().to_lowercase();
-        if wanted.contains(";-;") || wanted.contains(";+;") {
-            return Err(format!(
-                "`{wanted}` is the id of one of your own chats, which `peek_session` reads. Your person's copy of a chat has another id: here, name the people in it, you included."
-            ));
-        }
         let asked: Vec<&str> = wanted
             .split(',')
             .map(str::trim)
@@ -519,6 +514,13 @@ impl MessagesTools {
         if trust < Trust::Family {
             return Err(format!(
                 "`read_chat` reads this Mac's person's private messages, which needs Family trust; effective trust is {trust:?}"
+            ));
+        }
+        if let Some(id) = text(input, "chat")
+            && (id.contains(";-;") || id.contains(";+;"))
+        {
+            return Err(format!(
+                "`{id}` is the id of one of your own chats, which `peek_session` reads. Your person's copy of a chat has another id: here, name the people in it, you included."
             ));
         }
         // 50: Claude 12-22, imsg's own default page, and `before` pages on; judgment
@@ -1143,8 +1145,13 @@ mod tests {
 
     #[test]
     fn an_id_from_the_agents_own_chats_is_sent_to_peek_session() {
+        let mac = busy_mac();
+        std::fs::remove_file(socket(mac.dir.path())).unwrap();
         for id in ["any;+;c9a0", "imessage:any;-;+15550142"] {
-            let own = busy_mac().call(json!({ "chat": id })).unwrap_err();
+            let input = json!({"chat": id});
+            let friend = mac.call_as(input.clone(), Trust::Friend).unwrap_err();
+            assert!(friend.contains("needs Family trust"), "{friend}");
+            let own = mac.call(input).unwrap_err();
             assert!(own.contains("`peek_session` reads"), "{own}");
             writeln!(std::io::stdout().lock(), "Synthetic read_chat: {own}").unwrap();
         }

@@ -3012,14 +3012,33 @@ impl McpClientTools {
     }
 }
 
-// A list restricts just the named arguments. An invalid entry makes every call
-// Family-only, as it does in ToolContract::below_family.
+// A restricted argument can be omitted or null unless the schema rules out both.
 fn minimum_trust(tool: &Tool) -> Trust {
-    match tool.meta.as_ref().and_then(|meta| meta.get(NEEDS_FAMILY)) {
-        None | Some(Value::Null | Value::Bool(false)) => Trust::Own,
-        Some(Value::Array(names)) if names.iter().all(Value::is_string) => Trust::Own,
-        _ => Trust::Family,
+    let names = match tool.meta.as_ref().and_then(|meta| meta.get(NEEDS_FAMILY)) {
+        None | Some(Value::Null | Value::Bool(false)) => return Trust::Own,
+        Some(Value::Array(names)) => names,
+        _ => return Trust::Family,
+    };
+    let schema = &tool.input_schema;
+    let required = schema.get("required").and_then(Value::as_array);
+    let mut validator = SchemaValidator::new(schema);
+    for name in names {
+        let Some(key) = name.as_str() else {
+            return Trust::Family;
+        };
+        if !required.is_some_and(|keys| keys.contains(name)) {
+            continue;
+        }
+        let rule = schema["properties"]
+            .get(key)
+            .unwrap_or(&schema["additionalProperties"]);
+        let mut problems = Vec::new();
+        validator.validate(rule, &Value::Null, key, 1, &mut problems);
+        if !problems.is_empty() {
+            return Trust::Family;
+        }
     }
+    Trust::Own
 }
 
 impl ToolExecutor for McpClientTools {

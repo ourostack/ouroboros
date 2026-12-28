@@ -1286,6 +1286,29 @@ fn context_trim_oldest_to_max_tokens_less_margin_before_the_turn_never_summarize
 }
 
 #[test]
+fn a_guest_does_not_trim_for_the_previous_family_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), json!({"context": {"maxTokens": 20_000}}));
+    seed_history(&root, "ledger", &earlier_turns(400));
+    let (d, _) = daemon(&root);
+    let model = Scripted::new(|_, _| reply("Noted.", usage(18_000, 10, 0, 0)));
+    let first = d
+        .run_turn(&turn("ledger", "First question?", "k1"), model.as_ref())
+        .unwrap();
+    assert_eq!(first.trimmed_messages, 0);
+
+    let mut guest = turn("ledger", "Which store?", "k2");
+    guest.trust = Trust::Friend;
+    let second = d.run_turn(&guest, model.as_ref()).unwrap();
+    assert_completed(&second);
+    assert_eq!(second.trimmed_messages, 0);
+    let calls = model.requests(Call::Loop);
+    assert!(calls[0].tools.iter().any(|t| t.name == "peek_session"));
+    assert!(!calls[1].tools.iter().any(|t| t.name == "peek_session"));
+    assert!(unmarked(&calls[1].messages).contains("keep the ledger in SQLite"));
+}
+
+#[test]
 fn the_trim_measures_by_what_the_provider_reported_for_the_last_request_as_v1_does() {
     let dir = tempfile::tempdir().unwrap();
     // A short session by the estimate, but the provider measures each request at 18,000

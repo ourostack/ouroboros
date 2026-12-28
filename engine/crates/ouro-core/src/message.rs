@@ -906,7 +906,7 @@ impl ToolDescriptor {
     /// of them keeps its prompt cache whoever writes.
     pub fn is_for(&self, trust: Trust) -> bool {
         (self.effect == Effect::Consequential && self.confirm)
-            || self.needs <= trust.max(Trust::Friend)
+            || self.needs <= trust.catalog_level()
     }
 
     /// Lets a call of this tool say it is [`REPEATABLE`].
