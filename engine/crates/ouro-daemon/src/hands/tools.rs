@@ -1330,9 +1330,6 @@ impl DaemonTools {
                 return Ok(handed_over(sense, conversation_id, note));
             }
         }
-        let text_only = |id: &str| {
-            sense == receipts::PEERS && id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX)
-        };
         let sent = self
             .recorder()
             .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
@@ -1360,7 +1357,7 @@ impl DaemonTools {
                 Ok(Sent {
                     said: sent_text(
                         text,
-                        if text_only(&message_id) {
+                        if text_only(sense, &message_id) {
                             &[]
                         } else {
                             &attachments
@@ -1396,12 +1393,7 @@ impl DaemonTools {
         if let Some((_, ran)) = goes.split_once(receipts::RAN_MARK) {
             receipt["they_see_you_ran"] = json!(ran.trim_end_matches(']'));
         }
-        if text_only(&sent.message_id) {
-            receipt["attachments"] = json!([]);
-            receipt["attachment_error"] = json!(
-                "Only the text was sent. The peer didn't accept the files. Don't repeat the text. Update the receiving agent before sending the files alone."
-            );
-        } else if !attachments.is_empty() {
+        if !report_text_only(&mut receipt) && !attachments.is_empty() {
             receipt["attachments"] = attachments
                 .iter()
                 .map(|m| json!({"name": m.name, "mime": m.mime, "bytes": m.bytes, "sha256": m.sha256}))
@@ -2650,6 +2642,24 @@ pub(crate) fn says_the_same(payload: &Value, to: &Destination<'_>, input: &Value
         && (went == text || marked && written(went) == written(text))
 }
 
+fn text_only(sense: &str, id: &str) -> bool {
+    sense.trim() == receipts::PEERS && id.starts_with(ouro_sense_sdk::A2A_TEXT_ONLY_PREFIX)
+}
+
+fn report_text_only(receipt: &mut Value) -> bool {
+    if !text_only(
+        receipt["sense"].as_str().unwrap_or_default(),
+        receipt["message_id"].as_str().unwrap_or_default(),
+    ) {
+        return false;
+    }
+    receipt["attachments"] = json!([]);
+    receipt["attachment_error"] = json!(
+        "Only the text was sent. The peer didn't accept the files. Don't repeat the text. Update the receiving agent before sending the files alone."
+    );
+    true
+}
+
 /// What a `send_message` with `input` says when it went out before, with `receipt`.
 pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
     // Another machine gave it to a turn there to say, so it may not have been sent.
@@ -2657,15 +2667,16 @@ pub(crate) fn said_receipt(input: &Value, receipt: &Value) -> String {
         let to = |key: &str| input[key].as_str().unwrap_or_default();
         return handed_over(to("sense"), to("conversation_id"), ALREADY_HANDED);
     }
-    json!({
+    let mut result = json!({
         "delivered": true,
         "sense": input["sense"],
         "conversation_id": input["conversation_id"],
         "message_id": receipt["external_message_id"],
         "delivered_at": receipt["delivered_at"],
         "replayed": true,
-    })
-    .to_string()
+    });
+    report_text_only(&mut result);
+    result.to_string()
 }
 
 pub(crate) fn destination(input: &Value) -> Result<Destination<'_>, String> {

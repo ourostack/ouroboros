@@ -589,18 +589,11 @@ fn delivered_by(
 fn sent_to(turn: &[Message], room: &ReplyTo) -> Vec<String> {
     send_results(turn)
         .filter(|(_, _, error)| !error)
-        .filter(|(input, content, _)| {
-            serde_json::from_str(content)
-                .ok()
-                .and_then(|receipt| Delivered::from_receipt(input, &receipt))
-                .is_some_and(|sent| sent.is_to(&room.sense, &room.conversation_id))
-        })
-        .map(|(input, ..)| {
-            let text = input["text"].as_str().unwrap_or_default().trim();
-            let files = input["attachments"].as_array().map_or(0, Vec::len);
-            let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
-            said.extend(std::iter::repeat_n("[you sent a file here]", files));
-            said.join("\n")
+        .filter_map(|(input, content, _)| {
+            let receipt = serde_json::from_str(content).ok()?;
+            let sent = Delivered::from_receipt(input, &receipt)?;
+            sent.is_to(&room.sense, &room.conversation_id)
+                .then(|| said_in(input, &receipt))
         })
         .collect()
 }
@@ -655,9 +648,12 @@ fn parts_in(told: &str) -> Option<String> {
 }
 
 /// What a send said, for a guest. A file is only mentioned: its name may be private.
-fn said_in(send: &Value) -> String {
+fn said_in(send: &Value, receipt: &Value) -> String {
     let text = send["text"].as_str().unwrap_or_default().trim();
-    let files = send["attachments"].as_array().map_or(0, Vec::len);
+    let files = receipt["attachments"]
+        .as_array()
+        .or_else(|| send["attachments"].as_array())
+        .map_or(0, Vec::len);
     let mut said: Vec<&str> = Some(text).filter(|t| !t.is_empty()).into_iter().collect();
     said.extend(std::iter::repeat_n("[you sent a file here]", files));
     said.join("\n")
@@ -6788,7 +6784,9 @@ impl Daemon {
                 // A file's name, why a part failed and the sending session aren't a guest's.
                 let (from, said) = if req.trust.is_guest() {
                     let (_, stored) = shared.arc.get_side_effect_and_payload(&send.key)?;
-                    let said = stored.map(|s| said_in(&s.payload)).unwrap_or_default();
+                    let said = stored
+                        .map(|s| said_in(&s.payload, &Value::Null))
+                        .unwrap_or_default();
                     let parts = (!settled).then(|| parts_in(&send.text)).flatten();
                     (String::new(), parts.unwrap_or_default() + &said)
                 } else {
@@ -9643,6 +9641,26 @@ mod waiting_tests {
             in_reply_to: None,
         });
         req
+    }
+
+    #[test]
+    fn a_recovered_caption_only_receipt_keeps_the_warning_and_counts_no_files_in_chat() {
+        let input = json!({"sense":"a2a","conversation_id":"chat-1","text":"Hi","attachments":["private.png"]});
+        let receipt = json!({"external_message_id":"a2a-text-only:relay:key","delivered_at":42});
+        let answer = crate::hands::tools::said_receipt(&input, &receipt);
+        let replay: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(replay["attachments"], json!([]));
+        assert!(
+            replay["attachment_error"]
+                .as_str()
+                .unwrap()
+                .contains("text")
+        );
+        let turn = [
+            Message::assistant(vec![ContentBlock::tool_use("id", "send_message", input)]),
+            Message::user(vec![ContentBlock::tool_result("id", answer, false)]),
+        ];
+        assert_eq!(sent_to(&turn, &dm("a2a").reply_to.unwrap()), ["Hi"]);
     }
 
     #[test]
