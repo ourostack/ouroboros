@@ -1418,10 +1418,11 @@ impl Host {
         Ok(Relayed::Handed)
     }
 
-    /// Notes that the turn running in the chat `ck` (`transport:conversation`) just wrote there
+    /// Notes that the turn running in `session` just wrote there
     /// with `send_message`: it has had its say on what it had been handed by then.
-    pub fn turn_wrote(&self, ck: &str) {
-        if let Some(conv) = lock(&self.inner.convs).get_mut(ck) {
+    pub fn turn_wrote(&self, session: &str) {
+        let mut convs = lock(&self.inner.convs);
+        if let Some(conv) = convs.values_mut().find(|c| c.turn.session_id == session) {
             self.had_its_say(conv);
             conv.turn.written_through = conv.turn.absorbed.len();
         }
@@ -3142,6 +3143,7 @@ impl Host {
                     ),
                     "imessage",
                     &ctx.job.params.conversation_id,
+                    None,
                     since,
                     DEFAULT_QUERY_MAX_ROWS,
                 )

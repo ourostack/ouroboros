@@ -1907,6 +1907,30 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_receipt_still_matches_the_address_used_before_a_peer_changed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = copy(dir.path());
+        let input =
+            json!({"sense":"a2a","conversation_id":"a2a:did:key:before#boat","text":"Ready."});
+        let key = sent_key("cli:test", "local-id", &input).unwrap();
+        let sent = json!({"transport":"a2a","conversation_id":"did:key:now","thread_id":"boat",
+            "idempotency_key":key,"text":"Ready."});
+        journal(&copy, &key, &sent);
+        copy.store
+            .record_receipt(&key, &json!({"external_message_id":"m1"}), 11)
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&ask(&copy, &key, &input).unwrap()).unwrap();
+        assert_eq!(receipt["session"], "a2a:did:key:now#boat");
+        let remote = sent_key("cli:test", "remote-id", &input).unwrap();
+        copy.store
+            .record_sent_elsewhere(&remote, &receipt, 12)
+            .unwrap();
+        let replay: Value = serde_json::from_str(&ask(&copy, &remote, &input).unwrap()).unwrap();
+        assert_eq!(replay["session"], receipt["session"]);
+        assert_eq!(replay["message_id"], "m1");
+    }
+
+    #[test]
     fn a_copy_can_confirm_the_main_chat_fallback_only_for_the_requested_thread() {
         let dir = tempfile::tempdir().unwrap();
         let copy = copy(dir.path());

@@ -2609,8 +2609,9 @@ fn describe_thread(out: &mut Value, requested: Option<&str>) {
     let Some((transport, chat)) = out["session"].as_str().and_then(|id| id.split_once(':')) else {
         return;
     };
-    let (conversation, actual) = ouro_arc::split_thread(transport, chat);
-    let conversation = json!(conversation);
+    // Keep the requested DID in `conversation_id` for retries after a key change.
+    // `session` names the peer and thread the host actually reached.
+    let (_, actual) = ouro_arc::split_thread(transport, chat);
     if let Some(id) = actual {
         out["thread_id"] = json!(id);
     } else {
@@ -2618,7 +2619,6 @@ fn describe_thread(out: &mut Value, requested: Option<&str>) {
             "This sense can't send to thread `{thread}`. The message went to the main chat."
         ));
     }
-    out["conversation_id"] = conversation;
 }
 
 /// What a `send_message` says when it went out before, locally or on another copy.
