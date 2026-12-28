@@ -20,6 +20,7 @@ import {
   type ContextLossSentinelReceipt,
   type ContextLossSentinelSignal,
 } from "../../heart/context-loss-sentinel"
+import { contextLossSentinelRepeatsHealth } from "../../heart/daemon/critical-health-notices"
 import type { DaemonHealthResult } from "../../heart/daemon/daemon"
 import type {
   AgentProviderVisibility,
@@ -3018,6 +3019,41 @@ describe("context-loss Sentinel core", () => {
     expect(receipt.gauntlet.failedChecks).not.toContain("stale_guard")
     },
   )
+
+  it("says it has no cause of its own while it only repeats a critical daemon result to an idle agent", async () => {
+    const agentRoot = makeAgentRoot()
+    recordFlightRecorderEvent(agentRoot, {
+      id: "fr-idle-turn",
+      kind: "turn_end",
+      recordedAt: "2026-08-28T01:45:34.331Z",
+      summary: "turn settled",
+      nextSafeAction: "inspect the latest session and wait for new input before acting",
+      blockedBecause: ["turn outcome settled; wait for new input before acting"],
+    })
+    const refresh = (minute: number, results: DaemonHealthResult[]) => refreshContextLossSentinel("slugger", agentRoot, {
+      trigger: "daemon_health",
+      now: () => new Date(Date.parse("2026-08-28T01:46:00.000Z") + minute * 60_000),
+      createReceiptId: () => `sentinel-idle-${minute}`,
+      providerVisibility: providerVisibility(),
+      daemonHealthResults: results,
+      gitStatus: () => ({ ok: true, porcelain: "" }),
+    })
+    const diskFull: DaemonHealthResult[] = [{ name: "disk-space", status: "critical", message: "disk is full" }]
+
+    for (const minute of [0, 1, 2]) expect(contextLossSentinelRepeatsHealth(await refresh(minute, diskFull))).toBe(true)
+    expect(contextLossSentinelRepeatsHealth(await refresh(3, okHealth()))).toBe(true)
+    recordFlightRecorderEvent(agentRoot, {
+      id: "fr-stuck-turn",
+      kind: "turn_end",
+      recordedAt: "2026-08-28T01:49:30.000Z",
+      summary: "turn stopped",
+      nextSafeAction: "ask for the missing file",
+      blockedBecause: ["the source file is missing"],
+    })
+    const broken = await refresh(4, diskFull)
+    expect(broken.gauntlet.verdict).toBe("blocked")
+    expect(contextLossSentinelRepeatsHealth(broken)).toBe(false)
+  })
 
   it("records blocked Sentinel receipts as flight-recorder blocker events", async () => {
     const agentRoot = makeAgentRoot()

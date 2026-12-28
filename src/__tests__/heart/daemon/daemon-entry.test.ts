@@ -386,6 +386,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel: vi.fn(async () => ({
         verdict: "ready",
+        signals: [],
         summary: "deterministic recovery is ready",
       })),
     }))
@@ -601,6 +602,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel: vi.fn(async () => ({
         verdict: "ready",
+        signals: [],
         summary: "deterministic recovery is ready",
       })),
     }))
@@ -681,6 +683,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel: vi.fn(async () => ({
         verdict: "ready",
+        signals: [],
         summary: "deterministic recovery is ready",
       })),
     }))
@@ -758,6 +761,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel: vi.fn(async () => ({
         verdict: "ready",
+        signals: [],
         summary: "deterministic recovery is ready",
       })),
     }))
@@ -1054,6 +1058,7 @@ describe("daemon entrypoint", () => {
     }))
     const refreshContextLossSentinel = vi.fn(async () => ({
       verdict: "ready",
+      signals: [],
       summary: "deterministic recovery is ready",
     }))
 
@@ -1135,6 +1140,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel: vi.fn(async () => ({
         verdict: "ready",
+        signals: [],
         summary: "deterministic recovery is ready",
       })),
     }))
@@ -1186,6 +1192,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel: vi.fn(async () => ({
         verdict: "ready",
+        signals: [],
         summary: "deterministic recovery is ready",
       })),
     }))
@@ -1237,6 +1244,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel: vi.fn(async () => ({
         verdict: "ready",
+        signals: [],
         summary: "deterministic recovery is ready",
       })),
     }))
@@ -1288,6 +1296,7 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel: vi.fn(async () => ({
         verdict: "ready",
+        signals: [],
         summary: "deterministic recovery is ready",
       })),
     }))
@@ -1911,6 +1920,7 @@ describe("daemon entrypoint", () => {
     const healthMonitorCtor = vi.fn()
     const refreshContextLossSentinel = vi.fn(async () => ({
       verdict: "ready",
+      signals: [] as Array<{ verdictImpact: string; source: { kind: string } }>,
       summary: "Sentinel ready",
     }))
     vi.spyOn(process, "on").mockImplementation(((
@@ -1964,6 +1974,8 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel,
     }))
+    const sendDaemonCommand = vi.fn(async () => ({ ok: true, data: { decision: { executable: true } } }))
+    vi.doMock("../../../heart/daemon/socket-client", () => ({ sendDaemonCommand }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger }))
 
@@ -1986,6 +1998,7 @@ describe("daemon entrypoint", () => {
 
     const healthOptions = healthMonitorCtor.mock.calls[0]?.[0] as {
       sentinelChecker?: (resultsSoFar?: unknown[]) => Promise<Array<{ name: string; status: string; message: string }>>
+      afterChecks?: (results: unknown[]) => Promise<void>
     }
     expect(typeof healthOptions.sentinelChecker).toBe("function")
 
@@ -2005,6 +2018,10 @@ describe("daemon entrypoint", () => {
     refreshContextLossSentinel.mockClear()
     refreshContextLossSentinel.mockImplementation(async (agent: string) => ({
       verdict: agent === "slugger" ? "watch" : "blocked",
+      signals: agent === "slugger" ? [] : [
+        { verdictImpact: "blocked", source: { kind: "daemon-health" } },
+        { verdictImpact: "blocked", source: { kind: "context-loss-gauntlet" } },
+      ],
       summary: agent === "slugger" ? "provider readiness is stale" : "recovery checkpoint is blocked",
     }))
     const daemonHealthResults = [{ name: "disk-space", status: "ok", message: "disk ok" }]
@@ -2027,6 +2044,13 @@ describe("daemon entrypoint", () => {
       { trigger: "daemon_health", daemonHealthResults },
     )
 
+    refreshContextLossSentinel.mockImplementation(async () => ({
+      verdict: "blocked",
+      signals: [{ verdictImpact: "blocked", source: { kind: "context-loss-gauntlet" }, meta: { onlyOwnBlocker: true } }, { verdictImpact: "blocked", source: { kind: "daemon-health" } }],
+      summary: "disk is full",
+    }))
+    expect((await healthOptions.sentinelChecker?.())?.[0]).toEqual({ name: "context-loss-sentinel:slugger", status: "critical", message: "Sentinel blocked: disk is full", repeatsOthers: true })
+
     refreshContextLossSentinel.mockClear()
     refreshContextLossSentinel.mockImplementation(async (agent: string) => {
       throw agent === "slugger" ? new Error("sentinel exploded") : "offline"
@@ -2045,6 +2069,26 @@ describe("daemon entrypoint", () => {
       { name: "agent-home", status: "ok", message: "every running agent is homed here" },
     ])
 
+    // #4336: a Sentinel that keeps failing reaches its own agent, not only the daemon's log.
+    const notesFor = (agent: string): string[] => {
+      const dir = path.join(bundlesRoot, `${agent}.ouro`, "state", "pending", "self", "inner", "dialog")
+      return fs.existsSync(dir) ? fs.readdirSync(dir).map((file) => JSON.parse(fs.readFileSync(path.join(dir, file), "utf-8")).content as string) : []
+    }
+    const checkEveryMinute = async (minutes: number): Promise<void> => {
+      for (let i = 0; i < minutes; i += 1) {
+        clock += 60_000
+        await healthOptions.afterChecks!(await healthOptions.sentinelChecker!())
+      }
+    }
+    let clock = Date.parse("2026-12-10T08:00:00.000Z")
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock)
+    await checkEveryMinute(30)
+    expect(notesFor("slugger")).toEqual([expect.stringContaining("Sentinel refresh failed: sentinel exploded")])
+    expect(notesFor("slugger")[0]).toContain("since 2026-12-10T08:01:00.000Z")
+    expect(notesFor("ouroboros")).toEqual([expect.stringContaining("Sentinel refresh failed: offline")])
+    expect(sendDaemonCommand).toHaveBeenCalledTimes(2)
+    expect(sendDaemonCommand).toHaveBeenCalledWith("/tmp/ouroboros-daemon.sock", expect.objectContaining({ kind: "private.wake", agent: "slugger", triggerSource: "daemon-health" }))
+
     argvSpy.mockRestore()
 
     checkAgentHomes.mockResolvedValueOnce({
@@ -2054,6 +2098,16 @@ describe("daemon entrypoint", () => {
     const conflictResults = await healthOptions.sentinelChecker?.()
     expect(conflictResults?.at(-1)).toEqual({ name: "agent-home", status: "critical", message: "lease conflict: stopped slugger" })
     expect(displaceAgent).toHaveBeenCalledWith("slugger", "slugger is homed on another machine")
+    // Nothing more goes to an agent stopped here; the one still running hears about the machine.
+    await checkEveryMinute(70)
+    for (let i = 0; i < 16; i += 1) {
+      clock += 60_000
+      await healthOptions.afterChecks!([{ name: "disk-space", status: "critical", message: "disk is full" }])
+    }
+    nowSpy.mockRestore()
+    expect(sendDaemonCommand.mock.calls.filter((call: unknown[]) => (call[1] as { agent: string }).agent === "slugger")).toHaveLength(1)
+    expect(notesFor("slugger")).toHaveLength(1)
+    expect(notesFor("ouroboros").join("\n")).toContain("disk is full")
     expect(checkAgentHomes).toHaveBeenCalledWith(expect.objectContaining({ managedAgents: ["slugger", "ouroboros"], bundlesRoot }))
   })
 

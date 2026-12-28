@@ -201,6 +201,12 @@ export function pendingMessageOncePath(pendingDir: string, message: { packetId: 
   return path.join(pendingDir, `${message.timestamp}-${identity}.json`)
 }
 
+/** Whether a queued message is still to be read: waiting, or held by a turn that would put it back if it failed. */
+export function pendingMessageUnread(pendingDir: string, fileName: string): boolean {
+  const waiting = path.join(pendingDir, fileName)
+  return [waiting, `${waiting}${CLAIMED_SUFFIX.slice(".json".length)}`, `${waiting}${DRAIN_PROCESSING_SUFFIX.slice(".json".length)}`].some((file) => fs.existsSync(file))
+}
+
 export function queuePendingMessageOnce(pendingDir: string, message: PendingMessage & { packetId: string }): string {
   fs.mkdirSync(pendingDir, { recursive: true })
   const filePath = pendingMessageOncePath(pendingDir, message)

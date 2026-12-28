@@ -57,7 +57,7 @@ vi.mock("../../../heart/awaiting/await-scheduler", () => ({
   AwaitScheduler: class { start = vi.fn(); stop = vi.fn(); watchForChanges = vi.fn(); stopWatching = vi.fn(); startPeriodicReconciliation = vi.fn() },
 }))
 vi.mock("../../../heart/habits/habit-migration", () => ({ migrateHabitsFromTaskSystem: vi.fn() }))
-vi.mock("../../../heart/context-loss-sentinel", () => ({ refreshContextLossSentinel: vi.fn(async () => ({ verdict: "ready", summary: "ready" })) }))
+vi.mock("../../../heart/context-loss-sentinel", () => ({ refreshContextLossSentinel: vi.fn(async () => ({ verdict: "ready", signals: [], summary: "ready" })) }))
 vi.mock("../../../heart/daemon/daemon-tombstone", () => ({ writeDaemonTombstone: tombstone }))
 vi.mock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger: vi.fn() }))
 vi.mock("../../../heart/daemon/daemon-health", async (importOriginal) => ({
