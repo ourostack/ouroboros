@@ -347,8 +347,11 @@ impl Host {
             let waits = |job: &super::Job| {
                 conv_key(&job.params.transport, &job.params.conversation_id) == ck
             };
-            if lock(&self.inner.convs).contains_key(&ck) || lock(&self.inner.held).iter().any(waits)
-            {
+            let scheduled = {
+                let convs = lock(&self.inner.convs);
+                convs.running.contains_key(&ck) || convs.waiting.contains_key(&ck)
+            };
+            if scheduled || lock(&self.inner.held).iter().any(waits) {
                 continue;
             }
             // It failed on this build for a reason no retry fixes: it would fail the same way.
