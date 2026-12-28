@@ -24,7 +24,7 @@ import {
 } from "../../../heart/versioning/release-sources"
 import { writeHostSelfUpdateConfig } from "../../../heart/versioning/host-self-update"
 import { runSelfUpdate } from "../../../heart/versioning/self-update"
-import { createDefaultSelfUpdateDeps } from "../../../heart/versioning/self-update-defaults"
+import { createDefaultSelfUpdateDeps, releaseSourceDeps } from "../../../heart/versioning/self-update-defaults"
 
 const LEAN = { schemaVersion: 1 as const, enabled: true, lean: true, minMemAvailableMb: 0, reserveMb: 0 }
 
@@ -606,6 +606,18 @@ describe("installRelease beside a version with the same dependencies", () => {
       })
     },
   )
+
+  it.each([[404, true], [503, false]] as const)("keeps a selected tarball HTTP %i distinct from an install timeout", async (status, notServedYet) => {
+    const m = machine()
+    m.npm.mockRejectedValue(new Error("npm error code ETARGET"))
+    vi.stubGlobal("fetch", async () => new Response(null, { status }))
+    try {
+      await expect(installRelease(VERSION, m.github, m.cliHome, { ...m.deps, download: releaseSourceDeps.download }))
+        .rejects.toMatchObject({ notServedYet, allTimedOut: false })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
 
   it("does not start npm when there is no room for it", async () => {
     const m = machine({ lock: lock(VERSION, "14.0.0") })

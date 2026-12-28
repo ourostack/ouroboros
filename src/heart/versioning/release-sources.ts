@@ -195,16 +195,13 @@ export function isTarballNotServedYet(output: string, version: string, githubUrl
 /** A deadline enforced by the updater, not a completed npm error such as ETIMEDOUT. */
 export class ReleaseTimeout extends Error {}
 
-function timedOut(error: unknown): boolean {
-  return error instanceof ReleaseTimeout || (error instanceof DOMException && error.name === "TimeoutError")
-}
-
+/** A 404 from the selected tarball download, not a metadata lookup. */
+export class ReleaseTarballMissing extends Error {}
 class SharingUnavailable extends Error {}
 
 interface InstallFailure {
   detail: string
-  notServedYet: boolean
-  timedOut: boolean
+  kind: "missing" | "timeout" | "failed"
 }
 
 export class ReleaseInstallError extends Error {
@@ -217,9 +214,9 @@ export class ReleaseInstallError extends Error {
     const failures = attempts.map((attempt) => attempt.detail)
     super(`could not install ${version} from any source (${failures.join("; ")})`)
     this.failures = failures
-    this.firstHardFailure = attempts.find((attempt) => !attempt.notServedYet)?.detail
+    this.firstHardFailure = attempts.find(attempt => attempt.kind !== "missing")?.detail
     this.notServedYet = attempts.length > 0 && this.firstHardFailure === undefined
-    this.allTimedOut = attempts.length > 0 && attempts.every(attempt => attempt.timedOut)
+    this.allTimedOut = attempts.length > 0 && attempts.every(attempt => attempt.kind === "timeout")
   }
 }
 
@@ -507,14 +504,19 @@ export async function installRelease(
     return source
   }
   const failures: InstallFailure[] = []
+  const recordFailure = (source: ReleaseSourceName | "shared install", error: unknown, githubUrl?: string) => {
+    const text = message(error)
+    // Classify before shortening diagnostics: npm often names the missing tarball near the top.
+    const timedOut = error instanceof ReleaseTimeout || (error instanceof DOMException && error.name === "TimeoutError")
+    const missing = error instanceof ReleaseTarballMissing || (source !== "shared install" && isTarballNotServedYet(text, version, githubUrl))
+    failures.push({ detail: `${source}: ${failureTail(text)}`, kind: timedOut ? "timeout" : missing ? "missing" : "failed" })
+  }
   const shared = fs.mkdtempSync(path.join(staging, `${version}-`))
   try {
     return finish(shared, await buildFromInstalled(version, lookup, cliHome, shared, deps), true)
   } catch (error) {
     // An unavailable donor isn't a failed attempt. A download, verification or unpacking failure is.
-    if (!(error instanceof SharingUnavailable)) {
-      failures.push({ detail: `shared install: ${failureTail(message(error))}`, notServedYet: false, timedOut: timedOut(error) })
-    }
+    if (!(error instanceof SharingUnavailable)) recordFailure("shared install", error)
     emitNervesEvent({
       component: "daemon",
       event: "daemon.self_update_needs_npm",
@@ -550,10 +552,7 @@ export async function installRelease(
       })
       return finish(folder, source, false)
     } catch (error) {
-      const text = message(error)
-      // npm often names the missing tarball only in a line the diagnostic drops.
-      const notServedYet = isTarballNotServedYet(text, version, source === "github" ? github?.tarballUrl : undefined)
-      failures.push({ notServedYet, timedOut: timedOut(error), detail: `${source}: ${failureTail(text)}` })
+      recordFailure(source, error, source === "github" ? github?.tarballUrl : undefined)
     } finally {
       fs.rmSync(folder, { recursive: true, force: true })
       fs.rmSync(downloads, { recursive: true, force: true })
