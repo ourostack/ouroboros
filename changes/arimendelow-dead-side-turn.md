@@ -1,0 +1,1 @@
+When an agent's chat turn is busy, a second, short turn answers whoever is waiting. If that one dies, their message is no longer stuck with it: after three minutes with nothing alive in it, the message goes back to the chat's own turn. One that is only slow is left to finish.

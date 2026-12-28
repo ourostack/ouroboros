@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use ouro_arc::InboundEvent;
-use ouro_core::exec::{ManualClock, Trust};
+use ouro_core::exec::{Alive, ManualClock, Trust};
 use ouro_sense_host::relay::{Handed, Relayed};
 use ouro_sense_host::runner::{TurnReply, TurnRequest};
 use ouro_sense_sdk::{Capabilities, InboundParams, RpcError, SenseClient, code};
@@ -525,6 +525,84 @@ fn a_side_strand_that_fails_leaves_the_message_to_the_busy_turn() {
     let read = read.lock().unwrap().join("\n");
     assert!(read.contains("what is left of it is yours now"), "{read}");
     assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+/// A side turn that has died hands back what it took, and says nothing if it comes back to life.
+#[test]
+fn a_dead_side_turn_leaves_the_message_to_the_busy_turn() {
+    let (gate, dead) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    let read = Arc::new(Mutex::new(Vec::new()));
+    let left = Arc::new(Mutex::new(Vec::new()));
+    let (busy, reads, stuck, leaves) = (gate.clone(), read.clone(), dead.clone(), left.clone());
+    let runner = FnRunner::new(move |req, _| {
+        if req.session_id == SIDE {
+            stuck.pass();
+            leaves.lock().unwrap().push(req.cancel.is_abandoned());
+            return TurnReply::Text("too late".into());
+        }
+        let _alive = req.cancel.alive_while(Alive::ModelOpen);
+        busy.pass();
+        *reads.lock().unwrap() = req.cancel.take_steering();
+        TurnReply::Silent
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| {
+        c.settle_ms = 0;
+        c.stall_ms = 200;
+    });
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    for (n, text) in [(1, "make the album"), (2, "what time's the van?")] {
+        let said = inbound("chat-dm", "c1", "alice-ext", &format!("k{n}"), text);
+        client.send_inbound(&said).unwrap();
+        gate.wait_reached(1);
+        clock.advance(46 * SEC);
+        wait_for("a side turn left behind", || ended(&rig).len() == n);
+    }
+    assert_eq!(ended(&rig), ["stalled", "stalled"]);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    let read = read.lock().unwrap().join("\n");
+    assert!(read.contains("what is left of it is yours now"), "{read}");
+    assert!(read.contains("what time's the van?"), "{read}");
+    (0..2).for_each(|_| dead.release());
+    wait_for("the dead turns end", || left.lock().unwrap().len() == 2);
+    assert_eq!(*left.lock().unwrap(), [true, true]);
+    assert!(rec.texts().is_empty());
+    client.shutdown();
+}
+
+#[test]
+fn a_side_turn_that_is_only_quiet_is_never_stopped() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let runner = FnRunner::new(move |req, _| {
+        let _alive = req.cancel.alive_while(Alive::ModelOpen);
+        if req.session_id == SIDE {
+            // Five times what a turn with nothing alive in it gets.
+            std::thread::sleep(Duration::from_secs(1));
+            return TurnReply::Text("at three".into());
+        }
+        busy.pass();
+        TurnReply::Silent
+    });
+    let clock = Arc::new(ManualClock::new(1_800_000_000_000));
+    let rig = rig_on(clock.clone(), runner, |c| {
+        c.settle_ms = 0;
+        c.stall_ms = 200;
+    });
+    let (client, rec) = connect(&rig.host, "chat", "tok-chat", typing());
+    assert!(client.wait_connected(T));
+    let said = inbound("chat-dm", "c1", "alice-ext", "k1", "what time's the van?");
+    client.send_inbound(&said).unwrap();
+    gate.wait_reached(1);
+    clock.advance(46 * SEC);
+    wait_for("the side turn", || !ended(&rig).is_empty());
+    assert_eq!(ended(&rig), ["said"]);
+    assert_eq!(rec.texts(), ["at three"]);
+    gate.release();
+    assert!(rig.host.wait_idle(T));
     client.shutdown();
 }
 

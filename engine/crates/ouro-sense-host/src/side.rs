@@ -381,11 +381,21 @@ impl Host {
             chat: errand.chat.clone(),
             takes: errand.takes(),
         };
-        let text = match self.inner.runner.run_beside(&request, &beside) {
-            TurnReply::Text(text) => text,
-            TurnReply::Sent => return "said",
-            TurnReply::Silent => return "said nothing",
-            _ => return "failed",
+        let cancel = request.cancel.clone();
+        let reply = self.watched(
+            &cancel,
+            move |runner, _| runner.run_beside(&request, &beside),
+            |_| {},
+        );
+        let text = match reply {
+            Ok(TurnReply::Text(text)) => text,
+            Ok(TurnReply::Sent) => return "said",
+            Ok(TurnReply::Silent) => return "said nothing",
+            Ok(_) => return "failed",
+            Err(still) => {
+                self.leave_behind(&errand.key(), 1, side, &cancel, still);
+                return "stalled";
+            }
         };
         // The busy turn had these too, and has spoken: a second answer would only repeat it.
         if !errand.takes() && self.reached(p, began).is_some() {

@@ -1,8 +1,10 @@
-//! Runs a chat's turn on a thread of its own, so one that has died can be left behind.
+//! Runs a chat's turn, or its side turn, on a thread of its own, so one that has died can be left
+//! behind.
 //!
 //! A turn has died when nothing in it is alive (see [`Alive`]) and it has stood still for
 //! [`crate::config::HostConfig::stall_ms`]. A thread can't be stopped from outside, so the host
-//! walks away from it and the turn goes on from its last saved step in a new attempt.
+//! walks away from it. A chat's turn goes on from its last saved step in a new attempt; a side
+//! turn's messages go back to the chat's turn.
 
 use super::Host;
 use crate::runner::TurnRunner;
