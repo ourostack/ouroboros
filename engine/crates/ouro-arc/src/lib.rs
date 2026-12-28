@@ -88,7 +88,9 @@ pub use query::{
     TableLookupFilter, database_footprint, inspect_db_stats, preview_flight_events,
     query_readonly_sql, query_readonly_table, resolve_queryable_table,
 };
-pub use retention::{HistoryCompaction, history_writer, scheduled_history, session_file_stem};
+pub use retention::{
+    HistoryCompaction, compact_offline, history_writer, scheduled_history, session_file_stem,
+};
 pub use runtime::{
     FencedHistoryCommit, NoticeDecision, NoticePolicy, OutboundHistoryCommit, SessionHistoryTail,
     StoredSessionHistory,

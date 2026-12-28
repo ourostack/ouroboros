@@ -2413,6 +2413,40 @@ fn starting_status(agent: String) -> ExecResult {
     }
 }
 
+/// The most finished tasks' histories one start shortens. Chosen by the agent that built #3604,
+/// 2026-12-28, so a first start with a large backlog stays well inside the minute `up` waits for
+/// the daemon. A guess, not measured on a real backlog; the rest go at later starts.
+const HISTORIES_PER_START: usize = 100;
+
+/// Shortens finished tasks' saved histories before the store opens. Returns what it did and
+/// whether something went wrong, or nothing when there was nothing to do.
+fn history_upkeep(root: &Path, now: u64) -> Option<(Value, bool)> {
+    let machine = ouro_core::turn::read_local_machine_id();
+    match ouro_arc::compact_offline(root, machine.as_deref(), now, HISTORIES_PER_START) {
+        Ok(r) => {
+            let clean = r.pending_mirrors == 0
+                && r.conflicts == 0
+                && r.mirror_errors.is_empty()
+                && r.leftovers.is_empty()
+                && r.reclamation_error.is_none();
+            (!clean || r.eligible > 0).then(|| (json!(r), !clean))
+        }
+        Err(error) => Some((json!({"error": error.to_string()}), true)),
+    }
+}
+
+/// Keeps what [`history_upkeep`] did in the agent's flight record, where `arc_query` finds it.
+fn record_history_upkeep(daemon: &Daemon, now: u64, done: &Value, problem: bool) {
+    use ouro_core::telemetry::{Level, TelemetryEvent};
+    let event = json!({"event": "scheduled_history_upkeep", "at_ms": now, "result": done});
+    let day = ouro_arc::day_from_ms(now);
+    let kept = (daemon.arc_store()).is_ok_and(|arc| arc.append_flight_event(&day, &event).is_ok());
+    if problem || !kept {
+        let name = "scheduled_history_upkeep";
+        (daemon.telemetry_sink()).emit(TelemetryEvent::new("daemon", name, Level::Warn, now));
+    }
+}
+
 fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> ExecResult {
     let root = daemon.bundle().root().to_path_buf();
     let agent = daemon.bundle().agent.name.clone();
@@ -2557,6 +2591,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             )));
         }
         daemon.log_provider_events();
+        let now = daemon.clock().now_ms();
+        let upkeep = history_upkeep(&root, now);
         let model = if explicit_model {
             match model_for(p, &daemon, lane, stdin) {
                 Ok(m) => m,
@@ -2572,6 +2608,9 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             )
         };
         let daemon = Arc::new(daemon);
+        if let Some((done, problem)) = &upkeep {
+            record_history_upkeep(&daemon, now, done, *problem);
+        }
         daemon.log_unread_agent_json_keys();
         let checking = Arc::clone(&daemon);
         std::thread::spawn(move || checking.log_lane_problems());

@@ -230,6 +230,8 @@ The report separates changes in stored JSON and mirror lengths from reusable SQL
 
 Keep answered A2A messages' `transport_meta` whole. The [peer board](crates/ouro-arc/src/now.rs) still reads the newest board and the latest contact time, which can come from different messages. Answering a message does not retire that evidence.
 
+When the daemon starts, it does the same by itself before it opens its store, with the same 14-day window, custody and exclusive access. One start takes at most 100 histories and the rest wait for later starts, so a daemon that stays up shortens nothing. If something else has the database open, or the database still has to be migrated, the histories wait for a later start too. It never prunes flight events or vacuums: the freed space is reused, but the file doesn't shrink. What it did, and any error, is a `scheduled_history_upkeep` row in `flight_events`.
+
 ### Daemon lifecycle & OS supervision (`ouro-v2`)
 
 For an agent in `~/AgentBundles` or `OURO_AGENT_HOME`, plain `ouro-v2 up` sets up automatic startup. On a Mac, the LaunchAgent `bot.ouro.v2.<agent>` starts the daemon at login. On Linux, `up` enables the systemd user service `ouro-v2-<agent>.service` and asks `loginctl` to start your user services at boot and keep them running after logout. If that fails, `up` says how to enable it. A locked disk, keychain or vault may still need someone to sign in. `up` changes no power or automatic login settings.
