@@ -792,11 +792,11 @@ fn update(run: Runner<'_>, home: &Path, sha256: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let _updating = lock(home)?;
-    if installed(run, home)? < read_version(VERSION)? {
+    let (theirs, ours) = (installed(run, home)?, read_version(VERSION)?);
+    let cut_short = unfinished(&folder(home)).exists();
+    if theirs < ours || (cut_short && theirs == ours) {
         fetch(run, &folder(home), sha256)?;
-    } else if !unfinished(&folder(home)).exists()
-        && Service::new(run, LABEL, plist(home))?.loaded(run)
-    {
+    } else if !cut_short && Service::new(run, LABEL, plist(home))?.loaded(run) {
         return Ok(false);
     }
     start(run, home)?;
@@ -1365,7 +1365,7 @@ mod tests {
                     std::fs::create_dir_all(Path::new(args[3]).join("a.bundle")).unwrap();
                     std::fs::write(Path::new(args[3]).join("imsg"), VERSION).unwrap();
                 }
-                ("plutil", _) => std::fs::copy(args[4], args[3]).map(drop).unwrap(),
+                ("plutil", "-convert") => std::fs::copy(args[4], args[3]).map(drop).unwrap(),
                 ("launchctl", "bootout") => *up.lock().unwrap() = false,
                 ("launchctl", "bootstrap") => *up.lock().unwrap() = true,
                 ("launchctl", "print") if args[1].ends_with(LABEL) && !*up.lock().unwrap() => {
@@ -1424,6 +1424,7 @@ mod tests {
             let (ended, program, ran) = updating("0.9.0", true, Some(breaks));
             assert_eq!((ended, program.as_str()), (Ok(true), VERSION), "{ran}");
             assert!(ran.contains("bootstrap"), "{breaks}: {ran}");
+            assert_eq!(ran.matches("curl").count(), 2, "{breaks}: {ran}");
         }
     }
 
