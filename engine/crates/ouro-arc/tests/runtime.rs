@@ -31,24 +31,38 @@ fn a_send_binding_survives_restart_without_rebinding_to_a_changed_file() {
 }
 
 #[test]
-fn a_chat_note_waits_through_a_restart_and_one_replaced_since_it_was_read_is_kept() {
+fn a_chat_note_waits_until_a_turn_that_read_it_has_completed() {
     let b = bundle();
     let first = store_in(b.path());
+    let payload = json!({"text": "hi"});
+    for turn in ["t1", "t2", "t3", "t4"] {
+        first.record_inbound(&inbound(turn, &payload), 1).unwrap();
+        first.begin_turn(turn, 3, 1).unwrap();
+    }
     first.leave_chat_note("chat-a", "m2", "two").unwrap();
     first.leave_chat_note("chat-a", "m1", "one").unwrap();
     first.leave_chat_note("chat-b", "m3", "other").unwrap();
     drop(first);
     let back = store_in(b.path());
-    let notes = |chat: &str| -> Vec<String> {
-        let read = back.chat_notes(chat).unwrap();
+    let take = |chat: &str, turn: &str, again: bool| -> Vec<String> {
+        let read = back.take_chat_notes(chat, turn, again).unwrap();
         read.into_iter().map(|n| n.note).collect()
     };
-    let read = back.chat_notes("chat-a").unwrap();
-    assert_eq!(notes("chat-a"), ["two", "one"]);
+    assert_eq!(take("chat-a", "t1", false), ["two", "one"]);
+    // Run again, it reads the same notes and leaves a newer one alone.
+    back.leave_chat_note("chat-a", "m4", "newer").unwrap();
+    assert_eq!(take("chat-a", "t1", true), ["two", "one"]);
+    // It never finished, so the next turn reads them all.
+    assert_eq!(take("chat-a", "t2", false), ["two", "one", "newer"]);
+    // Put back before a step, t2 may be completed by a turn that never saw them.
+    back.defer_waiting_turn("t2", 1).unwrap();
+    back.complete_turn("t2").unwrap();
+    assert_eq!(take("chat-a", "t3", false), ["two", "one", "newer"]);
+    // One replaced since it was read is new.
     back.leave_chat_note("chat-a", "m1", "one again").unwrap();
-    back.drop_chat_notes(&read).unwrap();
-    assert_eq!(notes("chat-a"), ["one again"]);
-    assert_eq!(notes("chat-b"), ["other"]);
+    back.complete_turn("t3").unwrap();
+    assert_eq!(take("chat-a", "t4", false), ["one again"]);
+    assert_eq!(take("chat-b", "t4", false), ["other"]);
 }
 
 #[test]

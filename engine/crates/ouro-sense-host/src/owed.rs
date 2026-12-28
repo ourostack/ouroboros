@@ -280,10 +280,14 @@ impl Host {
     pub(super) fn recovery_owed(&self, ctx: &Ctx<'_>) -> (String, Vec<OwedMessage>, bool) {
         let mut owed = self.owed_here(&ctx.job.params, &ctx.job.key);
         let check_first = ctx.check_imessage || owed.iter().any(uncertain_imessage);
+        let p = &ctx.job.params;
         if is_owed_replay(&ctx.job.key)
-            && let Some(newest) = owed.pop()
+            && let Some(newest) = owed.last()
         {
-            return (message_text(&newest.payload), owed, check_first);
+            let notes = self.take_notes(ctx, &conv_key(&p.transport, &p.conversation_id), &owed);
+            let asked = notes + &message_text(&newest.payload);
+            owed.pop();
+            return (asked, owed, check_first);
         }
         (ctx.asked.clone(), owed, check_first)
     }

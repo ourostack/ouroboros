@@ -217,6 +217,37 @@ fn a_sense_that_stays_connected_gets_the_answer_once_the_model_is_back() {
     client.shutdown();
 }
 
+/// A replay goes on from the steps its first attempt saved, without reading its message again, so
+/// a note left in between waits for the chat's next turn.
+#[test]
+fn a_note_left_between_a_turns_attempts_waits_for_the_next_turn() {
+    let provider = Arc::new(Provider::default());
+    let (rig, clock) = rig(provider.runner(), |_| {});
+    let (client, rec) = connected(&rig, text_caps());
+    fail_first_attempt(&rig, &client, &provider);
+    rig.store
+        .leave_chat_note("chat-dm:c1", "out:earlier:1", "[a note]")
+        .unwrap();
+    provider.set_down(false);
+    clock.advance(15_000);
+    assert_eq!(rig.host.poll_outage_replays(), 1);
+    assert!(rig.host.wait_idle(T));
+    for (key, text) in [("m2", "thanks"), ("m3", "bye")] {
+        client.send_inbound(&dm(key, text)).unwrap();
+        assert!(rig.host.wait_idle(T));
+    }
+    let answers = rec.texts().split_off(1);
+    assert_eq!(
+        answers,
+        [
+            "answer: are you there?",
+            "answer: [a note]\nthanks",
+            "answer: bye"
+        ]
+    );
+    client.shutdown();
+}
+
 #[test]
 fn a_replay_that_keeps_failing_waits_longer_each_time_and_gives_up_at_the_bound() {
     let provider = Arc::new(Provider::default());

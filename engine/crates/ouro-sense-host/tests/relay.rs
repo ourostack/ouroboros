@@ -802,6 +802,27 @@ fn a_line_lost_twice_is_told_again_when_the_turn_that_read_it_stopped() {
     chat.client.shutdown();
 }
 
+/// The turn after a restart that answers what is owed can fail for good. Its recovery turn is the
+/// last to run for it, so it reads of the lost line too.
+#[test]
+fn a_line_lost_twice_is_told_to_the_recovery_of_the_turn_that_read_it() {
+    let chat = line_lost_twice().restarted(|text| {
+        if text.contains("[harness: owed]") {
+            return TurnReply::Failed {
+                retryable: false,
+                outage: false,
+                detail: "invalid request".into(),
+            };
+        }
+        TurnReply::Text("ok".into())
+    });
+    let asked = chat.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[1].starts_with("[harness: recovery]"), "{asked:?}");
+    assert!(tells_lost_twice(&asked[1]), "{asked:?}");
+    chat.client.shutdown();
+}
+
 /// Alice's chat after its turn said a line whose first copy may not have arrived, in a reply that
 /// may not have arrived either.
 fn line_lost_twice() -> Chat {

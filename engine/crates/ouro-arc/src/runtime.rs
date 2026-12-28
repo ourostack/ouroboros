@@ -37,13 +37,23 @@ fn session_history_blob_key(session_id: &str) -> String {
 
 const CHAT_NOTE_PREFIX: &str = "chat-note:";
 
+/// Makes the notes `turn` read unread again ([`ArcStore::take_chat_notes`]): put back before it
+/// finished a step, it can be completed by another turn that never saw them.
+pub(crate) fn unread_chat_notes(conn: &rusqlite::Connection, turn: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE runtime_blobs SET body = json_remove(body, '$.read_by') \
+         WHERE key >= ?1 AND key < ?1 || char(1114111) AND json_extract(body, '$.read_by') = ?2",
+        params![CHAT_NOTE_PREFIX, turn],
+    )?;
+    Ok(())
+}
+
 /// A note waiting for the agent in a chat ([`ArcStore::leave_chat_note`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatNote {
     /// The message it is about.
     pub key: String,
     pub note: String,
-    generation: i64,
 }
 
 /// A session history JSON row stored in SQLite `runtime_blobs`, carrying its monotonic
@@ -571,7 +581,7 @@ impl ArcStore {
     }
 
     /// Leaves the agent a note about the message `key`, for its next turn in `chat`. A later one
-    /// about the same message replaces it.
+    /// about the same message replaces it, read or not.
     pub fn leave_chat_note(&self, chat: &str, key: &str, note: &str) -> Result<()> {
         let body = serde_json::json!({"chat": chat, "note": note}).to_string();
         self.transaction(|tx| {
@@ -584,36 +594,43 @@ impl ArcStore {
         })
     }
 
-    /// The notes waiting for the agent in `chat`, oldest first. They stay until
-    /// [`Self::drop_chat_notes`], so a turn that stops before it finishes loses none.
-    pub fn chat_notes(&self, chat: &str) -> Result<Vec<ChatNote>> {
-        self.read_transaction(|tx| {
-            let mut notes = tx.conn().prepare(
-                "SELECT substr(key, length(?1) + 1), json_extract(body, '$.note'), generation \
-                 FROM runtime_blobs WHERE key >= ?1 AND key < ?1 || char(1114111) \
-                 AND json_extract(body, '$.chat') = ?2 ORDER BY rowid",
+    /// The notes `turn` reads in `chat`, oldest first. A note goes once a turn that read it has
+    /// completed, so one that stops first leaves it for the next. A turn run `again` gets only
+    /// what it read before: it may go on from its saved steps and never see a newer note.
+    pub fn take_chat_notes(&self, chat: &str, turn: &str, again: bool) -> Result<Vec<ChatNote>> {
+        const OF_CHAT: &str = "key >= ?1 AND key < ?1 || char(1114111) \
+                               AND json_extract(body, '$.chat') = ?2";
+        self.transaction(|tx| {
+            tx.conn().execute(
+                &format!(
+                    "DELETE FROM runtime_blobs WHERE {OF_CHAT} \
+                     AND json_extract(body, '$.read_by') IS NOT NULL \
+                     AND NOT EXISTS (SELECT 1 FROM turn_attempts WHERE status != 'completed' \
+                         AND inbound_key = json_extract(runtime_blobs.body, '$.read_by'))"
+                ),
+                params![CHAT_NOTE_PREFIX, chat],
             )?;
-            let rows = notes.query_map(params![CHAT_NOTE_PREFIX, chat], |r| {
+            if !again {
+                tx.conn().execute(
+                    &format!(
+                        "UPDATE runtime_blobs SET body = json_set(body, '$.read_by', ?3) \
+                         WHERE {OF_CHAT}"
+                    ),
+                    params![CHAT_NOTE_PREFIX, chat, turn],
+                )?;
+            }
+            let mut notes = tx.conn().prepare(&format!(
+                "SELECT substr(key, length(?1) + 1), json_extract(body, '$.note') \
+                 FROM runtime_blobs WHERE {OF_CHAT} AND json_extract(body, '$.read_by') = ?3 \
+                 ORDER BY rowid"
+            ))?;
+            let rows = notes.query_map(params![CHAT_NOTE_PREFIX, chat, turn], |r| {
                 Ok(ChatNote {
                     key: r.get(0)?,
                     note: r.get(1)?,
-                    generation: r.get(2)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    /// Removes notes the agent has read, but none replaced since it read them.
-    pub fn drop_chat_notes(&self, read: &[ChatNote]) -> Result<()> {
-        self.transaction(|tx| {
-            for note in read {
-                tx.conn().execute(
-                    "DELETE FROM runtime_blobs WHERE key = ?1 AND generation = ?2",
-                    params![format!("{CHAT_NOTE_PREFIX}{}", note.key), note.generation],
-                )?;
-            }
-            Ok(())
         })
     }
 
