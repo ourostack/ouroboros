@@ -23,8 +23,8 @@ use ouro_sense_host::identity::BoundSender;
 use ouro_sense_host::runner::{Beside, ReplyTo, TurnRequest as SenseTurnRequest, TurnRunner};
 use ouro_sense_sdk::transport::{Connection, duplex};
 use ouro_sense_sdk::{
-    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, RpcError, SenseClient,
-    SenseHandler,
+    Capabilities, ClientConfig, DeliveryReceipt, NullSink, OutboundParams, ReactionParams,
+    RpcError, SenseClient, SenseHandler,
 };
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -351,6 +351,14 @@ impl SenseHandler for Outbox {
             other_message_ids: vec![],
         })
     }
+
+    fn reaction(&self, _: ReactionParams) -> Result<DeliveryReceipt, RpcError> {
+        Ok(DeliveryReceipt {
+            external_message_id: "tap-1".into(),
+            delivered_at: self.1.now_ms(),
+            other_message_ids: vec![],
+        })
+    }
 }
 
 /// A daemon on `root` whose chat sense is connected, at `now`.
@@ -408,7 +416,14 @@ fn connected(
         Ok(sense)
     };
     let sense = SenseClient::start(
-        ClientConfig::new("imessage", &token, Capabilities::default()),
+        ClientConfig::new(
+            "imessage",
+            &token,
+            Capabilities {
+                reactions: true,
+                ..Default::default()
+            },
+        ),
         Arc::new(connector),
         Arc::clone(&outbox) as Arc<dyn SenseHandler>,
         Arc::new(NullSink),
@@ -1698,8 +1713,89 @@ fn a_turn_an_approval_lets_go_on_had_not_read_the_reply_when_it_wrote() {
     host.shutdown();
 }
 
+/// Until it has read what an approval lets it go on from, the turn has written nothing that settles
+/// the message it opened with. A restart meanwhile doesn't lose that.
+#[test]
+#[cfg(unix)]
+fn a_restart_while_a_turn_waits_for_an_approval_keeps_what_it_had_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened_on(&root, "0.1.0-alpha.66");
+    let asks = Script::new(vec![vec![("sign", json!({}))]], Ok("NO_REPLY"));
+    let brain = Arc::clone(&asks) as Arc<dyn ModelExecutor>;
+    let (host, sense, ..) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    say(&sense, "m1", "note it", NOON);
+    until("never asked", &root, || {
+        asks.asked.load(Ordering::SeqCst) == 1
+    });
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(owed(&events_of(&root), true), ["m1"]);
+    sense.shutdown();
+    host.shutdown();
+
+    let model = Script::new(vec![vec![sends("sam", ANSWER)]], Ok("NO_REPLY"));
+    model.let_on(usize::MAX);
+    let alive = Arc::new(Stuck(None));
+    let (host, sense, ..) = chatting(&root, alive, model, NOON + MIN);
+    say(&sense, "m2", "approve", NOON + MIN);
+    let answer = || events_of(&root).into_iter().find(|e| e["text"] == ANSWER);
+    until("no answer", &root, || answer().is_some());
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(answer().unwrap()["read"], json!(["m1", "m2"]));
+    assert_eq!(owed(&events_of(&root), true), [""; 0]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// friends hears nothing of the agent's when a turn that wrote ends with a tapback, so what it read
+/// in between is settled by what the agent next writes, even in another process.
+#[test]
+#[cfg(unix)]
+fn a_message_left_with_a_tapback_is_settled_by_the_next_answer_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened_on(&root, "0.1.0-alpha.66");
+    let steps = vec![
+        vec![sends("sam", ANSWER)],
+        vec![("note", json!({}))],
+        vec![("rest", json!({"reason": "seen", "react": "heart"}))],
+    ];
+    let taps = Script::new(steps, Ok("NO_REPLY"));
+    let brain = Arc::clone(&taps) as Arc<dyn ModelExecutor>;
+    let (host, sense, ..) = chatting(&root, Arc::new(Stuck(None)), brain, NOON);
+    let asked = |requests: usize| {
+        until("the turn stopped", &root, || {
+            taps.asked.load(Ordering::SeqCst) == requests
+        });
+    };
+    say(&sense, "m1", "note it", NOON);
+    asked(2);
+    say(&sense, "m2", READ[0], NOON);
+    taps.let_on(2);
+    asked(3);
+    taps.let_on(3);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(taps.asked.load(Ordering::SeqCst), 3, "it rested");
+    assert_eq!(read_by(&root, "sent-1"), [json!(["m1"])]);
+    assert_eq!(owed(&events_of(&root), true), ["m2"]);
+    sense.shutdown();
+    host.shutdown();
+
+    let answers = Script::new(vec![vec![sends("sam", "and this")]], Ok("NO_REPLY"));
+    answers.let_on(usize::MAX);
+    let alive = Arc::new(Stuck(None));
+    let (host, sense, ..) = chatting(&root, alive, answers, NOON + MIN);
+    say(&sense, "m3", UNREAD, NOON + MIN);
+    until("no answer", &root, || read_by(&root, "sent-1").len() == 2);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(read_by(&root, "sent-1")[1], json!(["m2", "m3"]));
+    assert_eq!(owed(&events_of(&root), true), [""; 0]);
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// A side turn answers one message while the chat's own turn is busy with others, which are still
-/// that turn's to settle.
+/// that turn's to settle. It tells friends of nothing it takes.
 #[test]
 #[cfg(unix)]
 fn a_side_turn_settles_only_the_message_it_answers() {
@@ -1727,7 +1823,6 @@ fn a_side_turn_settles_only_the_message_it_answers() {
     let mut side = turn("m2");
     side.beside = Some(true);
     daemon.observe_said(&turn("m1"), &[said("m1")]);
-    daemon.observe_said(&side, &[said("m2")]);
     daemon.observe_wrote(&side, &said("sent-1"), Some("m2"), None);
     assert_eq!(read_by(&root, "sent-1"), [json!([])]);
     assert_eq!(owed(&events_of(&root), true), ["m1"]);

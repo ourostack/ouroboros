@@ -5848,18 +5848,11 @@ impl Daemon {
         self.observe(req, told);
     }
 
-    /// The messages turn `key` had read when it wrote `said`.
+    /// The messages turn `key` had read when it wrote `said`: without a time, those it opened with.
     pub(crate) fn read_by(&self, key: &str, said: &ouro_sense_host::host::Said) -> Vec<String> {
-        let by = said.at_ms.unwrap_or_else(|| self.clock.now_ms());
+        let by = said.at_ms.unwrap_or_default();
         let read = self.arc_store().map(|arc| arc.read_by_turn(key, by));
         read.ok().and_then(|read| read.ok()).unwrap_or_default()
-    }
-
-    /// Leaves `ids` out of what the agent has read in the room of `req` until they are told again.
-    pub(crate) fn not_told_yet(&self, req: &TurnRequest, ids: &[String]) {
-        if let Some(room) = friends_living::room_of(req) {
-            self.unsettled.settle(&room, ids);
-        }
     }
 
     /// Tells friends of a message a sense turn just wrote in its room, answering `reply_to`, and
@@ -5941,12 +5934,12 @@ impl Daemon {
         let Some(room) = friends_living::room_of(req) else {
             return;
         };
-        let told = self.unsettled.hear(&room, &args, || {
+        let arc = self.arc_store().ok();
+        let told = self.unsettled.hear(arc.as_ref(), &room, &args, |arc| {
             let reply = req.reply_to.as_ref()?;
             let transport = req.transport.as_deref().unwrap_or(&reply.sense);
             let most = friends_living::FRIENDS_KEEPS;
-            let arc = self.arc_store().ok()?;
-            arc.left_in_chat(transport, &reply.conversation_id, most)
+            arc.read_in_chat(transport, &reply.conversation_id, most)
                 .ok()
         });
         // What the busy turn has read is not a side turn's to settle.
@@ -5956,7 +5949,7 @@ impl Daemon {
         let read = friends_living::list_read(&mut args, told, lists);
         let heard = self.mcp_tools.call(friends, "observe", args.clone());
         if matches!(heard, Some(Ok(_))) {
-            self.unsettled.settle(&room, &read);
+            self.unsettled.settle(arc.as_ref(), &room, &read);
         }
         self.last_words.note(&args, self.clock.now_ms());
     }

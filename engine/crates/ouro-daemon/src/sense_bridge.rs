@@ -329,21 +329,20 @@ impl DaemonTurnRunner {
         };
         let wrote = friends_living::to_room(turn, &sent).map(Delivered::said);
         let mut wrote = (wrote.filter(|w| w.message_id.is_some() && w.at_ms.is_some())).peekable();
-        // A retry tells these again. Until it does, what is told here was written without them.
-        let ids = opened.iter().filter_map(|o| o.said.message_id.clone());
-        self.daemon.not_told_yet(turn, &ids.collect::<Vec<_>>());
         let (mut told, mut said) = (Vec::new(), Vec::new());
-        let mut last_read = None;
+        let mut read: Vec<String> = Vec::new();
         for Opened { said: one, read_ms } in opened {
             // A turn reads between its steps: what it read in the same millisecond, it read after.
             while let Some(own) = wrote.next_if(|w| read_ms >= w.at_ms) {
                 if !said.is_empty() {
                     self.daemon.observe_said(turn, &std::mem::take(&mut said));
                 }
-                (self.daemon).observe_wrote(turn, &own, last_read.as_deref(), None);
+                // friends may know of messages an earlier attempt read only after it wrote this.
+                let last = read.last().map(String::as_str);
+                (self.daemon).observe_wrote(turn, &own, last, Some(&read));
                 told.extend(own.message_id);
             }
-            last_read.clone_from(&one.message_id);
+            read.extend(one.message_id.clone());
             said.push(one);
         }
         self.daemon.observe_said(turn, &said);

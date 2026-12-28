@@ -8,9 +8,10 @@
 //! its id, so the order holds only for what it hadn't heard, and a turn that goes on after an
 //! approval tells what it had written after the reply that let it go on. So from [`takes_read`] on,
 //! each message and rest of the agent's lists the messages it had read since the last one friends
-//! took ([`Unsettled`]), and friends counts those alone as answered, whatever the order. An older
-//! friends goes by the order: when it had heard only some of a turn's messages before a restart, a
-//! message the turn read late can count as answered, and one it had answered as still owed.
+//! took ([`Unsettled`], which the journal keeps across a restart), and friends counts those alone
+//! as answered, whatever the order. An older friends goes by the order: when it had heard only some
+//! of a turn's messages before a restart, a message the turn read late can count as answered, and
+//! one it had answered as still owed.
 //!
 //! friends before [`takes_late`] counts as owed only what was sent after the agent's last word. So
 //! it is told of a message read after the agent wrote or rested there, though sent before, without
@@ -22,6 +23,7 @@
 //! record, so none of this touches trust. Without a `friends` server, nothing here runs.
 
 use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
+use ouro_arc::ArcStore;
 use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
 use serde_json::{Value, json};
@@ -175,41 +177,81 @@ impl LastWords {
 pub const FRIENDS_KEEPS: usize = 500;
 
 /// The messages friends was told of in each room, by id, that nothing it took from the agent since
-/// says it has read.
+/// says it has read. The journal keeps them, so a restart goes on from what friends really took.
 #[derive(Debug, Default)]
-pub struct Unsettled(Mutex<HashMap<String, Vec<String>>>);
+pub struct Unsettled(Mutex<HashMap<String, Room>>);
+
+#[derive(Debug, Default)]
+struct Room {
+    ids: Vec<String>,
+    /// Whether `ids` has what the journal kept from before.
+    loaded: bool,
+    /// Whether the journal has yet to keep `ids`.
+    unsaved: bool,
+}
 
 impl Unsettled {
-    /// Adds the people's messages in `args`, and returns all of `room`. For a room friends was told
-    /// nothing of since this process started, `earlier` gives those from before, and is asked once.
+    /// Adds the people's messages in `args`, and returns all of `room`. For a room the journal in
+    /// `arc` keeps none for, as before it kept any, `earlier` gives those from before.
     pub fn hear(
         &self,
+        arc: Option<&ArcStore>,
         room: &str,
         args: &Value,
-        earlier: impl FnOnce() -> Option<Vec<String>>,
+        earlier: impl FnOnce(&ArcStore) -> Option<Vec<String>>,
     ) -> Vec<String> {
         let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let ids = rooms
-            .entry(room.to_string())
-            .or_insert_with(|| earlier().unwrap_or_default());
+        let known = rooms.entry(room.to_string()).or_default();
+        if let Some(arc) = arc.filter(|_| !known.loaded) {
+            // A journal that can't be read is asked again next time, and not written over.
+            let before = match arc.friends_unsettled(room) {
+                Ok(None) => earlier(arc),
+                kept => kept.ok().flatten(),
+            };
+            if let Some(before) = before {
+                let since = std::mem::replace(&mut known.ids, before);
+                since.into_iter().for_each(|id| known.add(&id));
+                known.loaded = true;
+                known.unsaved = true;
+            }
+        }
         let events = args["events"].as_array().into_iter().flatten();
         for id in events
             .filter(|e| e["from"] != "agent")
             .filter_map(|e| e["messageId"].as_str())
         {
-            if !ids.iter().any(|known| known == id) {
-                ids.push(id.to_string());
-            }
+            known.add(id);
         }
-        ids.drain(..ids.len().saturating_sub(FRIENDS_KEEPS));
-        ids.clone()
+        let over = known.ids.len().saturating_sub(FRIENDS_KEEPS);
+        known.ids.drain(..over);
+        known.save(arc, room);
+        known.ids.clone()
     }
 
     /// Takes `read` off what is left in `room`.
-    pub fn settle(&self, room: &str, read: &[String]) {
+    pub fn settle(&self, arc: Option<&ArcStore>, room: &str, read: &[String]) {
         let mut rooms = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(ids) = rooms.get_mut(room) {
-            ids.retain(|id| !read.contains(id));
+        if let Some(known) = rooms.get_mut(room) {
+            let before = known.ids.len();
+            known.ids.retain(|id| !read.contains(id));
+            known.unsaved |= known.ids.len() != before;
+            known.save(arc, room);
+        }
+    }
+}
+
+impl Room {
+    fn add(&mut self, id: &str) {
+        if !self.ids.iter().any(|known| known == id) {
+            self.ids.push(id.to_string());
+            self.unsaved = true;
+        }
+    }
+
+    /// One the journal doesn't take is kept with the next change.
+    fn save(&mut self, arc: Option<&ArcStore>, room: &str) {
+        if let Some(arc) = arc.filter(|_| self.loaded && self.unsaved) {
+            self.unsaved = arc.keep_friends_unsettled(room, &self.ids).is_err();
         }
     }
 }
@@ -420,10 +462,17 @@ mod tests {
     #[test]
     fn what_was_read_goes_with_the_first_thing_written_and_stays_until_it_is_taken() {
         let people = |id: &str| json!({"events": [{"from": "sam", "messageId": id}]});
+        let dir = tempfile::tempdir().unwrap();
+        let store = ArcStore::open_bundle(dir.path()).unwrap();
+        let arc = Some(&store);
         let unsettled = Unsettled::default();
-        unsettled.hear("sam", &people("m1"), || Some(vec!["m0".into()]));
-        let told = unsettled.hear("sam", &people("m2"), || panic!("asked twice"));
+        assert_eq!(unsettled.hear(None, "sam", &people("m1"), |_| None), ["m1"]);
+        unsettled.hear(arc, "sam", &people("m1"), |_| Some(vec!["m0".into()]));
+        let told = unsettled.hear(arc, "sam", &people("m2"), |_| panic!("asked twice"));
         assert_eq!(told, ["m0", "m1", "m2"]);
+        let restarted = Unsettled::default();
+        let kept = restarted.hear(arc, "sam", &json!({}), |_| panic!("the journal has them"));
+        assert_eq!(kept, told);
         let wrote = json!({"events": [
             {"type": "reaction", "from": "agent"},
             {"type": "message", "from": "agent"},
@@ -433,10 +482,16 @@ mod tests {
         let read = list_read(&mut args, told.clone(), true);
         let lists = [0, 1, 2].map(|nth| args["events"][nth]["read"].clone());
         assert_eq!(lists, [json!(null), json!(["m0", "m1", "m2"]), json!([])]);
-        assert_eq!(unsettled.hear("sam", &wrote, || None), told, "not taken");
-        unsettled.hear("sam", &people("m3"), || None);
-        unsettled.settle("sam", &read);
-        assert_eq!(unsettled.hear("sam", &wrote, || None), ["m3"]);
+        assert_eq!(
+            unsettled.hear(arc, "sam", &wrote, |_| None),
+            told,
+            "not taken"
+        );
+        unsettled.hear(arc, "sam", &people("m3"), |_| None);
+        unsettled.settle(arc, "sam", &read);
+        assert_eq!(unsettled.hear(arc, "sam", &wrote, |_| None), ["m3"]);
+        let kept = store.friends_unsettled("sam").unwrap();
+        assert_eq!(kept, Some(vec!["m3".to_string()]));
 
         let mut args = json!({"events": [{"type": "rest", "from": "agent", "read": ["m1"]}]});
         assert_eq!(list_read(&mut args, told, false), ["m1"]);
