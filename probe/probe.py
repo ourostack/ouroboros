@@ -293,7 +293,11 @@ def handoff(ctx, name, after, teams=False, drop=None, refuse=None, trust="family
                                                 "hostnameAliases": ["moved"]}))
                     sent["machine_was"] = was
                 li._terminate(w.sense, 5)
+                if teams:
+                    li._terminate(w.teams_sense, 5)
                 w.start()
+                if teams:
+                    w.start_teams_sense()
             quiet(w, 12 if kill else 6, 90)
             # A line in doubt comes back to its sender after about half a minute.
             wait_until(lambda: s.wakes, 40)
@@ -312,6 +316,9 @@ def handoff(ctx, name, after, teams=False, drop=None, refuse=None, trust="family
                                    or "lost" in x or "again" in x][:8],
                 "wakes": len(s.wakes), "wake_prompts": [x["prompt"] for x in s.wakes],
                 "journal": side_effects(w),
+                "turns": [str(r) for r in w.db_rows(
+                    "SELECT inbound_key, machine_id, status, last_error FROM turn_attempts")]
+                if kill else [],
             }
             result["model"] = s.log
             return result
@@ -398,6 +405,10 @@ def handoff_cases():
         # the wake-up, for a sender who may and may not read the chat
         "familywake": ([], {"drop": LINE}, 1), "friendwake": ([], {"drop": LINE, "trust": "friend"}, 2),
     }
+    for n in ("killread", "killunread", "movedread", "movedunread"):
+        after, how, _ = plan[n]
+        plan["tm" + n] = (after, {**t, **how}, 3)
+    plan["tmfriendwake"] = ([], {**t, "drop": LINE, "trust": "friend"}, 2)
     cases = {}
     for n, (after, how, times) in plan.items():
         for i in range(1, times + 1):
@@ -796,7 +807,8 @@ def main():
     cases = {"handoff": handoff_cases, "names": names_cases, "heartbeat": heartbeat_cases,
              "jobs": lambda: {"jobs": jobs}}[args.part]()
     if args.only:
-        cases = {k: v for k, v in cases.items() if k in args.only.split(",")}
+        cases = {k: v for k, v in cases.items()
+                 if k in args.only.split(",") or k[:-1] in args.only.split(",")}
     results = {"version": version, "cases": {}}
     with tempfile.TemporaryDirectory(prefix="probe-desk-") as kept:
         why = li.fetch_desk(ctx, Path(kept))
