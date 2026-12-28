@@ -6,7 +6,10 @@
 //! Servers without the key are still refused, as before.
 
 use crate::providers::LaneExecutorRegistry;
-use ouro_core::{CancelToken, Effort, Message, ModelRequest, StopReason, SystemBlock};
+use ouro_core::{
+    CancelToken, Effort, Message, ModelExecutor, ModelRequest, ModelResponse, StopReason,
+    SystemBlock,
+};
 use ouro_mcp::{ClientHandler, RpcError};
 use ouro_mind::bundle::LaneName;
 use serde_json::{Value, json};
@@ -14,17 +17,55 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub struct LaneSampler {
     lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
-    model: String,
+    model: Box<dyn Fn() -> String + Send + Sync>,
 }
 
 impl LaneSampler {
     /// `lanes` is the daemon's own registry, filled once a model is attached; `model` is the inner
     /// lane's model.
     pub fn new(lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>, model: impl Into<String>) -> Self {
+        let model = model.into();
+        Self::following(lanes, move || model.clone())
+    }
+
+    /// Like [`Self::new`], asking `model` for the name each time, since the owner can change the
+    /// lane's model while the daemon runs.
+    pub fn following(
+        lanes: Arc<Mutex<Option<LaneExecutorRegistry>>>,
+        model: impl Fn() -> String + Send + Sync + 'static,
+    ) -> Self {
         Self {
             lanes,
-            model: model.into(),
+            model: Box::new(model),
         }
+    }
+
+    pub fn model(&self) -> String {
+        (self.model)()
+    }
+
+    /// What the inner lane runs on now, once the daemon has a model.
+    pub fn executor(&self) -> Option<Arc<dyn ModelExecutor>> {
+        self.lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|lanes| lanes.executor(LaneName::Inner))
+    }
+
+    /// The inner lane's answer to `request`.
+    pub fn ask(
+        &self,
+        request: &ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelResponse, String> {
+        let executor = self
+            .executor()
+            .ok_or("the agent's model is not ready yet; ask again shortly")?;
+        executor
+            .complete(request, cancel)
+            .and_then(ouro_core::collect_response)
+            .map_err(|e| format!("the agent's inner lane failed: {e}"))
     }
 }
 
@@ -88,20 +129,11 @@ impl ClientHandler for LaneSampler {
     }
 
     fn create_message(&self, params: &Value) -> Result<Value, RpcError> {
-        let request = sampling_request(params, &self.model)?;
-        let executor = self
-            .lanes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|lanes| lanes.executor(LaneName::Inner))
-            .ok_or_else(|| {
-                RpcError::new(-1, "the agent's model is not ready yet; ask again shortly")
-            })?;
-        let response = executor
-            .complete(&request, &CancelToken::new())
-            .and_then(ouro_core::collect_response)
-            .map_err(|e| RpcError::new(-1, format!("the agent's inner lane failed: {e}")))?;
+        let model = self.model();
+        let request = sampling_request(params, &model)?;
+        let response = self
+            .ask(&request, &CancelToken::new())
+            .map_err(|e| RpcError::new(-1, e))?;
         let stop = match &response.stop {
             StopReason::EndTurn => "endTurn",
             StopReason::ToolUse => "toolUse",
@@ -111,7 +143,7 @@ impl ClientHandler for LaneSampler {
         Ok(json!({
             "role": "assistant",
             "content": {"type": "text", "text": response.text()},
-            "model": self.model,
+            "model": model,
             "stopReason": stop,
         }))
     }
