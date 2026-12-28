@@ -5450,7 +5450,7 @@ impl Host {
             if !to_owner {
                 pending.delivered = true;
             } else if let Some(copy) = &mut pending.owner {
-                copy.delivered = true;
+                copy.delivered |= copy.out_key == out_key;
             }
         }
     }
