@@ -19,7 +19,7 @@ import { createKeepInTouch, offersMidTurnSpeech, type KeepInTouch } from "./keep
 import { buildToolImagesMessage, canModelSeeToolImages, toolImagesNote, type ToolCallImages } from "./tool-images";
 import { digestJson, validateAdvertisedToolArguments } from "../repertoire/tool-arguments";
 import type { ApprovalContinuationClaim, ApprovalRecord, JsonObject } from "./approval-store";
-import { APPROVAL_TERMINAL_TEXT, materializeApprovalTerminal } from "./session-events";
+import { APPROVAL_TERMINAL_TEXT, DIRECT_REPLY_DELIVERED, materializeApprovalTerminal } from "./session-events";
 import { digestApprovalToolDefinition } from "./tool-approval";
 import type { ApprovalSuspensionCheckpoint } from "./tool-approval";
 import { getChannelCapabilities, channelToFacing, type Facing } from "@ouro.bot/friends"
@@ -3371,9 +3371,8 @@ async function runCountedTurn(
             // owners receive it here, after every semantic continuation gate.
             pushGenerated(rewritten ? withSettleAnswer(msg, settleArgs, finalAnswer) : msg);
             if (validDirectReply) {
-              const resumeWork = "direct reply delivered. resume the unresolved obligation now and keep working until you can finish or clearly report that you are blocked.";
-              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: resumeWork });
-              providerRuntime.appendToolOutput(result.toolCalls[0].id, resumeWork);
+              pushGenerated({ role: "tool", tool_call_id: result.toolCalls[0].id, content: DIRECT_REPLY_DELIVERED });
+              providerRuntime.appendToolOutput(result.toolCalls[0].id, DIRECT_REPLY_DELIVERED);
             } else {
               // A2A only writes its HTTP reply after this turn returns. Settling isn't a delivery receipt.
               const status = channel === "a2a" ? "reply prepared; delivery unconfirmed" : "delivered"

@@ -17,7 +17,7 @@ export type TelegramEffectTarget =
   | { kind: "admission_gate"; admissionId: string; botId: string; userId: string; chatId: string }
 
 export type TelegramEffect =
-  | { kind: "text"; text: string; replyToMessageId?: number; silent?: true }
+  | { kind: "text"; text: string; replyToMessageId?: number; silent?: true; groundedReplyTo?: string }
   | { kind: "admission_ack"; text: typeof FIXED_ADMISSION_ACKNOWLEDGEMENT }
   /** `silent` sends the card without a notification: its buttons work, but the phone shows no banner. */
   | { kind: "card"; text: string; buttons: Array<Array<{ text: string; callbackData: string }>>; silent?: true }
@@ -147,6 +147,7 @@ function validateArtifact(artifact: TelegramEffectArtifact, expectedId: string):
     ? boundedText(effect.text, 150_000)
       && (effect.kind !== "text" || effect.replyToMessageId === undefined || (Number.isSafeInteger(effect.replyToMessageId) && effect.replyToMessageId > 0))
       && (effect.kind !== "text" || effect.silent === undefined || effect.silent === true)
+      && (effect.kind !== "text" || effect.groundedReplyTo === undefined || /^telegram-inbound:[0-9a-f]{64}$/u.test(effect.groundedReplyTo))
     : effect?.kind === "card"
       ? boundedText(effect.text) && (effect.silent === undefined || effect.silent === true) && Array.isArray(effect.buttons) && effect.buttons.length > 0 && effect.buttons.length <= 20
         && effect.buttons.every((row) => Array.isArray(row) && row.length > 0 && row.length <= 8
@@ -778,6 +779,7 @@ export function appendTelegramArtifactEvents(envelope: SessionEnvelope, artifact
         threadRootEventId: null,
         references: [
           `telegram-artifact:${artifact.id}`,
+          ...(artifact.effect.kind === "text" && artifact.effect.groundedReplyTo ? [`answer:${artifact.effect.groundedReplyTo}`] : []),
           ...(part.messageId ? [`telegram-message:${part.messageId}`] : []),
           ...(artifact.target.kind === "approved_relationship" && artifact.target.requestId ? [`request:${artifact.target.requestId}`] : []),
         ],
@@ -890,6 +892,8 @@ export async function recordTelegramEffectsInSession(input: {
     for (const artifact of input.artifacts) {
       const unrecorded = artifact.parts.filter((part) => part.state === "accepted")
       if (unrecorded.length === 0) continue
+      // The outbox can recover a prefix of a split answer. Keep it there until the whole answer arrives.
+      if (artifact.effect.kind === "text" && artifact.effect.groundedReplyTo && unrecorded.length !== artifact.parts.length) continue
       if (isTransportOnlyControl(artifact)) {
         recordings.push({ artifact, eventIds: [] })
         continue
