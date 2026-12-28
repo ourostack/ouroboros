@@ -14,6 +14,7 @@ import { emitNervesEvent } from "../nerves/runtime";
 import type { ProviderCapability } from "../heart/core";
 import { guardInvocation } from "./guardrails";
 import { guestCallRefusal, guestMayUse, guestToolRefusal, isGuest } from "./guest-tools";
+import { rehearsalMessageRefusal } from "./rehearsal-messages";
 import { getAgentRoot } from "../heart/identity";
 import { productToolDefinitions, productTools, productToolSelection, isRelationshipProfile } from "../heart/product/active"
 import type { ProductToolSelectionContext } from "../heart/product/types"
@@ -579,6 +580,8 @@ export async function preflightToolCall(name: string, args: Record<string, strin
       })
       return { kind: "rejected_before_handler", text: withCode(guard.reason, "guardrail-blocked") }
     }
+    const rehearsal = rehearsalMessageRefusal(name, args, ctx)
+    if (rehearsal) return { kind: "rejected_before_handler", text: withCode(rehearsal, "guardrail-blocked") }
     return { kind: "ready", definition: def, agentRoot: guardContext.agentRoot, friendId: guardContext.friendId }
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error)
