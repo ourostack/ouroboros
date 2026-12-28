@@ -76,7 +76,68 @@ pub(crate) struct Start {
     failed_since_ms: Option<u64>,
 }
 
+/// How often a record is tried while Windows refuses it, [`PAUSE`] apart, so about a second. Lane
+/// ouroboros-3913 chose both on 2026-12-28 (ourostack/ouroboros#4682), a guess: a record is a few
+/// hundred bytes, and a person waits for `down` and doctor. Tries, not time, since a busy machine
+/// may let a second go by between two of them.
+const TRIES: u32 = 100;
+const PAUSE: Duration = Duration::from_millis(10);
+
+/// Whether Windows refuses a record, as it does for the moment in which another process replaces,
+/// deletes or scans that file: ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION.
+fn refused(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
+}
+
+/// Does `step` on a record, again while it is refused. A daemon that stops and the `down` that
+/// asked it to both write the stop. The other may be an older build, so nothing here counts on it
+/// to wait its turn.
+fn on_record<T>(mut step: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..TRIES {
+        match step() {
+            Err(e) if refused(&e) => std::thread::sleep(PAUSE),
+            done => return done,
+        }
+    }
+    step()
+}
+
 fn read(path: &Path) -> io::Result<Start> {
+    on_record(|| read_once(path))
+}
+
+/// The records at `paths` that can be read, and what kept one from it. However many are refused,
+/// they are waited for together.
+fn read_all(mut paths: Vec<PathBuf>) -> (Vec<Start>, Option<io::Error>) {
+    let (mut found, mut problem) = (Vec::new(), None);
+    let named = |path: &Path, e: &io::Error| io::Error::other(format!("{}: {e}", path.display()));
+    let mut last = PathBuf::new();
+    let waited = on_record(|| {
+        let mut again = Ok(());
+        paths.retain(|path| match read_once(path) {
+            Ok(record) => {
+                found.push(record);
+                false
+            }
+            Err(e) if refused(&e) => {
+                last.clone_from(path);
+                again = Err(e);
+                true
+            }
+            Err(e) => {
+                problem = Some(named(path, &e));
+                false
+            }
+        });
+        again
+    });
+    if let Err(e) = waited {
+        problem = Some(named(&last, &e));
+    }
+    (found, problem)
+}
+
+fn read_once(path: &Path) -> io::Result<Start> {
     let mut start: Start = serde_json::from_slice(&fs::read(path)?)?;
     match fs::read(path.with_extension("stopped")) {
         Ok(bytes) => {
@@ -91,12 +152,20 @@ fn read(path: &Path) -> io::Result<Start> {
     Ok(start)
 }
 
+fn remove(path: &Path) -> io::Result<()> {
+    on_record(|| fs::remove_file(path))
+}
+
 fn write(path: PathBuf, value: &impl Serialize) -> io::Result<()> {
-    let mut next = tempfile::NamedTempFile::new_in(directory()?)?;
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let mut next = tempfile::NamedTempFile::new_in(folder)?;
     serde_json::to_writer(&mut next, value)?;
     next.as_file().sync_all()?;
-    next.persist(path)?;
-    Ok(())
+    let (open, next) = next.keep()?;
+    drop(open);
+    on_record(|| fs::rename(&next, &path)).inspect_err(|_| {
+        let _ = fs::remove_file(&next);
+    })
 }
 
 /// A copied descriptor can still reach the original daemon. For older builds without
@@ -254,7 +323,7 @@ impl Start {
         }
         record.sharing = shared::shares(&record);
         // The last start's stop, which may be damaged.
-        let _ = fs::remove_file(file(&record.bundle)?.with_extension("stopped"));
+        let _ = remove(&file(&record.bundle)?.with_extension("stopped"));
         record.save()?;
         let mut running = Running {
             shared_ms: record.last_seen_ms,
@@ -510,19 +579,15 @@ fn records(agent: &str, now: u64, all: &mut Vec<Value>) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut problem = None;
+    let mut paths = Vec::new();
     for entry in entries {
         let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
-            continue;
+        if path.extension().is_some_and(|ext| ext == "json") {
+            paths.push(path);
         }
-        let record = match read(&path) {
-            Ok(record) => record,
-            Err(e) => {
-                problem = Some(io::Error::other(format!("{}: {e}", path.display())));
-                continue;
-            }
-        };
+    }
+    let (found, problem) = read_all(paths);
+    for record in found {
         if record.agent != agent {
             continue;
         }
@@ -675,4 +740,187 @@ pub(crate) fn lines(data: &Value) -> Vec<Line> {
     }
     shared::lines(data, &mut lines);
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stopping daemon, the `down` that asked it to, a new start and doctor, beside an older
+    /// build that writes its own way.
+    #[test]
+    fn a_record_can_be_written_read_and_removed_by_several_at_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = &folder.path().join("a.stopped");
+        let done = &AtomicBool::new(false);
+        std::thread::scope(|all| {
+            all.spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    let mut next = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+                    serde_json::to_writer(&mut next, &(9u32, 1u64, 0u64)).unwrap();
+                    // An older build can be refused, and that is its own affair.
+                    let _ = next.persist(path);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let mut parties = Vec::new();
+            for writer in 0..2u32 {
+                parties.push(all.spawn(move || {
+                    for at in 0..30u64 {
+                        write(path.clone(), &(writer, 1u64, at))
+                            .unwrap_or_else(|e| panic!("write {at} by {writer}: {e}"));
+                    }
+                }));
+                parties.push(all.spawn(move || {
+                    for at in 0..300 {
+                        match on_record(|| fs::read(path)) {
+                            Ok(bytes) => {
+                                serde_json::from_slice::<(u32, u64, u64)>(&bytes).unwrap();
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => panic!("read {at}: {e}"),
+                        }
+                    }
+                }));
+            }
+            parties.push(all.spawn(move || {
+                for at in 0..30 {
+                    match on_record(|| fs::remove_file(path)) {
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                            panic!("removal {at}: {e}")
+                        }
+                        _ => {}
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }));
+            let ended: Vec<_> = parties.into_iter().map(|party| party.join()).collect();
+            done.store(true, Ordering::SeqCst);
+            assert!(ended.iter().all(|party| party.is_ok()));
+        });
+        for left in fs::read_dir(folder.path()).unwrap() {
+            assert_eq!(left.unwrap().file_name(), "a.stopped");
+        }
+    }
+
+    fn record(folder: &Path, name: &str) -> PathBuf {
+        let path = folder.join(name).with_extension("json");
+        let start = json!({"agent": name, "bundle": "b", "name": "n", "build": "v",
+            "test_copy": false, "pid": 1, "started_ms": 2, "last_seen_ms": 3});
+        fs::write(&path, start.to_string()).unwrap();
+        fs::write(path.with_extension("stopped"), "[1,2,4]").unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn hold(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut alone = fs::OpenOptions::new();
+        alone.read(true).share_mode(0);
+        // A virus scanner may have it open first.
+        on_record(|| alone.open(path)).unwrap()
+    }
+
+    /// Each thing done to a record, while another program has it open for a moment.
+    #[cfg(windows)]
+    #[test]
+    fn a_record_held_for_a_moment_is_waited_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = &record(folder.path(), "a");
+        let stopped = &path.with_extension("stopped");
+        let during = |held: &Path, act: &dyn Fn()| {
+            let held = hold(held);
+            std::thread::scope(|all| {
+                all.spawn(move || {
+                    std::thread::sleep(PAUSE * 10);
+                    drop(held);
+                });
+                act();
+            });
+        };
+        during(path, &|| {
+            assert_eq!(read(path).unwrap().stopped_ms, Some(4))
+        });
+        during(stopped, &|| {
+            assert_eq!(read(path).unwrap().stopped_ms, Some(4))
+        });
+        during(stopped, &|| write(stopped.clone(), &(1, 2, 5)).unwrap());
+        assert_eq!(read(path).unwrap().stopped_ms, Some(5));
+        during(path, &|| {
+            let (found, problem) = read_all(vec![path.clone()]);
+            assert!(found.len() == 1 && problem.is_none(), "{problem:?}");
+        });
+        during(stopped, &|| remove(stopped).unwrap());
+        assert_eq!(read(path).unwrap().stopped_ms, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn records_held_for_good_are_reported_after_one_wait() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut paths: Vec<_> = (0..20)
+            .map(|n| record(folder.path(), &n.to_string()))
+            .collect();
+        let held: Vec<_> = paths.iter().map(|path| hold(path)).collect();
+        paths.push(record(folder.path(), "free"));
+        let begun = Instant::now();
+        let (found, problem) = read_all(paths.clone());
+        // One wait each would be 20 of about a second.
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].agent, "free");
+        assert!(problem.unwrap().to_string().contains("19.json"));
+        assert!(refused(&read(&paths[0]).err().unwrap()));
+        assert!(write(paths[0].clone(), &1).is_err());
+        drop(held);
+        assert_eq!(read(&paths[0]).unwrap().agent, "0");
+        // The refused write left nothing behind.
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 42);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_machine_does_not_use_up_the_tries() {
+        let mut tries = 0;
+        on_record(|| {
+            tries += 1;
+            if tries < 3 {
+                std::thread::sleep(PAUSE * TRIES);
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_damaged_record_hides_no_other() {
+        let folder = tempfile::tempdir().unwrap();
+        let bad = folder.path().join("bad.json");
+        fs::write(&bad, "{").unwrap();
+        let (found, problem) = read_all(vec![bad, record(folder.path(), "good")]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].stopped_ms, Some(4));
+        assert!(problem.unwrap().to_string().contains("bad.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_looked_in_is_not_one_without_records() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let above = home.path().join(".ouro-cli");
+        let path = above.join("copies/a.json");
+        let absent = read(&path).err().unwrap();
+        assert_eq!(absent.kind(), io::ErrorKind::NotFound);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        record(path.parent().unwrap(), "a");
+        fs::set_permissions(&above, fs::Permissions::from_mode(0o000)).unwrap();
+        // Nothing is shut to root.
+        if fs::read_dir(&above).is_err() {
+            let shut = read(&path).err().unwrap();
+            assert_eq!(shut.kind(), io::ErrorKind::PermissionDenied);
+        }
+        fs::set_permissions(&above, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
