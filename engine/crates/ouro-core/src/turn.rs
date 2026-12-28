@@ -6005,10 +6005,12 @@ fn drive_steps(
             return Ok(TurnOutcome::Cancelled);
         }
         // Someone who wrote again gets the finished reply first, and then a turn of their own, so
-        // nothing new is read while a reply is held. The look still has its one step.
+        // nothing new is read while a reply is held. The look still has its one step, and
+        // finishes an answer the output limit cut.
         let looking = history.last().is_some_and(|m| has_text(m, LOOK_AGAIN));
         if let Some(reply) = &held
             && !looking
+            && mid_reply(history).0.is_none()
             && deps.cancel.has_steering()
         {
             return Ok(TurnOutcome::Completed {

@@ -47,6 +47,8 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("track_promise", "save", json!({}))
+                .with_effect(Effect::Write, false),
             ToolDescriptor::new("rest", "end the turn", json!({})),
             ToolDescriptor::new("pay", "pay", json!({})).with_effect(Effect::Consequential, true),
         ]
@@ -629,8 +631,9 @@ fn someone_who_writes_again_gets_the_finished_reply_first() {
     for wrote_again in [0, 1] {
         let mut look = Look::new(vec![Ok(says("The van is back at 10.")), Ok(save())]);
         look.wrote_again = Some(wrote_again);
-        let (text, history, ..) = look.run();
+        let (text, history, ran, _) = look.run();
         assert_eq!(text, "The van is back at 10.");
+        assert_eq!(ran, ["p"], "the ask is saved");
         // Unread, so the host gives it a turn of its own.
         assert!(!history.iter().any(|m| m.text().contains("and milk?")));
     }
