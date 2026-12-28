@@ -11,6 +11,7 @@ use ouro_daemon::Daemon;
 use ouro_daemon::heart::copies::{self, Elsewhere, For, Had, Kind};
 use ouro_daemon::nerves::imessage_health::age_text;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -45,6 +46,8 @@ struct Facts {
     /// The tool sign-ins `agent.json` lists, when nothing here can look for them.
     unseen_sign_ins: Vec<String>,
     mac: bool,
+    /// The channels that can still come here from the vault, each with the command that brings it.
+    to_bring: BTreeMap<String, String>,
 }
 
 /// Red lines of doctor's that are about being on this machine, beside those each ability has.
@@ -89,6 +92,7 @@ pub(crate) fn run(
             listed.map(|one| one.service).collect()
         },
         mac: cfg!(target_os = "macos"),
+        to_bring: crate::sense_connect::to_bring(daemon),
     };
     let all = abilities(&data, &facts);
     let compared = compared(&facts.elsewhere);
@@ -222,12 +226,17 @@ fn of_sense(sense: &Value, lines: &[Line], facts: &Facts) -> Ability {
     let name = text(&sense["sense"]);
     // iMessage goes through Messages, so off a Mac there is nothing to start.
     let stays = name == "imessage" && !facts.mac;
+    let bring = facts.to_bring.get(&name);
     if let Some(on) = sense["runs_on"].as_str() {
         let says = text(&sense["says"]);
         if let Some(fix) = sense["fix"].as_str() {
             let fix = if stays {
                 format!(
                     "it can't be brought here: it needs Messages, which only a Mac has. Get {on} running again, or run a copy of the agent with this sense on another Mac"
+                )
+            } else if let Some(bring) = bring {
+                format!(
+                    "check that {on} is up and both machines are online; if it is gone for good, run `{bring}` here"
                 )
             } else {
                 fix.to_string()
@@ -236,6 +245,10 @@ fn of_sense(sense: &Value, lines: &[Line], facts: &Facts) -> Ability {
         }
         let fix = if stays {
             format!("leave it on {on}: it needs Messages, which only a Mac has")
+        } else if let Some(bring) = bring {
+            format!(
+                "if {on} is going away, stop the agent there first and then run `{bring}` here: with both on, two copies could answer the same person"
+            )
         } else {
             format!(
                 "if {on} is going away, stop sense-{name} there first and then start it here: with both on, two copies could answer the same person"
@@ -253,7 +266,13 @@ fn of_sense(sense: &Value, lines: &[Line], facts: &Facts) -> Ability {
     let red = own.clone().find(|l| !l.ok);
     let had = facts.elsewhere.find(Kind::Sense, &name);
     if let Some(red) = red {
-        return with_had(Ability::of(name, State::Not, red), had);
+        let mut here = Ability::of(name, State::Not, red);
+        if let Some(bring) = bring.filter(|_| sense["code"] == "sense_disconnected") {
+            here = here.fix(format!(
+                "run `{bring}`, which sets it up from the agent's vault or says what it needs"
+            ));
+        }
+        return with_had(here, had);
     }
     let Some(line) = own.next() else {
         return with_had(Ability::new(name, State::Untried, "not looked at"), had);
@@ -602,6 +621,7 @@ mod tests {
             readers,
             unseen_sign_ins: Vec::new(),
             mac,
+            to_bring: BTreeMap::new(),
         }
     }
 
@@ -649,6 +669,13 @@ mod tests {
         let notes = one(&all, "notes tools");
         assert_eq!(notes.state, State::Not);
         assert!(notes.says.contains("signed out"), "{notes:?}");
+
+        // The vault may have what it takes.
+        let mut from_vault = facts(false, true);
+        let command = "ouro-v2 senses --bring --agent twin";
+        from_vault.to_bring.insert("mail".into(), command.into());
+        let mail = one(&abilities(&data, &from_vault), "mail").clone();
+        assert!(mail.fix.unwrap().contains(command));
 
         // One nothing here knows of is still named, but not a sense switched off on purpose.
         let mut facts = facts(false, true);

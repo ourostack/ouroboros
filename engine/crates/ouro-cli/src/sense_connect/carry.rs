@@ -32,6 +32,22 @@ pub(super) fn command(bundle: &Path) -> String {
     format!("ouro-v2 senses --bring --agent {}", agent_word(bundle))
 }
 
+/// The channels [`bring`] could set up here, since nothing on this Mac has them, each with its command.
+pub(crate) fn to_bring(daemon: &Daemon) -> BTreeMap<String, String> {
+    let bundle = daemon.bundle().root();
+    if !cfg!(target_os = "macos") || AgentVault::of(bundle).is_none() {
+        return BTreeMap::new();
+    }
+    // A job somebody wrote by hand counts too: a second one would answer the same people.
+    let run = &launchd::system;
+    let jobs = launchd::defined_senses(run, &launchd::agents_dir(), bundle);
+    let missing = |channel: &&'static Channel| !jobs.iter().any(|(id, _)| id == channel.id);
+    let missing = CHANNELS.into_iter().filter(missing);
+    missing
+        .map(|channel| (channel.id.to_string(), command(bundle)))
+        .collect()
+}
+
 /// Keeps the vault's copy of each channel this computer has, for as long as `daemon` lives.
 pub(crate) fn keep(daemon: &Arc<Daemon>) {
     if !cfg!(target_os = "macos") {
@@ -102,7 +118,8 @@ fn watch(daemon: &Weak<Daemon>) {
     }
 }
 
-/// Saves `record`, unless the vault has one another computer made later.
+/// Saves `record`, unless the vault has one another computer made later. One from before records
+/// said whose they are is replaced by the same one that does.
 pub(super) fn save(
     vault: &AgentVault,
     sense: &str,
@@ -111,7 +128,10 @@ pub(super) fn save(
     let at = |record: &Value| record["changed"].as_u64();
     let older = |kept: &str| {
         let kept = serde_json::from_str::<Value>(kept).ok();
-        kept.is_none_or(|kept| at(&kept) < at(record))
+        kept.is_none_or(|kept| {
+            let says_whose = kept["machine"].is_null() && !record["machine"].is_null();
+            at(&kept) < at(record) || (at(&kept) == at(record) && says_whose)
+        })
     };
     vault.save_channel(sense, &Zeroizing::new(record.to_string()), &older)
 }
@@ -168,8 +188,10 @@ impl Brought {
     }
 }
 
-/// Sets up on this computer every channel the agent has on, from what its vault keeps.
-pub(crate) fn bring(daemon: &Daemon) -> ExecResult {
+/// Sets up on this computer every channel the agent has on, from what its vault keeps. Unless a
+/// person has `vouched` that the agent no longer runs where a channel came from, that computer
+/// has to have said so itself.
+pub(crate) fn bring(daemon: &Daemon, vouched: bool) -> ExecResult {
     if !cfg!(target_os = "macos") {
         let problem = "this sets up launchd jobs, so it only works on a Mac";
         let fix = "docs/migrations/v1-to-v2-cutover.md in ourostack/ouroboros says how to run a channel under this system's own service manager";
@@ -210,7 +232,9 @@ pub(crate) fn bring(daemon: &Daemon) -> ExecResult {
         Ok(readable(read))
     };
     let on = |channel: &'static Channel, what: &mut dyn FnMut(&Connect)| {
-        on_this(daemon, channel, String::new(), |here| what(here));
+        on_this(daemon, channel, String::new(), |here| {
+            what(&Connect { vouched, ..*here });
+        });
     };
     told(
         &daemon.bundle().agent.name,
@@ -233,11 +257,14 @@ pub(super) fn bring_to(
     records: &dyn Fn(Vec<&'static str>) -> Result<Records, Stop>,
 ) -> Result<Vec<Brought>, Stop> {
     let later = RefCell::new(None);
+    // The channels share one wait for the other machines' word.
+    let began = Cell::new(Instant::now());
     let with = |channel: &'static Channel, what: &mut dyn FnMut(&Connect)| {
         on(channel, &mut |here| {
             what(&Connect {
                 asked: String::new(),
                 bringing: Some(&later),
+                hears_limit: here.hears_limit.saturating_sub(began.get().elapsed()),
                 ..*here
             });
         });
@@ -271,6 +298,7 @@ pub(super) fn bring_to(
     };
     let mut restarted = Ok(true);
     with(first, &mut |here| restarted = here.restarted(&ready));
+    began.set(Instant::now());
     for (channel, waits) in set_up {
         with(channel, &mut |here| {
             all.push(match &restarted {
@@ -398,6 +426,9 @@ impl Connect<'_> {
         }
         let mut record = json!({"version": 1, "sense": self.channel.id, "changed": changed,
             "options": job.get(COMMON..).unwrap_or_default(), "secrets": secrets});
+        if let Some((id, name)) = (self.machine)() {
+            record["machine"] = json!({"id": id, "name": name});
+        }
         if self.channel.id == "mail" {
             let policy = std::fs::read_to_string(self.policy_file());
             let policy = policy.map_err(|e| format!("can't read who it may write to: {e}"))?;
@@ -442,6 +473,14 @@ impl Connect<'_> {
     /// Sets this channel up from `record`, unless another computer has it.
     fn bring(&self, record: Option<&Value>) -> Brought {
         let channel = self.channel;
+        if let Some(machine) = record.and_then(|record| self.may_still_run_on(record)) {
+            let text = format!(
+                "it stays on {machine}, which hasn't said that it stopped, so both could answer the same person. Once `{}` no longer runs there, run `{}`.",
+                self.agent,
+                command(self.bundle)
+            );
+            return Brought::new(channel, "elsewhere", text);
+        }
         match self.elsewhere() {
             Err(stop) => return Brought::stopped(channel, stop),
             Ok(Some(machine)) => {
@@ -468,6 +507,17 @@ impl Connect<'_> {
             );
         };
         Brought::of(channel, self.from(record))
+    }
+
+    /// The computer `record` came from, when nobody and nothing says the agent stopped there. A
+    /// computer that sleeps, or whose copy keeps no notes, is as silent as one that is gone.
+    fn may_still_run_on(&self, record: &Value) -> Option<String> {
+        let text = |what: &str| record["machine"][what].as_str().filter(|s| !s.is_empty());
+        let gone = text("id").is_some_and(|id| {
+            (self.machine)().is_some_and(|(here, _)| here == id) || (self.stopped)(id)
+        });
+        let name = || text("name").unwrap_or("the computer it came from").into();
+        (!self.vouched && !gone).then(name)
     }
 
     fn from(&self, record: &Value) -> Result<ExecResult, Stop> {
