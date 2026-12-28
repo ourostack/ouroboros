@@ -55,6 +55,8 @@ struct Settings {
 const HELD: &str = "index.lock': File exists";
 
 /// What `git merge --ff-only` says when it stops before it changes any file or the index.
+/// Starts the marker of an index that lacks what commits after the one it names changed.
+const BEHIND: &str = "behind ";
 const UNTOUCHED: [&str; 5] = [
     "would be overwritten by merge",
     "would be removed by merge",
@@ -287,6 +289,19 @@ impl Repo<'_> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(format!("could not read the pending bundle update: {e}")),
         };
+        if let Some(before) = pending.strip_prefix(BEHIND) {
+            let branch = format!("refs/heads/{}", self.to.branch);
+            let now = self.git(&["rev-parse", "--revs-only", &branch])?;
+            if !now.is_empty() {
+                let base = if before.is_empty() {
+                    self.git(&["mktree"])?
+                } else {
+                    before.to_string()
+                };
+                self.take_in(&base, &now)?;
+            }
+            return self.clear();
+        }
         // Versions before 2026-12-24 marked commits too.
         if !pending.starts_with("commit ")
             && !self
@@ -450,20 +465,32 @@ impl Repo<'_> {
     }
 
     /// Whether commits moved the branch from `before`. If so, the index takes what they changed.
+    /// Until it has, a marker says so: `add` skips ignored and big files, so the next pass would
+    /// commit those of theirs as deleted.
     fn catch_up(&self, before: &str) -> Result<bool, String> {
-        self.unheld(|| {
+        self.mark(&format!("{BEHIND}{before}"))?;
+        let moved = self.unheld(|| {
             let Some(now) = self.moved_head(before)? else {
                 return Ok(false);
             };
-            // The index still has the paths of that commit as they were. Staging the files leaves
-            // out big and ignored ones, so the next commit would take those away again.
-            let theirs = self.list(&["diff", "--name-only", "-z", "--no-renames", before, &now])?;
-            let mut reset = vec!["--literal-pathspecs", "reset", "--quiet", &now, "--"];
-            reset.extend(theirs.iter().map(String::as_str));
-            self.ready()?;
-            self.git(&reset)?;
+            self.take_in(before, &now)?;
             Ok(true)
-        })
+        })?;
+        self.clear()?;
+        Ok(moved)
+    }
+
+    /// Gives the index every path that differs between two commits, as the second has it.
+    fn take_in(&self, before: &str, now: &str) -> Result<(), String> {
+        let theirs = self.list(&["diff", "--name-only", "-z", "--no-renames", before, now])?;
+        if theirs.is_empty() {
+            return Ok(());
+        }
+        let mut reset = vec!["--literal-pathspecs", "reset", "--quiet", now, "--"];
+        reset.extend(theirs.iter().map(String::as_str));
+        self.ready()?;
+        self.git(&reset)?;
+        Ok(())
     }
 
     /// The merge of two commits, made beside the files, and every path the two sides clash on.
@@ -600,9 +627,6 @@ impl Repo<'_> {
         // does all day, wrote or committed after sync's commit. What it wrote is the next one's.
         let refused = !started.get() || UNTOUCHED.iter().any(|said| why.contains(said));
         if refused {
-            // First, so that nothing below can leave it: the next pass would take edits made
-            // meanwhile for half a merge.
-            self.clear()?;
             self.catch_up(ours)?;
         } else if let Some(now) = self.moved_head(ours)? {
             self.recover(ours, &to, &now, theirs)?;
@@ -2017,12 +2041,13 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             });
         }
 
-        #[test]
-        fn a_lock_that_stays_after_a_refused_merge_leaves_no_half_merge_behind() {
+        /// A commit moves the branch as sync reaches `step`, and the index stays held.
+        fn lock_stays_after(step: &str) {
             let action = format!(
-                "test ! -e state/writer || exit 0\n({WRITER})\necho edit > note.md; touch .git/index.lock"
+                "test ! -e state/writer || exit 0\necho '*.log' >> .git/info/exclude; echo forced > a.log\n({})\necho edit > note.md; touch .git/index.lock",
+                WRITER.replace("git add", "git add -f a.log")
             );
-            if !with_git("--diff-filter=a", &action) {
+            if !with_git(step, &action) {
                 return;
             }
             let w = World::new();
@@ -2033,6 +2058,18 @@ case " $* " in *" {step} "*) test -e state/once || {{ touch state/once; commits=
             assert!(w.sync(), "{:?}", w.line());
             assert_eq!(w.sh("git -C remote.git show main:note.md"), "edit");
             assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
+            assert_eq!(w.sh("git -C remote.git show main:a.log"), "forced");
+            assert!(!w.bundle().join(INTERRUPTED).exists());
+        }
+
+        #[test]
+        fn a_lock_that_stays_after_a_refused_merge_loses_nothing_in_the_next_pass() {
+            lock_stays_after("--diff-filter=a");
+        }
+
+        #[test]
+        fn a_lock_that_stays_after_a_refused_commit_loses_nothing_in_the_next_pass() {
+            lock_stays_after("update-ref refs/heads/main");
         }
 
         #[test]
