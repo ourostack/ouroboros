@@ -375,6 +375,18 @@ describe("private-runtime policy and ledger", () => {
       .resolves.toMatchObject({ result: "deny", deniedReason: "default policy deny" })
   })
 
+  it("allows a waiting message's next try only as a named retry", async () => {
+    const privateRuntime = await loadPrivateRuntime()
+    const deps = { ...policyDeps(), evaluatePolicy: undefined }
+    const request = (originRefs: Array<{ kind: string; id: string }>, key: string) => privateTurnRequest({
+      origin: "daemon.private.wake", reason: "a message is waiting", triggerSource: "message-retry", idempotencyKey: key, originRefs,
+    })
+    await expect(privateRuntime.requestPrivateTurnDecision(request([{ kind: "message-retry", id: "one" }], "message-retry:slugger:1"), deps))
+      .resolves.toMatchObject({ result: "allow", executable: true })
+    await expect(privateRuntime.requestPrivateTurnDecision(request([], "message-retry:slugger:2"), deps))
+      .resolves.toMatchObject({ result: "deny" })
+  })
+
   it("allows a delegated-work wake only with the work's id and status refs", async () => {
     const privateRuntime = await loadPrivateRuntime()
     const deps = policyDeps()

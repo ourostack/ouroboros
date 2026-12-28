@@ -3966,6 +3966,73 @@ fn a_lesson_written_down_twice_asks_what_code_still_allows_it() {
     assert!(!seen.contains(asks), "{seen}");
 }
 
+/// Each edit is a turn of its own chat, on a fresh copy of the agent's notes.
+#[test]
+fn updating_a_lesson_in_place_is_not_writing_it_again() {
+    let lesson = "- Water the tomatoes in the greenhouse before breakfast, because the pump loses \
+                  pressure once the neighbours start their sprinklers along the shared pipe.";
+    let elsewhere = "- Label every spare key with the door it opens and the day it was cut.";
+    let copy = "- Label every spare key with the door it opens.";
+    let others: String = (0..12)
+        .map(|n| format!("- one{n} two{n} three{n} four{n} five{n} six{n}\n"))
+        .collect();
+    let again = |path: &str, old: &str, new: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = bundle(dir.path());
+        write(
+            &root,
+            "psyche/TACIT.md",
+            &format!("# Tacit\n\n{lesson}\n{copy}\n{others}"),
+        );
+        write(
+            &root,
+            "desk/LESSONS.md",
+            &format!("# Lessons\n\n{elsewhere}\n"),
+        );
+        let d = Daemon::open(&root).unwrap();
+        let path = match path.strip_prefix('/') {
+            Some(inside) => root.join(inside).to_string_lossy().into_owned(),
+            None => path.to_string(),
+        };
+        let edit = json!({"path": path, "old": old, "new": new});
+        let model = CallsFirst(Mutex::new(Vec::new()), format!("/tool edit_file {edit}"));
+        let mut req = TurnRequest::new(OWNER_CHAT, "go on");
+        req.trust = Trust::Family;
+        d.run_turn(&req, &model).unwrap();
+        let file = std::fs::read_to_string(root.join(&path)).unwrap();
+        assert!(file.contains(new), "the edit didn't land: {file}");
+        let seen = model.0.into_inner().unwrap();
+        let news = seen[1].messages.last().unwrap().text();
+        news.contains("What code still allows it?").then_some(news)
+    };
+    let tacit = "psyche/TACIT.md";
+
+    // Part of the line, by either way of naming the file.
+    let part = "because the pump loses pressure once the neighbours start their sprinklers";
+    let now = "because the pump loses pressure when both baths upstairs are filling";
+    for path in [tacit, "/psyche/TACIT.md"] {
+        assert_eq!(again(path, part, now), None);
+    }
+    // The whole line, though another file has the same lesson too.
+    let moved = "- Label each spare key with the door it opens and who holds it.";
+    assert_eq!(again("desk/LESSONS.md", elsewhere, moved), None);
+    let reworded = "- Water the tomatoes in the greenhouse before breakfast, while the pump has \
+                    pressure and nobody's sprinklers are on.";
+    assert_eq!(again(tacit, lesson, reworded), None);
+
+    // The same lesson as a new line beside the old one, or in another file, was written again.
+    let repeat = "- Water the greenhouse tomatoes before breakfast, while the pump has pressure.";
+    let news = again(tacit, lesson, &format!("{lesson}\n{repeat}")).unwrap();
+    assert!(news.contains("in your TACIT.md, and it didn't stick: \"Water the tomatoes"));
+    let news = again(
+        "desk/LESSONS.md",
+        elsewhere,
+        &format!("{elsewhere}\n{repeat}"),
+    )
+    .unwrap();
+    assert!(news.contains("in your TACIT.md"), "{news}");
+}
+
 const DEFERRED: &str =
     "\"the release app isn't coming any time soon\": don't ask Pat before the 4th";
 

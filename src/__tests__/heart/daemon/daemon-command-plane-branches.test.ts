@@ -1661,6 +1661,84 @@ describe("daemon command plane branches", () => {
     }
   })
 
+  it("follows a good turn with one for each message an earlier turn failed on, and stops when that gets nowhere", async () => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-message-retry-"))
+    const pendingDir = path.join(bundlesRoot, "slugger.ouro", "state", "pending", "self", "inner", "dialog")
+    fs.mkdirSync(pendingDir, { recursive: true })
+    const queue = (...names: string[]) => { for (const name of names) fs.writeFileSync(path.join(pendingDir, `${name}.json`), JSON.stringify({ from: "a", content: name, timestamp: 1, failedTries: 1 })) }
+    const { daemon, processManager } = make(path.join(bundlesRoot, "daemon.sock"), bundlesRoot, {
+      privateRuntimePolicyDeps: privateRuntimePolicyDeps(path.join(bundlesRoot, "ledger.jsonl"), "allow"),
+    })
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot()])
+    let wakes = 0
+    const idle = () => vi.waitFor(() => expect((daemon as any).retryingMessages.size).toBe(0))
+    const wake = async () => { await (daemon as any).handlePrivateRuntimeWake({ kind: "private.wake", agent: "slugger", reason: "test", idempotencyKey: `wake-${wakes += 1}` }); await idle() }
+    const dispatchToAgent = vi.fn(async () => undefined)
+    ;(processManager as any).dispatchToAgent = dispatchToAgent
+    try {
+      await wake()
+      expect(dispatchToAgent).toHaveBeenCalledTimes(1)
+
+      // Each retry reads one.
+      queue("1", "2")
+      dispatchToAgent.mockResolvedValueOnce(undefined).mockImplementation(async () => { fs.rmSync(path.join(pendingDir, fs.readdirSync(pendingDir)[0]!)) })
+      await wake()
+      expect(dispatchToAgent).toHaveBeenCalledTimes(4)
+
+      // Turns that end but leave it there, as in a provider outage.
+      queue("3")
+      dispatchToAgent.mockReset().mockResolvedValue(undefined)
+      await wake()
+      expect(dispatchToAgent).toHaveBeenCalledTimes(2)
+
+      // Its turn fails.
+      dispatchToAgent.mockReset().mockResolvedValueOnce(undefined).mockRejectedValue(new Error("died"))
+      await wake()
+      expect(dispatchToAgent).toHaveBeenCalledTimes(2)
+    } finally {
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
+  })
+
+  it("wakes an agent whose messages were waiting when it started, once start-up has had two minutes", async () => {
+    const bundlesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daemon-waiting-messages-"))
+    const inbox = (agent: string) => path.join(bundlesRoot, `${agent}.ouro`, "state", "pending", "self", "inner", "dialog")
+    const { daemon, processManager } = make(path.join(bundlesRoot, "daemon.sock"), bundlesRoot, {
+      privateRuntimePolicyDeps: privateRuntimePolicyDeps(path.join(bundlesRoot, "ledger.jsonl"), "allow"),
+    })
+    processManager.listAgentSnapshots.mockReturnValue([registeredSnapshot(), { ...registeredSnapshot(), name: "idle" }])
+    const dispatchToAgent = vi.fn(async (agent: string) => { fs.rmSync(inbox(agent), { recursive: true }) })
+    ;(processManager as any).dispatchToAgent = dispatchToAgent
+    const queue = () => {
+      fs.mkdirSync(inbox("slugger"), { recursive: true })
+      fs.writeFileSync(path.join(inbox("slugger"), "1.json"), JSON.stringify({ from: "a", content: "never read yet", timestamp: 1 }))
+    }
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      queue()
+      ;(daemon as any).scheduleWaitingMessages()
+      vi.advanceTimersByTime(119_999)
+      expect(dispatchToAgent).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1)
+      vi.useRealTimers()
+      await vi.waitFor(() => expect(dispatchToAgent).toHaveBeenCalledOnce())
+      expect(dispatchToAgent.mock.calls[0]![0]).toBe("slugger")
+
+      // Its turn fails: the message stays, and the daemon goes on.
+      queue()
+      dispatchToAgent.mockRejectedValueOnce(new Error("died"))
+      const warned = vi.spyOn(daemon as any, "warnMessageRetry")
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      ;(daemon as any).scheduleWaitingMessages()
+      vi.advanceTimersByTime(120_000)
+      vi.useRealTimers()
+      await vi.waitFor(() => expect(warned).toHaveBeenCalledOnce())
+    } finally {
+      vi.useRealTimers()
+      fs.rmSync(bundlesRoot, { recursive: true, force: true })
+    }
+  })
+
   it("starts senses without waiting for a startup external-event private turn that never finishes", async () => {
     const socketPath = tmpSocketPath("daemon-external-event-senses-first")
     const ledgerPath = path.join(os.tmpdir(), `external-event-senses-first-${Date.now()}-${Math.random().toString(16).slice(2)}.jsonl`)
@@ -2540,7 +2618,7 @@ describe("daemon command plane branches", () => {
       await (daemon as any).reconcileExternalEvents()
       expect(readExternalEventRecord(dead.recordPath).executionState).toBe("dead_letter")
 
-      processManager.listAgentSnapshots.mockReturnValue([{ ...registeredSnapshot(), startedAt: "2026-08-29T17:00:03.000Z" }])
+      processManager.listAgentSnapshots.mockReturnValue([{ ...registeredSnapshot(), pid: null, startedAt: "2026-08-29T17:00:03.000Z" }]) // one inside the daemon has no pid
       await (daemon as any).reconcileExternalEvents()
       expect(readExternalEventRecord(dead.recordPath)).toMatchObject({
         executionState: "running",

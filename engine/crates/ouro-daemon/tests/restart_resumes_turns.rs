@@ -419,9 +419,14 @@ fn connected(
 
 /// Sam sends `text` at `sent_at`.
 fn say(sense: &SenseClient, id: &str, text: &str, sent_at: u64) {
+    say_with(sense, id, text, sent_at, json!({"message_id": id}));
+}
+
+/// [`say`], with what else the sense says of it.
+fn say_with(sense: &SenseClient, id: &str, text: &str, sent_at: u64, meta: Value) {
     let message = json!({"idempotency_key": id, "transport": "imessage",
         "conversation_id": "sam", "sender_external_id": "+15550100100", "sent_at": sent_at,
-        "transport_meta": {"message_id": id},
+        "transport_meta": meta,
         "content_blocks": [{"kind": "text", "text": text}], "attachments": []});
     let message = serde_json::from_value(message).unwrap();
     assert!(sense.send_inbound(&message).unwrap().accepted);
@@ -763,9 +768,16 @@ fn a_chat_turn_that_goes_on_counts_the_wait_from_the_message_not_answered_yet() 
 /// The friends server of a test's bundle: keeps the events it is told of in a file beside it.
 struct Listener;
 
+/// The first friends that counts what is owed by what it was told.
+const TAKES_LATE: &str = "@ouro.bot/friends@0.1.0-alpha.62";
+
 impl ServerBackend for Listener {
     fn server_info(&self) -> (String, String) {
-        ("friends".into(), "1.0.0".into())
+        // As every alpha does, unless the test has another server stand in front of it.
+        match std::fs::read_to_string("proxy") {
+            Ok(name) => (name, "1.0.0".into()),
+            Err(_) => ("friends-mcp-server".into(), "0.1.0".into()),
+        }
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
@@ -775,8 +787,8 @@ impl ServerBackend for Listener {
 
     fn call_tool(&self, name: &str, args: Value, _: &CallContext) -> ToolCallResult {
         if name == "perceive" {
-            // As friends counts it: what people said since the agent last did, in order of time.
-            // An event without one has the time it was heard.
+            // As friends counts it: what people said since the agent last did. Up to alpha.61 that
+            // goes by time, or when it was heard for an event without one; then by what was told.
             let heard = std::fs::read_to_string("heard.jsonl").unwrap_or_default();
             let events = heard
                 .lines()
@@ -786,7 +798,10 @@ impl ServerBackend for Listener {
                 let at = event["at"].as_str().or(event["heard"].as_str());
                 at.unwrap().to_string()
             };
-            events.sort_by_key(time);
+            let started = std::fs::read_to_string("version").unwrap_or_default();
+            if started.trim() != TAKES_LATE {
+                events.sort_by_key(time);
+            }
             let mut owed = Vec::new();
             for event in events {
                 match event["from"].as_str() {
@@ -829,7 +844,7 @@ fn serve_friends() {
 
 /// Gives `root` a friends server, and returns what it heard so far: who from, the message's id and
 /// its text.
-fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> {
+fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> + use<> {
     let path = root.join("agent.json");
     let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     agent["mcpServers"] = json!({"friends": {
@@ -847,6 +862,28 @@ fn listened(root: &Path) -> impl Fn() -> Vec<(String, String, String)> {
         });
         heard.collect()
     }
+}
+
+/// [`listened`], its friends server started as npm's `version` of it.
+#[cfg(unix)]
+fn listened_on(root: &Path, version: &str) -> impl Fn() -> Vec<(String, String, String)> + use<> {
+    use std::os::unix::fs::PermissionsExt;
+    let heard = listened(root);
+    let path = root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let friends = &mut agent["mcpServers"]["friends"];
+    let mut serve = format!("exec {}", friends["command"]);
+    for arg in friends["args"].as_array().unwrap() {
+        serve += &format!(" {arg}");
+    }
+    let npx = root.join("npx");
+    let script = format!("#!/bin/sh\necho \"$2\" > version\n{serve}\n");
+    std::fs::write(&npx, script).unwrap();
+    std::fs::set_permissions(&npx, std::fs::Permissions::from_mode(0o700)).unwrap();
+    *friends = json!({"command": "npx", "env": {"PATH": format!("{}:/usr/bin:/bin", root.display())},
+        "args": ["-y", format!("@ouro.bot/friends@{version}"), "--dir", "friends"]});
+    std::fs::write(&path, agent.to_string()).unwrap();
+    heard
 }
 
 /// friends heard only the message a chat turn opened with, and none that joined it while it ran
@@ -882,6 +919,63 @@ fn friends_hears_each_message_a_running_turn_reads_as_it_reads_it() {
     assert!(host.wait_idle(PATIENCE));
     expected.push(("agent".into(), String::new(), REPLY.into()));
     assert_eq!(heard(), expected);
+    sense.shutdown();
+    host.shutdown();
+}
+
+/// Re-entered by the test below: a daemon killed in a chat turn once friends has heard the two
+/// messages it read, whose sense gave them no id.
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_after_telling_of_messages_without_ids() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let stuck = Arc::new(Stuck(Some(Default::default())));
+    let model = TwoStepModel::new(Arc::clone(&stuck));
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_host, sense, _outbox, _clock) = chatting(root, Arc::clone(&stuck), brain, NOON);
+    say_with(&sense, "m1", "note it", NOON, json!({}));
+    until("the turn never started", root, || {
+        model.asked.lock().unwrap().len() == 1
+    });
+    say_with(&sense, "m2", READ[0], NOON, json!({}));
+    model.let_on(1);
+    stuck.wait_for(1);
+    until("not told", root, || kept(root).len() == 2);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
+/// friends knows a message it has by its id, so one told again after a restart needs the same one.
+#[test]
+fn a_message_whose_sense_gives_no_id_is_told_again_under_the_same_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let heard = listened(&root);
+    let sams = || {
+        let heard = heard().into_iter().filter(|(from, ..)| from == "sam");
+        heard.map(|(_, id, text)| [id, text]).collect::<Vec<_>>()
+    };
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_after_telling_of_messages_without_ids",
+        &root,
+    );
+    let first = sams();
+    let told = [[CHAT, "note it"], ["imessage:imessage:m2", READ[0]]];
+    assert_eq!(first, told.map(|said| said.map(str::to_string)));
+
+    // friends keeps one of each id: with none kept, it shows what it is told now.
+    std::fs::write(root.join("heard.jsonl"), "").unwrap();
+    let alive = Arc::new(Stuck(None));
+    let brain = TwoStepModel::new(Arc::clone(&alive)) as Arc<dyn ModelExecutor>;
+    let (host, sense, _outbox, _) = chatting(&root, alive, brain, NOON + MIN);
+    until_over(&ArcStore::open_bundle(&root).unwrap(), &[CHAT]);
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(sams(), first);
     sense.shutdown();
     host.shutdown();
 }
@@ -1063,9 +1157,40 @@ fn say_in_club(sense: &SenseClient, id: &str, from: &str, text: &str, sent_at: u
 }
 
 /// friends heard that a turn wrote, but not what or when (ouroboros#3603). What Jo wrote between
-/// two of its messages waits for a turn of its own, and is still owed an answer then.
+/// two of its messages waits for a turn of its own, and is still owed an answer then. friends
+/// before alpha.62 would take it for answered if it were told when Jo wrote it.
 #[test]
 fn friends_hears_the_words_and_times_of_two_messages_around_another_persons() {
+    two_messages_around_another_persons("unknown", "", |root| Box::new(listened(root)));
+    #[cfg(unix)]
+    for (version, jo_at) in [
+        ("0.1.0-alpha.61", ""),
+        ("0.1.0-alpha.62", "2026-12-24T12:02:00.000Z"),
+        ("latest", ""),
+    ] {
+        two_messages_around_another_persons(version, jo_at, |root| {
+            Box::new(listened_on(root, version))
+        });
+    }
+}
+
+/// The version a proxy gives is its own, so an old friends behind it is not taken for a new one.
+#[test]
+#[cfg(unix)]
+fn a_friends_behind_a_server_of_another_name_is_of_no_known_version() {
+    two_messages_around_another_persons("proxied", "", |root| {
+        std::fs::write(root.join("proxy"), "friends-proxy").unwrap();
+        Box::new(listened_on(root, "0.1.0-alpha.61"))
+    });
+}
+
+type Heard = Box<dyn Fn() -> Vec<(String, String, String)>>;
+
+fn two_messages_around_another_persons(
+    version: &str,
+    jo_at: &str,
+    listened: impl FnOnce(&Path) -> Heard,
+) {
     let dir = tempfile::tempdir().unwrap();
     let root = chat_bundle(dir.path());
     befriend_jo(&root);
@@ -1099,9 +1224,10 @@ fn friends_hears_the_words_and_times_of_two_messages_around_another_persons() {
 
     let [sam, one] = first;
     let two = event("agent", "the red one too", "12:05:00.000");
-    let jo = ["jo", UNREAD, ""].map(str::to_string);
-    assert_eq!(kept(&root)[..4], [sam, one, two, jo]);
-    assert_eq!(model.owed.lock().unwrap().last().unwrap(), "\"m2\"");
+    let jo = ["jo", UNREAD, jo_at].map(str::to_string);
+    assert_eq!(kept(&root)[..4], [sam, one, two, jo], "{version}");
+    let owed = model.owed.lock().unwrap().last().unwrap().clone();
+    assert_eq!(owed, "\"m2\"", "{version}");
     sense.shutdown();
     host.shutdown();
 }

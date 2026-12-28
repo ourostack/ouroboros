@@ -2,7 +2,7 @@
 import { execSync } from "child_process"
 import * as fs from "fs"
 import * as path from "path"
-import { startPrivateRuntimeInProcess } from "../private-runtime-host"
+import { crashJobOfStrayError, startPrivateRuntimeInProcess } from "../private-runtime-host"
 import { DaemonProcessManager, type RuntimeCredentialBootstrap } from "./process-manager"
 import { readServiceRecord, resolveDaemonWorkerLimits } from "./linux-service"
 import { OuroDaemon, type DaemonHealthResult, type DaemonResponse } from "./daemon"
@@ -1250,9 +1250,18 @@ let _lastKnownCause: Error | null = null
 const CIRCUIT_BREAKER_WINDOW_MS = 60_000
 const CIRCUIT_BREAKER_MAX = 10
 
+function stopAndExit(): void {
+  const forcedExit = setTimeout(() => process.exit(1), 5_000)
+  forcedExit.unref()
+  void daemon.stop().finally(() => {
+    clearTimeout(forcedExit)
+    process.exit(1)
+  })
+}
+
 process.on("uncaughtException", (error) => {
-  // EPIPE is normal for detached daemon processes — parent closed the pipe
-  if ((error as NodeJS.ErrnoException).code === "EPIPE") return
+  // EPIPE is normal for detached daemon processes — parent closed the pipe. A job that caused one may still wait on it.
+  if ((error as NodeJS.ErrnoException).code === "EPIPE") return crashJobOfStrayError(error, stopAndExit)
 
   _uncaughtCount++
   _lastKnownCause = error
@@ -1278,13 +1287,10 @@ process.on("uncaughtException", (error) => {
       message: `daemon exiting: ${_uncaughtCount} uncaught exceptions in ${CIRCUIT_BREAKER_WINDOW_MS / 1000}s`,
       meta: { uncaughtCount: _uncaughtCount },
     })
-    const forcedExit = setTimeout(() => process.exit(1), 5_000)
-    forcedExit.unref()
-    void daemon.stop().finally(() => {
-      clearTimeout(forcedExit)
-      process.exit(1)
-    })
+    stopAndExit()
+    return
   }
+  crashJobOfStrayError(error, stopAndExit)
 })
 
 process.on("unhandledRejection", (reason) => {
@@ -1299,6 +1305,7 @@ process.on("unhandledRejection", (reason) => {
     message: "unhandled promise rejection in daemon process",
     meta: { reason: error.message, stack: error.stack ?? null },
   })
+  crashJobOfStrayError(error, stopAndExit)
 })
 
 // Catch-all: write tombstone on any exit where we didn't already record the cause.
