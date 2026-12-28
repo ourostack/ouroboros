@@ -277,6 +277,22 @@ fn names(bins: &[String]) -> (String, bool) {
     (text, bins.len() == 1)
 }
 
+/// The tag of the newest published v2 release, or nothing when there is none.
+fn newest_release(gh: Github) -> Result<String, NoAnswer> {
+    let refs = gh(
+        &format!("repos/{REPO}/git/matching-refs/tags/v2-"),
+        ".[].ref",
+    )?;
+    for tag in crate::updater::newest_first(refs.lines()) {
+        match gh(&format!("repos/{REPO}/releases/tags/{tag}"), ".tag_name") {
+            // Tagged, and its release isn't published yet.
+            Err(NoAnswer::Missing(_)) => {}
+            answer => return answer,
+        }
+    }
+    Ok(String::new())
+}
+
 /// The `build` entry of the report. Without `github` it lists the commits; with it, each commit
 /// is compared with main and the newest v2 release: red when one is neither on main nor contains
 /// that release, or doesn't say its commit, and `unread` when GitHub didn't answer for one.
@@ -308,10 +324,7 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
         return json!({"ok": true, "says": format!("{} (`ouro-v2 doctor --probe` compares them with main)", plain()), "running": listed});
     };
     let main = gh(&format!("repos/{REPO}/commits/main"), ".sha");
-    let tag = gh(
-        &format!("repos/{REPO}/releases?per_page=100"),
-        r#"[.[] | select(.tag_name | startswith("v2-"))][0].tag_name // empty"#,
-    );
+    let tag = newest_release(gh);
     let unread = |why: &str| json!({"ok": true, "unread": true, "says": format!("{}; not compared with main: {why}", plain()), "running": listed});
     let (main, tag) = match (main, tag) {
         (Ok(m), Ok(t)) => (m, t),
@@ -356,7 +369,7 @@ pub(crate) fn verdict(running: &[(String, String)], github: Option<Github>) -> V
         }
         let to_tag = match tag.as_str() {
             "" => Err(NoAnswer::NotNow(
-                "none of GitHub's newest 100 releases is a v2 one".into(),
+                "GitHub has no published v2 release".into(),
             )),
             tag => compare(tag, commit),
         };
@@ -426,7 +439,11 @@ mod tests {
         let compare = path.rsplit_once("compare/").map(|(_, c)| c);
         Ok(match (path, compare) {
             (p, _) if p.ends_with("commits/main") => MAIN.into(),
-            (p, _) if p.contains("releases") => "v2-alpha.21".into(),
+            // alpha.22 is tagged and not published yet.
+            (p, _) if p.contains("matching-refs") => {
+                "refs/tags/v2-alpha.9\nrefs/tags/v2-alpha.21\nrefs/tags/v2-alpha.22".into()
+            }
+            (p, _) if p.ends_with("releases/tags/v2-alpha.21") => "v2-alpha.21".into(),
             (_, Some(c)) if c == format!("{MAIN}...{MAIN}") => "identical 0".into(),
             (_, Some(c)) if c == format!("{OLD}...{MAIN}") => "ahead 12".into(),
             (_, Some(c)) if c == format!("v2-alpha.21...{BRANCH}") => "ahead 2".into(),
@@ -585,7 +602,7 @@ mod tests {
             "{v}"
         );
         // With no v2 release to be found, a build on main is still green and an unknown one red.
-        let no_tag = |path: &str, jq: &str| match path.contains("releases") {
+        let no_tag = |path: &str, jq: &str| match path.contains("matching-refs") {
             true => Ok(String::new()),
             false => github(path, jq),
         };
