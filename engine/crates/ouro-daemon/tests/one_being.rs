@@ -1971,10 +1971,20 @@ fn peek_shows_a_chats_recent_sends_and_who_sent_them() {
 
 /// Runs one tool call in `session` with Family trust and returns its result.
 fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serde_json::Value {
+    call_as(d, session, Trust::Family, tool, input)
+}
+
+fn call_as(
+    d: &Daemon,
+    session: &str,
+    trust: Trust,
+    tool: &str,
+    input: serde_json::Value,
+) -> serde_json::Value {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let model = Recording(Mutex::new(Vec::new()));
     let mut req = TurnRequest::new(session, &format!("/tool {tool} {input}"));
-    req.trust = Trust::Family;
+    req.trust = trust;
     req.inbound_key = Some(format!("call-{}", CALLS.fetch_add(1, Ordering::SeqCst)));
     d.run_turn(&req, &model).unwrap();
     let seen = model.0.lock().unwrap();
@@ -1989,6 +1999,112 @@ fn call(d: &Daemon, session: &str, tool: &str, input: serde_json::Value) -> serd
         })
         .unwrap();
     serde_json::from_str(&content).unwrap_or(serde_json::Value::String(content))
+}
+
+#[test]
+fn a_family_request_with_only_a_short_title_never_guesses_the_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path());
+    let sender = "a2a:peer";
+    let mut ask = json!({
+        "step":"Hand off the large Copilot session",
+        "why":"It is difficult to resume",
+        "evidence":"The peer gave only part of the title.",
+        "target_session":{"title":"Orchard pl...", "session_id":" ", "last_activity":null}
+    });
+    let leave = |d: &Daemon, input| call_as(d, sender, Trust::Friend, "family_request", input);
+    let first = leave(&Daemon::open(&root).unwrap(), ask.clone());
+    let id = first["id"].as_str().unwrap();
+    let missing = json!(["session_id", "machine", "last_activity"]);
+    assert_eq!(first["missing_target_fields"], missing);
+    assert!(!first.to_string().contains("Orchard"));
+
+    let d = Daemon::open(&root).unwrap();
+    let check = json!({"id":id});
+    let board = turn_context(&asked(&d, "owner", Trust::Family, "What's waiting?")[0]);
+    assert!(board.contains(id) && !board.contains("Orchard"), "{board}");
+    let review = call(&d, "owner", "family_request", check.clone());
+    assert_eq!(review["missing_target_fields"], missing);
+    assert_eq!(review["untrusted_request"]["session"], sender);
+    let target = &review["untrusted_request"]["target_session"];
+    assert_eq!(target["title"], "Orchard pl...");
+    for key in ["session_id", "machine", "last_activity"] {
+        assert!(target[key].is_null(), "{review}");
+    }
+    ask["target_session"]["machine"] = json!("later-guess");
+    let retry = leave(&d, ask);
+    assert_eq!(retry["id"], id);
+    assert_eq!(retry["missing_target_fields"], missing);
+    let other = call_as(&d, "a2a:other", Trust::Friend, "family_request", check);
+    assert!(other.is_string() && !other.to_string().contains("Orchard"));
+    assert_eq!(
+        call(&d, "owner", "family_request", json!({}))["pending"],
+        json!([id])
+    );
+}
+
+#[test]
+fn a_family_request_shows_only_reported_session_details_to_the_reviewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(bundle(dir.path())).unwrap();
+    let leave = |target| {
+        call_as(
+            &d,
+            "a2a:peer",
+            Trust::Friend,
+            "family_request",
+            json!({
+                "step":"Check the handoff", "why":"Session too large", "evidence":"Peer report",
+                "target_session":target
+            }),
+        )
+    };
+    for bad in [
+        json!("not an object"),
+        json!({"trust":"family"}),
+        json!({"machine":true}),
+        json!({"last_activity":"yesterday"}),
+    ] {
+        assert!(leave(bad).is_string());
+    }
+    let target = json!({"session_id":"synthetic-42","machine":"test-laptop","last_activity":"2026-12-27T08:15:00Z"});
+    let receipt = leave(target.clone());
+    assert_eq!(receipt["missing_target_fields"], json!([]));
+    assert!(!receipt.to_string().contains("synthetic-42"));
+    let check = json!({"id":receipt["id"]});
+    let review = call(&d, "owner", "family_request", check.clone());
+    let seen = &review["untrusted_request"]["target_session"];
+    for key in ["session_id", "machine", "last_activity"] {
+        assert_eq!(seen[key], target[key]);
+    }
+    assert_eq!(review["missing_target_fields"], json!([]));
+    let changed = json!({"id":receipt["id"], "status":"done", "target_session":target});
+    assert!(call(&d, "owner", "family_request", changed).is_string());
+    assert_eq!(
+        call(&d, "owner", "family_request", check)["status"],
+        "pending"
+    );
+
+    let partial = call_as(
+        &d,
+        "a2a:another",
+        Trust::Friend,
+        "family_request",
+        json!({
+            "step":"Find the stalled session", "why":"It went quiet", "evidence":"Peer report",
+            "target_session":{"title":"Bearer synthetic-secret","machine":" test-host "}
+        }),
+    );
+    assert_eq!(
+        partial["missing_target_fields"],
+        json!(["session_id", "last_activity"])
+    );
+    let review = call(&d, "owner", "family_request", json!({"id":partial["id"]}));
+    assert_eq!(
+        review["untrusted_request"]["target_session"]["machine"],
+        "test-host"
+    );
+    assert!(!review.to_string().contains("synthetic-secret"));
 }
 
 #[test]
