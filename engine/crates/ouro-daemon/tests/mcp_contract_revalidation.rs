@@ -1083,7 +1083,10 @@ fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutc
             rng: &SeqRng::default(),
             cancel: &CancelToken::new(),
         },
-        &TurnConfig::new("mock", "cli:contract", "outward", "test-model"),
+        &TurnConfig {
+            trust: Trust::Own,
+            ..TurnConfig::new("mock", "cli:contract", "outward", "test-model")
+        },
         &mut history,
         Message::user_text("go"),
     )
