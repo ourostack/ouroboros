@@ -109,8 +109,8 @@ impl Interruption {
         }
     }
 
-    /// Exact after a panic. After a kill, the longest it can have been. The time it was frozen
-    /// comes on top.
+    /// The longest it can have been: a build that keeps no record may have run in between. The time
+    /// it was frozen comes on top.
     fn downtime_ms(&self) -> Option<u64> {
         let frozen = self.run.frozen.as_ref().map(|frozen| frozen.stopped_at_ms);
         self.restarted_at_ms?
@@ -148,13 +148,8 @@ impl Interruption {
             (None, _) => "No restart recorded since.".into(),
             (Some(at), None) => format!("It restarted at {}.", format_iso8601_utc(at)),
             (Some(at), Some(down)) => format!(
-                "It restarted at {}, down for {}{}.",
+                "It restarted at {}, down for at most {}.",
                 format_iso8601_utc(at),
-                if self.run.panic_at_ms.is_some() {
-                    ""
-                } else {
-                    "at most "
-                },
                 duration(down)
             ),
         };
