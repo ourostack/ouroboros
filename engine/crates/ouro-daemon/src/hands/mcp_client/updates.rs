@@ -491,6 +491,16 @@ impl McpClientTools {
         let _ = self.registry.set(format!("http://127.0.0.1:{port}"));
     }
 
+    /// How long a server may take to start. Only tests set `registry`, and theirs may take longer:
+    /// what they check is which release runs, however busy the machine is.
+    pub(super) fn start_limit(&self) -> Duration {
+        match self.registry.get() {
+            // 2 min: Copilot 2026-12-28, a busy GitHub Mac took over 15 s to start a small Python script; guess, not measured
+            Some(_) => self.timeout.max(Duration::from_secs(120)),
+            None => self.timeout,
+        }
+    }
+
     /// Exercise the production check against a synthetic registry in CLI tests.
     #[cfg(feature = "stand-in")]
     pub fn check_updates_on_loopback(
@@ -710,7 +720,7 @@ impl McpClientTools {
     }
 
     fn try_release(&self, entry: &McpServerEntry, next: &Version) -> Result<Connection, String> {
-        let budget = Arc::new(Startup::new(self.timeout, self.call_timeout));
+        let budget = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
         let mut conn = self
             .connect_before(entry, &budget)
             .result

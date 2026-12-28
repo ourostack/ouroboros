@@ -2262,7 +2262,7 @@ impl McpClientTools {
                 .enumerate()
                 .filter(|(_, slot)| first || slot.boot_retry_due(now))
                 .map(|(idx, slot)| {
-                    let startup = Arc::new(Startup::new(self.timeout, self.call_timeout));
+                    let startup = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
                     (idx, slot.entry.clone(), startup, first)
@@ -2548,7 +2548,7 @@ impl McpClientTools {
                         });
                     }
                     slot.spend_restart(now, self.restart_policy.window);
-                    let startup = Arc::new(Startup::new(self.timeout, self.call_timeout));
+                    let startup = Arc::new(Startup::new(self.start_limit(), self.call_timeout));
                     slot.previous_start = Arc::downgrade(&startup);
                     slot.state = ServerState::Starting(Arc::clone(&startup));
                     break (slot.entry.clone(), down, startup);
@@ -2968,7 +2968,7 @@ impl McpClientTools {
                 action_key: None,
             },
             &CancelToken::new(),
-            Some(self.timeout),
+            Some(self.start_limit()),
         );
         let parsed = serde_json::from_str::<Value>(&outcome.content);
         Some(match (outcome.is_error, parsed) {
