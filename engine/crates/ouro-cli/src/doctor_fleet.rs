@@ -1065,7 +1065,11 @@ mod tests {
         assert!(out.findings, "{text}");
         assert_eq!(text.lines().next().unwrap(), "fleet: 1 of 1 agents red");
         assert!(text.contains("  nobody  lanes   green"), "{text}");
-        let red: Vec<&str> = text.lines().filter(|l| l.contains("  red  ")).collect();
+        // The memory line is about the Mac running this test, which may be short of it.
+        let red: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("  red  ") && !l.starts_with("  nobody  memory "))
+            .collect();
         assert_eq!(red.len(), 1, "{text}");
         assert!(
             red[0].starts_with("  nobody  copies  red    `sync` is off"),
