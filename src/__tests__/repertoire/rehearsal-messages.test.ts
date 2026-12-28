@@ -35,6 +35,8 @@ describe("a rehearsal's messages (ourostack/butler#202)", () => {
     ["shell", { command: "ouro msg --to helper --why x hello" }], ["shell", { command: "cd /tmp && ouro a2a message --to https://peer.example --text hi" }],
     ["shell", { command: "shepherd send abc hi" }], ["shell", { command: "ouro-v2 run-turn --message hi" }], ["shell", { command: "ouro event submit --source x" }],
     ["shell", { command: "ouro \"msg\" --to helper hi" }], ["shell", { command: "echo $(/usr/bin/ouro m\\sg --to helper hi)" }], ["shell", { command: "bash -c 'ouro --agent me poke me'" }],
+    ["shell", { command: "ouro \\\n  msg --to helper hi" }], ["shell", { command: "npx ouro.bot@latest msg --to helper hi" }], ["shell", { command: "ouro" }],
+    ["shell", { command: "find . -exec ouro msg --to helper hi ;" }], ["shell", { command: "grep x \"$(ouro msg --to helper hi)\"" }],
   ])("refuses %s %j in a rehearsal and leaves it alone in a real turn", (name, args) => {
     expect(rehearsalMessageRefusal(name, args, turnOf("replay-1"))).toContain(`${name} would reach a real person or agent`)
     expect(rehearsalMessageRefusal(name, args, turnOf("household"))).toBeNull()
@@ -42,7 +44,7 @@ describe("a rehearsal's messages (ourostack/butler#202)", () => {
   })
 
   it("lets a rehearsal's shell read, and refuses the private turn ponder starts", () => {
-    for (const command of ["cat psyche/TACIT.md", "ouro sessions --limit 5", "ouro status; echo msg", "grep -rn \"ouro msg\" docs", "ouro msg --help", "ouro friend list --agent me", "ouro", undefined]) expect(rehearsalMessageRefusal("shell", { command }, turnOf("replay-1"))).toBeNull()
+    for (const command of ["cat psyche/TACIT.md", "ouro sessions --limit 5", "ouro status; echo msg", "grep -rn \"ouro msg\" docs", "ouro msg --help", "ouro friend list --agent me", "ouro --agent me status", "shepherd messages abc", "git -C ~/code/shepherd log", "find ~/code/ouro -name x", "grep -E \"ouro msg|ouro poke\" docs", undefined]) expect(rehearsalMessageRefusal("shell", { command }, turnOf("replay-1"))).toBeNull()
     expect(rehearsalMessageRefusal("ponder", {}, turnOf("replay-1"))).toContain("ponder would start a private turn that can reach a real person or agent")
     expect(rehearsalMessageRefusal("ponder", {}, turnOf("household"))).toBeNull()
   })

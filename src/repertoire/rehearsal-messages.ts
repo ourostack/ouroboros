@@ -19,23 +19,27 @@ const surfaceTarget: Target = (args, ctx) => {
 /** What a rehearsal may run of the CLIs that can message someone or wake an agent: only what reads. Anything else is refused, so a new command is too. */
 const AGENT_CLI = /^(?:ouro|ouro-v2|ouro\.bot|shepherd)$/
 const AGENT_CLI_READS: ReadonlySet<string> = new Set([
-  "", "help", "--help", "-h", "version", "--version", "status", "whoami", "changelog", "doctor", "sessions", "session list", "thoughts", "logs", "nerves-review",
-  "attention show", "attention history", "private status", "private decisions", "habit list", "habit runs", "habit inspect", "habit summary", "friend list", "friend show",
-  "desk status", "desk search", "desk recall", "work card", "obligations", "memory search", "mcp list", "models", "flight", "list", "show", "read", "search",
+  "help", "--help", "-h", "version", "--version", "status", "whoami", "changelog", "doctor", "sessions", "session list", "thoughts", "logs", "nerves-review",
+  "attention", "attention show", "attention history", "private status", "private decisions", "habit list", "habit runs", "habit inspect", "habit summary", "friend list", "friend show",
+  "desk status", "desk search", "desk recall", "work card", "obligations", "memory search", "mcp list", "models", "list", "show", "read", "search", "messages", "session",
 ])
 /** Programs whose arguments are data, so an agent CLI named there isn't being run. */
-const ONLY_TEXT = /^(?:grep|egrep|fgrep|rg|cat|head|tail|ls|echo|printf|wc|sort|which|type|man|jq|less|stat|file)$/
+const ONLY_TEXT = /^(?:grep|egrep|fgrep|rg|cat|head|tail|ls|echo|printf|wc|sort|which|type|man|jq|less|stat|file|git|cd)$/
+
+/** A search's quoted pattern, whose `|` separates no commands. */
+const SEARCH_PATTERN = /((?:^|[;&|\n(])\s*(?:grep|egrep|rg)\s[^;&|\n"'`]*)(["'])(?:(?!\2|\$\(|`)[^\n])*\2/g
 
 /** Whether `command` could message someone or wake an agent through one of those CLIs, however it is quoted or wrapped. */
 function shellMessages(command: string): boolean {
-  return command.replace(/["'\\]/g, "").split(/[;&|\n`()]+/).some((part) => {
+  return command.replace(/\\\n/g, " ").replace(SEARCH_PATTERN, "$1").replace(/["'\\]/g, "").split(/[;&|\n`()]+/).some((part) => {
     const words = part.trim().split(/\s+/)
-    const names = words.map((word) => word.slice(word.lastIndexOf("/") + 1))
-    if (ONLY_TEXT.test(names[0]!)) return false
+    const names = words.map((word) => word.slice(word.lastIndexOf("/") + 1).replace(/(?!^)@.*$/, ""))
+    if (ONLY_TEXT.test(names[0]!) || (names[0] === "find" && !/\s-(?:exec|ok)/.test(part))) return false
     const at = names.findIndex((name) => AGENT_CLI.test(name))
     if (at < 0) return false
-    const [first = "", second = ""] = words.slice(at + 1)
-    return !(AGENT_CLI_READS.has(first) || AGENT_CLI_READS.has(`${first} ${second}`) || (words.length === at + 3 && second === "--help"))
+    const rest = words.slice(words[at + 1] === "--agent" ? at + 3 : at + 1)
+    const said = rest.slice(0, 2).join(" ")
+    return !(AGENT_CLI_READS.has(rest[0]!) || AGENT_CLI_READS.has(said) || (rest.length === 2 && rest[1] === "--help"))
   })
 }
 
