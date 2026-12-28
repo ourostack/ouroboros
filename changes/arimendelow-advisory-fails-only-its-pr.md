@@ -1,0 +1,1 @@
+The release preflight fails a pull request only for a vulnerable package it adds. A new npm advisory for a package already on `main` no longer fails every open pull request, and preflight says so when it couldn't reach npm's audit service instead of reporting no vulnerabilities.

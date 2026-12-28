@@ -36,6 +36,7 @@ type ExecResponse = {
   tipNotes?: string[]
   auditOutput?: string
   auditFailureOutput?: string
+  baseLock?: unknown
   versionCommits?: Array<{ sha: string; subject: string; from: string; to: string }>
   baseNotes?: Record<string, string>
 }
@@ -100,16 +101,14 @@ function makeExecSyncImpl(response: ExecResponse = {}) {
       return (response.tipNotes ?? response.existingNotes ?? []).join("\n")
     }
 
-    if (command.includes("npm audit --audit-level=moderate") && !command.includes("--offline")) {
+    if (command === "git show 'base-sha:npm-shrinkwrap.json'" && response.baseLock) return JSON.stringify(response.baseLock)
+
+    if (command.includes("npm audit --audit-level=moderate")) {
       if (response.auditFailureOutput) {
         const error = new Error("audit failed") as Error & { stdout: Buffer }
         error.stdout = Buffer.from(response.auditFailureOutput)
         throw error
       }
-      return response.auditOutput ?? "found 0 vulnerabilities\n"
-    }
-
-    if (command.includes("npm audit --audit-level=moderate --offline")) {
       return response.auditOutput ?? "found 0 vulnerabilities\n"
     }
 
@@ -531,59 +530,91 @@ describe("release-preflight", () => {
     })
   })
 
-  it("bounds the root npm dependency audit so release preflight cannot hang forever", () => {
+  it("says the dependencies were not checked when npm's audit service times out or fails", () => {
     const calls: Array<{ command: string; options: { timeout?: number } }> = []
-    const result = runRootDependencyAudit("/tmp/ouro", (command: string, options: { timeout?: number }) => {
+    const failing = (failure: { signal?: string; status?: number; stdout?: Buffer; stderr?: Buffer }) => (command: string, options: { timeout?: number }) => {
       calls.push({ command, options })
-      if (command.includes("--offline")) return "found 0 vulnerabilities\n"
-      const error = new Error("audit timed out") as Error & { signal?: string }
-      error.signal = "SIGTERM"
-      throw error
-    })
+      throw Object.assign(new Error("audit failed"), failure)
+    }
+    const timedOut = { ok: true, message: "root npm audit: unavailable, so the dependencies were not checked (npm's audit service timed out)" }
 
-    expect(calls).toEqual([
-      {
-        command: expect.stringContaining("timeout 120s npm audit --audit-level=moderate"),
-        options: expect.objectContaining({ timeout: 130_000 }),
-      },
-      {
-        command: expect.stringContaining("timeout 120s npm audit --audit-level=moderate --offline"),
-        options: expect.objectContaining({ timeout: 130_000 }),
-      },
-    ])
-    expect(result).toEqual({
-      ok: true,
-      message: "root npm audit: pass (found 0 vulnerabilities; offline cache fallback after registry timeout)",
-    })
+    expect(runRootDependencyAudit("/tmp/ouro", failing({ signal: "SIGTERM" }))).toEqual(timedOut)
+    expect(runRootDependencyAudit("/tmp/ouro", failing({ status: 124 }))).toEqual(timedOut)
+    expect(runRootDependencyAudit("/tmp/ouro", failing({
+      status: 1,
+      stdout: Buffer.from(JSON.stringify({ message: "connect ECONNREFUSED", error: { summary: "", detail: "" } })),
+      stderr: Buffer.from("npm error audit endpoint returned an error\n"),
+    }))).toEqual({ ok: true, message: "root npm audit: unavailable, so the dependencies were not checked (npm's audit service failed)" })
+    expect(runRootDependencyAudit("/tmp/ouro", failing({
+      status: 1,
+      stdout: Buffer.from(JSON.stringify({ error: { code: "ENOLOCK", summary: "This command requires an existing lockfile." } })),
+    })).ok).toBe(false)
+
+    expect(calls).toHaveLength(4)
+    for (const { command, options } of calls) {
+      expect(command).toContain("npm audit --audit-level=moderate --json")
+      expect(command).not.toContain("--offline")
+      expect(options).toEqual(expect.objectContaining({ timeout: 130_000 }))
+    }
   })
 
-  it("treats shell timeout exit status as an audit endpoint timeout", () => {
-    const result = runRootDependencyAudit("/tmp/ouro", (command: string) => {
-      if (command.includes("--offline")) return JSON.stringify({
-        metadata: { vulnerabilities: { total: 0 } },
-        vulnerabilities: {},
+  describe("advisories the base branch already has", () => {
+    const forge = { name: "node-forge", title: "Forge", url: "https://github.com/advisories/GHSA-forge", severity: "moderate", range: "<=1.4.5" }
+    const report = (...via: Array<Record<string, unknown>>) => JSON.stringify({
+      vulnerabilities: Object.fromEntries(via.map((entry) => [entry.name, { severity: entry.severity, via: [entry] }])),
+      metadata: { vulnerabilities: { moderate: via.length, high: 0, critical: 0, total: via.length } },
+    })
+    const audit = (output: string, baseLock: unknown) => runRootDependencyAudit("/tmp/ouro", () => {
+      throw Object.assign(new Error("audit failed"), { stdout: Buffer.from(output) })
+    }, { exceptions: [], baseLock })
+    const base = { packages: {
+      "": { version: "1.0.0" },
+      "node_modules/node-forge": { version: "1.4.5" },
+      "node_modules/a/node_modules/@scope/kit": { version: "2.0.0" },
+      "node_modules/renamed": { name: "real-name", version: "3.0.0" },
+      "node_modules/linked": { link: true },
+    } }
+
+    it("lets a pull request that leaves them alone pass, and names them", () => {
+      const packageRoot = makePackageRootWithRequiredAssets()
+      const result = runReleasePreflight({}, {
+        execSyncImpl: makeExecSyncImpl({ changedFiles: ["docs/auth-and-providers.md"], auditFailureOutput: report(forge), baseLock: base }),
+        readFileSyncImpl: makeReadFileSyncImpl(),
+        packageRoot,
       })
-      const error = new Error("audit command timed out") as Error & { status?: number }
-      error.status = 124
-      throw error
+      fs.rmSync(packageRoot, { recursive: true, force: true })
+
+      expect(result.errors).toEqual([])
+      expect(result.messages).toContain([
+        "root npm audit: pass (this change adds no advisory)",
+        "already on the base branch, and fixed there by its own pull request:",
+        "node-forge: moderate (Forge) https://github.com/advisories/GHSA-forge",
+      ].join("\n"))
     })
 
-    expect(result).toEqual({
-      ok: true,
-      message: "root npm audit: pass (found 0 vulnerabilities; offline cache fallback after registry timeout)",
-    })
-  })
-
-  it("keeps release preflight visible but non-blocking when the audit endpoint and offline fallback are unavailable", () => {
-    const result = runRootDependencyAudit("/tmp/ouro", (command: string) => {
-      const error = new Error(`${command} failed`) as Error & { signal?: string }
-      if (!command.includes("--offline")) error.signal = "SIGTERM"
-      throw error
+    it("recognizes nested, scoped and renamed packages", () => {
+      expect(audit(report({ ...forge, name: "@scope/kit", range: "<3" }, { ...forge, name: "real-name", range: "3.0.0" }), base).ok).toBe(true)
     })
 
-    expect(result).toEqual({
-      ok: true,
-      message: "root npm audit: unavailable (registry audit endpoint timed out and offline fallback failed)",
+    it("fails a pull request that adds a vulnerable package or version, and names only that one", () => {
+      const added = audit(report(forge, { ...forge, name: "left-pad", url: "https://github.com/advisories/GHSA-pad", range: "*" }), base)
+      expect(added).toEqual({ ok: false, message: [
+        "root npm audit failed: this change adds vulnerable dependencies",
+        "left-pad: moderate (Forge) https://github.com/advisories/GHSA-pad",
+      ].join("\n") })
+      expect(audit(report(forge), { packages: { "node_modules/node-forge": { version: "1.5.0" } } }).ok).toBe(false)
+    })
+
+    it("fails when the base's packages or the advisory's range can't be read", () => {
+      expect(audit(report(forge), undefined).ok).toBe(false)
+      expect(audit(report({ ...forge, range: undefined }), base).ok).toBe(false)
+    })
+
+    it("keeps to the moderate level when npm lists low advisories beside it", () => {
+      const low = { ...forge, name: "left-pad", severity: "low", range: "*" }
+      const result = audit(report(forge, low), base)
+      expect(result.ok).toBe(true)
+      expect(result.message).not.toContain("left-pad")
     })
   })
 
