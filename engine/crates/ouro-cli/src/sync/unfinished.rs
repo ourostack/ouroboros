@@ -1,7 +1,7 @@
 //! Scripts that are still being changed stay on this machine: another copy of the agent runs what
 //! the shared branch has, so half an edit there breaks it. A changed script joins the branch once
 //! nobody has touched it for [`QUIET_MS`], or when someone commits it. There is no lock: only when
-//! a file last changed counts. Until then each pass pushes the script to this machine's own ref,
+//! a file last changed counts. That is a delay: an edit left alone for longer still goes. Until then each pass pushes the script to this machine's own ref,
 //! which no copy checks out, so losing the disk doesn't lose the work.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +14,7 @@ use ouro_arc::not_live_db;
 use ouro_core::{Clock, SystemClock};
 use serde_json::Value;
 
-use super::{FILE_LIMIT, Repo, last};
+use super::{FILE_LIMIT, Repo};
 
 // 30 min: agent 2026-12-28, about half the repeat changes to a script in one busy bundle came
 // sooner, and a longer wait keeps finished work from the other copy; guess, not measured
@@ -76,7 +76,7 @@ pub(super) fn says(report: &Value) -> Option<(String, Option<String>)> {
     }
     let paths = Vec::from_iter(waiting.keys().map(String::as_str)).join(", ");
     let said = format!(
-        ". Still being changed, so kept from the agent's other machines until {} minutes after the last change, or until committed: {paths}",
+        ". Not on the agent's other machines until {} minutes after the last change, or until committed, so they don't run half an edit: {paths}",
         QUIET_MS / 60_000
     );
     Some(match report["unsaved"].as_str() {
@@ -98,11 +98,11 @@ impl Repo<'_> {
     /// with those: a caller mustn't leave before its helper, nor a file before its last user.
     pub(super) fn find_unfinished(&self, changed: &[String]) -> Unfinished {
         let now = SystemClock.now_ms();
-        let before = last(self.root);
+        let before = self.unfinished.borrow();
         let changed: BTreeSet<&String> = changed.iter().collect();
         let mut rest: Vec<Script> = changed
             .into_iter()
-            .filter_map(|path| self.script(path, &before["unfinished"], now))
+            .filter_map(|path| self.script(path, &before, now))
             .collect();
         // One dated far ahead, by a clock that was wrong, isn't held until then.
         let mut held: Vec<Script> = rest
@@ -136,7 +136,7 @@ impl Repo<'_> {
         self.git(&["show", &format!("HEAD:./{path}")]).ok()
     }
 
-    fn script(&self, path: &str, before: &Value, now: u64) -> Option<Script> {
+    fn script(&self, path: &str, before: &Unfinished, now: u64) -> Option<Script> {
         let file = self.root.join(path);
         let named = Path::new(path)
             .extension()
@@ -145,19 +145,22 @@ impl Repo<'_> {
             let old = self.committed(path)?;
             return (named || old.starts_with("#!")).then(|| Script {
                 path: path.into(),
-                since: before[path].as_u64().unwrap_or(now),
+                since: before.get(path).copied().unwrap_or(now),
                 text: None,
             });
         };
         if meta.is_dir() || meta.len() > FILE_LIMIT {
             return None;
         }
+        // A link isn't followed: it can lead to a pipe, or to a file of any size.
         let open = || not_live_db(&file).and_then(fs::File::open);
-        if !named && !open().is_ok_and(starts_as_script) {
+        if !named && !(meta.is_file() && open().is_ok_and(starts_as_script)) {
             return None;
         }
         let mut text = Vec::new();
-        let _ = open().and_then(|mut f| f.read_to_end(&mut text));
+        if meta.is_file() {
+            let _ = open().and_then(|mut f| f.read_to_end(&mut text));
+        }
         let at = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
         Some(Script {
             path: path.into(),
@@ -180,7 +183,7 @@ impl Repo<'_> {
             stopped: self.stopped,
             email: self.email.clone(),
             index: Some(index.clone()),
-            unfinished: Default::default(),
+            unfinished: self.unfinished,
         };
         let held = self.unfinished.borrow();
         let mut add = vec!["--literal-pathspecs", "add", "-A", "-f", "--"];
@@ -215,17 +218,32 @@ impl Repo<'_> {
         if held.is_empty() {
             return Ok(());
         }
-        let incoming = self.list(&["diff", "--name-only", "-z", "--no-renames", ours, to, "--"])?;
+        let incoming = self.list(&[
+            "diff",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            ours,
+            to,
+            "--",
+        ])?;
         let both: Vec<String> = incoming
+            .as_chunks::<2>()
+            .0
             .iter()
-            .filter(|path| held.contains_key(*path))
+            // Deleted on both sides is agreed.
+            .filter(|[what, path]| {
+                held.contains_key(path)
+                    && !(what == "D" && fs::symlink_metadata(self.root.join(path)).is_err())
+            })
+            .map(|[_, path]| path)
             .map(|path| format!("`{path}`"))
             .collect();
         if both.is_empty() {
             return Ok(());
         }
         Err(format!(
-            "{} changed on the remote while still being changed here. Sync goes on {} minutes after the last change here, or as soon as it is committed",
+            "{} changed on the remote while being changed here. Sync takes both in {} minutes after the last change here, or once the one here is committed",
             both.join(", "),
             QUIET_MS / 60_000
         ))
@@ -248,7 +266,7 @@ impl Repo<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::World;
+    use super::super::tests::{World, while_checking_out};
     use super::*;
 
     const SAVED: &str = "refs/ouro/unfinished/here";
@@ -302,7 +320,10 @@ mod tests {
     #[test]
     fn a_committed_script_leaves_at_once() {
         let w = World::new();
-        w.sh("cd twin.ouro && echo done > run.py && git add run.py
+        w.sh("echo done > twin.ouro/run.py");
+        assert!(w.sync(), "{:?}", w.line());
+        assert!(!on_main(&w).contains("run.py"));
+        w.sh("cd twin.ouro && git add run.py
               git -c user.name=o -c user.email=o@x commit -qm done");
         assert!(w.sync(), "{:?}", w.line());
         assert_eq!(w.sh("git -C remote.git show main:run.py"), "done");
@@ -353,6 +374,19 @@ mod tests {
         assert!(w.sync(), "{:?}", w.line());
         let both = w.sh("cat twin.ouro/note.md twin.ouro/run.py");
         assert_eq!(both, "theirs\nhalf");
+        assert!(!on_main(&w).contains("run.py"));
+    }
+
+    #[test]
+    fn a_commit_during_a_merge_does_not_stop_sync_while_a_script_waits() {
+        let w = while_checking_out("desk.md");
+        w.sh("echo half > twin.ouro/run.py");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh("git -C remote.git show main:desk.md"), "writer");
+        assert_eq!(w.sh("git -C remote.git show main:a.md"), "remote");
+        assert!(!on_main(&w).contains("run.py"));
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "?? run.py");
+        assert!(w.sync(), "{:?}", w.line());
     }
 
     #[test]
@@ -369,6 +403,26 @@ mod tests {
         assert_eq!(saved(&w, "run.py"), "half");
         assert_eq!(saved(&w, "card.md"), "card");
         assert_eq!(w.sh("git -C remote.git show main:run.py"), "theirs");
+    }
+
+    #[test]
+    fn a_script_deleted_on_both_machines_stops_nothing() {
+        let w = World::new();
+        w.sh("cd other && echo x > run.py && echo x > two.py && git add -A && git commit -qm n && git push -q
+              cd ../twin.ouro && git pull -q origin main && rm run.py two.py
+              cd ../other && git rm -q run.py && git commit -qm gone && git push -q");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh("git -C twin.ouro status --porcelain"), "D two.py");
+
+        // One that changed there waits, from when the deletion was first seen.
+        w.sh("cd other && echo new > two.py && git commit -qam new && git push -q");
+        let since = |w: &World| super::super::last(&w.bundle())["unfinished"]["two.py"].clone();
+        let first = since(&w);
+        assert!(first.is_u64());
+        for _ in 0..2 {
+            assert!(!w.sync());
+            assert_eq!(since(&w), first);
+        }
     }
 
     #[cfg(unix)]
