@@ -5482,11 +5482,12 @@ mod only_one_has {
             );
         }
         assert!(home.host.wait_idle(Duration::from_secs(30)));
-        // Nothing of it stays on the way.
+        // Nothing of it stays on the way, nor of asking the other machine who the sender is.
         let until = std::time::Instant::now() + Duration::from_secs(30);
         while !left_of_calls(&w).is_empty() {
             assert!(std::time::Instant::now() < until, "{}", left_of_calls(&w));
             home.copies.make_calls();
+            other.copies.make_calls();
             std::thread::sleep(Duration::from_millis(100));
         }
 
@@ -5666,7 +5667,9 @@ mod only_one_has {
             message.conversation_id = format!("iMessage;-;{number}");
             message
         };
-        second.hear(from("+15550100001", "from-kit"));
+        // A stranger until the turn has read the card.
+        let ack = second.sense.send_inbound(&from("+15550100001", "from-kit"));
+        assert!(!ack.unwrap().accepted);
         let until = std::time::Instant::now() + Duration::from_secs(120);
         while total(&up, "question from-kit") == 0 {
             assert!(std::time::Instant::now() < until, "Kit was never answered");

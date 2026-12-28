@@ -17,7 +17,7 @@ use ouro_sense_host::friends::{BundleFriends, FriendDirectory, reachable_address
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 use std::time::Duration;
 
 /// How long a message from an unknown number waits for the cards.

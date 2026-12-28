@@ -2553,7 +2553,10 @@ impl Host {
         };
         let friends = &self.inner.friends;
         if p.transport == "imessage" && !job.is_handed() {
-            let others = identity::handles(&p.transport_meta);
+            // Between two people the other participant is the agent itself.
+            let group = identity::is_group(&p.transport, &p.transport_meta);
+            let others = group.then(|| identity::handles(&p.transport_meta));
+            let others = others.unwrap_or_default();
             friends.look_up(&p.sender_external_id, &others, self.now());
         }
         let Ok(sender) = identity::bind_inbound(binding, friends, p, vouched) else {

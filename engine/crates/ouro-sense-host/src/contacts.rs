@@ -103,6 +103,7 @@ impl SavedContacts {
             }
             unread
         };
+        let known = |person: &String| self.friends.lookup("imessage", person).is_some();
         let is_known = self.friends.lookup("imessage", sender).is_some();
         let asks = !unread.is_empty();
         if asks {
@@ -120,7 +121,8 @@ impl SavedContacts {
                 book.1.notify_all();
             });
         }
-        if asks || !is_known {
+        // Cards add nothing to a chat of people the records already name, so it doesn't wait.
+        if !is_known || (asks && !people.iter().all(known)) {
             let patience = if is_known { FOR_NAMES } else { source.patience };
             self.wait_for(&people, patience);
         }

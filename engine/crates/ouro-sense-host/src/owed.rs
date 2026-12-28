@@ -13,6 +13,7 @@
 //!   [`OWED_ORIENT_AFTER_MS`] ([`owed_orientation`]).
 
 use super::{Ctx, Host, conv_key, lock, sense_pause_flag};
+use crate::friends::FriendDirectory;
 use ouro_arc::{
     InboundEvent, InboundOutcome, OWED_REPLAY_PREFIX, OwedChat, OwedMessage, REPLY_UNCONFIRMED,
     ReplayTurn,
