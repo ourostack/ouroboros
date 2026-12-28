@@ -110,6 +110,9 @@ enum StagedContent {
     Deleted,
 }
 
+/// A file as it was before the patch: its bytes and its mode.
+type Original = (Vec<u8>, Permissions);
+
 pub struct PatchTools {
     place: Place,
 }
@@ -270,8 +273,7 @@ impl PatchTools {
         }
 
         // Phase 2: Commit staged writes and deletes with rollback on I/O failure.
-        let mut backups: Vec<(PathBuf, Option<(Vec<u8>, Permissions)>)> =
-            Vec::with_capacity(staged.len());
+        let mut backups: Vec<(PathBuf, Option<Original>)> = Vec::with_capacity(staged.len());
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         for path in staged.keys() {
             let prev = match plain::read_with_mode(path, ctx.trust) {
