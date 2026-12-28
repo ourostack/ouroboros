@@ -3132,8 +3132,13 @@ fn a_turn_that_keeps_dying_a_step_further_on_waits_longer_each_time_and_says_so(
     until("the third hang", &root, || model.asked().len() == 7);
     assert!(host.wait_idle(PATIENCE));
     clock.advance(59_000);
-    assert_eq!(host.poll_outage_replays(), 0, "the next wait is a minute");
-    assert_eq!((starts(), sent().len()), (3, 2));
+    host.poll_outage_replays();
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(
+        (starts(), sent().len()),
+        (3, 2),
+        "the next wait is a minute"
+    );
     clock.advance(1_000);
     until("the answer", &root, || sent().len() == 3);
     until_over(&store, &[CHAT]);
@@ -3141,6 +3146,47 @@ fn a_turn_that_keeps_dying_a_step_further_on_waits_longer_each_time_and_says_so(
     assert_eq!(sent(), [stuck, "No news.", REPLY]);
     assert_eq!(starts(), 4);
     tools.release();
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn a_text_read_before_the_second_stall_is_not_read_again_after_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let tools = QuietTools::new(&root);
+    let model = Scene::new(vec![
+        Act::Call("note", json!({})),
+        Act::Halfway("It is"),
+        Act::Call("command", json!({})),
+        Act::Call("note", json!({})),
+        Act::Halfway("It is"),
+        Act::Say(REPLY),
+    ]);
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, clock) =
+        connected_with(&root, hands, brain, NOON, Some(STALL));
+    let store = daemon.arc_store().unwrap();
+    say(&sense, "m1", "note it", NOON);
+    until("the command", &root, || tools.noted().len() == 2);
+    say(&sense, "m2", READ[0], NOON);
+    until("the second stall", &root, || model.asked().len() == 5);
+    assert!(host.wait_idle(PATIENCE));
+    assert!(model.asked()[4].contains(READ[0]), "{}", model.asked()[4]);
+    clock.advance(15_000);
+    until_over(&store, &[CHAT, "imessage:imessage:m2"]);
+    assert!(host.wait_idle(PATIENCE));
+    let asked = model.asked();
+    assert_eq!(asked.len(), 6);
+    assert_eq!(asked[5].matches(READ[0]).count(), 1, "{}", asked[5]);
+    assert_eq!(tools.noted(), ["note", "command", "note"]);
+    let sent = outbox.0.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter().filter(|text| *text == REPLY).count(),
+        1,
+        "one answer for both: {sent:?}"
+    );
     sense.shutdown();
     host.shutdown();
 }
