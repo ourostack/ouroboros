@@ -382,15 +382,12 @@ pub(crate) fn left_in<'h>(
             .unwrap_or(start);
         let of = left.unwrap_or_else(|| turn_context_of(&history[from]).and_then(trust_of));
         if of.is_none_or(|trust| trust > viewer) {
-            // A retry still needs the address and tool steps of its own attempt,
-            // but even its opening can predate a change in who is Family.
-            if attempts.contains(&from)
-                && let Some(context) = turn_context_of(&history[from]).and_then(routing)
-            {
-                heard.to_mut()[from].content[0] = ContentBlock::text(context);
-            } else {
-                keep_said(&mut heard.to_mut()[from..end], room, sends);
-            }
+            keep_said(
+                &mut heard.to_mut()[from..end],
+                room,
+                sends,
+                attempts.contains(&from),
+            );
         }
         from = end;
     }
@@ -435,9 +432,9 @@ fn trust_of(block: &str) -> Option<Trust> {
         .find(|&trust| line.starts_with(crate::format_trust(trust)))
 }
 
-/// Leaves only what was said in the chat in `turn`, the messages of one turn. A turn that wrote
-/// to the chat with `send_message` said only that there ([`ouro_core::waiting`]).
-fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
+/// A retry keeps its own routing and steps, but not private updates appended to them.
+/// Of other turns, leave only what was said in the chat ([`ouro_core::waiting`]).
+fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends, retry: bool) {
     let sent: Vec<Vec<String>> = (0..turn.len())
         .map(|i| match room {
             Some(room) => crate::sent_to(&turn[i..turn.len().min(i + 2)], room),
@@ -460,10 +457,16 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
         .collect();
     for ((m, sent), back) in turn.iter_mut().zip(sent).zip(back) {
         // What was sent to this chat from another session.
-        if m.proactive_outbound {
+        if m.proactive_outbound || (retry && m.role == Role::Assistant) {
             continue;
         }
-        let evidence = turn_context_of(m).map(when_and_who);
+        let evidence = turn_context_of(m).map(|block| {
+            if retry {
+                routing(block)
+            } else {
+                when_and_who(block)
+            }
+        });
         let mut content = std::mem::take(&mut m.content);
         if m.role == Role::Assistant {
             let unsent = wrote
@@ -486,10 +489,11 @@ fn keep_said(turn: &mut [Message], room: Option<&ReplyTo>, sends: &TakenSends) {
                     !text.trim().is_empty() && !text.starts_with(ouro_core::waiting::NOT_SENT)
                 }
                 ContentBlock::Media { .. } => true,
+                ContentBlock::ToolResult { .. } => retry,
                 _ => false,
             });
             if let Some(evidence) = evidence.flatten()
-                && !content.is_empty()
+                && (retry || !content.is_empty())
             {
                 content.insert(0, ContentBlock::text(evidence));
             }
