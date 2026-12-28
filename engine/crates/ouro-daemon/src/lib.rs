@@ -3057,6 +3057,7 @@ impl Daemon {
         let decision = self
             .policy
             .evaluate(desc.as_ref(), call, trust, self.clock.now_ms());
+        let granted = desc.is_some_and(|d| d.confirm);
         let refused = match decision {
             ouro_core::policy::PolicyDecision::Allow => None,
             ouro_core::policy::PolicyDecision::RequireApproval => Some(format!(
@@ -3073,6 +3074,7 @@ impl Daemon {
             session_id: session.into(),
             trust,
             approved: false,
+            granted,
             subagent_depth: 0,
             action_key: None,
         };
@@ -3090,6 +3092,7 @@ impl Daemon {
             session_id: call.session.clone(),
             trust: call.trust,
             approved: true,
+            granted: false,
             subagent_depth: 0,
             action_key: Some(call.id.clone()),
         };
@@ -4934,6 +4937,7 @@ impl Daemon {
             session_id: parent_session.into(),
             trust,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         };
@@ -9892,6 +9896,7 @@ mod skill_usage_tests {
             session_id: "s1".into(),
             trust: Trust::Family,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         };

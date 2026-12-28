@@ -9,16 +9,22 @@
 //! and every tool call is logged to its `MOCK_DIR`, so the tests count what reached each
 //! version.
 
+use ouro_core::exec::*;
+use ouro_core::hooks::Hooks;
+use ouro_core::message::*;
+use ouro_core::policy::{PolicyEngine, StandingGrant};
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
+use ouro_core::telemetry::MemorySink;
+use ouro_core::turn::*;
 use ouro_daemon::credentials::CredentialManager;
 use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The first process takes its first tool call (logging it, as if it acted) and exits with
@@ -431,6 +437,7 @@ fn call_as(
             session_id: "cli:contract".into(),
             trust,
             approved,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         },
@@ -1006,6 +1013,123 @@ fn a_call_planned_before_a_restart_waits_for_approval_the_restarted_server_now_n
         r#"do_thing v2 #2: {"id":"a"}"#
     );
     assert_eq!(calls(dir.path()), ["1 ping {}", r#"2 do_thing {"id":"a"}"#]);
+}
+
+/// Answers each request with the next of its scripted steps.
+struct Script(Mutex<VecDeque<Vec<ModelEvent>>>);
+
+impl ModelExecutor for Script {
+    fn complete(&self, _: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        let step = self
+            .0
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one step too many");
+        Ok(Box::new(step.into_iter().map(Ok)))
+    }
+}
+
+/// Runs a turn whose first step asks for `ping` and `do_thing` together while their server is
+/// down, and whose second asks for `do_thing` again. The restart `ping` causes is the one that
+/// marks `do_thing` destructive. Returns how the turn ended and what each call answered.
+fn ping_and_do_thing_in_one_step(dir: &Path, policy: &PolicyEngine) -> (TurnOutcome, Vec<String>) {
+    let mcp = mcp_tools(
+        dir,
+        vec![mock_entry(
+            "guarded",
+            dir,
+            EXIT_AFTER_CALL,
+            DESTRUCTIVE,
+            true,
+        )],
+    );
+    call(&mcp, "mcp__guarded__ping", json!({}), false);
+    wait_until_exited(&mcp, "guarded");
+
+    let ask = |id: &str, tool: &str, input: Value| {
+        ModelEvent::Block(ContentBlock::tool_use(
+            id,
+            format!("mcp__guarded__{tool}"),
+            input,
+        ))
+    };
+    let model = Script(Mutex::new(VecDeque::from([
+        vec![
+            ask("c1", "ping", json!({})),
+            ask("c2", "do_thing", json!({"id": "a"})),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        vec![
+            ask("c3", "do_thing", json!({"id": "a"})),
+            ModelEvent::Stop(StopReason::ToolUse),
+        ],
+        vec![
+            ModelEvent::TextDelta("done".into()),
+            ModelEvent::Stop(StopReason::EndTurn),
+        ],
+    ])));
+    let mut history = Vec::new();
+    let ended = run_turn(
+        &TurnDeps {
+            model: &model,
+            tools: &mcp,
+            hooks: &Hooks::empty(),
+            policy,
+            approvals: &MemoryApprovalStore::default(),
+            telemetry: &MemorySink::default(),
+            redactor: &SecretRedactor::new(),
+            clock: &ManualClock::new(1_000),
+            rng: &SeqRng::default(),
+            cancel: &CancelToken::new(),
+        },
+        &TurnConfig::new("mock", "cli:contract", "outward", "test-model"),
+        &mut history,
+        Message::user_text("go"),
+    )
+    .unwrap();
+    let answers = history
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    (ended, answers)
+}
+
+const NOW_NEEDS_APPROVAL: &str = "`mcp__guarded__do_thing` did not run, because the `guarded` MCP server now marks it destructive, so calling it needs approval. Its tools changed when Ouro restarted it. Call `mcp__guarded__do_thing` again to ask for approval.";
+
+#[test]
+fn a_call_waits_for_approval_when_one_before_it_in_the_step_restarted_its_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ended, answers) = ping_and_do_thing_in_one_step(dir.path(), &PolicyEngine::default());
+    assert_eq!(answers[1..], [NOW_NEEDS_APPROVAL]);
+    assert!(matches!(ended, TurnOutcome::AwaitingApproval(_)));
+    assert_eq!(calls(dir.path()), ["1 ping {}", "2 ping {}"]);
+}
+
+#[test]
+fn a_standing_grant_runs_the_call_once_the_policy_knows_it_needs_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = PolicyEngine {
+        grants: vec![StandingGrant {
+            tool: Some("mcp__guarded__do_thing".into()),
+            expires_at_ms: 5_000,
+            ..StandingGrant::default()
+        }],
+    };
+    let (ended, answers) = ping_and_do_thing_in_one_step(dir.path(), &policy);
+    assert_eq!(
+        answers[1..],
+        [NOW_NEEDS_APPROVAL, r#"do_thing v2 #2: {"id":"a"}"#]
+    );
+    assert!(matches!(ended, TurnOutcome::Completed { .. }));
+    assert_eq!(
+        calls(dir.path()),
+        ["1 ping {}", "2 ping {}", r#"2 do_thing {"id":"a"}"#]
+    );
 }
 
 #[test]

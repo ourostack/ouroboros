@@ -18,6 +18,7 @@ fn run(tools: &dyn ToolExecutor, trust: Trust, name: &str, input: Value) -> Tool
             session_id: "s".into(),
             trust,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         },

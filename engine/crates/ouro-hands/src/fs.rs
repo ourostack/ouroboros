@@ -1105,6 +1105,7 @@ mod tests {
             session_id: session.into(),
             trust: Trust::Friend,
             approved: false,
+            granted: false,
             subagent_depth,
             action_key: None,
         };
