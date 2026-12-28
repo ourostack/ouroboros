@@ -13,7 +13,7 @@ pub mod friends_living;
 pub mod hands;
 pub mod heart;
 pub mod installation;
-mod interruptions;
+pub mod interruptions;
 pub mod local_time;
 pub mod mcp_bridge;
 pub mod models;

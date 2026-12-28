@@ -15,6 +15,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const RECORD: &str = "state/daemon-run.json";
 const PANIC: &str = "state/daemon-panic.json";
+/// What `ouro-v2 mind` says of a frozen daemon as it kills it.
+const FROZEN: &str = "state/daemon-frozen.json";
 /// Held while the daemon runs. Its modification time says when the daemon was last seen running,
 /// which is all a kill leaves behind.
 const LOCK: &str = "state/daemon-running.lock";
@@ -33,6 +35,41 @@ struct Run {
     panic_at_ms: Option<u64>,
     /// The source line that panicked. Its words go only to the daemon's log.
     panic_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen: Option<Frozen>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Frozen {
+    run: u64,
+    /// When it was first found frozen. It may have been so a little before.
+    since_ms: u64,
+    stopped_at_ms: u64,
+    why: String,
+}
+
+/// Says why the daemon running as `pid` is about to be killed, for the next start to tell the
+/// agent. Does nothing for a daemon that isn't recorded.
+pub fn note_frozen(root: &Path, pid: u32, since_ms: u64, why: &str) -> io::Result<()> {
+    let record = read::<Record>(&root.join(RECORD))?.unwrap_or_default();
+    let Some(run) = record.active.filter(|run| run.pid == pid) else {
+        return Ok(());
+    };
+    let frozen = Frozen {
+        run: run.id,
+        since_ms,
+        stopped_at_ms: SystemClock.now_ms(),
+        why: why.to_owned(),
+    };
+    save(root, FROZEN, &frozen)
+}
+
+/// Takes back [`note_frozen`], when the daemon could not be killed.
+pub fn forget_frozen(root: &Path) -> io::Result<()> {
+    match std::fs::remove_file(root.join(FROZEN)) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -54,15 +91,17 @@ fn duration(ms: u64) -> String {
 }
 
 impl Interruption {
-    fn new(root: &Path, run: Run, restarted_at_ms: Option<u64>) -> Self {
-        let last_seen_at_ms = run.panic_at_ms.is_none().then(|| {
-            let touched = std::fs::metadata(root.join(LOCK))
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |at| at.as_millis() as u64);
-            touched.max(run.started_at_ms)
-        });
+    fn new(root: &Path, mut run: Run, restarted_at_ms: Option<u64>) -> Self {
+        let touched = std::fs::metadata(root.join(LOCK))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |at| at.as_millis() as u64);
+        // One that ran on after the note, because the minder died before the kill, ended otherwise.
+        let ran_on = |frozen: &Frozen| touched > frozen.stopped_at_ms + SEEN_EVERY_MS;
+        run.frozen = (run.frozen).filter(|frozen| run.panic_at_ms.is_none() && !ran_on(frozen));
+        let last_seen_at_ms = (run.panic_at_ms.is_none() && run.frozen.is_none())
+            .then(|| touched.max(run.started_at_ms));
         Self {
             run,
             last_seen_at_ms,
@@ -70,20 +109,28 @@ impl Interruption {
         }
     }
 
-    /// Exact after a panic. After a kill, the longest it can have been.
+    /// Exact after a panic. After a freeze, the shortest it can have been, and after any other
+    /// kill the longest.
     fn downtime_ms(&self) -> Option<u64> {
+        let frozen = self.run.frozen.as_ref().map(|frozen| frozen.since_ms);
         self.restarted_at_ms?
-            .checked_sub(self.run.panic_at_ms.or(self.last_seen_at_ms)?)
+            .checked_sub(self.run.panic_at_ms.or(frozen).or(self.last_seen_at_ms)?)
     }
 
     fn summary(&self) -> String {
-        let stop = match (self.run.panic_at_ms, self.last_seen_at_ms) {
+        let stop = match (self.run.panic_at_ms, &self.run.frozen) {
             (Some(at), _) => format!(
                 "The daemon panicked at {}{}. Its log has the panic's message.",
                 format_iso8601_utc(at),
                 (self.run.panic_at.as_ref()).map_or_else(String::new, |at| format!(", in {at}"))
             ),
-            (None, seen) => format!(
+            (None, Some(frozen)) => format!(
+                "The daemon froze ({}). `ouro-v2 mind` first found it so at {} and stopped it at {}.",
+                frozen.why,
+                format_iso8601_utc(frozen.since_ms),
+                format_iso8601_utc(frozen.stopped_at_ms)
+            ),
+            (None, None) => format!(
                 "The daemon stopped without a clean exit; no reason recorded, as after a kill, a \
                  power cut{}. It was last seen running at {}.",
                 // Windows ends a daemon at sign-out and shutdown without asking it to stop.
@@ -92,7 +139,7 @@ impl Interruption {
                 } else {
                     " or a fatal signal"
                 },
-                format_iso8601_utc(seen.unwrap_or(self.run.started_at_ms))
+                format_iso8601_utc(self.last_seen_at_ms.unwrap_or(self.run.started_at_ms))
             ),
         };
         let restart = match (self.restarted_at_ms, self.downtime_ms()) {
@@ -103,6 +150,8 @@ impl Interruption {
                 format_iso8601_utc(at),
                 if self.run.panic_at_ms.is_some() {
                     ""
+                } else if self.run.frozen.is_some() {
+                    "at least "
                 } else {
                     "at most "
                 },
@@ -113,12 +162,14 @@ impl Interruption {
     }
 
     fn status(&self) -> Value {
+        let frozen = self.run.frozen.as_ref();
         json!({
             "started_at_ms": self.run.started_at_ms,
-            "stopped_at_ms": self.run.panic_at_ms,
+            "stopped_at_ms": self.run.panic_at_ms.or(frozen.map(|frozen| frozen.stopped_at_ms)),
+            "frozen_since_ms": frozen.map(|frozen| frozen.since_ms),
             "last_seen_at_ms": self.last_seen_at_ms,
             "restarted_at_ms": self.restarted_at_ms,
-            "reason": self.run.panic_at_ms.map(|_| "panic"),
+            "reason": self.run.panic_at_ms.map(|_| "panic").or(frozen.map(|_| "frozen")),
             "panic_at": self.run.panic_at,
             "downtime_ms": self.downtime_ms(),
             "summary": self.summary(),
@@ -177,6 +228,12 @@ impl Record {
                 Some(run) if run.id == panic.id => *run = panic,
                 _ => record.panicked = Some(panic),
             }
+        }
+        if let Some(run) = &mut record.active
+            && let Some(frozen) = read::<Frozen>(&root.join(FROZEN))?
+            && frozen.run == run.id
+        {
+            run.frozen = Some(frozen);
         }
         Ok(record)
     }
@@ -309,6 +366,7 @@ impl Daemon {
                 started_at_ms: self.clock().now_ms(),
                 panic_at_ms: None,
                 panic_at: None,
+                frozen: None,
             },
             serving: OnceLock::new(),
             seen_at_ms: AtomicU64::new(0),
@@ -330,8 +388,8 @@ impl Daemon {
         let mut record = match Record::read(root) {
             // Nothing can be read from it, now or at any later start.
             Err(e) if e.kind() == ErrorKind::InvalidData => {
-                let _ = writeln!(io::stderr(), "dropped {RECORD} and {PANIC}: {e}");
-                for path in [RECORD, PANIC] {
+                let _ = writeln!(io::stderr(), "dropped {RECORD}, {PANIC} and {FROZEN}: {e}");
+                for path in [RECORD, PANIC, FROZEN] {
                     let _ = std::fs::remove_file(root.join(path));
                 }
                 Record::default()
