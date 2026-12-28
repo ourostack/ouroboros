@@ -1733,7 +1733,7 @@ mod tests {
                 .bytes_map
                 .get(url)
                 .cloned()
-                .ok_or_else(|| format!("unexpected bytes URL in test: {url}"))?;
+                .ok_or_else(|| format!("no such file in test: {url}: status code 404"))?;
             if data.len() > max_bytes {
                 return Err("exceeded max_bytes".into());
             }
@@ -2016,8 +2016,6 @@ mod tests {
         let target = current_target().unwrap();
         let api = format!("https://api.github.com/repos/{DEFAULT_REPO}");
         let tag = "v2-alpha.7";
-        let asset_name = target.archive_name(tag);
-        let sums_url = format!("https://example.invalid/releases/{tag}/{CHECKSUMS_ASSET_NAME}");
         let mut json_map = BTreeMap::new();
         json_map.insert(
             format!("{api}/releases?per_page=50"),
