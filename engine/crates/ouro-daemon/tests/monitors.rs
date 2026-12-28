@@ -524,6 +524,7 @@ mod related_alarms {
             session_id: session.into(),
             trust,
             approved: false,
+            granted: false,
             subagent_depth: 0,
             action_key: None,
         }
