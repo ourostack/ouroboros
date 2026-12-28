@@ -13,7 +13,6 @@ use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, 
 use ouro_sense_host::runner::ReplyTo;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, OnceLock};
 
 const WORDS: &str = "  Compare the two trams —\n\n\t\"really\" compare, fares too 🙂  ";
@@ -1207,6 +1206,8 @@ fn a_question_that_refused_a_turn_which_then_failed_still_wakes_the_chat() {
 #[cfg(unix)]
 #[test]
 fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
     type Running = (Arc<Daemon>, Arc<ManualClock>, String, PathBuf);
     for fails in [false, true] {
         let running = Arc::new(OnceLock::<Running>::new());
