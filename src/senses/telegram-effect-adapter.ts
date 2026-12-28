@@ -752,7 +752,7 @@ function artifactEventContent(artifact: TelegramEffectArtifact, part: TelegramEf
   return `[System failsafe already sent]\n${text}`
 }
 
-export function appendTelegramArtifactEvents(envelope: SessionEnvelope, artifact: TelegramEffectArtifact, recordedAt: string): { envelope: SessionEnvelope; eventIds: string[] } {
+export function appendTelegramArtifactEvents(envelope: SessionEnvelope, artifact: TelegramEffectArtifact, recordedAt: string, groundedReplyTo?: string): { envelope: SessionEnvelope; eventIds: string[] } {
   const accepted = artifact.parts.filter((part) => part.state === "accepted")
   if (accepted.length === 0) throw new Error("Telegram artifact has no accepted parts to record")
   let sequence = envelope.events.reduce((maximum, event) => Math.max(maximum, event.sequence), 0)
@@ -778,6 +778,7 @@ export function appendTelegramArtifactEvents(envelope: SessionEnvelope, artifact
         threadRootEventId: null,
         references: [
           `telegram-artifact:${artifact.id}`,
+          ...(groundedReplyTo ? [`answer:${groundedReplyTo}`] : []),
           ...(part.messageId ? [`telegram-message:${part.messageId}`] : []),
           ...(artifact.target.kind === "approved_relationship" && artifact.target.requestId ? [`request:${artifact.target.requestId}`] : []),
         ],
@@ -851,6 +852,7 @@ export function recordTelegramEffectsInSession(input: {
   artifacts: TelegramEffectArtifact[]
   inbound?: { text: string; reference: string; attachmentIds?: readonly string[]; relations?: SessionIngressRelations }
   causalEventIds?: Readonly<Record<string, string>>
+  groundedReplyTo?: string
 }): Promise<{ eventId: string; reference: string } | null>
 export async function recordTelegramEffectsInSession(input: {
   store: FileTelegramEffectJournal
@@ -858,6 +860,7 @@ export async function recordTelegramEffectsInSession(input: {
   artifacts: TelegramEffectArtifact[]
   inbound?: { text: string; reference: string; attachmentIds?: readonly string[]; relations?: SessionIngressRelations }
   causalEventIds?: Readonly<Record<string, string>>
+  groundedReplyTo?: string
 }): Promise<{ eventId: string; reference: string } | null> {
   if (input.artifacts.length === 0 && !input.inbound) return null
   const record = async (lease: SessionTurnLease): Promise<{ eventId: string; reference: string } | null> => {
@@ -905,7 +908,7 @@ export async function recordTelegramEffectsInSession(input: {
       }
       if (existingEvents.length !== 0) throw new Error("Telegram effect session reconciliation is partial")
       const appended = bindButlerArtifactToCanonicalEvent(envelope, artifact, input.causalEventIds?.[artifact.id])
-        ?? appendTelegramArtifactEvents(envelope, artifact, new Date().toISOString())
+        ?? appendTelegramArtifactEvents(envelope, artifact, new Date().toISOString(), input.groundedReplyTo)
       envelope = appended.envelope
       recordings.push({ artifact, eventIds: appended.eventIds })
       changed = true

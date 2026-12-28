@@ -1431,11 +1431,16 @@ export function deriveSessionChronology(events: SessionEvent[]): SessionChronolo
     // acknowledgment proves delivery. Only a confirmed request can leave the waiting list.
     const inbound = currentInbound?.provenance.inbound
     const a2a = inbound?.messageId.startsWith("a2a:")
-    const telegram = currentInbound?.relations.references.some((ref) => ref.startsWith("telegram-inbound:"))
+    const telegram = currentInbound?.relations.references.find((ref) => ref.startsWith("telegram-inbound:"))
     if (response === "prepared" && !a2a) continue
     if (a2a && !inbound?.answered) continue
-    // A synthetic Telegram notice (including "please try again") has its own artifact, not a receipt for the answer.
-    if (telegram && (event.provenance.captureKind !== "live" || !event.relations.references.some((ref) => ref.startsWith("telegram-artifact:")))) continue
+    // An unasked Telegram notice also has an artifact. Only a grounded answer names the request it answered.
+    if (event.provenance.captureKind === "synthetic" && (!currentInbound
+      || (telegram && !event.relations.references.includes(`answer:${telegram}`)))) {
+      lastOutboundAt = at
+      continue
+    }
+    if (telegram && !event.relations.references.some((ref) => ref.startsWith("telegram-artifact:"))) continue
     lastOutboundAt = at
     lastReplyAt = at
     unansweredInboundCount = a2a || telegram ? unansweredInboundCount - 1 : 0

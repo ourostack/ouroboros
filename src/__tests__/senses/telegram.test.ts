@@ -16,6 +16,7 @@ import { getSenseSessionPath } from "../../senses/shared-turn"
 import { FileTelegramEffectJournal, prepareTelegramEffect } from "../../senses/telegram-effect-adapter"
 import { createObligation, markObligationReturnReady, readObligation } from "../../arc/obligations"
 import { withSessionTurnLease } from "../../mind/session-transaction"
+import { deriveSessionChronology, loadSessionEnvelopeFile } from "../../heart/session-events"
 import { sampleOwnerSession, sampleProduct, useSampleProduct } from "../test-helpers/sample-product"
 
 const FAILSAFE_NOTICE = sampleProduct.eventSources!["house-watch"]!.privileged![0]!.failsafeNotice!
@@ -1253,6 +1254,13 @@ describe("Telegram sense", () => {
 
   it("sends a grounded reply into the recorded session and contains a missing grounding", async () => {
     const sessionPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "telegram-session-grounding-")), "session.json")
+    fs.writeFileSync(sessionPath, JSON.stringify({
+      version: 2, projection: {}, events: [
+        { role: "user", content: "what's up?", relations: { references: [inboundReference(24, "25")] } },
+        { role: "assistant", content: null, toolCalls: [{ id: "answer", type: "function", function: { name: "settle", arguments: '{"answer":"ignored"}' } }] },
+        { role: "tool", toolCallId: "answer", content: "(delivered)" },
+      ],
+    }))
     const grounded = fixture({ agentName: "caretaker",
       acceptanceMarker: () => ({ scenarioHandleDigest: HEX_DIGEST, label: "whats-up" }),
       acceptanceReceiptRoot: path.dirname(sessionPath),
@@ -1261,6 +1269,7 @@ describe("Telegram sense", () => {
     })
     await grounded.getOnMessage()({ updateId: 24, messageId: "25", userId: "42", chatId: "42", text: "what's up?" })
     expect(grounded.api.request).toHaveBeenCalledWith("sendMessage", { chat_id: "42", text: "house_status: the house is well.", parse_mode: "HTML" }, undefined)
+    expect(deriveSessionChronology(loadSessionEnvelopeFile(sessionPath)!.events).unansweredInboundCount).toBe(0)
 
     const missing = fixture({ agentName: "caretaker",
       acceptanceMarker: () => ({ scenarioHandleDigest: "e".repeat(64), label: "whats-up" }),

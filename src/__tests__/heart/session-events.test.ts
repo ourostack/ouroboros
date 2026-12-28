@@ -888,11 +888,15 @@ describe("session events", () => {
       const { deriveSessionChronology, parseSessionEnvelope } = await import("../../heart/session-events")
       const request = { ...question, relations: { references: ["telegram-inbound:one"] } }
       const accepted = { ...settle, relations: { references: ["telegram-artifact:receipt", "telegram-message:42"] } }
-      const events = [request, settle, delivered, request, accepted, delivered]
+      const notice = { role: "assistant", content: "A scheduled reminder", name: "telegram-butler",
+        provenance: { captureKind: "synthetic" }, relations: { references: ["telegram-artifact:reminder"] } }
+      const events = [request, settle, delivered, request, accepted, delivered, notice]
       const saved = parseSessionEnvelope({ version: 2, projection: {}, events })!.events
       expect(deriveSessionChronology(saved.slice(0, 3))).toMatchObject({ lastReplyAt: null, unansweredInboundCount: 1 })
-      expect(deriveSessionChronology(saved.slice(3))).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 0 })
+      expect(deriveSessionChronology(saved.slice(3, 6))).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 0 })
       expect(deriveSessionChronology(saved)).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 1 })
+      const unnamed = { ...saved.at(-1)!, name: null }
+      expect(deriveSessionChronology([...saved, unnamed])).toMatchObject({ lastReplyAt: replyAt, unansweredInboundCount: 1 })
     })
   })
 
