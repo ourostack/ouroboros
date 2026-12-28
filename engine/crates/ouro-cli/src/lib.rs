@@ -1215,7 +1215,7 @@ const COMMANDS: &[Command] = &[
                 "Set by the launchd job a daemon starts hourly while autoUpdate is on: wait up to an hour for a lull in every agent this install starts, install the latest release, restart them, check them and roll back a build that fails. Takes only --bundle, the agent that started it",
             ),
         ],
-        refusals: &["unsupported_target", "checksum_mismatch", "update_failed"],
+        refusals: &["unsupported_target", "rate_limited", "checksum_mismatch", "update_failed"],
         example: "ouro-v2 update --check --json",
     },
     Command {
@@ -4672,14 +4672,65 @@ fn execute(
                     text,
                 }
             }
+            Ok(updater::UpdateResult::InstalledUnpacked(ins)) => {
+                let again = update_command(p, None);
+                let mut text = format!(
+                    "installed ouro-v2 {} in {} ({} programs), the release unpacked in {}. Whether a newer one is out couldn't be checked: {}. To check later, run `{again}`",
+                    ins.version,
+                    ins.install_dir.display(),
+                    ins.installed_binaries.len(),
+                    ins.from.display(),
+                    ins.lookup_problem,
+                );
+                let mut out = OutcomeBuilder::done("update", &text);
+                out.target = Some(AxRef {
+                    kind: "release".into(),
+                    id: ins.version.clone(),
+                    name: None,
+                });
+                out.postcondition = Postcondition {
+                    checked: true,
+                    holds: Some(true),
+                    how: "read the same release from every unpacked program's build record, copied them all and atomically placed them".into(),
+                };
+                out.data = Some(ins.to_json());
+                let binary = ins.install_dir.join(target.main_binary_name());
+                let invoke = if cfg!(windows) { "& " } else { "" };
+                out.next = vec![
+                    next_step(
+                        format!(
+                            "{invoke}{} --version",
+                            update_word(&binary.to_string_lossy())
+                        ),
+                        "confirm the installed binary version",
+                    ),
+                    next_step(again, "check for a newer release later"),
+                ];
+                restart_onto(&ins.install_dir, None, &mut out, &mut text);
+                ExecResult::Outcome {
+                    outcome: Box::new(out),
+                    text,
+                }
+            }
             Err(problem) => {
-                let code = if problem.contains("SHA-256") {
+                let limited = problem.starts_with(updater::RATE_LIMITED);
+                let code = if limited {
+                    "rate_limited"
+                } else if problem.contains("SHA-256") {
                     "checksum_mismatch"
                 } else {
                     "update_failed"
                 };
                 let check = update_command(p, flag(p, "version"));
-                let fix = if code == "checksum_mismatch" {
+                let fix = if limited {
+                    let check_flag = if has(p, "check") { " --check" } else { "" };
+                    let sign_in = if problem.contains(updater::ANONYMOUS) {
+                        ". To go on now, sign in to GitHub first: `gh auth login`, or set `GITHUB_TOKEN` or `GH_TOKEN`"
+                    } else {
+                        ""
+                    };
+                    format!("run `{check}{check_flag}` again after that{sign_in}")
+                } else if code == "checksum_mismatch" {
                     format!(
                         "retry `{check} --check --json` or verify the release assets on https://github.com/{repo}/releases"
                     )
