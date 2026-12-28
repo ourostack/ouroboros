@@ -27,13 +27,16 @@ defaults:
   run:
     shell: bash
 
+# Merge queue builds ask for ubuntu-26.04, the image ubuntu-latest is, by its own name. Runners are handed out in a separate
+# line for each name, so the queue doesn't wait behind pull requests: a queue job waited 34 minutes in theirs (28 Dec, #3074).
+# Keep pull requests off that name. The other workflows the queue runs do the same.
 jobs:
   # Fails in a minute or two on a release-metadata miss, a syntax error
   # anywhere in src (tests included) or deploy/*.mjs, a type error, or a broken
   # changed test file, instead of at the end of the coverage gate.
   prepass:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -117,7 +120,7 @@ jobs:
     needs: [yield]
     # A skipped yield (every push and merge queue build) must not skip the shards.
     if: ${{ !cancelled() && (needs.yield.result == 'success' || needs.yield.result == 'skipped') && github.event_name != 'schedule' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     # A shard takes 2 minutes, and the slowest of 8,734 took 10. One whose machine is lost only ends here, or up to
     # 5 minutes later when GitHub has to force it, and the merge queue waits for it.
     timeout-minutes: 15
@@ -158,7 +161,7 @@ jobs:
   # so all of it still gates; it just no longer adds to the time after the shards.
   static-checks:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -190,7 +193,7 @@ jobs:
     # reports a failure instead of being skipped (a skipped required check
     # counts as passing).
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - name: Stop when the pre-pass or a shard failed
@@ -243,7 +246,7 @@ jobs:
 
   integration-hermetic:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -307,7 +310,7 @@ jobs:
       - integration-hermetic
       - integration-eval-sandbox
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require both integration lanes
@@ -320,7 +323,7 @@ jobs:
   # required check and stands for both.
   package-e2e-npm:
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 40
     steps:
       - name: Checkout
@@ -353,7 +356,7 @@ jobs:
     needs:
       - package-e2e-npm
     if: ${{ !cancelled() && github.event_name != 'schedule' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'merge_group' && 'ubuntu-26.04' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require the package end-to-end lane
