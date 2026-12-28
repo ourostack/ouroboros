@@ -935,6 +935,7 @@ fn plan(
     machine: Option<&str>,
     now: u64,
     apply: bool,
+    limit: Option<usize>,
 ) -> Result<(HistoryCompaction, Vec<Edit>)> {
     let protected = db.query_row(
         "SELECT count(*) FROM runtime_blobs WHERE key GLOB 'session_history:scheduled:*'",
@@ -975,6 +976,9 @@ fn plan(
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
+        if limit.is_some_and(|n| report.eligible >= n) {
+            break;
+        }
         let id: String = row.get(0)?;
         let raw: String = row.get(1)?;
         let origin: Origin = match serde_json::from_str(&raw) {
@@ -1054,6 +1058,22 @@ fn exclusive(path: &Path) -> Result<Connection> {
     }
 }
 
+/// For a daemon about to open its store. Takes at most `limit` histories, so a large backlog
+/// can't hold up the start; the rest wait for a later one. Leaves a database that still has to be
+/// migrated alone, and never vacuums.
+pub fn compact_offline(
+    root: &Path,
+    machine: Option<&str>,
+    now: u64,
+    limit: usize,
+) -> Result<HistoryCompaction> {
+    let preview = compact(root, machine, now, None, Some(limit))?;
+    match preview.confirmation.as_deref() {
+        Some(token) => compact(root, machine, now, Some(token), Some(limit)),
+        None => Ok(preview),
+    }
+}
+
 /// With no confirmation, inspect only. A confirmation must match this exact plan
 /// recomputed offline; no caller can supply a cutoff or substitute a list of ids.
 pub fn scheduled_history(
@@ -1062,7 +1082,7 @@ pub fn scheduled_history(
     now: u64,
     confirmation: Option<&str>,
 ) -> Result<HistoryCompaction> {
-    compact(root, machine, now, confirmation, true)
+    compact(root, machine, now, confirmation, None)
 }
 
 fn compact(
@@ -1070,7 +1090,7 @@ fn compact(
     machine: Option<&str>,
     now: u64,
     confirmation: Option<&str>,
-    vacuum: bool,
+    offline_limit: Option<usize>,
 ) -> Result<HistoryCompaction> {
     let path = bundle_db_path(root);
     if !present(&root.join("state"), true)? || !path.try_exists().map_err(|e| io_err(&path, e))? {
@@ -1096,6 +1116,9 @@ fn compact(
         crate::query::open_readonly_connection(&path)?
     };
     if crate::schema::supported_version(&db)? != crate::SCHEMA_VERSION {
+        if offline_limit.is_some() {
+            return Ok(HistoryCompaction::default());
+        }
         return Err(invalid("database needs migration"));
     }
     let tx = db.transaction_with_behavior(if apply {
@@ -1103,7 +1126,7 @@ fn compact(
     } else {
         TransactionBehavior::Deferred
     })?;
-    let (mut report, edits) = plan(&tx, root, machine, now, apply)?;
+    let (mut report, edits) = plan(&tx, root, machine, now, apply, offline_limit)?;
     if !apply {
         report.leftovers = leftovers(root);
         return Ok(report);
@@ -1229,7 +1252,7 @@ fn compact(
             [],
             |r| r.get(0),
         )?);
-        if vacuum {
+        if offline_limit.is_none() {
             db.execute_batch("VACUUM")?;
             report.vacuumed = true;
             report.checkpoint_busy =
