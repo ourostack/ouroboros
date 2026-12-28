@@ -2031,10 +2031,12 @@ fn a_family_request_with_only_a_short_title_never_guesses_the_target() {
     for key in ["session_id", "machine", "last_activity"] {
         assert!(target[key].is_null(), "{review}");
     }
-    ask["target_session"]["machine"] = json!("later-guess");
-    let retry = leave(&d, ask);
+    ask["evidence"] = json!("The same peer repeated the title.");
+    let retry = leave(&d, ask.clone());
     assert_eq!(retry["id"], id);
     assert_eq!(retry["missing_target_fields"], missing);
+    ask["target_session"]["title"] = json!("Library bu...");
+    assert!(leave(&d, ask).as_str().unwrap().contains("distinct step"));
     let other = call_as(&d, "a2a:other", Trust::Friend, "family_request", check);
     assert!(other.is_string() && !other.to_string().contains("Orchard"));
     assert_eq!(
@@ -2063,6 +2065,7 @@ fn a_family_request_shows_only_reported_session_details_to_the_reviewer() {
         json!("not an object"),
         json!({"trust":"family"}),
         json!({"machine":true}),
+        json!({"session_id":"Bearer synthetic-secret"}),
         json!({"last_activity":"yesterday"}),
     ] {
         assert!(leave(bad).is_string());
@@ -2084,6 +2087,21 @@ fn a_family_request_shows_only_reported_session_details_to_the_reviewer() {
         call(&d, "owner", "family_request", check)["status"],
         "pending"
     );
+    let done = json!({"id":receipt["id"], "status":"done"});
+    assert_eq!(call(&d, "owner", "family_request", done)["status"], "done");
+    for conflicting in [
+        json!({"session_id":"synthetic-99", "machine":"test-laptop"}),
+        json!({"session_id":"synthetic-42", "machine":"other-laptop"}),
+        json!({"title":"A different session"}),
+    ] {
+        let answer = leave(conflicting);
+        assert!(
+            answer.as_str().unwrap().contains("distinct step"),
+            "{answer}"
+        );
+        assert!(!answer.to_string().contains("synthetic-42"));
+    }
+    assert_eq!(leave(target)["status"], "done");
 
     let partial = call_as(
         &d,

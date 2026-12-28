@@ -47,6 +47,16 @@ impl DaemonTools {
             return Err(help.into());
         }
         let mut target: TargetSession = serde_json::from_value(value.clone()).map_err(|_| help)?;
+        if [&target.session_id, &target.machine]
+            .into_iter()
+            .flatten()
+            .any(|s| self.redactor.contains_secret(s))
+        {
+            return Err(
+                "Omit secrets from `target_session.session_id` and `target_session.machine`."
+                    .into(),
+            );
+        }
         let clean = |text: Option<String>| {
             text.as_deref()
                 .map(str::trim)
@@ -94,8 +104,8 @@ impl DaemonTools {
                 json!({"pending": store.pending_family_requests().map_err(error)?}).to_string(),
             );
         }
-        let id = if family || has_id {
-            required_str(input, "id")?.to_string()
+        let (id, submitted) = if family || has_id {
+            (required_str(input, "id")?.to_string(), None)
         } else {
             let request = FamilyRequest {
                 session: ctx.session_id.clone(),
@@ -109,7 +119,10 @@ impl DaemonTools {
             if given != 3 + usize::from(request.target_session.is_some()) {
                 return Err("Leave `step`, `why`, `evidence` and optionally `target_session`. No work will run.".into());
             }
-            store.leave_family_request(&request).map_err(error)?
+            (
+                store.leave_family_request(&request).map_err(error)?,
+                request.target_session,
+            )
         };
         let mut review = store
             .family_request(&id)
@@ -118,6 +131,21 @@ impl DaemonTools {
                 family || (r.request.session == ctx.session_id && r.request.trust == ctx.trust)
             })
             .ok_or("No such request here. Check the id in the session that left it.")?;
+        // A retried step keeps its evidence, but its receipt cannot stand for another target.
+        if !has_id {
+            let same_target = match (submitted, &review.request.target_session) {
+                (None, None) => true,
+                (Some(new), Some(old)) => {
+                    new.session_id == old.session_id
+                        && new.machine == old.machine
+                        && (new.session_id.is_some() || new.title == old.title)
+                }
+                _ => false,
+            };
+            if !same_target {
+                return Err("This step already has a different or unidentified target. Give a distinct step for the new session.".into());
+            }
+        }
         if has_id && given > 1 {
             if !family {
                 return Err("Only Family can decide. Give just `id` to check your receipt.".into());
