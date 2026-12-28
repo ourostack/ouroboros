@@ -1,0 +1,64 @@
+name: Compare late MCP answers on published 2.0.4 and 2.0.34
+on:
+  push:
+    branches: [probe/mcp-late-reply-3864-34]
+    paths: [.github/workflows/probe-mcp-3864.yml, .github/probe-mcp-3864.py]
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: ubuntu-24.04
+    # Evaluation only, 2026-12-28: bound a hung peer well beyond four short trials.
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: v2-2.0.4
+            revision: c29a9acd80f106fe33fcce9c9b80a95b1327d61a
+            archive: b0be20c4e19081d638706316adae542ef71a8a844c3494b1e674ff6d00ed4676
+            sums: e5046b7773069e2c7997df552f626bbfd1af423d59910a85a13f356920fbfb6f
+          - tag: v2-2.0.34
+            revision: 483fb523f378cd226f5b924f1a335d3898c0e4d2
+            archive: ee42adfce0864892c94f3192d97298925d9f7fe458498dc78a1cd29328607614
+            sums: 1b87967a864cbf7baa2eedbf939bee10ac8952fdc77c9a019cdf673bb6668543
+    name: Observe ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify one published archive before entering the offline namespace
+        shell: bash
+        env:
+          TAG: ${{ matrix.tag }}
+          ARCHIVE: ${{ matrix.archive }}
+          SUMS: ${{ matrix.sums }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/replay/bin"
+          cd "$RUNNER_TEMP/replay"
+          file="ouro-v2-$TAG-x86_64-unknown-linux-gnu.tar.gz"
+          for item in SHA256SUMS.txt "$file"; do
+            curl -fsSL --retry 2 "https://github.com/ourostack/ouroboros/releases/download/$TAG/$item" -o "$item"
+          done
+          printf '%s  %s\n' "$SUMS" SHA256SUMS.txt "$ARCHIVE" "$file" | sha256sum --check -
+          grep -F "  $file" SHA256SUMS.txt | sha256sum --check -
+          sha256sum SHA256SUMS.txt "$file"
+          tar xzf "$file" -C bin --strip-components=1
+          sha256sum bin/ouro-v2
+      - name: Two stdio clients and a synthetic loopback model
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum .github/probe-mcp-3864.py engine/tools/lived-in/run_lived_in.py
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i PATH=/usr/bin:/bin HOME="$2" \
+              python3 -Bu "$3/.github/probe-mcp-3864.py" "$2/bin" "$4" "$5"
+          ' _ "$(id -un)" "$RUNNER_TEMP/replay" "$GITHUB_WORKSPACE" "${{ matrix.tag }}" "${{ matrix.revision }}" | tee observations.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: late-reply-${{ matrix.tag }}
+          path: observations.jsonl
+          if-no-files-found: error
