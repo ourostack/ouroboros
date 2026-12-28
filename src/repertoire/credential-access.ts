@@ -52,12 +52,23 @@ export interface CredentialMeta {
   createdAt: string
 }
 
+export interface CredentialWrite {
+  username?: string
+  password: string
+  notes?: string
+  website?: string
+  combine?: (held: string) => string
+}
+
 export interface CredentialStore {
   get(domain: string): Promise<CredentialMeta | null>
   /** INTERNAL ONLY — used by credential gateways to inject secrets into requests. */
   getRawSecret(domain: string, field: string): Promise<string>
-  /** Without a `website`, an item already there keeps its own. */
-  store(domain: string, data: { username?: string; password: string; notes?: string; website?: string }): Promise<void>
+  /**
+   * Without a `website`, an item already there keeps its own. `combine` gets the password the vault holds at the moment
+   * of writing and returns the one to save instead of `password`; when it throws, nothing is saved.
+   */
+  store(domain: string, data: CredentialWrite): Promise<void>
   list(): Promise<CredentialMeta[]>
   delete(domain: string): Promise<boolean>
   isReady(): boolean
