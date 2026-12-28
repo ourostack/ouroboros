@@ -548,7 +548,48 @@ fn mcp_tool_effect_classification_and_per_server_require_approval() {
     assert!(!own_health.is_error, "{}", own_health.content);
     assert_eq!(own_health.content, "ok");
 
-    drop(mcp);
+    let catalog = ouro_hands::toolset::Hidden::new(Arc::new(mcp), None);
+    for trust in Trust::ALL {
+        let tools = ouro_core::offered_tools(&catalog, trust);
+        let listing = &tools
+            .iter()
+            .find(|d| d.name == "find_tools")
+            .unwrap()
+            .description;
+        let browser = !trust.is_guest();
+        let payments = trust >= Trust::Friend;
+        assert_eq!(listing.contains("mcp__browser__"), browser);
+        assert_eq!(listing.contains("mcp__payments__browser_tabs"), payments);
+        for input in [
+            json!({"need":"tabs"}),
+            json!({"names":["mcp__browser__browser_tabs","mcp__payments__browser_tabs","browser","payments"]}),
+        ] {
+            let search = ToolCall {
+                input,
+                ..call("find_tools")
+            };
+            let found = catalog.execute(&search, &tool_ctx(trust));
+            assert_eq!(found.is_error, !payments, "{trust:?}: {found:?}");
+            for (server, visible) in [("browser", browser), ("payments", payments)] {
+                let name = format!("mcp__{server}__browser_tabs");
+                assert_eq!(
+                    found.content.contains(&name),
+                    visible,
+                    "{trust:?}: {found:?}"
+                );
+                assert_eq!(
+                    found.media.iter().any(|b| matches!(b,
+                        ouro_core::ContentBlock::ToolReference { tool_name } if tool_name == &name
+                    )),
+                    visible
+                );
+                if !visible {
+                    assert!(!found.content.contains(&format!("\"name\":\"{server}\"")));
+                }
+            }
+        }
+    }
+    drop(catalog);
 
     // Verify full Daemon turn execution: default server completes immediately while
     // `requireApproval: true` server suspends for digest-bound approval!

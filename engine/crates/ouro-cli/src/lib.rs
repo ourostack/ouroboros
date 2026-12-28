@@ -633,7 +633,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "ax usage",
         aliases: &[],
-        summary: "Show how this agent used each of its surfaces (tools, MCP tools, CLI commands, skills, prompt sections): calls, errors, retries, abandonments and time to success, least-used first",
+        summary: "Show tool searches and what the agent used afterward, plus calls, errors, retries, abandonments and time to success for tools, commands, skills and prompt sections, least-used first",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -880,7 +880,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "memory search",
         aliases: &[],
-        summary: "Search what the agent remembers as its recall_memory tool does: newest first, older entries marked, cited, secrets redacted",
+        summary: "Search what the agent remembers as its look_up tool does: newest first, older entries marked, cited, secrets redacted",
         effect: AxEffect::Private,
         read_only: true,
         protocol: false,
@@ -5217,6 +5217,10 @@ fn execute_for_bundle(
                     name: d.name,
                 })
                 .collect();
+            declared.push(Surface {
+                kind: "tool".into(),
+                name: "find_tools".into(),
+            });
             declared.extend(COMMANDS.iter().map(|c| Surface {
                 kind: "cli".into(),
                 name: c.name.into(),
@@ -5267,8 +5271,13 @@ fn execute_for_bundle(
                 Ok((surfaces, since)) => {
                     let unused = surfaces.iter().filter(|u| u.calls == 0).count();
                     let failing = surfaces.iter().filter(|u| u.errors > 0).count();
+                    let searches = surfaces
+                        .iter()
+                        .find(|u| u.kind == "tool" && u.name == "find_tools")
+                        .map_or(0, |u| u.calls);
+                    let uses: u64 = surfaces.iter().map(|u| u.after_search).sum();
                     let text = format!(
-                        "ax usage {agent}: {} surface(s) over {days} day(s), counted since {}; {unused} unused, {failing} with errors",
+                        "ax usage {agent}: {} surface(s) over {days} day(s), counted since {}; {unused} unused, {failing} with errors; searches: {searches}, tools used after search: {uses}",
                         surfaces.len(),
                         since.as_deref().unwrap_or("never")
                     );
@@ -5283,7 +5292,9 @@ fn execute_for_bundle(
                         holds: Some(true),
                         how: "read the usage ledger in state/ouro.db and joined it with the declared tools and commands".into(),
                     };
-                    out.data = Some(json!({ "days": days, "since": since, "surfaces": surfaces }));
+                    out.data = Some(
+                        json!({ "days": days, "since": since, "surfaces": surfaces, "searches": searches, "uses_after_search": uses }),
+                    );
                     ExecResult::Outcome {
                         outcome: Box::new(out),
                         text,
