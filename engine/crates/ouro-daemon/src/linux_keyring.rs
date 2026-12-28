@@ -26,7 +26,7 @@ fn slot(service: &str, account: &str) -> Slot {
         id: format!("{service}:{account}"),
         noun: "provider credential",
         label: "Ouroboros Provider Credential".into(),
-        reseal: "store the credential again here with `ouro-v2 auth`",
+        reseal: "store the credential again here with `ouro-v2 auth`, or, if the agent hasn't been made yet, delete that file",
     }
 }
 
@@ -298,6 +298,10 @@ mod tests {
         std::fs::write(&sealed_files(dir.path())[0], "{}").unwrap();
         let why = keyring.get(SERVICE, ACCOUNT, None).unwrap_err();
         assert!(why.contains("ouro-v2 auth"), "{why}");
+        // `ouro-v2 hatch` stops on this before there is an agent to run `auth` for.
+        let file = sealed_files(dir.path()).remove(0);
+        assert!(why.contains(file.to_str().unwrap()), "{why}");
+        assert!(why.contains("delete that file"), "{why}");
     }
 
     #[test]
