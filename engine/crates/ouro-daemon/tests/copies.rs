@@ -5498,7 +5498,9 @@ mod only_one_has {
         let answered = |texts: usize| {
             for _ in 0..20 {
                 if sent.lock().unwrap().len() < texts {
-                    w.pass(15 * SECOND, &up);
+                    // The host asks every 2 real seconds whether it may answer, and two minutes
+                    // unasked on this clock would start its wait again.
+                    w.pass_for_chats(30 * SECOND, &up);
                 }
             }
         };
