@@ -75,14 +75,8 @@ describe("observability/sinks", () => {
     const sink = createNdjsonFileSink(filePath)
     sink({ ts: "2026-03-02T17:00:00.000Z", level: "info", event: "durable.directory_failure", trace_id: "trace-1", component: "entrypoints", message: "durable", meta: {} })
 
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      try {
-        if (readFileSync(filePath, "utf8").length > 0) break
-      } catch {
-        // File write is asynchronous; retry briefly.
-      }
-      await new Promise((resolve) => setTimeout(resolve, 5))
-    }
+    // A readable line isn't enough: the write still has its own sync to do, and the move would fail that one instead.
+    await sink.barrier()
     renameSync(dir, movedDir)
 
     await expect(sink.barrier()).rejects.toThrow()
