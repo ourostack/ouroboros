@@ -613,6 +613,7 @@ impl TurnRunner for DaemonTurnRunner {
             Err(crate::DaemonError::Turn(ouro_core::turn::TurnError::Model(
                 ouro_core::ModelError::SignInRefused { .. },
             ))) if self.daemon.stopping.is_cancelled() => TurnReply::Deferred,
+            Err(crate::DaemonError::ApprovalStillWaits) => TurnReply::Deferred,
             Err(err) => reply_from_error(err),
         };
         ResumeReply {

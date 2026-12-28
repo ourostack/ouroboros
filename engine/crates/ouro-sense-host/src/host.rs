@@ -3070,20 +3070,19 @@ impl Host {
             let session_id = ctx.session_id.clone();
             return self.run_model(ctx, &ck, &session_id, brief, Vec::new());
         }
-        // A replay applies what its first attempt decided on a card, and never decides again:
-        // by now the card it answered is let go.
-        if ctx.attempt > 1 {
-            #[cfg(not(windows))]
-            let decided = match self.decisions().decided(&ctx.job.key) {
-                Ok(decided) => decided,
-                Err(e) => {
-                    self.decision_store_failed("replay", &e);
-                    return false;
-                }
-            };
-            if let Some(Decided::Approval(approved)) = decided {
-                return self.replay_approval(ctx, &ck, approved);
+        // A replay applies what an earlier attempt decided on a card, and never decides again: by
+        // now the card it answered is let go. The record tells, not the attempt's number, which a
+        // deferred turn gives back.
+        #[cfg(not(windows))]
+        let decided = match self.decisions().decided(&ctx.job.key) {
+            Ok(decided) => decided,
+            Err(e) => {
+                self.decision_store_failed("replay", &e);
+                return false;
             }
+        };
+        if let Some(Decided::Approval(approved)) = decided {
+            return self.replay_approval(ctx, &ck, approved);
         }
         let mut text = String::new();
         let mut answer: Option<(String, String, Decision)> = None;

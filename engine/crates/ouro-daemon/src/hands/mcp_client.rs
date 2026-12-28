@@ -120,6 +120,13 @@ pub fn exposed_name(server: &str, tool: &str) -> String {
     format!("{}_{suffix}", &full[..MAX_TOOL_NAME - 9])
 }
 
+/// Whether a tool called `exposed` can be one of `server`'s, going by [`exposed_name`]. Two servers
+/// can both match when one's name begins with the other's and two underscores.
+pub(crate) fn names_server(exposed: &str, server: &str) -> bool {
+    let prefix = exposed_name(server, "");
+    exposed.starts_with(&prefix[..prefix.len().min(MAX_TOOL_NAME - 9)])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpEntryTransport {
     Stdio {
