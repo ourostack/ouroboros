@@ -563,8 +563,23 @@ impl TwoStepModel {
     }
 }
 
+/// What the models here answer when a turn that is about to end shows them the person's words
+/// again: nothing more.
+fn nothing_more(req: &ModelRequest) -> Option<ModelStream> {
+    let last = req.messages.last()?.text();
+    let events = [
+        ModelEvent::TextDelta("NO_REPLY".into()),
+        ModelEvent::Stop(StopReason::EndTurn),
+    ];
+    last.contains(ouro_core::waiting::LOOK_AGAIN)
+        .then(|| Box::new(events.into_iter().map(Ok)) as ModelStream)
+}
+
 impl ModelExecutor for TwoStepModel {
     fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        if let Some(end) = nothing_more(req) {
+            return Ok(end);
+        }
         let nth = {
             let mut asked = self.asked.lock().unwrap();
             asked.push(req.messages.clone());
@@ -690,6 +705,9 @@ impl AnsweringModel {
 
 impl ModelExecutor for AnsweringModel {
     fn complete(&self, req: &ModelRequest, _: &CancelToken) -> Result<ModelStream, ModelError> {
+        if let Some(end) = nothing_more(req) {
+            return Ok(end);
+        }
         self.asked.lock().unwrap().push(req.messages.clone());
         let calls = req.messages.iter().filter(|m| m.has_tool_use()).count();
         let to = json!({"sense": "imessage", "conversation_id": "sam", "text": ANSWER});

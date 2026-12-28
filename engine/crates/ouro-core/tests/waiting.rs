@@ -9,7 +9,7 @@ use ouro_core::policy::*;
 use ouro_core::redact::SecretRedactor;
 use ouro_core::telemetry::*;
 use ouro_core::turn::*;
-use ouro_core::waiting::{NOT_SENT, Wait, Waiting};
+use ouro_core::waiting::{LOOK_AGAIN, NOT_SENT, Wait, Waiting};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,7 @@ impl ModelExecutor for Steps {
     }
 }
 
-/// `send_message` (fails when its input says `fail`) and `shell`; logs every call that ran.
+/// `send_message` (fails when its input says `fail`), `shell` and `rest`; logs every call that ran.
 #[derive(Default)]
 struct Tools {
     ran: Mutex<Vec<String>>,
@@ -47,6 +47,10 @@ impl ToolExecutor for Tools {
             ToolDescriptor::new("send_message", "send", json!({}))
                 .with_effect(Effect::Write, false),
             ToolDescriptor::new("shell", "run", json!({})).with_effect(Effect::Write, false),
+            ToolDescriptor::new("track_promise", "save", json!({}))
+                .with_effect(Effect::Write, false),
+            ToolDescriptor::new("rest", "end the turn", json!({})),
+            ToolDescriptor::new("pay", "pay", json!({})).with_effect(Effect::Consequential, true),
         ]
     }
 
@@ -68,6 +72,7 @@ fn ari(streams: bool) -> Waiting {
         conversation_id: "c1".into(),
         streams,
         wrote: false,
+        guest: false,
     }
 }
 
@@ -384,4 +389,417 @@ fn a_cut_off_text_that_goes_nowhere_is_finished_and_then_handed_back() {
     let handed = handed(&history);
     assert!(handed[1].starts_with("[harness: cut off]"), "{handed:?}");
     assert_eq!(handed[2..], ["is at 4.", NOT_SENT, "NO_REPLY"]);
+}
+
+/// A turn that is shown "go" again before it ends. An `Err` step fails the model call.
+struct Look {
+    waiting: Waiting,
+    history: Vec<Message>,
+    steps: Vec<Result<Vec<ModelEvent>, ModelError>>,
+    step_budget: Option<u32>,
+    /// The model call during which they write again.
+    wrote_again: Option<usize>,
+}
+
+impl Look {
+    fn new(steps: Vec<Result<Vec<ModelEvent>, ModelError>>) -> Self {
+        Self {
+            waiting: ari(false),
+            history: Vec::new(),
+            steps,
+            step_budget: None,
+            wrote_again: None,
+        }
+    }
+
+    /// Its final text, history, the calls that ran and what streamed.
+    fn run(self) -> (String, Vec<Message>, Vec<String>, String) {
+        struct Script {
+            steps: Mutex<VecDeque<Result<Vec<ModelEvent>, ModelError>>>,
+            until: Mutex<Option<usize>>,
+        }
+        impl ModelExecutor for Script {
+            fn complete(
+                &self,
+                _: &ModelRequest,
+                turn: &CancelToken,
+            ) -> Result<ModelStream, ModelError> {
+                let mut until = self.until.lock().unwrap();
+                if *until == Some(0) {
+                    turn.steer_said("and milk?", Vec::new(), 1);
+                }
+                *until = until.and_then(|n| n.checked_sub(1));
+                let events = self
+                    .steps
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("one call too many")?;
+                Ok(Box::new(events.into_iter().map(Ok)))
+            }
+        }
+        let model = Script {
+            steps: Mutex::new(self.steps.into()),
+            until: Mutex::new(self.wrote_again),
+        };
+        let tools = Tools::default();
+        let clock = ManualClock::new(0);
+        let (hooks, policy, approvals, sink) = (
+            Hooks::empty(),
+            PolicyEngine::default(),
+            MemoryApprovalStore::default(),
+            MemorySink::default(),
+        );
+        let (redactor, rng, cancel) =
+            (SecretRedactor::new(), SeqRng::default(), CancelToken::new());
+        let deps = TurnDeps {
+            model: &model,
+            tools: &tools,
+            hooks: &hooks,
+            policy: &policy,
+            approvals: &approvals,
+            telemetry: &sink,
+            redactor: &redactor,
+            clock: &clock,
+            rng: &rng,
+            cancel: &cancel,
+        };
+        let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");
+        cfg.waiting = Some(self.waiting);
+        cfg.rest_enabled = true;
+        cfg.chat = Some(json!("c1"));
+        cfg.step_budget = self.step_budget;
+        let mut history = self.history;
+        let mut shown = String::new();
+        let theirs = |history: &[Message]| {
+            let looked = history.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text, .. } if text.starts_with(LOOK_AGAIN))
+                })
+            });
+            if looked {
+                Vec::new()
+            } else {
+                vec!["go".into()]
+            }
+        };
+        let mut show = |piece: &str| shown.push_str(piece);
+        let observer = TurnObserver {
+            on_delta: Some(&mut show),
+            their_words: Some(&theirs),
+            ..TurnObserver::default()
+        };
+        let opening = Message::user_text(if history.is_empty() { "go" } else { GO_ON });
+        let out = run_turn_observed(&deps, &cfg, &mut history, opening, observer).unwrap();
+        let TurnOutcome::Completed { text, .. } = out else {
+            panic!("{out:?}");
+        };
+        assert!(
+            model.steps.lock().unwrap().is_empty(),
+            "a step was not used"
+        );
+        let ran = tools.ran.lock().unwrap().clone();
+        (text, history, ran, shown)
+    }
+}
+
+fn rest(id: &str) -> (&str, &'static str, Value) {
+    (id, "rest", json!({"reason": "answered"}))
+}
+
+#[test]
+fn a_reply_goes_out_whole_with_what_a_second_look_adds() {
+    let steps = vec![
+        Ok(says("The van is back at 10.")),
+        Ok(says("Marek comes Wednesday.")),
+    ];
+    let (text, history, _, shown) = Look::new(steps).run();
+    assert_eq!(text, "The van is back at 10.\n\nMarek comes Wednesday.");
+    assert_eq!(shown, "The van is back at 10.");
+    assert!(
+        history[2]
+            .text()
+            .contains("Ari wrote:\n- \"go\"\nYour reply goes out")
+    );
+    // A restart after the turn ended finds the same reply, and an earlier turn's isn't in it.
+    let later = [
+        &history[..],
+        &[Message::user_text("and?"), Message::assistant_text("Yes.")],
+    ]
+    .concat();
+    assert_eq!(finished_reply(&history), Some(text));
+    assert_eq!(finished_reply(&later).as_deref(), Some("Yes."));
+
+    // What it wrote beside a call is part of the reply, and the rest that ends it isn't recorded.
+    let steps = vec![
+        Ok(says("Lovely.")),
+        Ok(calls("Marek comes Wednesday.", &[shell("save")])),
+        Ok(calls("", &[rest("r")])),
+    ];
+    let (text, history, ran, _) = Look::new(steps).run();
+    assert_eq!(text, "Lovely.\n\nMarek comes Wednesday.");
+    assert_eq!(ran, ["save"]);
+    assert_eq!(finished_reply(&history), Some(text));
+}
+
+#[test]
+fn a_reply_written_again_in_a_second_look_goes_out_once() {
+    for (again, whole) in [
+        ("Yes. ", "Yes."),
+        ("Yes.\n\nMarek has the key.", "Yes.\n\nMarek has the key."),
+        ("Yes. And no.", "Yes.\n\nYes. And no."),
+    ] {
+        let (text, history, ..) = Look::new(vec![Ok(says("Yes.")), Ok(says(again))]).run();
+        assert_eq!(text, whole);
+        assert_eq!(finished_reply(&history).as_deref(), Some(whole));
+    }
+}
+
+#[test]
+fn a_rest_that_also_does_something_still_runs_after_a_reply() {
+    let react = ("r", "rest", json!({"reason": "answered", "react": "heart"}));
+    let steps = vec![Ok(says("Lovely.")), Ok(calls("", &[react]))];
+    let (text, history, ran, _) = Look::new(steps).run();
+    assert_eq!((text.as_str(), ran), ("Lovely.", vec!["r".to_string()]));
+    assert_eq!(finished_reply(&history).as_deref(), Some("Lovely."));
+}
+
+#[test]
+fn a_second_look_that_adds_nothing_leaves_nothing_in_the_conversation() {
+    let looked = |history: &[Message]| history.iter().any(|m| m.text().contains(LOOK_AGAIN));
+    let failed = || Err(ModelError::Invalid("down".into()));
+    for end in [
+        Ok(calls("", &[rest("r")])),
+        Ok(says("NO_REPLY")),
+        Ok(says("Yes.")),
+        failed(),
+    ] {
+        let (text, history, ..) = Look::new(vec![Ok(says("Yes.")), end]).run();
+        assert_eq!(text, "Yes.");
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert_eq!(finished_reply(&history), Some(text));
+    }
+    // A put-off rest leaves only the one that ran, with what it did.
+    let react = (
+        "r2",
+        "rest",
+        json!({"reason": "answered", "react": "heart"}),
+    );
+    let steps = vec![Ok(calls("", &[rest("r1")])), Ok(calls("", &[react]))];
+    let (_, history, ran, _) = Look::new(steps).run();
+    assert_eq!((history.len(), ran), (3, vec!["r2".to_string()]));
+    assert_eq!(history[1].tool_uses()[0].0, "r2");
+    // One that did something stays, as does a rest beside a call that ran.
+    for steps in [
+        vec![
+            Ok(says("Yes.")),
+            Ok(calls("", &[shell("save")])),
+            Ok(calls("", &[rest("r")])),
+        ],
+        vec![
+            Ok(calls("", &[shell("save"), rest("r1")])),
+            Ok(calls("", &[rest("r2")])),
+        ],
+    ] {
+        let (_, history, ran, _) = Look::new(steps).run();
+        assert!(looked(&history), "{history:?}");
+        assert!(ran.contains(&"save".to_string()));
+    }
+}
+
+#[test]
+fn a_rest_waits_for_one_second_look() {
+    let steps = vec![
+        Ok(calls("", &[word("w", false), rest("r1")])),
+        Ok(calls("", &[word("more", false)])),
+        Ok(calls("", &[rest("r2")])),
+    ];
+    let (text, history, ran, _) = Look::new(steps).run();
+    assert_eq!(ran, ["w", "more", "r2"]);
+    assert_eq!(text, ouro_core::SILENT_REPLY);
+    assert_eq!(
+        finished_reply(&history).as_deref(),
+        Some(ouro_core::SILENT_REPLY)
+    );
+}
+
+#[test]
+fn a_text_after_a_word_gets_the_hand_back_and_the_second_look_together() {
+    let steps = vec![
+        Ok(calls("", &[word("w", false)])),
+        Ok(says("Your flight is at 4.")),
+        Ok(calls("", &[word("answer", false)])),
+        Ok(calls("", &[rest("r")])),
+    ];
+    let (text, history, ran, _) = Look::new(steps).run();
+    assert_eq!(ran, ["w", "answer", "r"]);
+    assert_eq!(text, ouro_core::SILENT_REPLY);
+    let back = &history[4].content;
+    assert!(
+        matches!(&back[..], [ContentBlock::Text { text: a, .. }, ContentBlock::Text { text: b, .. }]
+        if a == NOT_SENT && b.starts_with(LOOK_AGAIN)),
+        "{back:?}"
+    );
+}
+
+#[test]
+fn a_finished_reply_goes_out_whatever_the_second_look_sends() {
+    let steps = vec![
+        Ok(says("The van is back at 10.")),
+        Ok(calls("", &[word("w", false)])),
+        Ok(calls("", &[rest("r")])),
+    ];
+    let (text, history, ran, _) = Look::new(steps).run();
+    assert_eq!(
+        (text.as_str(), ran),
+        ("The van is back at 10.", vec!["w".into()])
+    );
+    assert_eq!(held_reply(&history), Some(text));
+    assert!(lines(&history).is_empty(), "nobody is still waiting for it");
+}
+
+#[test]
+fn a_finished_reply_does_not_wait_for_an_approval() {
+    let steps = vec![
+        Ok(says("Lovely.")),
+        Ok(calls("", &[("p", "pay", json!({"amount": 5}))])),
+        Ok(says("Shall I pay Marek?")),
+    ];
+    let (text, _, ran, _) = Look::new(steps).run();
+    assert_eq!(text, "Lovely.\n\nShall I pay Marek?");
+    assert!(ran.is_empty());
+}
+
+#[test]
+fn someone_who_writes_again_gets_the_finished_reply_first() {
+    let save = || calls("", &[("p", "track_promise", json!({"words": "milk"}))]);
+    // While it wrote the reply, and while it looked: the look has its one step either way.
+    for wrote_again in [0, 1] {
+        let mut look = Look::new(vec![Ok(says("The van is back at 10.")), Ok(save())]);
+        look.wrote_again = Some(wrote_again);
+        let (text, history, ran, _) = look.run();
+        assert_eq!(text, "The van is back at 10.");
+        assert_eq!(ran, ["p"], "the ask is saved");
+        // Unread, so the host gives it a turn of its own.
+        assert!(!history.iter().any(|m| m.text().contains("and milk?")));
+    }
+    let failed = Err(ModelError::Invalid("down".into()));
+    let mut look = Look::new(vec![Ok(says("The van is back at 10.")), failed]);
+    look.wrote_again = Some(0);
+    assert_eq!(look.run().0, "The van is back at 10.");
+    let cut = vec![
+        ModelEvent::TextDelta("Marek has ".into()),
+        ModelEvent::Stop(StopReason::MaxTokens),
+    ];
+    let steps = [says("The van is back at 10."), cut, says("the key.")];
+    let mut look = Look::new(steps.map(Ok).into());
+    look.wrote_again = Some(0);
+    assert_eq!(look.run().0, "The van is back at 10.\n\nMarek has the key.");
+}
+
+#[test]
+fn a_heart_goes_out_when_the_second_look_fails() {
+    let react = ("r", "rest", json!({"reason": "answered", "react": "heart"}));
+    let failed = Err(ModelError::Invalid("down".into()));
+    let (text, history, ran, _) = Look::new(vec![Ok(calls("", &[react])), failed]).run();
+    assert_eq!(text, ouro_core::SILENT_REPLY);
+    assert_eq!(ran.len(), 1);
+    let (_, name, input) = history[history.len() - 2].tool_uses()[0];
+    assert_eq!((name, &input["react"]), ("rest", &json!("heart")));
+}
+
+/// Their next message can share a message with the hand-back, in a group too.
+#[test]
+fn an_answer_to_what_they_said_after_a_hand_back_is_not_lost() {
+    let mut group = ari(false);
+    group.who = None;
+    let (history, ran) = run_hearing(
+        Some(group),
+        false,
+        vec![
+            (1_000, calls("", &[word("w", false)])),
+            (2_000, says("Your flight is at 4.")),
+            (3_000, says("NO_REPLY")),
+        ],
+        &[2_000],
+    );
+    assert_eq!(ran, ["w"]);
+    assert!(history[4].text().contains("and this"), "{:?}", history[4]);
+    let (history, _) = run_hearing(
+        Some(Waiting {
+            who: None,
+            ..ari(false)
+        }),
+        false,
+        vec![
+            (1_000, calls("", &[word("w", false)])),
+            (2_000, says("Your flight is at 4.")),
+            (3_000, says("And yes to this.")),
+            (4_000, says("NO_REPLY")),
+        ],
+        &[2_000],
+    );
+    assert!(history[6].text().starts_with(NOT_SENT), "{:?}", history[6]);
+}
+
+#[test]
+fn a_failed_second_look_changes_nothing() {
+    let reply = || Ok(says("The van is back at 10."));
+    let failed = Err(ModelError::Invalid("down".into()));
+    let (text, ..) = Look::new(vec![reply(), failed]).run();
+    assert_eq!(text, "The van is back at 10.");
+    // An empty answer has nothing to add, and the last step a turn may take is its reply.
+    let (text, ..) = Look::new(vec![reply(), Ok(says(""))]).run();
+    assert_eq!(text, "The van is back at 10.");
+    let last = Look {
+        step_budget: Some(1),
+        ..Look::new(vec![reply()])
+    };
+    let (text, history, ..) = last.run();
+    assert_eq!(
+        (text.as_str(), history.len()),
+        ("The van is back at 10.", 2)
+    );
+}
+
+#[test]
+fn a_restart_during_the_second_look_keeps_the_reply() {
+    let (_, mut history, ..) = Look::new(vec![
+        Ok(says("The van is back at 10.")),
+        Ok(says("Marek comes Friday.")),
+    ])
+    .run();
+    // Stopped before the second look's answer was saved.
+    let looked = history
+        .iter()
+        .rposition(|m| m.text().starts_with(LOOK_AGAIN))
+        .unwrap();
+    history.truncate(looked + 1);
+    assert_eq!(finished_reply(&history), None);
+    let again = Look {
+        history,
+        ..Look::new(vec![Ok(says("Marek comes Wednesday."))])
+    };
+    let (text, _, _, shown) = again.run();
+    assert_eq!(text, "The van is back at 10.\n\nMarek comes Wednesday.");
+    assert_eq!(shown, "The van is back at 10.");
+}
+
+#[test]
+fn a_guest_is_told_the_way_to_keep_an_ask_that_a_guest_has() {
+    let theirs = ["go".to_string()];
+    let kit = Waiting {
+        guest: true,
+        ..ari(false)
+    };
+    let look = kit.look_again(&theirs, true, false, false).unwrap();
+    assert!(
+        look.contains("schedule_task") && !look.contains("track_promise"),
+        "{look}"
+    );
+    let nora = ari(false).look_again(&theirs, true, false, false).unwrap();
+    assert!(
+        nora.contains("track_promise") && !nora.contains("schedule_task"),
+        "{nora}"
+    );
 }
