@@ -17,7 +17,8 @@
 //! has run for [`DARK_AFTER`] checks has only lost its link.
 //!
 //! While an upgrade is running on the peer's machine it isn't called dark yet, for up to
-//! [`READ_EVERY`], so a planned ship wakes nobody and one that hangs still does. When the peer
+//! [`READ_EVERY`], and while its own daemon is being restarted there, for up to [`RESTART_TAKES`].
+//! So planned work wakes nobody and work that hangs still does. When the peer
 //! answers again the log gets `a2a <peer> back <machine>`, and a wake that hasn't started is
 //! cancelled. What it last saw is kept in `state/events/a2a-peers.json`, so a restart neither
 //! repeats a wake nor misses one.
@@ -53,6 +54,11 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often each peer's doctor is read. Slugger and Ouroboros chose 30 minutes for the scripts
 /// this replaces (2026-12-22): soon enough to help, rare enough not to load the peer.
 pub const READ_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How long a peer may be silent while it is being restarted. The agent fixing
+/// ourostack/ouroboros#4492 chose 15 minutes on 2026-12-28, a guess: `ouro-v2 restart` gives a new
+/// daemon 11 minutes to answer before it starts over, and stopping the old one takes up to a few.
+/// One whose daemon never answers goes on for good, so without a limit it would hide an outage.
+pub const RESTART_TAKES: Duration = Duration::from_secs(15 * 60);
 /// How long what is red stays so before it is said again. Lane harness-small-fixes chose 6 hours
 /// on 2026-12-24 from Slugger's "a few hours": a turn that did nothing about it isn't the last
 /// word, and four wakes a day for one fault is still little. A guess, not measured.
@@ -221,14 +227,42 @@ pub fn told(root: &Path, peers: &[&str], now_ms: u64) -> std::io::Result<()> {
 /// Reads the doctor of an agent, given its machine and its name, as its lines.
 pub type ReadDoctor<'a> = &'a dyn Fn(&str, &str) -> Result<Vec<Value>, String>;
 
-/// Whether an Ouro upgrade is running on `host`, by its process list over ssh. A machine that
-/// can't be asked counts as no.
-pub fn upgrading(host: &str) -> bool {
+/// The command lines running on `host`, one a line, asked over ssh. A machine that can't be asked
+/// has none.
+pub fn commands_on(host: &str) -> String {
     let mut cmd = Command::new("ssh");
     cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host])
         .arg("ps -axo args || ps -eo args");
     crate::credentials::output_by(&mut cmd, Some(Instant::now() + READ_TIMEOUT))
-        .is_ok_and(|out| names_an_upgrade(&String::from_utf8_lossy(&out.stdout)))
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// How long `agent` may be silent for the planned work among these command lines.
+fn planned(commands: &str, agent: &str) -> Duration {
+    if names_an_upgrade(commands) {
+        READ_EVERY
+    } else if names_a_restart(commands, agent) {
+        RESTART_TAKES
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Whether one of these command lines is the process that replaces `agent`'s daemon: what
+/// `ouro-v2 restart` hands to launchd, or starts apart from itself.
+pub fn names_a_restart(commands: &str, agent: &str) -> bool {
+    let bundle = format!("{agent}.ouro");
+    commands.lines().any(|line| {
+        let Some((program, rest)) = line.split_once(" restart --bundle ") else {
+            return false;
+        };
+        let path = rest.split_once(" --replacing ").map(|(path, _)| path);
+        let name = path.and_then(|path| path.rsplit('/').next());
+        program.contains("ouro")
+            && !program.contains(char::is_whitespace)
+            && name.is_some_and(|name| name.eq_ignore_ascii_case(&bundle))
+    })
 }
 
 /// Whether one of these command lines is Ouro's `upgrade`, `update` or `rollback`, run directly or by `node`.
@@ -401,13 +435,13 @@ pub fn peers(bundle_root: &Path) -> Vec<Peer> {
 
 /// The event line for one check of `peer`, if its state flipped, updating `seen`. From the check
 /// before it can be called dark, `daemon` asks its machine whether its daemon runs ([`daemon_there`]) and
-/// `upgrading` whether an upgrade is running there.
+/// `commands` what is running there ([`commands_on`]), for planned work that explains the silence.
 pub fn observe(
     seen: &mut Seen,
     peer: &Peer,
     answered: bool,
     daemon: &dyn Fn() -> Option<bool>,
-    upgrading: &dyn Fn(&str) -> bool,
+    commands: &dyn Fn(&str) -> String,
 ) -> Option<String> {
     let line = |what: &str| Some(format!("a2a {} {what} {}", peer.name, peer.host));
     if answered {
@@ -440,7 +474,11 @@ pub fn observe(
     if seen.misses < DARK_AFTER {
         return None;
     }
-    let shipping = |misses: u32| CHECK_EVERY * misses < READ_EVERY && upgrading(&peer.host);
+    let agent = seen.agent.clone().unwrap_or_else(|| peer.name.clone());
+    let shipping = |misses: u32| {
+        let silent = CHECK_EVERY * misses;
+        silent < READ_EVERY && silent < planned(&commands(&peer.host), &agent)
+    };
     let hold = DARK_AFTER << seen.flips.min(MOST_DOUBLINGS);
     // One that was down comes back daemon first, so its senses get time to follow.
     let up = if seen.dark { hold } else { SETTLED };
@@ -523,6 +561,11 @@ pub fn recovery(
          this machine goes through to reach it, and whether your other peers answer",
         peer.card_url
     );
+    let hung = format!(
+        "A restart still running after {} minutes has hung: `state/restart.log` in the agent's \
+         bundle there says why.",
+        RESTART_TAKES.as_secs() / 60
+    );
     // Known only by a `url` that goes through this machine.
     let unnamed = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]");
     match fault {
@@ -544,14 +587,14 @@ pub fn recovery(
                  daemon. So look on {there}: `ouro-v2 status` and `ouro-v2 doctor` there say what is \
                  wrong. If an upgrade or restart of the agent is running, let it finish and check \
                  again. If its daemon runs, leave that and its work alone and mend the a2a sense; \
-                 restart the daemon only if it isn't running."
+                 restart the daemon only if it isn't running. {hung}"
             );
         }
         Fault::Daemon => {
             return format!(
                 "{host} answered ssh and said the agent's daemon isn't running. If an upgrade or \
                  restart of the agent is running there, let it finish and check again; if not, \
-                 restart the agent's daemon."
+                 restart the agent's daemon. {hung}"
             );
         }
         Fault::Unknown if unnamed => {
@@ -637,14 +680,14 @@ fn plain(name: &str) -> Option<String> {
 
 /// Checks every peer once with `probe` (`Ok` when its card answered), writes the lines for
 /// those that flipped, wakes the agent for each that went dark or whose link broke (`runs` is
-/// [`daemon_there`], `upgrading` as in [`observe`], `kvm` as in [`recovery`]), cancels that wake if
+/// [`daemon_there`], `commands` as in [`observe`], `kvm` as in [`recovery`]), cancels that wake if
 /// the peer is back, or turns out to have the other fault, before it starts, wakes it for each whose own `doctor`, by its machine and agent, has a line that turned red, and keeps
 /// what it saw. Returns the lines written.
 pub fn check(
     daemon: &Daemon,
     probe: &dyn Fn(&Peer) -> Result<Value, String>,
     runs: &dyn Fn(&str, &str) -> Option<bool>,
-    upgrading: &dyn Fn(&str) -> bool,
+    commands: &dyn Fn(&str) -> String,
     kvm: &dyn Fn(&str) -> bool,
     doctor: ReadDoctor<'_>,
 ) -> std::io::Result<Vec<String>> {
@@ -687,7 +730,10 @@ pub fn check(
             }
         }
         seen.sense_alone = result.as_ref().is_err_and(|why| why == SENSE_ALONE);
-        let on = |host: &str| tailnet.get(host) != Some(&false) && upgrading(host);
+        let on = |host: &str| match tailnet.get(host) {
+            Some(false) => String::new(),
+            _ => commands(host),
+        };
         // Only a machine its own card named: the one in its `url` can be this one, as a proxy.
         // A record from before the agent was kept has only the name in the peers file, a guess, so
         // only a daemon that runs by that name counts.
@@ -861,7 +907,7 @@ pub fn spawn(daemon: Arc<Daemon>, stop: Arc<(Mutex<bool>, Condvar)>) {
                     &daemon,
                     &probe_card,
                     &daemon_there,
-                    &upgrading,
+                    &commands_on,
                     &kvm_here,
                     &read_doctor,
                 ) {

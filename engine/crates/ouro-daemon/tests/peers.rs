@@ -6,9 +6,9 @@ use ouro_arc::{events_log_path, parse_iso8601_utc_ms};
 use ouro_core::ManualClock;
 use ouro_daemon::Daemon;
 use ouro_daemon::senses::peers::{
-    CHECK_EVERY, DARK_AFTER, Fault, Peer, READ_EVERY, SAY_AGAIN, Seen, check, daemon_answers,
-    dark_prompt, doctor_said, names_an_upgrade, observe, peers, probe_card, recovery, report,
-    spawn, told, watch_own,
+    CHECK_EVERY, DARK_AFTER, Fault, Peer, READ_EVERY, RESTART_TAKES, SAY_AGAIN, Seen, check,
+    daemon_answers, dark_prompt, doctor_said, names_a_restart, names_an_upgrade, observe, peers,
+    probe_card, recovery, report, spawn, told, watch_own,
 };
 use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
@@ -45,8 +45,8 @@ fn unasked(_: &str, _: &str) -> Option<bool> {
     None
 }
 
-fn idle(_: &str) -> bool {
-    false
+fn idle(_: &str) -> String {
+    String::new()
 }
 
 fn no_kvm(_: &str) -> bool {
@@ -605,7 +605,10 @@ fn a_planned_ship_wakes_nobody_and_one_that_hangs_still_does() {
             true => Ok(json!({})),
             false => Err("connection refused".to_string()),
         };
-        let upgrading = |host: &str| host == "sanctuary" && shipping.get();
+        let upgrading = |host: &str| match host == "sanctuary" && shipping.get() {
+            true => "/Users/me/.local/bin/ouro-v2 update --version v2-alpha.68".to_string(),
+            false => String::new(),
+        };
         (0..times)
             .flat_map(|_| {
                 check(&daemon, &probe, &unasked, &upgrading, &no_kvm, &no_doctor).unwrap()
@@ -653,6 +656,71 @@ fn a_planned_ship_wakes_nobody_and_one_that_hangs_still_does() {
         .collect::<Vec<_>>();
     assert_eq!(live.len(), 1);
     assert!(live[0].1.contains("for at least 30 minutes"));
+}
+
+#[test]
+fn a_planned_restart_wakes_nobody_and_one_that_hangs_still_does() {
+    let restart = |agent: &str| {
+        format!(
+            "/Users/me/.local/bin/ouro-v2 restart --bundle /Users/me/AgentBundles/{agent}.ouro --replacing 1798459000000"
+        )
+    };
+    // His card names him `Pip`, which his bundle spells in lower case.
+    let gone_dark = |running: &str, daemon: Option<bool>| {
+        let mut seen = Seen {
+            agent: Some("Pip".into()),
+            ..Seen::default()
+        };
+        let commands = |_: &str| format!("/sbin/launchd\n{running}\n");
+        (1..=60).find(|_| observe(&mut seen, &mini(), false, &|| daemon, &commands).is_some())
+    };
+    let limit = (RESTART_TAKES.as_secs() / CHECK_EVERY.as_secs()) as u32;
+    for daemon in [None, Some(false)] {
+        assert_eq!(gone_dark(&restart("pip"), daemon), Some(limit));
+        // Nothing planned, or only another agent's restart: dark as soon as ever.
+        assert_eq!(gone_dark("", daemon), Some(DARK_AFTER));
+        assert_eq!(gone_dark(&restart("moss"), daemon), Some(DARK_AFTER));
+    }
+
+    // Five minutes of a restart, then back: nothing is written.
+    let mut seen = Seen {
+        agent: Some("pip".into()),
+        ..Seen::default()
+    };
+    let commands = |_: &str| restart("pip");
+    for _ in 0..5 {
+        let line = observe(&mut seen, &mini(), false, &|| Some(false), &commands);
+        assert_eq!(line, None);
+    }
+    assert_eq!(observe(&mut seen, &mini(), true, &|| None, &commands), None);
+    // It ends and leaves him down: dark at the next check.
+    for _ in 0..5 {
+        observe(&mut seen, &mini(), false, &|| Some(false), &commands);
+    }
+    assert!(observe(&mut seen, &mini(), false, &|| Some(false), &idle).is_some());
+}
+
+#[test]
+fn a_restart_is_known_by_its_command_line_and_its_agent() {
+    let of = |bundle: &str| format!("/opt/ouro-v2 restart --bundle {bundle} --replacing 12");
+    for restart in [
+        of("/Users/me/AgentBundles/pip.ouro"),
+        of("/Users/a b/Pip.ouro"),
+    ] {
+        let commands = format!("/sbin/init\n{restart}\n");
+        assert!(names_a_restart(&commands, "pip"), "{restart}");
+    }
+    for other in [
+        of("/Users/me/AgentBundles/tulip.ouro"),
+        "/opt/ouro-v2 up --foreground --bundle /b/pip.ouro".into(),
+        // Only asks for one, and then waits.
+        "/opt/ouro-v2 restart --bundle /b/pip.ouro".into(),
+        format!("vi {}", of("/b/pip.ouro")),
+        "/opt/other restart --bundle /b/pip.ouro --replacing 12".into(),
+        String::new(),
+    ] {
+        assert!(!names_a_restart(&other, "pip"), "{other}");
+    }
 }
 
 #[test]
