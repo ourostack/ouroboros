@@ -25,8 +25,12 @@ pub struct ContextBudget {
     pub context_margin: u8,
     /// Tokens of each request that aren't the chat.
     pub fixed_tokens: usize,
-    /// The most a request may measure while the model still has room to answer.
+    /// The model's own window.
+    model_window: usize,
+    /// The most a request may measure while the model has room for its longest answer.
     sendable: usize,
+    /// The provider refused the request, so the answer keeps all its room.
+    refused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +52,9 @@ impl ContextBudget {
             context_window,
             context_margin: context_margin.min(100),
             fixed_tokens: 0,
+            model_window: context_window,
             sendable: context_window,
+            refused: false,
         }
     }
 
@@ -62,6 +68,7 @@ impl ContextBudget {
         // more than its whole window, and still needs a chat; guess.
         let reply = reply_tokens.min(model_window / 2);
         Self {
+            model_window,
             sendable: model_window - reply,
             ..Self::new(context_window, settings.context_margin)
         }
@@ -75,12 +82,28 @@ impl ContextBudget {
         }
     }
 
+    /// This budget for cutting a request the provider refused as too long. Some providers count
+    /// the longest answer against the window too, so the chat takes none of its room.
+    pub fn after_refusal(&self) -> Self {
+        Self {
+            refused: true,
+            ..self.clone()
+        }
+    }
+
     /// The tokens the chat may take before a trim.
     fn chat_room(&self) -> usize {
         let most = self.context_window.min(self.sendable);
         // A quarter of maxTokens: Claude 2026-12-28, when the fixed part nearly fills maxTokens the
         // chat goes over it by this much, since with no room every turn would wipe the chat; guess.
-        let least = (self.context_window / 4).min(self.sendable.saturating_sub(self.fixed_tokens));
+        // Half of what the model has left: Claude 2026-12-28, the chat and a shorter answer both
+        // need some of it; guess.
+        let left = if self.refused {
+            self.sendable.saturating_sub(self.fixed_tokens)
+        } else {
+            self.model_window.saturating_sub(self.fixed_tokens) / 2
+        };
+        let least = (self.context_window / 4).min(left);
         most.saturating_sub(self.fixed_tokens).max(least)
     }
 
@@ -95,9 +118,10 @@ impl ContextBudget {
     }
 
     /// What to take a request for when the provider refused it as too long and said no size, as
-    /// v1 does: its chat fills its room twice.
+    /// v1 does: its chat fills its room twice. Always past [`Self::trims_past`], so a refused
+    /// request is cut and sent again even when the chat has no room at all.
     pub fn refused_tokens(&self) -> usize {
-        self.fixed_tokens + self.chat_room() * 2
+        self.fixed_tokens + (self.chat_room() * 2).max(1)
     }
 
     pub fn assess(&self, used_tokens: usize) -> BudgetReport {

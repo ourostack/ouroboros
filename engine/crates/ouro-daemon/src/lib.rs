@@ -2037,6 +2037,12 @@ impl<'a> TrimmingExecutor<'a> {
         (measured > 0 && !state.partial).then_some(measured)
     }
 
+    /// Whether this turn cut the loop's history between its steps.
+    fn cut(&self) -> bool {
+        let state = self.state();
+        state.dropped > 0 || state.outputs_before > 0
+    }
+
     /// The message the turn's last request was refused for, if the provider pointed at one,
     /// and where it is in the loop's history.
     fn refused(&self) -> Option<(Message, usize)> {
@@ -2149,7 +2155,7 @@ impl ModelExecutor for TrimmingExecutor<'_> {
         let trim = trim_report(
             &whole,
             &working,
-            &self.budget,
+            &self.budget.after_refusal(),
             self.budget.refused_tokens(),
             self.keep_from.saturating_sub(state.dropped),
             self.guard.start.saturating_sub(state.dropped),
@@ -4921,17 +4927,25 @@ impl Daemon {
             .filter(|n| *n > 0)
     }
 
-    /// Keeps the provider's measure of the turn's last request for the next turn's trim. A turn
-    /// whose provider reported none leaves the earlier measure as it was.
-    fn save_measured_prompt_tokens(&self, session: &str, prompt_tokens: Option<u64>) {
-        let Some(prompt_tokens) = prompt_tokens else {
-            return;
-        };
+    /// Keeps the provider's measure of the turn's last request for the next turn's trim. Without
+    /// one the earlier measure stays, unless the history was `cut` since: then it measures what
+    /// has left and would have the next turn cut again, so that turn estimates.
+    fn save_measured_prompt_tokens(&self, session: &str, prompt_tokens: Option<u64>, cut: bool) {
         let path = session_usage_path(self.bundle().root(), session);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&path, json!({"prompt_tokens": prompt_tokens}).to_string()) {
+        let saved = match prompt_tokens {
+            Some(n) => {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                std::fs::write(&path, json!({"prompt_tokens": n}).to_string())
+            }
+            None if cut => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                removed => removed,
+            },
+            None => Ok(()),
+        };
+        if let Err(e) = saved {
             self.sink.emit(
                 TelemetryEvent::new(
                     "daemon",
@@ -6781,6 +6795,14 @@ impl Daemon {
         let mut checkpoint = |history: &[Message]| {
             note_ran(history);
             if self.checkpoint_history(&req.session, &stored(looped.saved(history)), &history_gen) {
+                if !req.clean_context {
+                    // Saved at each step, so a turn that dies leaves the measure of what it saved.
+                    self.save_measured_prompt_tokens(
+                        &req.session,
+                        looped.measured_prompt_tokens(),
+                        trim.trimmed() || looped.cut(),
+                    );
+                }
                 // Calls saved before they run are no step yet: one may be what stops the daemon.
                 let since = history.get(turn_start..).unwrap_or_default();
                 if since.iter().any(|m| m.role == Role::Assistant)
@@ -6872,7 +6894,11 @@ impl Daemon {
             .saved(self.clock.now_ms());
         if !req.clean_context {
             // A clean turn's prompt left the stored history out, so it measures none of it.
-            self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+            self.save_measured_prompt_tokens(
+                &req.session,
+                looped.measured_prompt_tokens(),
+                trim.trimmed() || looped.cut(),
+            );
         }
         self.drain_outbound_records(&req.session);
         // The loop's own history keeps every message of the turn, trimmed or not.
@@ -7371,6 +7397,11 @@ impl Daemon {
             match self.save_history_fenced(shared, &req.session, &saved, history_gen.get(), fence) {
                 Ok(new_gen) => {
                     history_gen.set(new_gen);
+                    self.save_measured_prompt_tokens(
+                        &req.session,
+                        looped.measured_prompt_tokens(),
+                        looped.cut(),
+                    );
                     view.saved(self.clock.now_ms());
                     Ok(())
                 }
@@ -7518,7 +7549,11 @@ impl Daemon {
                 };
             }
         };
-        self.save_measured_prompt_tokens(&req.session, looped.measured_prompt_tokens());
+        self.save_measured_prompt_tokens(
+            &req.session,
+            looped.measured_prompt_tokens(),
+            looped.cut(),
+        );
         self.drain_outbound_records(&req.session);
         self.after_turn();
         let delivered = delivered_by(history.get(opened..).unwrap_or_default(), &outcome);

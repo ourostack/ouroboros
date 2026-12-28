@@ -599,7 +599,12 @@ fn the_social_picture_is_for_the_agents_own_turns() {
 /// A guest's request leaves some of the chat's history out, and the saved history stays as it was.
 #[test]
 fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
-    let w = world();
+    let mut w = world();
+    let path = w.root.join("agent.json");
+    let mut agent: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    agent["context"]["contextMargin"] = json!(20);
+    std::fs::write(&path, agent.to_string()).unwrap();
+    w.daemon = Arc::new(Daemon::open(&w.root).unwrap().with_clock(w.clock.clone()));
     let group = |trust, asked: &str, model: &ScriptedModel| {
         let mut turn = TurnRequest::new("chat:orchard-group", asked);
         turn.trust = trust;
@@ -625,11 +630,12 @@ fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
     let kept = || {
         let dir = std::fs::read_dir(w.root.join("state/session-usage")).unwrap();
         let of_group = |p: &PathBuf| p.to_string_lossy().contains("orchard-group");
-        let path = dir.map(|e| e.unwrap().path()).find(of_group).unwrap();
-        std::fs::read_to_string(path).unwrap()
+        let path = dir.map(|e| e.unwrap().path()).find(of_group)?;
+        Some(std::fs::read_to_string(path).unwrap())
     };
+    let kept_is = |tokens: &str| kept().is_some_and(|kept| kept.contains(tokens));
     group(Trust::Friend, "Open?", &measured(300, false));
-    assert!(kept().contains("300"), "a whole request counts: {}", kept());
+    assert!(kept_is("300"), "a whole request counts: {:?}", kept());
     group(Trust::Family, "Still open?", &measured(700, false));
     let note = Some("desk/_record/diary/2026-12-09.md");
     in_the_group(&w, Trust::Family, "Is Robin's order in?", note, "It is in.");
@@ -637,7 +643,14 @@ fn a_guests_shorter_request_neither_splits_nor_measures_the_whole_history() {
     // result, the seventh, goes with it.
     let cut = group(Trust::Friend, "And today?", &measured(20, true));
     assert_eq!((cut.overflow_retries, cut.trimmed_messages), (1, 7));
-    assert!(kept().contains("700"), "a part does not count: {}", kept());
+    assert_eq!(kept(), None, "the 700 measured messages that have left");
+
+    group(Trust::Family, "Closed now?", &measured(700, false));
+    in_the_group(&w, Trust::Family, "And Robin's order?", note, "Still in.");
+    let before = kept();
+    group(Trust::Friend, "Tomorrow?", &measured(20, false));
+    assert!(before.is_some());
+    assert_eq!(kept(), before, "a part does not count");
 }
 
 #[test]
