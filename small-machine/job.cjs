@@ -42,5 +42,6 @@ const reply=(messages)=>{ const asked=messages.filter(m=>m.role==='user').map(m=
   const count=(c)=>execSync(c,{encoding:'utf8',cwd:root,env:{...process.env,HOME:home}}).trim(); for(let i=0;i<60&&count('git log --oneline | wc -l').trim()!==count('git -C /tmp/remote.git rev-list --count main');i++) await nap(3000) // a push may wait, never be lost
   const card=sh('git log -1 --format=%H -- desk/house/speed-test-2').trim(); times.saved=pushes.find(p=>{ try{ execSync(`git merge-base --is-ancestor ${card} ${p.sha}`,{cwd:root,env:{...process.env,HOME:home},stdio:'ignore'}); return true }catch{ return false } })?.at
   fs.writeFileSync('/out/chat.json',JSON.stringify({when:WHEN,times,chats,pushes}))
+  for(const f of sh(`find ${home} -name '*.ndjson'`).trim().split('\n').filter(Boolean)) fs.writeFileSync('/out/log-'+f.replace(home,'').replace(/[^a-z.]+/gi,'-'),fs.readFileSync(f,'utf8').split('\n').filter(l=>{ const m=l.match(/"ts":"([^"]+)/); return m&&Date.parse(m[1])/1000>=times.t0-1 }).join('\n')) // when the job's after-work ended, and what held the chat
   say('commits',sh('git log --oneline | wc -l').trim(),'pushed',execSync('git -C /tmp/remote.git rev-list --count main',{encoding:'utf8'}).trim(),'alert',fs.existsSync('/tmp/alert')); process.exit(0)
 })().catch(e=>{console.error(e);process.exit(1)})

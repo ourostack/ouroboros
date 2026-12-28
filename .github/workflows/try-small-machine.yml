@@ -15,8 +15,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        round: [1]
-        chat: [writing, done]
+        round: [1, 2]
+        chat: [done]
     steps:
       - uses: actions/checkout@v4
       - name: Start the 1 GB machine
