@@ -228,7 +228,18 @@ Each look gives the daemon 30 seconds to answer `/v1/health` (`--wait` changes t
 
 If the restart fails, `mind` says so and keeps trying until a daemon answers or someone runs `down`, even if the old process took several tries to stop. It lets systemd handle its own restarts. If the service fails with `start-limit-hit`, the minder clears that service's failure and asks the same systemd manager to start it again. It starts an inactive service only to finish a start request interrupted or refused after clearing the limit. Turns go on from their last saved step. When the same build freezes twice in ten minutes, the minder first puts back the release before it, as `ouro-v2 rollback` does, but only when that release is older.
 
-If an agent of the same name elsewhere already has the job, `up` leaves it alone and says so. A daemon stopped with `down` stays stopped. The minder writes to `state/minder.log` (the journal on Linux) only when it finds something wrong, and keeps its count in `state/minder.json`. To stop minding an agent, unload or disable that job; the next `up` puts it back.
+If an agent of the same name elsewhere already has the job, `up` leaves it alone and says so. A daemon stopped with `down` stays stopped, unless a change set with `undo-later` (below) is undone. The minder writes to `state/minder.log` (the journal on Linux) only when it finds something wrong, and keeps its count in `state/minder.json`. To stop minding an agent, unload or disable that job; the next `up` puts it back.
+
+Before a change that could cut the agent off, such as a setting, a restart or the network, set how to undo it:
+
+```bash
+cp agent.json state/agent.json.saved
+ouro-v2 undo-later "cp state/agent.json.saved agent.json" --what "a new model"
+# make the change and see it work, then:
+ouro-v2 undo-later keep
+```
+
+Without `keep`, the change is undone after 5 minutes (`--minutes` changes that). The minder job above runs the undo, so it works with the daemon dead, and after a reboot it runs once you log in. On Linux without `loginctl enable-linger` it also stops when you log out, and `undo-later` warns of that. It uses the folder and `PATH` that `undo-later` was run with. If a daemon ran when the undo was set, the undo command can leave it out: afterwards the minder starts one if none runs, and restarts one that started with the change, trying for 10 minutes unless someone runs `down`. A `down` before the undo ran may be part of the change, so it doesn't stop that. A change set while an older one waits may build on it, so when the older one is undone, the newer one is undone first. If the newer undo fails then, it is tried again, and once it works the older undo runs once more, so write an undo that can run twice. It doesn't run once more when you have set another change since; the agent is told to look instead. `undo-later` refuses a change in the last 2 minutes before an older one is undone, and names the `keep` that clears the way. The agent gets a turn that says what was undone and when. When the undo itself fails, the agent is told why, `mind` fails with `undo_failed`, and the undo is tried again until it works or `undo-later keep` leaves the change as it is. The undo command is kept in `state/undo.json`, which only its owner can read. `undo-later` sets nothing, and says so, for an agent that has no minder: on Windows, or kept outside `~/AgentBundles` and `OURO_AGENT_HOME`.
 
 On Windows, the daemon starts a foreground command inside a job that stops its process tree when the daemon dies. A short-lived observer watches a separate, enclosing job and records exit in `state/foreground-jobs`. A replacement daemon waits for proof of exit before the affected conversation or scheduled task runs again. `waiting_for_foreground_exit` in the daemon's status lists sessions still waiting. Other sessions and background jobs can continue.
 
