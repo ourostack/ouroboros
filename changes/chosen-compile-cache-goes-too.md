@@ -1,0 +1,1 @@
+On a machine that sets `NODE_COMPILE_CACHE`, an Ouro update now clears the old compiled code Node kept there. Before, it cleared only the usual folder, so the one in use grew with every update and was filling the 1 GB disk of a small KVM.
