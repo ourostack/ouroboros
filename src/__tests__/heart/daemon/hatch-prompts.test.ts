@@ -2,7 +2,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { askForProvider, ouroHere, providerNamed, V2_PROVIDERS } from "../../../heart/daemon/hatch-prompts"
+import { askForProvider, commandsHere, ouroHere, providerNamed, V2_PROVIDERS } from "../../../heart/daemon/hatch-prompts"
 
 describe("which provider a new person means", () => {
   it.each([
@@ -51,9 +51,13 @@ describe("how ouro runs in this terminal", () => {
     expect(ouroHere({ homeDir: home, searchPath: [npx, bin].join(path.delimiter), platform: "linux" })).toBe("ouro")
   })
 
-  it("is a path cmd and PowerShell can read on Windows", () => {
-    const bin = put(".ouro-cli", "bin", "ouro.cmd")
-    expect(ouroHere({ homeDir: home, searchPath: "", platform: "win32" })).toBe(`"${path.join(bin, "ouro.cmd")}"`)
+  it("is ouro on Windows, where npx installs none", () => {
+    put(".ouro-cli", "bin", "ouro")
+    expect(ouroHere({ homeDir: home, searchPath: "", platform: "win32" })).toBe("ouro")
+  })
+
+  it("replaces only commands", () => {
+    expect(commandsHere("Ada: ouro is fine. See: ouro doctor --agent Ada, or `ouro up`\nouro status", "~/o")).toBe("Ada: ouro is fine. See: ~/o doctor --agent Ada, or `~/o up`\n~/o status")
   })
 
   it("is ouro where npx installed nothing", () => expect(ouroHere({ homeDir: home, searchPath: "", platform: "linux" })).toBe("ouro"))

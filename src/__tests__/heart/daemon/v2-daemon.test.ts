@@ -750,6 +750,10 @@ describe("choosing the agent when none is named", () => {
     writeBundle(bundlesRoot, "tryout", { agentJson: { ...lanes, outward: { provider: "synthetic", model: "synthetic" }, inner: { provider: "synthetic", model: "synthetic" } }, meta: V2_META })
 
     expect(listChoosableAgents({ bundlesRoot })).toEqual(["butler", "slugger"])
+
+    fs.rmSync(path.join(bundlesRoot, "butler.ouro"), { recursive: true })
+    fs.rmSync(path.join(bundlesRoot, "slugger.ouro"), { recursive: true })
+    expect(listChoosableAgents({ bundlesRoot })).toEqual(["tryout"])
   })
 
   it.each([

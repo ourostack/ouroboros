@@ -10,6 +10,7 @@ import { resolveVaultConfig, type AgentProvider } from "../identity"
 import { emitNervesEvent } from "../../nerves/runtime"
 import { createVaultAccount } from "../../repertoire/vault-setup"
 import { promptConfirmedVaultUnlockSecret, resolveVaultUnlockStore, storeVaultUnlockSecret, vaultUnlockSecretName } from "../../repertoire/vault-unlock"
+import { ouroHere } from "../daemon/hatch-prompts"
 
 const completeAdoptionTool: OpenAI.ChatCompletionFunctionTool = {
   type: "function",
@@ -206,7 +207,7 @@ async function execCompleteAdoption(
   }
 
   if (!deps.promptSecret) {
-    return withCode("error: complete_adoption requires an interactive vault unlock secret prompt. Re-run `ouro hatch` in a terminal so the human can enter a hatchling vault unlock secret without echoing it.", "no-secret-prompt")
+    return withCode(`error: complete_adoption requires an interactive vault unlock secret prompt. Re-run \`${ouroHere()} hatch\` in a terminal so the human can enter a hatchling vault unlock secret without echoing it.`, "no-secret-prompt")
   }
 
   const vault = resolveVaultConfig(name)
@@ -224,7 +225,7 @@ async function execCompleteAdoption(
       promptSecret: deps.promptSecret,
       question: `Choose ${vaultUnlockSecretName({ agentName: name, email: vault.email })}: `,
       confirmQuestion: `Confirm ${vaultUnlockSecretName({ agentName: name, email: vault.email })}: `,
-      emptyError: "hatchling vault creation requires an unlock secret. Re-run `ouro hatch` in an interactive terminal and enter a human-chosen unlock secret.",
+      emptyError: `hatchling vault creation requires an unlock secret. Re-run \`${ouroHere()} hatch\` in an interactive terminal and enter a human-chosen unlock secret.`,
     })
   } catch (error) {
     return withCode(`error: failed to read hatchling vault unlock secret: ${error instanceof Error ? error.message : /* v8 ignore next -- defensive: non-Error catch branch @preserve */ String(error)}`, "secret-not-read")

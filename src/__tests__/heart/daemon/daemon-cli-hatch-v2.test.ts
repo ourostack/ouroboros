@@ -110,22 +110,46 @@ describe("ouro hatch on a machine whose agents run on ouro-v2", () => {
     expect(read(root, "agent.json")).toMatchObject({ outward: { provider: "openai-codex" } })
   })
 
-  it("makes nothing when the person leaves at the provider", async () => {
-    const { done, root } = run(["hatch", "--agent", "Ada", "--human", "Sam"], { canAskPerson: () => true, promptInput: vi.fn(async () => "q") })
-    await expect(done).rejects.toThrow("Nothing was changed")
+  it.each([
+    ["the name", ["hatch"], ["q"], []],
+    ["the provider", ["hatch", "--agent", "Ada", "--human", "Sam"], ["q"], []],
+    ["the key", ["hatch", "--agent", "Ada", "--human", "Sam", "--provider", "anthropic"], [], ["", "q"]],
+  ])("makes nothing when the person leaves at %s", async (_where, args, typed, secrets) => {
+    const { done, root } = run(args, { canAskPerson: () => true, promptInput: vi.fn(async () => typed.shift()!), promptSecret: vi.fn(async () => secrets.shift()!) })
+    await expect(done).rejects.toThrow("No agent was made. Nothing was changed.")
     expect(fs.existsSync(root)).toBe(false)
   })
 
-  it("gives commands this terminal can run when ouro isn't on its PATH yet", async () => {
+  it("asks again for a name or a key it can't use", async () => {
+    agentHere("bob", { engine: "rust-v2" })
+    const typed = ["", "no/slashes", "bob", "Ada"]
+    const secrets = ["", "sk-ant-oat01-made-up", "sk-ant-api-1"]
+    const { done, deps, out } = run(["hatch", "--human", "Sam", "--provider", "anthropic", "--no-chat"], { canAskPerson: () => true, promptInput: vi.fn(async () => typed.shift()!), promptSecret: vi.fn(async () => secrets.shift()!) })
+    await done
+    expect(out.join("\n")).toContain("There is already an agent in")
+    expect(out.join("\n")).toContain("No key was typed. Try again")
+    expect(out.join("\n")).toContain("Claude sign-in token")
+    expect(deps.runV2Command).toHaveBeenCalledWith("auth", expect.anything(), { input: "sk-ant-api-1" })
+  })
+
+  it.skipIf(process.platform === "win32")("gives commands this terminal can run when ouro isn't on its PATH yet", async () => {
     fs.mkdirSync(path.join(home, ".ouro-cli", "bin"), { recursive: true })
-    fs.writeFileSync(path.join(home, ".ouro-cli", "bin", process.platform === "win32" ? "ouro.cmd" : "ouro"), "")
+    fs.writeFileSync(path.join(home, ".ouro-cli", "bin", "ouro"), "")
     vi.stubEnv("PATH", "")
     try {
-      const { done, out } = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"])
-      await done
-      const text = out.join("\n")
-      expect(text).toMatch(/Talk to it: \S*\.ouro-cli\S* chat Ada/)
-      expect(text).not.toMatch(/(^|[ `])ouro (chat|connect|vault|auth|up)/m)
+      const bare = /(^|[ `])ouro (chat|connect|vault|auth|up|doctor|hatch)/m
+      const fine = run(["hatch", "--answers", answersFile(ANSWERS), "--no-chat"])
+      await fine.done
+      expect(fine.out.join("\n")).toContain("Talk to it: ~/.ouro-cli/bin/ouro chat Ada")
+      expect(fine.out.join("\n")).not.toMatch(bare)
+
+      const failing = run(["hatch", "--answers", answersFile({ ...ANSWERS, agentName: "Bo" }), "--no-chat"], { captureV2Command: async () => ({ exitCode: 1, stdout: "", stderr: "it didn't start. Run: ouro-v2 doctor --agent Bo" }) })
+      await failing.done
+      expect(failing.out.join("\n")).toContain("~/.ouro-cli/bin/ouro doctor --agent Bo")
+      expect(failing.out.join("\n")).not.toMatch(bare)
+
+      const wrong = run(["hatch", "--answers", answersFile({ ...ANSWERS, agentName: "" })])
+      await expect(wrong.done).rejects.toThrow("~/.ouro-cli/bin/ouro hatch --answers")
     } finally {
       vi.unstubAllEnvs()
     }

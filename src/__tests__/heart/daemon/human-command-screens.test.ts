@@ -34,6 +34,9 @@ describe("human command screens", () => {
   it("resolves home actions by key, agent, kind, and label", () => {
     emitTestEvent("human command screens action resolution")
 
+    const tryout = buildOuroHomeActions(["tryout"], true)
+    expect(tryout.slice(0, 3).map(({ key, kind }) => [key, kind])).toEqual([["1", "chat"], ["2", "hatch"], ["3", "up"]])
+    expect(renderOuroHomeScreen({ agents: ["tryout"], onlyTryouts: true, isTTY: false })).toContain("Create a new agent")
     const actions = buildOuroHomeActions(["slugger", "ouroboros"])
 
     expect(resolveOuroHomeAction("2", actions)?.agent).toBe("ouroboros")

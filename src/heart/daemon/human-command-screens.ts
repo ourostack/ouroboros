@@ -21,6 +21,8 @@ export interface HomeScreenAction {
 
 interface HomeScreenOptions {
   agents: string[]
+  /** None of `agents` has an AI behind it, so the person is still to make a first one. */
+  onlyTryouts?: boolean
   isTTY: boolean
   columns?: number
 }
@@ -93,7 +95,7 @@ function actionToWizardItem(action: HomeScreenAction): TerminalWizardItem {
   }
 }
 
-export function buildOuroHomeActions(agents: string[]): HomeScreenAction[] {
+export function buildOuroHomeActions(agents: string[], onlyTryouts = false): HomeScreenAction[] {
   if (agents.length === 0) {
     return [
       { key: "1", label: "Create a new agent", kind: "hatch", command: "ouro hatch" },
@@ -111,14 +113,15 @@ export function buildOuroHomeActions(agents: string[]): HomeScreenAction[] {
     agent,
   }))
 
-  return [
-    ...actions,
-    { key: String(actions.length + 1), label: "Start Ouro", kind: "up", command: "ouro up" },
-    { key: String(actions.length + 2), label: "Set up connections", kind: "connect", command: "ouro connect --agent <agent>" },
-    { key: String(actions.length + 3), label: "Fix setup issues", kind: "repair", command: "ouro repair --agent <agent>" },
-    { key: String(actions.length + 4), label: "Show help", kind: "help", command: "ouro --help" },
-    { key: String(actions.length + 5), label: "Exit", kind: "exit", command: "exit" },
+  const rest: Array<Omit<HomeScreenAction, "key">> = [
+    ...(onlyTryouts ? [{ label: "Create a new agent", kind: "hatch" as const, command: "ouro hatch" }] : []),
+    { label: "Start Ouro", kind: "up", command: "ouro up" },
+    { label: "Set up connections", kind: "connect", command: "ouro connect --agent <agent>" },
+    { label: "Fix setup issues", kind: "repair", command: "ouro repair --agent <agent>" },
+    { label: "Show help", kind: "help", command: "ouro --help" },
+    { label: "Exit", kind: "exit", command: "exit" },
   ]
+  return [...actions, ...rest.map((action, index) => ({ key: String(actions.length + index + 1), ...action }))]
 }
 
 export function resolveOuroHomeAction(answer: string, actions: HomeScreenAction[]): HomeScreenAction | undefined {
@@ -133,7 +136,7 @@ export function resolveOuroHomeAction(answer: string, actions: HomeScreenAction[
 
 export function renderOuroHomeScreen(options: HomeScreenOptions): string {
   renderScreenEvent("home")
-  const actions = buildOuroHomeActions(options.agents)
+  const actions = buildOuroHomeActions(options.agents, options.onlyTryouts)
   const chatActions = actions.filter((action) => action.kind === "chat")
   const setupActions = actions.filter((action) => action.kind !== "chat")
   const sections: TerminalWizardSection[] = options.agents.length === 0
