@@ -3,6 +3,7 @@ import * as path from "path"
 import { getPrivateRuntimePendingDir, PRIVATE_RUNTIME_PENDING, pendingMessageOncePath, pendingMessageUnread, queuePendingMessageOnce } from "../../mind/pending"
 import { emitNervesEvent } from "../../nerves/runtime"
 import type { DaemonCommand, DaemonHealthResult, DaemonResponse } from "./daemon"
+import type { ContextLossSentinelReceipt } from "../context-loss-sentinel"
 import {
   formatOutageDuration,
   OWNER_OUTAGE_RECOVERY_CONFIRM_MS,
@@ -112,6 +113,11 @@ function writeState(agent: string, file: string, state: NoticeState): void {
   }
 }
 
+/** Critical for a reason of its own, not only because it repeats another result. */
+function isOwnCritical(result: DaemonHealthResult): boolean {
+  return result.status === "critical" && !result.repeatsOthers
+}
+
 function plain(message: string): string {
   const flat = message.replace(/\s+/g, " ").trim()
   return flat.length <= DETAIL_CHARS ? flat : `${flat.slice(0, DETAIL_CHARS - 1).trimEnd()}…`
@@ -128,7 +134,9 @@ function startNote(name: string, incident: Incident, message: string, nowMs: num
 function clearNote(name: string, incident: Incident & { clearSince: string }, result: DaemonHealthResult | undefined): string {
   const spell = `It was critical from ${incident.since} to ${incident.clearSince}, ${formatOutageDuration(Date.parse(incident.clearSince) - Date.parse(incident.since))}.`
   if (!result) return `The daemon no longer runs the health check "${name}", so it can't say whether the problem is gone. ${spell}`
-  const now = result.status === "warn" ? "is no longer critical, but still a warning" : "is no longer critical"
+  const now = result.status === "critical"
+    ? "no longer has a problem of its own, though it still repeats another check's"
+    : result.status === "warn" ? "is no longer critical, but still a warning" : "is no longer critical"
   return `The daemon's health check "${name}" ${now}. ${spell}\nIt says: ${plain(result.message)}`
 }
 
@@ -147,24 +155,26 @@ export class CriticalHealthNotices {
   async check(results: DaemonHealthResult[]): Promise<void> {
     const agents = this.options.agents()
     const machineAgent = this.options.machineAgent()
-    const recipient = (name: string): string | undefined => {
-      const named = name.slice(name.lastIndexOf(":") + 1)
-      return name.includes(":") && agents.includes(named) ? named : machineAgent
+    /** The agent a result names, or undefined for one about the whole machine. */
+    const namedAgent = (name: string): string | undefined => {
+      const last = name.slice(name.lastIndexOf(":") + 1)
+      return name.includes(":") && agents.includes(last) ? last : undefined
     }
     for (const agent of agents) if (!this.states.has(agent)) this.states.set(agent, readState(this.stateFile(agent)))
-    // When another agent becomes the machine's, the incidents it takes over keep their start time.
+    // Every agent here follows the machine's incidents and only one is told, so another can take over with the start time.
     for (const result of results) {
-      const state = this.states.get(recipient(result.name) ?? "")
-      if (!state || result.status !== "critical" || state.incidents[result.name]) continue
-      const known = [...this.states.values()].find((other) => other.incidents[result.name])?.incidents[result.name]
-      if (known) state.incidents[result.name] = { since: known.since, lastCriticalAt: known.lastCriticalAt }
+      if (!isOwnCritical(result) || namedAgent(result.name)) continue
+      const known = [...this.states.values()].find((state) => state.incidents[result.name])?.incidents[result.name]
+      if (!known) continue
+      const lastCriticalAt = known.toldAt ? new Date(this.now()).toISOString() : known.lastCriticalAt
+      for (const agent of agents) this.states.get(agent)!.incidents[result.name] ??= { since: known.since, lastCriticalAt }
     }
     for (const agent of this.states.keys()) if (!agents.includes(agent)) this.states.delete(agent)
     await Promise.all(agents.map(async (agent) => {
       const state = this.states.get(agent)!
       try {
-        // An agent already told of an incident follows it to its end, whoever hears about new ones.
-        await this.checkAgent(agent, state, results.filter((result) => recipient(result.name) === agent || state.incidents[result.name]?.toldAt))
+        const followed = results.filter((result) => (namedAgent(result.name) ?? agent) === agent)
+        await this.checkAgent(agent, state, followed, (name) => (namedAgent(name) ?? machineAgent) === agent)
       } catch (error) {
         emitNervesEvent({
           level: "warn",
@@ -181,13 +191,13 @@ export class CriticalHealthNotices {
     return path.join(this.options.agentRoot(agent), "state", "critical-health.json")
   }
 
-  private async checkAgent(agent: string, state: NoticeState, results: DaemonHealthResult[]): Promise<void> {
+  private async checkAgent(agent: string, state: NoticeState, results: DaemonHealthResult[], isTold: (name: string) => boolean): Promise<void> {
     const pendingDir = getPrivateRuntimePendingDir(agent, this.options.agentRoot(agent))
     const nowMs = this.now()
     const before = JSON.stringify(state)
     let wake: CriticalHealthWakeCommand | null = null
     try {
-      this.updateIncidents(agent, state, pendingDir, results, nowMs)
+      this.updateIncidents(agent, state, pendingDir, results, isTold, nowMs)
       state.unread = state.unread.filter((name) => pendingMessageUnread(pendingDir, name))
       const rested = !state.lastWakeAt || nowMs - Date.parse(state.lastWakeAt) >= CRITICAL_HEALTH_REWAKE_MS
       const newest = state.unread.at(-1)
@@ -212,7 +222,7 @@ export class CriticalHealthNotices {
     if (wake) await this.sendWake(wake)
   }
 
-  private updateIncidents(agent: string, state: NoticeState, pendingDir: string, results: DaemonHealthResult[], nowMs: number): void {
+  private updateIncidents(agent: string, state: NoticeState, pendingDir: string, results: DaemonHealthResult[], isTold: (name: string) => boolean, nowMs: number): void {
     const nowIso = new Date(nowMs).toISOString()
     const tell = (name: string, incident: Incident, kind: "start" | "clear", at: string, content: string): void => {
       // The same id and time after a restart name the same file, so a note is never queued twice.
@@ -229,21 +239,21 @@ export class CriticalHealthNotices {
     }
 
     for (const result of results) {
-      if (result.status !== "critical" || (result.repeatsOthers && !state.incidents[result.name])) continue
+      if (!isOwnCritical(result)) continue
       const incident = state.incidents[result.name] ??= { since: nowIso, lastCriticalAt: nowIso }
       delete incident.clearSince
       if (incident.toldAt) continue
       // Time nobody watched, such as while the machine slept, doesn't count towards telling the agent.
       if (nowMs - Date.parse(incident.lastCriticalAt) > OWNER_OUTAGE_SIGHTING_GAP_MS) incident.since = nowIso
       incident.lastCriticalAt = nowIso
-      if (nowMs - Date.parse(incident.since) < OWNER_OUTAGE_THRESHOLD_MS) continue
+      if (nowMs - Date.parse(incident.since) < OWNER_OUTAGE_THRESHOLD_MS || !isTold(result.name)) continue
       tell(result.name, incident, "start", nowIso, startNote(result.name, incident, result.message, nowMs))
       incident.toldAt = nowIso
     }
 
     for (const [name, incident] of Object.entries(state.incidents)) {
       const result = results.find((candidate) => candidate.name === name)
-      if (result?.status === "critical") continue
+      if (result && isOwnCritical(result)) continue
       const clearSince = incident.clearSince ??= nowIso
       if (nowMs - Date.parse(clearSince) < OWNER_OUTAGE_RECOVERY_CONFIRM_MS) continue
       if (incident.toldAt) tell(name, incident, "clear", clearSince, clearNote(name, { ...incident, clearSince }, result))
@@ -266,4 +276,11 @@ export class CriticalHealthNotices {
       })
     }
   }
+}
+
+/** Whether a blocked receipt has no cause of its own: only daemon health results, and the blocker it recorded for them. */
+export function contextLossSentinelRepeatsHealth(receipt: Pick<ContextLossSentinelReceipt, "signals">): boolean {
+  const blocking = receipt.signals.filter((signal) => signal.verdictImpact === "blocked")
+  return blocking.length > 0
+    && blocking.every((signal) => signal.source.kind === "daemon-health" || signal.meta?.onlyOwnBlocker === true)
 }

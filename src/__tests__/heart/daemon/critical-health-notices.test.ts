@@ -152,9 +152,20 @@ describe("critical health notices", () => {
     expect(notes("ouroboros")).toHaveLength(1)
   })
 
+  it("counts an incident as over once its result only repeats others", async () => {
+    const disk = critical("disk usage critical", "disk-space")
+    const repeats = { ...critical("Sentinel blocked: disk"), repeatsOthers: true as const }
+    await checks(1, disk, critical())
+    await checks(30, disk, repeats)
+    expect(notes()).toEqual([])
+    await checks(16, disk, critical())
+    await checks(3, disk, repeats)
+    expect(notes()).toEqual([expect.stringContaining("has been critical"), expect.stringContaining("no longer has a problem of its own")])
+  })
+
   it("hands a machine-wide incident to the new machine's agent with its start time", async () => {
     const disk = critical("disk usage critical", "disk-space")
-    await checks(16, disk)
+    await checks(120, disk)
     machineAgent = "slugger"
     notices = start()
     await checks(1, disk)
@@ -168,15 +179,26 @@ describe("critical health notices", () => {
 
   it("says nothing more to an agent that stopped running here, and forgets its incidents", async () => {
     const disk = critical("disk usage critical", "disk-space")
-    await checks(16, disk)
+    await checks(120, disk)
     agents = ["slugger"]
     machineAgent = "slugger"
+    notices = start()
     await checks(1, disk)
     expect(notes()).toEqual([expect.stringContaining("since 2026-12-10T08:00:00.000Z")])
     await checks(4, ok("disk-space"))
     await checks(5, disk)
     expect(notes()).toHaveLength(2)
     expect(notes("ouroboros")).toHaveLength(1)
+  })
+
+  it("gives an agent that joins during an incident its start time", async () => {
+    const disk = critical("disk usage critical", "disk-space")
+    agents = ["ouroboros"]
+    await checks(120, disk)
+    agents = ["slugger"]
+    machineAgent = "slugger"
+    await checks(1, disk)
+    expect(notes()).toEqual([expect.stringContaining("since 2026-12-10T08:00:00.000Z")])
   })
 
   it("tries again when the note can't be queued, and other agents still hear", async () => {

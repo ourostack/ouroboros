@@ -2004,7 +2004,7 @@ describe("daemon entrypoint", () => {
 
     refreshContextLossSentinel.mockImplementation(async () => ({
       verdict: "blocked",
-      signals: [{ verdictImpact: "none", source: { kind: "context-loss-gauntlet" } }, { verdictImpact: "blocked", source: { kind: "daemon-health" } }],
+      signals: [{ verdictImpact: "blocked", source: { kind: "context-loss-gauntlet" }, meta: { onlyOwnBlocker: true } }, { verdictImpact: "blocked", source: { kind: "daemon-health" } }],
       summary: "disk is full",
     }))
     expect((await healthOptions.sentinelChecker?.())?.[0]).toEqual({ name: "context-loss-sentinel:slugger", status: "critical", message: "Sentinel blocked: disk is full", repeatsOthers: true })
