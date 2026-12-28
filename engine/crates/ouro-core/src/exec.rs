@@ -331,13 +331,15 @@ impl Ending {
     /// Whether `session` can know what `other`, in the same turn, did: no sub-agent that `other`
     /// is or works for, and `session` doesn't, ended without a report.
     pub fn told(&self, session: &str, other: &str) -> bool {
-        let within = |session: &str, of: &str| {
-            let rest = session.strip_prefix(of);
-            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-        };
         let lost = self.lost.lock().unwrap_or_else(PoisonError::into_inner);
         !(lost.iter()).any(|lost| within(other, lost) && !within(session, lost))
     }
+}
+
+/// Whether `session` is `of`, or that of a sub-agent under it.
+pub fn within(session: &str, of: &str) -> bool {
+    let rest = session.strip_prefix(of);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 #[derive(Debug, Default)]

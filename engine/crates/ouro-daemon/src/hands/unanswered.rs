@@ -9,7 +9,7 @@
 //! answered one stays until its turn completes: a turn that fails or is cut off by a restart is
 //! followed by one that may not have the answer.
 
-use ouro_core::exec::{Answering, Ending};
+use ouro_core::exec::{Answering, Ending, within};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -65,20 +65,56 @@ pub(super) fn buys(name: &str) -> bool {
     let has = |any: &[&str]| words.iter().any(|w| any.contains(&w.as_str()));
     let undoes = [
         "cancel", "refund", "delete", "remove", "void", "update", "edit", "preview", "quote",
+        "set", "sort", "change", "close",
+    ];
+    // Not every server marks what only reads.
+    let reads = [
+        "get",
+        "list",
+        "find",
+        "search",
+        "show",
+        "view",
+        "read",
+        "fetch",
+        "check",
+        "track",
+        "status",
+        "history",
+        "details",
+        "count",
+        "estimate",
+        "calculate",
+        "validate",
+        "reminder",
+        "receipt",
     ];
     let makes = [
         "create", "place", "submit", "make", "confirm", "new", "add", "send", "commit", "complete",
+    ];
+    let things = [
+        "order",
+        "orders",
+        "booking",
+        "bookings",
+        "reservation",
+        "reservations",
+        "payment",
+        "payments",
     ];
     // Git checks things out too.
     let code = [
         "git", "branch", "commit", "repo", "ref", "tag", "file", "files", "worktree",
     ];
     let first = words.first().map(String::as_str);
+    let last = words.last().map(String::as_str);
     !has(&undoes)
+        && !has(&reads)
         && (has(&["buy", "purchase", "pay", "charge"])
             || (has(&["checkout"]) && !has(&code))
             || matches!(first, Some("book" | "order" | "reserve" | "rent"))
-            || (has(&makes) && has(&["order", "booking", "reservation", "payment"])))
+            || (!has(&makes) && matches!(last, Some("book" | "order" | "reserve" | "rent")))
+            || (has(&makes) && has(&things)))
 }
 
 /// Whether a service's error leaves open that it did the thing: it lost touch with whoever does.
@@ -353,9 +389,13 @@ impl Book {
             let Some(mut call) = read(&path).filter(Unanswered::answered) else {
                 continue;
             };
+            // One of a sub-agent that never reported is still to be told.
+            if (call.heard.as_ref()).is_some_and(|by| !ending.told("", &by.session)) {
+                continue;
+            }
             if ending.completed() {
                 call.heard = None;
-            } else if (call.heard.as_ref()).is_some_and(|by| ending.told("", &by.session)) {
+            } else {
                 call.kept = Some(reader);
             }
             self.keep_answered(&call);
@@ -368,21 +408,28 @@ impl Book {
         !call.answered() || call.answered_elsewhere(session) || self.lost_on(call, session, message)
     }
 
-    /// Whether `call` was answered to an earlier turn on the same message, or to a sub-agent of
-    /// this one, and `session` may not know.
+    /// Whether `call` was answered to an earlier turn on the same message, or to a sub-agent that
+    /// never reported it, and `session` may not know.
     fn lost_on(&self, call: &Unanswered, session: &str, message: Option<&Arc<Answering>>) -> bool {
-        let Some(message) = message.filter(|m| call.answered() && call.heard_for(m)) else {
+        let Some(by) = call.heard.as_ref().filter(|_| call.answered()) else {
             return false;
         };
-        let by = call.heard.as_ref().map_or("", |by| &by.session);
-        // One that goes on after an approval has everything its first part saved.
-        let goes_on = |h: &Heard| h.ending.paused() && h.reader == message.reader();
-        let knows = |h: &Heard| {
-            h.path == call.path
-                && (h.turn.as_ptr() == Arc::as_ptr(message) || goes_on(h))
-                && h.ending.told(session, by)
+        let known = |to_this_turn: &dyn Fn(&Heard) -> bool| {
+            let heard = self.heard();
+            let mut heard = heard.iter().filter(|h| h.path == call.path);
+            heard.any(|h| to_this_turn(h) && h.ending.told(session, &by.session))
         };
-        call.kept.as_deref() != Some(message.reader()) && !self.heard().iter().any(knows)
+        if let Some(message) = message.filter(|m| call.heard_for(m)) {
+            // One that goes on after an approval has everything its first part saved.
+            let goes_on = |h: &Heard| h.ending.paused() && h.reader == message.reader();
+            return call.kept.as_deref() != Some(message.reader())
+                && !known(&|h| h.turn.as_ptr() == Arc::as_ptr(message) || goes_on(h));
+        }
+        // Whichever message the conversation is on by now.
+        let sub_agent_of = by.session.rsplit_once("/sub-").map(|(parent, _)| parent);
+        sub_agent_of.is_some_and(|parent| within(session, parent))
+            && call.kept.is_none()
+            && !known(&|_| true)
     }
 
     /// The unanswered calls of `tool`, oldest first: of the same `thing`, and of others. Among
@@ -511,7 +558,9 @@ impl Book {
         // This conversation knows of these now.
         for mut answered in all.into_iter().filter(Unanswered::answered) {
             answered.saw.retain(|s| s != new.session);
-            if new.message.is_some_and(|m| answered.heard_for(m)) {
+            if new.message.is_some_and(|m| answered.heard_for(m))
+                || self.lost_on(&answered, new.session, new.message)
+            {
                 answered.heard = None;
             }
             self.keep_answered(&answered);
@@ -701,6 +750,9 @@ mod tests {
             "make-reservation",
             "flight_booking_create",
             "PayInvoice",
+            "hotel_book",
+            "pizza_order",
+            "create_orders",
         ] {
             assert!(buys(name), "{name}");
         }
@@ -714,6 +766,10 @@ mod tests {
             "preview_order",
             "update_booking",
             "git_checkout",
+            "get_charge",
+            "order_status",
+            "listPurchases",
+            "send_payment_reminder",
             "checkout-branch",
             "",
         ] {

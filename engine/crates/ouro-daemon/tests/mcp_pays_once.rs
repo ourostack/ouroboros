@@ -697,6 +697,56 @@ fn an_order_of_a_sub_agent_that_never_reported_is_shown_to_its_parent() {
     assert_eq!(order("s", "k4", "a desk").content, "ordered #4");
 }
 
+#[test]
+fn a_later_message_is_shown_what_a_sub_agent_that_never_reported_ordered() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let turn = |message| {
+        let turn = CancelToken::new();
+        turn.answers(Arc::new(Answering::new(message)));
+        turn
+    };
+    let order = |shop: &McpClientTools, turn: &CancelToken, session: &str, key, item| {
+        in_session(
+            shop,
+            session,
+            key,
+            "place_order",
+            json!({"item": item}),
+            turn,
+        )
+    };
+    let first = turn("m1");
+    order(&shop, &first, "s/sub-1", "k1", "lamp");
+    order(&shop, &first, "s/sub-2", "k2", "desk");
+    first.message().unwrap().lost("s/sub-2");
+    first.message().unwrap().finish();
+    drop(first);
+    let second = turn("m2");
+    let shown = order(&shop, &second, "s", "k3", "a desk");
+    says(&shown, true, &["Another call", "sub-agent", "order #2"]);
+    assert!(!shown.content.contains("order #1"), "{}", shown.content);
+    let made = order(&shop, &second, "s", "k3", "a desk");
+    assert_eq!(made.content, "ordered #3");
+    // Nor did one that a restart cut off report.
+    order(&shop, &second, "s/sub-3", "k4", "chair");
+    let shop = agent(dir.path(), "", "looks");
+    let third = turn("m3");
+    let shown = order(&shop, &third, "s", "k5", "chair");
+    says(&shown, true, &["The same call", "sub-agent", "order #4"]);
+    says(
+        &order(&shop, &third, "s", "k5", "chair"),
+        false,
+        &["ordered #5"],
+    );
+    // Another conversation has nothing to do with it.
+    says(
+        &order(&shop, &third, "kit", "k6", "desk"),
+        false,
+        &["ordered #6"],
+    );
+}
+
 /// Places an order and waits for its answer, until it is killed.
 #[test]
 #[ignore = "child-process helper; run by the test below"]
