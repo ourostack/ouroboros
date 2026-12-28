@@ -719,6 +719,8 @@ fn a_retried_turn_gives_up_its_earlier_output_when_nothing_older_is_left() {
         })
         .collect();
     assert_eq!(left, [ouro_mind::context::OUTPUT_LEFT]);
+    // Messages left in the same cut, so the notice says so.
+    cut_notice(&calls[1]);
 }
 
 #[test]
