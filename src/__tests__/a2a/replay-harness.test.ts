@@ -183,9 +183,11 @@ describe("replay window is not settable by any model-facing path", () => {
   it("only the notice routing files import the harness, and nothing in src writes the window file", () => {
     const sources = walk(path.join(__dirname, "..", ".."))
     const importers = sources.filter((f) => /replay-harness"/.test(fs.readFileSync(f, "utf8"))).map((f) => path.relative(path.join(__dirname, "..", ".."), f)).sort()
-    expect(importers).toEqual(["a2a/delegated-command-grants.ts", "a2a/delegated-command.ts", "heart/awaiting/a2a-await-delivery.ts", "heart/awaiting/await-files.ts", "heart/failure-reports.ts", "repertoire/mcp-write-guard.ts"])
-    // The model-facing await tools read these files through here, so it may only ask who is a replay identity, which can only restrict.
-    expect(fs.readFileSync(path.join(__dirname, "..", "..", "heart/awaiting/await-files.ts"), "utf8").match(/import .*replay-harness"/g)).toEqual(['import { isReplayIdentity } from "../../a2a/replay-harness"'])
+    expect(importers).toEqual(["a2a/delegated-command-grants.ts", "a2a/delegated-command.ts", "heart/awaiting/a2a-await-delivery.ts", "heart/awaiting/await-files.ts", "heart/failure-reports.ts", "repertoire/mcp-write-guard.ts", "repertoire/rehearsal-messages.ts"])
+    // The model-facing tools reach these files, so they may only ask who is a replay identity and whether its window is open, never write either.
+    for (const [file, names, from] of [["heart/awaiting/await-files.ts", "isReplayIdentity", "../../a2a/replay-harness"], ["repertoire/rehearsal-messages.ts", "isReplayIdentity, isReplayWindowOpen", "../a2a/replay-harness"]]) {
+      expect(fs.readFileSync(path.join(__dirname, "..", "..", file), "utf8").match(/import .*replay-harness"/g)).toEqual([`import { ${names} } from "${from}"`])
+    }
     const writers = sources.filter((f) => /"window\.json"/.test(fs.readFileSync(f, "utf8"))).map((f) => path.basename(f))
     expect(writers).toEqual(["replay-harness.ts"])
   })
