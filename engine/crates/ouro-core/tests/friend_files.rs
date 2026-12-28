@@ -73,6 +73,8 @@ fn different_notes_under_one_key_are_both_kept() {
     let [mut a, mut b] = copies();
     a["notes"] = json!({"drink": {"value": "tea"}});
     b["notes"] = json!({"drink": {"value": "coffee"}});
+    let drink = "d73325b51f3c4bbe0279511d538381ae";
+    b["_sync"]["versions"][drink] = json!({"b": 1});
     let pat = read(&[a, b]).unwrap();
     let notes = pat["notes"].as_object().unwrap();
     let mut said: Vec<_> = notes
