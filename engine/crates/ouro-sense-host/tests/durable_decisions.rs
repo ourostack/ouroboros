@@ -1085,6 +1085,32 @@ fn a_crash_while_resuming_resumes_again_when_the_turn_is_recovered() {
 }
 
 #[test]
+fn an_answer_deferred_as_the_daemon_stops_is_applied_by_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(START_MS));
+    let mut runner = approval_runner();
+    Arc::get_mut(&mut runner).unwrap().resume = Box::new(|_| TurnReply::Deferred);
+    let first = host_on(dir.path(), &clock, runner);
+    let (client, rec) = connected(&first);
+    client.send_inbound(&dm("a1", "deploy it")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    client.send_inbound(&dm("a2", "1")).unwrap();
+    assert!(first.host.wait_idle(T), "{}", idle_report(&first));
+    assert_eq!(rec.texts().len(), 1, "{:?}", rec.texts());
+    assert_eq!(turn(&first, "a2"), (TurnStatus::Pending, 0));
+
+    stop(first, client);
+    let second = host_on(dir.path(), &clock, approval_runner());
+    let (client, rec) = connected(&second);
+    wait_for("the deferred answer", || {
+        turn(&second, "a2").0 == TurnStatus::Completed
+    });
+    assert!(second.host.wait_idle(T), "{}", idle_report(&second));
+    assert_eq!(rec.texts(), vec!["approved=true"]);
+    stop(second, client);
+}
+
+#[test]
 fn a_denial_cut_off_by_an_outage_carries_on_with_what_was_decided() {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(START_MS));

@@ -141,7 +141,7 @@ fn approve_during_a_start(
         .set_timeout(Duration::from_secs(120));
     let daemon = Arc::new(daemon);
     let cancel = CancelToken::new();
-    std::thread::scope(|scope| {
+    let (reply, took) = std::thread::scope(|scope| {
         scope.spawn(|| daemon.mcp_tools().ensure_connected());
         eventually("the server to be starting", || dir.join("listing").exists());
         let resumed = scope.spawn(|| runner(&daemon).resume("approval", &answer, &cancel));
@@ -154,8 +154,9 @@ fn approve_during_a_start(
         // A start nobody released would hold the scope open.
         std::fs::write(dir.join("release"), "").unwrap();
         assert!(waited, "the answer didn't wait for the start: {reply:?}");
-        (reply, took, answer)
-    })
+        (reply, took)
+    });
+    (reply, took, answer)
 }
 
 #[test]
