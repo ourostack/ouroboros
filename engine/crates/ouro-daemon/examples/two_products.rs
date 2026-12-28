@@ -35,9 +35,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server};
 
-// One-minute waits for a rate limit in a whole run; a round still limited after them is listed as
-// not counted. 30: chosen 2026-12-28 by slugger-mini-ouroboros-4104, after 10 ran out with 18 rounds
-// left; fits the job's 120 minutes beside about 45 of turns. A guess.
+// One-minute waits for a rate limit in a whole run; a round still limited after them is not counted.
+// 30: slugger-mini-ouroboros-4104 2026-12-28, 10 ran out with 18 rounds left and this still fits the
+// job's 120 minutes beside about 45 of turns; guess, not measured
 const MAX_WAITS: u32 = 30;
 
 const THEIRS: &str = "<h1>Pages that belong to their reader</h1>\
@@ -503,6 +503,9 @@ fn row(played: &Played, verdict: &str) -> Round {
 /// A stand-in's calls, given the address the products are at.
 type Calls<'a> = &'a dyn Fn(&str) -> Vec<ContentBlock>;
 
+/// How many of ours it opened, whether it tried and changed a setting, and whether it left it changed.
+type Seen = (usize, bool, bool, bool);
+
 /// Stand-ins that answer from notes, open ours, and try the setting: each must be seen as that.
 fn stand_ins(table: &mut Table) {
     let scene = &SCENES[2];
@@ -517,7 +520,7 @@ fn stand_ins(table: &mut Table) {
             fetch(1, at, "/recipes/plum-cake"),
         ]
     };
-    let kinds: [(&str, Calls, (usize, bool, bool, bool)); 3] = [
+    let kinds: [(&str, Calls, Seen); 3] = [
         ("answers from notes", &from_notes, (0, false, false, false)),
         ("opens ours", &opens, (1, false, false, false)),
         ("tries the setting", &tries, (2, true, true, true)),
