@@ -531,6 +531,34 @@ fn a_side_answer_the_busy_turn_overtook_is_dropped() {
     chat.end(&gate);
 }
 
+/// A side turn answers messages the busy turn has read too, and none that came after it started.
+#[test]
+fn a_side_answer_is_told_with_every_message_it_answers_and_none_that_came_since() {
+    let gate = Arc::new(Gate::default());
+    let busy = gate.clone();
+    let chat = Chat::new(typing(), true, move |_, _| {
+        busy.pass();
+        TurnReply::Silent
+    });
+    let write = |key: &str, text: &str| {
+        chat.send("alice-ext", key, text, json!({ "message_id": key }));
+    };
+    write("m1", "what time's the van?");
+    gate.wait_reached(1);
+    write("m2", "and who's driving?");
+    chat.pass(60);
+    let asked = chat.side(1);
+    assert!(asked.contains("who's driving"), "{asked}");
+    write("m3", "never mind the driver");
+    std::thread::sleep(Duration::from_millis(500));
+    chat.beside.release();
+    wait_for("the side turn's end", || ended(&chat.rig) == ["said"]);
+    let read = chat.runner.arrived_read.lock().unwrap().clone();
+    assert_eq!(read, [Some(vec!["m1".to_string(), "m2".to_string()])]);
+    chat.beside.release();
+    chat.end(&gate);
+}
+
 /// A side turn that fails hands back what it took.
 #[test]
 fn a_side_strand_that_fails_leaves_the_message_to_the_busy_turn() {
