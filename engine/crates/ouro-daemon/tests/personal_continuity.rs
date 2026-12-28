@@ -205,12 +205,9 @@ fn a_note_made_in_a_chat_belongs_to_that_chat() {
                 input: json!({"friend": "sam-lee", "text": text}),
             },
             &ToolContext {
-                bundle_id: "continuity-agent".into(),
                 session_id: session.into(),
-                trust: Trust::Family,
-                approved: false,
                 subagent_depth,
-                action_key: None,
+                ..ouro_mind::testing::tool_context()
             },
         );
         assert!(!result.is_error, "{}", result.content);
