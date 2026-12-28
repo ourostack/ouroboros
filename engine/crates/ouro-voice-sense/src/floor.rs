@@ -391,6 +391,7 @@ impl VoiceFloorController {
             host_event: BargeIn {
                 transport: self.transport.clone(),
                 call_id: self.call_id.clone(),
+                message: None,
             },
             response_id,
         }
