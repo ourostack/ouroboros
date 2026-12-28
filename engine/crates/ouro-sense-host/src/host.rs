@@ -3817,7 +3817,7 @@ impl Host {
 
     /// Starts the host's own replay thread the first time a turn waits, when the policy asks
     /// for one. It holds the host weakly, so it never keeps a dropped host alive.
-    pub(super) fn start_replay_thread(&self) {
+    fn start_replay_thread(&self) {
         let Some(tick) = self.inner.config.outage_replay.tick else {
             return;
         };
@@ -3869,6 +3869,13 @@ impl Host {
         if self.inner.notices.set_paused(paused, self.now()).is_err() {
             return false;
         }
+        // A later choice saved beside the database meanwhile stands.
+        let paused = self.inner.notices.is_paused().unwrap_or(paused);
+        let intent = if paused {
+            ControlIntent::Pause
+        } else {
+            ControlIntent::Resume
+        };
         let links: Vec<_> = lock(&self.inner.links).values().cloned().collect();
         for l in links {
             let _ = l.notify(
@@ -5615,6 +5622,17 @@ impl Host {
                 .unwrap_or(true)
     }
 
+    /// Whether a pause holds the turn `key`, which nobody just asked for. A held turn waits with
+    /// the booked replays, which a resume lets go.
+    pub(super) fn held_by_pause(&self, key: &str, sense_id: &str) -> bool {
+        let held = self.holds_replays(sense_id);
+        if held {
+            self.inner.replays.book(key, sense_id, self.now());
+            self.start_replay_thread();
+        }
+        held
+    }
+
     /// Where a message for `conversation_id` goes: a peer's chat is its DID, so one kept from
     /// before the peer changed its key (a reminder's target, an old session) leads to its chat now.
     fn address_now(&self, transport: &str, conversation_id: &str) -> String {
@@ -6454,6 +6472,9 @@ impl Host {
             }
         }
         for job in replays {
+            if owed::is_owed_replay(&job.key) && self.held_by_pause(&job.key, &job.sense_id) {
+                continue;
+            }
             self.replay(job);
         }
     }

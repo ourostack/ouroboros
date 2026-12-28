@@ -191,6 +191,22 @@ fn a_pause_that_was_not_saved_says_messages_may_still_go_out() {
     );
 }
 
+/// Following the usual advice, to ask again, would undo what the person chose since.
+#[test]
+fn a_resume_a_later_pause_overtook_says_the_pause_stands() {
+    let later = |root: &Path| {
+        let arc = ouro_arc::ArcStore::open_bundle(root).unwrap();
+        arc.set_flag("paused", true, i64::MAX as u64).unwrap();
+    };
+    let (exit, v, _) = ask_with(ONLY_HEALTH, &["senses", "--resume"], later, |_, ()| ());
+    assert_ne!(exit, 0, "{v}");
+    assert_eq!(v["error"]["code"], "superseded", "{v}");
+    let problem = v["error"]["problem"].as_str().unwrap();
+    assert!(problem.contains("was paused after"), "{v}");
+    let fix = v["error"]["fix"].as_str().unwrap();
+    assert!(!fix.contains("--resume"), "{v}");
+}
+
 #[test]
 fn down_says_it_is_still_running() {
     let (exit, v, _) = ask(&["down"]);

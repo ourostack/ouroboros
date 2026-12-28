@@ -373,11 +373,8 @@ impl Host {
             if !matches!(recorded, Ok(InboundOutcome::Fresh { .. })) {
                 continue;
             }
-            // Paused while it was being recorded. It is recorded once only, so it waits with the
-            // booked replays, which a resume lets go.
-            if self.holds_replays(sense_id) {
-                self.inner.replays.book(&key, sense_id, now);
-                self.start_replay_thread();
+            // Paused while it was being recorded.
+            if self.held_by_pause(&key, sense_id) {
                 continue;
             }
             let Some(job) = self.replay_job(

@@ -5473,44 +5473,65 @@ fn execute_for_bundle(
                     reached = Reached::look(root, SOON);
                 }
                 // Unconfirmed, it is saved here, where the daemon reads it.
-                let op_res = if confirmed {
-                    Ok(())
+                let saved = if confirmed {
+                    Ok(true)
                 } else {
-                    daemon
-                        .save_pause(pause, asked_at)
-                        .map_err(|e| e.to_string())
+                    daemon.save_pause(pause, asked_at)
                 };
-                if let Err(msg) = op_res {
-                    let daemon_did = match &reached {
-                        Reached::Live(..) => Some("didn't make the change"),
-                        Reached::Silent(..) => Some("is running but not answering"),
-                        Reached::Gone => None,
-                    };
-                    let (problem, fix) = if let Some(daemon_did) = daemon_did {
-                        let (unsaved, flag) = if pause {
-                            (
-                                "the pause wasn't saved, so messages may still go out",
-                                "--pause",
-                            )
+                let failed = match saved {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        let (asked, later) = if pause {
+                            ("pause", "resumed")
                         } else {
-                            ("the resume wasn't saved", "--resume")
+                            ("resume", "paused")
                         };
-                        (
+                        Some((
+                            "superseded",
                             format!(
-                                "{unsaved}. The daemon {daemon_did}, and the setting couldn't be written: {msg}"
+                                "the agent was {later} after this {asked} was asked for, so the {asked} wasn't made"
                             ),
                             format!(
-                                "run `{TOOL_NAME} senses --bundle {} {flag} --json` again",
+                                "run `{TOOL_NAME} senses --bundle {} --json` to see how it is now",
                                 root.display()
                             ),
-                        )
-                    } else {
-                        (msg, format!("run `{TOOL_NAME} doctor --json`"))
-                    };
+                        ))
+                    }
+                    Err(msg) => {
+                        let daemon_did = match &reached {
+                            Reached::Live(..) => Some("didn't make the change"),
+                            Reached::Silent(..) => Some("is running but not answering"),
+                            Reached::Gone => None,
+                        };
+                        let (problem, fix) = if let Some(daemon_did) = daemon_did {
+                            let (unsaved, flag) = if pause {
+                                (
+                                    "the pause wasn't saved, so messages may still go out",
+                                    "--pause",
+                                )
+                            } else {
+                                ("the resume wasn't saved", "--resume")
+                            };
+                            (
+                                format!(
+                                    "{unsaved}. The daemon {daemon_did}, and the setting couldn't be written: {msg}"
+                                ),
+                                format!(
+                                    "run `{TOOL_NAME} senses --bundle {} {flag} --json` again",
+                                    root.display()
+                                ),
+                            )
+                        } else {
+                            (msg.to_string(), format!("run `{TOOL_NAME} doctor --json`"))
+                        };
+                        Some(("arc_store_error", problem, fix))
+                    }
+                };
+                if let Some((code, problem, fix)) = failed {
                     let o = OutcomeBuilder::failed(
                         "senses",
                         AxErrorShape {
-                            code: "arc_store_error".into(),
+                            code: code.into(),
                             exit: EXIT_ERROR,
                             thing: "senses".into(),
                             problem,
