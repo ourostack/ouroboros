@@ -315,7 +315,13 @@ const COMMANDS: &[Command] = &[
         protocol: false,
         args: &[],
         flags: &[BUNDLE, AGENT],
-        refusals: &["bundle_unreadable", "control_api_error", "stop_failed"],
+        refusals: &[
+            "bundle_unreadable",
+            "control_api_error",
+            "stop_failed",
+            "still_running",
+            "socket_left",
+        ],
         example: "ouro-v2 down --bundle ~/AgentBundles/me.ouro --json",
     },
     Command {
