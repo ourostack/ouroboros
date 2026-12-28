@@ -208,6 +208,7 @@ impl Request {
             matched_since_ms: None,
             ended: None,
             relaunches: 0,
+            running_since_ms: None,
             wake: None,
             paused_from: None,
             resume_job: false,

@@ -18,7 +18,8 @@
 //! cut off by a restart, runs again, up to [`MAX_WAKE_ATTEMPTS`] times. While the daemon is
 //! paused, only the jobs of cancelled or explicitly paused monitors are seen to.
 //! Everything a monitor knows is in `ouro.db`, and the job outlives a daemon restart, so a
-//! restarted daemon reads on from where the last one stopped.
+//! restarted daemon reads on from where the last one stopped. Losses of a job count together only
+//! until it has run for [`RAN_WELL_MS`] since it was last started.
 
 use crate::Daemon;
 use crate::heart::obligations;
@@ -43,6 +44,10 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Times a job whose process vanished is started again before its monitor reports a crash.
 pub const MAX_RELAUNCHES: u32 = 3;
+/// A command seen running this long after it was started again has run well: losing it later is a
+/// new loss, with all its tries.
+// 30 min: agent slugger-mini 2026-12-28, ouroboros#4406's watch ran 1 to 4 hours between losses; guess
+pub const RAN_WELL_MS: u64 = 30 * 60_000;
 /// Most log bytes read per monitor per scan; a faster job is read on over the next scans.
 const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// A line longer than this with no newline yet is read as it stands.
@@ -388,6 +393,14 @@ fn follow_job(
         return caught_up;
     }
     monitor.resume_job = false;
+    let running = job.as_ref().is_some_and(|j| j.status == JobStatus::Running);
+    if running && monitor.relaunches > 0 {
+        let since = *monitor.running_since_ms.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) >= RAN_WELL_MS {
+            monitor.relaunches = 0;
+            monitor.running_since_ms = None;
+        }
+    }
     match job.as_ref().map(|j| (j.status, j.exit_code)) {
         Some((JobStatus::Running, _)) if now_ms >= monitor.expires_at_ms => {
             let _ = jobs.kill(&monitor.job_id);
@@ -421,6 +434,7 @@ fn follow_job(
                     if !resume {
                         monitor.relaunches += 1;
                     }
+                    monitor.running_since_ms = None;
                 }
                 None if resume => monitor.ended = end("resume_failed", None),
                 None => monitor.ended = end("crashed", None),

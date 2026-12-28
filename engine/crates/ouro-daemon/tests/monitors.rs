@@ -9,7 +9,7 @@ use ouro_core::{
     CancelToken, ContentBlock, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
     ModelStream, StopReason, Trust,
 };
-use ouro_daemon::heart::monitors::{MAX_RELAUNCHES, scan};
+use ouro_daemon::heart::monitors::{MAX_RELAUNCHES, RAN_WELL_MS, scan};
 use ouro_daemon::heart::scheduler::run_habit_now_on_daemon;
 use ouro_daemon::{BackgroundScheduler, Daemon, SchedulerConfig, SyntheticModel, TurnRequest};
 use ouro_mind::prompt::turn_context_of;
@@ -782,6 +782,47 @@ fn check_relaunched_watch(w: World, trust: Trust) {
     eprintln!(
         "Verified {trust:?} watch and relaunch under {}",
         original.sandbox_profile
+    );
+}
+
+/// It ended at the fourth loss of its life, though it had run for hours after each one before.
+#[test]
+fn only_losses_soon_after_a_start_use_up_a_watchs_tries() {
+    let w = world();
+    let when = json!({"wake_on": "exit", "expires_in_minutes": 1_440});
+    let Some(id) = w.monitor("sleep 600", when) else {
+        return;
+    };
+    let lose = || {
+        let job_id = w.job(&id).job_id;
+        w.daemon.job_manager().unwrap().kill(&job_id).unwrap();
+        let job = w.arc().get_job(&job_id).unwrap().unwrap();
+        w.arc()
+            .set_job_status(&job_id, job.generation, JobStatus::Dead, None)
+            .unwrap();
+        w.scheduler.tick().monitors_fired
+    };
+    for _ in 0..MAX_RELAUNCHES + 2 {
+        assert!(lose().is_empty());
+        assert_eq!(w.record(&id).relaunches, 1);
+        w.scheduler.tick();
+        w.clock.advance(RAN_WELL_MS);
+        w.scheduler.tick();
+        assert_eq!(w.record(&id).relaunches, 0);
+    }
+
+    // Lost each time before it has run that long, it's told once the tries are used up.
+    for _ in 0..MAX_RELAUNCHES {
+        assert!(lose().is_empty());
+        w.scheduler.tick();
+        w.clock.advance(RAN_WELL_MS - 1);
+        w.scheduler.tick();
+    }
+    assert_eq!(lose(), [id]);
+    let told = w.model.all().pop().unwrap();
+    assert!(
+        told.contains("could not be started again after 3 tries"),
+        "{told}"
     );
 }
 
