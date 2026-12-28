@@ -509,11 +509,21 @@ impl Delivered {
                 .filter(|v| !v.is_empty())
         };
         let sense = field("sense")?;
-        let conversation_id = ouro_arc::with_thread(
-            &sense,
-            field("conversation_id")?,
-            receipt["thread_id"].as_str(),
-        );
+        // The requested DID stays on the receipt for retries, but a reply to a retired
+        // address counts as the turn's answer in the session that actually received it.
+        let conversation_id = if sense == "a2a"
+            && let Some(chat) = receipt["session"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("a2a:"))
+        {
+            chat.to_string()
+        } else {
+            ouro_arc::with_thread(
+                &sense,
+                field("conversation_id")?,
+                receipt["thread_id"].as_str(),
+            )
+        };
         Some(Self {
             sense,
             conversation_id,

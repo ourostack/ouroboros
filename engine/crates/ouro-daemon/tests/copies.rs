@@ -2669,6 +2669,11 @@ fn send_message_reaches_the_a2a_thread_named_by_peek_session() {
         unknown.contains("peer `did:key:unknown` is unknown here"),
         "{unknown}"
     );
+    let too_long = "x".repeat(sense_a2a::server::MAX_CONVERSATION_ID_CHARS + 1);
+    for invalid in [&too_long, peer, &reach.agent.did] {
+        let error = send(&format!("a2a:{peer}#{invalid}")).unwrap_err();
+        assert!(error.contains("invalid A2A thread"), "{error}");
+    }
     assert_eq!(reach.peer().0.len(), 5);
 }
 
@@ -2678,14 +2683,16 @@ fn a_tool_answer_in_the_peers_own_thread_is_the_only_answer() {
     let a = w.start("mini");
     let reach = w.reach(&[&a]);
     let friend = json!({"id":"biscuit", "name":"Biscuit", "kind":"agent", "trustLevel":"friend",
-        "externalIds":[{"provider":"a2a","externalId":reach.peer.key.did}]});
+        "externalIds":[{"provider":"a2a","externalId":reach.peer.key.did}],
+        "retiredDids":{"did:key:previous":reach.peer.key.did}});
     std::fs::write(
         w.root("mini").join("friends/biscuit.json"),
         friend.to_string(),
     )
     .unwrap();
-    let session = format!("a2a:{}#default ", reach.peer.key.did);
-    let input = json!({"sense":"a2a", "conversation_id":session, "text":"Aye."});
+    // The sender used a saved address. Its receipt names the current session.
+    let input =
+        json!({"sense":"a2a", "conversation_id":"a2a:did:key:previous#default ", "text":"Aye."});
     *w.tool.lock().unwrap() = Some(("send_message", input));
     reach.a2a_to(&a, &reach.peer_message_in("Ready?", None, Some("default ")));
     assert!(a.host.wait_idle(Duration::from_secs(30)));
