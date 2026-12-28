@@ -4,7 +4,7 @@
 //! and peers the copies answer see, in the cases where they get two answers too (engine README,
 //! "One answer per message").
 
-use crate::copy_repos::{git, init_bundle, init_remote};
+use crate::copy_repos::{git, git_bare, init_bundle, init_remote};
 use ouro_arc::{ArcStore, ScheduledTask};
 use ouro_core::redact::SecretRedactor;
 use ouro_core::{
@@ -884,6 +884,116 @@ mod promises {
             return Err(text.into());
         }
         Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()))
+    }
+
+    const PROMISE_FILE: &str = "arc/obligations/shuttle.json";
+
+    fn configure_promise_file(root: &Path, tracked: bool) {
+        if !tracked {
+            std::fs::write(root.join(".gitignore"), "state/\narc/obligations/\n").unwrap();
+        }
+    }
+
+    fn assert_promise_file_state(root: &Path, tracked: bool) {
+        let listed = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["ls-files", "--error-unmatch", "--", PROMISE_FILE])
+            .output()
+            .unwrap();
+        if tracked {
+            assert!(
+                listed.status.success(),
+                "{PROMISE_FILE} should be tracked: {listed:?}"
+            );
+        } else {
+            assert!(!listed.status.success(), "{PROMISE_FILE} should be ignored");
+            let ignored = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["check-ignore", "-q", "--", PROMISE_FILE])
+                .output()
+                .unwrap();
+            assert!(
+                ignored.status.success(),
+                "{PROMISE_FILE} should be ignored: {ignored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn twelve_recipients_hear_once_across_copies_with_ignored_or_tracked_promise_files() {
+        for tracked in [false, true] {
+            let (w, a, b, heard, _senses) = guests();
+            let root = w.root("mini");
+            configure_promise_file(&root, tracked);
+
+            let mut body = asked(w.clock.now_ms());
+            body["origin"]["key"] = json!("imessage:requester");
+            body["steps"] = json!(
+                (1..=12)
+                    .map(|n| json!({"step": format!("tell guest-{n:02}")}))
+                    .collect::<Vec<_>>()
+            );
+            a.store.put_record(OUT, "shuttle", &body).unwrap();
+
+            for n in 1..=5 {
+                let to = format!("guest-{n:02}");
+                send_from(&a, "imessage:requester", &to, "Shuttle at four").unwrap();
+                body["steps"][n - 1]["done"] = json!("told");
+                body["updatedAtMs"] = json!(w.clock.now_ms());
+                let current = a.store.get_record(OUT, "shuttle").unwrap().unwrap();
+                a.store
+                    .cas_update(OUT, "shuttle", current.generation, &body)
+                    .unwrap();
+            }
+            ouro_arc::export_snapshots(&a.store, &root).unwrap();
+            if tracked {
+                git(&root, &["add", "--", PROMISE_FILE]);
+            }
+            assert_promise_file_state(&root, tracked);
+            a.copies.beat();
+            drop(a);
+
+            w.pass(5 * MINUTE, &[&b]);
+            assert_eq!(
+                b.store.get_record(OUT, "shuttle").unwrap().unwrap().body,
+                body
+            );
+            let shown = context(&b, "imessage:requester", "asker", Trust::Family, false);
+            assert!(shown.contains("5 done"), "{shown}");
+            for n in 6..=12 {
+                assert!(shown.contains(&format!("tell guest-{n:02}")), "{shown}");
+            }
+
+            let second_root = w.root("studio");
+            configure_promise_file(&second_root, tracked);
+            ouro_arc::export_snapshots(&b.store, &second_root).unwrap();
+            if tracked {
+                git(&second_root, &["add", "--", PROMISE_FILE]);
+            }
+            assert_promise_file_state(&second_root, tracked);
+
+            for n in 6..=12 {
+                let to = format!("guest-{n:02}");
+                send_from(&b, "imessage:requester", &to, "Shuttle at four").unwrap();
+                body["steps"][n - 1]["done"] = json!("told");
+                body["updatedAtMs"] = json!(w.clock.now_ms());
+                let current = b.store.get_record(OUT, "shuttle").unwrap().unwrap();
+                b.store
+                    .cas_update(OUT, "shuttle", current.generation, &body)
+                    .unwrap();
+            }
+            ouro_arc::export_snapshots(&b.store, &second_root).unwrap();
+            assert_promise_file_state(&second_root, tracked);
+            assert_eq!(
+                *heard.0.lock().unwrap(),
+                (1..=12)
+                    .map(|n| format!("guest-{n:02}"))
+                    .collect::<Vec<_>>(),
+                "tracked promise file: {tracked}"
+            );
+        }
     }
 
     #[test]
@@ -2128,7 +2238,7 @@ fn a_note_on_the_remote_shows_no_chat_or_prompt_and_a_wrong_key_shows_in_doctor(
 /// How many notes `machine`'s own repository of them holds.
 fn notes_kept(w: &World, machine: &str) -> usize {
     let out = Command::new("git")
-        .arg("-C")
+        .arg("--git-dir")
         .arg(w.root(machine).join("state/copies.git"))
         .args(["cat-file", "--batch-all-objects"])
         .arg("--batch-check=%(objecttype)")
@@ -2142,7 +2252,7 @@ fn notes_kept(w: &World, machine: &str) -> usize {
 #[test]
 fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it_starts() {
     let w = World::new();
-    git(
+    git_bare(
         &w.dir.path().join("remote.git"),
         &["config", "uploadpack.allowFilter", "true"],
     );
@@ -2153,7 +2263,7 @@ fn a_copy_whose_bundle_is_a_partial_clone_drops_old_notes_but_not_right_after_it
     w.pass(2 * MINUTE, &[&first, &other]);
     // What an earlier build left: packs marked as a partial clone's.
     let repo = w.root("mini").join("state/copies.git");
-    git(&repo, &["repack", "-adq"]);
+    git_bare(&repo, &["repack", "-adq"]);
     let packs = std::fs::read_dir(repo.join("objects/pack")).unwrap();
     for pack in packs.map(|f| f.unwrap().path()) {
         if pack.extension().is_some_and(|e| e == "pack") {
@@ -4142,10 +4252,12 @@ fn a_message_goes_out_once_through_the_copy_that_has_the_sense() {
     }
     // Nothing is left behind on the remote.
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "refs/ouro/calls", "refs/ouro/answers"])
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
+    assert!(left.status.success(), "git for-each-ref: {left:?}");
     assert_eq!(String::from_utf8_lossy(&left.stdout), "");
 }
 
@@ -4159,12 +4271,10 @@ fn a_sender_that_restarts_while_it_waits_gets_the_answer_to_the_call_it_left() {
     assert!(!waiting.join().unwrap().unwrap_err().never_sent);
     // It died, so it never took its call back.
     let (commit, at) = left.split_once(' ').unwrap();
-    let put_back = Command::new("git")
-        .args(["update-ref", at, commit])
-        .current_dir(w.dir.path().join("remote.git"))
-        .status()
-        .unwrap();
-    assert!(put_back.success());
+    git_bare(
+        &w.dir.path().join("remote.git"),
+        &["update-ref", at, commit],
+    );
     first.copies.make_calls();
     assert_eq!(sent_by(&teams), 1);
     // Another daemon on the same database sends the same words under another key.
@@ -4497,11 +4607,13 @@ fn move_dir(from: &std::path::Path, to: &std::path::Path) {
 /// What the remote has of calls left for other machines.
 fn calls_left(w: &World) -> String {
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "--format=%(objectname) %(refname)"])
         .arg("refs/ouro/calls")
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
+    assert!(left.status.success(), "git for-each-ref: {left:?}");
     String::from_utf8(left.stdout).unwrap().trim().to_string()
 }
 
@@ -4549,11 +4661,10 @@ fn a_call_that_a_machine_left_before_it_died_is_not_made_by_a_third_one() {
     std::fs::remove_file(&hook).unwrap();
     // It never got to take its call back.
     let (commit, at) = left.split_once(' ').unwrap();
-    let put_back = Command::new("git")
-        .args(["update-ref", at, commit])
-        .current_dir(w.dir.path().join("remote.git"))
-        .status();
-    assert!(put_back.unwrap().success());
+    git_bare(
+        &w.dir.path().join("remote.git"),
+        &["update-ref", at, commit],
+    );
     teams.sense.shutdown();
     until_teams_is_gone(&first);
     for machine in ["air", "pro"] {
@@ -5190,11 +5301,13 @@ fn sending_files(w: &World, from: &Copy) -> JoinHandle<Result<Value, String>> {
 #[cfg(unix)]
 fn left_of_calls(w: &World) -> String {
     let left = Command::new("git")
+        .arg("--git-dir")
+        .arg(w.dir.path().join("remote.git"))
         .args(["for-each-ref", "refs/ouro/calls", "refs/ouro/answers"])
         .arg("refs/ouro/files")
-        .current_dir(w.dir.path().join("remote.git"))
         .output()
         .unwrap();
+    assert!(left.status.success(), "git for-each-ref: {left:?}");
     String::from_utf8(left.stdout).unwrap()
 }
 
@@ -6513,11 +6626,7 @@ mod only_one_has {
         };
         let files = &call.replace("calls", "files");
         let put = |at: &str| {
-            let put = Command::new("git")
-                .args(["update-ref", at, sha])
-                .current_dir(w.dir.path().join("remote.git"))
-                .status();
-            assert!(put.unwrap().success());
+            git_bare(&w.dir.path().join("remote.git"), &["update-ref", at, sha]);
         };
         // What an answer cut short by a restart left is replaced, never taken for this one's.
         put(files);

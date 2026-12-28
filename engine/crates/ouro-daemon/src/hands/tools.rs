@@ -1353,36 +1353,36 @@ impl DaemonTools {
             let from = &ctx.session_id;
             (copies.before_send(&idempotency_key, sense, conversation_id, from)).err()
         });
-        let sent = self
-            .recorder()
-            .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
-                // An approval continuation may not have saved this step yet. Its
-                // cancellation fence still shares the answering turn's mailbox.
-                if sense == IMESSAGE_SENSE
-                    && made_here
-                    && ctx.subagent_depth == 0
-                    && let Some(turn) = host.mailbox_turn(cancel)
-                {
-                    host.store()
-                        .bind_imessage_turn(&turn, &idempotency_key)
-                        .map_err(|e| {
-                            format!("could not save the iMessage turn before sending: {e}")
-                        })?;
-                }
-                let (message_id, replayed) = host.send_proactive_with_receipt(
-                    sense,
-                    conversation_id,
-                    to.in_reply_to,
-                    goes,
-                    &attachments,
-                    &idempotency_key,
-                )?;
-                Ok(Sent {
-                    message_id,
-                    replayed,
-                    said: sent_text(text, &attachments),
-                })
-            });
+        let sent =
+            self.recorder()
+                .send_through(&host, &idempotency_key, Some(&ctx.session_id), |host| {
+                    // An approval continuation may not have saved this step yet. Its
+                    // cancellation fence still shares the answering turn's mailbox.
+                    if sense == IMESSAGE_SENSE
+                        && made_here
+                        && ctx.subagent_depth == 0
+                        && let Some(turn) = host.mailbox_turn(cancel)
+                    {
+                        host.store()
+                            .bind_imessage_turn(&turn, &idempotency_key)
+                            .map_err(|e| {
+                                format!("could not save the iMessage turn before sending: {e}")
+                            })?;
+                    }
+                    let (message_id, replayed) = host.send_proactive_with_receipt(
+                        sense,
+                        conversation_id,
+                        to.in_reply_to,
+                        goes,
+                        &attachments,
+                        &idempotency_key,
+                    )?;
+                    Ok(Sent {
+                        message_id,
+                        replayed,
+                        said: sent_text(text, &attachments),
+                    })
+                });
         if let Some(copies) = copies {
             copies.after_send(&idempotency_key, sent.is_err());
         }
