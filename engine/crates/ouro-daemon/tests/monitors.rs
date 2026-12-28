@@ -1459,6 +1459,34 @@ fn an_end_kept_through_a_pause_covers_its_step_once_resumed() {
 
 #[cfg(unix)]
 #[test]
+fn a_watch_resumed_after_its_expiry_covers_its_step_only_for_a_match_it_printed() {
+    for matched in [false, true] {
+        let w = asked_world();
+        let id = w
+            .monitor(
+                "echo news; sleep 60",
+                json!({"wake_on":"line","match": if matched { "^news" } else { "^other" },
+                    "expires_in_minutes":1, "prompt":"Promise-Step: cut#1"}),
+            )
+            .unwrap();
+        w.wait_output(&id, "news");
+        let covered = format!("watch {id}: #1 cut it");
+        w.tune(&id, "paused");
+        w.clock.advance(60_000);
+        assert!(!w.board().contains(&covered));
+        w.tune(&id, "watching");
+        let monitor = w.record(&id);
+        let board = w.board();
+        assert_eq!(board.contains(&covered), matched, "{board}");
+        assert_eq!(w.record(&id), monitor, "reading changed the watch");
+        scan(&w.daemon, w.daemon.clock().now_ms());
+        let reason = if matched { "matched" } else { "expired" };
+        assert_eq!(w.record(&id).wake.unwrap().reason, reason);
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_standing_watch_covers_its_step_between_two_wakes() {
     let w = asked_world();
     let (made, error) = w.call(

@@ -95,11 +95,12 @@ impl Observation {
             let process = match arc.get_job(&m.job_id) {
                 Ok(Some(job)) if !arc.elsewhere()(job.machine_id.as_deref()) => {
                     let process = groups.observe(&job);
-                    // One stopped by hand wakes nobody, except for a line it had printed.
+                    // One stopped by hand or by a pause tells only a line it had printed.
                     result.next_scan_acts = process == JobProcess::Missing
                         && (job.status != JobStatus::Killed || m.resume_job);
                     let over = matches!(process, JobProcess::Missing | JobProcess::Frozen);
-                    if over && !result.next_scan_acts && m.wake_on == WakeOn::Line {
+                    let told = result.next_scan_acts && !m.resume_job;
+                    if over && !told && m.wake_on == WakeOn::Line {
                         result.wake_due |= super::match_unread(m, &job);
                     }
                     process
@@ -143,8 +144,8 @@ impl Observation {
         self.job_stopped() && !self.wake_due && !self.next_scan_acts
     }
 
-    /// The scan that finds the expiry passed still tells a match, an exit or a crash. A job that
-    /// waits to be resumed only expires.
+    /// The scan that finds the expiry passed still tells a match, an exit or a crash. Without
+    /// a match, a job that waits to be resumed only expires.
     pub(super) fn wakes_after_expiry(self, m: &JobMonitor) -> bool {
         self.wake_due || (self.next_scan_acts && !m.resume_job)
     }
