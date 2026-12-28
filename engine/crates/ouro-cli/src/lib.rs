@@ -3329,6 +3329,8 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     let shut_ok = !process_exited(&desc) && client.shutdown().is_ok();
     #[cfg(not(windows))]
     let shut_ok = client.shutdown().is_ok();
+    // It can stop before its reply gets here.
+    let was_running = shut_ok || answered;
     let deadline = Instant::now() + Duration::from_secs(3);
     while (shut_ok || !by_service) && Instant::now() < deadline && read_descriptor(root).is_some() {
         std::thread::sleep(Duration::from_millis(25));
@@ -3382,7 +3384,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     ouro_daemon::remove_descriptor(root, desc.pid);
     let mut out = OutcomeBuilder::done(
         "down",
-        if shut_ok || by_service {
+        if was_running {
             format!(
                 "Stopped daemon for `{agent}` (pid {}) and flushed snapshots.{stays}",
                 desc.pid
@@ -3407,7 +3409,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     out.data = Some(json!({
         "agent": agent,
         "pid": desc.pid,
-        "was_running": shut_ok || by_service,
+        "was_running": was_running,
         "launch_agent": launch_agent,
         "systemd_unit": systemd_unit,
     }));
