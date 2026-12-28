@@ -377,15 +377,29 @@ fn shared_cards_and_identities_are_answered_as_ouros_own_door_answers() {
 #[test]
 fn shared_logins_that_are_not_set_up_say_what_to_save() {
     let (home, server) = (home(), StandIn::start(EMAIL, "no account"));
-    server.put("ops/bitwarden/ada", "ada@example.com", "pw");
-    let said = server
-        .vault(home.path(), "ada")
-        .shared_login("x")
-        .unwrap_err();
+    let vault = server.vault(home.path(), "ada");
+    // With no account to share with, nothing is shared, and why.
+    let listed: Value = serde_json::from_str(&vault.shared_login(" ").unwrap()).unwrap();
+    assert_eq!(listed["items"], json!([]), "{listed}");
+    assert_eq!(listed["account"], Value::Null, "{listed}");
+    let next = listed["next"].as_str().unwrap();
+    assert!(
+        next.starts_with("Nobody can share anything with you yet.")
+            && next.contains("its vault has no ops/bitwarden/ada or"),
+        "{next}"
+    );
+    let said = vault.shared_login("x").unwrap_err();
     assert_eq!(said.kind, VaultErrorKind::NotSetUp);
+    // With half of an account, people may have shared something that can't be read yet.
+    for (agent, half) in [("ada", ""), ("bea", "/api-key")] {
+        server.put(&format!("ops/bitwarden/{agent}{half}"), "someone", "pw");
+        let vault = server.vault(home.path(), agent);
+        let said = vault.shared_login("").unwrap_err();
+        assert_eq!(said.kind, VaultErrorKind::NotSetUp, "{agent}");
+    }
     let said = said.to_string();
     assert!(
-        said.contains("its vault has no ops/bitwarden/ada/api-key. Save"),
+        said.contains("its vault has no ops/bitwarden/ada or ops/bitwarden/ada/api-key. Save"),
         "{said}"
     );
 }
