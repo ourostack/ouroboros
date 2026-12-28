@@ -786,6 +786,44 @@ describe("runSelfUpdate", () => {
     expect(m.state).toMatchObject({ currentVersion: null, failedVersions: [] })
   })
 
+  it("keeps a failed digest check visible when every subsequent attempt times out", async () => {
+    const latest = "0.1.0-alpha.896"
+    const m = machine({ latest })
+    m.deps.lookupLatest = async () => lookup(latest, {
+      answers: [{ source: "github", version: latest, tarballUrl: "https://example.test/cli.tgz", sha256: "a".repeat(64) }],
+    })
+    const download = vi.fn()
+      .mockImplementationOnce(async (_url, file) => fs.writeFileSync(file, "wrong bytes"))
+      .mockRejectedValue(new DOMException("The operation timed out", "TimeoutError"))
+    simulateInstalls(m.deps, undefined, download)
+    const result = await runSelfUpdate(m.deps)
+    expect(result.outcome).toBe("install-failed")
+    expect(result.summary).toContain("does not match the release digest")
+    expect(m.state).toMatchObject({ currentVersion: "0.1.0-alpha.805", failedVersions: [] })
+  })
+
+  it.each([true, false])("recognizes a stopped download after headers only when its deadline elapsed (%s)", async elapsed => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ouro-download-"))
+    const timer = new AbortController()
+    const signal = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timer.signal)
+    const interrupted = new DOMException("Body stopped", "AbortError")
+    const deadline = new DOMException("Deadline elapsed", "TimeoutError")
+    vi.stubGlobal("fetch", async () => new Response(new ReadableStream({
+      pull(controller) {
+        if (elapsed) timer.abort(deadline)
+        controller.error(interrupted)
+      },
+    })))
+    try {
+      await expect(releaseSourceDeps.download!("https://example.test/cli.tgz", path.join(dir, "cli.tgz"), 600_000))
+        .rejects.toBe(elapsed ? deadline : interrupted)
+    } finally {
+      signal.mockRestore()
+      vi.unstubAllGlobals()
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it.each([
     "npm error code ETARGET",
     "npm error code E404\nnpm error 404 GET https://registry.npmjs.org/@ouro.bot/cli/-/cli-0.1.0-alpha.896.tgz",

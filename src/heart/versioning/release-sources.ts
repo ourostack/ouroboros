@@ -192,8 +192,14 @@ export function isTarballNotServedYet(output: string, version: string, githubUrl
   return url.endsWith(`/${CLI_PACKAGE}/-/cli-${version}.tgz`)
 }
 
-/** Only a command stopped by the updater's deadline, not a completed npm error such as ETIMEDOUT. */
-export class CommandTimeout extends Error {}
+/** A deadline enforced by the updater, not a completed npm error such as ETIMEDOUT. */
+export class ReleaseTimeout extends Error {}
+
+function timedOut(error: unknown): boolean {
+  return error instanceof ReleaseTimeout || (error instanceof DOMException && error.name === "TimeoutError")
+}
+
+class SharingUnavailable extends Error {}
 
 interface InstallFailure {
   detail: string
@@ -431,7 +437,7 @@ async function buildFromInstalled(version: string, lookup: ReleaseLookup, cliHom
   if (github) {
     tarball = await downloadVerified(github.tarballUrl as string, "sha256", github.sha256 as string, folder, deps)
   } else {
-    if (deps.githubOnly || !deps.fetchJson) throw new Error("no source gives this release's digest")
+    if (deps.githubOnly || !deps.fetchJson) throw new SharingUnavailable("no source gives this release's digest")
     source = "npmjs"
     const { dist } = await deps.fetchJson(`${NPMJS_REGISTRY}${CLI_PACKAGE.replace("/", "%2f")}/${version}`, LOOKUP_TIMEOUT_MS) as { dist: { tarball: string; integrity: string } }
     tarball = await downloadVerified(dist.tarball, "sha512", Buffer.from(dist.integrity.replace(/^sha512-/, ""), "base64").toString("hex"), folder, deps)
@@ -453,7 +459,7 @@ async function buildFromInstalled(version: string, lookup: ReleaseLookup, cliHom
       // left the optional ones out, which only a lean machine can do without.
       && [...wanted.required, ...(lean ? [] : wanted.optional)].every((folder) => fs.existsSync(path.join(installed, folder)))
   })
-  if (!donor) throw new Error("no installed version has the same dependencies")
+  if (!donor) throw new SharingUnavailable("no installed version has the same dependencies")
   linkMissing(path.join(donor, PACKAGE_IN_PREFIX, "node_modules"), path.join(packageRoot, "node_modules"))
   linkMissing(path.join(donor, "node_modules", ".bin"), path.join(folder, "node_modules", ".bin"))
   // npm makes a package's commands executable when it installs them; the tarball doesn't.
@@ -501,9 +507,11 @@ export async function installRelease(
     return source
   }
   const shared = fs.mkdtempSync(path.join(staging, `${version}-`))
+  let sharedFailure: string | undefined
   try {
     return finish(shared, await buildFromInstalled(version, lookup, cliHome, shared, deps), true)
   } catch (error) {
+    if (!(error instanceof SharingUnavailable) && !timedOut(error)) sharedFailure = failureTail(message(error))
     emitNervesEvent({
       component: "daemon",
       event: "daemon.self_update_needs_npm",
@@ -543,12 +551,15 @@ export async function installRelease(
       const text = message(error)
       // npm often names the missing tarball only in a line the diagnostic drops.
       const notServedYet = isTarballNotServedYet(text, version, source === "github" ? github?.tarballUrl : undefined)
-      const timedOut = error instanceof CommandTimeout || (error instanceof DOMException && error.name === "TimeoutError")
-      failures.push({ notServedYet, timedOut, detail: `${source}: ${failureTail(text)}` })
+      failures.push({ notServedYet, timedOut: timedOut(error), detail: `${source}: ${failureTail(text)}` })
     } finally {
       fs.rmSync(folder, { recursive: true, force: true })
       fs.rmSync(downloads, { recursive: true, force: true })
     }
+  }
+  // A real failure before npm (for example a digest mismatch) rules out a timeout-only pass.
+  if (sharedFailure !== undefined && failures.some(failure => failure.timedOut)) {
+    failures.unshift({ detail: `shared install: ${sharedFailure}`, notServedYet: false, timedOut: false })
   }
   throw new ReleaseInstallError(version, failures)
 }
