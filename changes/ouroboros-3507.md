@@ -1,0 +1,1 @@
+- A command such as `ouro-v2 cancel` no longer crashes on a Mac, or loses the daemon's answer, when the daemon answers and closes the connection before it has read the whole request.

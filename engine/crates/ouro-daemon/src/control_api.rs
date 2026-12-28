@@ -2513,6 +2513,8 @@ fn build_control_agent(read_timeout: Duration) -> control_ureq::Agent {
     control_ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
+        // ureq 3 reads HTTP_PROXY by default, which would send the daemon's token to the proxy.
+        .proxy(None)
         .timeout_connect(Some(CONTROL_CONNECT_TIMEOUT))
         .timeout_per_read(Some(read_timeout))
         .timeout_per_write(Some(CONTROL_WRITE_TIMEOUT))

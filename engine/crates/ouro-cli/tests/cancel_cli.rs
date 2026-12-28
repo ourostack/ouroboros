@@ -297,6 +297,8 @@ fn cancel_with_reply(reply: &str, early: bool, exit: i32) -> Value {
         .env("TMPDIR", dir.path())
         .env("TEMP", dir.path())
         .env("TMP", dir.path())
+        // Nothing listens here: a command for this machine's daemon must not go through a proxy.
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
         .current_dir(dir.path())
         .args(["cancel", "--bundle"])
         .arg(&root)
