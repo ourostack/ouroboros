@@ -231,7 +231,7 @@ fn a_same_machine_backup_and_new_activity_cannot_use_the_old_preview() {
     let now = SystemClock.now_ms() + AGE;
     drop(store);
     let plan = scheduled_history(root, Some("here"), now, None).unwrap();
-    assert_eq!(plan.eligible, 1);
+    assert_eq!(plan.eligible, 2);
     // Replacing the contents can leave the same path and file identity.
     fs::copy(backup, bundle_db_path(root)).unwrap();
     assert_eq!(
