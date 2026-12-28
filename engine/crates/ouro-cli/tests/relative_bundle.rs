@@ -178,11 +178,15 @@ fn a_command_with_no_flag_finds_the_only_agent_on_ouro_v2() {
         "run it again with `--agent 'my pal'` or `--agent twin`"
     );
     // One on v1 may be running there, so nobody is told to start it here.
-    write(&agents.join("old.ouro/agent.json"), "{}");
+    let lane = serde_json::json!({"provider": "synthetic", "model": "synthetic-1"});
+    let ready = serde_json::json!({"outward": lane, "inner": lane});
+    write(&agents.join("old.ouro/agent.json"), &ready.to_string());
     write(&agents.join("old.ouro/bundle-meta.json"), "{}");
     let old = typed(&home, &elsewhere, &["status", "--agent", "old"]);
     assert_eq!(old["summary"], "agent old: not running on ouro-v2", "{old}");
-    assert!(!old["next"].to_string().contains("up"), "{old}");
+    assert_eq!(old["data"]["ready"], true, "{old}");
+    assert_eq!(old["data"]["status"], "on_v1", "{old}");
+    assert!(!old["next"].to_string().contains("ouro-v2 up"), "{old}");
     let nobody = typed(&home, &elsewhere, &["status", "--agent", "nobody"]);
     let fix = nobody["error"]["fix"].as_str().unwrap();
     assert!(fix.contains("--agent 'my pal'"), "{fix}");
