@@ -44,6 +44,15 @@ class WordMoments(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare("combined", "ungraded", wake, wake)
 
+    def test_rate_limited_slots_exclude_every_graded_scene(self):
+        wake = (WORDS / "wake.inc").read_text()
+        packet = prepare("combined", "limited", wake, wake)
+        self.assertEqual(packet["wake"], prepare("combined", "all", wake, wake)["wake"])
+        self.assertEqual({s["id"]: s["rounds"] for s in packet["scenes"]},
+                         {"export": 2, "dinner": 1, "release": 3})
+        with self.assertRaises(ValueError):
+            prepare("before", "limited", wake, wake)
+
     def test_deleting_one_trial_line_retains_the_original_wake(self):
         wake = (WORDS / "wake.inc").read_text()
         base = prepare("before", "all", wake, wake)

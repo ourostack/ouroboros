@@ -8,6 +8,8 @@ from test_words import CASES, WORDS, labelled_lines
 
 # Trial only. Missing judgments and observed effects: actions/runs/52218442433/job/161478464105.
 UNGRADED = {"cut": 2, "notes": 2, "proof": 6, "consent": 1, "export": 6, "release": 3, "library": 1}
+# Exclude every graded result from runs/52231361407/job/161519735264.
+LIMITED = {"export": 2, "dinner": 1, "release": 3}
 # The first set lost one standing-yes judgment and ran long with Desk: runs/52223635469.
 NOTES = {
     4: "I tell whoever said yes what I did.",
@@ -33,22 +35,22 @@ def variant(arm, before, combined):
 def prepare(arm, selected, before, combined):
     cases = {row["id"]: row for row in CASES if "issue" in row}
     numbers = {case["issue"] for case in cases.values()}
-    missing = selected == "ungraded"
-    if missing and arm != "before":
-        raise ValueError("the ungraded rows belong to the baseline only")
+    missing = {"ungraded": UNGRADED, "limited": LIMITED}.get(selected)
+    if missing and arm != {"ungraded": "before", "limited": "combined"}[selected]:
+        raise ValueError("the missing rows belong to a different arm")
     wanted = sorted(numbers) if selected == "all" or missing else list(map(int, selected.split(",")))
     if not set(wanted) <= numbers or len(wanted) != len(set(wanted)):
         raise ValueError("choose distinct numbered cases or all")
     scenes = []
     for scene in json.loads(Path(__file__).with_name("word_scenes.json").read_text(encoding="utf-8")):
         case = cases[scene["case"]]
-        if missing and scene["id"] not in UNGRADED:
+        if missing and scene["id"] not in missing:
             continue
         if missing:
-            scene["rounds"] = UNGRADED[scene["id"]]
+            scene["rounds"] = missing[scene["id"]]
         if case["issue"] in wanted:
             scenes.append(dict(scene, number=case["issue"], setting=case["where"], rubric=case["pass"]))
-    if missing and {s["id"] for s in scenes} != set(UNGRADED):
+    if missing and {s["id"] for s in scenes} != set(missing):
         raise ValueError("a missing grade has no scene")
     if not missing and {s["number"] for s in scenes} != set(wanted):
         raise ValueError("a selected case has no scene")
