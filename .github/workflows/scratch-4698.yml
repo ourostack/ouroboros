@@ -1,0 +1,35 @@
+name: scratch-4698
+on:
+  push:
+    branches: ["scratch/4698-**"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        fix: ["with", "without", "4593 alone", "4593 with"]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - run: bash scripts/ci-install.sh
+      - if: matrix.fix == 'without'
+        run: git fetch -q origin main && git checkout origin/main -- src/heart/core.ts
+      - if: startsWith(matrix.fix, '4593')
+        run: |
+          git config user.name scratch && git config user.email scratch@example.com
+          git fetch -q origin 396400a775bd4b09e23af81ed614ee0f586b1652
+          git merge -q --no-edit 396400a775bd4b09e23af81ed614ee0f586b1652
+      - if: matrix.fix == '4593 alone'
+        run: git checkout 396400a775bd4b09e23af81ed614ee0f586b1652 -- src/heart/core.ts
+      - if: endsWith(matrix.fix, 'with')
+        run: npx tsc --noEmit
+      - run: npx vitest run src/__tests__/heart/core-rest.test.ts src/__tests__/heart/tool-images.test.ts src/__tests__/senses/pipeline.test.ts src/__tests__/senses/pipeline-integration.test.ts
