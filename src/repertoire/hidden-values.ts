@@ -14,14 +14,16 @@ const SHORT_VALUE_LIMIT = 8
 // 16 characters: harness-small-fixes 12-28, longer than nearly every single word; guess, not measured
 const WORD_VALUE_LIMIT = 16
 const anyCase = (text: string) => text.replace(/[a-z]/gi, (letter) => `[${letter.toLowerCase()}${letter.toUpperCase()}]`)
-// "pass" and "key" also end ordinary words (compass, monkey), so they count only as a word of their own or a camelCase one.
-const SECRET_WORD = `(?:${["password", "passwd", "passphrase", "pwd", "secret", "token", "apikey", "api[_-]key", "authkey", "accesskey"].map(anyCase).join("|")}|(?<![A-Za-z])(?:${anyCase("pass")}|${anyCase("key")})|(?<=[a-z])(?:Pass|Key))`
+const oneOf = (...words: string[]) => `(?:${words.map(anyCase).join("|")})`
+const SECRET_WORD = oneOf("password", "passwd", "passphrase", "requirepass", "pwd", "secret", "token", "apikey", "api[_-]key", "authkey", "accesskey")
+// "pass" and "key" also end ordinary words (bypass, monkey), so before a space they count only as an option's name.
+const SHORT_WORD = oneOf("pass", "key")
 /** Where a word is labelled as a secret: what comes right before it, and what must come after. */
 const LABELLED = [
-  // `password=`, `"apiKey": "`, `<Password>`, `--password `
-  { before: String.raw`(?:${SECRET_WORD}\\*["']?(?:[ \t]*(?:=>|[:=])[ \t]*|>)\\*["']?|(?<=--?[\w-]{0,40})${SECRET_WORD}[ \t]+["']?)`, after: "(?![A-Za-z0-9])" },
+  // `password=`, `DBPASS=`, `"apiKey": "`, `<Password>`, `password `, `--db-pass `
+  { before: String.raw`(?:(?:${SECRET_WORD}|${SHORT_WORD})\\*["']?(?:[ \t]*(?:=>|[:=])[ \t]*|>)\\*["']?|(?:${SECRET_WORD}|--?(?:[\w-]{0,40}[_-])?${SHORT_WORD})[ \t]+["']?)`, after: "(?![A-Za-z0-9])" },
   // The password in an address: `http://admin:deluge@tv`
-  { before: String.raw`:\/\/[^\s\/:@]*:`, after: "(?=@)" },
+  { before: String.raw`:\/\/[^\s\/:@]{0,200}:`, after: "(?=@)" },
 ]
 
 /** Whether a value could be an ordinary word, so it's hidden only where it is labelled as a secret. */
@@ -29,6 +31,7 @@ function ordinary(value: string): boolean {
   return value.length < SHORT_VALUE_LIMIT || (value.length < WORD_VALUE_LIMIT && WORD.test(value))
 }
 
+const JSON_SHORT: Record<string, string> = { "\t": "t", "\b": "b", "\f": "f", "\r": "r" }
 const NAMED: Record<string, string> = { "&": "amp", "<": "lt", ">": "gt", '"': "quot", "'": "apos" }
 
 /**
@@ -40,7 +43,7 @@ function matcher(value: string): string {
     if (/[A-Za-z0-9]/.test(char)) return char
     const code = char.codePointAt(0)!
     const url = [...Buffer.from(char)].map((byte) => `%${anyCase(byte.toString(16).padStart(2, "0"))}`).join("")
-    const json = Array.from({ length: char.length }, (_, i) => String.raw`\\{1,8}u${anyCase(char.charCodeAt(i).toString(16).padStart(4, "0"))}`).join("")
+    const json = Array.from({ length: char.length }, (_, i) => String.raw`\\{1,8}u${anyCase(char.charCodeAt(i).toString(16).padStart(4, "0"))}`).join("") + (JSON_SHORT[char] ? String.raw`|\\{1,8}${JSON_SHORT[char]}` : "")
     const html = `&#0*${code};|&#[xX]0*${anyCase(code.toString(16))};${NAMED[char] ? `|&${NAMED[char]};` : ""}`
     // JSON inside JSON escapes again, so a character can have several backslashes before it.
     const plain = char === "\\" ? String.raw`\\{1,8}` : String.raw`\\{0,8}${char.replace(/[$^.*+?()[\]{}|/]/g, "\\$&")}`
@@ -94,8 +97,10 @@ export function valueHider(ctx?: Pick<ToolContext, "agentName" | "agentRoot">): 
         for (const { name, value } of read()) {
           const shown = `[hidden: ${name.replace(/["'\\<>&\s]+/g, " ").trim()}; read it into a variable]`
           // A key of several lines is hidden line by line, so line numbers stay true and any part of it is covered.
-          for (const line of value.split(/\r?\n/).map((part) => part.trim())) {
-            if (line !== "" && !line.startsWith("-----")) replacements.set(line, shown)
+          const lines = value.split(/\r?\n/).map((part) => part.trim()).filter((line) => line !== "")
+          for (const line of lines) {
+            // A line such as "{" or a PEM's own heading isn't secret.
+            if (lines.length === 1 || (/[A-Za-z0-9]/.test(line) && !line.startsWith("-----"))) replacements.set(line, shown)
           }
         }
       } catch {
@@ -109,7 +114,9 @@ export function valueHider(ctx?: Pick<ToolContext, "agentName" | "agentRoot">): 
         const all = values.map((value) => `(${matcher(value)})`).join("|")
         // An ordinary word never matches without a label: `[]` matches nothing.
         const unlabelled = values.map((value) => `(${ordinary(value) ? "[]" : matcher(value)})`).join("|")
-        pattern = new RegExp([...LABELLED.map(({ before, after }) => `(${before})(?:${all})${after}`), `()(?:${unlabelled})`].join("|"), "g")
+        // Looking for labels is slow in a long output, so it's done only when a value needs one.
+        const labelled = values.some(ordinary) ? LABELLED : []
+        pattern = new RegExp([...labelled.map(({ before, after }) => `(${before})(?:${all})${after}`), `()(?:${unlabelled})`].join("|"), "g")
       }
       return hider
     },

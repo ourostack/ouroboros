@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "child_process"
 import { randomUUID } from "crypto"
 import { emitNervesEvent } from "../nerves/runtime"
+import { valueHider } from "./hidden-values"
 import { TOOL_MAX_CHARS } from "./tool-limits"
 
 export interface ShellSession {
@@ -25,12 +26,10 @@ interface LiveSession {
 const sessions = new Map<string, LiveSession>()
 const MAX_OUTPUT_LINES = 200
 
-/** The end of a line too long to keep, such as a progress bar's. It starts at a space, so a saved key is dropped whole and not cut in half. */
-function lineTail(text: string): string {
-  if (text.length <= TOOL_MAX_CHARS) return text
-  const tail = text.slice(-TOOL_MAX_CHARS)
-  const space = tail.search(/\s/)
-  return space < 0 ? "" : tail.slice(space + 1)
+/** The end of a line too long to keep, such as a progress bar's. Saved keys are hidden first, since the cut could leave half of one. */
+function lineTail(text: string, owner: ShellSessionOwner): string {
+  // Cut only at twice what is kept, so a line that keeps growing isn't searched again for each new piece.
+  return text.length <= 2 * TOOL_MAX_CHARS ? text : valueHider(owner).hide(text).slice(-TOOL_MAX_CHARS)
 }
 
 /** Runs in `cwd` when given, else in the owner's home. */
@@ -55,18 +54,27 @@ export function spawnBackgroundShell(command: string, owner: ShellSessionOwner, 
     lines: [],
   }
 
+  // Each stream's line that hasn't ended yet. A line can arrive in two pieces, and a saved key split over two lines isn't recognised.
+  const unfinished = new Set<{ text: string }>()
   const appender = () => {
-    // The line this stream hasn't ended yet. A line can arrive in two pieces, and a saved key split over two lines isn't recognised.
     let open: { text: string } | undefined
     return (data: Buffer) => {
       data.toString().split("\n").forEach((text, i) => {
-        // A line the cap below already dropped starts again, so what comes after isn't lost with it.
-        if (i === 0 && open && session.lines.includes(open)) open.text = lineTail(open.text + text)
-        else if (text.length > 0 || session.lines.length > 0) session.lines.push(open = { text })
-        else open = undefined
+        if (i > 0 || !open) {
+          if (open) unfinished.delete(open)
+          open = undefined
+          if (text.length === 0 && session.lines.length === 0) return
+          open = { text: "" }
+          unfinished.add(open)
+        }
+        const line = open
+        line.text = lineTail(line.text + text, session.owner)
+        // To the end, where the newest output is looked for.
+        session.lines = [...session.lines.filter((other) => other !== line), line]
       })
-      // Keep only the last MAX_OUTPUT_LINES
-      if (session.lines.length > MAX_OUTPUT_LINES) session.lines = session.lines.slice(-MAX_OUTPUT_LINES)
+      // Keep only the last MAX_OUTPUT_LINES, and any line that hasn't ended.
+      let extra = session.lines.length - MAX_OUTPUT_LINES
+      if (extra > 0) session.lines = session.lines.filter((line) => unfinished.has(line) || extra-- <= 0)
     }
   }
 

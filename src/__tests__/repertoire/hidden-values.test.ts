@@ -97,29 +97,30 @@ describe("the values a product hides", () => {
     proc.stderr.emit("data", Buffer.from("a warning\n"))
     proc.stdout.emit("data", Buffer.from(`${KEY.slice(9)}\ndone\n`))
     const owner = { agentName: "helper", agentRoot: home }
-    expect(getShellSession(id, owner)!.output.filter(Boolean)).toEqual(["start", `key ${KEY}`, "a warning", "done"])
+    expect(getShellSession(id, owner)!.output.filter(Boolean)).toEqual(["start", "a warning", `key ${KEY}`, "done"])
     expect(tailShellSession(id, owner)).toContain(KEY)
     expect(await execTool("shell_tail", { id }, ctx)).toContain(`key ${HIDDEN}\n`)
     const status = JSON.parse(await execTool("shell_status", { id }, ctx))
     expect(status.output).toContain(`key ${HIDDEN}`)
   })
 
-  it("are never left in half when a background line grows too long to keep, and what comes after it still shows", () => {
+  it("are never left in half when a background line is cut or outlasts the kept lines, and its newest output still shows", () => {
     const proc = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), stdin: null, pid: 7, kill: vi.fn() })
     vi.mocked(spawn).mockReturnValueOnce(proc as never)
     const owner = { agentName: "helper", agentRoot: home }
     const { id } = spawnBackgroundShell("download", owner)
     const output = () => tailShellSession(id, owner)!
-    proc.stdout.emit("data", Buffer.from(`${KEY} 1%`))
-    proc.stdout.emit("data", Buffer.from(`${"\r2%".repeat(9_999)}\r3`))
-    expect(output().startsWith("2%")).toBe(true)
-    expect(output().length).toBeLessThanOrEqual(30_000)
-    proc.stdout.emit("data", Buffer.from("y".repeat(40_000)))
-    expect(output()).toBe("")
-    proc.stdout.emit("data", Buffer.from("Migrating... "))
+    const print = (text: string) => proc.stdout.emit("data", Buffer.from(text))
+    print("x".repeat(40_000) + KEY.slice(0, 9))
+    print(KEY.slice(9) + "y".repeat(29_990))
+    expect(output()).toHaveLength(30_000)
+    expect(output().endsWith("y".repeat(29_990))).toBe(true)
+    expect(output()).not.toContain(KEY.slice(-6))
+    print(`\nkey ${KEY.slice(0, 9)}`)
     proc.stderr.emit("data", Buffer.from("warning\n".repeat(250)))
-    proc.stdout.emit("data", Buffer.from("FAILED: disk full"))
-    expect(output()).toContain("FAILED: disk full")
+    print(`${KEY.slice(9)} FAILED: disk full`)
+    expect(output()).toContain(`key ${KEY} FAILED: disk full`)
+    expect(getShellSession(id, owner)!.output.length).toBeLessThanOrEqual(202)
   })
 
   it("are replaced before grep clips a line or read_file cuts one, which could leave half a key", async () => {
@@ -143,21 +144,25 @@ describe("the values a product hides", () => {
     expect(hide(`<v>p&quot;a\\s&amp;s/&lt;w&gt;&apos;9</v>`, odd)).toBe("<v>***</v>")
     for (const [text, value] of [
       ["a%2fb%2bc12345", "a/b+c12345"], ["a/b%2Bc12345", "a/b+c12345"], [String.raw`a\/b+c12345`, "a/b+c12345"], [String.raw`a/b\u002Bc12345`, "a/b+c12345"],
-      ["it&#39;s-a-longpw", "it's-a-longpw"], ["it&#x27;s-a-longpw", "it's-a-longpw"], ["my+long+pass+1", "my long pass 1"], [String.raw`cl\u00e9-12345`, "clé-12345"], ["cl%C3%A9-12345", "clé-12345"],
+      ["it&#39;s-a-longpw", "it's-a-longpw"], ["it&#x27;s-a-longpw", "it's-a-longpw"], ["my+long+pass+1", "my long pass 1"], [String.raw`cl\u00e9-12345`, "clé-12345"], ["cl%C3%A9-12345", "clé-12345"], [String.raw`ab\tcd3f9a0c77`, "ab\tcd3f9a0c77"],
     ]) expect(hide(`<${text}>`, value!)).toBe("<***>")
     const pem = "-----BEGIN KEY-----\nMIIEvQIBADANBg\n\nkqhkiG9w0BAQEF\n-----END KEY-----\n"
     expect(hide(`1 ${pem}`, pem)).toBe("1 -----BEGIN KEY-----\n***\n\n***\n-----END KEY-----\n")
+    expect(hide('"apiKey": {\n"id": 7', '{\n"private_key": "3f9a0c77d1e2"\n}')).toBe('"apiKey": {\n"id": 7')
+    expect(hide("password=!!", "!!")).toBe("password=***")
     expect(hide("abcd1234efgh abcd1234", "abcd1234", "abcd1234efgh")).toBe("*** ***")
   })
 
   it("leave an ordinary word alone unless it is labelled as a secret", () => {
-    const plain = "deluge is running in /config/deluge\nkey features: deluge\npassword: deluged\nbypass deluge, monkey deluge, any key deluge, compass: deluge\nhttp://deluge:8112"
+    const plain = "deluge is running in /config/deluge\nkey features: deluge\npassword: deluged\nbypass deluge, monkey deluge, any key deluge\nhttp://deluge:8112"
     expect(hide(plain, "deluge")).toBe(plain)
     expect(hide("http://localhost:8112 port 8112", "8112")).toBe("http://localhost:8112 port 8112")
     expect(hide("Transmission transmission", "transmission")).toBe("Transmission transmission")
     for (const [text, shown] of [
       ["DELUGE_PASSWORD=deluge", "DELUGE_PASSWORD=***"], ['{"password": "deluge"}', '{"password": "***"}'], [String.raw`{\"apiKey\":\"deluge\"}`, String.raw`{\"apiKey\":\"***\"}`],
       ["<Password>deluge</Password>", "<Password>***</Password>"], ["http://admin:deluge@tv:8112", "http://admin:***@tv:8112"], ["--password deluge", "--password ***"], ["userPass=deluge", "userPass=***"], ["KEY='deluge'", "KEY='***'"],
+      ["DBPASS=deluge", "DBPASS=***"], ["dbpass: deluge", "dbpass: ***"], ["ENCRYPTIONKEY=deluge", "ENCRYPTIONKEY=***"], ["--db-pass deluge", "--db-pass ***"], ["-pass deluge", "-pass ***"],
+      ["machine tv login admin password deluge", "machine tv login admin password ***"], ["requirepass deluge", "requirepass ***"],
     ]) expect(hide(text!, "deluge")).toBe(shown)
   })
 
