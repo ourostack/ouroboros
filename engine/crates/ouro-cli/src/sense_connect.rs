@@ -1630,7 +1630,7 @@ mod tests {
             match (program, args) {
                 ("ps", ["-axww", ..]) => Ok("7 /x/ouro-v2\n".into()),
                 ("ps", _) => Ok(format!(
-                    "/x/ouro-v2 up --foreground --bundle {}{}",
+                    "7 /x/ouro-v2 up --foreground --bundle {}{}",
                     self.bundle().display(),
                     self.daemon.get()
                 )),

@@ -1566,19 +1566,18 @@ mod tests {
         let label = format!("{}.test-{}", launchd::UPDATE_JOB, std::process::id());
         let both_looked = std::sync::Barrier::new(2);
         let launchctl = |program: &str, args: &[&str]| {
-            if program == "plutil" {
+            if program == "plutil" && args[1] == "json" {
                 return Ok(plist.clone());
             }
-            let args: Vec<&str> = args
+            if program == "plutil" {
+                let job = std::fs::read_to_string(args[2]).unwrap();
+                std::fs::write(args[2], job.replace(launchd::UPDATE_JOB, &label)).unwrap();
+            }
+            let args: Vec<String> = args
                 .iter()
-                .map(|a| {
-                    if *a == launchd::UPDATE_JOB {
-                        &label
-                    } else {
-                        *a
-                    }
-                })
+                .map(|a| a.replace(launchd::UPDATE_JOB, &label))
                 .collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let said = launchd::system(program, &args);
             if args[0] == "list" {
                 both_looked.wait();

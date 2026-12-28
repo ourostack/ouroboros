@@ -66,6 +66,9 @@ pub(crate) fn stop_leftover(run: Runner<'_>, bundle: &Path, limit: Duration, pau
     let desc = read_descriptor(bundle);
     let left = || launchd::daemons(run, bundle, desc.as_ref().map(|desc| desc.pid));
     let found = left();
+    if found.is_empty() {
+        return;
+    }
     let named = |pid: &str| desc.as_ref().filter(|desc| desc.pid.to_string() == pid);
     for (pid, _) in &found {
         let _ = match named(pid) {
@@ -591,7 +594,7 @@ mod tests {
                     None | Some("") => String::new(),
                     Some(_) => "  7 /x/ouro-v2\n  8 /bin/zsh\n".into(),
                 },
-                "ps" => self.by_hand.clone().unwrap_or_default(),
+                "ps" => format!("7 {}\n", self.by_hand.as_deref().unwrap_or_default()),
                 "id" => "501\n".into(),
                 "plutil" if call.contains("daemon.plist") => return Err("no such file".into()),
                 "plutil" => json!({"ProgramArguments":
@@ -1101,7 +1104,10 @@ mod tests {
                 return Ok(String::new());
             }
             Ok(match args.last() {
-                Some(&"command=") => format!("/x/ouro-v2 up --bundle {bundle}\n"),
+                Some(&"pid=,command=") => args[2]
+                    .split(',')
+                    .map(|pid| format!("{pid} /x/ouro-v2 up --bundle {bundle}\n"))
+                    .collect(),
                 _ => up
                     .borrow()
                     .iter()
@@ -1129,6 +1135,30 @@ mod tests {
         ] {
             assert!(log.contains(&line), "{log}");
         }
+    }
+
+    #[test]
+    fn with_nothing_left_over_one_look_is_enough() {
+        let dir = tempfile::tempdir().unwrap();
+        let looks = Cell::new(0);
+        // A command line of this agent's, and no daemon.
+        let run = |program: &str, args: &[&str]| {
+            assert_eq!(program, "ps");
+            looks.set(looks.get() + 1);
+            Ok(match args[0] {
+                "-axww" => (10..60).map(|pid| format!("{pid} /x/ouro-v2\n")).collect(),
+                _ => (10..60)
+                    .map(|pid| format!("{pid} /x/ouro-v2 restart --bundle /b/me.ouro\n"))
+                    .collect(),
+            })
+        };
+        stop_leftover(
+            &run,
+            dir.path(),
+            Duration::from_secs(9),
+            Duration::from_secs(9),
+        );
+        assert_eq!(looks.get(), 2, "one `ps` for the names, one for the rest");
     }
 
     #[test]

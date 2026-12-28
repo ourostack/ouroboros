@@ -829,7 +829,7 @@ mod tests {
                 ("ps", ["-axww", ..]) => Ok(command.map_or(String::new(), |c| {
                     format!("{pid} {}\n", c.split(' ').next().unwrap())
                 })),
-                ("ps", _) => Ok(command.unwrap()),
+                ("ps", _) => Ok(format!("{pid} {}\n", command.unwrap())),
                 ("cat", _) => self.unit.map_or(Err("no /proc".into()), |(unit, ..)| {
                     Ok(format!(
                         "0::/user.slice/user@501.service/app.slice/{unit}\n"

@@ -8,7 +8,8 @@
 //! [`submit_restart`] hands the reload to a launchd job of its own. The daemon submits it
 //! (`POST /v1/actions/restart`), since the sandbox an agent's commands run in may not.
 
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -16,7 +17,7 @@ use std::time::Duration;
 /// Tries at each launchd step: a `bootstrap` right after a `bootout` often fails once.
 pub const TRIES: u32 = 30;
 
-/// The launchd process type a daemon and its senses run as. Without one, macOS runs a job behind
+/// The launchd process type a daemon, its senses and its [`start_job`]s run as. Without one, macOS runs a job behind
 /// every app and build: on a busy Mac it woke up to 95 ms late, and as this type under 3 ms.
 pub const PROCESS_TYPE: &str = "Interactive";
 
@@ -80,7 +81,7 @@ pub fn system(program: &str, args: &[&str]) -> Result<String, String> {
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
-    // `launchctl submit` fails without a word.
+    // A program can fail without a word.
     let why = String::from_utf8_lossy(&out.stderr);
     let why = match why.trim() {
         "" => out.status.to_string(),
@@ -242,16 +243,24 @@ pub fn defined_senses(run: Runner<'_>, agents_dir: &Path, bundle: &Path) -> Vec<
 /// `described`, the pid in the bundle's `daemon.json`.
 pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(String, String)> {
     let listed = run("ps", &["-axww", "-o", "pid=,comm="]).unwrap_or_default();
-    let programs = listed.lines().filter_map(|l| l.trim().split_once(' '));
+    // A shell whose own command line mentions `ouro-v2 up` is another program.
+    let named_v2 = |program: &str| {
+        let name = Path::new(program).file_name().and_then(|n| n.to_str());
+        name.is_some_and(|n| n.starts_with("ouro-v2"))
+    };
+    let programs: Vec<(&str, &str)> = pid_lines(&listed)
+        .filter(|(_, program)| named_v2(program))
+        .collect();
+    if programs.is_empty() {
+        return Vec::new();
+    }
+    // One `ps` for them all: on a busy Mac each takes about half a second.
+    let pids: Vec<&str> = programs.iter().map(|(pid, _)| *pid).collect();
+    let asked = ["-ww", "-p", &pids.join(","), "-o", "pid=,command="];
+    let commands = run("ps", &asked).unwrap_or_default();
+    let commands: HashMap<&str, &str> = pid_lines(&commands).collect();
     let daemon = |(pid, program): (&str, &str)| {
-        let program = program.trim();
-        // A shell whose own command line mentions `ouro-v2 up` is another program.
-        let name = Path::new(program).file_name()?.to_str()?;
-        if !name.starts_with("ouro-v2") {
-            return None;
-        }
-        let command = run("ps", &["-ww", "-p", pid, "-o", "command="]).ok()?;
-        let command = command.trim();
+        let command = *commands.get(pid)?;
         let args = match command.strip_prefix(program) {
             Some(rest) => rest.strip_prefix(" up")?,
             // Linux lists a program by its name alone, however it was started.
@@ -275,7 +284,13 @@ pub fn daemons(run: Runner<'_>, bundle: &Path, described: Option<u32>) -> Vec<(S
         };
         ours.then(|| (pid.to_string(), command.to_string()))
     };
-    programs.filter_map(daemon).collect()
+    programs.into_iter().filter_map(daemon).collect()
+}
+
+/// The lines of a `ps` that lists a pid and one thing more, as the two.
+fn pid_lines(listed: &str) -> impl Iterator<Item = (&str, &str)> {
+    let lines = listed.lines().filter_map(|l| l.trim().split_once(' '));
+    lines.map(|(pid, rest)| (pid, rest.trim()))
 }
 
 /// This user's LaunchAgents folder.
@@ -498,8 +513,44 @@ pub fn restart_log(bundle: &Path) -> PathBuf {
     bundle.join("state/restart.log")
 }
 
+/// Has launchd run `command` as the job `label`, writing to `log`, unless it has that job already;
+/// whether this started it. launchd runs it again whenever it exits, until the job removes itself
+/// with `launchctl remove`.
+///
+/// `launchctl submit` does this in one step, but can't name a process type, so macOS ran the job
+/// behind every build: a restart that takes 2 seconds left the agent off for nearly 5 minutes.
+fn start_job(run: Runner<'_>, label: &str, log: &Path, command: &[&str]) -> Result<bool, String> {
+    if run("launchctl", &["list", label]).is_ok() {
+        return Ok(false);
+    }
+    let job = json!({
+        "Label": label,
+        "ProgramArguments": command,
+        "KeepAlive": true,
+        "ProcessType": PROCESS_TYPE,
+        "StandardOutPath": log,
+        "StandardErrorPath": log,
+    });
+    // launchd reads it once, below, so it goes when this returns. In the LaunchAgents folder the
+    // next login would run the job again.
+    let failed = |e: std::io::Error| format!("can't write the plist of {label}: {e}");
+    let plist = tempfile::Builder::new()
+        .suffix(".plist")
+        .tempfile()
+        .map_err(failed)?;
+    std::fs::write(plist.path(), job.to_string()).map_err(failed)?;
+    let path = plist.path().to_string_lossy();
+    run("plutil", &["-convert", "xml1", &path])?;
+    let domain = format!("gui/{}", run("id", &["-u"])?.trim());
+    match run("launchctl", &["bootstrap", &domain, &path]) {
+        Ok(_) => Ok(true),
+        // Someone else started it since the look above.
+        Err(_) if run("launchctl", &["print", &format!("{domain}/{label}")]).is_ok() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Starts the launchd job that replaces the daemon started at `old`, unless one is under way.
-/// launchd runs a submitted job again whenever it exits, until the job removes itself.
 pub fn submit_restart(
     run: Runner<'_>,
     agents_dir: &Path,
@@ -508,30 +559,17 @@ pub fn submit_restart(
     old: u64,
 ) -> Result<(), String> {
     let (_, program) = find(run, agents_dir, agent, bundle)?;
-    let job = restart_job(agent, old);
-    if run("launchctl", &["list", &job]).is_ok() {
-        return Ok(());
-    }
-    let log = restart_log(bundle);
-    let (log, bundle) = (log.to_string_lossy(), bundle.to_string_lossy());
-    let old = old.to_string();
-    let args = [
-        "submit",
-        "-l",
-        &job,
-        "-o",
-        &log,
-        "-e",
-        &log,
-        "--",
-        &program,
+    let (root, old_text) = (bundle.to_string_lossy(), old.to_string());
+    let command = [
+        &*program,
         "restart",
         "--bundle",
-        &bundle,
+        &root,
         "--replacing",
-        &old,
+        &old_text,
     ];
-    run("launchctl", &args).map(drop)
+    let job = restart_job(agent, old);
+    start_job(run, &job, &restart_log(bundle), &command).map(drop)
 }
 
 /// The launchd job that updates this machine's `ouro-v2` at a lull: one for every agent, since
@@ -567,27 +605,9 @@ pub fn submit_update(
             bundle.display()
         )
     })?;
-    if run("launchctl", &["list", UPDATE_JOB]).is_ok() {
-        return Ok(false);
-    }
-    let log = update_log(bundle);
-    let (log, root) = (log.to_string_lossy(), bundle.to_string_lossy());
-    let job = [
-        "submit",
-        "-l",
-        UPDATE_JOB,
-        "-o",
-        &log,
-        "-e",
-        &log,
-        "--",
-        &args[0],
-        "update",
-        "--at-lull",
-        "--bundle",
-        &root,
-    ];
-    run("launchctl", &job).map(|_| true)
+    let root = bundle.to_string_lossy();
+    let command = [&*args[0], "update", "--at-lull", "--bundle", &root];
+    start_job(run, UPDATE_JOB, &update_log(bundle), &command)
 }
 
 // Unix only: the paths and programs here are a Mac's.
@@ -595,7 +615,6 @@ pub fn submit_update(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::cell::RefCell;
 
     const BUNDLE: &str = "/b/slugger.ouro";
@@ -614,6 +633,12 @@ mod tests {
             }
             match program {
                 "id" => Ok("501\n".into()),
+                // The plist of a job started here, which is gone once it has started.
+                "plutil" if args[1] == "xml1" => {
+                    let job = std::fs::read_to_string(args[2]).unwrap();
+                    calls.borrow_mut().push(job);
+                    Ok(String::new())
+                }
                 "plutil" => plists
                     .iter()
                     .find(|(label, _)| call.ends_with(&format!("/{label}.plist")))
@@ -626,6 +651,21 @@ mod tests {
     }
 
     const UP: [&str; 5] = ["/x/ouro-v2", "up", "--foreground", "--bundle", BUNDLE];
+
+    /// The plist of the one job `calls` started, which launchd was given and nothing keeps.
+    fn started_job(calls: &RefCell<Vec<String>>) -> Value {
+        let calls = calls.borrow();
+        let plist = calls.last().unwrap();
+        let plist = plist.strip_prefix("launchctl bootstrap gui/501 ").unwrap();
+        assert!(!Path::new(plist).exists(), "{plist}");
+        assert!(!calls.iter().any(|c| c.contains("launchctl submit")));
+        let jobs: Vec<Value> = calls
+            .iter()
+            .filter_map(|c| serde_json::from_str(c).ok())
+            .collect();
+        assert_eq!(jobs.len(), 1, "{calls:?}");
+        jobs[0].clone()
+    }
 
     fn submit(run: Runner<'_>) -> Result<(), String> {
         let bundle = Path::new(BUNDLE);
@@ -647,12 +687,20 @@ mod tests {
             )
         };
         assert_eq!(submit(&["launchctl list"]), Ok(true));
+        let log = "/b/slugger.ouro/state/auto-update.log";
         assert_eq!(
-            calls.borrow().last().unwrap(),
-            "launchctl submit -l bot.ouro.v2.auto-update -o /b/slugger.ouro/state/auto-update.log -e /b/slugger.ouro/state/auto-update.log -- /x/ouro-v2 update --at-lull --bundle /b/slugger.ouro"
+            started_job(&calls),
+            json!({
+                "Label": "bot.ouro.v2.auto-update",
+                "ProgramArguments": ["/x/ouro-v2", "update", "--at-lull", "--bundle", BUNDLE],
+                "KeepAlive": true,
+                "ProcessType": "Interactive",
+                "StandardOutPath": log,
+                "StandardErrorPath": log,
+            })
         );
         assert_eq!(submit(&[]), Ok(false), "one under way is left to finish");
-        assert!(!calls.borrow().iter().any(|c| c.contains("submit")));
+        assert!(!calls.borrow().iter().any(|c| c.contains("bootstrap")));
         let other = submit_update(
             &mac(&plists, &[], &calls),
             agents,
@@ -663,17 +711,45 @@ mod tests {
     }
 
     #[test]
-    fn a_restart_is_submitted_once_as_a_job_of_its_own() {
+    fn a_restart_is_started_once_as_a_job_of_its_own_ahead_of_builds() {
         let calls = RefCell::default();
         let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
         submit(&mac(&plists, &["launchctl list"], &calls)).unwrap();
+        let log = "/b/slugger.ouro/state/restart.log";
         assert_eq!(
-            calls.borrow().last().unwrap(),
-            "launchctl submit -l bot.ouro.v2.slugger.restart.100 -o /b/slugger.ouro/state/restart.log -e /b/slugger.ouro/state/restart.log -- /x/ouro-v2 restart --bundle /b/slugger.ouro --replacing 100"
+            started_job(&calls),
+            json!({
+                "Label": "bot.ouro.v2.slugger.restart.100",
+                "ProgramArguments": [
+                    "/x/ouro-v2", "restart", "--bundle", BUNDLE, "--replacing", "100"
+                ],
+                // It is run again until it removes itself.
+                "KeepAlive": true,
+                "ProcessType": "Interactive",
+                "StandardOutPath": log,
+                "StandardErrorPath": log,
+            })
         );
         calls.borrow_mut().clear();
         submit(&mac(&plists, &[], &calls)).unwrap();
-        assert!(!calls.borrow().iter().any(|c| c.contains("submit")));
+        assert!(!calls.borrow().iter().any(|c| c.contains("bootstrap")));
+    }
+
+    #[test]
+    fn a_job_someone_else_started_since_the_look_is_under_way() {
+        let calls = RefCell::default();
+        let plists = [("bot.ouro.v2.slugger", UP.to_vec())];
+        let start = |fails: &[&str]| {
+            submit_update(
+                &mac(&plists, fails, &calls),
+                Path::new("/agents"),
+                "slugger",
+                Path::new(BUNDLE),
+            )
+        };
+        assert_eq!(start(&["launchctl list", "bootstrap"]), Ok(false));
+        let e = start(&["launchctl list", "bootstrap", "launchctl print"]).unwrap_err();
+        assert!(e.contains("launchctl bootstrap gui/501"), "{e}");
     }
 
     #[test]
@@ -695,7 +771,7 @@ mod tests {
             let e = submit(run).unwrap_err();
             assert!(e.contains(why), "{e}");
         }
-        assert!(!calls.borrow().iter().any(|c| c.contains("submit")));
+        assert!(!calls.borrow().iter().any(|c| c.contains("bootstrap")));
     }
 
     #[test]
@@ -717,6 +793,7 @@ mod tests {
             "ouro-v2 up",
         ];
         let all: Vec<&str> = [&ours[..], &[described], &others[..]].concat();
+        let looks = std::cell::Cell::new(0);
         let run = |_: &str, args: &[&str]| match args {
             [_, _, "pid=,comm="] => {
                 let program = |c: &str| match c.find("ouro-v2") {
@@ -728,7 +805,11 @@ mod tests {
                     .map(|(n, c)| format!("  {n} {}\n", program(c)))
                     .collect())
             }
-            [_, _, pid, ..] => Ok(format!("{}\n", all[pid.parse::<usize>().unwrap()])),
+            [_, "-p", pids, ..] => {
+                looks.set(looks.get() + 1);
+                let lines = pids.split(',').map(|pid| pid.parse::<usize>().unwrap());
+                Ok(lines.map(|n| format!("  {n} {}\n", all[n])).collect())
+            }
             _ => Err("not asked".into()),
         };
         let found = |known| {
@@ -736,6 +817,7 @@ mod tests {
             found.into_iter().map(|(_, c)| c).collect::<Vec<_>>()
         };
         assert_eq!(found(None), ours);
+        assert_eq!(looks.get(), 1, "one `ps` reads every command line");
         assert_eq!(
             found(Some(2)),
             all[..3],
@@ -756,7 +838,7 @@ mod tests {
         std::os::unix::fs::symlink(&bundle, &link).unwrap();
         let run = |_: &str, args: &[&str]| match args[0] {
             "-axww" => Ok("7 ouro-v2\n".to_string()),
-            _ => Ok(format!("ouro-v2 up --bundle {}\n", link.display())),
+            _ => Ok(format!("7 ouro-v2 up --bundle {}\n", link.display())),
         };
         assert_eq!(daemons(&run, &bundle, None).len(), 1);
         assert_eq!(daemons(&run, dir.path(), None).len(), 0);
@@ -767,7 +849,7 @@ mod tests {
         let found = |command: &'static str| {
             let run = |_: &str, args: &[&str]| match args[0] {
                 "-axww" => Ok("7 ouro-v2\n".to_string()),
-                _ => Ok(command.to_string()),
+                _ => Ok(format!("7 {command}\n")),
             };
             daemons(&run, Path::new(BUNDLE), None).len()
         };
@@ -1054,10 +1136,15 @@ mod tests {
         let e = submit(&denied).unwrap_err();
         assert!(e.contains("could not check gui/501"), "{e}");
         assert!(e.contains("Operation not permitted"), "{e}");
-        assert!(!calls.borrow().iter().any(|c| c.contains("submit")));
+        assert!(!calls.borrow().iter().any(|c| c.contains("bootstrap")));
 
-        let e = submit(&mac(&own, &["launchctl list", "launchctl submit"], &calls)).unwrap_err();
-        assert!(e.contains("launchctl submit"), "{e}");
+        let e = submit(&mac(
+            &own,
+            &["launchctl list", "plutil -convert xml1"],
+            &calls,
+        ))
+        .unwrap_err();
+        assert!(e.contains("plutil -convert xml1"), "{e}");
         assert!(!e.contains("login"), "{e}");
     }
 
