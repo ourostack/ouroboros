@@ -308,19 +308,29 @@ fn trusted(record: &Value) -> bool {
 }
 
 /// Makes `change` to the JSON in `file`, on the way to the DID `new`.
-fn edit(file: &Path, new: &str, change: impl FnOnce(&mut Value)) -> Result<(), NotFollowed> {
+fn edit(file: &Path, new: &str, change: impl Fn(&mut Value)) -> Result<(), NotFollowed> {
     let failed = |e: String| {
         NotFollowed::Unsaved(format!("cannot move `{}` to `{new}`: {e}", file.display()))
     };
     let text = std::fs::read_to_string(file).map_err(|e| failed(e.to_string()))?;
-    let mut value: Value = serde_json::from_str(&text).map_err(|e| failed(e.to_string()))?;
-    let was = value.clone();
-    change(&mut value);
-    if value == was {
+    // Two copies' records merged by git are changed alike, as one change, so they still join.
+    let rows: Vec<Value> = match serde_json::from_str(&text) {
+        Ok(value) => vec![value],
+        Err(e) => (text.trim().lines())
+            .map(|line| serde_json::from_str(line).ok())
+            .map(|row| row.filter(|row: &Value| row.get("_sync").is_some()))
+            .collect::<Option<_>>()
+            .ok_or_else(|| failed(e.to_string()))?,
+    };
+    let mut changed = rows.clone();
+    changed.iter_mut().for_each(change);
+    if changed == rows {
         return Ok(());
     }
     let copy = ouro_core::random_hex(&ouro_core::OsRng, 16);
-    let text = changed_friend(&was, value, &copy);
+    let text: String = (rows.iter().zip(changed))
+        .map(|(was, now)| changed_friend(was, now, &copy))
+        .collect();
     replace_file(file, &text).map_err(|e| failed(e.to_string()))
 }
 

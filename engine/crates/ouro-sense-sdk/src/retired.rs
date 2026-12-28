@@ -1,7 +1,6 @@
 //! The DIDs an agent signed with before it changed its key, which its friend record keeps.
 
 use ouro_core::friend_files::read_friends;
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 
