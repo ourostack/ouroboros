@@ -2,7 +2,7 @@
 export SAMEHOME=1; . t/lib.sh; use "$1" "$2" "$3"; keys; model; hosts vault.example.com api.github.com; A=v1$1; ouro stop >/dev/null 2>&1; systemctl --user stop ouro 2>/dev/null; rm -rf "$HOME"/AgentBundles/v1*
 export XDG_RUNTIME_DIR="/run/user/$(id -u)" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus"
 sudo chmod 644 "$CA"/leaf.key; sudo docker rm -f vw >/dev/null 2>&1
-sudo docker run -d --name vw -p 8443:80 -v "$CA:/ssl:ro" -e ROCKET_TLS='{certs="/ssl/leaf.pem",key="/ssl/leaf.key"}' -e DOMAIN=https://vault.example.com:8443 -e SIGNUPS_ALLOWED=true vaultwarden/server:latest 2>&1 | tail -1
+sudo docker run -d --name vw -p 8443:80 -v "$CA:/ssl:ro" -e ROCKET_TLS='{certs="/ssl/leaf.pem",key="/ssl/leaf.key"}' -e DOMAIN=https://vault.example.com:8443 -e SIGNUPS_ALLOWED=true -e I_REALLY_WANT_VOLATILE_STORAGE=true vaultwarden/server:latest 2>&1 | tail -1
 for i in $(seq 20); do sleep 2; V=$(curl -s --cacert "$CA/ca.pem" -o /dev/null -w "%{http_code}" https://vault.example.com:8443/alive); [ "$V" = 200 ] && break; done; echo "vault answers $V after $i"; [ "$V" = 200 ] || { sudo docker logs vw 2>&1 | tail -15; curl -sv --cacert "$CA/ca.pem" https://vault.example.com:8443/alive 2>&1 | tail -8; }
 mkdir -p "$W/fake"; printf '#!/bin/sh\n[ "$1 $2" = "auth token" ] && echo gho_madeupmadeupmadeup\nexit 0\n' > "$W/fake/gh"; chmod +x "$W/fake/gh"; export PATH="$W/fake:$PATH"
 bundle "$A" 'for k in ("outward","inner"): d[k]["model"]="lived-in-model"'; echo '{}' > "$B/bundle-meta.json"
