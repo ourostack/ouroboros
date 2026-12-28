@@ -127,6 +127,7 @@ fn a_turn_whose_answer_was_lost_and_that_fails_says_why() {
     assert_ne!(exit, 0, "{v}");
     assert_eq!(v["error"]["code"], "turn_failed", "{v}");
     assert!(v["error"]["problem"].as_str().unwrap().contains(why), "{v}");
+    assert_eq!(v["data"]["mode"], "daemon", "{v}");
 }
 
 /// Runs one turn against a daemon that hangs up on the first `silent` health checks, and says how

@@ -184,6 +184,8 @@ With no `--bundle` or `--agent`, a command is about the agent whose folder you'r
 
 For one message use `ouro msg --to <agent> --why "<who asked and what they said>" "<message>"`. Scripts using `run-turn` can pass `--why` too. Both accept `--from <name>` as a label. The receiving turn quotes these values as unverified text. They do not bind a friend or change access. The trust line distinguishes the default, an explicit `--trust`, a known sender and an unknown source, such as a message saved by an older engine.
 
+When no daemon runs, `run-turn` runs the turn itself and says so on stderr. With `--json`, `data.mode` says who ran it: `daemon` or `local`, as `chat` does.
+
 ```bash
 ouro-v2 doctor --bundle ~/AgentBundles/<agent>.ouro --json
 ouro-v2 bundle inspect --bundle ~/AgentBundles/<agent>.ouro --json

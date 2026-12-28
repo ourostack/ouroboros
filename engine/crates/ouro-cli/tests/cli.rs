@@ -847,6 +847,17 @@ fn the_ouro_v2_binary_boots_a_synthetic_bundle_end_to_end() {
     );
     let v: Value = serde_json::from_slice(&turn.stdout).unwrap();
     assert_eq!(v["data"]["text"], "synthetic reply: end to end");
+    // No daemon runs, so the reply alone must not pass for one's.
+    assert_eq!(v["data"]["mode"], "local", "{v}");
+    let said = String::from_utf8_lossy(&turn.stderr);
+    assert!(said.contains("daemon isn't running"), "{said}");
+    assert!(said.contains(&format!("ouro-v2 up --bundle {b}")), "{said}");
+
+    // Whoever asks for a local turn isn't told of it.
+    let asked = run_bin(&["run-turn", "--bundle", b, "--local", "--message", "hi"]);
+    assert!(asked.status.success());
+    let said = String::from_utf8_lossy(&asked.stderr);
+    assert!(!said.contains("isn't running"), "{said}");
 
     let tool = run_bin(&[
         "run-turn",

@@ -5916,7 +5916,8 @@ fn execute_for_bundle(
                 TrustSource::Default
             });
             daemon.set_caller_claims(&mut req, flag(p, "from"), flag(p, "why"));
-            let live = if has(p, "local") || has(p, "synthetic") {
+            let asked_local = has(p, "local") || has(p, "synthetic");
+            let live = if asked_local {
                 None
             } else {
                 match daemon_for(p, daemon.bundle().root()) {
@@ -5924,7 +5925,9 @@ fn execute_for_bundle(
                     Err(silent) => return Ok(*silent),
                 }
             };
-            if let Some((_, client)) = live {
+            // The words `chat` uses for the same choice.
+            let mode = if live.is_some() { "daemon" } else { "local" };
+            let mut ran = if let Some((_, client)) = live {
                 let body = json!({
                     "message": message,
                     "lane": lane.as_str(),
@@ -5977,6 +5980,12 @@ fn execute_for_bundle(
                     }
                 }
             } else {
+                if !asked_local {
+                    let root = daemon.bundle().root().display();
+                    eprintln!(
+                        "{TOOL_NAME}: {agent}'s daemon isn't running, so this command runs the turn itself. To start the daemon: `{TOOL_NAME} up --bundle {root}`"
+                    );
+                }
                 req.inbound_key = flag(p, "inbound-key").map(str::to_string);
                 let model = match model_for(p, &daemon, lane, stdin) {
                     Ok(m) => m,
@@ -6019,7 +6028,11 @@ fn execute_for_bundle(
                         }
                     }
                 }
+            };
+            if let ExecResult::Outcome { outcome, .. } = &mut ran {
+                outcome.data.get_or_insert_with(|| json!({}))["mode"] = mode.into();
             }
+            ran
         }
         "memory search" => memory_cli::search(p, &daemon, &agent),
         "obligations" => memory_cli::obligations(p, &daemon, &agent)?,
