@@ -154,7 +154,7 @@ fn read_file_explains_ranges_it_cannot_show() {
         "[the file is empty: 0 lines]"
     );
     assert!(
-        err(&fs, "read_file", json!({"path": "notes.txt", "limit": 0}))
+        err(&fs, "read_file", json!({"path": "notes.txt", "limit": -1}))
             .contains("`limit` is 1 or more")
     );
     assert!(

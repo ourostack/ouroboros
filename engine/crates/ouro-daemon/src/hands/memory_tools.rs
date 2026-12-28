@@ -18,7 +18,9 @@ use ouro_arc::{
     Record, Span, day_from_ms, format_iso8601_utc, parse_iso8601_utc_ms,
 };
 use ouro_core::redact::SecretRedactor;
-use ouro_core::{Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome};
+use ouro_core::{
+    Clock, Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, given,
+};
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -137,15 +139,12 @@ fn parse_kinds(input: &Value) -> Result<Vec<String>, String> {
 }
 
 fn parse_limit(input: &Value) -> Result<usize, String> {
-    match input.get("limit") {
-        None | Some(Value::Null) => Ok(DEFAULT_MEMORY_LIMIT),
+    match given(input, "limit") {
+        None => Ok(DEFAULT_MEMORY_LIMIT),
         Some(v) => {
             let raw = v
                 .as_u64()
                 .ok_or_else(|| "`limit` must be a positive integer".to_string())?;
-            if raw == 0 {
-                return Err("`limit` must be at least 1".into());
-            }
             Ok(usize::try_from(raw)
                 .unwrap_or(MAX_MEMORY_LIMIT)
                 .min(MAX_MEMORY_LIMIT))
