@@ -310,6 +310,15 @@ fn only_calls_that_get_nowhere_count_toward_the_end_of_a_turn() {
     assert_eq!(notes[..2], [None, None]);
     let third = notes[2].as_deref().unwrap();
     assert!(third.contains("different from the last one"), "{third}");
+
+    // The same message is the same call, however its line is worded.
+    let mut b = LoopBreaker::default();
+    let mut send = |i: u32| {
+        let input = json!({"as_said": format!("reason {i}"), "text": "Dinner is at 7."});
+        b.record("send_message", &input, "sent", NOW).1
+    };
+    assert!((0..50).all(|i| send(i).is_none()));
+    assert_eq!(send(50), Some(BreakReason::NoProgress));
 }
 
 #[test]

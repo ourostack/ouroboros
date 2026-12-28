@@ -45,10 +45,10 @@ use ouro_core::subagent::{NarrowedTools, stopped_short};
 use ouro_core::telemetry::{Level, NullSink, TelemetryEvent, TelemetrySink};
 use ouro_core::turn::{TurnConfig, TurnDeps, TurnObserver, TurnOutcome, run_turn_observed};
 use ouro_core::{
-    CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, OsRng, Rng,
-    SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
+    AS_SAID, CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelExecutor, OsRng,
+    Rng, SpawnError, SubagentHandle, SubagentResult, SubagentSpawner, SubagentSpec, SubagentState,
     SubagentStatus, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust, Usage,
-    random_hex,
+    deed, random_hex,
 };
 use ouro_hands::plugins::{Lockfile, Plugin, PluginStore, load_pinned};
 use ouro_hands::skills::{Skill, SkillRegistry, SkillTools, load_bundle_skills_lenient};
@@ -1228,7 +1228,7 @@ impl DaemonTools {
             }
             let here = host.is_some_and(|h| h.is_connected(sense));
             // The files by what they hold, since their paths mean nothing there.
-            let mut input = input.clone();
+            let mut input = deed("send_message", input).into_owned();
             if !attachments.is_empty() {
                 input["attachments"] = attachments
                     .iter()
@@ -2074,8 +2074,9 @@ impl ToolExecutor for DaemonTools {
                 "Send a message through a sense connected on this machine or another of yours. Another takes up to 4 minutes (7 with files); its receipt says `via`. Files go before the text, by absolute path: any kind, up to 25 MiB each. `in_reply_to` answers in a thread. In the chat you are answering it replaces your final text, so send the answer with it. A repeat within 10 minutes is pointed out; the same call again sends it. Check an unconfirmed iMessage with `peek_session`; never resend it. From another session, text alone to a chat with a running turn goes out in or after that turn (receipt `handed`).",
                 json!({
                     "type": "object",
-                    "required": ["sense", "conversation_id"],
+                    "required": [AS_SAID, "sense", "conversation_id"],
                     "properties": {
+                        AS_SAID: {"type": "string", "description": "One line: how this fits what people here have said about it, and what they'd want now, as things are."},
                         "sense": {"type": "string", "description": "Target sense id (for example `teams`, `imessage`, `mail`, `a2a`, or `ahp`)."},
                         "conversation_id": {"type": "string", "description": "Destination conversation, chat, or peer identifier (for a2a, the peer's did:key; an agent in Family also gets your board, which `ouro-v2 peer-board` shows). A session id (`<sense>:<conversation_id>`) works too."},
                         "in_reply_to": {"type": "string", "description": IN_REPLY_TO},

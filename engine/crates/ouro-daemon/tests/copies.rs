@@ -4604,6 +4604,34 @@ fn a_watch_is_not_said_to_have_ended_because_a_machine_that_never_ran_it_does_no
     w.pass(15 * SECOND, &[&first]);
 }
 
+/// The line about what people have said is worded afresh each time, so it can't tell calls apart.
+#[cfg(unix)]
+#[test]
+fn a_message_whose_receipt_was_lost_goes_out_once_though_its_line_is_reworded() {
+    let (w, first, second, teams) = teams_on_the_first();
+    let send = |line: &str| {
+        let daemon = Arc::clone(&second.daemon);
+        let input = json!({
+            "as_said": line, "sense": "teams", "conversation_id": "chat-ari", "text": "ready",
+        });
+        std::thread::spawn(move || tool_by(&daemon, "send_message", &input))
+    };
+    let hook = refusing(&w, "answers");
+    let lost = send("They asked to hear when it was ready.");
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while sent_by(&teams) == 0 {
+        assert!(std::time::Instant::now() < until, "it never went out");
+        first.copies.make_calls();
+    }
+    assert!(until_sent(&w, &[&second], lost).is_err());
+    std::fs::remove_file(&hook).unwrap();
+    w.pass(MINUTE, &[&first, &second]);
+    let again = send("It's ready, which is what they wanted to know.");
+    let receipt = until_sent(&w, &[&first, &second], again).unwrap();
+    assert_eq!(receipt["delivered"], true, "{receipt}");
+    assert_eq!(*teams.sent.lock().unwrap(), ["ready"]);
+}
+
 /// `send_message` with two files from `from`, on a thread of its own.
 #[cfg(unix)]
 fn sending_files(w: &World, from: &Copy) -> JoinHandle<Result<Value, String>> {

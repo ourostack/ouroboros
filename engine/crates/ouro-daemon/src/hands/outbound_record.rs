@@ -36,7 +36,7 @@ use crate::{
     session_history_path, write_session_history_raw,
 };
 use ouro_arc::{ArcStore, Moment, OutboundHistoryCommit};
-use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, random_hex};
+use ouro_core::{CancelToken, Clock, ContentBlock, Message, OsRng, Role, Trust, deed, random_hex};
 use ouro_mind::prompt::neutralize_turn_context_tags;
 use ouro_sense_host::host::Host;
 use ouro_sense_host::media::OutboundMedia;
@@ -655,7 +655,7 @@ pub(crate) fn keep_unsaved(
                     lines.push(format!("- you wrote: {}", text.trim()));
                 }
                 ContentBlock::ToolUse { name, input, .. } => {
-                    let input = truncate_summary(&input.to_string());
+                    let input = truncate_summary(&deed(name, input).to_string());
                     lines.push(format!("- you called {name}: {input}"));
                 }
                 _ => {}
