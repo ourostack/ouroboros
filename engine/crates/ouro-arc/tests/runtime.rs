@@ -551,16 +551,9 @@ fn attempted_without_receipt_is_never_blindly_retried() {
             .is_err()
     );
 
-    // An unknown send counts only while fresh; once stale it is given up for good.
+    // An unknown send counts only while fresh.
     assert_eq!(s.failing_counts(100).unwrap().1, 1);
     assert_eq!(s.failing_counts(207).unwrap().1, 0);
-    assert_eq!(s.give_up_unknown(100, 207).unwrap(), 0);
-    assert_eq!(s.give_up_unknown(207, 207).unwrap(), 1);
-    assert_eq!(s.give_up_unknown(208, 208).unwrap(), 0);
-    assert_eq!(
-        s.get_side_effect("blind").unwrap().unwrap().status,
-        SideEffectStatus::Cleared
-    );
     s.record_receipt("idem", &json!({"ok": true}), 209).unwrap();
     s.record_receipt("idem", &json!({"ok": true}), 210).unwrap();
     assert!(
@@ -579,7 +572,47 @@ fn attempted_without_receipt_is_never_blindly_retried() {
     assert!(names.contains(&"side_effect.unknown".to_string()));
     assert!(names.contains(&"side_effect.receipt".to_string()));
     assert!(names.contains(&"side_effect.cleared".to_string()));
-    assert!(names.contains(&"side_effect.given_up".to_string()));
+}
+
+#[test]
+fn a_send_an_older_build_gave_up_on_is_unknown_again_and_any_other_stays_cleared() {
+    let b = bundle();
+    let s = store_in(b.path());
+    let gave_up_at = 90_000_000;
+    for key in ["given up", "refused", "cleared", "tried again"] {
+        s.begin_side_effect(&attempt(key, false, false), 100)
+            .unwrap();
+    }
+    s.record_refusal("refused", None, gave_up_at).unwrap();
+    s.clear_side_effect("cleared", gave_up_at).unwrap();
+    let conn = rusqlite::Connection::open(s.path()).unwrap();
+    for key in ["given up", "tried again"] {
+        conn.execute(
+            "UPDATE side_effect_journal SET status = 'cleared', resolved_at_ms = ?1 \
+             WHERE idempotency_key = ?2",
+            rusqlite::params![gave_up_at as i64, key],
+        )
+        .unwrap();
+        s.append_flight_event(
+            &day_from_ms(gave_up_at),
+            &json!({"event": "side_effect.given_up", "idempotency_key": key, "at_ms": gave_up_at}),
+        )
+        .unwrap();
+    }
+    // Made again since, and the target said that one never happened.
+    s.begin_side_effect(&attempt("tried again", false, false), gave_up_at + 1)
+        .unwrap();
+    s.clear_side_effect("tried again", gave_up_at + 2).unwrap();
+
+    assert_eq!(s.restore_given_up().unwrap(), 1);
+    assert_eq!(s.restore_given_up().unwrap(), 0);
+    let row = s.get_side_effect("given up").unwrap().unwrap();
+    assert_eq!(row.status, SideEffectStatus::Unknown);
+    assert_eq!(s.failing_counts(101).unwrap().1, 0, "not news again");
+    for key in ["refused", "cleared", "tried again"] {
+        let row = s.get_side_effect(key).unwrap().unwrap();
+        assert_eq!(row.status, SideEffectStatus::Cleared, "{key}");
+    }
 }
 
 #[test]
