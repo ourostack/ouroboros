@@ -24,3 +24,5 @@ mod run_turn_waits;
 mod slow_daemon;
 mod stop_ends_commands;
 mod two_machines;
+#[cfg(unix)]
+mod up_after_down;
