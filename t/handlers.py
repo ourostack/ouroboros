@@ -7,6 +7,7 @@ def handle(r, host, m, path, body):
         v = open(W + "/current").read().strip()
         if "dist-tags" in p: return 200, {"latest": v, "alpha": v}
         return 200, {"name": "@ouro.bot/cli", "dist-tags": {"latest": v, "alpha": v}, "versions": {v: {"name": "@ouro.bot/cli", "version": v}}}
+    if host == "api.github.com" and p == "/copilot_internal/user": return 200, {"endpoints": {"api": "http://127.0.0.1:18081"}}
     if host == "api.telegram.org": return telegram(p, {**q, **j})
     if host == "mail.ouro.bot": return proxy(18090, r, m, path, body)
     if host in ("phone.example.com", "bot.example.com"):
