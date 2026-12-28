@@ -96,6 +96,7 @@ pub struct Asked {
     pub friend_id: String,
     pub who: String,
     pub words: String,
+    pub decision: Option<String>,
     /// How many of its steps are done, and the ones that are not.
     pub done: usize,
     pub left: Vec<Step>,
@@ -326,7 +327,14 @@ impl NowBoard {
             .iter()
             .filter(|a| self.may_read_promise(Some(&a.friend_id)))
         {
-            let mut line = format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words));
+            let mut line = if a.words.is_empty() {
+                format!("- my reading for {}", clean(&a.who))
+            } else {
+                format!("- {} asked: \"{}\"", clean(&a.who), clean(&a.words))
+            };
+            if let Some(decision) = &a.decision {
+                line.push_str(&format!("; {}", clean(decision)));
+            }
             if !a.left.is_empty() {
                 show_steps |= self.all_family;
                 line.push_str(&format!("; {} done, {}", a.done, self.steps(a)));
@@ -335,6 +343,7 @@ impl NowBoard {
                 line.push_str(&format!("; due {due}"));
             }
             match &a.kept_by {
+                Ok(on) if on.is_empty() => {}
                 Ok(on) => line.push_str(&format!("; on {}", clean(on))),
                 Err(why) => line.push_str(&format!("; {}", clean(why))),
             }
@@ -467,6 +476,15 @@ impl NowBoard {
         }
         let (mut idle, live): (Vec<_>, Vec<_>) = self.work.iter().partition(|w| w.idle());
         out.extend(live.iter().map(|w| format!("- on {}", w.line())));
+        // An idle card needs no nudge while every ask on it is parked.
+        idle.retain(|w| {
+            let mut on = self
+                .asked
+                .iter()
+                .filter(|a| a.kept_by.as_deref().ok() == Some(w.id.as_str()))
+                .peekable();
+            on.peek().is_none() || on.any(|a| a.decision.is_none() || !a.left.is_empty())
+        });
         if self.remote_unknown
             && (!idle.is_empty() || self.asked.iter().any(|a| !a.left.is_empty()))
         {
@@ -832,6 +850,7 @@ mod tests {
                 friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "book it".into(),
+                decision: None,
                 done: 0,
                 paused: false,
                 left: Vec::new(),
@@ -881,6 +900,7 @@ mod tests {
                 friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "book\nit".into(),
+                decision: None,
                 done: 0,
                 paused: false,
                 left: Vec::new(),
@@ -969,6 +989,7 @@ mod tests {
                 friend_id: "pat".into(),
                 who: "Pat".into(),
                 words: "private ask".into(),
+                decision: None,
                 left: vec![Step {
                     number: 1,
                     text: "private step".into(),

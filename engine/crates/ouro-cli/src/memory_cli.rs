@@ -280,6 +280,9 @@ fn hit_lines(hit: &Value, with_snippet: bool) -> Vec<String> {
         .map(|day| format!(" (newer entry: {day})"))
         .unwrap_or_default();
     let mut lines = vec![format!("  {cite} {title}{due}{to}{newer}")];
+    if let Some(decision) = hit["decision"].as_str() {
+        lines.push(labelled("Decision", decision));
+    }
     let snippet = clip(hit["snippet"].as_str().unwrap_or_default(), LINE_CHARS);
     if with_snippet && !snippet.is_empty() && snippet != title {
         lines.push(format!("      {snippet}"));
@@ -484,6 +487,7 @@ fn promise_lines(shown: &Value) -> Vec<String> {
     let words = text(&record["words"]).filter(|words| Some(words) != promise.as_ref());
     say("Promise", promise);
     say("Asked for, in their words", words);
+    say("Decision", text(&shown["decision"]));
     let to = match shown["friend"]["id"].as_str() {
         Some("self") => Some("itself".to_string()),
         id => shown["friend"]["name"].as_str().or(id).map(str::to_string),
@@ -493,6 +497,12 @@ fn promise_lines(shown: &Value) -> Vec<String> {
         let step_text = step["step"].as_str().unwrap_or_default();
         match step["done"].as_str() {
             Some(done) => say("Step done", Some(format!("{step_text} ({done})"))),
+            None if shown["covers"]
+                .as_array()
+                .is_some_and(|steps| !steps.iter().any(|s| s == step_text)) =>
+            {
+                say("Not agreed", Some(step_text.to_string()))
+            }
             None => say("Step left", Some(step_text.to_string())),
         }
     }
