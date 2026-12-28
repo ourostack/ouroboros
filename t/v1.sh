@@ -5,7 +5,7 @@ sudo chmod 644 "$CA"/leaf.key; sudo docker rm -f vw >/dev/null 2>&1
 sudo docker run -d --name vw -p 8443:80 -v "$CA:/ssl:ro" -e ROCKET_TLS='{certs="/ssl/leaf.pem",key="/ssl/leaf.key"}' -e DOMAIN=https://vault.example.com:8443 -e SIGNUPS_ALLOWED=true -e I_REALLY_WANT_VOLATILE_STORAGE=true vaultwarden/server:latest 2>&1 | tail -1
 for i in $(seq 20); do sleep 2; V=$(curl -s --cacert "$CA/ca.pem" -o /dev/null -w "%{http_code}" https://vault.example.com:8443/alive); [ "$V" = 200 ] && break; done; echo "vault answers $V after $i"; [ "$V" = 200 ] || { sudo docker logs vw 2>&1 | tail -15; curl -sv --cacert "$CA/ca.pem" https://vault.example.com:8443/alive 2>&1 | tail -8; }
 mkdir -p "$W/fake"; printf '#!/bin/sh\n[ "$1 $2" = "auth token" ] && echo gho_madeupmadeupmadeup\nexit 0\n' > "$W/fake/gh"; chmod +x "$W/fake/gh"; export PATH="$W/fake:$PATH"
-bundle "$A" 'for k in ("outward","inner"): d[k]["model"]="lived-in-model"'; echo '{}' > "$B/bundle-meta.json"
+bundle "$A" 'for k in ("outward","inner"): d[k]["model"]="claude-made-up"'; echo '{}' > "$B/bundle-meta.json"
 printf 'Made-up-Pass-2026!\n' > "$HOME/sec"; chmod 600 "$HOME/sec"
 systemctl --user set-environment NODE_EXTRA_CA_CERTS="$NODE_EXTRA_CA_CERTS"
 T=200 run ouro vault create --agent "$A" --email a@example.test --server https://vault.example.com:8443 --store plaintext-file --secret-file "$HOME/sec"
