@@ -1627,7 +1627,7 @@ exec cat
         let w = while_checking_out("desk.md");
         let root = w.bundle();
         let to = settings(&root).unwrap();
-        assert!(cycle(&root, &to, &AtomicBool::new(false), 0).is_err());
+        assert!(cycle(&root, &to, &AtomicBool::new(false), &RefCell::default(), 0).is_err());
         assert!(root.join("state/writer").exists());
         w.sh("cd other && git revert --no-edit HEAD && git push -q");
         assert!(w.sync(), "{:?}", w.line());
