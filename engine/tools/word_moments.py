@@ -19,6 +19,43 @@ NOTES = {
     18: "New tool? I read its guide and each user's view and save a link.",
 }
 
+# Exact reviewed sentence from #4482 (5d01c5247); the old filing arm changes this line alone.
+REPAIR = "When something is late, broken, stuck or getting out of hand, or you slip up, first change what would get it right without you, before you list fixes, add a watcher, push it through by hand or brief an agent: why the work itself keeps failing (compare recent cases), then why it was missed or stuck. "
+ROLE_CHECK = "New tool? I read its guide, compare every listed role's view read-only and save the guide link."
+
+
+def integrated(old_repair=False, omitted=None):
+    source = Path(__file__).with_name("word_candidate.inc").read_text(encoding="utf-8")
+    parts = []
+    for label, text in labelled_lines(source, {c["id"] for c in CASES}):
+        if label == "repair" and text.startswith("When something is late") and not old_repair:
+            text = REPAIR
+        if label == "noted":
+            text = "I check, act and verify with tools. My desk keeps lasting notes. "
+        if label == "waiting" and text.startswith("I say"):
+            text = "I say a word before long work and update whoever waits. "
+        if label == "thread":
+            text = "For `replying to` I use send_message in the thread, not main. "
+        if label == "handoff":
+            text = "I delegate goals, evidence and limits, not chat history. "
+        if label == "unfamiliar" and text.startswith("Before you explain") and omitted != 18:
+            parts.append(ROLE_CHECK + " ")
+        parts.append(text)
+    return "".join(parts) + " " + " ".join(note for n, note in NOTES.items() if n not in (18, omitted))
+
+
+def filing(arm):
+    if arm not in ("integrated", "filing-old"):
+        raise ValueError("choose the integrated or prior repair sentence")
+    # First five prompts verbatim from #4460 comment 8147602062; last three adapted from its descriptions.
+    fixtures = json.loads(Path(__file__).with_name("word_filing.json").read_text(encoding="utf-8"))
+    scenes = []
+    for scene in fixtures:
+        axes = scene.pop("criteria")
+        scenes.append(dict(scene, case="filing", setting="solo", number=0,
+                           rubric=json.dumps(axes), axes=list(axes)))
+    return {"wake": integrated(old_repair=arm == "filing-old"), "scenes": scenes}
+
 
 def variant(arm, before, combined):
     lines = list(labelled_lines(before if arm == "before" else combined, {c["id"] for c in CASES}))
@@ -33,6 +70,8 @@ def variant(arm, before, combined):
 
 
 def prepare(arm, selected, before, combined):
+    if selected == "filing":
+        return filing(arm)
     cases = {row["id"]: row for row in CASES}
     numbers = {case["issue"] for case in cases.values() if "issue" in case}
     protections = selected == "protections"
@@ -63,6 +102,15 @@ def prepare(arm, selected, before, combined):
         raise ValueError("a baseline protection has no scene")
     if not missing and not protections and {s["number"] for s in scenes} != set(wanted):
         raise ValueError("a selected case has no scene")
+    if arm == "integrated" or arm.startswith("omit:"):
+        if missing:
+            raise ValueError("old missing-row selectors cannot run the integrated trial")
+        omitted = None
+        if arm.startswith("omit:"):
+            omitted = int(arm.removeprefix("omit:"))
+            if omitted not in NOTES or wanted != [omitted]:
+                raise ValueError("select only the omitted note's case")
+        return {"wake": integrated(omitted=omitted), "scenes": scenes}
     notes = NOTES
     if arm == "roles":
         if wanted not in ([17], [18]):

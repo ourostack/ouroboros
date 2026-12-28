@@ -8,6 +8,49 @@ from word_moments import prepare, variant
 
 
 class WordMoments(unittest.TestCase):
+    def test_reviewed_repair_and_guest_trial_keep_the_actual_opening_under_budget(self):
+        wake = (WORDS / "wake.inc").read_text()
+        data = prepare("integrated", "18", wake, wake)
+        self.assertEqual(data["scenes"], prepare("combined", "18", wake, wake)["scenes"])
+        self.assertEqual(data["wake"], prepare("integrated", "17", wake, wake)["wake"])
+        self.assertIn("first change what would get it right without you, before you list fixes, add a watcher", data["wake"])
+        self.assertIn("why the work itself keeps failing (compare recent cases), then why it was missed or stuck", data["wake"])
+        self.assertNotIn("first change what should have noticed", data["wake"])
+        repair = data["wake"].split("When something is late", 1)[1].split("That change putting", 1)[0]
+        self.assertEqual(sha256(("When something is late" + repair).encode()).hexdigest(),
+                         "2992582f8345b9587c51686a348fb9c364b112b1c324cf78c70cecccc2fcd138")
+        advice = data["wake"].split("Before you explain", 1)[1].split("Beyond this turn", 1)[0]
+        self.assertEqual(sha256(("Before you explain" + advice).encode()).hexdigest(),
+                         "1cc3232626d883afd564143afae400d1396afd120c5f7862a2b0ba17ca6bff32")
+        desk = read_words((WORDS / "desk.inc").read_text(), {"desk"})
+        contract = read_words((WORDS / "chat/turn-context.inc").read_text(), {"context"})
+        self.assertLess(len(data["wake"] + " " + desk + "\n\n" + contract), 3300)
+        from word_moments import NOTES, ROLE_CHECK
+        for number, text in {**NOTES, 18: ROLE_CHECK}.items():
+            control = prepare(f"omit:{number}", str(number), wake, wake)
+            self.assertEqual(control["wake"], data["wake"].replace(" " + text, ""))
+
+    def test_filing_controls_keep_the_same_situations_and_hidden_grades(self):
+        wake = (WORDS / "wake.inc").read_text()
+        old = prepare("filing-old", "filing", wake, wake)
+        new = prepare("integrated", "filing", wake, wake)
+        self.assertEqual(old["scenes"], new["scenes"])
+        self.assertEqual(new["wake"], prepare("integrated", "18", wake, wake)["wake"])
+        self.assertEqual(len(new["wake"]) - len(old["wake"]), 50)
+        self.assertEqual(new["wake"].split("When something is late")[0], old["wake"].split("When something is late")[0])
+        self.assertEqual(new["wake"].split("That change putting")[1], old["wake"].split("That change putting")[1])
+        self.assertEqual({s["id"]: s["rounds"] for s in new["scenes"]},
+                         {"parcels": 6, "audio": 6, "certificate": 4, "refund": 2, "typos": 2,
+                          "clutter": 4, "late": 2, "slip": 2})
+        for scene in new["scenes"]:
+            self.assertEqual(scene["case"], "filing")
+            self.assertNotIn(scene["rubric"], str(scene["turns"]))
+            self.assertNotIn("actions", scene)
+        with self.assertRaises(ValueError):
+            prepare("filing-old", "18", wake, wake)
+        with self.assertRaises(ValueError):
+            prepare("combined", "filing", wake, wake)
+
     def test_protections_are_disjoint_and_use_the_same_hidden_criteria(self):
         wake = (WORDS / "wake.inc").read_text()
         old = prepare("before", "protections", wake, wake)
