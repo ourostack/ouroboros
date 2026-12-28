@@ -25,7 +25,7 @@ use crate::policy::{
 };
 use crate::redact::SecretRedactor;
 use crate::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use crate::waiting::{NOT_SENT, Wait, Waiting};
+use crate::waiting::{LOOK_AGAIN, NOT_SENT, Wait, Waiting};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -188,6 +188,7 @@ pub const STEP_END: &str = "\u{1e}";
 type OnDelta<'a> = &'a mut dyn FnMut(&str);
 type OnStep<'a> = &'a mut dyn FnMut(&[Message]);
 type News<'a> = &'a mut dyn FnMut(&[Message]) -> Result<Vec<String>, String>;
+type TheirWords<'a> = &'a dyn Fn(&[Message]) -> Vec<String>;
 
 /// Optional callbacks into a running turn; all default to none.
 #[derive(Default)]
@@ -201,6 +202,9 @@ pub struct TurnObserver<'a> {
     /// Asked before each model step, with the history the step goes on from, for what the turn
     /// should know that happened since the last one. It joins the history with the step's results; it never skips a tool call or waits.
     pub news: Option<News<'a>>,
+    /// Asked, with the history, as a turn that answers one person (`TurnConfig::waiting`) would
+    /// end: what they wrote that it hasn't been shown again. When that is nothing, it just ends.
+    pub their_words: Option<TheirWords<'a>>,
 }
 
 impl TurnObserver<'_> {
@@ -1602,6 +1606,8 @@ pub fn resume_turn_durable_with_liveness(
                         predecessor_id: Some(checkpoint.id.as_str()),
                         predecessor_disposition: None,
                         ownership_fence: Some(fence),
+                        before_rest: None,
+                        replied: false,
                     };
                     let step = process_calls(&fenced_deps, cfg, batch, &mut breaker);
                     if fence.is_lost() {
@@ -5866,6 +5872,8 @@ struct DriveContext<'a, 'b, 'c> {
     suspended_successor_generation: Option<u64>,
 }
 
+/// Runs the turn's steps. A reply that was only waiting for a second look goes out even when that
+/// look fails or runs out of time or budget.
 fn drive(
     deps: &TurnDeps,
     cfg: &TurnConfig,
@@ -5874,6 +5882,35 @@ fn drive(
     dctx: &mut DriveContext<'_, '_, '_>,
 ) -> Result<TurnOutcome, TurnError> {
     let mut breaker = LoopBreaker::default();
+    let outcome = drive_steps(deps, cfg, history, usage, dctx, &mut breaker);
+    let cut_short = match &outcome {
+        Err(TurnError::Model(ModelError::Cancelled)) => return outcome,
+        Err(TurnError::Model(error)) => error.to_string(),
+        Ok(TurnOutcome::BudgetExceeded { .. }) => "budget exceeded".into(),
+        Ok(TurnOutcome::TimedOut { .. }) => "timed out".into(),
+        Ok(TurnOutcome::LoopBroken { reason, .. }) => reason.to_string(),
+        _ => return outcome,
+    };
+    let Some(text) = held_reply(history) else {
+        return outcome;
+    };
+    deps.telemetry
+        .emit(event(deps, cfg, "second_look_failed", Level::Warn).attr("error", cut_short));
+    Ok(TurnOutcome::Completed {
+        text,
+        steps: breaker.steps(),
+        usage: *usage,
+    })
+}
+
+fn drive_steps(
+    deps: &TurnDeps,
+    cfg: &TurnConfig,
+    history: &mut Vec<Message>,
+    usage: &mut Usage,
+    dctx: &mut DriveContext<'_, '_, '_>,
+    breaker: &mut LoopBreaker,
+) -> Result<TurnOutcome, TurnError> {
     let mut ran_tool = dctx.prior_tool_effect;
     let mut empty_retried = false;
     let mut emitted_prior_step = false;
@@ -5888,13 +5925,15 @@ fn drive(
     // A resumed reply is streamed again from its start.
     if let (false, Some(so_far), Some(cb)) = (
         wrote,
-        mid_reply(history).0,
+        held_reply(history).or_else(|| mid_reply(history).0),
         dctx.observer.on_delta.as_deref_mut(),
     ) {
         cb(&so_far);
     }
     loop {
-        if wrote {
+        // The reply it wrote before a second look. What is added to it shows with the whole.
+        let held = held_reply(history);
+        if wrote || held.is_some() {
             dctx.observer.on_delta = None;
         }
         if let Some(fence) = dctx.ownership_fence {
@@ -6073,8 +6112,11 @@ fn drive(
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
             // Explicit refusals have already ended the turn in the stream collector.
-            let blank =
-                text.trim().is_empty() && stop != StopReason::MaxTokens && !continuing && !wrote;
+            let blank = text.trim().is_empty()
+                && stop != StopReason::MaxTokens
+                && !continuing
+                && !wrote
+                && held.is_none();
             let answers_a_chat = can_rest && cfg.chat.is_some();
             if blank && (!ran_tool || answers_a_chat) && !empty_retried && steps_left {
                 empty_retried = true;
@@ -6125,11 +6167,21 @@ fn drive(
             }
             // Hand an unsent answer back, unless that is what it was just answering.
             let answered = mid_reply(history).1.last();
-            let handed_back = answered.is_some_and(|m| m.text() == NOT_SENT);
-            if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
-                history.extend([message, Message::user_text(NOT_SENT)]);
-                deps.telemetry
-                    .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
+            let handed_back = answered.is_some_and(|m| has_text(m, NOT_SENT));
+            let replied = !crate::is_silent_reply(&text) || held.is_some();
+            let hand_back = wrote && !handed_back && steps_left && replied;
+            let look = (steps_left && !blank)
+                .then(|| look_again(cfg, dctx.observer, history, replied, wrote))
+                .flatten();
+            if hand_back || look.is_some() {
+                let mut back = Vec::new();
+                if hand_back {
+                    back.push(ContentBlock::text(NOT_SENT));
+                    deps.telemetry
+                        .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
+                }
+                back.extend(look.map(ContentBlock::text));
+                history.extend([message, Message::user(back)]);
                 commit_step(
                     history,
                     dctx.observer,
@@ -6146,7 +6198,7 @@ fn drive(
                 dctx.ownership_fence,
             )?;
             return Ok(TurnOutcome::Completed {
-                text: so_far.unwrap_or_default() + &text,
+                text: with_held(held, so_far.unwrap_or_default() + &text),
                 steps: breaker.steps(),
                 usage: *usage,
             });
@@ -6165,9 +6217,19 @@ fn drive(
             commit_step(history, dctx.observer, dctx.commit_history, None)?;
         }
         dctx.observer.step_end(said);
+        let rests = cfg.rest_enabled && steps_left && calls.iter().any(|c| c.name == "rest");
+        let before_rest = if rests && wrote && held.is_some() {
+            Some(NOT_SENT.into())
+        } else if rests {
+            look_again(cfg, dctx.observer, history, held.is_some(), wrote)
+        } else {
+            None
+        };
         let assistant_message_index = history.len() - 1;
         let assistant_message_id = history.last().and_then(|m| m.id.as_deref());
         let batch = CallBatch {
+            before_rest,
+            replied: held.is_some(),
             calls: &calls,
             start: 0,
             results: Vec::new(),
@@ -6179,7 +6241,7 @@ fn drive(
             predecessor_disposition: dctx.predecessor_disposition,
             ownership_fence: dctx.ownership_fence,
         };
-        match process_calls(deps, cfg, batch, &mut breaker).step {
+        match process_calls(deps, cfg, batch, breaker).step {
             Step::Rested(results) => {
                 history.push(Message::user(results));
                 commit_step(
@@ -6189,7 +6251,7 @@ fn drive(
                     dctx.ownership_fence,
                 )?;
                 return Ok(TurnOutcome::Completed {
-                    text: crate::SILENT_REPLY.into(),
+                    text: held.unwrap_or_else(|| crate::SILENT_REPLY.into()),
                     steps: breaker.steps(),
                     usage: *usage,
                 });
@@ -6265,9 +6327,65 @@ fn loop_broken(
     TurnOutcome::LoopBroken { reason, usage }
 }
 
+/// What to show the model before its turn ends ([`Waiting::look_again`]), if anything.
+fn look_again(
+    cfg: &TurnConfig,
+    observer: &TurnObserver<'_>,
+    history: &[Message],
+    replied: bool,
+    wrote: bool,
+) -> Option<String> {
+    let theirs = observer.their_words?;
+    let w = cfg.waiting.as_ref().filter(|w| w.who.is_some())?;
+    w.look_again(&theirs(history), replied, wrote)
+}
+
+/// Whether a text of `message` starts with `start`.
+fn has_text(message: &Message, start: &str) -> bool {
+    let says =
+        |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(start));
+    message.content.iter().any(says)
+}
+
+/// The reply the turn `history` ends in had written when it was shown the person's words again
+/// ([`Waiting::look_again`]), unless it was handed back unsent since.
+pub fn held_reply(history: &[Message]) -> Option<String> {
+    let theirs = history.iter().enumerate().rev();
+    for (at, message) in theirs.filter(|(_, m)| m.role == Role::User) {
+        if has_text(message, NOT_SENT) {
+            return None;
+        }
+        if has_text(message, LOOK_AGAIN) {
+            let before = &history[..at];
+            return finished_reply(before)
+                .filter(|text| !crate::is_silent_reply(text))
+                .or_else(|| held_reply(before));
+        }
+        let goes_on = [CONTINUE_PROMPT, THOUGHT_ONLY_PROMPT, GO_ON];
+        if !is_tool_result_message(message) && !goes_on.iter().any(|p| has_text(message, p)) {
+            return None;
+        }
+    }
+    None
+}
+
+/// The whole reply: the one `held`, then what a second look added.
+fn with_held(held: Option<String>, added: String) -> String {
+    match held {
+        Some(held) if crate::is_silent_reply(&added) => held,
+        Some(held) => format!("{held}\n\n{}", added.trim_start()),
+        None => added,
+    }
+}
+
 /// The reply a saved turn ended with ([`crate::SILENT_REPLY`] when it rested), or `None` when
 /// `turn`, the messages it added to history, stops before the end.
 pub fn finished_reply(turn: &[Message]) -> Option<String> {
+    last_said(turn).map(|said| with_held(held_reply(turn), said))
+}
+
+/// [`finished_reply`], without what came before a second look.
+fn last_said(turn: &[Message]) -> Option<String> {
     let mut said = turn.iter().rev().filter(|m| !m.proactive_outbound);
     let last = said.next()?;
     if last.role == Role::User {
@@ -6294,10 +6412,7 @@ pub fn finished_reply(turn: &[Message]) -> Option<String> {
 pub(crate) fn mid_reply(mut history: &[Message]) -> (Option<String>, &[Message]) {
     let mut reply: Option<String> = None;
     while let Some((last, before)) = history.split_last() {
-        let asks = |prompt: &str| {
-            let says = |b: &ContentBlock| matches!(b, ContentBlock::Text { text, .. } if text.starts_with(prompt));
-            last.role == Role::User && last.content.iter().any(says)
-        };
+        let asks = |prompt: &str| last.role == Role::User && has_text(last, prompt);
         history = match before.split_last() {
             Some((cut, before)) if asks(CONTINUE_PROMPT) => {
                 reply = Some(cut.text() + &reply.unwrap_or_default());
@@ -6390,6 +6505,9 @@ fn skip(call: &ToolCall, why: &str) -> ContentBlock {
 fn skipped(calls: &[ToolCall], from: usize, results: &mut Vec<ContentBlock>, why: &str) {
     results.extend(calls.iter().skip(from).map(|call| skip(call, why)));
 }
+
+/// Why a `rest` waits for a second look at what they wrote.
+const LOOK_FIRST: &str = "read this first. If nothing is missing, call rest again the same way";
 
 /// A call after its pre-tool hook and the policy check.
 struct Prepared {
@@ -6646,6 +6764,10 @@ struct CallBatch<'a> {
     predecessor_id: Option<&'a str>,
     predecessor_disposition: Option<ApprovalDisposition>,
     ownership_fence: Option<&'a OwnershipFence<'a>>,
+    /// What the model reads first, when a `rest` among the calls would end the turn.
+    before_rest: Option<String>,
+    /// Whether the turn already wrote its reply, so a `rest` only ends it.
+    replied: bool,
 }
 
 struct CallStep {
@@ -6679,6 +6801,8 @@ fn process_calls(
         predecessor_id,
         predecessor_disposition,
         ownership_fence,
+        before_rest,
+        replied,
     } = batch;
     let descriptors = deps.tools.descriptors();
     // Unknown tools group with reads: policy refuses them before anything runs.
@@ -6724,6 +6848,28 @@ fn process_calls(
         if is_rest(&calls[i]) && forced.is_none() && unread {
             skipped(calls, i, &mut results, NOT_RESTED);
             break;
+        }
+        if is_rest(&calls[i]) && forced.is_none() {
+            if let Some(first) = before_rest {
+                skipped(calls, i, &mut results, LOOK_FIRST);
+                results.push(ContentBlock::text(first));
+                break;
+            }
+            // The turn ends with the reply it already wrote, so there is no rest to record, unless
+            // this one also does something, such as react.
+            let only_ends = |input: &serde_json::Map<_, _>| input.keys().all(|k| k == "reason");
+            if replied && calls[i].input.as_object().is_none_or(only_ends) {
+                results.push(ContentBlock::tool_result(
+                    &calls[i].id,
+                    "Your reply goes out.",
+                    false,
+                ));
+                skipped(calls, i + 1, &mut results, "the turn already ended");
+                return CallStep {
+                    step: Step::Rested(results),
+                    forced_disposition,
+                };
+            }
         }
         let mut group: Vec<Prepared> = Vec::new();
         let mut approval: Option<ToolCall> = None;

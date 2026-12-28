@@ -4172,3 +4172,130 @@ fn a_prompt_that_names_a_card_wakes_with_the_card_as_it_reads_now() {
     let seen = wake("scheduled:2");
     assert!(seen.contains("- home/release is now cancelled"), "{seen}");
 }
+
+/// Pat's iMessage `text`, answered by the model steps in `steps`: the report, and the text of the
+/// last message each call was given.
+fn answers(
+    d: &Daemon,
+    text: &str,
+    steps: Vec<Result<Vec<ContentBlock>, ModelError>>,
+) -> (ouro_daemon::TurnReport, Vec<String>) {
+    use ouro_core::{ModelEvent, StopReason};
+    let count = steps.len();
+    let steps = Mutex::new(std::collections::VecDeque::from(steps));
+    let model = ouro_mind::testing::ScriptedModel::new(Box::new(move |_, _| {
+        let blocks = steps
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one call too many")?;
+        let stop = match blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }))
+        {
+            true => StopReason::ToolUse,
+            false => StopReason::EndTurn,
+        };
+        let mut events: Vec<_> = blocks
+            .into_iter()
+            .map(|b| match b {
+                ContentBlock::Text { text, .. } => ModelEvent::TextDelta(text),
+                other => ModelEvent::Block(other),
+            })
+            .collect();
+        events.push(ModelEvent::Stop(stop));
+        Ok(events)
+    }));
+    inbound(d, "burst", OWNER_CHAT, OWNER, None, text);
+    let mut req = TurnRequest::new(&format!("imessage:{OWNER_CHAT}"), text);
+    req.transport = Some("imessage".into());
+    req.trust = Trust::Family;
+    req.friend_id = Some("friend-owner".into());
+    req.sender_name = Some("Pat".into());
+    req.reply_to = Some(ouro_sense_host::runner::ReplyTo {
+        sense: "imessage".into(),
+        conversation_id: OWNER_CHAT.into(),
+        message_id: Some("burst".into()),
+        in_reply_to: None,
+    });
+    let report = d.run_turn(&req, &model).unwrap();
+    assert_eq!(model.call_count(), count);
+    let last = |r: &ModelRequest| r.messages.last().unwrap().text();
+    (report, model.requests().iter().map(last).collect())
+}
+
+fn text(words: &str) -> Result<Vec<ContentBlock>, ModelError> {
+    Ok(vec![ContentBlock::text(words)])
+}
+
+fn promises(d: &Daemon) -> usize {
+    let arc = d.arc_store().unwrap();
+    let kinds = ["obligations", "obligations/inner"];
+    let saved = kinds.map(|kind| arc.list_records(kind).unwrap().len());
+    saved.iter().sum()
+}
+
+/// A question in a burst went by with nobody noticing (ouroboros#4111).
+#[test]
+fn two_questions_in_a_burst_both_get_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(&bundle(dir.path())).unwrap();
+    let burst = "[message m1]\nWhen is the van back?\n[message m2]\nand who has the spare key?";
+    let steps = vec![text("The van is back at 10."), text("Marek has the key.")];
+    let (report, seen) = answers(&d, burst, steps);
+    assert!(
+        seen[1].contains("Pat wrote:\n- \"When is the van back? and who has the spare key?\"\n"),
+        "{}",
+        seen[1]
+    );
+    assert_eq!(report.text, "The van is back at 10.\n\nMarek has the key.");
+}
+
+#[test]
+fn a_thing_already_saved_is_not_saved_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(&bundle(dir.path())).unwrap();
+    let save = json!({"action": "open", "friend": "Pat", "words": "book the boat", "steps": ["book the boat"]});
+    let rest = json!({"reason": "answered"});
+    let steps = vec![
+        Ok(vec![ContentBlock::tool_use("save", "track_promise", save)]),
+        text("Will do."),
+        Ok(vec![ContentBlock::tool_use("rest", "rest", rest)]),
+    ];
+    let (report, seen) = answers(&d, "lovely day! oh, book the boat", steps);
+    assert!(
+        seen[2].contains("neither finished nor saved, save it with track_promise"),
+        "{}",
+        seen[2]
+    );
+    assert_eq!((report.text.as_str(), promises(&d)), ("Will do.", 1));
+    // It ended with a reply, so other sessions aren't told that it rested.
+    assert!(report.rest.is_none());
+}
+
+#[test]
+fn thinking_aloud_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(&bundle(dir.path())).unwrap();
+    let steps = vec![text("It would suit you."), text("NO_REPLY")];
+    let (report, seen) = answers(&d, "maybe I should learn the cello one day", steps);
+    assert!(seen[1].contains("Thinking aloud"), "{}", seen[1]);
+    assert_eq!(report.text, "It would suit you.");
+    assert_eq!(promises(&d), 0);
+}
+
+#[test]
+fn a_failed_check_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Daemon::open(&bundle(dir.path())).unwrap();
+    let steps = vec![
+        text("The van is back at 10."),
+        Err(ModelError::Refused("safety".into())),
+    ];
+    let (report, _) = answers(&d, "When is the van back?", steps);
+    assert_eq!(
+        (report.status.as_str(), report.text.as_str()),
+        ("completed", "The van is back at 10.")
+    );
+    assert_eq!(promises(&d), 0);
+}

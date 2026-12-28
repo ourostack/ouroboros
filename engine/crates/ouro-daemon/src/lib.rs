@@ -212,6 +212,7 @@ fn waiting(req: &TurnRequest, since_ms: u64) -> Option<ouro_core::waiting::Waiti
         conversation_id: to.conversation_id.clone(),
         streams: chat.is_some_and(|(_, streams, _)| *streams),
         wrote: false,
+        guest: req.trust.is_guest(),
     })
 }
 
@@ -6831,11 +6832,15 @@ impl Daemon {
             news.extend(own_jobs.news(history));
             Ok(news)
         };
+        let their_words = |history: &[Message]| {
+            recent_exchange::their_words(history.get(mine..).unwrap_or_default(), req)
+        };
         let observer = TurnObserver {
             // Reborrowed so the observer's lifetime can be the local checkpoint's.
             on_delta: on_delta.map(|cb| -> &mut dyn FnMut(&str) { cb }),
             on_step_complete: Some(&mut checkpoint),
             news: Some(&mut news),
+            their_words: Some(&their_words),
         };
         account_idle_notes(&cancel, &history[..mine]);
         resume::restore_read_notes(&history[mine..], key, &cancel);
@@ -7430,9 +7435,13 @@ impl Daemon {
                 self.tell_wrote(req, key, turn, &wrote, false);
             }
         };
+        let their_words = |history: &[Message]| {
+            recent_exchange::their_words(history.get(opened..).unwrap_or_default(), req)
+        };
         let observer = TurnObserver {
             on_step_complete: Some(&mut saved_step),
             news: Some(&mut news),
+            their_words: Some(&their_words),
             ..TurnObserver::default()
         };
         // Approval can execute a tool before the first model call observes cancellation.
