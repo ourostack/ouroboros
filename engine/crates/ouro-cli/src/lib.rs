@@ -2363,14 +2363,20 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let uses_synthetic = has(p, "synthetic")
         || daemon.bundle().agent.lane(lane).provider.as_deref() == Some(SYNTHETIC_PROVIDER);
     // Only an agent kept where agents live gets a minder, never a throwaway or synthetic one.
-    let minded = || {
+    let minded = |plain: Option<bool>| {
         let folders = agent_folders(env_agent_home().as_deref(), user_home_dir().as_deref());
         let kept = folders.iter().any(|f| root.parent() == Some(f.as_path()));
         let wanted = kept && !uses_synthetic && !has(p, "foreground");
-        if wanted {
-            minder::for_up(&root, &agent)
-        } else {
-            String::new()
+        let kept = match wanted {
+            true => minder::for_up(&root, &agent, plain),
+            false => Ok(None),
+        };
+        match kept {
+            Ok(said) => (said.map_or(String::new(), |said| format!(" {said}.")), None),
+            Err(why) => (
+                format!(" It won't come back by itself after the computer restarts: {why}."),
+                Some(why),
+            ),
         }
     };
     // Never a second daemon beside one that is only slow.
@@ -2395,7 +2401,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     if let Some((desc, _)) = running {
-        let minder = minded();
+        let (minder, stays_down) = minded(None);
         let mut out = OutcomeBuilder::done(
             "up",
             format!(
@@ -2420,6 +2426,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
             "url": desc.base_url(),
             "sense_socket": desc.sense_socket,
             "already_running": true,
+            "wont_come_back": stays_down,
         }));
         out.next = vec![
             next_step(
@@ -2676,7 +2683,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
         }
     };
     // A LaunchAgent has its own arguments, so launchd starts only a daemon nothing else is asked of.
-    let by_launchd = if UP_SETUP.iter().any(|name| has(p, name)) {
+    let plain = !UP_SETUP.iter().any(|name| has(p, name));
+    let by_launchd = if !plain {
         Ok(None)
     } else {
         launchd::start(
@@ -2734,7 +2742,8 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
     let deadline = Instant::now() + UP_ANSWERS;
     while Instant::now() < deadline {
         if let Some((desc, _)) = live_client_for(&root) {
-            let how = format!("{how}{}", minded());
+            let (minder, stays_down) = minded(Some(plain));
+            let how = format!("{how}{minder}");
             let mut out = OutcomeBuilder::done(
                 "up",
                 format!("Started daemon for `{agent}` at http://{}.{how}", desc.addr),
@@ -2757,6 +2766,7 @@ fn run_up(p: &Parsed, daemon: Daemon, lane: LaneName, stdin: &mut dyn Read) -> E
                 "sense_socket": desc.sense_socket,
                 "already_running": false,
                 "launch_agent": launch_agent,
+                "wont_come_back": stays_down,
             }));
             out.next = vec![
                 next_step(
@@ -3104,7 +3114,7 @@ fn run_down(daemon: &Daemon) -> ExecResult {
     if read_descriptor(root).is_some_and(|now| now.pid == desc.pid) && still_runs(&desc) {
         let pid = desc.pid;
         let fix = format!(
-            "it was asked to stop and may do so once it catches up; check with `{TOOL_NAME} status --bundle {}`. If it never does, end process {pid}",
+            "it was asked to stop and may do so once it catches up; check with `{TOOL_NAME} status --bundle {0}`. If it never does, end process {pid} and run `{TOOL_NAME} down --bundle {0}` again, so nothing starts it after a restart",
             root.display()
         );
         let problem = format!("the daemon for `{agent}` is still running (pid {pid}).{stays}");

@@ -66,7 +66,8 @@ impl Here {
                 if self.fails.get() == "busy" {
                     out.state = OutcomeState::Queued;
                 }
-                out.data = Some(json!({"bot": "@juniper_bot"}));
+                let down = (self.fails.get() == "timer").then_some("no timer here");
+                out.data = Some(json!({"bot": "@juniper_bot", "wont_come_back": down}));
                 return ExecResult::Outcome {
                     outcome: Box::new(out),
                     text: String::new(),
@@ -380,6 +381,19 @@ fn a_long_windows_name_is_still_that_computer() {
         true
     ));
     assert!(!same_computer(whole, cut, false));
+}
+
+#[test]
+fn an_agent_that_wont_come_back_after_a_restart_is_said() {
+    let here = Here::new();
+    here.fails.set("timer");
+    for _ in 0..2 {
+        let said = here.hatch(&answers()).summary;
+        assert!(
+            said.contains("the computer restarts: no timer here."),
+            "{said}"
+        );
+    }
 }
 
 #[test]

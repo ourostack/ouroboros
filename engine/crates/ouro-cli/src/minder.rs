@@ -3,8 +3,8 @@
 //! runs and doesn't answer, or answers while its timers stand still, stays that way. Three
 //! minutes of that and the minder stops it and starts it again; when one build freezes twice in
 //! ten minutes it goes back to the older build before ([`previous`]) first. A daemon a plain `up`
-//! started is started again after the computer restarts. Any other that isn't running is left
-//! alone: someone stopped it, or what runs it starts it again. So is one that nothing would start
+//! started is started again after the computer restarts, or after a sign-out on Linux ended it. Any
+//! other that isn't running is left alone: someone stopped it, or what runs it starts it again. So is one that nothing would start
 //! again, and one whose process can't be shown to be this agent's.
 
 use crate::ax::{OutcomeBuilder, Postcondition};
@@ -55,6 +55,9 @@ pub(crate) struct State {
     /// The daemon that last ran, and what starts it again.
     #[serde(default)]
     pub ran: Option<Owed>,
+    /// That one went with a restart, and no daemon has answered since.
+    #[serde(default)]
+    pub due: bool,
 }
 
 /// A daemon, and what starts it again.
@@ -104,7 +107,8 @@ pub(crate) struct Did {
 
 pub(crate) trait Host {
     fn now_ms(&self) -> u64;
-    /// When the computer last started; `None` when it can't say.
+    /// When the computer last started, or the person last signed in where a sign-out ends what the
+    /// minder started; `None` when it can't say.
     fn booted_ms(&self) -> Option<u64>;
     fn look(&self) -> Look;
     fn state(&self) -> State;
@@ -133,6 +137,7 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
         return match host.start(&owed) {
             Ok(()) => {
                 state.froze.push((now, state.commit.clone()));
+                state.ran = host.state().ran;
                 let kept = host.save(&state).err();
                 let kept = kept.map_or(String::new(), |why| format!(", but {why}"));
                 did(format!("{said}; a new daemon answers now{kept}"), false)
@@ -140,16 +145,30 @@ pub(crate) fn pass(host: &dyn Host) -> Option<Did> {
             Err(why) => did(format!("{said}: {why}"), true),
         };
     }
-    if let Some(ran) = &state.ran
-        && ran.started == look.gone
+    // One that says it started later than now did so before the clock was set right.
+    let restarted = |started| started > now || host.booted_ms().is_some_and(|at| at > started);
+    if look.gone > 0
+        && let Some(ran) = state.ran.clone()
         && ran.starter == Starter::Up
-        && host.booted_ms().is_some_and(|boot| boot > ran.started)
+        && (state.due || (ran.started == look.gone && restarted(look.gone)))
     {
-        let said = "the computer restarted, and nothing had started it since";
-        return match host.start(ran) {
-            Ok(()) => did(format!("{said}; a new daemon answers now"), false),
+        // First, because the one it starts may be gone, by another restart, before the next look.
+        state.due = true;
+        let _ = host.save(&state);
+        let said = "the computer restarted or was signed out of, and nothing had started it since";
+        // The old one is gone, so whichever answers is new, whatever the clock said then.
+        return match host.start(&Owed { started: 0, ..ran }) {
+            Ok(()) => {
+                (state.ran, state.due) = (host.state().ran, false);
+                let _ = host.save(&state);
+                did(format!("{said}; a new daemon answers now"), false)
+            }
             Err(why) => did(format!("{said}: {why}"), true),
         };
+    }
+    // It answered, or someone took it down.
+    if look.commit.is_some() || (look.started == 0 && look.gone == 0) {
+        state.due = false;
     }
     if look.started > 0 && state.ran.as_ref().map(|ran| ran.started) != Some(look.started) {
         let started = look.started;
@@ -246,6 +265,7 @@ fn bring_back(
         ));
     }
     state.owed = None;
+    state.ran = host.state().ran;
     state.froze.push((now, commit));
     let kept = host.save(state).err();
     let kept = kept.map_or(String::new(), |why| format!(", but {why}"));
@@ -268,23 +288,9 @@ pub(crate) fn command(bundle: &Path, wait: Option<&str>) -> ExecResult {
             String::new(),
         );
     }
-    let here = Here {
-        bundle,
-        exe: std::env::current_exe().unwrap_or_else(|_| PathBuf::from(TOOL_NAME)),
-        wait: wait
-            .and_then(|w| w.parse().ok())
-            .map_or(WAIT, Duration::from_secs),
-        now: &|| SystemClock.now_ms(),
-        booted: &|| {
-            let at = ouro_daemon::booted_at()?;
-            let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
-            u64::try_from(since.as_millis()).ok()
-        },
-        run: &launchd::system,
-        agents: launchd::agents_dir(),
-        pause: Duration::from_millis(250),
-        comes_back: restart_cli::COMES_BACK,
-    };
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(TOOL_NAME));
+    let wait = wait.and_then(|w| w.parse().ok());
+    let here = Here::real(bundle, exe, wait.map_or(WAIT, Duration::from_secs));
     let when = ouro_arc::format_iso8601_utc(here.now_ms());
     match pass(&here) {
         Some(Did { said, failed: true }) => {
@@ -325,7 +331,49 @@ struct Here<'a> {
     comes_back: Duration,
 }
 
-impl Here<'_> {
+/// When the person's systemd manager started. It ends with their last sign-out, along with every
+/// daemon the minder's timer started, unless `loginctl enable-linger` keeps it.
+fn signed_in() -> Option<std::time::SystemTime> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let me = std::fs::metadata("/proc/self").ok()?.uid();
+        let socket = format!("/run/user/{me}/systemd/private");
+        std::fs::metadata(socket).ok()?.modified().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+impl<'a> Here<'a> {
+    fn real(bundle: &'a Path, exe: PathBuf, wait: Duration) -> Self {
+        Self {
+            bundle,
+            exe,
+            wait,
+            now: &|| SystemClock.now_ms(),
+            booted: &|| {
+                let at = ouro_daemon::booted_at().max(signed_in())?;
+                let since = at.duration_since(std::time::UNIX_EPOCH).ok()?;
+                u64::try_from(since.as_millis()).ok()
+            },
+            run: &launchd::system,
+            agents: launchd::agents_dir(),
+            pause: Duration::from_millis(250),
+            comes_back: restart_cli::COMES_BACK,
+        }
+    }
+
+    /// Remembers the daemon that runs now, before the first look, or says why nothing would start
+    /// it again.
+    fn remember(&self) -> Result<(), String> {
+        let started = read_descriptor(self.bundle).map_or(0, |desc| desc.started_at_ms);
+        let starter = self.frozen(started)?.starter;
+        let mut state = self.state();
+        state.ran = Some(Owed { started, starter });
+        self.save(&state)
+    }
+
     /// The systemd unit whose main process is `pid`, when systemd starts that again after a kill.
     fn unit(&self, pid: &str) -> Option<String> {
         let groups = (self.run)("cat", &[&format!("/proc/{pid}/cgroup")]).ok()?;
@@ -484,29 +532,28 @@ impl Host for Here<'_> {
     }
 }
 
-/// What `up` says of the minder of the agent at `bundle`, after writing its job when it is missing.
-/// `up` asks only for an agent kept where agents live, never a throwaway or synthetic one.
-pub(crate) fn for_up(bundle: &Path, agent: &str) -> String {
+/// What `up` says of what starts the agent at `bundle` again, after setting that up when it is
+/// missing, or why nothing will. `up` asks only for an agent kept where agents live, never a
+/// throwaway or synthetic one. `plain` is whether the daemon it just started is a plain `up`'s;
+/// `None` when one already ran.
+pub(crate) fn for_up(
+    bundle: &Path,
+    agent: &str,
+    plain: Option<bool>,
+) -> Result<Option<String>, String> {
     let (Some(home), Ok(exe)) = (crate::user_home_dir(), std::env::current_exe()) else {
-        return String::new();
+        return Ok(None);
     };
     if cfg!(windows) {
-        return match sign_in::keep(&launchd::system, agent, bundle, &exe) {
-            Ok(None) => String::new(),
-            Ok(Some(said)) => format!(" {said}."),
-            Err(why) => format!(" It won't come back when the computer restarts: {why}."),
-        };
+        return sign_in::for_up(&launchd::system, agent, bundle, &exe, plain);
     }
     let mac = cfg!(target_os = "macos");
-    let kept = (mac || cfg!(target_os = "linux"))
-        .then(|| keep(&launchd::system, &home, agent, bundle, &exe, mac));
-    match kept {
-        Some(Ok(Some(said))) => format!(" {said}."),
-        Some(Err(why)) => {
-            format!(" Nothing will start it again if it freezes or the computer restarts: {why}.")
-        }
-        _ => String::new(),
+    if !mac && !cfg!(target_os = "linux") {
+        return Ok(None);
     }
+    let said = keep(&launchd::system, &home, agent, bundle, &exe, mac)?;
+    Here::real(bundle, exe, WAIT).remember()?;
+    Ok(said)
 }
 
 /// Refuses to take a job from another agent of the same name, such as the real one a test copied.
@@ -797,7 +844,7 @@ mod tests {
         lingers: Cell<bool>,
     }
 
-    const WELL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    const WELL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"engine\":{\"commit\":\"abc\"}}";
     const PLAIN: &str = "/opt/ouro-v2 up --foreground --bundle BUNDLE --lane outward";
 
     impl Agent {
@@ -908,8 +955,12 @@ mod tests {
         }
 
         fn look_now(&self) -> Option<Did> {
-            pass(&Here {
-                bundle: &self.bundle(),
+            self.here(&self.bundle(), |here| pass(here))
+        }
+
+        fn here<T>(&self, bundle: &Path, then: impl Fn(&Here) -> T) -> T {
+            then(&Here {
+                bundle,
                 exe: self
                     .bin()
                     .join(format!("ouro-v2{}", std::env::consts::EXE_SUFFIX)),
@@ -1171,11 +1222,54 @@ mod tests {
         agent.revive.set(true);
         let said = agent.look().unwrap();
         assert!(
-            !said.failed && said.said.starts_with("the computer restarted"),
+            !said.failed
+                && said
+                    .said
+                    .starts_with("the computer restarted or was signed out of"),
             "{said:?}"
         );
         assert_eq!(agent.look(), None);
         assert_eq!(*agent.ran.borrow(), ["up", "up"]);
+    }
+
+    #[test]
+    fn a_second_restart_before_the_next_look_brings_it_back_too() {
+        let mut agent = Agent::new(Some(PLAIN));
+        // As `up` does, so a restart within its first minute finds it.
+        let bundle = agent.bundle();
+        agent.here(&bundle, |here| here.remember()).unwrap();
+        agent.listener.borrow_mut().take();
+        agent.booted.set(Some(8));
+        // The one it starts names itself, and goes before it answers.
+        agent.up = Err("cut off");
+        assert!(agent.look().unwrap().failed);
+        agent.start(9);
+        agent.listener.borrow_mut().take();
+        agent.up = Ok(());
+        agent.revive.set(true);
+        let said = agent.look().unwrap();
+        assert!(!said.failed, "{said:?}");
+        assert!(!agent.state().due);
+    }
+
+    #[test]
+    fn a_daemon_started_while_the_clock_was_ahead_comes_back() {
+        let agent = Agent::new(Some(PLAIN));
+        agent.start(agent.now.get() + 3_600_000);
+        agent.look();
+        agent.listener.borrow_mut().take();
+        agent.revive.set(true);
+        assert!(!agent.look().unwrap().failed);
+    }
+
+    #[test]
+    fn up_says_when_nothing_would_start_it_again() {
+        let agent = Agent::new(Some(
+            "/opt/ouro-v2 up --foreground --bundle BUNDLE --lane outward --allow-env",
+        ));
+        let bundle = agent.bundle();
+        let why = agent.here(&bundle, |here| here.remember()).unwrap_err();
+        assert!(why.contains("nothing would start"), "{why}");
     }
 
     #[test]

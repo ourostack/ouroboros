@@ -14,11 +14,20 @@ fn name(agent: &str) -> String {
     format!("Ouro {agent}")
 }
 
-/// The command the entry `name` runs now.
-fn now(run: Runner<'_>, name: &str) -> Option<String> {
-    let said = run("reg", &["query", KEY, "/v", name]).ok()?;
-    let (_, command) = said.split_once("REG_SZ")?;
-    Some(command.trim().to_owned())
+/// The command the entry `name` runs now. `reg query` answers in the console's code page, which
+/// mangles a path such as `C:\Users\José`.
+fn now(run: Runner<'_>, name: &str) -> Result<Option<String>, String> {
+    let quoted = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    let ask = format!(
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); (Get-Item -LiteralPath {}).GetValue({})",
+        quoted(&format!("Registry::{KEY}")),
+        quoted(name)
+    );
+    let said = run(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &ask],
+    )?;
+    Ok(Some(said.trim().to_owned()).filter(|command| !command.is_empty()))
 }
 
 /// The agent folder a command written here starts.
@@ -27,17 +36,32 @@ fn starts(command: &str) -> Option<PathBuf> {
     rest.strip_suffix('"').map(PathBuf::from)
 }
 
-/// Has Windows start the daemon of the agent at `bundle` at sign-in. `Ok(None)` when it did
-/// already.
-pub(crate) fn keep(
+/// What `up` does about it: only a plain `up` can be started again with nothing lost, and who
+/// started one that already ran may start it again themselves.
+pub(crate) fn for_up(
     run: Runner<'_>,
     agent: &str,
     bundle: &Path,
     exe: &Path,
+    plain: Option<bool>,
 ) -> Result<Option<String>, String> {
+    match plain {
+        Some(true) => keep(run, agent, bundle, exe),
+        Some(false) if now(run, &name(agent))?.is_none() => {
+            Err("Windows starts only a plain `ouro-v2 up` again, one without other flags".into())
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Has Windows start the daemon of the agent at `bundle` at sign-in. `Ok(None)` when it did
+/// already.
+fn keep(run: Runner<'_>, agent: &str, bundle: &Path, exe: &Path) -> Result<Option<String>, String> {
     let name = name(agent);
+    // Without a last `\`, which would keep the quote after it from ending the path.
+    let bundle: &Path = &bundle.components().collect::<PathBuf>();
     let wanted = format!("\"{}\" up --bundle \"{}\"", exe.display(), bundle.display());
-    let kept = now(run, &name);
+    let kept = now(run, &name)?;
     if kept.as_ref() == Some(&wanted) {
         return Ok(None);
     }
@@ -57,7 +81,7 @@ pub(crate) fn keep(
 /// Keeps Windows from starting it at sign-in.
 pub(crate) fn stop(run: Runner<'_>, agent: &str, bundle: &Path) -> Result<(), String> {
     let name = name(agent);
-    let Some(kept) = now(run, &name) else {
+    let Some(kept) = now(run, &name)? else {
         return Ok(());
     };
     if not_anothers(&name, starts(&kept), bundle).is_err() {
@@ -76,12 +100,8 @@ mod tests {
     fn reg(
         entry: &RefCell<Option<String>>,
     ) -> impl Fn(&str, &[&str]) -> Result<String, String> + '_ {
-        move |_, args| match args {
-            ["query", _, _, name] => entry
-                .borrow()
-                .as_ref()
-                .map(|e| format!("\r\n{KEY}\r\n    {name}    REG_SZ    {e}\r\n\r\n"))
-                .ok_or_else(|| "not there".into()),
+        move |program, args| match args {
+            _ if program == "powershell" => Ok(entry.borrow().clone().unwrap_or_default() + "\r\n"),
             ["add", _, _, _, _, _, _, command, _] => {
                 *entry.borrow_mut() = Some((*command).to_owned());
                 Ok(String::new())
@@ -117,6 +137,18 @@ mod tests {
     }
 
     #[test]
+    fn only_a_plain_up_is_started_at_sign_in() {
+        let entry = RefCell::new(None);
+        let run = reg(&entry);
+        let up = |plain| for_up(&run, "me", Path::new("me.ouro"), Path::new("v2.exe"), plain);
+        assert_eq!(up(None), Ok(None));
+        assert!(up(Some(false)).unwrap_err().contains("plain"));
+        assert!(entry.borrow().is_none());
+        assert!(up(Some(true)).unwrap().is_some());
+        assert_eq!(up(Some(false)), Ok(None));
+    }
+
+    #[test]
     fn a_command_too_long_for_sign_in_is_said() {
         let entry = RefCell::new(None);
         let deep = PathBuf::from("d".repeat(LONGEST));
@@ -130,14 +162,17 @@ mod tests {
     #[test]
     fn windows_keeps_the_entry_as_written() {
         use ouro_daemon::heart::launchd::system;
-        let bundle = Path::new(r"C:\Users\Nora\a folder\me.ouro");
+        let bundle = Path::new("C:\\Users\\Zo\u{eb}\\a folder\\me.ouro\\");
         let agent = format!("test {}", std::process::id());
         let exe = Path::new(r"C:\Program Files\ouro-v2.exe");
         let first = keep(&system, &agent, bundle, exe);
         let again = keep(&system, &agent, bundle, exe);
+        let kept = now(&system, &name(&agent)).unwrap().unwrap();
         stop(&system, &agent, bundle).unwrap();
         assert!(first.unwrap().is_some());
         assert_eq!(again, Ok(None));
-        assert_eq!(now(&system, &name(&agent)), None);
+        assert!(kept.ends_with("me.ouro\""), "{kept}");
+        assert_eq!(starts(&kept).unwrap(), bundle);
+        assert_eq!(now(&system, &name(&agent)), Ok(None));
     }
 }
