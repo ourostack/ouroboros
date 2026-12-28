@@ -1,0 +1,447 @@
+//! A pause belongs to the habit file. Its question is a separate, private one-shot:
+//! asking it must neither run the habit's instructions nor advance its last run.
+
+use super::{
+    notes,
+    schedule_tools::text as field,
+    scheduler::{resolve_habit_trust, resolve_task_trust},
+};
+use ouro_arc::{
+    ArcError, ArcStore, ClaimedScheduledTask, KIND_HABITS, extract_habit_status,
+    format_iso8601_utc, parse_iso8601_utc_ms,
+};
+use ouro_core::Trust;
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+pub(super) const PREFIX: &str = "habit-pause-";
+const END_HELP: &str = "set `pause_until` to a time with a zone (2027-01-04T12:00:00Z), owner/repo#12, a GitHub issue or pull request URL, or `permanent` for no reminder";
+// 12 hours: Ouroboros in #4042 on 2026-12-27, ask before the reported 13-hour delay; derived from the incident.
+const DEFAULT_REVIEW_MS: u64 = 12 * 60 * 60_000;
+
+enum End {
+    Permanent,
+    Time(u64),
+    GitHub(String),
+    Review(u64),
+}
+
+fn time(raw: &str) -> Option<u64> {
+    if !raw.is_ascii() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    parse_iso8601_utc_ms(raw).ok()
+}
+
+fn end(until: &str) -> Option<End> {
+    if until == "permanent" {
+        Some(End::Permanent)
+    } else if let Some(at) = time(until) {
+        Some(End::Time(at))
+    } else {
+        notes::github_ref(until).map(End::GitHub)
+    }
+}
+
+pub(super) fn changes(input: &Value, now_ms: u64) -> Result<Vec<(&'static str, String)>, String> {
+    for key in ["pause_reason", "pause_until", "review_at"] {
+        if input.get(key).is_some_and(|v| !v.is_string()) {
+            return Err(format!("`{key}` must be a string"));
+        }
+    }
+    let status = field(input, "status");
+    let review = field(input, "review_at");
+    if status != Some("paused") {
+        if ["pause_reason", "pause_until", "review_at"]
+            .iter()
+            .any(|k| field(input, k).is_some())
+        {
+            return Err("pass `status: paused` with `pause_reason` and `pause_until`".into());
+        }
+        return Ok(if status == Some("active") {
+            vec![
+                ("pause_reason", String::new()),
+                ("pause_until", String::new()),
+                ("paused_at_ms", String::new()),
+                ("review_at", String::new()),
+            ]
+        } else {
+            Vec::new()
+        });
+    }
+    let reason = field(input, "pause_reason")
+        .filter(|s| !s.chars().any(char::is_control))
+        .ok_or_else(|| format!("give a one-line `pause_reason` and {END_HELP}"))?;
+    let until = field(input, "pause_until").ok_or(END_HELP)?;
+    let review_at = match end(until).ok_or(END_HELP)? {
+        End::Time(at) if at <= now_ms => {
+            return Err(format!("`pause_until` must be in the future; {END_HELP}"));
+        }
+        End::GitHub(_) if review.is_none() => {
+            format_iso8601_utc(now_ms.saturating_add(DEFAULT_REVIEW_MS))
+        }
+        End::GitHub(_) => review
+            .filter(|s| time(s).is_some_and(|at| at > now_ms))
+            .ok_or("`review_at` must be a future time with a zone, like 2027-01-04T12:00:00Z")?
+            .to_string(),
+        _ if review.is_some() => {
+            return Err(
+                "use `review_at` only when `pause_until` names a GitHub issue or pull request"
+                    .into(),
+            );
+        }
+        _ => String::new(),
+    };
+    Ok(vec![
+        ("pause_reason", reason.into()),
+        ("pause_until", until.into()),
+        ("paused_at_ms", now_ms.to_string()),
+        ("review_at", review_at),
+    ])
+}
+
+struct Pause<'a> {
+    reason: Option<&'a str>,
+    until: Option<&'a str>,
+    since: Option<&'a str>,
+    review_at: Option<&'a str>,
+}
+
+impl<'a> Pause<'a> {
+    fn read(body: &'a Value) -> Option<Self> {
+        let fm = &body["frontmatter"];
+        extract_habit_status(body)
+            .eq_ignore_ascii_case("paused")
+            .then(|| Self {
+                reason: field(fm, "pause_reason"),
+                until: field(fm, "pause_until"),
+                since: field(fm, "paused_at_ms"),
+                review_at: field(fm, "review_at"),
+            })
+    }
+
+    fn task_id(&self, id: &str) -> String {
+        // Stable across reloads, edits to the rhythm and copies with different generations.
+        let key = serde_json::json!([id, self.since, self.reason, self.until, self.review_at])
+            .to_string();
+        format!("{PREFIX}{}", crate::sha256_hex(key.as_bytes()))
+    }
+}
+
+pub(super) fn describe(body: &Value, out: &mut Value) {
+    if let Some(pause) = Pause::read(body) {
+        out["pause_reason"] = pause.reason.unwrap_or("not recorded").into();
+        out["pause_until"] = pause.until.unwrap_or("not recorded").into();
+        if let Some(review_at) = pause.review_at {
+            out["review_at"] = review_at.into();
+        }
+    }
+}
+
+/// Recheck at delivery: another turn may have changed the pause or lowered the habit's trust.
+pub(super) fn retire_if_stale(
+    arc: &ArcStore,
+    claimed: &mut ClaimedScheduledTask,
+) -> ouro_arc::Result<bool> {
+    let task = &claimed.task.id;
+    let id = task.strip_suffix("-why").unwrap_or(task);
+    let current = arc
+        .list(KIND_HABITS)?
+        .into_iter()
+        .find(|rec| Pause::read(&rec.body).is_some_and(|p| p.task_id(&rec.id) == id));
+    if let Some(rec) = current
+        && (task == id || arc.get_scheduled_task(id)?.is_none())
+    {
+        let current_trust = resolve_habit_trust(&rec.body).map_err(|detail| ArcError::Invalid {
+            what: "paused habit trust",
+            detail,
+        })?;
+        let trust = current_trust.min(resolve_task_trust(&claimed.task));
+        claimed.task.trust = Some(trust.as_str().into());
+        let prompt = &mut claimed.task.prompt;
+        if trust < Trust::Family {
+            prompt.push_str(
+                " Only a Family turn can change this pause. Leave it paused for that decision.",
+            );
+        } else {
+            if task == id {
+                prompt.push_str(
+                    " Only if it is safe to resume, use `tune_habit` with status `active`.",
+                );
+            }
+            prompt.push_str(" To keep it paused, use `tune_habit` with status `paused`, `pause_reason` and a new `pause_until`. For a GitHub wait, set a new `review_at` or take the 12-hour default. Use `permanent` for no reminder.");
+        }
+        return Ok(false);
+    }
+    // A stepped turn can resume outside the scheduler once its task ends. Settle it first.
+    for (key, _) in arc.cut_off_turns(&format!("scheduled:{task}"))? {
+        arc.complete_turn(&key)?;
+    }
+    arc.complete_scheduled_task(task, &claimed.claim_token, "rested")?;
+    Ok(true)
+}
+
+pub(super) fn check(
+    arc: &ArcStore,
+    now_ms: u64,
+    github: Option<&(dyn Fn(&str) -> notes::Ended + Sync)>,
+    errors: &mut Vec<String>,
+) -> ouro_arc::Result<bool> {
+    let mut pending = Vec::new();
+    let mut refs = BTreeSet::new();
+    let habits = arc.list(KIND_HABITS)?;
+    for rec in &habits {
+        let Some(pause) = Pause::read(&rec.body) else {
+            continue;
+        };
+        let mut until = pause.until.and_then(end);
+        // A time to look again is independent of access to GitHub or the polling interval.
+        if matches!(until, Some(End::GitHub(_))) {
+            match pause.review_at.and_then(time) {
+                Some(at) if at <= now_ms => until = Some(End::Review(at)),
+                Some(_) => {}
+                None => until = Some(End::Review(now_ms)),
+            }
+        }
+        match &until {
+            Some(End::Permanent) => continue,
+            Some(End::Time(at)) if *at > now_ms && pause.reason.is_some() => continue,
+            Some(End::GitHub(_)) if github.is_none() && pause.reason.is_some() => continue,
+            _ => {}
+        }
+        let id = pause.task_id(&rec.id);
+        if arc.get_scheduled_task(&id)?.is_some() {
+            continue;
+        }
+        if let Some(End::GitHub(name)) = &until {
+            refs.insert(name.clone());
+        }
+        pending.push((rec, pause, id, until));
+    }
+    let found = github
+        .map(|lookup| notes::check_refs(&refs, lookup))
+        .unwrap_or_default();
+    let mut made = false;
+    for (rec, pause, mut id, until) in pending {
+        let review = match until {
+            Some(End::Review(at)) => {
+                let until = pause.until.unwrap_or_default();
+                let why = match pause.review_at.filter(|s| time(s).is_some()) {
+                    Some(when) => format!("It is time ({when}) to review the wait for {until}."),
+                    None => format!("The wait for {until} has no valid time to look again."),
+                };
+                Some((at, why))
+            }
+            Some(End::Time(at)) if at > now_ms => None,
+            Some(End::Time(at)) => Some((
+                at,
+                format!("The pause reached {}.", pause.until.unwrap_or_default()),
+            )),
+            Some(End::GitHub(name)) => match found.get(&name) {
+                Some(Ok(Some((how, at)))) => Some((*at, format!("{name} {how}."))),
+                result => {
+                    if let Some(Err(e)) = result {
+                        errors.push(format!(
+                            "cannot check the pause of `{}` on {name}: {e}",
+                            rec.id
+                        ));
+                    }
+                    if pause.reason.is_some() {
+                        continue;
+                    }
+                    None
+                }
+            },
+            Some(End::Permanent) => continue,
+            None if pause.until.is_some() => {
+                errors.push(format!(
+                    "cannot read the pause end of `{}`; {END_HELP}",
+                    rec.id
+                ));
+                None
+            }
+            None => Some((now_ms, "It has no recorded pause end.".into())),
+        };
+        let trust = match resolve_habit_trust(&rec.body) {
+            Ok(trust) => trust,
+            Err(e) => {
+                errors.push(format!("cannot ask about the pause of `{}`: {e}", rec.id));
+                continue;
+            }
+        };
+        let habit = &rec.id;
+        let (at, prompt) = if let Some((at, why)) = review {
+            let reason = pause.reason.unwrap_or("not recorded");
+            (
+                at,
+                format!(
+                    "Should you switch the habit `{habit}` back on? {why} Its recorded reason: {reason}\n\
+                     It is still paused. Is that still needed, and who still wants it?"
+                ),
+            )
+        } else {
+            id.push_str("-why");
+            if arc.get_scheduled_task(&id)?.is_some() {
+                continue;
+            }
+            let until = pause.until.unwrap_or_default();
+            let reason = pause.reason.unwrap_or("not recorded");
+            (
+                now_ms,
+                format!(
+                    "Habit `{habit}` is paused. Recorded end: {until}. Recorded reason: {reason}. Check why and when to look again."
+                ),
+            )
+        };
+        // Use the actual end, not when this copy learned of it, as the task occurrence.
+        let mut task = arc.wake_task(
+            id,
+            format!("Review paused habit {habit}"),
+            prompt,
+            trust.as_str(),
+            at,
+        );
+        task.created_at_ms = Some(now_ms);
+        task.machine_id = field(&rec.body["frontmatter"], "machine").map(String::from);
+        match arc.create_scheduled_task(&task) {
+            Ok(_) => made = true,
+            Err(ArcError::AlreadyExists { .. }) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(made)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_missing_reason_is_named_before_a_future_end_without_giving_a_guest_family_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let mut body =
+            json!({"status":"paused","frontmatter":{"pause_until":"2027-01-01T00:00:00Z"}});
+        let generation = arc.put_record(KIND_HABITS, "walk", &body).unwrap();
+        let mut errors = Vec::new();
+        for now in [100, 200] {
+            check(&arc, now, None, &mut errors).unwrap();
+        }
+        assert!(errors.is_empty());
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].trust.as_deref(), Some("family"));
+        body["frontmatter"]["trust"] = json!("stranger");
+        arc.cas_update(KIND_HABITS, "walk", generation, &body)
+            .unwrap();
+        let mut claimed = arc
+            .claim_due_scheduled_task(200, "test", false, &[])
+            .unwrap()
+            .unwrap();
+        assert!(!retire_if_stale(&arc, &mut claimed).unwrap());
+        assert_eq!(claimed.task.trust.as_deref(), Some("stranger"));
+        assert!(claimed.task.prompt.contains("reason") && claimed.task.prompt.contains("Family"));
+        assert!(!claimed.task.prompt.contains("status `active`"));
+    }
+
+    #[test]
+    fn unexplained_pauses_are_named_once_even_if_the_end_cannot_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, until) in [("unknown", "a/tool#5"), ("invalid", "someday")] {
+            let body = json!({"status":"paused","frontmatter":{"pause_until":until, "review_at":"2027-01-01T00:00:00Z"}});
+            arc.put_record(KIND_HABITS, id, &body).unwrap();
+        }
+        let lookup = |_: &str| Err("no access".to_string());
+        let mut errors = Vec::new();
+        for _ in 0..2 {
+            check(&arc, 100, Some(&lookup), &mut errors).unwrap();
+        }
+        assert!(errors.iter().any(|e| e.contains("no access")));
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 2);
+        for task in tasks {
+            assert!(task.prompt.contains("reason") && !task.prompt.contains("closed"));
+        }
+    }
+
+    #[test]
+    fn an_open_issue_and_an_early_merge_each_ask_once_whichever_comes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        let due = "2026-12-10T08:03:00Z";
+        let now = parse_iso8601_utc_ms(due).unwrap();
+        for (habit, until) in [("walk", "a/tool#1"), ("shop", "a/tool#2")] {
+            let body = json!({"status":"paused", "frontmatter":{
+                "pause_reason":"Wait for repair", "pause_until":until, "review_at":due
+            }});
+            arc.put_record(KIND_HABITS, habit, &body).unwrap();
+        }
+        let mut errors = Vec::new();
+        let open = |name: &str| Ok((name == "a/tool#2").then(|| ("merged".into(), now - 60_000)));
+        check(&arc, now - 60_000, Some(&open), &mut errors).unwrap();
+        let first = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].prompt.contains("a/tool#2 merged"));
+        // A review time does not wait for the next GitHub poll.
+        check(&arc, now, None, &mut errors).unwrap();
+        let later = |_: &str| Ok(Some(("closed".into(), now + 1)));
+        check(&arc, now + 1, Some(&later), &mut errors).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].next_run_ms, Some(now));
+        for part in ["walk", "a/tool#1", due, "who still wants"] {
+            assert!(tasks[1].prompt.contains(part), "{:?}", tasks[1]);
+        }
+        assert!(!tasks[1].prompt.contains("a/tool#1 closed"));
+    }
+
+    #[test]
+    fn only_a_confirmed_github_end_queues_a_private_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let arc = ArcStore::open_bundle(dir.path()).unwrap();
+        for (id, until) in [
+            ("cleanup", "https://github.com/a/tool/issues/1"),
+            ("deploy", "https://github.com/a/tool/pull/2"),
+            ("follow", "a/tool#3"),
+            ("wait", "a/tool#4"),
+            ("unknown", "a/tool#5"),
+        ] {
+            let body = json!({"status":"paused","frontmatter":{"pause_reason":"Hold", "pause_until":until, "review_at":"2027-01-01T00:00:00Z"}});
+            arc.put_record(KIND_HABITS, id, &body).unwrap();
+        }
+        let fake = |name: &str| match name {
+            "a/tool#1" => Ok(Some(("closed".into(), 100))),
+            "a/tool#2" => Ok(Some(("merged".into(), 200))),
+            "a/tool#3" => Ok(Some(("closed without merging".into(), 300))),
+            "a/tool#4" => Ok(None),
+            other => Err(format!("cannot check {other}")),
+        };
+        for _ in 0..2 {
+            let mut errors = Vec::new();
+            check(&arc, 400, Some(&fake), &mut errors).unwrap();
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("cannot check a/tool#5"));
+        }
+        let tasks = arc.list_scheduled_tasks().unwrap();
+        assert_eq!(tasks.len(), 3);
+        for (task, (id, how)) in tasks.iter().zip([
+            ("cleanup", "closed"),
+            ("deploy", "merged"),
+            ("follow", "closed without merging"),
+        ]) {
+            assert!(task.one_shot && task.target_sense.is_none());
+            assert!(
+                task.prompt.contains(id) && task.prompt.contains(how),
+                "{task:?}"
+            );
+            assert_eq!(
+                arc.get_record(KIND_HABITS, id).unwrap().unwrap().body["status"],
+                "paused"
+            );
+        }
+    }
+}

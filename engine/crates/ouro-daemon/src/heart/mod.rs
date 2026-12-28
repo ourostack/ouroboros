@@ -4,6 +4,7 @@
 
 pub mod copies;
 pub mod git;
+pub(crate) mod habit_pause;
 pub mod launchd;
 pub mod monitors;
 pub(crate) mod notes;
