@@ -304,7 +304,7 @@ When `schedule_task` or `shell` with `wake_on` sets an alarm, `related_alarms` l
 
 Commands started by `shell` get `OURO_SESSION_ID` so shared tools can group log entries by session without recording a chat ID or contact details. Foreground commands, background jobs and `wake_on` watches from the same session share one opaque value. It stays the same across restarts and agent renames as long as the agent keeps its local database. A relaunched watch keeps its starter's ID even if it wakes a different chat. Any command can change its environment, so never use this value to grant access.
 
-On Unix, foreground commands, background jobs and `wake_on` watches start with `umask 022`. New files normally get `0644` and directories `0755`. A command can set a stricter mask, such as `umask 077` for private output. The daemon, its job logs and exit files, and MCP servers keep their existing defaults.
+On Unix, foreground commands, background jobs and `wake_on` watches start with `umask 022`. New files normally get `0644` and directories `0755`. A command can set a stricter mask, such as `umask 077` for private output. `write_file`, `append_file` and `apply_patch` give new files and folders the same `0644` and `0755` outside the bundle, and in a git checkout inside it but not under `state/`. Other files in the bundle, folders it links to and other agents' bundles get what the daemon's umask gives. A file that is already there, or that a patch moves, keeps its mode, except that one moved from a checkout to the agent's own files is closed to other accounts. MCP servers keep the daemon's umask.
 
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
