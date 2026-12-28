@@ -229,14 +229,22 @@ const NEWEST_META: &str = "newest_message_id";
 /// The key that marks a burst not all written in one place: its messages answer different ones.
 const APART_META: &str = "written_apart";
 
+/// Said above a message that joins a turn from another place in the chat than it opened in.
+/// Without it Sonnet mostly answers both in one text, in one place (ourostack/ouroboros#3714).
+const JOINED_APART: &str = "[This message's reply_to is not the one this turn opened with (in turn_context). If both still wait on you, answer each with its own send_message to its own reply_to, and keep each topic out of the other.]";
+
+/// [`JOINED_APART`] for the messages of a burst, said under the last of them.
+const BURST_APART: &str = "[These messages have different reply_to addresses. Answer each with its own send_message to its own reply_to, and keep each topic out of the other.]";
+
 /// The message ids in the headings (`Host::heading`) of a turn's text, and its other lines:
 /// what the person wrote.
 pub fn split_headings(text: &str) -> (Vec<String>, String) {
     let heading = |line: &&str| {
-        line.ends_with(']')
-            && ["[message ", "[edited", "[replying to "]
-                .iter()
-                .any(|start| line.starts_with(start))
+        [JOINED_APART, BURST_APART].contains(line)
+            || line.ends_with(']')
+                && ["[message ", "[edited", "[replying to "]
+                    .iter()
+                    .any(|start| line.starts_with(start))
     };
     let (headings, words): (Vec<_>, Vec<_>) = text.lines().partition(heading);
     let ids = headings.iter().filter_map(|h| h.strip_prefix("[message "));
@@ -490,6 +498,16 @@ impl Turn {
             && session_of(ck, &job.params) == self.session_id
     }
 
+    /// The message that where the turn's own `reply_to` leads is under: none in the main chat,
+    /// where a burst not all written in one place is answered (see [`Host::address`]).
+    fn answers(&self) -> Option<String> {
+        let to = reply_target(&self.opening.params);
+        let burst = Some(self.key.clone());
+        let mut rest = self.absorbed.iter().filter(|job| job.burst == burst);
+        let together = rest.all(|job| reply_target(&job.params) == to);
+        to.filter(|_| together)
+    }
+
     /// The mailbox, while guidance can still reach the turn.
     fn open_mailbox(&mut self) -> Option<&mut Mailbox> {
         self.mailbox.as_mut().filter(|m| !m.token.is_cancelled())
@@ -497,14 +515,17 @@ impl Turn {
 }
 
 impl Mailbox {
-    fn push(&mut self, job: Job) {
+    /// `apart` when the message was written in another place than the one the turn opened with.
+    fn push(&mut self, job: Job, apart: bool) {
         // The person's words can change what the turn does next; a handed message only adds to
         // what it says, so it costs the turn no step.
         if let Some(words) = job.steer.as_ref().filter(|_| job.is_handed()) {
             self.token.note(words.clone());
         } else if let Some(words) = &job.steer {
+            let note = (apart && gives_address(words)).then(|| JOINED_APART.to_string());
             let words = (!words.is_empty()).then(|| words.clone());
-            let lines: Vec<String> = words.into_iter().chain(job.file_notes()).collect();
+            let lines = note.into_iter().chain(words).chain(job.file_notes());
+            let lines: Vec<String> = lines.collect();
             let pictures = job.read().filter_map(|file| file.picture.as_ref());
             let pictures = pictures.map(|(_, block)| block.clone()).collect();
             let sent_ms = job.params.sent_at;
@@ -567,12 +588,14 @@ impl Conv {
             return 0;
         }
         let (mut blocked, mut joined) = (false, 0);
+        let opened = self.turn.answers();
         for job in std::mem::take(&mut self.queue) {
             let theirs = self.turn.same_voice(&job, ck);
             blocked |= theirs && !job.ready() && !job.is_bare_reaction();
             match self.turn.open_mailbox() {
                 Some(mailbox) if theirs && !blocked && job.ready() => {
-                    mailbox.push(job);
+                    let apart = reply_target(&job.params) != opened;
+                    mailbox.push(job, apart);
                     joined += 1;
                 }
                 _ => self.queue.push_back(job),
@@ -2586,11 +2609,14 @@ impl Host {
             let heading = ContentBlock::Text { text };
             job.params.content_blocks.insert(0, heading);
         }
+        let mut addressed = false;
         for next in burst {
             // A replay gathers them again, for the turn's saved steps may already hold them all.
             let _ = self.inner.store.join_turn(&job.key, &next.key, self.now());
             let (into, from) = (&mut job.params, next.params);
-            let heading = heading(&from).map(|text| ContentBlock::Text { text });
+            let heading = heading(&from);
+            addressed = heading.as_deref().is_some_and(gives_address);
+            let heading = heading.map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(heading);
             let waited = next.waited.map(|text| ContentBlock::Text { text });
             into.content_blocks.extend(waited);
@@ -2615,6 +2641,10 @@ impl Host {
             {
                 all.extend(lost);
             }
+        }
+        if apart && addressed {
+            let text = BURST_APART.into();
+            job.params.content_blocks.push(ContentBlock::Text { text });
         }
     }
 
@@ -7711,6 +7741,12 @@ enum QuoteAuthor {
     Sender(String),
     /// The sense knows what it said but not who said it.
     Unknown,
+}
+
+/// Whether a message's words open with a heading that says where its answer goes
+/// (`Host::heading_with_address`).
+fn gives_address(words: &str) -> bool {
+    (words.lines().next()).is_some_and(|line| line.starts_with("[message ") && line.ends_with("}]"))
 }
 
 /// The id of the message an inbound replies to: the sense's `transport_meta.reply_to`, else,
