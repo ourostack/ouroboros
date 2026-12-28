@@ -26,6 +26,7 @@ use crate::Daemon;
 use crate::nerves::imessage_health::SelfHealingThresholds;
 use ouro_arc::{QueryOptions, bundle_db_path, query_readonly_sql};
 use ouro_core::redact::SecretRedactor;
+use ouro_core::waiting::BESIDE;
 use ouro_mind::{Bundle, Diagnostic, RepairActor, Severity};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -96,7 +97,7 @@ pub struct SenseActivity {
     pub latest_chat: Option<(String, String)>,
     /// Whether a running turn has read the latest message: it opened with it, or took it in.
     pub turn_read_it: bool,
-    /// Whether a side turn, one that runs beside a busy one, read it and chose to say nothing.
+    /// Whether a side turn, one that runs beside a busy one, read it and rested.
     pub side_rested: bool,
     /// When the agent last wrote in that conversation, from any session, with a receipt.
     pub last_wrote_there_ms: Option<u64>,
@@ -519,8 +520,9 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
     let day_ago = now_ms.saturating_sub(DAY_MS);
     // Keys carry the sense id (`<id>:<transport>:...` in, `out:<id>:...` out); a payload's
     // `transport` need not be the id (sense-voice says `voice_pstn`). A `send_message` key names
-    // the session that called it: one the latest message's own chat sent to itself answers it. So do
-    // the words of the turn that runs beside a busy one there (`side:<id>:...`).
+    // the session that called it: one the latest message's own chat sent to itself answers it. So does
+    // one from the turn that runs beside a busy one there, and that turn's own words
+    // (`side:<id>:...`).
     let call_over = match id {
         "voice" => now_ms.saturating_sub(CALL_OVER_AFTER_MS),
         _ => 0,
@@ -571,6 +573,7 @@ pub fn read_activity(db: &Path, id: &str, now_ms: u64) -> SenseActivity {
          ), told AS ( \
            SELECT MAX(wrote.at) AS at FROM wrote, latest \
            WHERE instr(sent, 'tool:send_message:' || tr || ':' || conv || ':') = 1 \
+             OR instr(sent, 'tool:send_message:' || tr || ':' || conv || '{BESIDE}:') = 1 \
              OR instr(sent, 'side:{id}:') = 1 \
          ), missed AS ( \
            SELECT status, attempted_at_ms AS at, resolved_at_ms AS settled FROM side_effect_journal \
@@ -1065,7 +1068,7 @@ mod tests {
         );
 
         // What a side turn of another chat wrote answers nobody here.
-        came("3", NOW - 10 * MIN);
+        came("3", NOW - 10 * MIN - 20_000);
         let side = |to: &str, at: u64| {
             let key = format!("side:imessage:imessage:{to}@{at}");
             arc.save_side_effect_payload(&key, &json!({"conversation_id": to}))
@@ -1076,7 +1079,14 @@ mod tests {
         assert!(!run(&b, &db, Some(&l))[0].ok());
 
         // 2026-12-28: a side turn had answered in this one, and doctor still called it unanswered.
-        side(chat, NOW - 9 * MIN);
+        side(chat, NOW - 10 * MIN - 10_000);
+        let answered = &run(&b, &db, Some(&l))[0];
+        assert!(answered.ok(), "{}", answered.says);
+
+        // One can also answer with `send_message`, from its own session.
+        came("4", NOW - 10 * MIN);
+        assert!(!run(&b, &db, Some(&l))[0].ok());
+        send("imessage:any;-;ari#side", chat, NOW - 8 * MIN);
         let answered = &run(&b, &db, Some(&l))[0];
         assert!(answered.ok(), "{}", answered.says);
     }
