@@ -354,6 +354,46 @@ describe("edge-benchmark same-runner baseline", () => {
     expect(await compare([[76_188, 52_360], [71_401, 46_201], [71_401, 46_201]])).toEqual(["stack.idleRssKb", "stack.idlePssKb"])
   })
 
+  it("counts the lowest daemon reading of each build, keeps them all, and still catches real growth", async () => {
+    const measure = async (head: number[], base = [68_000, 68_100, 75_000]) => {
+      const left: Record<string, number[]> = { base: [...base], head: [...head] }
+      const ready = [900, 200, 210, 220, 230]
+      const parts = await bench.measureDaemon(["base", "head"], ["/base", "/head"], 0, async (root: string) => {
+        const rssKb = left[root].shift()!
+        return { firstMs: 200, memory: { processes: rssKb ? 1 : 0, rssKb, pssKb: rssKb - 24_000, anonKb: 21_000 }, snapshot: { modules: 207, byPackage: {} } }
+      }, async () => ready.shift())
+      const [baseline, current] = parts
+      expect(current.idleTakes.map((take: { rssKb: number }) => take.rssKb)).toEqual(head)
+      expect(current.baselineIdleTakes).toEqual(baseline.idleTakes)
+      expect(baseline).not.toHaveProperty("baselineIdleTakes")
+      expect(current).toMatchObject({ readyMs: 220, processes: 1, modules: 207 })
+      return bench.ratchetViolations({ host: linuxArm, daemon: current }, { host: linuxArm, daemon: baseline }).map((row: { key: string }) => row.key)
+    }
+    expect(await measure([77_480, 78_332, 68_000])).toEqual([])
+    expect(await measure([77_480, 72_000, 72_100])).toEqual(["daemon.idleRssKb", "daemon.idlePssKb"])
+    await expect(measure([68_000, 68_000, 0])).rejects.toThrow("incomplete idle memory for current daemon, reading 3")
+  })
+
+  it("fails rather than choosing between readings with different numbers of processes", async () => {
+    const reading = (processes: number) => ({ processes, rssKb: processes * 70_000, pssKb: processes * 46_000 })
+    const said = (name: string, counts: number[]) => `the idle readings of ${name} found different numbers of processes: ${counts.join(", ")}`
+    for (const counts of [[1, 2, 2], [2, 1, 1], [1, 1, 2]]) {
+      for (const [side, name] of [["base", "baseline"], ["head", "current"]]) {
+        const sides = [["base", "baseline"], ["head", "current"]].map(([root, name]) => ({ name, root, workDir: `/${root}`, result: { host: linuxArm } }))
+        const left = [...counts]
+        const stack = bench.measureStacks(sides, {}, async (root: string) => ({ idle: reading(root === side ? left.shift()! : 1), stack: {}, turn: {} }))
+        await expect(stack).rejects.toThrow(said(`${name} stack`, counts))
+      }
+      expect(() => bench.idleMemory("current daemon", counts.map(reading), "linux")).toThrow(said("current daemon", counts))
+      expect(bench.idleMemory("current daemon", counts.map(reading), "darwin").processes).toBe(counts[0])
+    }
+  })
+
+  it("flags a small extra daemon process", () => {
+    const daemon = (processes: number, rssKb: number) => ({ host: linuxArm, daemon: { processes, idleRssKb: rssKb } })
+    expect(bench.ratchetViolations(daemon(2, 69_500), daemon(1, 68_000)).map((row: { key: string }) => row.key)).toEqual(["daemon.processes"])
+  })
+
   it("fails the stack scenario rather than taking a partial Linux reading", async () => {
     const side = { name: "current", root: "head", workDir: "/head", result: { host: linuxArm } }
     const take = async () => ({ idle: { processes: 1, rssKb: 68_000, pssKb: null } })
