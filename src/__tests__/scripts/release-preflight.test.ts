@@ -45,6 +45,7 @@ type ReadResponse = {
   cliVersion?: string
   packageLockVersion?: string
   shrinkwrapVersion?: string
+  packages?: Record<string, unknown>
   wrapperVersion?: string
   changelogVersion?: string
   changelogChanges?: string[]
@@ -148,12 +149,12 @@ function makeReadFileSyncImpl(response: ReadResponse = {}) {
 
     if (filePath.endsWith("/package-lock.json")) {
       const version = response.packageLockVersion ?? cliVersion
-      return JSON.stringify({ version, packages: { "": { version } } })
+      return JSON.stringify({ version, packages: { "": { version }, ...response.packages } })
     }
 
     if (filePath.endsWith("/npm-shrinkwrap.json")) {
       const version = response.shrinkwrapVersion ?? cliVersion
-      return JSON.stringify({ version, packages: { "": { version } } })
+      return JSON.stringify({ version, packages: { "": { version }, ...response.packages } })
     }
 
     if (filePath.endsWith("/.github/workflows/coverage.yml")) {
@@ -564,9 +565,9 @@ describe("release-preflight", () => {
       vulnerabilities: Object.fromEntries(via.map((entry) => [entry.name, { severity: entry.severity, via: [entry] }])),
       metadata: { vulnerabilities: { moderate: via.length, high: 0, critical: 0, total: via.length } },
     })
-    const audit = (output: string, baseLock: unknown) => runRootDependencyAudit("/tmp/ouro", () => {
+    const audit = (output: string, baseLock: unknown, headLock: unknown = baseLock) => runRootDependencyAudit("/tmp/ouro", () => {
       throw Object.assign(new Error("audit failed"), { stdout: Buffer.from(output) })
-    }, { exceptions: [], baseLock })
+    }, { exceptions: [], baseLock, headLock })
     const base = { packages: {
       "": { version: "1.0.0" },
       "node_modules/node-forge": { version: "1.4.5" },
@@ -579,7 +580,7 @@ describe("release-preflight", () => {
       const packageRoot = makePackageRootWithRequiredAssets()
       const result = runReleasePreflight({}, {
         execSyncImpl: makeExecSyncImpl({ changedFiles: ["docs/auth-and-providers.md"], auditFailureOutput: report(forge), baseLock: base }),
-        readFileSyncImpl: makeReadFileSyncImpl(),
+        readFileSyncImpl: makeReadFileSyncImpl({ packages: { "node_modules/node-forge": { version: "1.4.5" } } }),
         packageRoot,
       })
       fs.rmSync(packageRoot, { recursive: true, force: true })
@@ -597,12 +598,26 @@ describe("release-preflight", () => {
     })
 
     it("fails a pull request that adds a vulnerable package or version, and names only that one", () => {
-      const added = audit(report(forge, { ...forge, name: "left-pad", url: "https://github.com/advisories/GHSA-pad", range: "*" }), base)
+      const withPad = { packages: { ...base.packages, "node_modules/left-pad": { version: "1.3.0" } } }
+      const added = audit(report(forge, { ...forge, name: "left-pad", url: "https://github.com/advisories/GHSA-pad", range: "*" }), base, withPad)
       expect(added).toEqual({ ok: false, message: [
         "root npm audit failed: this change adds vulnerable dependencies",
         "left-pad: moderate (Forge) https://github.com/advisories/GHSA-pad",
       ].join("\n") })
-      expect(audit(report(forge), { packages: { "node_modules/node-forge": { version: "1.5.0" } } }).ok).toBe(false)
+      expect(audit(report(forge), { packages: { "node_modules/node-forge": { version: "1.5.0" } } }, base).ok).toBe(false)
+    })
+
+    it("fails a second vulnerable version beside the base's, and passes one that takes its place", () => {
+      const beside = { packages: { ...base.packages, "node_modules/b/node_modules/node-forge": { version: "0.10.0" } } }
+      expect(audit(report(forge), base, beside).ok).toBe(false)
+      expect(audit(report({ ...forge, range: "<1.4.7" }), base, { packages: { "node_modules/node-forge": { version: "1.4.6" } } }).ok).toBe(true)
+    })
+
+    it("reads every range npm lists for one advisory", () => {
+      const output = JSON.stringify({ vulnerabilities: { "node-forge": { severity: "moderate", via: [forge, { ...forge, range: ">=2.0.0 <2.1.0" }] } } })
+      expect(audit(output, base).ok).toBe(true)
+      const beside = { packages: { ...base.packages, "node_modules/b/node_modules/node-forge": { version: "2.0.0" } } }
+      expect(audit(output, base, beside).ok).toBe(false)
     })
 
     it("fails when the base's packages or the advisory's range can't be read", () => {

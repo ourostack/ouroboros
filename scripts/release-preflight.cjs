@@ -419,7 +419,7 @@ function summarizeNpmAuditFailure(output) {
  * Advisories with no patched release can be accepted only through a reviewed entry in
  * docs/audit-exceptions.json: { items: [{ advisory, package, reason, due }] }. An entry
  * covers exactly one advisory URL/dependency pair and stops covering it on its due date, so an accepted
- * risk is re-decided rather than forgotten. Every advisory in the report must be covered.
+ * risk is re-decided rather than forgotten: ourostack/.github's npm-advisories job reports it again from main.
  */
 function readAuditExceptions(packageRoot) {
   const file = path.join(packageRoot, "docs", "audit-exceptions.json")
@@ -442,9 +442,10 @@ function auditAdvisories(output) {
       if (!entry || typeof entry !== "object" || entry.severity === "low" || entry.severity === "info") continue
       const url = typeof entry.url === "string" ? entry.url : "(advisory without url)"
       const dependency = typeof entry.name === "string" ? entry.name : packageName
-      advisories.set(JSON.stringify([dependency, url]), {
-        dependency, url, range: entry.range, severity: entry.severity ?? "unknown severity", title: entry.title,
-      })
+      const key = JSON.stringify([dependency, url])
+      // npm lists an advisory once for each range of versions it covers.
+      const ranges = [...(advisories.get(key)?.ranges ?? []), entry.range]
+      advisories.set(key, { dependency, url, ranges, severity: entry.severity ?? "unknown severity", title: entry.title })
     }
   }
   return [...advisories.values()]
@@ -463,6 +464,20 @@ function lockedVersions(lock) {
     versions.set(name, [...(versions.get(name) ?? []), entry.version])
   }
   return versions
+}
+
+/**
+ * Whether the base already has an advisory, and the change installs no further vulnerable version of its package. One
+ * that takes a vulnerable version's place adds nothing, so an update that fixes only some advisories can land.
+ */
+function advisoryIsOnBase({ dependency, ranges }, baseVersions, headVersions) {
+  const vulnerable = (versions) => new Set((versions.get(dependency) ?? []).filter((version) => ranges.some((range) =>
+    typeof range === "string" && semver.satisfies(version, range, { includePrerelease: true, loose: true }))))
+  const base = vulnerable(baseVersions)
+  const head = vulnerable(headVersions)
+  const added = [...head].filter((version) => !base.has(version))
+  const removed = [...base].filter((version) => !head.has(version))
+  return base.size > 0 && head.size > 0 && added.length <= removed.length
 }
 
 function runRootDependencyAudit(packageRoot, execSyncImpl, options = {}) {
@@ -497,8 +512,8 @@ function runRootDependencyAudit(packageRoot, execSyncImpl, options = {}) {
     const accepted = advisories.filter(isAccepted)
     const uncovered = advisories.filter((advisory) => !isAccepted(advisory))
     const baseVersions = lockedVersions(options.baseLock)
-    const onBase = uncovered.filter(({ dependency, range }) => typeof range === "string"
-      && (baseVersions.get(dependency) ?? []).some((version) => semver.satisfies(version, range, { includePrerelease: true, loose: true })))
+    const headVersions = lockedVersions(options.headLock)
+    const onBase = uncovered.filter((advisory) => advisoryIsOnBase(advisory, baseVersions, headVersions))
     const added = uncovered.filter((advisory) => !onBase.includes(advisory))
     if (advisories.length > 0 && added.length === 0) {
       const reasons = [
@@ -632,7 +647,7 @@ function runReleasePreflight(options = {}, deps = {}) {
     errors.push(`intentional debt gate: fail (${error instanceof Error ? error.message : String(error)})`)
   }
 
-  const auditResult = runRootDependencyAudit(packageRoot, execSyncImpl, { baseLock: baseState.lock })
+  const auditResult = runRootDependencyAudit(packageRoot, execSyncImpl, { baseLock: baseState.lock, headLock: shrinkwrap })
   if (!auditResult.ok) {
     errors.push(auditResult.message)
   } else {
