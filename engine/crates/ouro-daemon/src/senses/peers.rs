@@ -143,6 +143,9 @@ pub struct Seen {
     /// How many checks it may miss for the planned work last seen on its machine.
     #[serde(default)]
     pub planned: u32,
+    /// The missed check at which that work was last seen running.
+    #[serde(default)]
+    pub worked: u32,
     /// What was last read of its own doctor.
     #[serde(default)]
     pub doctor: Doctor,
@@ -267,6 +270,9 @@ fn shipping(
         let agent = seen.agent.as_deref().unwrap_or(&peer.name);
         let checks = planned(&commands, agent).as_secs() / CHECK_EVERY.as_secs();
         seen.planned = u32::try_from(checks).unwrap_or(u32::MAX);
+        if seen.planned > 0 {
+            seen.worked = seen.misses;
+        }
     }
     misses < seen.planned
 }
@@ -287,13 +293,16 @@ pub fn names_a_restart(commands: &str, agent: &str) -> bool {
     })
 }
 
-/// Whether one of these command lines is Ouro's `upgrade`, `update` or `rollback`, run directly or by `node`.
+/// Whether one of these command lines is Ouro's `upgrade`, `update` or `rollback`, run directly or
+/// by `node`. The hourly `update --at-lull` isn't one: it mostly waits, for up to an hour, and
+/// each agent it does stop is stopped by a restart of its own ([`names_a_restart`]).
 pub fn names_an_upgrade(commands: &str) -> bool {
     commands.lines().any(|line| {
         let mut words = line.split_whitespace().peekable();
         words.next_if(|w| w.rsplit('/').next() == Some("node"));
         words.next().is_some_and(|program| program.contains("ouro"))
             && matches!(words.next(), Some("upgrade" | "update" | "rollback"))
+            && !words.any(|word| word == "--at-lull")
     })
 }
 
@@ -469,7 +478,8 @@ pub fn observe(
     if answered {
         let told = seen.dark || seen.link_broken;
         (seen.misses, seen.ran_at_miss, seen.ran) = (0, 0, 0);
-        (seen.down, seen.flips, seen.planned) = (0, 0, 0);
+        (seen.down, seen.flips) = (0, 0);
+        (seen.planned, seen.worked) = (0, 0);
         (seen.dark, seen.link_broken, seen.daemon_down) = (false, false, false);
         seen.sense_told = false;
         return told.then(|| line("back")).flatten();
@@ -506,6 +516,11 @@ pub fn observe(
             return None;
         }
         if shipping(seen, peer, seen.misses, commands) {
+            return None;
+        }
+        // A restart ends once its senses are loaded, so they get as long to answer as any silence.
+        let ended = seen.planned == 0 && seen.worked > 0;
+        if ended && seen.misses - seen.worked < DARK_AFTER {
             return None;
         }
         // Told already where to look, which the daemon's answer doesn't change.

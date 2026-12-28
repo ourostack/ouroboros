@@ -1,0 +1,1 @@
+An agent now hears within about three minutes that a peer has gone dark, even while that peer's machine has an automatic update waiting for a quiet moment. Before, the waiting update could hold the news back for 30 minutes. The restarts an update makes still wake nobody.
