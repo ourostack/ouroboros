@@ -1,1 +1,0 @@
-What the agent writes with its diary and friend note tools, and the diary line that closes a kept promise, now has the chat it came from kept beside it, in the agent's own store and `arc/` files. Lines from before this, and words written more than once, say that their place is unknown. Nothing the agent shows or decides uses it yet.

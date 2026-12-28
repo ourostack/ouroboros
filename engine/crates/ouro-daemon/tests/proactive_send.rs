@@ -1046,12 +1046,9 @@ fn a_send_names_who_is_in_the_chat_it_went_to() {
 
     world.deliver_from(FAMILY_PHONE, "trip", &format!("Wait {HOLD}"));
     world.model.wait_until_held();
-    let handed = world.send_message("cli:owner", "trip", "The train is at noon.");
-    assert_eq!(
-        (&handed["handed"], &handed["people"]),
-        (&json!(true), &named),
-        "{handed}"
-    );
+    let handed = world.send_message_text("cli:owner", "trip", "The train is at noon.");
+    assert!(handed.contains(r#""handed":true"#), "{handed}");
+    assert!(handed.contains(&format!(r#""people":{named}"#)), "{handed}");
     world.model.release();
     assert!(world.daemon.sense_host().unwrap().wait_idle(WAIT));
 
