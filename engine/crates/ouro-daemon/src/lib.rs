@@ -68,7 +68,7 @@ use ouro_core::{
     CancelToken, Clock, ContentBlock, Effect, Message, ModelError, ModelEvent, ModelExecutor,
     ModelRequest, ModelStream, OsRng, Role, SubagentSpec, SystemBlock, SystemClock, ToolContext,
     ToolDescriptor, ToolExecutor, Trust, Usage, apply_conversation_cache_checkpoint,
-    estimate_tokens, random_hex, sort_tool_descriptors,
+    estimate_tokens, offered_tools, random_hex, sort_tool_descriptors,
 };
 use ouro_hands::plugins::load_hooks;
 use ouro_hands::{CompositeTools, JobManager, SkillTools, with_subagents};
@@ -6828,8 +6828,10 @@ impl Daemon {
                 "provider",
             ),
             None => (
-                request_overhead_tokens(&cfg.system, &active_tools.descriptors())
-                    + session_media_estimate_gap(&history)
+                request_overhead_tokens(
+                    &cfg.system,
+                    &offered_tools(active_tools.as_ref(), cfg.trust),
+                ) + session_media_estimate_gap(&history)
                     + estimate_tokens(&history)
                     + new_message,
                 "estimate",

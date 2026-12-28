@@ -10,7 +10,7 @@ use crate::breaker::{BreakReason, LoopBreaker};
 use crate::exec::{
     CancelToken, Clock, DEFAULT_MAX_TOKENS, Effort, ModelError, ModelExecutor, ModelRequest, Rng,
     StopReason, SystemBlock, ThinkingConfig, ToolCall, ToolContext, ToolExecutor, ToolOutcome,
-    Trust, Usage, collect_response, collect_response_streaming, random_hex,
+    Trust, Usage, collect_response, collect_response_streaming, offered_tools, random_hex,
 };
 use crate::hooks::{HookEvent, HookOutcome, Hooks};
 use crate::message::{
@@ -5932,7 +5932,7 @@ fn drive(
             m.content.retain(|b| !b.is_thinking());
         }
         apply_conversation_cache_checkpoint(&mut req_messages, 1);
-        let mut tools = deps.tools.descriptors();
+        let mut tools = offered_tools(deps.tools, cfg.trust);
         sort_tool_descriptors(&mut tools);
 
         let mut system = cfg.system.clone();

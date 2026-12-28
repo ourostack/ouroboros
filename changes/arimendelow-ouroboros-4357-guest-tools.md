@@ -1,0 +1,1 @@
+Someone below Family can no longer learn which tool servers an ouro-v2 agent has connected. Their chats, and any sub-agent working for them, were sent every server's tools by name even though they can't use them. Now only the owner's chats and the agent's own work are.

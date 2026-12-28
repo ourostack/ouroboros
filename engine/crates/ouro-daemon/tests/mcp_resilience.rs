@@ -14,6 +14,8 @@ use ouro_daemon::hands::mcp_client::{
     McpClientTools, McpEntryTransport, McpServerEntry, RestartPolicy,
 };
 use ouro_daemon::{Daemon, SyntheticModel, TurnRequest};
+use ouro_mind::LaneName;
+use ouro_mind::testing::ScriptedModel;
 use ouro_providers::chat::ChatOptions;
 use ouro_providers::{MaxTokensField, anthropic, chat, responses};
 use serde_json::{Value, json};
@@ -542,6 +544,89 @@ fn a_picture_from_an_mcp_tool_reaches_the_model_and_a_model_that_refuses_it_is_t
     for body in wires(&seen[2]) {
         assert!(!body.contains(PNG), "{body}");
         assert!(body.contains("this model may not take pictures"), "{body}");
+    }
+}
+
+/// A server's name can say which services the owner uses.
+#[test]
+fn a_guests_turn_and_its_sub_agent_are_never_sent_a_tool_servers_name() {
+    const SERVER: &str = "quillfeather";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("mock.ouro");
+    std::fs::create_dir_all(root.join("psyche")).unwrap();
+    std::fs::write(root.join("psyche/SOUL.md"), "Helpful.").unwrap();
+    let lane = json!({"provider": "synthetic", "model": "synthetic-1"});
+    let entry = mock_entry(SERVER, dir.path(), "");
+    let McpEntryTransport::Stdio {
+        command, args, env, ..
+    } = entry.transport
+    else {
+        unreachable!()
+    };
+    let env: serde_json::Map<_, _> = env.into_iter().map(|(k, v)| (k, v.into())).collect();
+    let agent = json!({"name": "mock", "outward": lane, "inner": lane,
+        "mcpServers": {SERVER: {"command": command, "args": args, "env": env}}});
+    std::fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    let daemon = Daemon::open(&root).unwrap();
+    let tools = |r: &ModelRequest| -> Vec<String> {
+        let of_server = r.tools.iter().filter(|t| t.name.contains(SERVER));
+        of_server.map(|t| t.name.clone()).collect()
+    };
+    let mut held = daemon.mcp_tools().descriptors();
+    held.sort_by(|a, b| a.name.cmp(&b.name));
+    let held: Vec<String> = held.into_iter().map(|d| d.name).collect();
+    assert!(held.len() > 1, "{held:?}");
+
+    for trust in [
+        Trust::Stranger,
+        Trust::Acquaintance,
+        Trust::Friend,
+        Trust::Own,
+        Trust::Family,
+    ] {
+        // Its first request starts a sub-agent, whose reply lists the tools it was given.
+        let model = Arc::new(ScriptedModel::new(Box::new(|_, step| {
+            Ok(if step == 0 {
+                let input = json!({"task": "Look into it."});
+                vec![
+                    ModelEvent::Block(ContentBlock::tool_use("s", "subagent_spawn", input)),
+                    ModelEvent::Stop(StopReason::ToolUse),
+                ]
+            } else {
+                vec![
+                    ModelEvent::TextDelta("Hi.".into()),
+                    ModelEvent::Stop(StopReason::EndTurn),
+                ]
+            })
+        })));
+        let mut turn = TurnRequest::new(&format!("chat:{}", trust.as_str()), "Hello");
+        turn.trust = trust;
+        daemon.run_turn_arc(&turn, model.clone()).unwrap();
+        let child = Arc::new(ScriptedModel::new(Box::new(|_, _| {
+            Ok(vec![
+                ModelEvent::TextDelta("Done.".into()),
+                ModelEvent::Stop(StopReason::EndTurn),
+            ])
+        })));
+        daemon
+            .delegate_subagent(
+                &turn.session,
+                "Look.",
+                LaneName::Outward,
+                trust,
+                child.clone(),
+            )
+            .unwrap();
+
+        let (asked, child) = (model.requests(), child.requests());
+        let sent = format!("{asked:?} {child:?}");
+        assert!(sent.contains("call subagent_wait with this id"), "{sent}");
+        if trust.is_guest() {
+            assert!(!sent.contains(SERVER), "{trust:?}: {sent}");
+        } else {
+            assert_eq!(tools(&asked[0]), held, "{trust:?}");
+            assert_eq!(tools(&child[0]), held, "{trust:?}");
+        }
     }
 }
 
