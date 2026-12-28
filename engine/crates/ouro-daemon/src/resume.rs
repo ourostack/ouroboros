@@ -278,9 +278,11 @@ pub(crate) fn bring_back(
     if let Some(who) = who {
         note.content.insert(0, ContentBlock::text(who));
     }
-    if let Some(key) = opening.and_then(turn_key) {
-        note = mark(note, key);
-    }
+    // Without its own opening it still can't pass for part of the turn that came before the note.
+    note = match opening.and_then(turn_key) {
+        Some(key) => mark(note, key),
+        None => mark(note, &format!("approval:{}", waiting.id)),
+    };
     let step = step.map(|at| history.remove(at));
     history.push(note);
     history.extend(step.map(|step| Message {
@@ -491,7 +493,8 @@ mod tests {
         let mut cut = vec![asked[3].clone(), opening("what's the weather", "later")];
         bring_back(&mut cut, &waiting, Trust::Family, 1);
         let note = &cut[cut.len() - 2];
-        assert_eq!(turn_key(note), None);
+        assert_eq!(turn_key(note), Some("approval:cp"));
+        assert_eq!(opened(&cut), cut.len() - 2);
         assert!(note.text().contains("trust: Family"), "{}", note.text());
     }
 
