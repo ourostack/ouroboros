@@ -1,0 +1,1 @@
+When an agent signs in to github.com with a passkey, it now waits until GitHub's passkey button is ready before it presses, so a busy Mac no longer uses up signature counts on presses that do nothing. Once the key has signed, it doesn't press again while GitHub is slow to answer. If a sign-in stops, the message says whether the passkey was pressed and whether it signed.
