@@ -438,7 +438,7 @@ describe("checkAgents", () => {
     expect(cat.checks[0].detail).toBe("valid")
   })
 
-  it("warns when agent.json is missing required fields", () => {
+  it("fails when agent.json lacks both lanes, with the commands that set them", () => {
     const incompleteConfig = JSON.stringify({ version: 2 })
     const deps = createMockDeps({
       existsSync: existsFor(["/tmp/bundles", "/tmp/bundles/test.ouro/agent.json"]),
@@ -446,12 +446,30 @@ describe("checkAgents", () => {
       readFileSync: readFileFor({ "/tmp/bundles/test.ouro/agent.json": incompleteConfig }),
     })
     const cat = checkAgents(deps)
-    expect(cat.checks[0].status).toBe("warn")
-    expect(cat.checks[0].detail).toContain("missing fields")
-    expect(cat.checks[0].detail).toContain("humanFacing")
+    expect(cat.checks[0].status).toBe("fail")
+    expect(cat.checks[0].detail).toBe("missing fields: humanFacing, agentFacing; fix: ouro use --agent test --lane outward --provider <provider> --model <model> and ouro use --agent test --lane inner --provider <provider> --model <model>")
   })
 
-  it("warns when humanFacing has missing sub-fields", () => {
+  it("only warns about an old agent.json that the next load gives both lanes", () => {
+    const deps = createMockDeps({
+      existsSync: existsFor(["/tmp/bundles", "/tmp/bundles/test.ouro/agent.json"]),
+      readdirSync: readdirFor({ "/tmp/bundles": ["test.ouro"] }),
+      readFileSync: readFileFor({ "/tmp/bundles/test.ouro/agent.json": JSON.stringify({ version: 1, provider: "anthropic" }) }),
+    })
+    expect(checkAgents(deps).checks[0]).toMatchObject({ status: "warn", detail: "missing fields: humanFacing, agentFacing" })
+  })
+
+  it("only warns when agent.json lacks a version", () => {
+    const lane = { provider: "anthropic", model: "claude-4" }
+    const deps = createMockDeps({
+      existsSync: existsFor(["/tmp/bundles", "/tmp/bundles/test.ouro/agent.json"]),
+      readdirSync: readdirFor({ "/tmp/bundles": ["test.ouro"] }),
+      readFileSync: readFileFor({ "/tmp/bundles/test.ouro/agent.json": JSON.stringify({ humanFacing: lane, agentFacing: lane }) }),
+    })
+    expect(checkAgents(deps).checks[0]).toMatchObject({ status: "warn", detail: "missing fields: version" })
+  })
+
+  it("fails when humanFacing has missing sub-fields", () => {
     const config = JSON.stringify({
       version: 2,
       humanFacing: { provider: "anthropic" },
@@ -463,11 +481,11 @@ describe("checkAgents", () => {
       readFileSync: readFileFor({ "/tmp/bundles/test.ouro/agent.json": config }),
     })
     const cat = checkAgents(deps)
-    expect(cat.checks[0].status).toBe("warn")
+    expect(cat.checks[0].status).toBe("fail")
     expect(cat.checks[0].detail).toContain("humanFacing.model")
   })
 
-  it("warns when agentFacing has missing sub-fields", () => {
+  it("fails when agentFacing has missing sub-fields", () => {
     const config = JSON.stringify({
       version: 2,
       humanFacing: { provider: "anthropic", model: "claude-4" },
@@ -479,7 +497,7 @@ describe("checkAgents", () => {
       readFileSync: readFileFor({ "/tmp/bundles/test.ouro/agent.json": config }),
     })
     const cat = checkAgents(deps)
-    expect(cat.checks[0].status).toBe("warn")
+    expect(cat.checks[0].status).toBe("fail")
     expect(cat.checks[0].detail).toContain("agentFacing.provider")
   })
 
@@ -525,7 +543,7 @@ describe("checkAgents", () => {
     }])
   })
 
-  it("warns when humanFacing.provider is missing but model is present", () => {
+  it("fails when humanFacing.provider is missing but model is present", () => {
     const config = JSON.stringify({
       version: 2,
       humanFacing: { model: "claude-4" },
@@ -537,7 +555,7 @@ describe("checkAgents", () => {
       readFileSync: readFileFor({ "/tmp/bundles/test.ouro/agent.json": config }),
     })
     const cat = checkAgents(deps)
-    expect(cat.checks[0].status).toBe("warn")
+    expect(cat.checks[0].status).toBe("fail")
     expect(cat.checks[0].detail).toContain("humanFacing.provider")
     expect(cat.checks[0].detail).not.toContain("humanFacing.model")
   })

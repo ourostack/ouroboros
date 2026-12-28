@@ -4,6 +4,7 @@ import * as path from "path"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { readAgentConfigForAgent } from "../../heart/auth/auth-flow"
+import { loadAgentConfig } from "../../heart/identity"
 import { writeAgentConfigFile } from "../../heart/lane-keys"
 
 const roots: string[] = []
@@ -21,6 +22,36 @@ function bundle(agentJson: Record<string, unknown>, bundleMeta?: Record<string, 
 
 afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true })
+})
+
+describe("agent.json lanes when a turn loads them", () => {
+  const load = (agentJson: Record<string, unknown>, bundleMeta?: Record<string, unknown>) => {
+    const { configPath } = bundle({ version: 2, ...agentJson }, bundleMeta)
+    return loadAgentConfig({ agentName: "slugger", agentRoot: path.dirname(configPath) })
+  }
+
+  it("takes ouro-v2's names, as Doctor and `ouro use` do", () => {
+    expect(load({ outward: lane("o"), inner: lane("i") })).toMatchObject({ humanFacing: lane("o"), agentFacing: lane("i") })
+  })
+
+  it("refuses an ouro-v2 agent by saying where it runs, not by asking for lanes it has", () => {
+    const v2 = { engine: "rust-v2" }
+    expect(() => load({ outward: lane("o"), inner: lane("i") }, v2)).toThrow(/runs on ouro-v2, so v1 can't run it\. Restart the MCP server/)
+    expect(() => load({ outward: lane("o"), inner: lane("i"), humanFacing: lane("o") }, v2)).toThrow("runs on ouro-v2")
+    expect(load({ outward: lane("o"), humanFacing: lane("h"), agentFacing: lane("a") }, v2)).toMatchObject({ humanFacing: lane("h"), agentFacing: lane("a") })
+  })
+
+  it.each([
+    ["humanFacing", "outward", { agentFacing: lane("private-model") }],
+    ["agentFacing", "inner", { humanFacing: lane("private-model") }],
+    ["humanFacing", "outward", { inner: lane("private-model") }],
+    ["agentFacing", "inner", { outward: lane("private-model") }],
+  ])("names a missing %s and the command that sets it, without the file's own values", (field, laneName, agentJson) => {
+    let message = ""
+    try { load(agentJson) } catch (error) { message = (error as Error).message }
+    expect(message).toContain(`must include ${field} as { provider, model }. Set it with: ouro use --agent slugger --lane ${laneName} --provider <provider> --model <model>`)
+    expect(message).not.toContain("private-model")
+  })
 })
 
 describe("agent.json lanes under ouro-v2's names", () => {

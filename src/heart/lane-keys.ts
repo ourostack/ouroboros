@@ -20,6 +20,11 @@ export function hasV2LaneKeys(parsed: JsonRecord): boolean {
   return LANE_KEYS.some(({ v2 }) => isRecord(parsed[v2]))
 }
 
+/** The command that gives an agent a lane agent.json lacks, for a lane named v1's way. */
+export function setLaneCommand(agent: string, v1Key: "humanFacing" | "agentFacing"): string {
+  return `ouro use --agent ${agent} --lane ${v1Key === "humanFacing" ? "outward" : "inner"} --provider <provider> --model <model>`
+}
+
 /** Whether agent.json has a provider lane under either name. */
 export function hasLanes(parsed: JsonRecord): boolean {
   return LANE_KEYS.some(({ v1, v2 }) => isRecord(parsed[v1]) || isRecord(parsed[v2]))

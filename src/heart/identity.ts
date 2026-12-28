@@ -3,6 +3,8 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { emitNervesEvent } from "../nerves/runtime"
+import { isV2Bundle } from "./daemon/v2-bundle"
+import { hasV2LaneKeys, setLaneCommand, withV1LaneKeys } from "./lane-keys"
 import { migrateAgentConfigV1ToV2 } from "./migrate-config"
 import { validateAgentDisplayName } from "../senses/shepherd/agent-presentation"
 import { normalizeShepherdCheckInMinutes } from "../senses/shepherd/checkin-config"
@@ -662,6 +664,7 @@ function validateFacingConfig(
   configFile: string,
 ): AgentFacingConfig {
   const raw = parsed[facingName]
+  const fix = `Set it with: ${setLaneCommand(path.basename(path.dirname(configFile), ".ouro"), facingName)}`
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     emitNervesEvent({
       level: "error",
@@ -671,7 +674,7 @@ function validateFacingConfig(
       meta: { path: configFile, [facingName]: raw ?? null },
     })
     throw new Error(
-      `agent.json at ${configFile} must include ${facingName} as { provider, model }.`,
+      `agent.json at ${configFile} must include ${facingName} as { provider, model }. ${fix}`,
     )
   }
   const facing = raw as Record<string, unknown>
@@ -684,7 +687,7 @@ function validateFacingConfig(
       meta: { path: configFile, provider: facing.provider ?? null },
     })
     throw new Error(
-      `agent.json at ${configFile} ${facingName}.provider must be one of: ${VALID_PROVIDERS.join(", ")}.`,
+      `agent.json at ${configFile} ${facingName}.provider must be one of: ${VALID_PROVIDERS.join(", ")}. ${fix}`,
     )
   }
   if (typeof facing.model !== "string") {
@@ -696,7 +699,7 @@ function validateFacingConfig(
       meta: { path: configFile, model: facing.model ?? null },
     })
     throw new Error(
-      `agent.json at ${configFile} ${facingName}.model must be a string.`,
+      `agent.json at ${configFile} ${facingName}.model must be a string. ${fix}`,
     )
   }
   return { provider: facing.provider, model: facing.model }
@@ -826,6 +829,22 @@ export function loadAgentConfig(owner?: Readonly<{ agentName: string; agentRoot:
       meta: { path: configFile },
     })
     fs.writeFileSync(configFile, JSON.stringify(parsed, null, 2) + "\n", "utf-8")
+  }
+
+  // Doctor, `ouro up` and `ouro use` take ouro-v2's lane names too. An ouro-v2 agent stays refused here: its lanes are
+  // fine, and the caller reached v1 through a connection from before the agent moved.
+  if (hasV2LaneKeys(parsed)) {
+    if (!isV2Bundle(agentRoot)) parsed = withV1LaneKeys(parsed)
+    else if (!parsed.humanFacing || !parsed.agentFacing) {
+      emitNervesEvent({
+        level: "error",
+        event: "config_identity.error",
+        component: "config/identity",
+        message: "v1 was asked to load an ouro-v2 agent",
+        meta: { path: configFile },
+      })
+      throw new Error(`The agent at ${agentRoot} runs on ouro-v2, so v1 can't run it. Restart the MCP server or app that sent this, so it connects to ouro-v2.`)
+    }
   }
 
   // Validate v2 facing configs
