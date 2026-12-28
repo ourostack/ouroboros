@@ -19,6 +19,7 @@ mod lanes_reminders_checkpoints;
 mod live_steer_and_continuity;
 mod mail_sender;
 mod mcp_contract_revalidation;
+mod mcp_pays_once;
 mod mcp_resilience;
 mod mcp_sampling;
 mod models_switch;
