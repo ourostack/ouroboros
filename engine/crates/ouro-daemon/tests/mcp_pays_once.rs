@@ -579,6 +579,16 @@ fn a_turn_that_starts_afresh_is_shown_what_the_failed_one_ordered() {
     let shown = order(&shop, &afresh, "m1-1");
     says(&shown, true, &["may not have seen the answer", "order #1"]);
     assert_eq!(order(&shop, &afresh, "m1-1").content, "ordered #2");
+    // In other words it may be the same one.
+    let next = turn(Answering::afresh("m1", "f2".into()));
+    let in_words = |key| call_until(&shop, key, "place_order", json!({"item": "a lamp"}), &next);
+    let shown = in_words("m1-7");
+    says(
+        &shown,
+        true,
+        &["Another call", "may not have seen the answer"],
+    );
+    says(&in_words("m1-7"), false, &["ordered #3"]);
 
     // One left open that the failed turn had already been shown.
     let dir = tempfile::tempdir().unwrap();
@@ -589,6 +599,32 @@ fn a_turn_that_starts_afresh_is_shown_what_the_failed_one_ordered() {
     let afresh = turn(Answering::afresh("m1", "f1".into()));
     says(&order(&shop, &afresh, "m1-1"), true, &["never answered"]);
     assert_eq!(numbers(dir.path()).len(), 1);
+}
+
+#[test]
+fn a_turn_that_goes_on_after_an_approval_knows_what_it_ordered_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = agent(dir.path(), "", "looks");
+    let turn = |answering| {
+        let turn = CancelToken::new();
+        turn.answers(Arc::new(answering));
+        turn
+    };
+    let order = |turn: &CancelToken, key, item| {
+        call_until(&shop, key, "place_order", json!({"item": item}), turn)
+    };
+    let first = turn(Answering::new("m1"));
+    assert_eq!(order(&first, "m1-1", "lamp").content, "ordered #1");
+    first.message().unwrap().pause();
+    drop(first);
+    let goes_on = turn(Answering::new("m1"));
+    assert_eq!(order(&goes_on, "m1-2", "chair").content, "ordered #2");
+    assert_eq!(order(&goes_on, "m1-3", "lamp").content, "ordered #3");
+    // It failed, and the next one starts afresh.
+    drop(goes_on);
+    let afresh = turn(Answering::afresh("m1", "f1".into()));
+    let shown = order(&afresh, "m1-1", "chair");
+    says(&shown, true, &["order #1", "order #2", "order #3"]);
 }
 
 /// Places an order and waits for its answer, until it is killed.

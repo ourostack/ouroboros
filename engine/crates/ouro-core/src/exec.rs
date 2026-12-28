@@ -4,7 +4,7 @@
 use crate::message::{ContentBlock, Message, SILENT_REPLY, ToolDescriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -233,7 +233,7 @@ impl std::fmt::Debug for ApprovalStop {
 pub struct Answering {
     key: String,
     afresh: Option<String>,
-    finished: Arc<AtomicBool>,
+    saved: Arc<AtomicU8>,
 }
 
 impl Answering {
@@ -242,7 +242,7 @@ impl Answering {
         Self {
             key: key.into(),
             afresh: None,
-            finished: Arc::default(),
+            saved: Arc::default(),
         }
     }
 
@@ -268,14 +268,36 @@ impl Answering {
         self.afresh.as_deref().unwrap_or(&self.key)
     }
 
-    /// The turn completed and is saved, so no other turn will answer the message.
-    pub fn finish(&self) {
-        self.finished.store(true, Ordering::SeqCst);
+    /// The turn is saved and waits for an approval, after which it goes on from what it saved.
+    pub fn pause(&self) {
+        self.saved.store(PAUSED, Ordering::SeqCst);
     }
 
-    /// Whether [`finish`](Self::finish) was called, for whoever outlives the turn.
-    pub fn finished(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.finished)
+    /// The turn completed and is saved, so no other turn will answer the message.
+    pub fn finish(&self) {
+        self.saved.store(COMPLETED, Ordering::SeqCst);
+    }
+
+    /// How the turn ended, for whoever outlives it.
+    pub fn ending(&self) -> Ending {
+        Ending(Arc::clone(&self.saved))
+    }
+}
+
+const PAUSED: u8 = 1;
+const COMPLETED: u8 = 2;
+
+/// How a turn ended: neither until it does, nor when it failed or was cut off.
+#[derive(Debug, Clone)]
+pub struct Ending(Arc<AtomicU8>);
+
+impl Ending {
+    pub fn paused(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == PAUSED
+    }
+
+    pub fn completed(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == COMPLETED
     }
 }
 

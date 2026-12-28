@@ -388,6 +388,10 @@ pub struct TurnRequest {
     /// Run without the session's stored history and append the turn's messages to it
     /// (see `ouro_sense_host::runner::TurnRequest::clean_context`).
     pub clean_context: bool,
+    /// The message whose request the turn carries on, when `inbound_key` is only the approval of
+    /// it (see `ouro_sense_host::runner::TurnRequest::answers`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
     /// Set for a turn that answers beside a chat's busy one: whether what the messages ask is its
     /// to do (see `ouro_sense_host::runner::Beside::takes`). Otherwise it holds tools that only
     /// read, and never one that needs an approval.
@@ -418,6 +422,7 @@ impl TurnRequest {
             group: None,
             reply_to: None,
             clean_context: false,
+            answers: None,
             beside: None,
         }
     }
@@ -6625,10 +6630,11 @@ impl Daemon {
         let child_model = child_model.filter(|_| req.beside.is_none());
         let mut cfg = self.conversation_turn_config(req, model_name);
         // A clean turn isn't told what the failed one before it did or was shown.
+        let answers = req.answers.as_deref().unwrap_or(key);
         cfg.message = Some(Arc::new(if req.clean_context {
-            Answering::afresh(key, hands::unanswered::fresh_key())
+            Answering::afresh(answers, hands::unanswered::fresh_key())
         } else {
-            Answering::new(key)
+            Answering::new(answers)
         }));
         let active_tools: Arc<dyn ToolExecutor> = if private_notice {
             // A receipt is for orientation only. It cannot look up the request or send a reply.
@@ -6944,10 +6950,12 @@ impl Daemon {
                 .attr("overflow_retries", report.overflow_retries),
         );
         report.events = self.sink.names();
-        if report.status == "completed"
-            && let Some(message) = &cfg.message
-        {
-            message.finish();
+        if let Some(message) = &cfg.message {
+            match report.status.as_str() {
+                "completed" => message.finish(),
+                "awaiting_approval" => message.pause(),
+                _ => {}
+            }
         }
         report
     }
