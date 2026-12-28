@@ -613,6 +613,72 @@ fn barge_in_cancels_the_turn_and_its_mailbox_and_the_next_message_starts_fresh()
     client.shutdown();
 }
 
+/// Its first turn dies. The host waits at the gate between that attempt and the next.
+struct DiesOnce {
+    between: Arc<Gate>,
+    /// What each turn was told, and whether it was cancelled from the start.
+    ran: Mutex<Vec<(String, bool)>>,
+}
+
+impl TurnRunner for DiesOnce {
+    fn run(&self, req: &TurnRequest, _: &mut dyn FnMut(&str)) -> TurnReply {
+        let first = {
+            let mut ran = self.ran.lock().unwrap();
+            ran.push((req.text.clone(), req.cancel.is_cancelled()));
+            ran.len() == 1
+        };
+        if first {
+            std::thread::sleep(T);
+        }
+        TurnReply::Text(format!("fresh: {}", req.text))
+    }
+
+    fn resume(&self, _: &str, _: &ApprovalDecision, _: &CancelToken) -> TurnReply {
+        TurnReply::Silent
+    }
+
+    fn abandon(&self, _: &str) {
+        self.between.pass();
+    }
+}
+
+#[test]
+fn a_turn_talked_over_between_dying_and_going_on_says_nothing() {
+    let gate = Arc::new(Gate::default());
+    let runner = Arc::new(DiesOnce {
+        between: gate.clone(),
+        ran: Mutex::default(),
+    });
+    let rig = rig_with(runner.clone(), |config| config.stall_ms = 200);
+    let (client, rec) = connect(&rig.host, "voice", "tok-voice", Capabilities::default());
+    assert!(client.wait_connected(T));
+    let said = |key: &str, text: &str| inbound("phone", "call-1", "+15550100", key, text);
+    client.send_inbound(&said("v1", "book a table")).unwrap();
+    gate.wait_reached(1);
+    client.send_inbound(&said("v2", "actually, sushi")).unwrap();
+    client
+        .send_barge_in(&BargeIn {
+            transport: "phone".into(),
+            call_id: "call-1".into(),
+        })
+        .unwrap();
+    wait_for("barge-in handled", || {
+        !host_events(&rig, "turn_barged_in").is_empty()
+    });
+    gate.release();
+    assert!(rig.host.wait_idle(T));
+    assert_eq!(
+        *runner.ran.lock().unwrap(),
+        [
+            ("book a table".to_string(), false),
+            ("book a table".to_string(), true),
+            ("actually, sushi".to_string(), false),
+        ]
+    );
+    assert_eq!(rec.texts(), ["fresh: actually, sushi"]);
+    client.shutdown();
+}
+
 #[test]
 fn the_snapshot_shows_each_conversations_turn_and_queue_and_empties_when_done() {
     let (c1, c2) = (Arc::new(Gate::default()), Arc::new(Gate::default()));

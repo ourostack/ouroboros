@@ -2783,6 +2783,37 @@ fn a_turn_that_dies_after_an_approval_goes_on_without_asking_again() {
     host.shutdown();
 }
 
+#[test]
+fn a_turn_already_waiting_behind_a_dead_one_gets_its_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let tools = QuietTools::new(&root);
+    let model = Scene::new(vec![Act::Call("hang", json!({})), Act::Say(REPLY)]);
+    let hands = Arc::clone(&tools) as Arc<dyn ToolExecutor>;
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (daemon, host, sense, outbox, _) = connected_with(&root, hands, brain, NOON, Some(STALL));
+    say(&sense, "m1", "note it", NOON);
+    until("the call", &root, || tools.noted().len() == 1);
+    let mut behind = TurnRequest::new("imessage:sam", "and the news?");
+    behind.inbound_key = Some("behind".into());
+    let turn = std::thread::spawn({
+        let daemon = Arc::clone(&daemon);
+        move || {
+            let news = Scene::new(vec![Act::Say("No news.")]);
+            daemon.run_turn(&behind, news.as_ref()).unwrap().status
+        }
+    });
+    until("both answers", &root, || {
+        turn.is_finished() && !outbox.0.lock().unwrap().is_empty()
+    });
+    assert_eq!(turn.join().unwrap(), "completed");
+    assert!(host.wait_idle(PATIENCE));
+    assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    tools.release();
+    sense.shutdown();
+    host.shutdown();
+}
+
 /// What came of the tool isn't known, so the model is told that and the tool isn't run again.
 #[test]
 fn an_approved_tool_that_never_returns_is_not_run_twice() {
