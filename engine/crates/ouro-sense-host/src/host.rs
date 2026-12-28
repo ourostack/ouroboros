@@ -4040,24 +4040,26 @@ impl Host {
 
     /// Ends the turn `key`, if it is still to run, with the messages it had read: the person stopped
     /// it. As with a turn cancelled while it ran, nobody is owed an answer. Says whether it was.
-    /// The store decides, so a replay that is just being taken up finds it ended and never runs.
+    /// The store decides: a replay taken up but not yet started finds it ended and never runs.
     fn stop_waiting(&self, key: &str) -> bool {
+        // Held throughout, so that no poll takes the turn for a replay while it is being ended.
+        let _active = lock(&self.inner.active_keys);
         let waits = (self.inner.store.turn_attempt(key))
             .is_ok_and(|turn| turn.is_some_and(|turn| turn.status == TurnStatus::Pending));
-        if waits {
-            self.end_stopped(key);
-        }
-        waits
+        waits && self.end_stopped(key)
     }
 
     /// Ends the turn `key`, which isn't running, and the messages it had read, owing nobody an
-    /// answer.
-    fn end_stopped(&self, key: &str) {
+    /// answer. Says whether `key` is ended: a replay may have started it first.
+    fn end_stopped(&self, key: &str) -> bool {
         let store = &self.inner.store;
         let read = store.joined_to(key).unwrap_or_default();
+        let mut started = false;
         for key in read.iter().map(String::as_str).chain([key]) {
             // Starting it clears why it failed, which would leave it owed.
-            let ended = match store.begin_turn(key, u32::MAX, self.now()) {
+            let begun = store.begin_turn(key, u32::MAX, self.now());
+            started = matches!(begun, Ok(TurnStart::AlreadyRunning));
+            let ended = match begun {
                 Ok(TurnStart::Started { .. }) => store
                     .mark_unanswered(key, self.now())
                     .and_then(|()| store.complete_turn(key)),
@@ -4069,6 +4071,7 @@ impl Host {
             // Only now, so that a turn settling meanwhile sees that it waits or that it ended.
             self.inner.replays.remove(key);
         }
+        !started
     }
 
     /// Starts the host's own replay thread the first time a turn waits, when the policy asks
@@ -7190,7 +7193,7 @@ impl Host {
         let ck = conv_key(&b.transport, &b.call_id);
         let named = (b.message.as_ref())
             .map(|message| format!("{}:{}:{message}", link.sense_id, b.transport));
-        let stop = {
+        let stop_in_chat = || {
             let mut convs = lock(&self.inner.convs);
             match (convs.get_mut(&ck), &named) {
                 (Some(conv), Some(key)) => conv.stop(key),
@@ -7201,12 +7204,23 @@ impl Host {
                 (None, _) => Stopped::default(),
             }
         };
+        let mut stop = stop_in_chat();
+        let mut waited = false;
+        // One that is only now coming to wait ends as it finishes.
+        if let Some(key) = named
+            .as_ref()
+            .filter(|_| !stop.running && stop.queued.is_empty())
+        {
+            waited = self.stop_waiting(key);
+            if !waited {
+                // Its replay may have started since the first look.
+                stop = stop_in_chat();
+            }
+        }
         for job in &stop.queued {
             self.end_stopped(&job.key);
             self.release(&job.key);
         }
-        // One that is only now coming to wait ends as it finishes.
-        let waited = !stop.running && named.as_ref().is_some_and(|key| self.stop_waiting(key));
         let cancelled = stop.unseen.is_some() || !stop.queued.is_empty() || waited;
         if named.is_none() || stop.running {
             let _ = self.request_action(
