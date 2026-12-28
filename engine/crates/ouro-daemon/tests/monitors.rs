@@ -260,6 +260,20 @@ fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
         open.next().unwrap().id
     };
 
+    let woken = |id: &str| {
+        let mut req = TurnRequest::new(
+            &format!("scheduled:{id}"),
+            &format!("/tool read_chat {read}"),
+        );
+        req.trust = Trust::Family;
+        w.daemon
+            .run_turn_arc(&req, Arc::new(SyntheticModel))
+            .unwrap();
+        let session = w.daemon.canonical_session(&req.session).to_string();
+        let history = w.arc().session_history_blob(&session).unwrap().unwrap();
+        assert!(history.contains("Pat: at six"), "{history}");
+    };
+
     let holding = held.lock().unwrap();
     let id = outlasts();
     assert!(w.scheduler.tick().tasks_ran.is_empty());
@@ -277,17 +291,10 @@ fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
     );
     assert!(!prompt.contains(&w.record(&id).job_id), "{prompt}");
     // The turn it wakes has a session of its own, and gets the answer without a second read.
-    let mut req = TurnRequest::new(
-        &format!("scheduled:{id}"),
-        &format!("/tool read_chat {read}"),
-    );
-    req.trust = Trust::Family;
-    w.daemon
-        .run_turn_arc(&req, Arc::new(SyntheticModel))
-        .unwrap();
-    let session = w.daemon.canonical_session(&format!("scheduled:{id}"));
-    let history = w.arc().session_history_blob(&session).unwrap().unwrap();
-    assert!(history.contains("Pat: at six"), "{history}");
+    woken(&id);
+    // So does the chat that asked, once: after that it wants what is true now.
+    let (said, _) = w.call("read_chat", read.clone());
+    assert!(said.as_str().unwrap().ends_with("Pat: at six"), "{said}");
     assert_eq!(*asked.lock().unwrap(), 2);
 
     // Once the session has its answer, nothing wakes it.
@@ -298,6 +305,16 @@ fn a_read_that_goes_on_wakes_the_agent_once_it_can_have_the_answer() {
     assert!(said.as_str().unwrap().ends_with("Pat: at six"), "{said}");
     assert!(w.scheduler.tick().tasks_ran.is_empty());
     assert_eq!(w.status(&id), "cancelled");
+
+    // A wake on its way when the chat asks for itself doesn't read again either.
+    let holding = held.lock().unwrap();
+    let id = outlasts();
+    drop(holding);
+    assert!(wait_for(|| w.scheduler.tick().tasks_ran == [id.as_str()]));
+    w.call("read_chat", read.clone());
+    let read_so_far = *asked.lock().unwrap();
+    woken(&id);
+    assert_eq!(*asked.lock().unwrap(), read_so_far);
 }
 
 #[cfg(unix)]

@@ -63,6 +63,13 @@ const FAR_WAIT: Duration = Duration::from_secs(60);
 /// 9 min: Claude 12-24, `WhisperCpp` gives each of its up to 3 programs 3 min; derived
 const HEARING: Duration = Duration::from_secs(540);
 
+/// How long to leave a Mac that missed a call before it is asked again.
+// 5 s: Claude 12-28, one known to be quiet is refused at once, so this keeps that from spinning; judgment
+const MISSED: Duration = Duration::from_secs(5);
+/// From when on an answer that was kept says when it was read.
+// 1 min: Claude 12-28, a woken turn asks within seconds; judgment
+const OLD: Duration = Duration::from_secs(60);
+
 /// Finds the name Housesitter keeps a KVM for this Mac under: [`crate::senses::peers::this_kvm`].
 pub type Kvm = fn() -> Option<String>;
 
@@ -722,11 +729,32 @@ impl MessagesTools {
             return Err(why);
         };
         let from = &ctx.session_id;
+        // The Mac that said it reads this, and when.
+        let mut reads: Option<(String, u64)> = None;
         let there = loop {
-            match copies.ask_elsewhere(For::ReadChat, from, ctx.trust, &call.input, cancel) {
-                // It keeps its answer for whoever asks again.
-                Err(there) if there.contains(STILL_READING) => {}
-                ended => break ended,
+            let (tool, input) = (For::ReadChat, &call.input);
+            let there = match copies.ask_elsewhere(tool, from, ctx.trust, input, cancel) {
+                Ok(said) => break Ok(said),
+                Err(there) => there,
+            };
+            let now_ms = self.clock.now_ms();
+            if let Some(on) = who_reads(&there) {
+                reads = Some((on, now_ms));
+                continue;
+            }
+            // One that missed a call reads on, and keeps its answer for whoever asks again.
+            match &reads {
+                Some((on, at)) if !there.contains(&format!("{on} said: ")) => {
+                    let since = now_ms.saturating_sub(*at);
+                    if Duration::from_millis(since) >= carry_on::KEPT {
+                        break Err(format!(
+                            "{there}. {on} was still reading this when it last answered, {}, so ask again later: it may have the answer",
+                            ago(since)
+                        ));
+                    }
+                    std::thread::sleep(MISSED);
+                }
+                _ => break Err(there),
             }
         };
         match there {
@@ -803,8 +831,14 @@ impl ToolExecutor for MessagesTools {
             move || tools.find(&asks, &by),
         );
         let (job, first, so_far) = match looked {
-            Looked::Done(Ok(found)) => return ToolOutcome::ok(found),
-            Looked::Done(Err(why)) => return ToolOutcome::error(why),
+            Looked::Done(Ok(found), age) if age >= OLD && !far => {
+                return ToolOutcome::ok(format!(
+                    "Read {}; ask again for what came since.\n{found}",
+                    ago(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))
+                ));
+            }
+            Looked::Done(Ok(found), _) => return ToolOutcome::ok(found),
+            Looked::Done(Err(why), _) => return ToolOutcome::error(why),
             Looked::Stopped => {
                 return ToolOutcome::error(
                     "Stopped waiting for the read. It goes on: asking again joins it.",
@@ -839,6 +873,12 @@ impl ToolExecutor for MessagesTools {
 /// Whether another Mac asks this, for its own agent.
 fn for_another(call: &ToolCall, ctx: &ToolContext) -> bool {
     ctx.action_key.as_ref() == Some(&call.id)
+}
+
+/// The Mac that says in `there`, why no Mac had an answer, that it still reads.
+fn who_reads(there: &str) -> Option<String> {
+    let (before, _) = there.split_once(&format!(" said: {STILL_READING}"))?;
+    Some(before.rsplit("; ").next()?.into())
 }
 
 /// The chat `input` names, or nothing when it asks for the list.

@@ -957,8 +957,8 @@ pub(crate) fn watch_look(
         prompt: format!(
             "`{0}` ({what}) has finished. Unless you already have its answer, call `{0}` once more \
              with exactly this input: {1}. It answers at once, unless Ouro restarted since; then it \
-             starts again. Then finish what it was for in session `{2}` (`peek_session` shows it), \
-             and answer whoever waits there.",
+             starts again. Then see in session `{2}` (`peek_session`) what it was for and whether \
+             that is done by now. If it isn't, finish it and answer whoever waits there.",
             again.name,
             again.input,
             ctx.starting_session()

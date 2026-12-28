@@ -5960,6 +5960,9 @@ mod only_one_has {
             first.copies.make_calls();
             std::thread::sleep(Duration::from_millis(50));
         }
+        // It is out of reach for a while, and reads on.
+        w.pass(6 * MINUTE, &[&second]);
+        w.pass(MINUTE, &up);
         drop(holding);
         let asked = asks(&second, "read_chat", input.clone());
         let said = until_read((&w, &up), &second, &input, asked).unwrap();
