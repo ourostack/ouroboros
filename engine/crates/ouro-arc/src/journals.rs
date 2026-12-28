@@ -1599,6 +1599,32 @@ impl ArcStore {
         })
     }
 
+    /// Takes back an attempt at `key` that was journaled and then never made, as if it had not
+    /// begun, so the same send can be tried afresh.
+    pub fn withdraw_side_effect(&self, key: &str, now_ms: u64) -> Result<()> {
+        self.transaction(|tx| {
+            let rec = require_side_effect(tx, key)?;
+            if rec.status != SideEffectStatus::Attempted {
+                return Err(not_allowed(
+                    key,
+                    &rec,
+                    "only an open attempt can be withdrawn",
+                ));
+            }
+            if rec.attempts > 1 {
+                set_side_effect(tx, key, SideEffectStatus::Cleared, None, now_ms)?;
+            } else {
+                for table in ["side_effect_journal", "side_effect_payloads"] {
+                    tx.conn().execute(
+                        &format!("DELETE FROM {table} WHERE idempotency_key = ?1"),
+                        params![key],
+                    )?;
+                }
+            }
+            flight(tx, now_ms, "side_effect.withdrawn", &rec)
+        })
+    }
+
     /// Journals the receipt after the write. Idempotent once a receipt exists.
     pub fn record_receipt(&self, key: &str, receipt: &Value, now_ms: u64) -> Result<()> {
         self.store_receipt(key, receipt, now_ms, None)

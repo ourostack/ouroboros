@@ -159,6 +159,22 @@ pub struct Rig {
     pub sink: Arc<MemorySink>,
 }
 
+/// Runs `work` while another connection holds the database's write lock, as a frozen daemon
+/// does, and saves a pause beside the database at `at_ms` before letting go.
+#[allow(dead_code)]
+pub fn paused_mid_write(rig: &Rig, at_ms: u64, work: impl FnOnce() + Send) {
+    let other = ArcStore::open_bundle(rig.dir.path()).unwrap();
+    std::thread::scope(|s| {
+        let writing = other.transaction(|_| {
+            s.spawn(work);
+            // Long enough for `work` to look at the pause and come to wait for its write.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            ouro_arc::save_pause_beside_db(rig.dir.path(), true, at_ms)
+        });
+        writing.unwrap();
+    });
+}
+
 pub fn config(dir: &std::path::Path) -> HostConfig {
     let mut c = HostConfig::new("testagent", MediaPolicy::new(&dir.join("staging")));
     c.senses = vec![

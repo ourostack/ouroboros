@@ -5,6 +5,7 @@
 //! restarts from zero. State lives in SQLite so a restart does not replay the same notice.
 
 use crate::error::{ArcError, Result};
+use crate::pause;
 use crate::store::{ArcStore, Tx};
 use crate::util::{from_i64, to_i64};
 use rusqlite::{OptionalExtension, params};
@@ -118,6 +119,7 @@ impl ArcStore {
 
     /// An in-flight request must not replace a choice saved since it was sent. On a tie
     /// keep the saved choice. The immediate transaction excludes even another process's write.
+    /// A pause or resume saved beside the database counts as saved.
     pub fn set_flag_if_newer(&self, name: &str, value: bool, requested_at_ms: u64) -> Result<bool> {
         self.transaction(|tx| {
             let superseded: bool = tx.conn().query_row(
@@ -125,6 +127,12 @@ impl ArcStore {
                 params![name, to_i64(requested_at_ms, "requested_at_ms")?],
                 |row| row.get(0),
             )?;
+            let superseded = superseded
+                || (name == pause::PAUSED
+                    && pause::read(self.path()).is_some_and(|c| {
+                        c.at_ms > requested_at_ms
+                            || (c.at_ms == requested_at_ms && c.paused != value)
+                    }));
             if !superseded {
                 set_flag(tx, name, value, requested_at_ms)?;
             }
@@ -133,17 +141,23 @@ impl ArcStore {
     }
 
     pub fn flag(&self, name: &str) -> Result<bool> {
-        self.read_transaction(|tx| {
-            let v: Option<i64> = tx
+        let saved: Option<(bool, i64)> = self.read_transaction(|tx| {
+            Ok(tx
                 .conn()
                 .query_row(
-                    "SELECT value FROM control_flags WHERE name = ?1",
+                    "SELECT value = 1, changed_at_ms FROM control_flags WHERE name = ?1",
                     params![name],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .optional()?;
-            Ok(v == Some(1))
-        })
+                .optional()?)
+        })?;
+        if name == pause::PAUSED
+            && let Some(choice) = pause::read(self.path())
+            && saved.is_none_or(|(_, at)| i128::from(choice.at_ms) > i128::from(at))
+        {
+            return Ok(choice.paused);
+        }
+        Ok(saved.is_some_and(|(value, _)| value))
     }
 }
 
