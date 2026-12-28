@@ -23,12 +23,14 @@ use ouro_arc::{
     RunningInbound, ScheduledTask, Span, TASK_PAUSED, day_from_ms, lifecycle_open, record_due_ms,
     record_time_ms,
 };
+use ouro_core::redact::hide_link_keys;
 use ouro_core::{Message, Role};
 use ouro_mind::now::{
     Asked, Due, Earlier, Ended, Named, NowBoard, Problems, Rested, Sent, Since, Step, Work, Working,
 };
 use ouro_sense_host::friends::{BundleFriends, FriendDirectory, FriendRecord};
 use ouro_sense_host::identity::GroupChat;
+use ouro_sense_host::relay::is_relay;
 use ouro_sense_host::steer::ActiveTurn;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -122,6 +124,7 @@ impl View<'_> {
             .map(|t| {
                 let asked = running.iter().flatten().find(|r| {
                     session_of(&r.transport, &r.payload).as_deref() == Some(&t.session_id)
+                        && !is_relay(&r.payload["params"]["transport_meta"])
                 });
                 let ext = asked
                     .and_then(|r| r.payload["params"]["sender_external_id"].as_str())
@@ -412,7 +415,9 @@ impl View<'_> {
             let ours = |m: &JobMonitor| !m.done && monitors::kept_by(self.arc, t, m).is_none();
             let watch = watches.get(&t.id);
             if t.status == TASK_PAUSED && watch.is_some_and(ours) {
-                board.paused_watches.push((t.id.clone(), t.prompt.clone()));
+                board
+                    .paused_watches
+                    .push((t.id.clone(), hide_link_keys(&t.prompt)));
             }
             let over =
                 |m: &JobMonitor| !ours(m) || monitors::deadline(m).is_some_and(|at| now_ms >= at);
@@ -465,7 +470,7 @@ impl View<'_> {
                 && watch.is_some_and(|m| m.max_wakes > 1)
                 && !open.updated.keys().any(|id| names(words, id))
             {
-                board.unnamed.push(task.prompt.clone());
+                board.unnamed.push(hide_link_keys(&task.prompt));
             }
         }
         for (on, watch) in &there {
@@ -496,12 +501,12 @@ impl View<'_> {
                     }
                     // A watch's title is only its job's id.
                     let watch = watches.contains_key(&task.id);
-                    let what = if watch { &task.prompt } else { &task.title };
+                    let what = hide_link_keys(if watch { &task.prompt } else { &task.title });
                     if task.status == "running" {
-                        work.running.push(what.clone());
+                        work.running.push(what);
                     } else {
                         let at = task.next_run_ms.map(|at| at.saturating_sub(now_ms));
-                        work.wakes.push((what.clone(), at));
+                        work.wakes.push((what, at));
                     }
                 }
                 for (on, w) in there.iter().filter(|(_, w)| w.cards.contains(id)) {
@@ -628,7 +633,7 @@ impl View<'_> {
                 if (self.whole || theirs) && (soon || unkept.is_some()) {
                     let promise = Due {
                         friend_id: r.body["origin"]["friendId"].as_str().map(str::to_string),
-                        title: title(&r.body).unwrap_or(&r.id).to_string(),
+                        title: hide_link_keys(title(&r.body).unwrap_or(&r.id)),
                         id: r.id,
                         day: at.map(day_from_ms),
                         overdue: at.is_some_and(|at| at < now_ms),
@@ -697,13 +702,13 @@ impl View<'_> {
                     chat: labels.session(&m.session),
                     by: labels.sender(&m.key, &m.session),
                     since: labels.since(&m, now_ms),
-                    text: m.text,
+                    text: hide_link_keys(&m.text),
                     ago_ms,
                 });
             } else if whole {
                 board.rested.push(Rested {
                     chat: labels.session(&m.session),
-                    reason: m.text,
+                    reason: hide_link_keys(&m.text),
                     ago_ms,
                 });
             } else if new {
@@ -851,17 +856,17 @@ fn session_of(transport: &str, payload: &Value) -> Option<String> {
     })
 }
 
-/// A received message in full or a preview of a running prompt.
+/// A received message in full or a preview of a running prompt, its links' keys hidden first, so a
+/// cut can't leave part of one.
 fn asked_text(payload: &Value) -> Option<String> {
     let blocks = payload["params"]["content_blocks"].as_array();
     let text = match blocks {
-        Some(blocks) => blocks
-            .iter()
-            .filter(|b| b["kind"] == "text")
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-        None => ouro_mind::now::prompt_preview(payload["message"].as_str()?),
+        Some(blocks) => {
+            let texts = blocks.iter().filter(|b| b["kind"] == "text");
+            let texts: Vec<_> = texts.filter_map(|b| b["text"].as_str()).collect();
+            hide_link_keys(&texts.join(" "))
+        }
+        None => ouro_mind::now::prompt_preview(&hide_link_keys(payload["message"].as_str()?)),
     };
     (!text.trim().is_empty()).then_some(text)
 }

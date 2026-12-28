@@ -297,7 +297,9 @@ impl Running {
         Some(format!(
             "A message from {} waiting for session `{}` was dropped, unanswered, when the turn ahead \
              of it was cancelled. Whoever sent it may not be the one who cancelled. It is in \
-             `inbound_journal` under `{key}`: read it with `arc_query` and do what still matters.",
+             `inbound_journal` under `{key}`: read it with `arc_query`, or with \
+             `ouro-v2 sessions --message <key>` where a link's key is hidden, and do what still \
+             matters.",
             self.transport, self.session
         ))
     }

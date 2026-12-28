@@ -17,6 +17,7 @@ use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
 use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
 use crate::{Daemon, TurnRequest};
+use ouro_core::redact::hide_link_keys;
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
@@ -545,7 +546,7 @@ impl TurnRunner for DaemonTurnRunner {
             got => format!(
                 "That turn read it, but its words aren't in what you have sent there since:\n\n{}",
                 got.iter()
-                    .map(|text| quoted(text))
+                    .map(|text| quoted(&hide_link_keys(text)))
                     .collect::<Vec<_>>()
                     .join("\n\n")
             ),
