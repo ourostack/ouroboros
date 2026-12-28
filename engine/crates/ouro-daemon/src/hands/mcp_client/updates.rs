@@ -25,7 +25,7 @@ pub(super) fn read_config(root: &Path) -> Result<(String, Value), String> {
 
 // Only the package argument of this known invocation, never a server name, scope prefix,
 // argument to another program, version range, or npm option.
-fn version(entry: &McpServerEntry) -> Option<Version> {
+pub(super) fn version(entry: &McpServerEntry) -> Option<Version> {
     let McpEntryTransport::Stdio { command, args, .. } = &entry.transport else {
         return None;
     };

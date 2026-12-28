@@ -5827,11 +5827,13 @@ impl Daemon {
         req: &TurnRequest,
         said: &ouro_sense_host::host::Said,
         reply_to: Option<&str>,
-    ) {
+        read: &[String],
+    ) -> bool {
         let now_ms = self.clock.now_ms();
         self.observe(friends_living::wrote_observation(
-            req, said, reply_to, now_ms,
-        ));
+            req, said, reply_to, read, now_ms,
+        ))
+        .unwrap_or(true)
     }
 
     /// Tells friends what a sense turn that didn't finish had `delivered` in its room, less what
@@ -5841,11 +5843,12 @@ impl Daemon {
         req: &TurnRequest,
         delivered: &[Delivered],
         told: &friends_living::ToldSoFar,
-    ) {
+    ) -> bool {
         let now_ms = self.clock.now_ms();
         self.observe(friends_living::sent_observation(
             req, delivered, told, now_ms,
-        ));
+        ))
+        .unwrap_or(true)
     }
 
     /// Has the sense host's listener tell friends what the turn answering `key` wrote in its room,
@@ -5876,7 +5879,7 @@ impl Daemon {
         req: &TurnRequest,
         report: &TurnReport,
         told: &friends_living::ToldSoFar,
-    ) {
+    ) -> bool {
         self.observe(friends_living::outbound_observation(
             req,
             &report.status,
@@ -5885,17 +5888,29 @@ impl Daemon {
             report.rest.as_ref(),
             told,
             self.clock.now_ms(),
-        ));
+        ))
+        .unwrap_or(true)
     }
 
     /// Best effort: a friends server that is down or refuses never fails a turn.
-    fn observe(&self, args: Option<Value>) {
-        if let Some(args) = args {
-            let _ = self
-                .mcp_tools
-                .call(friends_living::FRIENDS_SERVER, "observe", args.clone());
-            self.last_words.note(&args, self.clock.now_ms());
+    fn observe(&self, args: Option<Value>) -> Option<bool> {
+        let mut args = args?;
+        let has_reads = args["events"]
+            .as_array()
+            .is_some_and(|events| events.iter().any(|event| event.get("read").is_some()));
+        if has_reads {
+            let supported = friends_living::supports_read(
+                self.mcp_tools
+                    .friends_version(friends_living::FRIENDS_SERVER)
+                    .as_ref(),
+            );
+            args = friends_living::gate_read(args, supported);
         }
+        let result = self
+            .mcp_tools
+            .call(friends_living::FRIENDS_SERVER, "observe", args.clone());
+        self.last_words.note(&args, self.clock.now_ms());
+        Some(result.is_some_and(|result| result.is_ok()))
     }
 
     /// For the owner's turns: the chats that have owed an answer for more than ten minutes

@@ -12,12 +12,32 @@
 use crate::{Delivered, RestDecision, TurnRequest, format_utc_iso8601};
 use ouro_sense_host::host::Said;
 use ouro_sense_host::runner::TurnReply;
+use semver::Version;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 /// The `mcpServers` name the daemon looks for.
 pub const FRIENDS_SERVER: &str = "friends";
+pub const FRIENDS_READ_VERSION: &str = "0.1.0-alpha.66";
+
+pub fn supports_read(version: Option<&Version>) -> bool {
+    let Some(minimum) = Version::parse(FRIENDS_READ_VERSION).ok() else {
+        return false;
+    };
+    version.is_some_and(|version| !version.cmp_precedence(&minimum).is_lt())
+}
+
+pub fn gate_read(mut args: Value, supported: bool) -> Value {
+    if !supported && let Some(events) = args["events"].as_array_mut() {
+        for event in events {
+            if let Some(object) = event.as_object_mut() {
+                object.remove("read");
+            }
+        }
+    }
+    args
+}
 
 /// The two habits a bundle that runs friends has unless it defines its own `habits/<id>.md`: a
 /// quick pass once people have gone quiet after talking with the agent, and a daily deep pass
@@ -176,6 +196,8 @@ pub struct ToldSoFar {
     pub wrote: usize,
     /// Whether the turn may have read a message after the last of those.
     pub read_since: bool,
+    /// IDs read since the last write friends confirmed.
+    pub read: Vec<String>,
 }
 
 /// The messages in `delivered` that went to the room of `req`.
@@ -188,8 +210,8 @@ pub fn to_room<'a>(
 }
 
 /// One message the agent wrote, answering `reply_to`.
-fn wrote(said: &Said, reply_to: Option<&str>, now_ms: u64) -> Value {
-    let mut event = json!({ "type": "message", "from": "agent" });
+fn wrote(said: &Said, reply_to: Option<&str>, read: &[String], now_ms: u64) -> Value {
+    let mut event = json!({ "type": "message", "from": "agent", "read": read });
     if !said.text.is_empty() {
         event["text"] = json!(said.text);
     }
@@ -211,17 +233,28 @@ pub fn wrote_observation(
     req: &TurnRequest,
     said: &Said,
     reply_to: Option<&str>,
+    read: &[String],
     now_ms: u64,
 ) -> Option<Value> {
-    let event = wrote(said, reply_to, now_ms);
+    let event = wrote(said, reply_to, read, now_ms);
     Some(room_args(req, room_of(req)?, vec![event]))
+}
+
+fn set_read(events: &mut [Value], read: &[String]) {
+    let mut pending = read;
+    for event in events.iter_mut().filter(|event| {
+        event["from"] == "agent" && matches!(event["type"].as_str(), Some("message" | "rest"))
+    }) {
+        event["read"] = json!(pending);
+        pending = &[];
+    }
 }
 
 /// The messages in `delivered` that went to the turn's room and friends wasn't `told` of.
 fn untold(req: &TurnRequest, delivered: &[Delivered], told: &ToldSoFar, now_ms: u64) -> Vec<Value> {
     let answering = req.reply_to.as_ref().and_then(|r| r.message_id.as_deref());
     (to_room(req, delivered).skip(told.wrote))
-        .map(|d| wrote(&d.said(), answering, now_ms))
+        .map(|d| wrote(&d.said(), answering, &[], now_ms))
         .collect()
 }
 
@@ -234,8 +267,9 @@ pub fn sent_observation(
     told: &ToldSoFar,
     now_ms: u64,
 ) -> Option<Value> {
-    let events = untold(req, delivered, told, now_ms);
+    let mut events = untold(req, delivered, told, now_ms);
     let room = room_of(req).filter(|_| !events.is_empty())?;
+    set_read(&mut events, &told.read);
     Some(room_args(req, room, events))
 }
 
@@ -293,6 +327,7 @@ pub fn outbound_observation(
         }
         _ => {}
     }
+    set_read(&mut events, &told.read);
     Some(room_args(req, room, events))
 }
 
@@ -308,6 +343,7 @@ mod tests {
     use super::*;
     use ouro_sense_host::identity::GroupChat;
     use ouro_sense_host::runner::ReplyTo;
+    use semver::Version;
 
     fn turn(group: bool) -> TurnRequest {
         let mut req = TurnRequest::new("s1", "can you look at this?");
@@ -331,6 +367,49 @@ mod tests {
     const NOW: u64 = 1_798_113_600_500;
 
     #[test]
+    fn read_support_uses_semver_and_requires_a_known_version() {
+        for (version, supported) in [
+            ("0.1.0-alpha.7", false),
+            ("0.1.0-alpha.65", false),
+            ("0.1.0-alpha.66", true),
+            ("0.1.0", true),
+        ] {
+            assert_eq!(
+                supports_read(Some(&Version::parse(version).unwrap())),
+                supported,
+                "{version}"
+            );
+        }
+        assert!(!supports_read(None));
+    }
+
+    #[test]
+    fn read_ids_are_sent_on_writes_and_omitted_for_older_friends() {
+        let reads = vec!["m2".to_string()];
+        let said = opening(&turn(true));
+        let args = wrote_observation(&turn(true), &said, Some("m1"), &reads, NOW).unwrap();
+        assert_eq!(args["events"][0]["read"], json!(["m2"]));
+        let older = gate_read(
+            args,
+            supports_read(Some(&Version::parse("0.1.0-alpha.65").unwrap())),
+        );
+        assert!(older["events"][0].get("read").is_none());
+    }
+
+    #[test]
+    fn every_write_in_a_batch_gets_a_read_list() {
+        let mut events = [
+            json!({"type": "message", "from": "agent"}),
+            json!({"type": "message", "from": "agent"}),
+            json!({"type": "rest", "from": "agent"}),
+        ];
+        set_read(&mut events, &["m2".into()]);
+        assert_eq!(events[0]["read"], json!(["m2"]));
+        assert_eq!(events[1]["read"], json!([]));
+        assert_eq!(events[2]["read"], json!([]));
+    }
+
+    #[test]
     fn a_message_has_the_time_it_was_sent_unless_that_is_still_to_come() {
         for (at_ms, at) in [
             (Some(NOW - 60_000), json!("2026-12-24T11:59:00.500Z")),
@@ -342,7 +421,7 @@ mod tests {
                 at_ms,
                 ..sent("chat1", Some("a1"))
             };
-            let args = wrote_observation(&turn(true), &wrote.said(), None, NOW).unwrap();
+            let args = wrote_observation(&turn(true), &wrote.said(), None, &[], NOW).unwrap();
             assert_eq!(args["events"][0]["at"], at);
             let said = Said {
                 at_ms,
@@ -385,7 +464,7 @@ mod tests {
             at_ms: ago(2),
             ..opening(&turn(true))
         };
-        let wrote = wrote_observation(&turn(true), &wrote, None, NOW).unwrap();
+        let wrote = wrote_observation(&turn(true), &wrote, None, &[], NOW).unwrap();
         told.note(&wrote, NOW);
         let last = told.in_room(room, || None);
         assert_eq!(times(&last, [ago(2), ago(1)]), [true, true]);
@@ -409,6 +488,7 @@ mod tests {
             let told = ToldSoFar {
                 wrote,
                 read_since: true,
+                read: Vec::new(),
             };
             sent_observation(&turn(true), delivered, &told, NOW)
                 .map(|args| args["events"].as_array().unwrap().len())
@@ -479,7 +559,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             args["events"],
-            json!([{ "type": "message", "from": "agent", "text": "on it", "replyTo": "m1" }])
+            json!([{ "type": "message", "from": "agent", "text": "on it", "replyTo": "m1", "read": [] }])
         );
     }
 
@@ -499,7 +579,7 @@ mod tests {
         assert_eq!(
             args["events"],
             json!([{ "type": "message", "from": "agent", "messageId": "a1", "replyTo": "m1",
-                "text": "on it", "at": "2026-12-24T12:00:00.123Z" }])
+                "text": "on it", "at": "2026-12-24T12:00:00.123Z", "read": [] }])
         );
     }
 
@@ -518,7 +598,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 args["events"],
-                json!([{ "type": "rest", "from": "agent", "replyTo": "m1" }])
+                json!([{ "type": "rest", "from": "agent", "replyTo": "m1", "read": [] }])
             );
         }
     }
@@ -547,7 +627,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             args["events"],
-            json!([{ "type": "rest", "from": "agent", "text": "not addressed; Nina and Juno mid-thread", "replyTo": "m1" }])
+            json!([{ "type": "rest", "from": "agent", "text": "not addressed; Nina and Juno mid-thread", "replyTo": "m1", "read": [] }])
         );
 
         let tapback = rested("  ", Some("heart"));
@@ -565,7 +645,7 @@ mod tests {
             args["events"],
             json!([
                 { "type": "reaction", "from": "agent", "reaction": "heart", "replyTo": "m2" },
-                { "type": "rest", "from": "agent", "replyTo": "m1" },
+                { "type": "rest", "from": "agent", "replyTo": "m1", "read": [] },
             ])
         );
     }
@@ -575,7 +655,11 @@ mod tests {
         let quiet = rested("nothing to add", None);
         let sends = [sent("chat1", Some("a1")), sent("chat1", Some("a2"))];
         let events = |wrote, read_since, rest| {
-            let told = ToldSoFar { wrote, read_since };
+            let told = ToldSoFar {
+                wrote,
+                read_since,
+                read: Vec::new(),
+            };
             outbound_observation(&turn(true), "completed", "", &sends, rest, &told, NOW)
                 .map(|args| args["events"].clone())
         };
@@ -583,7 +667,7 @@ mod tests {
             events(1, true, None),
             Some(
                 json!([{ "type": "message", "from": "agent", "messageId": "a2", "replyTo": "m1",
-                    "text": "on it", "at": "2026-12-24T12:00:00.123Z" }])
+                    "text": "on it", "at": "2026-12-24T12:00:00.123Z", "read": [] }])
             )
         );
         assert_eq!(events(2, false, Some(&quiet)), None);
@@ -595,7 +679,7 @@ mod tests {
         assert_eq!(
             events(2, true, Some(&quiet)),
             Some(
-                json!([{ "type": "rest", "from": "agent", "text": "nothing to add", "replyTo": "m1" }])
+                json!([{ "type": "rest", "from": "agent", "text": "nothing to add", "replyTo": "m1", "read": [] }])
             )
         );
     }

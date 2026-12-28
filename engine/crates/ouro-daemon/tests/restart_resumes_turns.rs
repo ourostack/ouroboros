@@ -621,6 +621,49 @@ fn daemon_that_dies_after_reading_more_messages() {
     std::thread::sleep(PATIENCE);
 }
 
+#[test]
+#[ignore = "child-process helper; run by the test below"]
+fn daemon_that_dies_after_reading_then_writing() {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap_or_default();
+    if line.trim().is_empty() {
+        return;
+    }
+    let root = Path::new(line.trim());
+    let note = || vec![("note", json!({}))];
+    let steps = vec![note(), note(), vec![sends("sam", ANSWER)]];
+    let model = Script::new(steps, Ok("NO_REPLY"));
+    model.let_on(0);
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (_host, sense, outbox, clock) = chatting(root, Arc::new(Stuck(None)), brain, NOON);
+    let asked = |requests: usize| {
+        until("the next model request", root, || {
+            model.asked.load(Ordering::SeqCst) == requests
+        });
+        clock.advance(MIN);
+    };
+    say(&sense, "m1", "note it", NOON);
+    asked(1);
+    model.let_on(1);
+    asked(2);
+    say(&sense, "m2", READ[0], NOON + 2 * MIN);
+    model.let_on(2);
+    asked(3);
+    let store = ArcStore::open_bundle(root).unwrap();
+    until("m2 joined the turn", root, || {
+        store
+            .joined_at(CHAT, "imessage:imessage:m2")
+            .unwrap()
+            .is_some()
+    });
+    clock.advance(MIN);
+    model.let_on(3);
+    asked(4);
+    assert_eq!(*outbox.0.lock().unwrap(), [ANSWER]);
+    println!("{STUCK}");
+    std::thread::sleep(PATIENCE);
+}
+
 /// Every message a cut-off chat turn had read while it worked came to it again as if it were new,
 /// and none said when it was sent (ouroboros#3554).
 #[test]
@@ -664,6 +707,66 @@ fn a_chat_turn_reads_no_message_twice_after_a_restart_and_hears_how_old_the_othe
         "{last}"
     );
     assert_eq!(*outbox.0.lock().unwrap(), [REPLY]);
+    sense.shutdown();
+    host.shutdown();
+}
+
+#[test]
+fn friends_hears_read_ids_when_a_saved_write_follows_the_last_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = chat_bundle(dir.path());
+    let _heard = listened(&root);
+    killed_once_stuck(
+        "restart_resumes_turns::daemon_that_dies_after_reading_then_writing",
+        &root,
+    );
+
+    let path = root.join("heard.jsonl");
+    let heard = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, heard.lines().next().unwrap().to_string() + "\n").unwrap();
+    let model = Script::new(vec![], Ok("NO_REPLY"));
+    model.let_on(0);
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let alive = Arc::new(Stuck(None));
+    let (host, sense, _outbox, _) = chatting(&root, alive, brain, NOON + 6 * MIN);
+    until("resumed model call", &root, || {
+        model.asked.load(Ordering::SeqCst) == 1
+    });
+    let reads = reads_of_ours(&root);
+    assert!(
+        reads
+            .iter()
+            .any(|(id, read)| id == "sent-1" && read == &["m2"]),
+        "{reads:?}"
+    );
+    model.let_on(1);
+    until_over(&ArcStore::open_bundle(&root).unwrap(), &[CHAT]);
+    assert!(host.wait_idle(PATIENCE));
+
+    sense.shutdown();
+    host.shutdown();
+
+    let model = Script::new(vec![], Ok("NO_REPLY"));
+    model.let_on(0);
+    let brain = Arc::clone(&model) as Arc<dyn ModelExecutor>;
+    let (host, sense, _outbox, _) = chatting(&root, Arc::new(Stuck(None)), brain, NOON + 7 * MIN);
+    say(&sense, "m3", UNREAD, NOON + 7 * MIN);
+    until("unread message reaches Friends", &root, || {
+        model.asked.load(Ordering::SeqCst) == 1
+    });
+    assert!(
+        model
+            .owed
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .split(", ")
+            .any(|id| id == "\"m3\"")
+    );
+    model.let_on(1);
+    until_over(&ArcStore::open_bundle(&root).unwrap(), &[CHAT]);
+    assert!(host.wait_idle(PATIENCE));
     sense.shutdown();
     host.shutdown();
 }
@@ -765,7 +868,7 @@ struct Listener;
 
 impl ServerBackend for Listener {
     fn server_info(&self) -> (String, String) {
-        ("friends".into(), "1.0.0".into())
+        ("friends-mcp-server".into(), "0.1.0-alpha.66".into())
     }
 
     fn tools(&self) -> Vec<ToolSpec> {
@@ -787,10 +890,21 @@ impl ServerBackend for Listener {
                 at.unwrap().to_string()
             };
             events.sort_by_key(time);
-            let mut owed = Vec::new();
+            let mut owed: Vec<String> = Vec::new();
             for event in events {
                 match event["from"].as_str() {
-                    Some("agent") => owed.clear(),
+                    Some("agent") => {
+                        let read = event["read"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>();
+                        if let Some(reply_to) = event["replyTo"].as_str() {
+                            owed.retain(|id| id != reply_to);
+                        }
+                        owed.retain(|id| !read.contains(&id.as_str()));
+                    }
                     _ => owed.push(event["messageId"].as_str().unwrap().to_string()),
                 }
             }
@@ -1223,6 +1337,18 @@ fn friends_hears_what_a_turn_delivered_before_it_waited_for_an_approval() {
     });
     assert!(host.wait_idle(PATIENCE));
     assert_eq!(ours(&root), [answered()], "told once: {:?}", outbox.0);
+    let reads = reads_of_ours(&root);
+    let sent = reads
+        .iter()
+        .filter(|(id, _)| id == "sent-1")
+        .collect::<Vec<_>>();
+    assert!(
+        !sent.is_empty()
+            && sent
+                .iter()
+                .all(|(_, read)| !read.contains(&"m2".to_string())),
+        "{sent:?}"
+    );
     sense.shutdown();
     host.shutdown();
 }
@@ -1244,6 +1370,26 @@ fn answered() -> [String; 3] {
 /// The agent's own messages, as friends kept them.
 fn ours(root: &Path) -> Vec<[String; 3]> {
     kept_of(root, |e| e["from"] == "agent" && e["type"] == "message")
+}
+
+fn reads_of_ours(root: &Path) -> Vec<(String, Vec<String>)> {
+    let heard = std::fs::read_to_string(root.join("heard.jsonl")).unwrap_or_default();
+    heard
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["from"] == "agent" && event["type"] == "message")
+        .map(|event| {
+            let id = event["messageId"].as_str().unwrap_or_default().to_string();
+            let read = event["read"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect();
+            (id, read)
+        })
+        .collect()
 }
 
 /// A side turn's steps aren't told as they are saved, so friends hears what it sent once it ends.

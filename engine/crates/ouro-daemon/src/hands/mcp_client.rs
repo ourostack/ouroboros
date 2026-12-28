@@ -44,6 +44,7 @@ use ouro_mcp::{
     Client, ClientHandler, ClientOptions, DefaultHandler, HttpTransport, HttpTransportOptions,
     McpError, StdioTransport, Tool, ToolResult, Transport,
 };
+use semver::Version;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
@@ -2874,6 +2875,24 @@ impl McpClientTools {
             .slots
             .iter()
             .any(|slot| slot.entry.name == server)
+    }
+
+    /// The version of the Friends package connected as `server`, if its identity is known.
+    pub fn friends_version(&self, server: &str) -> Option<Version> {
+        self.ensure_connected();
+        let guard = self.lock_inner();
+        let slot = guard.slots.iter().find(|slot| slot.entry.name == server)?;
+        let ServerState::Connected { client, .. } = &slot.state else {
+            return None;
+        };
+        let info = client.server_info();
+        if info["name"] != "friends-mcp-server" {
+            return None;
+        }
+        if info["version"] == "0.1.0" {
+            return updates::version(&slot.entry);
+        }
+        Version::parse(info["version"].as_str()?).ok()
     }
 
     /// Every tool the servers offer, starting those that haven't started.

@@ -16,13 +16,13 @@ use crate::friends_living::{self, ToldSoFar};
 use crate::hands::outbound_record::{Sent, sent_text};
 use crate::proprioception::receipts;
 use crate::recent_exchange::{calls_of, last_tool, recent_exchange};
-use crate::{Daemon, TurnRequest};
+use crate::{Daemon, Delivered, TurnRequest};
 use ouro_core::telemetry::{EchoSink, Level, RedactingSink, TelemetryEvent, TelemetrySink};
 use ouro_core::{CancelToken, ModelExecutor, OsRng, Trust, random_hex};
 use ouro_mind::LaneName;
 use ouro_sense_host::config::{HostConfig, SenseBinding, TransportBinding, token_digest};
 use ouro_sense_host::friends::BundleFriends;
-use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Said, Told};
+use ouro_sense_host::host::{CHECK_IMESSAGE, Host, HostParts, Opened, Said, Told};
 use ouro_sense_host::media::MediaPolicy;
 use ouro_sense_host::preview::Ffmpeg;
 use ouro_sense_host::relay::{Handed, IN_DOUBT};
@@ -256,22 +256,33 @@ impl DaemonTurnRunner {
         let host = self.daemon.sense_host();
         let (opened, reads) = match host.as_ref().and_then(|host| host.said(key)) {
             Some((opened, reads)) => (opened, Some(reads)),
-            None => (opened, None),
+            None => {
+                let opened = opened.into_iter().map(|said| Opened {
+                    said,
+                    read_ms: None,
+                });
+                (opened.collect(), None)
+            }
         };
-        self.daemon.observe_said(turn, &opened);
-        let mut last_read = opened.last().and_then(|said| said.message_id.clone());
+        let (retold, initial_reads, mut last_read) = self.tell_opened(turn, key, opened);
         std::thread::scope(|scope| {
             let telling = scope.spawn(move || {
                 // What the turn opened with may have come after what an earlier attempt wrote.
                 let mut so_far = ToldSoFar {
                     wrote: 0,
                     read_since: true,
+                    read: initial_reads,
                 };
                 for told in reads.into_iter().flatten() {
                     match told {
                         Told::Read(said) => {
                             self.daemon.observe_said(turn, std::slice::from_ref(&said));
                             last_read = said.message_id;
+                            if let Some(id) = last_read.as_ref()
+                                && !so_far.read.contains(id)
+                            {
+                                so_far.read.push(id.clone());
+                            }
                             so_far.read_since = true;
                         }
                         Told::Wrote {
@@ -281,8 +292,18 @@ impl DaemonTurnRunner {
                         } => {
                             // friends knows a message it has by its id. Without one it would
                             // count it twice.
-                            if !earlier || said.message_id.is_some() {
-                                (self.daemon).observe_wrote(turn, &said, last_read.as_deref());
+                            let known = |id: &String| earlier && retold.contains(id);
+                            let id = said.message_id.as_ref();
+                            if id.map_or(!earlier, |id| !known(id)) {
+                                let delivered = (self.daemon).observe_wrote(
+                                    turn,
+                                    &said,
+                                    last_read.as_deref(),
+                                    &so_far.read,
+                                );
+                                if delivered {
+                                    so_far.read.clear();
+                                }
                             }
                             so_far.wrote += 1;
                             so_far.read_since &= earlier;
@@ -298,6 +319,56 @@ impl DaemonTurnRunner {
             };
             (ran, telling.join().unwrap_or_default())
         })
+    }
+
+    /// Tells friends messages the turn opens with, interleaving earlier writes where it had read
+    /// them. Returns the IDs of writes already reported so the live listener won't repeat them.
+    fn tell_opened(
+        &self,
+        turn: &TurnRequest,
+        key: &str,
+        opened: Vec<Opened>,
+    ) -> (Vec<String>, Vec<String>, Option<String>) {
+        let sent = match opened.iter().any(|o| o.read_ms.is_some()) {
+            true => self.daemon.saved_turn_deliveries(&turn.session, key),
+            false => Vec::new(),
+        };
+        let wrote = friends_living::to_room(turn, &sent)
+            .map(Delivered::said)
+            .filter(|w| w.message_id.is_some() && w.at_ms.is_some());
+        let mut wrote = wrote.peekable();
+        let (mut told, mut inbound, mut read_ids) = (Vec::new(), Vec::new(), Vec::new());
+        let mut last_read = None;
+        for Opened { said, read_ms } in opened {
+            while let Some(own) =
+                wrote.next_if(|w| read_ms.is_some_and(|at| w.at_ms.is_some_and(|sent| at >= sent)))
+            {
+                if !inbound.is_empty() {
+                    self.daemon
+                        .observe_said(turn, &std::mem::take(&mut inbound));
+                }
+                let reported =
+                    self.daemon
+                        .observe_wrote(turn, &own, last_read.as_deref(), &read_ids);
+                if reported {
+                    read_ids.clear();
+                }
+                if reported && let Some(id) = own.message_id.as_ref() {
+                    told.push(id.clone());
+                }
+            }
+            if read_ms.is_some() {
+                if let Some(id) = said.message_id.as_ref()
+                    && !read_ids.contains(id)
+                {
+                    read_ids.push(id.clone());
+                }
+            }
+            last_read.clone_from(&said.message_id);
+            inbound.push(said);
+        }
+        self.daemon.observe_said(turn, &inbound);
+        (told, read_ids, last_read)
     }
 
     /// Tells friends what `turn` answered, less what it was `told` while the turn ran. One that
