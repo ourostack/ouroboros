@@ -16,10 +16,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// How many rows behind the first unhandled one each pass looks again: Messages links a row to
 /// its chat after writing it, and BlueBubbles lists it only then.
 const LOOK_BACK: u64 = 50;
+
+// 30 s: tooling drain 2026-12-27, BlueBubbles' posting window above; derived.
+const POST_WINDOW_MS: u64 = 30_000;
+// 1 s: tooling drain 2026-12-27, let Messages finish linking parts before the second look; guess.
+const CONFIRM_AFTER: Duration = Duration::from_secs(1);
+// 2 s: tooling drain 2026-12-27, leave room for a second sighting after a 54 s delay; guess.
+const RETRY_POLL: Duration = Duration::from_secs(2);
+// 60 s: tooling drain 2026-12-27, limit extra polling to #3791's delivery window; derived.
+const QUICK_POLL_MS: u64 = 60_000;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Place {
@@ -40,6 +50,7 @@ pub struct CatchUp {
     noted: HashSet<u64>,
     handled: HashSet<u64>,
     failing: bool,
+    retry_since: Option<u64>,
 }
 
 impl CatchUp {
@@ -52,20 +63,48 @@ impl CatchUp {
             noted: HashSet::new(),
             handled: HashSet::new(),
             failing: false,
+            retry_since: None,
         }
     }
 
     pub fn pass(&mut self) {
-        let outcome = self.try_pass();
+        self.poll(now_ms(), Duration::ZERO, false);
+    }
+
+    /// Return how long to wait before checking for a row again. No extra requests
+    /// on a quiet connection or when BlueBubbles itself isn't answering.
+    pub fn poll(&mut self, now: u64, interval: Duration, push_retrying: bool) -> Duration {
+        if push_retrying {
+            self.retry_since.get_or_insert(now);
+        } else if self
+            .retry_since
+            .is_some_and(|at| now.saturating_sub(at) >= QUICK_POLL_MS)
+        {
+            // Messages can publish its first row after the connection has recovered.
+            // Finish the bounded burst of polls even when retries have stopped.
+            self.retry_since = None;
+        }
+        let outcome = self.try_pass(now);
         if let Err(error) = &outcome
             && !self.failing
         {
             self.log("catch_up_failed", Level::Warn, "error", json!(error));
         }
         self.failing = outcome.is_err();
+        match outcome {
+            Ok(true) => interval.min(CONFIRM_AFTER),
+            Ok(false)
+                if self
+                    .retry_since
+                    .is_some_and(|at| now.saturating_sub(at) < QUICK_POLL_MS) =>
+            {
+                interval.min(RETRY_POLL)
+            }
+            _ => interval,
+        }
     }
 
-    fn try_pass(&mut self) -> Result<(), String> {
+    fn try_pass(&mut self, now: u64) -> Result<bool, String> {
         let place = match self.place.clone() {
             Some(place) => place,
             None => self.start()?,
@@ -87,8 +126,16 @@ impl CatchUp {
         );
         self.handled.retain(|id| *id >= from);
         let mut refused = false;
+        let mut confirm_soon = false;
         for (id, message) in &rows {
-            if !self.noted.contains(id) || self.handled.contains(id) {
+            if self.handled.contains(id) {
+                continue;
+            }
+            if !self.noted.contains(id) {
+                confirm_soon |= message["isFromMe"] == false
+                    && message["dateCreated"].as_u64().is_some_and(|sent| {
+                        sent >= place.since_ms && now.saturating_sub(sent) > POST_WINDOW_MS
+                    });
                 continue;
             }
             if message["dateCreated"].as_u64() >= Some(place.since_ms) {
@@ -130,7 +177,7 @@ impl CatchUp {
             self.file.save(&place).map_err(|e| e.to_string())?;
             self.place = Some(place);
         }
-        Ok(())
+        Ok(confirm_soon && !refused)
     }
 
     /// Where the last run stopped. The first run starts after the newest message, and so does a

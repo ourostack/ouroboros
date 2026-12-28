@@ -5044,6 +5044,9 @@ fn execute_for_bundle(
                         }
                     ));
                     lines.push(format!("  senses: {}", chat::senses_line(&data)));
+                    if let Some(week) = doctor_report::imessage_week(&data) {
+                        lines.push(format!("  {week}"));
+                    }
                     if let Some(late) = healing.late_texts() {
                         lines.push(format!("  late texts: {late}"));
                     }
