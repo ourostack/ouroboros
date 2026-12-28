@@ -1,8 +1,10 @@
-//! Agent tools for scheduling durable one-shot reminders and recurring autonomous tasks,
+//! Agent tools for handing off long jobs (`hand_off`, kept in [`crate::heart::hand_off`]),
+//! scheduling durable one-shot reminders and recurring autonomous tasks,
 //! inspecting synced habits, pausing and resuming watches, cancelling scheduled tasks, and manually
 //! triggering a synced habit (`schedule_task`, `list_scheduled_tasks`, `cancel_scheduled_task`,
 //! `run_habit_now`).
 
+use super::hand_off;
 use crate::hands::tools::{CopiesSlot, others};
 use crate::heart::copies::{For, Place, Watch, home_name, machines};
 use crate::heart::obligations::is_card;
@@ -226,6 +228,7 @@ impl ScheduleTools {
             "target_sense": task.target_sense,
             "target_conversation_id": task.target_conversation_id,
             "machine": machine,
+            "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
             "watch": watch.map(|m| said(json!({
                 "wake_on": m.wake_on,
                 "job_id": (m.wake_on != WakeOn::Event).then_some(&m.job_id),
@@ -436,6 +439,15 @@ impl ScheduleTools {
         Ok(self.scrub(&payload))
     }
 
+    fn hand_off(&self, input: &Value, ctx: &ToolContext) -> Result<String, String> {
+        let now_ms = self.clock.now_ms();
+        let done = hand_off::call(&self.store, &self.redactor, now_ms, input, ctx)?;
+        if let Some(hook) = &self.on_arc_write {
+            hook();
+        }
+        Ok(self.scrub(&done))
+    }
+
     fn list_scheduled_tasks(
         &self,
         call: &ToolCall,
@@ -455,6 +467,7 @@ impl ScheduleTools {
             .list_scheduled_tasks()
             .map_err(|e| e.to_string())?;
         all_tasks.retain(|task| self.is_shown(task, ctx));
+        all_tasks.retain(|task| hand_off::is_shown(task, ctx.trust));
         let machines = self.machines();
         // One no copy goes by is shown as it was given.
         let machine = |home: &str| home_name(home, &machines).unwrap_or(home).to_string();
@@ -561,6 +574,7 @@ impl ScheduleTools {
                 "runs_as": runs_as,
                 "machine": machine,
                 "last_receipt": last_receipt,
+                "asks": hand_off::of(&self.store, &task.id).and_then(|job| job.question),
                 "watch": monitor.map(|m| {
                     let mut monitor = json!(m);
                     if let Some((_, runs, _)) = theirs {
@@ -714,6 +728,7 @@ impl ScheduleTools {
             .get_scheduled_task(id)
             .map_err(|e| e.to_string())?
             .filter(|t| self.is_shown(&t.body, ctx))
+            .filter(|t| hand_off::is_shown(&t.body, ctx.trust))
         else {
             if !ctx.trust.is_guest()
                 && let Some(copies) = self.copies.get()
@@ -817,7 +832,8 @@ impl ScheduleTools {
             .store
             .get_scheduled_task(id)
             .map_err(|e| e.to_string())?
-            .filter(|task| self.is_shown(&task.body, ctx));
+            .filter(|task| self.is_shown(&task.body, ctx))
+            .filter(|task| hand_off::is_shown(&task.body, ctx.trust));
         // A call made for another machine goes no further.
         let copies = self.copies.get().filter(|_| !made_for_another);
         let Some(task) = task else {
@@ -835,6 +851,23 @@ impl ScheduleTools {
             let done = copies.cancel_unknown(id, &ctx.session_id, ctx.trust, cancel)?;
             return Ok(self.scrub(&done));
         };
+        // This machine's copy of another's job is only a copy: the job stops where it runs.
+        if hand_off::of(&self.store, id).is_some()
+            && self.store.elsewhere()(task.body.machine_id.as_deref())
+        {
+            let there = format!(
+                "Not cancelled. Job `{id}` runs on another of your machines; cancel it there."
+            );
+            let done = copies
+                .ok_or_else(|| there.clone())?
+                .cancel_unknown(id, &ctx.session_id, ctx.trust, cancel)
+                .map_err(|e| format!("{there}\n{e}"))?;
+            let _scanning = monitors::scanning();
+            self.store
+                .cancel_scheduled_task(id)
+                .map_err(|e| e.to_string())?;
+            return Ok(self.scrub(&done));
+        }
         let mut job = None;
         if let Some(monitor) = monitor {
             // One that ended by itself may still have its wake to run.
@@ -1165,6 +1198,25 @@ impl ToolExecutor for ScheduleTools {
             )
             .with_effect(Effect::Write, false),
             ToolDescriptor::new(
+                "hand_off",
+                "Move a long job out of this chat so you can keep answering here. It runs on its own with your tools and this turn's trust, and survives a restart. You are woken once each when it ends, asks something or goes quiet, with the person's words and where to answer, so never wait for it. For a part you need before you reply, use a sub-agent instead. `job` with `done_when` hands one off; `id` with `say` answers one, tells it something or has an ended one go on; `ask` is for inside a job that can't go on without an answer. `cancel_scheduled_task` stops one.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "job": {"type": "string", "description": "The whole job, for someone who hasn't read this chat: what to do, and the files, links and facts it needs."},
+                        "done_when": {"type": "string", "description": "With job: what is true when it is done, so the result can be checked."},
+                        "words": {"type": "string", "description": "With job: what the person wrote, copied letter for letter. Needed with answer_to."},
+                        "answer_to": {"type": "object", "description": "With job: your turn context's `reply_to`, copied as it is, so the answer reaches the chat and thread they asked in. Leave it out only when there is none.", "required": ["sense", "conversation_id"], "properties": {"sense": {"type": "string"}, "conversation_id": {"type": "string"}, "in_reply_to": {"type": "string"}}},
+                        "by": {"type": "string", "description": "With job: when they want it, if they said."},
+                        "tries": {"type": "integer", "minimum": 1, "description": "With job: how many copies do the same job side by side, each its own way. You are woken once, with all the results together. Default 1."},
+                        "id": {"type": "string", "description": "With say: the job, as `hand_off` returned it. In `list_scheduled_tasks`, `asks` is the question a job waits on."},
+                        "say": {"type": "string", "description": "With id: what to tell the job. Pass on a person's answer in their words."},
+                        "ask": {"type": "string", "description": "From inside a job: the one question it needs answered, with the choices if there are any. End your turn after it."}
+                    }
+                }),
+            )
+            .with_effect(Effect::Write, false),
+            ToolDescriptor::new(
                 "list_scheduled_tasks",
                 "List scheduled tasks that aren't over, and habits, in brief: each one's next run, how it last went and the `machine` it belongs to, and the daemon pause flag. Text ending in `…` is cut; `id` shows one whole. Watches (`shell` with wake_on, or on_event) can be `watching` or `paused`, with a `watch` saying what they wait for. One another machine runs says `ended` once it is over there, or `unknown` while that machine can't be heard. `left_out` counts the tasks that are over.",
                 json!({
@@ -1248,6 +1300,7 @@ impl ToolExecutor for ScheduleTools {
             "tune_watch" => self.tune_watch(&call.input, ctx),
             "cancel_scheduled_task" => self.cancel_scheduled_task(call, ctx, cancel),
             "run_habit_now" => self.run_habit_now(&call.input, ctx),
+            "hand_off" => self.hand_off(&call.input, ctx),
             "tune_habit" => self.tune_habit(&call.input, ctx),
             other => Err(format!(
                 "unknown schedule tool `{other}` in session {}",

@@ -13,6 +13,7 @@ mod events;
 mod experiments;
 mod family_shell;
 mod guest_reads;
+mod hand_off;
 mod hot_reload_and_hooks;
 mod imessage_restart;
 mod lanes_reminders_checkpoints;
