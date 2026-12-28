@@ -161,7 +161,7 @@ describe("the values a product hides", () => {
     for (const [text, shown] of [
       ["DELUGE_PASSWORD=deluge", "DELUGE_PASSWORD=***"], ['{"password": "deluge"}', '{"password": "***"}'], [String.raw`{\"apiKey\":\"deluge\"}`, String.raw`{\"apiKey\":\"***\"}`],
       ["<Password>deluge</Password>", "<Password>***</Password>"], ["http://admin:deluge@tv:8112", "http://admin:***@tv:8112"], ["--password deluge", "--password ***"], ["userPass=deluge", "userPass=***"], ["KEY='deluge'", "KEY='***'"],
-      ["DBPASS=deluge", "DBPASS=***"], ["dbpass: deluge", "dbpass: ***"], ["ENCRYPTIONKEY=deluge", "ENCRYPTIONKEY=***"], ["--db-pass deluge", "--db-pass ***"], ["-pass deluge", "-pass ***"],
+      ["DBPASS=deluge", "DBPASS=***"], ["dbpass: deluge", "dbpass: ***"], ["ENCRYPTIONKEY=deluge", "ENCRYPTIONKEY=***"], ["--db-pass deluge", "--db-pass ***"], ["--dbpass deluge", "--dbpass ***"], ["--encryptionKey deluge", "--encryptionKey ***"], ["-pass deluge", "-pass ***"],
       ["machine tv login admin password deluge", "machine tv login admin password ***"], ["requirepass deluge", "requirepass ***"],
     ]) expect(hide(text!, "deluge")).toBe(shown)
   })
