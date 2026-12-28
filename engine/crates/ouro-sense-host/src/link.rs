@@ -20,6 +20,8 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum LinkError {
+    #[error("sense connection closed before the request was written")]
+    BeforeWrite,
     #[error("sense connection is closed")]
     Disconnected,
     #[error("sense did not answer in time")]
@@ -31,7 +33,8 @@ pub enum LinkError {
 impl LinkError {
     pub(crate) fn imessage_refused(&self) -> bool {
         // `not_sent` on older senses describes just the last post, not the batch.
-        matches!(self, Self::Rejected(r) if r.data.as_ref().is_some_and(|d| d["nothing_sent"] == true))
+        matches!(self, Self::Rejected(r) if r.code != code::UNCONFIRMED
+            && r.data.as_ref().is_some_and(|d| d["nothing_sent"] == true && d["partial"] != true))
     }
 
     pub(crate) fn partial(&self) -> Option<&str> {
@@ -153,11 +156,11 @@ impl SenseLink {
         build: impl FnOnce(&mut Value) -> Frame,
         params: Value,
     ) -> Result<(), LinkError> {
-        if !self.is_open() {
-            return Err(LinkError::Disconnected);
-        }
         let mut params = params;
         let mut w = lock(&self.writer);
+        if !self.is_open() {
+            return Err(LinkError::BeforeWrite);
+        }
         w.seq += 1;
         if let Value::Object(map) = &mut params {
             map.insert("nonce".into(), Value::from(self.nonce.clone()));
@@ -241,8 +244,10 @@ impl SenseLink {
         }
         match (original, checked) {
             (Ok(v), _) | (_, Ok(v)) => Ok(v),
-            (Err(_), Err(check)) if check.imessage_refused() => Err(check),
-            (Err(first), Err(check)) if first.partial().is_none() && check.partial().is_some() => {
+            (Err(first), Err(check))
+                if first.partial().is_none()
+                    && (check.imessage_refused() || check.partial().is_some()) =>
+            {
                 Err(check)
             }
             (Err(first), _) => Err(first),

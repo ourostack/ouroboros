@@ -1,0 +1,1 @@
+A message refused before it could leave now says why it failed. When BlueBubbles reports that its Messages helper was disconnected before the post, you can send the same words again. A lost answer or a partial send still means the message may have arrived.

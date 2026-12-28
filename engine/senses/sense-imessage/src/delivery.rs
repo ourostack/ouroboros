@@ -495,9 +495,18 @@ impl Delivery<'_> {
             match post(&temp) {
                 Ok(guid) if permanent(&guid) => guid,
                 Ok(_) => return Err(uncertain("BlueBubbles gave no permanent message ID")),
-                Err(error) => {
+                Err(mut error) => {
                     if error.data.as_ref().is_some_and(|v| v["not_sent"] == true) {
                         self.failed(slot)?;
+                        // A first part can be retried after a later part went out.
+                        // Its refusal must never stand for the whole message then.
+                        if slot == 0 && self.plan.is_some() && self.db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM parts WHERE key=?1 AND slot>0 AND (since IS NOT NULL OR guid IS NOT NULL))",
+                            [&self.key], |r| r.get::<_, bool>(0),
+                        ).map_err(storage)? {
+                            error.data = Some(serde_json::json!({"partial": true}));
+                            error.message = format!("Other parts may have arrived. {}", error.message);
+                        }
                     }
                     return Err(error);
                 }

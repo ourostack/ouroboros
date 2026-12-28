@@ -5049,7 +5049,7 @@ impl Host {
             }
             let refused = match &error {
                 LinkError::Rejected(e) => Some(e),
-                LinkError::Disconnected | LinkError::Timeout => None,
+                LinkError::BeforeWrite | LinkError::Disconnected | LinkError::Timeout => None,
             };
             let retryable =
                 refused.is_some_and(|e| matches!(e.code, code::RETRYABLE | code::BACKPRESSURE));
@@ -5405,7 +5405,22 @@ impl Host {
             }
             _ => self.address_now(&transport, conversation_id),
         };
-        let link = self.link_for(sense_id).map_err(|e| e.to_string())?;
+        let link = self.link_for(sense_id).map_err(|error| {
+            let reason = failure_detail(&self.inner.config.redactor, &error.to_string());
+            if let Err(e) =
+                self.inner
+                    .store
+                    .record_failed_send(idempotency_key, None, &reason, self.now())
+            {
+                self.alert(
+                    "outbound_refusal_not_saved",
+                    idempotency_key,
+                    &e.to_string(),
+                );
+                return format!("{reason}. Could not save the outcome: {e}");
+            }
+            reason
+        })?;
         if !attachments.is_empty() && !link.capabilities.media_upload {
             return Err(format!(
                 "sense `{sense_id}` can't send attachments; send the text alone or use a sense that can"
@@ -5671,7 +5686,7 @@ impl Host {
                 }
             }
         }
-        match store
+        let attempt = match store
             .begin_side_effect_with_payload(
                 &SideEffectAttempt {
                     idempotency_key,
@@ -5727,8 +5742,8 @@ impl Host {
                     "outbound `{idempotency_key}` conflicts with an existing stored payload; refusing duplicate send"
                 ));
             }
-            SideEffectWithPayloadOutcome::Started { .. } => {}
-        }
+            SideEffectWithPayloadOutcome::Started { attempt, .. } => attempt,
+        };
         self.emit(
             "outbound_attempted",
             Level::Info,
@@ -5774,25 +5789,27 @@ impl Host {
                 if self.settle_ended_call(link, idempotency_key, None, &e, false) {
                     return Err(format!("sense `{sense_id}` failed to deliver: {e}"));
                 }
-                // The agent hears of the failure and decides what to do next, so recovery must
-                // never send this later on its own. It may have partly gone out: unknown.
-                if imessage {
-                    if e.imessage_refused() {
-                        if let Err(error) = store.record_refusal(idempotency_key, None, self.now())
-                        {
-                            self.alert(
-                                "outbound_refusal_not_saved",
-                                idempotency_key,
-                                &error.to_string(),
-                            );
+                let why = match &e {
+                    LinkError::Rejected(r) => r.message.clone(),
+                    _ => e.to_string(),
+                };
+                let detail = failure_detail(&self.inner.config.redactor, &why);
+                if attempt == 1
+                    && (e == LinkError::BeforeWrite || (imessage && e.imessage_refused()))
+                {
+                    match store.record_failed_send(idempotency_key, Some(attempt), &detail, self.now()) {
+                        Ok(true) => {
+                            return Err(format!("sense `{sense_id}` refused this send; nothing was sent: {detail}"));
                         }
-                        return Err(format!("iMessage refused this send: {e}"));
+                        Ok(false) => return Err("Another attempt may have sent this message. Check the chat before sending again.".into()),
+                        Err(error) => {
+                            self.alert("outbound_refusal_not_saved", idempotency_key, &error.to_string());
+                            return Err(format!("Could not save the refusal: {error}. Check the chat before sending again."));
+                        }
                     }
-                    let why = match &e {
-                        LinkError::Rejected(r) => r.message.clone(),
-                        _ => e.to_string(),
-                    };
-                    let detail = failure_detail(&self.inner.config.redactor, &why);
+                }
+                // An error after dispatch may have left some or all of the message in the chat.
+                if imessage {
                     let partial = e.partial().is_some();
                     let warning = if partial {
                         ""
