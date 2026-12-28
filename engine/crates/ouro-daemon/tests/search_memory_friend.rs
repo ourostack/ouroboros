@@ -290,6 +290,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         session_id: "imessage:chat-ari".into(),
         text: "status?".into(),
         sender: BoundSender {
+            asked_by: None,
             transport: "imessage".into(),
             external_id: "+15551234567".into(),
             friend_id: Some("friend-ari".into()),
@@ -315,6 +316,7 @@ fn friend_context_auto_surfaces_in_turn_context_without_breaking_prompt_cache() 
         session_id: "imessage:chat-other".into(),
         text: "hi".into(),
         sender: BoundSender {
+            asked_by: None,
             transport: "imessage".into(),
             external_id: "+15559999999".into(),
             friend_id: None,

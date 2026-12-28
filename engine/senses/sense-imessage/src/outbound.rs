@@ -1276,6 +1276,7 @@ mod tests {
 
     fn message(key: &str, text: &str, ui: Option<ComposedUi>) -> OutboundParams {
         OutboundParams {
+            asked_by: None,
             in_reply_to: None,
             meta: HostMeta {
                 nonce: "n".into(),

@@ -1,7 +1,7 @@
 use crate::config::SenseBinding;
 use crate::friends::FriendDirectory;
 use ouro_core::exec::{Trust, effective_trust};
-use ouro_sense_sdk::InboundParams;
+use ouro_sense_sdk::{AskedBy, InboundParams};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundSender {
@@ -13,6 +13,8 @@ pub struct BoundSender {
     pub friend_trust: Trust,
     pub ceiling: Trust,
     pub effective: Trust,
+    /// Whose ask another agent says its message passes on; `effective` is no more than their trust.
+    pub asked_by: Option<AskedBy>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -56,6 +58,7 @@ pub fn bind_in_tenant(
         friend_trust,
         ceiling,
         effective: effective_trust(friend_trust, ceiling),
+        asked_by: None,
     })
 }
 
@@ -96,7 +99,33 @@ pub fn bind_inbound(
         sender.effective = effective_trust(sender.friend_trust, sender.ceiling);
     }
     cap_unlisted_peer(&binding.sense_id, &mut sender, &p.transport_meta);
+    sender.asked_by = asked_by(p);
+    if let Some(asked) = &sender.asked_by {
+        sender.effective = effective_trust(sender.effective, trust_of(asked));
+    }
     Ok(sender)
+}
+
+/// Whose ask another agent says `p` passes on.
+pub(crate) fn asked_by(p: &InboundParams) -> Option<AskedBy> {
+    (p.transport == "a2a")
+        .then(|| AskedBy::read(&p.transport_meta["asked_by"]))
+        .flatten()
+}
+
+/// How far the agent that passed on an ask trusts who asked.
+pub(crate) fn trust_of(asked: &AskedBy) -> Trust {
+    let trust = asked.trust.as_deref().map(str::to_ascii_lowercase);
+    trust
+        .and_then(|t| Trust::parse(&t))
+        .unwrap_or(Trust::Friend)
+}
+
+/// Whether `a` and `b`, from one sender, pass on the same person's ask, or neither does. One turn
+/// runs at one trust and passes on one name, so messages that differ in this never share one.
+pub(crate) fn same_asker(a: &InboundParams, b: &InboundParams) -> bool {
+    let who = |p| asked_by(p).map(|asked| (trust_of(&asked), asked.name, asked.chat));
+    who(a) == who(b)
 }
 
 /// The A2A sense trusts a sender above Friend only when it vouches that the signer's DID is in

@@ -355,6 +355,7 @@ pub fn verify_and_build_inbound(
             "friends_kind": opened.friends_kind.as_str(),
             "on_behalf_of": opened.envelope.get("onBehalfOf"),
             "board": opened.envelope.get("board"),
+            "asked_by": opened.envelope.get("askedBy"),
             KEY_HANDOFFS_FIELD: opened.envelope.get(KEY_HANDOFFS_FIELD),
         }),
     };

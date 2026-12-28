@@ -79,6 +79,7 @@ fn next_inbound(host: &MockHost) -> InboundParams {
 
 fn outbound(text: &str, key: &str, ui: Option<ComposedUi>) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         in_reply_to: None,
         meta: HostMeta {
             nonce: String::new(),

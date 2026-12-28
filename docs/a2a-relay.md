@@ -83,3 +83,5 @@ A vault that opens but has no copy of the old key can't help: the sense says so 
 A peer's turn runs at the trust level in its friend record when the peer's DID is in the A2A sense's peers file (`<state>/senses/a2a/peers.json`, or `--peers-file`). A signed message from any other DID runs at Friend at most, whatever its friend record says.
 
 To hold every peer lower, set a cap in the agent's `agent.json`, for example `"senses": {"a2a": {"enabled": true, "maxPeerTrust": "friend"}}`. A `maxPeerTrust` that can't be read counts as Friend.
+
+When a peer passes on somebody's request, its message says whose it is: the envelope's `askedBy` holds how far the sending agent trusts that person, and for a Family peer also their name, the chat they asked in and the message. The turn then runs at that trust when it is lower than the peer's own, and never higher. A message without `askedBy` is the peer's own work, or comes from a version that doesn't send it, and runs at the peer's trust.

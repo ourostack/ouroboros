@@ -47,6 +47,7 @@ fn config(audio_root: &Path) -> VoiceConfig {
 
 fn outbound(host: &MockHost, call_id: &str, key: &str, text: &str) -> OutboundParams {
     OutboundParams {
+        asked_by: None,
         meta: host.meta(),
         idempotency_key: key.into(),
         transport: TRANSPORT_PSTN.into(),

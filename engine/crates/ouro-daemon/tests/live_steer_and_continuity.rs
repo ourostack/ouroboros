@@ -875,6 +875,7 @@ fn from_sam(session: &str, friend_id: Option<&str>, text: &str) -> SenseTurnRequ
         session_id: session.into(),
         text: text.into(),
         sender: BoundSender {
+            asked_by: None,
             transport: "imessage".into(),
             external_id: SAM_PHONE.into(),
             friend_id: friend_id.map(Into::into),
@@ -1335,6 +1336,7 @@ fn after_a_handed_train_line(steps: Vec<Vec<ModelEvent>>) -> (Vec<String>, Vec<S
     w.sam_writes("k1", "find a table for tonight");
     w.gate.wait_reached(1);
     let handed = Handed {
+        asked_by: None,
         from: "cli",
         text: TRAIN,
         in_reply_to: None,
@@ -1443,6 +1445,7 @@ fn a_retried_turn_knows_whether_a_line_is_still_its_to_say() {
         w.sam_writes("k1", "find a table for tonight");
         w.gate.wait_reached(1);
         let handed = Handed {
+            asked_by: None,
             from: "cli",
             text: TRAIN,
             in_reply_to: None,
@@ -1487,6 +1490,7 @@ fn asked(request: &ouro_core::ModelRequest) -> String {
 fn a_one_word_line_is_not_called_said_for_turning_up_in_another_answer() {
     let chat = Conversation::new(&[]);
     let handed = Handed {
+        asked_by: None,
         from: "imessage:chat-iris",
         text: "Yes",
         in_reply_to: None,
@@ -1521,6 +1525,7 @@ fn a_left_out_line_comes_back_with_its_writers_trust() {
     for (trust, shown) in [(Trust::Family, true), (Trust::Friend, false)] {
         let chat = Conversation::new(&[]);
         let handed = Handed {
+            asked_by: None,
             from: "imessage:chat-iris",
             text: TRAIN,
             in_reply_to: None,

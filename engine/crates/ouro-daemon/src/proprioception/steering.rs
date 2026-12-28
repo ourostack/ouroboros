@@ -3,13 +3,15 @@
 //! [`crate::Daemon::steer_turn`] and the `steer_session` tool reach either through [`Steering`],
 //! so one session can tap another's running turn on the shoulder.
 
-use crate::OwnTurn;
 use crate::nerves::surface_usage::LedgerSink;
+use crate::proprioception::receipts;
+use crate::{OwnTurn, TurnRequest};
 use ouro_arc::Moment;
-use ouro_core::exec::Progress;
+use ouro_core::exec::{Progress, Trust};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
 use ouro_sense_host::host::Host;
 use ouro_sense_host::steer::{ActiveTurn, SteerError, SteerReceipt};
+use ouro_sense_sdk::AskedBy;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -23,6 +25,8 @@ pub struct Steering {
     read: Mutex<HashMap<(String, bool), Read>>,
     /// The tools each session's latest turn ran up to its last finished step.
     ran: Mutex<HashMap<String, Vec<String>>>,
+    /// Who began each session's latest turn, when it knows.
+    askers: Mutex<HashMap<String, Asker>>,
 }
 
 /// Journal keys, and when each happened.
@@ -36,6 +40,38 @@ struct Read {
     shown: HashMap<String, u64>,
 }
 
+/// Who began a turn, for what it sends another agent.
+#[derive(Debug, Clone)]
+pub(crate) struct Asker {
+    /// Who asked the agent whose message began it.
+    passed_on: Option<AskedBy>,
+    /// The conversation of the agent whose message began it.
+    agent: Option<String>,
+    /// The person or agent it answers, when it knows them.
+    person: Option<AskedBy>,
+}
+
+impl Asker {
+    pub(crate) fn of(req: &TurnRequest) -> Self {
+        let to = req.reply_to.as_ref();
+        let known = req.sender_name.is_some() || req.friend_id.is_some();
+        Self {
+            passed_on: req.asked_by.clone(),
+            agent: to
+                .filter(|to| to.sense == receipts::PEERS)
+                .map(|to| to.conversation_id.clone()),
+            person: known.then(|| AskedBy {
+                name: req.sender_name.clone(),
+                trust: None,
+                chat: req.transport.clone(),
+                message: to
+                    .and_then(|to| to.message_id.clone())
+                    .or_else(|| req.inbound_key.clone()),
+            }),
+        }
+    }
+}
+
 impl Steering {
     pub(crate) fn new(sense_host: Arc<Mutex<Option<Host>>>, sink: Arc<LedgerSink>) -> Self {
         Self {
@@ -44,7 +80,40 @@ impl Steering {
             sink,
             read: Mutex::new(HashMap::new()),
             ran: Mutex::new(HashMap::new()),
+            askers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Notes who began `session`'s turn, or that this turn doesn't know.
+    pub(crate) fn note_asker(&self, session: &str, asker: Option<Asker>) {
+        let mut askers = self.askers.lock().unwrap_or_else(PoisonError::into_inner);
+        match asker {
+            Some(asker) => askers.insert(session.into(), asker),
+            None => askers.remove(session),
+        };
+    }
+
+    /// Whose ask a message `session`'s turn, trusted at `trust`, sends the agent `to` passes on.
+    /// `None` when it is this agent's own work, or its answer to `to`.
+    pub(crate) fn asked_by(&self, session: &str, trust: Trust, to: &str) -> Option<AskedBy> {
+        let askers = self.askers.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = match askers.get(session) {
+            Some(Asker {
+                passed_on: Some(first),
+                ..
+            }) => first.clone(),
+            Some(asker) if asker.agent.as_deref() == Some(to) => return None,
+            Some(Asker {
+                person: Some(person),
+                ..
+            }) if trust != Trust::Own => person.clone(),
+            _ if trust.is_guest() => AskedBy::default(),
+            _ => return None,
+        };
+        Some(AskedBy {
+            trust: Some(trust.as_str().into()),
+            ..asked
+        })
     }
 
     /// Notes that `session`'s turn has run these tools so far.
