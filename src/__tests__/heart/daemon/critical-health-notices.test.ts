@@ -1,0 +1,165 @@
+import * as fs from "fs"
+import * as os from "os"
+import * as path from "path"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { CriticalHealthNotices, type CriticalHealthWakeCommand } from "../../../heart/daemon/critical-health-notices"
+import type { DaemonHealthResult, DaemonResponse } from "../../../heart/daemon/daemon"
+
+const MIN = 60_000
+const T0 = Date.parse("2026-12-10T08:00:00.000Z")
+const SENTINEL = "context-loss-sentinel:slugger"
+
+const critical = (message = "Sentinel refresh failed: lock is empty", name = SENTINEL): DaemonHealthResult => ({ name, status: "critical", message })
+const ok = (name = SENTINEL): DaemonHealthResult => ({ name, status: "ok", message: "Sentinel ready" })
+const woken = async (): Promise<DaemonResponse> => ({ ok: true, data: { decision: { executable: true } } })
+
+describe("critical health notices", () => {
+  let root: string
+  let now: number
+  let agents: string[]
+  let machineAgent: string | undefined
+  let wake: ReturnType<typeof vi.fn<(command: CriticalHealthWakeCommand) => Promise<DaemonResponse>>>
+  let notices: CriticalHealthNotices
+
+  const agentRoot = (agent: string): string => path.join(root, `${agent}.ouro`)
+  const pendingDir = (agent = "slugger"): string => path.join(agentRoot(agent), "state", "pending", "self", "inner", "dialog")
+  const stateFile = (): string => path.join(agentRoot("slugger"), "state", "critical-health.json")
+  const start = (): CriticalHealthNotices => new CriticalHealthNotices({ agents: () => agents, machineAgent: () => machineAgent, agentRoot, wake, now: () => now })
+  const notes = (agent = "slugger"): string[] => fs.existsSync(pendingDir(agent))
+    ? fs.readdirSync(pendingDir(agent)).sort().map((file) => JSON.parse(fs.readFileSync(path.join(pendingDir(agent), file), "utf-8")).content as string)
+    : []
+  const read = (): void => fs.rmSync(pendingDir(), { recursive: true, force: true })
+  const checks = async (count: number, ...results: DaemonHealthResult[]): Promise<void> => {
+    for (let i = 0; i < count; i += 1) {
+      await notices.check(results)
+      now += MIN
+    }
+  }
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "critical-health-"))
+    now = T0
+    agents = ["slugger", "ouroboros"]
+    machineAgent = "ouroboros"
+    wake = vi.fn(woken)
+    notices = start()
+  })
+  afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  it("tells the agent once when a result stays critical and once when it clears", async () => {
+    await checks(15, critical())
+    expect(notes()).toEqual([])
+    await checks(1, critical(`failed again\n${"x".repeat(400)}`))
+    expect(notes()).toHaveLength(1)
+    expect(notes()[0]).toContain(`"${SENTINEL}" has been critical for 15 min, since 2026-12-10T08:00:00.000Z`)
+    expect(notes()[0].split("\n")[1]).toMatch(/^It says: failed again x+…$/)
+    expect(wake).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ kind: "private.wake", agent: "slugger", triggerSource: "daemon-health", budgetClass: "scheduled" }))
+    read()
+
+    await checks(120, critical())
+    expect(notes()).toEqual([])
+    await checks(2, ok())
+    expect(notes()).toEqual([])
+    await checks(30, ok())
+    expect(notes()).toEqual([`The daemon's health check "${SENTINEL}" is no longer critical. It was critical from 2026-12-10T08:00:00.000Z to 2026-12-10T10:16:00.000Z, 2 h 16 min.\nIt says: Sentinel ready`])
+    expect(wake).toHaveBeenCalledTimes(2)
+    expect(notes("ouroboros")).toEqual([])
+  })
+
+  it("keeps the start time and what was told across a restart", async () => {
+    await checks(8, critical())
+    notices = start()
+    await checks(8, critical())
+    expect(notes()).toHaveLength(1)
+    expect(notes()[0]).toContain("since 2026-12-10T08:00:00.000Z")
+    read()
+    now += 3 * 60 * MIN
+    notices = start()
+    await checks(5, critical())
+    expect(notes()).toEqual([])
+    notices = start()
+    await checks(3, ok())
+    expect(notes()).toEqual([expect.stringContaining("critical from 2026-12-10T08:00:00.000Z")])
+  })
+
+  it("treats flapping as one incident and says nothing of a short one", async () => {
+    await checks(5, critical())
+    await checks(5, ok())
+    expect(notes()).toEqual([])
+    for (let i = 0; i < 20; i += 1) {
+      await checks(1, critical())
+      await checks(1, ok())
+    }
+    expect(notes()).toHaveLength(1)
+  })
+
+  it("doesn't count time nobody watched before the agent was told", async () => {
+    await checks(2, critical())
+    now += 60 * MIN
+    await checks(1, critical())
+    expect(notes()).toEqual([])
+    await checks(15, critical())
+    expect(notes()).toEqual([expect.stringContaining("since 2026-12-10T09:02:00.000Z")])
+  })
+
+  it("says when a cleared result is still a warning, and when it is no longer checked", async () => {
+    const probe = "sense-probe:mcp-canary:slugger"
+    await checks(16, critical(), critical("no answer", probe))
+    read()
+    await checks(3, { name: SENTINEL, status: "warn", message: "Sentinel watch: stale" })
+    expect(notes()).toHaveLength(2)
+    expect(notes().join("\n")).toContain(`"${SENTINEL}" is no longer critical, but still a warning.`)
+    expect(notes().join("\n")).toContain(`no longer runs the health check "${probe}"`)
+  })
+
+  it("gives a machine-wide result to the machine's agent, and to nobody when there is none", async () => {
+    await checks(16, critical("disk usage critical", "disk-space"))
+    expect(notes("ouroboros")).toEqual([expect.stringContaining('"disk-space"')])
+    expect(notes()).toEqual([])
+    machineAgent = undefined
+    await checks(16, critical("no agents", "agent-processes"))
+    expect(notes("ouroboros").join("\n")).not.toContain("agent-processes")
+  })
+
+  it("wakes the agent again hourly while its note is unread, whatever the last wake said", async () => {
+    wake.mockRejectedValueOnce(new Error("socket closed"))
+      .mockResolvedValueOnce({ ok: false, error: "no such agent" })
+      .mockResolvedValueOnce({ ok: true, message: "denied" })
+      .mockResolvedValueOnce({ ok: true })
+    await checks(16 + 4 * 60, critical())
+    expect(wake).toHaveBeenCalledTimes(5)
+    expect(new Set(wake.mock.calls.map(([command]) => command.idempotencyKey)).size).toBe(5)
+    read()
+    await checks(120, critical())
+    expect(wake).toHaveBeenCalledTimes(5)
+  })
+
+  it("tries again when the note can't be queued, and other agents still hear", async () => {
+    fs.mkdirSync(path.join(agentRoot("slugger"), "state"), { recursive: true })
+    fs.writeFileSync(path.join(agentRoot("slugger"), "state", "pending"), "in the way")
+    await checks(17, critical(), critical("offline", "context-loss-sentinel:ouroboros"))
+    expect(notes("ouroboros")).toHaveLength(1)
+    fs.rmSync(path.join(agentRoot("slugger"), "state", "pending"))
+    await checks(1, critical())
+    expect(notes()).toEqual([expect.stringContaining("since 2026-12-10T08:00:00.000Z")])
+  })
+
+  it("still tells the agent once when its state can't be saved", async () => {
+    fs.mkdirSync(stateFile(), { recursive: true })
+    await checks(40, critical())
+    expect(notes()).toHaveLength(1)
+  })
+
+  it.each([
+    ["not an object", "[]"],
+    ["another version", JSON.stringify({ schemaVersion: 2 })],
+    ["bad fields", JSON.stringify({ schemaVersion: 1, incidents: { [SENTINEL]: { since: "yesterday" } }, unread: [3], wakes: "x", lastWakeAt: 4, wokenFor: 5 })],
+    ["missing fields", JSON.stringify({ schemaVersion: 1 })],
+  ])("starts afresh from saved state that is %s", async (_label, text) => {
+    fs.mkdirSync(path.dirname(stateFile()), { recursive: true })
+    fs.writeFileSync(stateFile(), text)
+    await checks(16, critical())
+    expect(notes()).toHaveLength(1)
+  })
+})

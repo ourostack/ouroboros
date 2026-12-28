@@ -198,6 +198,17 @@ async function evaluatePolicy(
     }
   }
   if (
+    request.triggerSource === "daemon-health"
+    && request.origin === "daemon.private.wake"
+    && hasNonEmptyOriginRef(originRefs, "health-notice")
+    && hasOriginRef(originRefs, "daemon-entry", "health-monitor")
+  ) {
+    return {
+      result: "allow",
+      reason: "a daemon health result needs attention",
+    }
+  }
+  if (
     request.triggerSource === "operator-cli"
     && hasOriginRef(originRefs, "cli-command", "ouro msg")
     && hasNonEmptyOriginRef(originRefs, "daemon-receipt")

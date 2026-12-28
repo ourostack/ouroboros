@@ -309,6 +309,22 @@ describe("private-runtime policy and ledger", () => {
     }
   })
 
+  it("allows a health notice's wake only with the note and the health monitor's reference (#4336)", async () => {
+    const privateRuntime = await loadPrivateRuntime()
+    const deps = { ...policyDeps(), evaluatePolicy: undefined }
+    const note = { kind: "health-notice", id: "1-abc.json" }
+    const monitor = { kind: "daemon-entry", id: "health-monitor" }
+    const decide = (origin: string, originRefs: Array<{ kind: string; id: string }>) =>
+      privateRuntime.requestPrivateTurnDecision(privateTurnRequest({ origin, originRefs, triggerSource: "daemon-health" }), deps)
+    for (const [origin, refs] of [
+      ["daemon.private.wake", [note]],
+      ["daemon.private.wake", [monitor]],
+      ["daemon.private.wake", [{ ...note, id: " " }, monitor]],
+      ["habit.poke", [note, monitor]],
+    ] as const) await expect(decide(origin, [...refs])).resolves.toMatchObject({ result: "deny", deniedReason: "default policy deny" })
+    await expect(decide("daemon.private.wake", [note, monitor])).resolves.toMatchObject({ result: "allow", executable: true, reason: "a daemon health result needs attention" })
+  })
+
   it("allows a filed letter's wake only with the letter and the daemon's filing refs (2026-11-26)", async () => {
     const privateRuntime = await loadPrivateRuntime()
     const deps = policyDeps()

@@ -11,6 +11,7 @@ import { registerGlobalLogSink } from "../../nerves/index"
 import { FileMessageRouter } from "./message-router"
 import { HealthMonitor, readDiskFreeBytes, readDiskUsagePercent } from "./health-monitor"
 import { OwnerChannelOutageWatcher, lazyOwnerAlertRoutes } from "./owner-channel-outage"
+import { CriticalHealthNotices } from "./critical-health-notices"
 import {
   DaemonHealthWriter,
   createHealthNervesSink,
@@ -481,8 +482,22 @@ const ownerChannelOutageWatcher = new OwnerChannelOutageWatcher({
   displayName: (agent) => { try { return loadAgentConfig({ agentName: agent, agentRoot: path.join(getAgentBundlesRoot(), `${agent}.ouro`) }).displayName ?? agent } catch { return agent } },
 })
 
+// Agents stopped here because another machine runs them; nothing here should wake them.
+const displacedAgents = new Set<string>()
+const agentsHere = (): string[] => managedAgents.filter((agent) => !displacedAgents.has(agent))
+
+// Tells the agent when a health result stays critical, and when it clears (critical-health-notices.ts).
+const criticalHealthNotices = new CriticalHealthNotices({
+  agents: agentsHere,
+  machineAgent: () => schedulerAgentAmong(agentsHere()) ?? undefined,
+  agentRoot: (agent) => path.join(getAgentBundlesRoot(), `${agent}.ouro`),
+  wake: (command) => sendDaemonCommand(socketPath, command),
+})
+
 const healthMonitor = new HealthMonitor({
-  afterChecks: (results) => ownerChannelOutageWatcher.check(results),
+  afterChecks: async (results) => {
+    await Promise.all([ownerChannelOutageWatcher.check(results), criticalHealthNotices.check(results)])
+  },
   processManager,
   scheduler,
   diskUsagePercent: () => readDiskUsagePercent(getAgentBundlesRoot()),
@@ -498,6 +513,7 @@ const healthMonitor = new HealthMonitor({
       bundlesRoot: getAgentBundlesRoot(),
     })
     for (const agent of homes.displaced) {
+      displacedAgents.add(agent)
       void processManager.displaceAgent(agent, `${agent} is homed on another machine`).catch(() => undefined)
     }
     // Presence: follow the roster's owners for shared senses, habits and awaits.

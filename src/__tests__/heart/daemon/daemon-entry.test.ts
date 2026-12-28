@@ -1922,6 +1922,8 @@ describe("daemon entrypoint", () => {
     vi.doMock("../../../heart/context-loss-sentinel", () => ({
       refreshContextLossSentinel,
     }))
+    const sendDaemonCommand = vi.fn(async () => ({ ok: true, data: { decision: { executable: true } } }))
+    vi.doMock("../../../heart/daemon/socket-client", () => ({ sendDaemonCommand }))
     vi.doMock("../../../nerves/runtime", () => ({ emitNervesEvent }))
     vi.doMock("../../../heart/daemon/runtime-logging", () => ({ configureDaemonRuntimeLogger }))
 
@@ -1944,6 +1946,7 @@ describe("daemon entrypoint", () => {
 
     const healthOptions = healthMonitorCtor.mock.calls[0]?.[0] as {
       sentinelChecker?: (resultsSoFar?: unknown[]) => Promise<Array<{ name: string; status: string; message: string }>>
+      afterChecks?: (results: unknown[]) => Promise<void>
     }
     expect(typeof healthOptions.sentinelChecker).toBe("function")
 
@@ -2002,6 +2005,27 @@ describe("daemon entrypoint", () => {
       },
       { name: "agent-home", status: "ok", message: "every running agent is homed here" },
     ])
+
+    // #4336: a Sentinel that keeps failing reaches its own agent, not only the daemon's log.
+    const notesFor = (agent: string): string[] => {
+      const dir = path.join(bundlesRoot, `${agent}.ouro`, "state", "pending", "self", "inner", "dialog")
+      return fs.existsSync(dir) ? fs.readdirSync(dir).map((file) => JSON.parse(fs.readFileSync(path.join(dir, file), "utf-8")).content as string) : []
+    }
+    const checkEveryMinute = async (minutes: number): Promise<void> => {
+      for (let i = 0; i < minutes; i += 1) {
+        clock += 60_000
+        await healthOptions.afterChecks!(await healthOptions.sentinelChecker!())
+      }
+    }
+    let clock = Date.parse("2026-12-10T08:00:00.000Z")
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock)
+    await checkEveryMinute(30)
+    expect(notesFor("slugger")).toEqual([expect.stringContaining("Sentinel refresh failed: sentinel exploded")])
+    expect(notesFor("slugger")[0]).toContain("since 2026-12-10T08:01:00.000Z")
+    expect(notesFor("ouroboros")).toEqual([expect.stringContaining("Sentinel refresh failed: offline")])
+    expect(sendDaemonCommand).toHaveBeenCalledTimes(2)
+    expect(sendDaemonCommand).toHaveBeenCalledWith("/tmp/ouroboros-daemon.sock", expect.objectContaining({ kind: "private.wake", agent: "slugger", triggerSource: "daemon-health" }))
+    nowSpy.mockRestore()
 
     argvSpy.mockRestore()
 
