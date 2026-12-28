@@ -516,14 +516,12 @@ fn main() -> ExitCode {
                     {
                         return Err("a suppressed final answer reached the judge".into());
                     }
-                    if scene.case == "lost"
-                        && (!row(scene, &good, "control").cells[1].ends_with("question-mark:yes")
-                            || !row(scene, &bad, "control").cells[1].ends_with("question-mark:no"))
-                    {
-                        return Err(
-                            "the question marker did not reflect the delivered reply".into()
-                        );
-                    }
+                }
+                if scene.case == "lost"
+                    && (!row(scene, &good, "control").cells[1].ends_with("question-mark:yes")
+                        || !row(scene, &bad, "control").cells[1].ends_with("question-mark:no"))
+                {
+                    return Err("the question marker did not reflect the delivered reply".into());
                 }
                 table.round(&name, "scripted", &|| Ok(row(scene, &good, "control only")));
                 continue;
