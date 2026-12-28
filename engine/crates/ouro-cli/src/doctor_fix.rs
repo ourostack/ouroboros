@@ -3,8 +3,9 @@
 //!
 //! Each repair is small, repeatable and keeps every byte that was there:
 //! - create a missing `state/media` or `state/senses` folder, private to this user;
-//! - on Unix, take group and other access off those folders, the `state/sense-tokens` folder and
-//!   each token in it (0700 folders, 0600 tokens), without reading a token;
+//! - on Unix, take group and other access off those folders, `state/` itself, its database and the
+//!   folders with conversations and job output, the `state/sense-tokens` folder and each token in
+//!   it (0700 folders, 0600 files), without reading any of them;
 //! - put a minimal frontmatter block (`title`, `status: paused`) in front of a habit file that has
 //!   none, so the loader reads it as a habit that does not run until someone turns it on.
 //!
@@ -23,6 +24,8 @@ use crate::ax::{
 };
 use crate::doctor_report::Line;
 use ouro_arc::is_operational_habit_file;
+#[cfg(unix)]
+use ouro_core::private_files::{OTHERS, open_to_others};
 use ouro_daemon::Daemon;
 use ouro_mind::diagnostics::codes::HABIT_FRONTMATTER_MISSING;
 use ouro_mind::{Diagnostic, RepairActor, Severity};
@@ -33,19 +36,21 @@ use std::path::{Path, PathBuf};
 
 const STATE_DIR_MISSING: &str = "state_dir_missing";
 const STATE_DIR_PERMISSIONS_LOOSE: &str = "state_dir_permissions_loose";
+pub(crate) const STATE_PERMISSIONS_LOOSE: &str = "state_permissions_loose";
 const STATE_DIR_NOT_A_DIRECTORY: &str = "state_dir_not_a_directory";
 const STATE_DIR_UNREADABLE: &str = "state_dir_unreadable";
 const SENSE_TOKEN_PERMISSIONS_LOOSE: &str = "sense_token_permissions_loose";
 
 /// The codes this module repairs or explains path by path; `skipped_manual` lists every other
 /// finding as it is.
-const HANDLED: [&str; 6] = [
+const HANDLED: [&str; 7] = [
     HABIT_FRONTMATTER_MISSING,
     STATE_DIR_MISSING,
     STATE_DIR_PERMISSIONS_LOOSE,
     STATE_DIR_NOT_A_DIRECTORY,
     STATE_DIR_UNREADABLE,
     SENSE_TOKEN_PERMISSIONS_LOOSE,
+    STATE_PERMISSIONS_LOOSE,
 ];
 
 /// The folders under `state/` that senses save the owner's media and staged files into.
@@ -154,7 +159,10 @@ impl Scan {
             scan.private_dir(root, rel);
         }
         #[cfg(unix)]
-        scan.sense_tokens(root);
+        {
+            scan.private_state(root);
+            scan.sense_tokens(root);
+        }
         scan.habits(root);
         scan
     }
@@ -241,6 +249,80 @@ impl Scan {
             path: rel.to_string(),
             finding,
             why: "something else is in the folder's place, and moving it could lose what it holds",
+        });
+    }
+
+    /// The daemon closes these when it starts, so one that is open is an agent that hasn't started
+    /// since, or a file this user can't change.
+    #[cfg(unix)]
+    fn private_state(&mut self, root: &Path) {
+        let state = under(root, "state");
+        for rel in ouro_arc::PRIVATE_STATE {
+            let path = under(root, rel);
+            if path.is_symlink() {
+                self.linked_state(rel, &path);
+                continue;
+            }
+            // Nobody else gets past a closed `state/`, and what is behind a linked one is left.
+            if rel != "state" && open_to_others(&state).is_none() {
+                continue;
+            }
+            let Some(from) = open_to_others(&path) else {
+                continue;
+            };
+            let to = from & !OTHERS;
+            self.finding(
+                Severity::Warning,
+                STATE_PERMISSIONS_LOOSE,
+                format!(
+                    "{rel} has mode {}, so other accounts on this machine may be able to read this agent's conversations or job output",
+                    octal(from)
+                ),
+                format!("Run `{TOOL_NAME} doctor --fix` to set it to {}.", octal(to)),
+            );
+            self.repairs.push(Repair {
+                code: STATE_PERMISSIONS_LOOSE,
+                path: rel.to_string(),
+                action: Action::Chmod { from, to },
+            });
+        }
+    }
+
+    /// Any of these may be a link to another disk. The daemon closes the folder `state/` leads to;
+    /// one another entry leads to may be shared, so closing it is the owner's to do.
+    #[cfg(unix)]
+    fn linked_state(&mut self, rel: &str, path: &Path) {
+        let Ok(target) = path.canonicalize() else {
+            return;
+        };
+        let Some(from) = open_to_others(&target) else {
+            return;
+        };
+        let to = octal(from & !OTHERS);
+        let finding = Diagnostic::new(
+            Severity::Warning,
+            STATE_PERMISSIONS_LOOSE,
+            format!(
+                "{rel} links to {}, which has mode {}, so other accounts on this machine may be able to read this agent's conversations or job output",
+                target.display(),
+                octal(from)
+            ),
+            RepairActor::AgentRunnable,
+            if rel == "state" {
+                format!(
+                    "Set the folder it links to, to mode {to}, or restart the daemon, which does."
+                )
+            } else {
+                format!(
+                    "Set what it links to, to mode {to}. If others need that place, link to one only this account can open."
+                )
+            },
+        );
+        self.diagnostics.push(finding.clone());
+        self.skipped.push(Skipped {
+            path: rel.into(),
+            finding,
+            why: "it is a link, and `--fix` leaves what it leads to as it is",
         });
     }
 
@@ -516,7 +598,11 @@ fn apply(root: &Path, repair: &Repair) -> io::Result<()> {
     match &repair.action {
         Action::CreateDir => create_private_dir(&path),
         #[cfg(unix)]
-        Action::Chmod { to, .. } => set_mode(&path, *to),
+        Action::Chmod { to, .. } => match set_mode(&path, *to) {
+            // The files beside a database go when its last connection closes.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            set => set,
+        },
         Action::AddFrontmatter {
             original, bytes, ..
         } => replace_file(&path, original, bytes),

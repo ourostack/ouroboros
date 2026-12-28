@@ -16,7 +16,7 @@
 use crate::error::{ArcError, Result, io_err};
 use crate::schedule::utc_from_ms;
 use crate::store::{ArcStore, SQLITE_BUSY_TIMEOUT};
-use ouro_core::{Clock, OsRng, SystemClock, random_hex};
+use ouro_core::{Clock, OsRng, SystemClock, private_files, random_hex};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -125,7 +125,7 @@ impl ArcStore {
         }
         let _one_at_a_time = lock_backups();
         let dir = self.backups_dir();
-        fs::create_dir_all(&dir).map_err(|e| io_err(&dir, e))?;
+        private_files::create_dir(&dir).map_err(|e| io_err(&dir, e))?;
         let dest = unused_backup_path(&dir, now_ms)?;
         let backup = self.write_backup(&dest, now_ms)?;
         let (pruned, prune_errors) = prune(&dir, &backup.path, keep);
@@ -191,7 +191,7 @@ impl ArcStore {
                 "`{shown}` already exists; a backup never replaces a file"
             )));
         }
-        fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+        private_files::create_dir(dir).map_err(|e| io_err(dir, e))?;
         Ok(absolute)
     }
 }
@@ -248,6 +248,8 @@ fn copy_live(live: &Path, out: &Path) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    // `VACUUM INTO` accepts an empty file, and leaves its mode alone.
+    private_files::create_file(out).map_err(|e| io_err(out, e))?;
     conn.execute("VACUUM INTO ?1", [target])?;
     conn.close().map_err(|(_, e)| ArcError::from(e))
 }

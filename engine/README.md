@@ -249,6 +249,8 @@ On Unix, foreground commands, background jobs and `wake_on` watches start with `
 
 A task switched off (`enabled: false`) on one copy is off on that copy only. Cancelling it ends it on all of them.
 
+**Who can read an agent's files.** Whatever umask it was started with, the daemon keeps `state/` at `0700`, which closes everything in it to other accounts, and makes its database, job logs, exit files and conversations `0600`. When it starts, it closes `state/`, the database and the folders that hold these if an older version left them open, and `ouro-v2 doctor` is red while others can still get at one. If one of them is a link to a place others can open, `doctor` names that place and leaves it to you. MCP servers keep the daemon's umask.
+
 **A copied database.** You can set a new machine up from a copy of another's `state/ouro.db`. The database remembers the machine it was on, so the daemon that opens the copy leaves the old tasks, jobs, watches and unfinished turns to that machine. On iMessage and mail the copies settle who answers what is still owed. Elsewhere, a message the old machine was in the middle of answering, or had failed to answer, follows its sense: once that sense has been off there for 3 minutes, or that machine has been silent as long, the new machine answers, unless an answer may already have gone out. The old machine drops an answer it could not send once the new one has given one. For this to work:
 
 - Update the first machine, and let its daemon start once, before you copy the database. An older build doesn't write down which machine it is.

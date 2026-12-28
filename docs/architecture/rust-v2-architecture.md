@@ -335,6 +335,8 @@ ouroboros: 1 red
 
 - **`ouro-v2 doctor --fix`** makes the bundle-hygiene repairs that are safe without asking: it creates a missing `state/media` or `state/senses` folder, makes those folders and the sense tokens private on Unix (`0700` folders, `0600` tokens, without reading a token), and puts `title` and `status: paused` frontmatter in front of a habit file that has none, so it loads as a habit that does not run until someone turns it on. Every byte already there is kept. `data.fix` lists each repair and every finding left for someone else, and `--fix --dry-run` lists the repairs in `data.fix.planned` and writes nothing. Credentials, token contents and `state/ouro.db` are never read or written.
 
+- On Unix it also closes `state/`, its database and the folders with conversations and job output to other accounts, without reading them. The daemon does the same when it starts, and doctor's `privacy` line is red while one is open.
+
 ## Deterministic Verification (`ouro-eval` & `ouro-sim`)
 
 Ouroboros Rust v2 verifies its harness invariants deterministically without live API keys or wall-clock sleeps:
