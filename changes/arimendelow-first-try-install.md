@@ -1,0 +1,1 @@
+The first install of ouro-v2 no longer fails when GitHub's limit on requests is used up or the computer is offline. It installs the release it was unpacked from and says so. When `ouro-v2 update` does have to stop for that limit, it says when to try again.
