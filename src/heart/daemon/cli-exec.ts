@@ -1370,7 +1370,7 @@ async function listV1Models(agent: string, args: string[], deps: OuroCliDeps): P
 }
 
 /** Runs a command ouro-v2 does, on the agent named or picked, and leaves the output and exit code to ouro-v2. */
-async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>, deps: OuroCliDeps): Promise<string> {
+async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>, deps: OuroCliDeps): Promise<string> {
   const { name } = command
   const namesBundle = command.args.some((word) => word === "--bundle" || word.startsWith("--bundle="))
   const forMachine = CLI_COMMANDS.find((declared) => declared.name === name)?.v2 === "machine"
@@ -1388,7 +1388,7 @@ async function handToV2(command: Extract<OuroCliCommand, { kind: "v2.run" | "v2.
   return ""
 }
 
-async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" }>, deps: OuroCliDeps): Promise<string | undefined> {
+async function agentForV2Command({ name, args, agent: named }: Extract<OuroCliCommand, { kind: "v2.run" | "v2.read" | "v2.keep" }>, deps: OuroCliDeps): Promise<string | undefined> {
   const here = await listCliAgents(deps)
   const onV2 = here.filter((agent) => runsOnV2(agent, deps))
   // `models` lists for agents on v1 too, and changes the model only for those on ouro-v2.
@@ -2495,7 +2495,7 @@ async function installPortableGitForCli(deps: OuroCliDeps, force: boolean): Prom
 // ── toDaemonCommand ──
 
 function toDaemonCommand(command: Exclude<ResolvedOuroCliCommand, import("../shepherd/operations").ShepherdOperation | { kind: "shepherd.chat" }
- | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
+ | { kind: "daemon.up" } | { kind: "daemon.dev" } | { kind: "daemon.logs.prune" } | { kind: "hatch.start" } | AuthCliCommand | AuthVerifyCliCommand | ProviderCliCommand | RepairCliCommand | VaultCliCommand | DnsCliCommand | FriendCliCommand | A2ACliCommand | GatewayServeCliCommand | A2AClientCliCommand | WhoamiCliCommand | VoiceCliCommand | SessionCliCommand | ThoughtsCliCommand | ChangelogCliCommand | RollbackCliCommand | VersionCliCommand | SelfUpdateCliCommand | { kind: "update" } | AttentionCliCommand | PrivateDecisionsCliCommand | PrivateStatusCliCommand | WorkCardCliCommand | WorkSentinelCliCommand | NervesReviewCliCommand | McpServeCliCommand | AcpServeCliCommand | McpCanaryCliCommand | McpDoctorCliCommand | SetupCliCommand | HookCliCommand | HabitLocalCliCommand | DeskCliCommand | DeskAdminCliCommand | MigrateToDeskCliCommand | DoctorCliCommand | RsvpCliCommand | CloneCliCommand | SyncCliCommand | HelpCliCommand | { kind: "bluebubbles.replay" } | { kind: "bluebubbles.context-smoke" } | { kind: "bluebubbles.host" } | { kind: "bluebubbles.host.collect" } | { kind: "connect" } | { kind: "account.ensure" } | { kind: "mail.backfill-indexes" } | { kind: "mail.sync-cache" } | { kind: "mail.sweep-orphans" } | { kind: "plugin.install" } | { kind: "plugin.list" } | { kind: "plugin.remove" } | { kind: "agent.move" } | { kind: "presence.join" } | { kind: "presence.handoff" } | { kind: "presence.status" } | { kind: "presence.failover" } | { kind: "presence.location" } | { kind: "sanctuary.git-exclude" } | { kind: "service.install" } | { kind: "service.uninstall" } | { kind: "self-update.enable" } | { kind: "self-update.disable" } | { kind: "self-update.status" } | { kind: "git.install" } | { kind: "git.status" } | { kind: "v2.run" | "v2.read" | "v2.keep" } | { kind: "mailbox.action" } | { kind: "mailbox.handle.set" }>): DaemonCommand {
   if (command.kind === "habit.probe") {
     return {
       kind: "habit.probe",
@@ -8702,7 +8702,7 @@ export async function runOuroCli(args: string[], deps: OuroCliDeps = createDefau
   }
   let command: ResolvedOuroCliCommand = resolvedCommand.command
 
-  if (command.kind === "v2.run" || command.kind === "v2.read") return handToV2(command, deps)
+  if (command.kind === "v2.run" || command.kind === "v2.read" || command.kind === "v2.keep") return handToV2(command, deps)
   refuseV1Only(command, deps)
 
   if ((command.kind === "mcp-serve" || command.kind === "acp-serve") && runsOnV2(command.agent, deps)) return serveFromV2(command, deps)

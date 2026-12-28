@@ -45,6 +45,7 @@ mod serve_v1;
 mod startup;
 mod sync;
 mod time_turns;
+mod undo;
 pub mod updater;
 
 use ax::{
@@ -355,7 +356,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "mind",
         aliases: &[],
-        summary: "Look at the daemon from outside it, as the job `up` writes does every minute: one that runs and doesn't answer, or whose timers stopped, three looks running is stopped and started again, and a build that freezes twice in ten minutes is first put back. A daemon that isn't running is left alone",
+        summary: "Look at the daemon from outside it, as the job `up` writes does every minute: one that runs and doesn't answer, or whose timers stopped, three looks running is stopped and started again, and a build that freezes twice in ten minutes is first put back. A daemon that isn't running is left alone. It also undoes a change set with `undo-later` that nobody confirmed",
         effect: AxEffect::Private,
         read_only: false,
         protocol: false,
@@ -370,7 +371,12 @@ const COMMANDS: &[Command] = &[
                 "Seconds the daemon has to answer each look, 1 to 120 (default: 30)",
             ),
         ],
-        refusals: &["bundle_unreadable", "restart_failed", "unsupported_target"],
+        refusals: &[
+            "bundle_unreadable",
+            "restart_failed",
+            "undo_failed",
+            "unsupported_target",
+        ],
         example: "ouro-v2 mind --agent me --json",
     },
     Command {
@@ -396,6 +402,55 @@ const COMMANDS: &[Command] = &[
             "hatch_unfinished",
         ],
         example: "ouro-v2 hatch --answers ./answers.json --json",
+    },
+    Command {
+        name: "undo-later",
+        aliases: &[],
+        summary: "Before a change that could cut you off, such as a setting, a restart or the network, set how to undo it. Unless `undo-later keep` confirms the change in time, the undo runs, even with the daemon down, and you are told. After the machine restarts, that waits until its user is logged in",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "command",
+            description: "The shell command that puts things back, quoted as one word. It runs in this folder with this PATH, and again while it fails, so it must be safe to repeat. Leave the daemon out of it: one the change stopped is started again, and one that started with the change is restarted",
+            required: true,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[
+            BUNDLE,
+            AGENT,
+            Flag::str_req(
+                "what",
+                "The change in a few words, shown when it is confirmed or undone; leave logins out",
+            ),
+            Flag::number(
+                "minutes",
+                1,
+                undo::MOST_MINUTES,
+                "Minutes until it is undone, 1 to 1440 (default: 5)",
+            ),
+        ],
+        refusals: &["bundle_unreadable", "undo_not_set", "unsupported_target"],
+        example: "ouro-v2 undo-later \"cp state/agent.json.saved agent.json\" --what \"a new model\"",
+    },
+    Command {
+        name: "undo-later keep",
+        aliases: &[],
+        summary: "Confirm a change once you have seen it work, so it isn't undone",
+        effect: AxEffect::Private,
+        read_only: false,
+        protocol: false,
+        args: &[Arg {
+            name: "number",
+            description: "The number `undo-later` gave; not needed when only one change waits",
+            required: false,
+            rest: false,
+            listed_by: None,
+        }],
+        flags: &[BUNDLE, AGENT],
+        refusals: &["bundle_unreadable", "undo_not_kept"],
+        example: "ouro-v2 undo-later keep 1",
     },
     Command {
         name: "connect-messages",
@@ -3316,6 +3371,7 @@ fn after(sentence: &str) -> String {
 
 fn run_down(daemon: &Daemon) -> ExecResult {
     let root = daemon.bundle().root();
+    undo::stays_down(root);
     let agent = &daemon.bundle().agent.name;
     let answered = !matches!(Reached::look(root, SOON), Reached::Gone);
     let systemd_unit = match startup::stop(agent, root) {
@@ -5053,6 +5109,14 @@ fn execute(
     // Before the bundle is opened: a frozen daemon may hold its database.
     if p.command == "mind" {
         return Ok(minder::command(&bundle_dir, flag(p, "wait")));
+    }
+    if p.command == "undo-later" {
+        let undo = arg(p, "command").unwrap_or_default();
+        let what = flag(p, "what").unwrap_or_default();
+        return Ok(undo::command(&bundle_dir, undo, what, flag(p, "minutes")));
+    }
+    if p.command == "undo-later keep" {
+        return Ok(undo::keep_cli(&bundle_dir, arg(p, "number")));
     }
     let daemon = match Daemon::open(&bundle_dir) {
         Ok(d) => d,
