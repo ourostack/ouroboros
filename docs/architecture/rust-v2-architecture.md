@@ -78,7 +78,7 @@ The Control API listens on loopback only. `ouro-v2 up` writes its address and be
 | `POST /v1/turns/:session/steer` | Sends guidance to the turn running in that session (`202`, or `409 not_steerable`) |
 | `POST /v1/turns/:session/cancel` | Stops the turn running in that session at its current step, whether the Control API or the daemon started it (a habit, a resumed approval); `cancelled` says whether one stopped. A sense's turn cannot be stopped this way yet. `ouro-v2 cancel --agent <agent> --session <id>` calls it |
 | `POST /v1/backup` | Takes an online backup of `state/ouro.db` (optional `keep`) |
-| `GET /v1/obligations` | Open promises |
+| `GET /v1/obligations` | Open promises, and in `cares_page` what the agent cares about: the `text` of its `cares.md` without the settings at the top (empty when there is none), or an `error` when the page can't be read |
 | `GET /v1/senses`, `POST /v1/senses/:id/send` | Connected senses, or a proactive message through one |
 | `GET /v1/approvals`, `POST /v1/approvals/:id/decide` | Approvals waiting, or a decision bound to the approval's digest |
 | `POST /v1/actions/restart` | Hands a restart of the daemon and its senses to a launchd job (`409 restart_unavailable` when no LaunchAgent runs them). `ouro-v2 restart --agent <agent>` calls it. The job stops every other `ouro-v2 up` on the bundle, found in the process list, and stays until a daemon answers |

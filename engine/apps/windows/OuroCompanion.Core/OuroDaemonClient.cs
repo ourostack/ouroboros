@@ -124,10 +124,12 @@ public sealed class OuroDaemonClient
                 ReadContinuityList(raw, "habits", "habit"),
                 scheduled,
                 ReadContinuityList(raw, "episodes", "episode"),
-                ReadContinuityList(raw, "cares", "care"));
+                OuroJson.Obj(raw, "cares_page") is { } page
+                    ? new OuroCaresPage(OuroJson.Str(page, "text"), OuroJson.Str(page, "error"))
+                    : new OuroCaresPage());
         }
         if (raw.ValueKind == JsonValueKind.Array)
-            return new OuroContinuitySnapshot(ParseObligations(raw, null), [], [], [], []);
+            return new OuroContinuitySnapshot(ParseObligations(raw, null), [], [], [], new OuroCaresPage());
         throw OuroDaemonException.InvalidResponse("Ouro's obligations weren't in the shape the companion expects. Update Ouro and the companion together.");
     }
 

@@ -445,6 +445,11 @@ fn export_is_byte_identical_for_identical_state() {
         "fulfilled obligations are not open"
     );
     assert!(summary.contains("- `obl-i` [open] I multiline\n"));
+    assert!(t1.contains_key("cares/care-9.json"));
+    assert!(
+        !summary.contains("care"),
+        "what the agent cares about is its cares.md, not these old records"
+    );
 
     // A second export writes nothing.
     let again = export_snapshots(&s1, b1.path()).unwrap();

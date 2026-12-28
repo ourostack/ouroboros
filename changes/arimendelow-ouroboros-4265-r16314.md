@@ -1,0 +1,1 @@
+- The Mac and Windows companions show what your agent cares about now: the page it keeps for itself, `cares.md`, read-only. The count of old care records is gone, and `arc/SUMMARY.md` no longer lists them. An agent on an older version doesn't send the page, and the companion says so.

@@ -109,7 +109,8 @@ public final class OuroCompanionState {
     public private(set) var habits: [OuroContinuityItem] = []
     public private(set) var scheduledTasks: [OuroContinuityItem] = []
     public private(set) var episodes: [OuroContinuityItem] = []
-    public private(set) var cares: [OuroContinuityItem] = []
+    /// `nil` until Ouro first answers.
+    public private(set) var caresPage: OuroCaresPage?
     public private(set) var senses: [OuroSense] = []
     public private(set) var imessageHealth: OuroIMessageHealth?
     /// The errors and warnings from Ouro's doctor check, most severe first; loaded when Ouro reports any.
@@ -188,12 +189,8 @@ public final class OuroCompanionState {
         max(episodes.count, status?.state?.recordCount("episodes") ?? 0)
     }
 
-    public var caresCount: Int {
-        max(cares.count, status?.state?.recordCount("cares") ?? 0)
-    }
-
     public var continuityTotalCount: Int {
-        obligationsCount + habitsCount + scheduledTasksCount + episodesCount + caresCount
+        obligationsCount + habitsCount + scheduledTasksCount + episodesCount
     }
 
     /// Senses that need the person: an error or missing setup, or a sense that's on but not connected.
@@ -333,7 +330,7 @@ public final class OuroCompanionState {
             habits = value.habits
             scheduledTasks = value.scheduledTasks
             episodes = value.episodes
-            cares = value.cares
+            caresPage = value.caresPage
         case .failure(let error):
             failures.append("obligations (\(error.localizedDescription))")
         }

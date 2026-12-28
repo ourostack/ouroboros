@@ -605,7 +605,6 @@ public struct OuroCompanionView: View {
                     OuroBadge("Habits \(state.habitsCount)", tone: .secondary, variant: .soft)
                     OuroBadge("Scheduled \(state.scheduledTasksCount)", tone: .secondary, variant: .soft)
                     OuroBadge("Episodes \(state.episodesCount)", tone: .secondary, variant: .soft)
-                    OuroBadge("Cares \(state.caresCount)", tone: .secondary, variant: .soft)
                 }
 
                 OuroTabs("Continuity sections", selection: $continuityTab, tabs: [
@@ -648,15 +647,16 @@ public struct OuroCompanionView: View {
                         }
                     case .cares:
                         VStack(alignment: .leading, spacing: 14) {
-                            continuityCard(
-                                title: "Cares",
-                                description: "People, projects and priorities Ouro is minding.",
-                                items: state.cares,
-                                totalCount: state.caresCount,
-                                emptyTitle: "No cares recorded",
-                                emptyImage: "heart",
-                                unavailableSingular: "care"
-                            )
+                            OuroCard("What Ouro cares about", description: "Ouro's own page. Only Ouro writes it.") {
+                                if let note = state.caresPage == nil ? "Ouro hasn't sent this page yet." : state.caresPage?.note {
+                                    Text(note)
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    MarkdownMessageView(text: state.caresPage?.text ?? "")
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
                             continuityCard(
                                 title: "Episodes",
                                 description: "Recent moments Ouro remembers.",

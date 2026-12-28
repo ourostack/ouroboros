@@ -120,7 +120,7 @@ fn section(out: &mut String, title: &str, kind: &str, records: &[Record]) {
     out.push('\n');
 }
 
-fn summary(outward: &[Record], inner: &[Record], cares: &[Record]) -> String {
+fn summary(outward: &[Record], inner: &[Record]) -> String {
     let mut out = String::from(
         "# Arc summary\n\nGenerated from the live store by `ouro-arc`; edit records, not this file.\n\n",
     );
@@ -136,7 +136,6 @@ fn summary(outward: &[Record], inner: &[Record], cares: &[Record]) -> String {
         KIND_OBLIGATIONS_INNER,
         inner,
     );
-    section(&mut out, "Open cares", KIND_CARES, cares);
     out
 }
 
@@ -179,11 +178,7 @@ fn collect(store: &ArcStore) -> Result<BTreeMap<String, Content>> {
         let get = |k: &str| lists.get(k).unwrap_or(&empty);
         files.insert(
             SUMMARY_FILE.to_string(),
-            Content::Text(summary(
-                get(KIND_OBLIGATIONS),
-                get(KIND_OBLIGATIONS_INNER),
-                get(KIND_CARES),
-            )),
+            Content::Text(summary(get(KIND_OBLIGATIONS), get(KIND_OBLIGATIONS_INNER))),
         );
         Ok(files)
     })

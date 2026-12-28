@@ -1292,7 +1292,10 @@ fn dispatch_http(state: &Arc<ServerState>, req: &HttpReq, client: &TcpStream) ->
             }
         }
         ("GET", ["v1", "obligations"]) => match state.daemon.obligations_snapshot() {
-            Ok(data) => HttpResp::json(200, "OK", &data),
+            Ok(mut data) => {
+                data["cares_page"] = state.daemon.cares_page();
+                HttpResp::json(200, "OK", &data)
+            }
             Err(e) => HttpResp::err(500, "Internal Server Error", e.code(), &e.to_string()),
         },
         ("POST", ["v1", "mcp", "sign-ins"]) => {

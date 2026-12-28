@@ -4218,6 +4218,21 @@ impl Daemon {
         Ok(json!({"outward": outward, "inner": inner, "total": total}))
     }
 
+    /// What the agent cares about, as it wrote it in `cares.md`, for the companions: `{"text"}`
+    /// without the settings at the top (empty when it has written nothing), or `{"error"}` when
+    /// the page is there but can't be read.
+    pub(crate) fn cares_page(&self) -> Value {
+        match std::fs::read_to_string(self.bundle().root().join("cares.md")) {
+            Ok(page) => {
+                let text =
+                    ouro_mind::bundle::split_frontmatter(&page).map_or(page, |(_, body)| body);
+                json!({"text": self.redactor.redact(text.trim())})
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"text": ""}),
+            Err(e) => json!({"error": e.to_string()}),
+        }
+    }
+
     pub fn approvals_snapshot(&self) -> Result<Value> {
         let Some(arc) = self.open_arc_readonly()? else {
             return Ok(json!({"approvals": []}));

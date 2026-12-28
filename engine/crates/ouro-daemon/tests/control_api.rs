@@ -505,6 +505,23 @@ fn control_api_enforces_auth_serves_all_routes_composed_ui_and_live_websocket() 
     assert_eq!(obligations["outward"].as_array().unwrap().len(), 1);
     assert_eq!(obligations["inner"].as_array().unwrap().len(), 1);
 
+    // What the agent cares about is its own page, read fresh each time.
+    let cares = || client.obligations().unwrap()["cares_page"].clone();
+    assert_eq!(cares(), json!({"text": ""}), "no page yet");
+    write_file(
+        &root,
+        "cares.md",
+        "---\nown_beat_every: 2\n---\n\n# Bikes\n\n- The blue one's brakes\n",
+    );
+    assert_eq!(
+        cares(),
+        json!({"text": "# Bikes\n\n- The blue one's brakes"})
+    );
+    write_file(&root, "cares.md", "The garden\n---\nand the bees\n");
+    assert_eq!(cares(), json!({"text": "The garden\n---\nand the bees"}));
+    std::fs::write(root.join("cares.md"), [0xff, 0xfe]).unwrap();
+    assert!(cares()["text"].is_null() && cares()["error"].is_string());
+
     let senses = client.senses().unwrap();
     assert_eq!(senses["paused"], false);
 

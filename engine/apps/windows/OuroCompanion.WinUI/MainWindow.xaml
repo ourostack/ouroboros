@@ -234,7 +234,6 @@
                                 <ouro:OuroBadge x:Name="HabitsCountBadge" Text="Habits 0" Tone="Secondary" Variant="Soft" />
                                 <ouro:OuroBadge x:Name="ScheduledCountBadge" Text="Scheduled 0" Tone="Secondary" Variant="Soft" />
                                 <ouro:OuroBadge x:Name="EpisodesCountBadge" Text="Episodes 0" Tone="Secondary" Variant="Soft" />
-                                <ouro:OuroBadge x:Name="CaresCountBadge" Text="Cares 0" Tone="Secondary" Variant="Soft" />
                             </StackPanel>
                             <ouro:OuroTabs x:Name="ContinuityTabs" Label="Continuity sections" />
                             <StackPanel x:Name="ObligationsTabPanel" Spacing="8">
@@ -259,10 +258,10 @@
                                 </ouro:OuroCard>
                             </StackPanel>
                             <StackPanel x:Name="CaresTabPanel" Spacing="14" Visibility="Collapsed">
-                                <ouro:OuroCard Title="Cares" Description="People, projects and priorities Ouro is minding.">
+                                <ouro:OuroCard Title="What Ouro cares about" Description="Ouro's own page. Only Ouro writes it.">
                                     <StackPanel Spacing="8">
                                         <TextBlock x:Name="CaresNote" TextWrapping="Wrap" Opacity="0.75" Visibility="Collapsed" />
-                                        <ouro:OuroItemGroup x:Name="CaresGroup" Label="Cares" Empty="No cares recorded" Variant="Divided" />
+                                        <TextBlock x:Name="CaresText" TextWrapping="Wrap" IsTextSelectionEnabled="True" Visibility="Collapsed" />
                                     </StackPanel>
                                 </ouro:OuroCard>
                                 <ouro:OuroCard Title="Episodes" Description="Recent moments Ouro remembers.">
