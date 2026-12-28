@@ -1146,9 +1146,15 @@ fn sense_socket_connector(path: &Path) -> impl ouro_sense_sdk::transport::Connec
 }
 
 /// Leaves a socket file at `path` with nothing listening, as a crashed daemon does.
+///
+/// The socket is bound but never listens. A closed listener can go on answering for a moment: a
+/// program another test is starting holds a copy of it until that program's `exec`.
 #[cfg(unix)]
 fn leave_stale_socket(path: &Path) {
-    drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+    socket
+        .bind(&socket2::SockAddr::unix(path).unwrap())
+        .unwrap();
 }
 
 #[cfg(windows)]

@@ -54,6 +54,9 @@ sense-teams = { path = "../../senses/sense-teams" }
 sense-imessage = { path = "../../senses/sense-imessage" }
 tiny_http = "0.12"
 
+[target.'cfg(unix)'.dev-dependencies]
+socket2 = "0.6"
+
 [lints]
 workspace = true
 
