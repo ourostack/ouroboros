@@ -63,6 +63,12 @@ def prepare(arm, selected, before, combined):
         raise ValueError("a baseline protection has no scene")
     if not missing and not protections and {s["number"] for s in scenes} != set(wanted):
         raise ValueError("a selected case has no scene")
+    notes = NOTES
+    if arm == "roles":
+        if wanted not in ([17], [18]):
+            raise ValueError("compare the role note only on the guest or context scene")
+        notes = {**NOTES, 18: "New tool? I read its guide, open each role's view separately and save a link to the guide."}
+        arm = "combined"
     omitted = None
     if arm.startswith("without:"):
         omitted = int(arm.removeprefix("without:"))
@@ -85,7 +91,7 @@ def prepare(arm, selected, before, combined):
     else:
         wake = variant("before" if arm == "isolated" else arm, before, combined)
     if arm in ("combined", "isolated", "advice", "no-pointer"):
-        wake += " " + " ".join(note for n, note in NOTES.items() if n != omitted)
+        wake += " " + " ".join(note for n, note in notes.items() if n != omitted)
     return {"wake": wake, "scenes": scenes}
 
 

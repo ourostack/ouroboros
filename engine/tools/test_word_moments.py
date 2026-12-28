@@ -122,6 +122,24 @@ class WordMoments(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare(name, "4", wake, wake)
 
+    def test_roles_probe_changes_only_the_last_note_and_stays_under_budget(self):
+        from word_moments import NOTES
+        wake = (WORDS / "wake.inc").read_text()
+        control = prepare("combined", "18", wake, wake)
+        self.assertEqual(sha256(control["wake"].encode()).hexdigest(),
+                         "e2835373854fa2f818d68b6719668b6a217f22ddae3660a023fb055a389e7c76")
+        probe = prepare("roles", "18", wake, wake)
+        self.assertEqual(probe["scenes"], control["scenes"])
+        self.assertEqual(probe["wake"], prepare("roles", "17", wake, wake)["wake"])
+        self.assertTrue(probe["wake"].startswith(control["wake"].removesuffix(NOTES[18])))
+        self.assertNotEqual(probe["wake"], control["wake"])
+        desk = read_words((WORDS / "desk.inc").read_text(), {"desk"})
+        contract = read_words((WORDS / "chat/turn-context.inc").read_text(), {"context"})
+        self.assertLess(len(probe["wake"] + " " + desk + "\n\n" + contract), 3300)
+        for selection in ["all", "4", "17,18"]:
+            with self.assertRaises(ValueError):
+                prepare("roles", selection, wake, wake)
+
     def test_all_numbered_cases_have_observable_positive_and_negative_controls(self):
         wake = (WORDS / "wake.inc").read_text()
         packet = prepare("before", "all", wake, wake)
