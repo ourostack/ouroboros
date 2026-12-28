@@ -3,7 +3,7 @@
 
 use crate::models::write_atomically;
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
-use ouro_core::{Clock, ModelError, OnBackup, StandIn};
+use ouro_core::{AnsweredBy, Clock, ModelError, OnBackup, Reached, StandIn};
 use ouro_providers::is_sign_in_turned_away;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -28,6 +28,16 @@ struct Told {
 
 type AllTold = BTreeMap<String, Told>;
 
+/// What a backup did in the answer that hasn't ended yet.
+struct StoodIn {
+    /// The model it stood in for.
+    main: String,
+    /// It wrote some of the answer's text itself.
+    wrote: bool,
+    /// `main` has answered since.
+    back: bool,
+}
+
 /// One turn's [`OnBackup`].
 pub(crate) struct Notice {
     path: PathBuf,
@@ -37,9 +47,7 @@ pub(crate) struct Notice {
     sink: Arc<dyn TelemetrySink>,
     /// Whether this turn may mention it, settled by its first step on a backup.
     may_mention: Mutex<Option<bool>>,
-    /// The model a backup said or did something in place of in the answer that hasn't ended yet,
-    /// and whether that model has answered since.
-    stood_in_for: Mutex<Option<(String, bool)>>,
+    stood_in: Mutex<Option<StoodIn>>,
 }
 
 impl Notice {
@@ -55,7 +63,7 @@ impl Notice {
             clock,
             sink,
             may_mention: Mutex::new(None),
-            stood_in_for: Mutex::new(None),
+            stood_in: Mutex::new(None),
         }
     }
 
@@ -121,14 +129,21 @@ impl OnBackup for Notice {
         ))
     }
 
-    fn answered(&self, main: &str, by_backup: bool) {
-        if by_backup {
-            *lock(&self.stood_in_for) = Some((main.to_string(), false));
+    fn answered(&self, main: &str, by: AnsweredBy) {
+        let mut stood_in = lock(&self.stood_in);
+        if by != AnsweredBy::Main {
+            let wrote = by == AnsweredBy::BackupText || stood_in.as_ref().is_some_and(|s| s.wrote);
+            *stood_in = Some(StoodIn {
+                main: main.to_string(),
+                wrote,
+                back: false,
+            });
             return;
         }
-        if let Some((_, back)) = lock(&self.stood_in_for).as_mut() {
-            *back = true;
+        if let Some(stood_in) = stood_in.as_mut() {
+            stood_in.back = true;
         }
+        drop(stood_in);
         let mut told = self.read();
         if let Some(t) = told.get_mut(main).filter(|t| !t.over) {
             t.over = true;
@@ -138,8 +153,17 @@ impl OnBackup for Notice {
 
     /// The mention counts as made once a backup's own words reached them. Two chats that start at
     /// once may both make it.
-    fn answer_ended(&self, reached: bool) {
-        let Some((main, over)) = lock(&self.stood_in_for).take().filter(|_| reached) else {
+    fn answer_ended(&self, reached: Reached) {
+        let stood_in = {
+            let mut stood_in = lock(&self.stood_in);
+            // Only the main model's words reached them. A message the backup sent still may.
+            if reached == Reached::Text && stood_in.as_ref().is_some_and(|s| !s.wrote) {
+                return;
+            }
+            stood_in.take()
+        };
+        let Some(StoodIn { main, back, .. }) = stood_in.filter(|_| reached != Reached::Nothing)
+        else {
             return;
         };
         let mut told = self.read();
@@ -147,7 +171,13 @@ impl OnBackup for Notice {
             return;
         }
         let told_ms = self.clock.now_ms();
-        told.insert(main, Told { told_ms, over });
+        told.insert(
+            main,
+            Told {
+                told_ms,
+                over: back,
+            },
+        );
         self.write(&told);
     }
 }
@@ -174,32 +204,41 @@ mod tests {
     use ouro_core::ManualClock;
     use ouro_core::telemetry::NullSink;
 
-    const BACKUP: bool = true;
-    const MAIN: bool = false;
-
-    /// One turn's answers, each by who wrote its parts and whether it reached them, and then what
-    /// is recorded: nothing, or whether the outage is over.
-    fn recorded(answers: &[(&[bool], bool)]) -> Option<bool> {
+    /// One turn's answers, each by who wrote its parts and what then reached them, and what is
+    /// recorded after it: nothing, or whether the outage is over.
+    fn recorded(answers: &[(&[AnsweredBy], &[Reached])]) -> Option<bool> {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(1_800_000_000_000));
         let notice = Notice::new(dir.path(), true, clock, Arc::new(NullSink));
         for (parts, reached) in answers {
-            for by_backup in *parts {
-                notice.answered("first/big", *by_backup);
-            }
-            notice.answer_ended(*reached);
+            parts
+                .iter()
+                .for_each(|by| notice.answered("first/big", *by));
+            reached.iter().for_each(|r| notice.answer_ended(*r));
         }
         notice.read().get("first/big").map(|t| t.over)
     }
 
     #[test]
     fn only_a_backups_own_words_count_as_the_mention() {
-        assert_eq!(recorded(&[(&[BACKUP], true)]), Some(false));
-        assert_eq!(recorded(&[(&[BACKUP], false), (&[MAIN], true)]), None);
-        assert_eq!(recorded(&[(&[MAIN], true), (&[BACKUP], false)]), None);
-        assert_eq!(recorded(&[(&[BACKUP], true), (&[MAIN], true)]), Some(true));
+        use AnsweredBy::{BackupText, BackupTool, Main};
+        use Reached::{Message, Nothing, Text};
+        assert_eq!(recorded(&[(&[BackupText], &[Text])]), Some(false));
+        assert_eq!(recorded(&[(&[BackupTool], &[Message])]), Some(false));
+        let quiet_then_main: [(&[_], &[_]); 2] = [(&[BackupText], &[Nothing]), (&[Main], &[Text])];
+        assert_eq!(recorded(&quiet_then_main), None);
+        assert_eq!(
+            recorded(&[(&[Main], &[Text]), (&[BackupTool], &[Nothing])]),
+            None
+        );
+        assert_eq!(
+            recorded(&[(&[BackupText], &[Text]), (&[Main], &[Text])]),
+            Some(true)
+        );
+        // The main model's words were shown before it broke off and the backup used a tool.
+        assert_eq!(recorded(&[(&[BackupTool], &[Text, Nothing])]), None);
+        assert_eq!(recorded(&[(&[BackupTool], &[Text, Message])]), Some(false));
         // The backup's words were cut off, and the main model finished them.
-        assert_eq!(recorded(&[(&[BACKUP, MAIN], true)]), Some(true));
-        assert_eq!(recorded(&[(&[MAIN, BACKUP], true)]), Some(false));
+        assert_eq!(recorded(&[(&[BackupText, Main], &[Text])]), Some(true));
     }
 }

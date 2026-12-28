@@ -5,7 +5,8 @@ use crate::copilot::is_sign_in_turned_away;
 use crate::retry::is_retryable;
 use crate::wire::{prime_stream, retry_after_hint_ms};
 use ouro_core::exec::{
-    CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream, StandIn,
+    AnsweredBy, CancelToken, Clock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
+    ModelStream, StandIn,
 };
 use ouro_core::message::{ContentBlock, Message, Role};
 use ouro_core::telemetry::{Level, TelemetryEvent, TelemetrySink};
@@ -257,7 +258,12 @@ impl FailoverStream {
             && (finished || by_backup)
             && (wrote || used_tool)
         {
-            (teller.0).answered(&self.state.entries[0].name(), by_backup);
+            let by = match (by_backup, wrote) {
+                (false, _) => AnsweredBy::Main,
+                (true, true) => AnsweredBy::BackupText,
+                (true, false) => AnsweredBy::BackupTool,
+            };
+            (teller.0).answered(&self.state.entries[0].name(), by);
         }
     }
 

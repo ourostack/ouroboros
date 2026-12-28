@@ -5884,7 +5884,7 @@ fn drive(
     let mut wait = cfg.waiting.as_ref().map(|w| w.wait);
     // Whether it wrote there with `send_message`: from then on its text goes nowhere.
     let mut wrote = (cfg.waiting.as_ref()).is_some_and(|w| w.wrote || just_spoke_to(w, history));
-    let answer_ended = |reached: bool| {
+    let answer_ended = |reached: crate::Reached| {
         if let Some(teller) = &cfg.on_backup {
             teller.0.answer_ended(reached);
         }
@@ -6086,7 +6086,7 @@ fn drive(
             && !silent
             && !text.trim().is_empty()
         {
-            answer_ended(true);
+            answer_ended(crate::Reached::Text);
         }
         let calls = message_tool_calls(&message).unwrap_or_default();
         if calls.is_empty() {
@@ -6146,7 +6146,7 @@ fn drive(
             let handed_back = answered.is_some_and(|m| m.text() == NOT_SENT);
             if wrote && !handed_back && steps_left && !crate::is_silent_reply(&text) {
                 history.extend([message, Message::user_text(NOT_SENT)]);
-                answer_ended(false);
+                answer_ended(crate::Reached::Nothing);
                 deps.telemetry
                     .emit(event(deps, cfg, "final_text_handed_back", Level::Info));
                 commit_step(
@@ -6165,7 +6165,11 @@ fn drive(
                 dctx.ownership_fence,
             )?;
             let text = so_far.unwrap_or_default() + &text;
-            answer_ended(!wrote && !crate::is_silent_reply(&text));
+            answer_ended(if wrote || crate::is_silent_reply(&text) {
+                crate::Reached::Nothing
+            } else {
+                crate::Reached::Text
+            });
             return Ok(TurnOutcome::Completed {
                 text,
                 steps: breaker.steps(),
@@ -6210,7 +6214,12 @@ fn drive(
             Step::Suspended(cp, _) => &cp.completed,
             Step::OwnershipLost(_) => &[],
         };
-        answer_ended((cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, ran)));
+        let sent = (cfg.waiting.as_ref()).is_some_and(|w| spoke_to(w, &calls, ran));
+        answer_ended(if sent {
+            crate::Reached::Message
+        } else {
+            crate::Reached::Nothing
+        });
         match step {
             Step::Rested(results) => {
                 history.push(Message::user(results));

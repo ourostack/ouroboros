@@ -397,16 +397,16 @@ fn a_cut_off_text_that_goes_nowhere_is_finished_and_then_handed_back() {
 }
 
 #[derive(Default)]
-struct Ended(Mutex<Vec<bool>>);
+struct Ended(Mutex<Vec<Reached>>);
 
 impl OnBackup for Ended {
     fn standing_in(&self, _: &StandIn) -> Option<String> {
         None
     }
 
-    fn answered(&self, _: &str, _: bool) {}
+    fn answered(&self, _: &str, _: AnsweredBy) {}
 
-    fn answer_ended(&self, reached: bool) {
+    fn answer_ended(&self, reached: Reached) {
         self.0.lock().unwrap().push(reached);
     }
 }
@@ -415,6 +415,7 @@ impl OnBackup for Ended {
 /// where they see it as it is written, and none once `send_message` is the turn's voice.
 #[test]
 fn an_answer_that_ends_says_whether_it_reached_them() {
+    use Reached::{Message, Nothing, Text};
     let rest = || calls("", &[("r", "rest", json!({"reason": "done"}))]);
     let cut = || {
         vec![
@@ -422,37 +423,37 @@ fn an_answer_that_ends_says_whether_it_reached_them() {
             ModelEvent::Stop(StopReason::MaxTokens),
         ]
     };
-    let whole: &[bool] = &[true];
-    for (steps, live, ended) in [
-        (vec![done()], false, whole),
-        (vec![says("NO_REPLY")], false, &[false]),
+    let cases: [(Vec<Vec<ModelEvent>>, bool, &[Reached]); 8] = [
+        (vec![done()], false, &[Text]),
+        (vec![says("NO_REPLY")], false, &[Nothing]),
         (
             vec![calls("", &[word("w", false)]), rest()],
             false,
-            &[true, false],
+            &[Message, Nothing],
         ),
         (
             vec![calls("", &[word("w", false)]), says("")],
             false,
-            &[true, false],
+            &[Message, Nothing],
         ),
         (
             vec![calls("", &[word("w", true)]), rest()],
             false,
-            &[false, false],
+            &[Nothing, Nothing],
         ),
         (
             vec![calls("On it.", &[shell("s")]), rest()],
             false,
-            &[false, false],
+            &[Nothing, Nothing],
         ),
         (
             vec![calls("On it.", &[shell("s")]), rest()],
             true,
-            &[true, false, false],
+            &[Text, Nothing, Nothing],
         ),
-        (vec![cut(), says("is at 4.")], false, whole),
-    ] {
+        (vec![cut(), says("is at 4.")], false, &[Text]),
+    ];
+    for (steps, live, ended) in cases {
         let what = format!("{steps:?}, live: {live}");
         let teller = Arc::new(Ended::default());
         let mut cfg = TurnConfig::new("bundle-1", "teams:c1", "outward", "test-model");

@@ -869,11 +869,30 @@ pub trait OnBackup: Send + Sync {
     fn standing_in(&self, stand_in: &StandIn) -> Option<String>;
     /// The lane whose own model is `main` (`provider/model`) got a whole answer to a step from it,
     /// not a blank one, or a backup wrote something or used a tool other than `rest`.
-    fn answered(&self, main: &str, by_backup: bool);
+    fn answered(&self, main: &str, by: AnsweredBy);
     /// The answer to a step has ended, along with the tools it called. One cut off by the token
-    /// limit ends with the steps that finish it. `reached` when it wrote something that got to
-    /// whoever the turn answers. Called as soon as it did, because the turn may still fail.
-    fn answer_ended(&self, reached: bool);
+    /// limit ends with the steps that finish it. Called as soon as something it wrote got to
+    /// whoever the turn answers, because the turn may still fail.
+    fn answer_ended(&self, reached: Reached);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnsweredBy {
+    Main,
+    /// A backup wrote something itself. The step may start with what the main model wrote.
+    BackupText,
+    /// A backup only used a tool.
+    BackupTool,
+}
+
+/// What got to whoever the turn answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reached {
+    Nothing,
+    /// The answer's own text.
+    Text,
+    /// A `send_message` it called.
+    Message,
 }
 
 #[derive(Clone)]

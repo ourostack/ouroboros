@@ -1,7 +1,7 @@
 use crate::common::*;
 use ouro_core::exec::{
-    BackupTeller, CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor, ModelRequest,
-    ModelStream, OnBackup, SeqRng, StandIn, StopReason,
+    AnsweredBy, BackupTeller, CancelToken, ManualClock, ModelError, ModelEvent, ModelExecutor,
+    ModelRequest, ModelStream, OnBackup, Reached, SeqRng, StandIn, StopReason,
 };
 use ouro_core::message::ContentBlock;
 use ouro_core::telemetry::{Level, MemorySink};
@@ -229,7 +229,7 @@ fn in_stream_outage_before_first_event_fails_over() {
 
 /// Words the note as who is out, and keeps what it is told of the answers.
 #[derive(Default)]
-struct Teller(Mutex<Vec<(String, bool)>>);
+struct Teller(Mutex<Vec<(String, AnsweredBy)>>);
 
 impl OnBackup for Teller {
     fn standing_in(&self, stand_in: &StandIn) -> Option<String> {
@@ -237,11 +237,11 @@ impl OnBackup for Teller {
         Some(format!("<{} for {}>", stand_in.backup, out.join(",")))
     }
 
-    fn answered(&self, main: &str, by_backup: bool) {
-        self.0.lock().unwrap().push((main.to_string(), by_backup));
+    fn answered(&self, main: &str, by: AnsweredBy) {
+        self.0.lock().unwrap().push((main.to_string(), by));
     }
 
-    fn answer_ended(&self, _: bool) {}
+    fn answer_ended(&self, _: Reached) {}
 }
 
 /// The main model stops partway, the first backup's account has lost Copilot, the second finishes.
@@ -274,7 +274,7 @@ fn a_backup_that_takes_over_mid_answer_is_told_and_only_a_whole_answer_counts() 
     assert!(go_on.starts_with("Continue seamlessly"), "{go_on}");
     assert!(!a.heard.lock().unwrap().concat().contains('<'));
     let answers = teller.0.lock().unwrap().clone();
-    assert_eq!(answers, [("a/m1".to_string(), true)]);
+    assert_eq!(answers, [("a/m1".to_string(), AnsweredBy::BackupText)]);
 }
 
 /// The turn asks again after a blank answer, so it is neither a mention nor the main model being back.
@@ -395,7 +395,7 @@ fn what_a_backup_wrote_before_it_was_cut_counts() {
     request.on_backup = Some(BackupTeller(teller.clone()));
     assert_eq!(text_of(&events(&retrying(failover), &request)), "Hello");
     let answers = teller.0.lock().unwrap().clone();
-    assert_eq!(answers, [("a/m1".to_string(), true)]);
+    assert_eq!(answers, [("a/m1".to_string(), AnsweredBy::BackupText)]);
 }
 
 /// The backup added nothing to what the main model wrote, or only rested, so it told nobody anything.
