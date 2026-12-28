@@ -7,10 +7,12 @@
 
 use crate::diagnose;
 use crate::fs::{Access, Place, ask_if_every_agent, reach, same_name_hint};
-use crate::plain;
+use crate::plain::{self, How, New};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fs::Permissions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +105,8 @@ enum FileOp {
 
 #[derive(Debug, Clone)]
 enum StagedContent {
-    Present(String),
+    /// The text, and the mode to give the file; without one it keeps what it has.
+    Present(String, Option<Permissions>),
     Deleted,
 }
 
@@ -116,6 +119,26 @@ impl PatchTools {
         Self {
             place: place.into(),
         }
+    }
+
+    /// Writes `path`, with `mode` when the file had one before.
+    fn write(
+        &self,
+        path: &Path,
+        trust: Trust,
+        bytes: &[u8],
+        mode: Option<&Permissions>,
+    ) -> std::io::Result<()> {
+        let new = match (self.place.new_at(path), mode) {
+            (new, None) => new,
+            (New::Shared, Some(_)) => New::PrivateInShared,
+            (_, Some(_)) => New::Private,
+        };
+        let mut file = plain::open(path, trust, How::Replace(new))?;
+        if let Some(mode) = mode {
+            let _ = file.set_permissions(mode.clone());
+        }
+        file.write_all(bytes)
     }
 
     /// Parses, validates, and atomically applies a multi-file patch to the workspace.
@@ -149,7 +172,7 @@ impl PatchTools {
                         ));
                     }
                     let content = join_lines(lines, *trailing_newline, "\n");
-                    staged.insert(target.clone(), StagedContent::Present(content));
+                    staged.insert(target.clone(), StagedContent::Present(content, None));
                     let hunks = (*hunk_count).max(1);
                     total_hunks += hunks;
                     summary_files.push(TouchedFile {
@@ -161,7 +184,7 @@ impl PatchTools {
                 }
                 FileOp::Delete { path, hunks } => {
                     let target = self.contain_file(&canonical_root, path, ctx)?;
-                    let Some(existing) = current_state(&staged, &target, ctx.trust)? else {
+                    let Some((existing, _)) = current_state(&staged, &target, ctx.trust)? else {
                         return Err(format!(
                             "patch failed at `{path}`: cannot delete file that does not exist{}",
                             self.missing_hint(&staged, &target, path, ctx.trust)
@@ -195,7 +218,8 @@ impl PatchTools {
                         Some(new_path) => self.contain_file(&canonical_root, new_path, ctx)?,
                         None => src.clone(),
                     };
-                    let Some(existing) = current_state(&staged, &src, ctx.trust)? else {
+                    let Some((existing, mut mode)) = current_state(&staged, &src, ctx.trust)?
+                    else {
                         return Err(format!(
                             "patch failed at `{path}`: target file does not exist{}",
                             self.missing_hint(&staged, &src, path, ctx.trust)
@@ -213,8 +237,16 @@ impl PatchTools {
                         apply_hunks(path, &existing, hunks)?
                     };
                     if dst != src {
+                        // A moved file keeps its mode, so a private one stays private. One from
+                        // a checkout becomes private among the agent's own files.
+                        if let Some(mode) = &mut mode
+                            && self.place.is_shareable(&src)
+                            && !self.place.is_shareable(&dst)
+                        {
+                            close(mode);
+                        }
                         staged.insert(src.clone(), StagedContent::Deleted);
-                        staged.insert(dst.clone(), StagedContent::Present(updated));
+                        staged.insert(dst.clone(), StagedContent::Present(updated, mode));
                         let applied = hunks.len().max(1);
                         total_hunks += applied;
                         summary_files.push(TouchedFile {
@@ -224,7 +256,7 @@ impl PatchTools {
                             hunks: applied,
                         });
                     } else {
-                        staged.insert(src.clone(), StagedContent::Present(updated));
+                        staged.insert(src.clone(), StagedContent::Present(updated, mode));
                         total_hunks += hunks.len();
                         summary_files.push(TouchedFile {
                             kind: FileChangeKind::Modified,
@@ -238,11 +270,12 @@ impl PatchTools {
         }
 
         // Phase 2: Commit staged writes and deletes with rollback on I/O failure.
-        let mut backups: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(staged.len());
+        let mut backups: Vec<(PathBuf, Option<(Vec<u8>, Permissions)>)> =
+            Vec::with_capacity(staged.len());
         let mut created_dirs: Vec<PathBuf> = Vec::new();
         for path in staged.keys() {
-            let prev = match plain::read(path, ctx.trust) {
-                Ok(bytes) => Some(bytes),
+            let prev = match plain::read_with_mode(path, ctx.trust) {
+                Ok(held) => Some(held),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {
                     return Err(format!(
@@ -258,11 +291,12 @@ impl PatchTools {
         let commit_err: Option<String> = (|| {
             for (path, state) in &staged {
                 match state {
-                    StagedContent::Present(content) => {
+                    StagedContent::Present(content, mode) => {
                         if let Some(parent) = path.parent() {
                             record_missing_dirs(&canonical_root, parent, &mut created_dirs);
                         }
-                        if let Err(e) = plain::replace(path, ctx.trust, content.as_bytes()) {
+                        let (bytes, mode) = (content.as_bytes(), mode.as_ref());
+                        if let Err(e) = self.write(path, ctx.trust, bytes, mode) {
                             return Some(format!(
                                 "cannot write `{}`: {e}",
                                 rel_path(&canonical_root, path)
@@ -288,8 +322,8 @@ impl PatchTools {
         if let Some(err) = commit_err {
             for (path, prev) in backups.into_iter().take(committed).rev() {
                 match prev {
-                    Some(bytes) => {
-                        let _ = plain::replace(&path, ctx.trust, &bytes);
+                    Some((bytes, mode)) => {
+                        let _ = self.write(&path, ctx.trust, &bytes, Some(&mode));
                     }
                     None => {
                         let _ = plain::remove(&path, ctx.trust, false);
@@ -347,6 +381,16 @@ impl PatchTools {
     }
 }
 
+/// Takes everyone else's access off `mode`.
+#[cfg(unix)]
+fn close(mode: &mut Permissions) {
+    use std::os::unix::fs::PermissionsExt;
+    mode.set_mode(mode.mode() & !ouro_core::private_files::OTHERS);
+}
+
+#[cfg(not(unix))]
+fn close(_: &mut Permissions) {}
+
 fn record_missing_dirs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let mut missing = Vec::new();
     let mut cur = dir.to_path_buf();
@@ -375,10 +419,10 @@ fn current_state(
     staged: &BTreeMap<PathBuf, StagedContent>,
     path: &Path,
     trust: Trust,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, Option<Permissions>)>, String> {
     if let Some(state) = staged.get(path) {
         return Ok(match state {
-            StagedContent::Present(text) => Some(text.clone()),
+            StagedContent::Present(text, mode) => Some((text.clone(), mode.clone())),
             StagedContent::Deleted => None,
         });
     }
@@ -387,10 +431,10 @@ fn current_state(
             if !meta.is_file() {
                 return Err(format!("`{}` is not a regular file", path.display()));
             }
-            let bytes = plain::read(path, trust).map_err(|e| e.to_string())?;
+            let (bytes, mode) = plain::read_with_mode(path, trust).map_err(|e| e.to_string())?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| format!("`{}` is not UTF-8 text", path.display()))?;
-            Ok(Some(text))
+            Ok(Some((text, Some(mode))))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),

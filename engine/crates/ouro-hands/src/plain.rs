@@ -3,7 +3,7 @@
 //! owner and follow links as any program does.
 
 use ouro_core::Trust;
-use std::fs::File;
+use std::fs::{File, Permissions};
 use std::io::Result;
 use std::path::{Path, PathBuf};
 
@@ -11,9 +11,61 @@ use std::path::{Path, PathBuf};
 pub(crate) enum How {
     Read,
     /// Makes the file and its folders when they are missing, and empties it.
-    Replace,
+    Replace(New),
     /// Makes the file and its folders when they are missing.
-    Append,
+    Append(New),
+}
+
+/// The permissions of a file made here, and of the folders made for it. Whatever is already there
+/// keeps its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum New {
+    /// What the daemon's umask gives.
+    Usual,
+    /// Exactly 0644, and 0755 for a folder, whatever the umask.
+    Shared,
+    /// A 0600 file, for a caller that then sets its mode. Its folders are as usual.
+    Private,
+    /// `Private`, with its folders as `Shared` has them.
+    PrivateInShared,
+}
+
+impl New {
+    #[cfg(unix)]
+    fn shares_folders(self) -> bool {
+        matches!(self, New::Shared | New::PrivateInShared)
+    }
+
+    fn is_private(self) -> bool {
+        matches!(self, New::Private | New::PrivateInShared)
+    }
+}
+
+/// Gives a new file or folder the permissions `bits` whatever the umask, and leaves the setgid bit
+/// a shared folder passes on. Best effort: a disk that keeps no modes still keeps the file.
+#[cfg(unix)]
+fn share(made: &File, bits: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = made.metadata() {
+        let mode = (meta.permissions().mode() & !0o777) | bits;
+        let _ = made.set_permissions(std::fs::Permissions::from_mode(mode));
+    }
+}
+
+/// Makes `dir` and every folder missing above it.
+fn make_folders(dir: &Path, new: New) -> Result<()> {
+    #[cfg(unix)]
+    if new.shares_folders() {
+        let missing = dir.ancestors().take_while(|dir| !dir.exists());
+        for dir in missing.collect::<Vec<_>>().into_iter().rev() {
+            // Only a folder made here: one another program made meanwhile keeps its mode.
+            if std::fs::create_dir(dir).is_ok() {
+                let _ = File::open(dir).map(|made| share(&made, 0o755));
+            }
+        }
+    }
+    let _ = new;
+    std::fs::create_dir_all(dir)
 }
 
 pub(crate) fn open(path: &Path, trust: Trust, how: How) -> Result<File> {
@@ -22,28 +74,47 @@ pub(crate) fn open(path: &Path, trust: Trust, how: How) -> Result<File> {
         return real::open(path, how);
     }
     let _ = trust;
-    if how != How::Read
-        && let Some(parent) = path.parent()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut options = File::options();
-    match how {
-        How::Read => options.read(true),
-        How::Replace => options.write(true).create(true).truncate(true),
-        How::Append => options.read(true).append(true).create(true),
+    let (new, append) = match how {
+        How::Read => return File::open(path),
+        How::Replace(new) => (new, false),
+        How::Append(new) => (new, true),
     };
-    options.open(path)
+    if let Some(parent) = path.parent() {
+        make_folders(parent, new)?;
+    }
+    let mut options = if new.is_private() {
+        ouro_core::private_files::options()
+    } else {
+        File::options()
+    };
+    options.write(true).read(append).append(append);
+    match options.clone().create_new(true).open(path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            if new == New::Shared {
+                share(&file, 0o644);
+            }
+            Ok(file)
+        }
+        // There already, or a link: whatever it is, open it as it is.
+        Err(_) => options.create(true).truncate(!append).open(path),
+    }
 }
 
 pub(crate) fn read(path: &Path, trust: Trust) -> Result<Vec<u8>> {
-    let mut held = Vec::new();
-    std::io::Read::read_to_end(&mut open(path, trust, How::Read)?, &mut held)?;
-    Ok(held)
+    Ok(read_with_mode(path, trust)?.0)
 }
 
-pub(crate) fn replace(path: &Path, trust: Trust, content: &[u8]) -> Result<()> {
-    std::io::Write::write_all(&mut open(path, trust, How::Replace)?, content)
+/// What the file holds and the permissions it has, both of the one file that was opened.
+pub(crate) fn read_with_mode(path: &Path, trust: Trust) -> Result<(Vec<u8>, Permissions)> {
+    let mut file = open(path, trust, How::Read)?;
+    let mut held = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut held)?;
+    Ok((held, file.metadata()?.permissions()))
+}
+
+pub(crate) fn replace(path: &Path, trust: Trust, new: New, content: &[u8]) -> Result<()> {
+    std::io::Write::write_all(&mut open(path, trust, How::Replace(new))?, content)
 }
 
 /// Removes a file, or an empty folder when `folder`.
@@ -81,7 +152,7 @@ pub(crate) fn list(dir: &Path, trust: Trust) -> Result<Vec<(PathBuf, bool)>> {
 
 #[cfg(unix)]
 mod real {
-    use super::{File, How, Path, PathBuf, Result};
+    use super::{File, How, New, Path, PathBuf, Result, share};
     use rustix::fd::OwnedFd;
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
     use rustix::io::Errno;
@@ -113,8 +184,9 @@ mod real {
         }
     }
 
-    /// Opens the folder at `path`, one name at a time from the top, making it when `make`.
-    fn folder(path: &Path, make: bool) -> Result<OwnedFd> {
+    /// Opens the folder at `path`, one name at a time from the top, making what is
+    /// missing as `make` says.
+    fn folder(path: &Path, make: Option<New>) -> Result<OwnedFd> {
         let mut at = rustix::fs::open("/", step(), Mode::empty())?;
         for part in path.components() {
             let name = match part {
@@ -124,10 +196,24 @@ mod real {
             };
             let next = || openat(&at, name, step(), Mode::empty());
             at = match next() {
-                Err(Errno::NOENT) if make => match mkdirat(&at, name, Mode::from_raw_mode(0o777)) {
-                    Ok(()) | Err(Errno::EXIST) => next()?,
-                    Err(e) => return Err(e.into()),
-                },
+                Err(Errno::NOENT) if make.is_some() => {
+                    match mkdirat(&at, name, Mode::from_raw_mode(0o777)) {
+                        // Only a folder made here: one another program made keeps its mode.
+                        Ok(()) if make.is_some_and(New::shares_folders) => {
+                            // `step`'s handle may only be passed through, not changed.
+                            let flags = OFlags::RDONLY
+                                | OFlags::DIRECTORY
+                                | OFlags::NOFOLLOW
+                                | OFlags::CLOEXEC;
+                            if let Ok(made) = openat(&at, name, flags, Mode::empty()) {
+                                share(&made.into(), 0o755);
+                            }
+                        }
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    next()?
+                }
                 got => got.map_err(|e| said(e, name))?,
             };
         }
@@ -135,29 +221,39 @@ mod real {
     }
 
     /// The folder `path` is in, open, and its name there.
-    fn within(path: &Path, make: bool) -> Result<(OwnedFd, &OsStr)> {
+    fn within(path: &Path, make: Option<New>) -> Result<(OwnedFd, &OsStr)> {
         let missing = || Error::from(std::io::ErrorKind::InvalidInput);
         let name = path.file_name().ok_or_else(missing)?;
         Ok((folder(path.parent().ok_or_else(missing)?, make)?, name))
     }
 
     pub fn open(path: &Path, how: How) -> Result<File> {
-        let (at, name) = within(path, how != How::Read)?;
-        let flags = match how {
-            How::Read => OFlags::RDONLY,
-            How::Replace => OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-            How::Append => OFlags::RDWR | OFlags::CREATE | OFlags::APPEND,
+        let (flags, new) = match how {
+            How::Read => (OFlags::RDONLY, None),
+            How::Replace(new) => (OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC, Some(new)),
+            How::Append(new) => (OFlags::RDWR | OFlags::CREATE | OFlags::APPEND, Some(new)),
         };
+        let (at, name) = within(path, new)?;
         // Without waiting for a pipe's other end.
         let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        let mode = Mode::from_raw_mode(0o666);
+        let mode = match new {
+            Some(new) if new.is_private() => Mode::from_raw_mode(0o600),
+            _ => Mode::from_raw_mode(0o666),
+        };
+        if new == Some(New::Shared)
+            && let Ok(made) = openat(&at, name, flags | OFlags::EXCL, mode)
+        {
+            let made = made.into();
+            share(&made, 0o644);
+            return Ok(made);
+        }
         Ok(openat(at, name, flags, mode)
             .map_err(|e| said(e, name))?
             .into())
     }
 
     pub fn remove(path: &Path, folder: bool) -> Result<()> {
-        let (at, name) = within(path, false)?;
+        let (at, name) = within(path, None)?;
         let flags = match folder {
             true => AtFlags::REMOVEDIR,
             false => AtFlags::empty(),
@@ -166,7 +262,7 @@ mod real {
     }
 
     pub fn list(dir: &Path) -> Result<Vec<(PathBuf, bool)>> {
-        let at = folder(dir, false)?;
+        let at = folder(dir, None)?;
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let mut found = Vec::new();
         for entry in Dir::new(openat(&at, ".", flags, Mode::empty())?)? {

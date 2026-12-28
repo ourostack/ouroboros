@@ -3,8 +3,9 @@
 //!
 //! Each repair is small, repeatable and keeps every byte that was there:
 //! - create a missing `state/media` or `state/senses` folder, private to this user;
-//! - on Unix, take group and other access off those folders, the `state/sense-tokens` folder and
-//!   each token in it (0700 folders, 0600 tokens), without reading a token;
+//! - on Unix, take group and other access off those folders, `state/` itself, its database and the
+//!   folders with conversations and job output, the `state/sense-tokens` folder and each token in
+//!   it (0700 folders, 0600 files), without reading any of them;
 //! - put a minimal frontmatter block (`title`, `status: paused`) in front of a habit file that has
 //!   none, so the loader reads it as a habit that does not run until someone turns it on.
 //!
@@ -13,8 +14,8 @@
 //! cannot edit without guessing (links, notes that are not habits, text that is not UTF-8,
 //! read-only files, a `---` block the loader cannot read), and anything else a red line of plain
 //! doctor says, such as a sense that doesn't answer. Credentials, token contents and
-//! `state/ouro.db` are never read or written. The same scan adds its findings to plain
-//! `ouro-v2 doctor`, so the report names each problem `--fix` repairs.
+//! the contents of `state/ouro.db` are never read or written. The same scan adds its findings to
+//! plain `ouro-v2 doctor`, so the report names each problem `--fix` repairs.
 
 use crate::ExecResult;
 use crate::ax::{
@@ -23,6 +24,8 @@ use crate::ax::{
 };
 use crate::doctor_report::Line;
 use ouro_arc::is_operational_habit_file;
+#[cfg(unix)]
+use ouro_core::private_files::{OTHERS, open_to_others};
 use ouro_daemon::Daemon;
 use ouro_mind::diagnostics::codes::HABIT_FRONTMATTER_MISSING;
 use ouro_mind::{Diagnostic, RepairActor, Severity};
@@ -33,19 +36,21 @@ use std::path::{Path, PathBuf};
 
 const STATE_DIR_MISSING: &str = "state_dir_missing";
 const STATE_DIR_PERMISSIONS_LOOSE: &str = "state_dir_permissions_loose";
+pub(crate) const STATE_PERMISSIONS_LOOSE: &str = "state_permissions_loose";
 const STATE_DIR_NOT_A_DIRECTORY: &str = "state_dir_not_a_directory";
 const STATE_DIR_UNREADABLE: &str = "state_dir_unreadable";
 const SENSE_TOKEN_PERMISSIONS_LOOSE: &str = "sense_token_permissions_loose";
 
 /// The codes this module repairs or explains path by path; `skipped_manual` lists every other
 /// finding as it is.
-const HANDLED: [&str; 6] = [
+const HANDLED: [&str; 7] = [
     HABIT_FRONTMATTER_MISSING,
     STATE_DIR_MISSING,
     STATE_DIR_PERMISSIONS_LOOSE,
     STATE_DIR_NOT_A_DIRECTORY,
     STATE_DIR_UNREADABLE,
     SENSE_TOKEN_PERMISSIONS_LOOSE,
+    STATE_PERMISSIONS_LOOSE,
 ];
 
 /// The folders under `state/` that senses save the owner's media and staged files into.
@@ -154,7 +159,10 @@ impl Scan {
             scan.private_dir(root, rel);
         }
         #[cfg(unix)]
-        scan.sense_tokens(root);
+        {
+            scan.private_state(root);
+            scan.sense_tokens(root);
+        }
         scan.habits(root);
         scan
     }
@@ -241,6 +249,62 @@ impl Scan {
             path: rel.to_string(),
             finding,
             why: "something else is in the folder's place, and moving it could lose what it holds",
+        });
+    }
+
+    /// The daemon closes these when it starts, so one that is open is an agent that hasn't started
+    /// since, or a file this user can't change.
+    #[cfg(unix)]
+    fn private_state(&mut self, root: &Path) {
+        for rel in ouro_arc::PRIVATE_STATE {
+            let path = under(root, rel);
+            if rel == "state" && path.is_symlink() {
+                self.linked_state(&path);
+                return;
+            }
+            let Some(from) = open_to_others(&path) else {
+                continue;
+            };
+            let to = from & !OTHERS;
+            self.finding(
+                Severity::Warning,
+                STATE_PERMISSIONS_LOOSE,
+                format!(
+                    "{rel} has mode {}, so other accounts on this machine may be able to read this agent's conversations or job output",
+                    octal(from)
+                ),
+                format!("Run `{TOOL_NAME} doctor --fix` to set it to {}.", octal(to)),
+            );
+            self.repairs.push(Repair {
+                code: STATE_PERMISSIONS_LOOSE,
+                path: rel.to_string(),
+                action: Action::Chmod { from, to },
+            });
+        }
+    }
+
+    /// `state/` may be a link to another disk. The daemon closes the folder it leads to; `--fix`
+    /// leaves that one to it.
+    #[cfg(unix)]
+    fn linked_state(&mut self, path: &Path) {
+        let Some(from) = open_to_others(&path.join(".")) else {
+            return;
+        };
+        let finding = Diagnostic::new(
+            Severity::Warning,
+            STATE_PERMISSIONS_LOOSE,
+            format!(
+                "state links to a folder with mode {}, so other accounts on this machine may be able to read this agent's conversations or job output",
+                octal(from)
+            ),
+            RepairActor::AgentRunnable,
+            "Set the folder that state/ links to, to mode 0700, or restart the daemon, which does.",
+        );
+        self.diagnostics.push(finding.clone());
+        self.skipped.push(Skipped {
+            path: "state".into(),
+            finding,
+            why: "it is a link, and `--fix` leaves the folder it leads to as it is",
         });
     }
 
@@ -516,7 +580,11 @@ fn apply(root: &Path, repair: &Repair) -> io::Result<()> {
     match &repair.action {
         Action::CreateDir => create_private_dir(&path),
         #[cfg(unix)]
-        Action::Chmod { to, .. } => set_mode(&path, *to),
+        Action::Chmod { to, .. } => match set_mode(&path, *to) {
+            // The files beside a database go when its last connection closes.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            set => set,
+        },
         Action::AddFrontmatter {
             original, bytes, ..
         } => replace_file(&path, original, bytes),

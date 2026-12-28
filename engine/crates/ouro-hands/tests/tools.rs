@@ -791,3 +791,278 @@ fn real_host_jobs_redirects_reach_its_log() {
     assert_eq!(ended.exit_code, Some(3), "{log}");
     assert!(log.contains("two") && !log.contains("denied"), "{log}");
 }
+
+/// Runs the test `name` again in a process of its own with `umask`; true in that process.
+#[cfg(unix)]
+fn under_umask(umask: &str, name: &str) -> bool {
+    const INSIDE: &str = "OURO_TEST_UMASK";
+    if std::env::var(INSIDE).is_ok_and(|inside| inside == umask) {
+        return true;
+    }
+    let output = std::process::Command::new("/bin/sh")
+        .env(INSIDE, umask)
+        .args(["-c", r#"umask "$1" && exec "$2" --exact "$3""#, "ouro-test"])
+        .arg(umask)
+        .arg(std::env::current_exe().unwrap())
+        .arg(format!("tools::{name}"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// #4097: only the agent's own files stay private when the daemon's umask is.
+#[cfg(unix)]
+#[test]
+fn new_files_in_a_checkout_get_normal_modes_and_the_agents_own_stay_private() {
+    if !under_umask(
+        "077",
+        "new_files_in_a_checkout_get_normal_modes_and_the_agents_own_stay_private",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let top = dir.path().canonicalize().unwrap();
+    let (bundle, outside) = (top.join("me.ouro"), top.join("checkout"));
+    std::fs::create_dir_all(bundle.join("state")).unwrap();
+    std::fs::create_dir_all(bundle.join("work/repo/.git")).unwrap();
+    std::fs::create_dir_all(bundle.join("state/tmp/repo/.git")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("already"), "private").unwrap();
+
+    let place = || Place::new(&bundle, &bundle, None);
+    let (files, patches) = (FsTools::new(place()), PatchTools::new(place()));
+    let family = ToolContext {
+        trust: Trust::Family,
+        ..ctx()
+    };
+    let call = |tools: &dyn ToolExecutor, name: &str, input: Value| {
+        let call = ToolCall {
+            id: "c".into(),
+            name: name.into(),
+            input,
+        };
+        let out = tools.execute(&call, &family);
+        assert!(!out.is_error, "{name}: {}", out.content);
+    };
+    let write = |tool: &str, path: &Path| {
+        call(&files, tool, json!({"path": path, "content": "x\n"}));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "x\n");
+    };
+    let add = |path: &Path| {
+        let path = path.display();
+        let patch = format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch\n");
+        call(&patches, "apply_patch", json!({"patch": patch}));
+    };
+
+    for repo in [&outside, &bundle.join("work/repo")] {
+        write("write_file", &repo.join("new/deep/written"));
+        write("append_file", &repo.join("appended"));
+        add(&repo.join("patched/file"));
+        for file in ["new/deep/written", "appended", "patched/file"] {
+            assert_eq!(mode_of(&repo.join(file)), 0o644, "{file}");
+        }
+        for made in ["new", "new/deep", "patched"] {
+            assert_eq!(mode_of(&repo.join(made)), 0o755, "{made}");
+        }
+    }
+    for own in ["note.md", "diary/today.md", "state/own", "state/tmp/repo/x"] {
+        write("write_file", &bundle.join(own));
+        assert_eq!(mode_of(&bundle.join(own)), 0o600, "{own}");
+    }
+    assert_eq!(mode_of(&bundle.join("diary")), 0o700);
+    call(
+        &files,
+        "write_file",
+        json!({"path": outside.join("already"), "content": "x"}),
+    );
+    assert_eq!(mode_of(&outside.join("already")), 0o600);
+
+    // A private file a patch moves stays private, and one from a checkout becomes private among
+    // the agent's own.
+    let (moved, own) = (outside.join("moved"), bundle.join("diary/moved"));
+    for (from, to) in [("already", &moved), ("appended", &own)] {
+        let patch = format!(
+            "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-x\n+y\n*** End Patch\n",
+            outside.join(from).display(),
+            to.display()
+        );
+        call(&patches, "apply_patch", json!({"patch": patch}));
+        assert_eq!(mode_of(to), 0o600, "{from}");
+    }
+
+    // One a patch deletes is put back private when the rest can't be written: `z` can't be both
+    // a file and a folder.
+    let patch = format!(
+        "*** Begin Patch\n*** Delete File: {}\n*** Add File: {z}\n+x\n*** Add File: {z}/file\n+x\n*** End Patch\n",
+        moved.display(),
+        z = outside.join("z").display()
+    );
+    let refused = patches.apply(&patch, &family).unwrap_err();
+    assert!(refused.contains("rolled back"), "{refused}");
+    assert!(std::fs::read_to_string(&moved).unwrap().starts_with('y'));
+    assert_eq!(mode_of(&moved), 0o600);
+
+    // So does one the patch edits before it moves it.
+    let twice = outside.join("twice");
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {from}\n@@\n-y\n+w\n*** Update File: {from}\n*** Move to: {}\n@@\n-w\n+y\n*** End Patch\n",
+        twice.display(),
+        from = moved.display()
+    );
+    call(&patches, "apply_patch", json!({"patch": patch}));
+    assert_eq!(mode_of(&twice), 0o600);
+    let moved = twice;
+
+    // A new file takes no mode from one that was moved there and deleted earlier in the patch.
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {}\n*** Move to: {again}\n@@\n-y\n+z\n*** Delete File: {again}\n*** Add File: {again}\n+new\n*** End Patch\n",
+        moved.display(),
+        again = outside.join("again").display()
+    );
+    call(&patches, "apply_patch", json!({"patch": patch}));
+    assert_eq!(mode_of(&outside.join("again")), 0o644);
+
+    // The agent's own work opens files without following links, and gets the same modes.
+    let repo = bundle.join("work/repo");
+    let call = |tools: &dyn ToolExecutor, name: &str, input: Value| {
+        let out = run(tools, name, input);
+        assert!(!out.is_error, "{name}: {}", out.content);
+    };
+    for (tool, file) in [
+        ("write_file", "own/deep/written"),
+        ("append_file", "own-appended"),
+    ] {
+        let path = repo.join(file);
+        call(&files, tool, json!({"path": path, "content": "x\n"}));
+        assert_eq!(mode_of(&path), 0o644, "{file}");
+    }
+    for made in ["own", "own/deep"] {
+        assert_eq!(mode_of(&repo.join(made)), 0o755, "{made}");
+    }
+    let note = bundle.join("own/note.md");
+    call(
+        &files,
+        "write_file",
+        json!({"path": note, "content": "x\n"}),
+    );
+    assert_eq!(
+        (mode_of(&note), mode_of(&bundle.join("own"))),
+        (0o600, 0o700)
+    );
+    let moved = repo.join("moved/note.md");
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {}\n*** Move to: {}\n@@\n-x\n+y\n*** End Patch\n",
+        note.display(),
+        moved.display()
+    );
+    call(&patches, "apply_patch", json!({"patch": patch}));
+    assert_eq!(
+        (mode_of(&moved), mode_of(&repo.join("moved"))),
+        (0o600, 0o755)
+    );
+}
+
+/// #4097: 644 and 755 whatever the umask, so a loose one doesn't let everyone write.
+#[cfg(unix)]
+#[test]
+fn new_files_in_a_checkout_are_not_writable_by_others_under_an_open_umask() {
+    if !under_umask(
+        "000",
+        "new_files_in_a_checkout_are_not_writable_by_others_under_an_open_umask",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let top = dir.path().canonicalize().unwrap();
+    let bundle = top.join("me.ouro");
+    let checkout = bundle.join("work/repo");
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let files = FsTools::new(Place::new(&bundle, &bundle, None));
+    for (trust, folder) in [(Trust::Family, "family"), (Trust::Own, "own")] {
+        let made = checkout.join(folder);
+        let call = ToolCall {
+            id: "c".into(),
+            name: "write_file".into(),
+            input: json!({"path": made.join("file"), "content": "x"}),
+        };
+        let out = files.execute(&call, &ToolContext { trust, ..ctx() });
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(mode_of(&made.join("file")), 0o644, "{trust:?}");
+        assert_eq!(mode_of(&made), 0o755, "{trust:?}");
+    }
+}
+
+/// #4098: the daemon's umask is an ordinary one on most machines.
+#[cfg(unix)]
+#[test]
+fn the_database_and_job_files_are_private_under_an_ordinary_umask() {
+    if !under_umask(
+        "022",
+        "the_database_and_job_files_are_private_under_an_ordinary_umask",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("me.ouro/state");
+    let store = Arc::new(ArcStore::open(&state.join("ouro.db")).unwrap());
+    let sandbox = Arc::new(Sandbox::with_capabilities(ouro_sandbox::Capabilities {
+        os: ouro_sandbox::HostOs::current(),
+        native: None,
+        containers: vec![],
+    }));
+    let jobs = Arc::new(JobManager::new(
+        store.clone(),
+        sandbox.clone(),
+        state.join("jobs"),
+    ));
+    let shell = ShellTools::new(dir.path(), spec(), sandbox, jobs.clone());
+    let owner = ToolContext {
+        trust: Trust::Family,
+        ..ctx()
+    };
+    let call = ToolCall {
+        id: "c".into(),
+        name: "shell".into(),
+        input: json!({"command": "echo secret", "background": true}),
+    };
+    let out = shell.execute(&call, &owner);
+    assert!(!out.is_error, "{}", out.content);
+    let body: Value = serde_json::from_str(&out.content).unwrap();
+    let id = body["job_id"].as_str().unwrap();
+    let job = || jobs.store().get_job(id).unwrap().unwrap();
+    assert!(wait_for(|| job().status == JobStatus::Exited));
+    // One asked for by path makes the folder first, before a nightly one does.
+    store
+        .backup_to(&store.backups_dir().join("asked.db"))
+        .unwrap();
+    let backup = store.online_backup(1).unwrap().backup.path;
+
+    for file in ["ouro.db", "ouro.db-wal", "ouro.db-shm"] {
+        assert_eq!(mode_of(&state.join(file)), 0o600, "{file}");
+    }
+    assert_eq!(mode_of(&backup), 0o600);
+    let log = job().log_path;
+    let folder = Path::new(&log).parent().unwrap();
+    assert_eq!(mode_of(Path::new(&log)), 0o600);
+    assert_eq!(mode_of(&folder.join("exit")), 0o600);
+    for private in [
+        folder,
+        &state,
+        &state.join("jobs"),
+        backup.parent().unwrap(),
+    ] {
+        assert_eq!(mode_of(private), 0o700, "{}", private.display());
+    }
+}

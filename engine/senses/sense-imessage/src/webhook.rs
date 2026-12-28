@@ -361,7 +361,7 @@ impl Webhook {
             .join(sanitize_filename(&desc.guid, &name));
         // Renamed into place: the host may be reading an earlier copy.
         let part = path.with_extension(format!("{:?}", thread::current().id()));
-        std::fs::write(&part, &bytes)
+        ouro_sense_sdk::private_files::write(&part, &bytes)
             .and_then(|()| std::fs::rename(&part, &path))
             .map_err(|e| failed("staging write", e))?;
         slot.mime = mime;

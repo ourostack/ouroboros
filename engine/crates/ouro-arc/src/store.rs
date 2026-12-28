@@ -8,6 +8,7 @@ use crate::error::{ArcError, Result, io_err};
 use crate::query::open_readonly_connection;
 use crate::schema;
 use crate::util::{from_i64, to_i64, validate_id};
+use ouro_core::private_files;
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 use serde::Serialize;
@@ -636,8 +637,11 @@ impl ArcStore {
         mut report: impl FnMut(String),
     ) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
+            private_files::create_dir(parent).map_err(|e| io_err(parent, e))?;
         }
+        // SQLite gives its -wal and -shm files the mode the database has.
+        // If this can't create it, neither can SQLite, which says why just below.
+        let _ = private_files::create_file(path);
         LIVE.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.to_path_buf());
@@ -903,6 +907,20 @@ pub fn not_live_db(path: &Path) -> std::io::Result<&Path> {
 pub fn bundle_db_path(bundle_dir: &Path) -> PathBuf {
     bundle_dir.join("state").join("ouro.db")
 }
+
+/// What under a bundle holds its conversations and job output, for this user only. `state/` comes
+/// first, because it closes the way to everything else in it.
+pub const PRIVATE_STATE: [&str; 9] = [
+    "state",
+    "state/ouro.db",
+    "state/ouro.db-wal",
+    "state/ouro.db-shm",
+    "state/backups",
+    "state/events",
+    "state/jobs",
+    "state/session-media",
+    "state/sessions",
+];
 
 /// Typed convenience handle over one record kind.
 pub struct Records<'a> {

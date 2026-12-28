@@ -2,7 +2,7 @@
 //! A Family turn may also name any other file on the machine, as its shell can. Below that, a path
 //! that resolves (through `..` or a symlink) outside the root is refused before anything is touched.
 
-use crate::plain::{self, How};
+use crate::plain::{self, How, New};
 use crate::{diagnose, grep, text};
 use ouro_arc::{ArcStore, not_live_db};
 use ouro_core::{Effect, ToolCall, ToolContext, ToolDescriptor, ToolExecutor, ToolOutcome, Trust};
@@ -136,6 +136,33 @@ impl Place {
     /// Whether `path` is in the bundle and isn't [`SHARED`] with guests.
     fn is_private(&self, path: &Path) -> bool {
         self.top(path).is_some_and(|t| t != SHARED)
+    }
+
+    /// Whether a new file at `path` gets a checkout's usual modes, as one a shell command makes
+    /// does (#3610). The agent's own files keep the daemon's umask, but for a checkout among them.
+    pub(crate) fn is_shareable(&self, path: &Path) -> bool {
+        let bundle = self.bundle();
+        // The file isn't there yet, and nor may its folder be.
+        let there = path.ancestors().skip(1).find(|dir| dir.is_dir());
+        let Some(there) = there.and_then(|dir| dir.canonicalize().ok()) else {
+            return false;
+        };
+        // `state/` may be a link to another disk.
+        let state = bundle.join("state");
+        if there.starts_with(state.canonicalize().unwrap_or(state)) {
+            return false;
+        }
+        let mut inside = there.ancestors().take_while(|dir| *dir != bundle);
+        !there.starts_with(&bundle) || inside.any(|dir| dir.join(".git").exists())
+    }
+
+    /// The modes a new file at `path` and its folders get.
+    pub(crate) fn new_at(&self, path: &Path) -> New {
+        if cfg!(unix) && self.is_shareable(path) {
+            New::Shared
+        } else {
+            New::Usual
+        }
     }
 
     fn chat(&self, ctx: &ToolContext) -> String {
@@ -696,7 +723,7 @@ impl FsTools {
         let had = std::fs::metadata(&path).map_or(0, |m| m.len());
         let (bytes, shown) = (content.len(), rel(&self.place.root(ctx.trust)?, &path));
         let said = if append {
-            let file = plain::open(&path, ctx.trust, How::Append);
+            let file = plain::open(&path, ctx.trust, How::Append(self.place.new_at(&path)));
             let mut last = *b"\n";
             file.and_then(|mut f| {
                 if f.metadata()?.len() > 0 {
@@ -713,7 +740,8 @@ impl FsTools {
                 "added {bytes} bytes on a new line at the end of {shown}, after the {had} it had"
             )
         } else {
-            plain::replace(&path, ctx.trust, content.as_bytes()).map_err(|e| e.to_string())?;
+            let new = self.place.new_at(&path);
+            plain::replace(&path, ctx.trust, new, content.as_bytes()).map_err(|e| e.to_string())?;
             match had {
                 0 => format!("wrote {bytes} bytes to {shown}"),
                 had => format!(
@@ -774,7 +802,9 @@ impl FsTools {
                 } else {
                     text.replacen(wanted.as_ref(), &replacement, 1)
                 };
-                plain::replace(&path, ctx.trust, updated.as_bytes()).map_err(|e| e.to_string())?;
+                let new = self.place.new_at(&path);
+                plain::replace(&path, ctx.trust, new, updated.as_bytes())
+                    .map_err(|e| e.to_string())?;
                 // Where each replacement now starts: earlier ones shift the later ones.
                 let shift =
                     replacement.matches('\n').count() as i64 - wanted.matches('\n').count() as i64;

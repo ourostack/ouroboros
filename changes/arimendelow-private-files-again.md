@@ -1,0 +1,3 @@
+An agent's conversations and job output are private to the account it runs under, however its service is set up. The daemon keeps `state/` closed to other accounts and makes its database, job logs, backups and saved conversations readable only by its own, and closes any that an older version left open when it starts. `ouro-v2 doctor` turns red and names one that is still open, and `doctor --fix` closes it.
+
+A new file or folder that an agent makes with `write_file`, `append_file` or `apply_patch` in a checkout now gets the usual permissions (644 and 755), even when the daemon keeps its own files private, as its shell commands already did.

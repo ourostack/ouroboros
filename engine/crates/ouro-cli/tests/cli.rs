@@ -351,6 +351,56 @@ fn status_during_startup_uses_the_live_startup_lock_not_a_leftover_file() {
     }
 }
 
+/// #4098: an agent from before the daemon kept its own files private has them open already.
+#[cfg(unix)]
+#[test]
+fn a_daemon_under_an_ordinary_umask_closes_the_conversations_it_finds_open() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = bundle(dir.path(), "synthetic");
+    let db = ouro_arc::bundle_db_path(&root);
+    drop(ouro_arc::ArcStore::open(&db).unwrap());
+    write(&root, "state/sessions/old.history.json", "[]");
+    let set = |rel: &str, mode| {
+        std::fs::set_permissions(root.join(rel), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set("state", 0o755);
+    set("state/ouro.db", 0o644);
+    set("state/sessions", 0o755);
+
+    let daemon = Command::new("/bin/sh")
+        .args(["-c", r#"umask 022 && exec "$0" "$@""#])
+        .arg(env!("CARGO_BIN_EXE_ouro-v2"))
+        .args(["up", "--foreground", "--synthetic", "--bundle"])
+        .arg(&root)
+        .env("HOME", dir.path())
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut daemon = Daemon(daemon);
+    let start = std::time::Instant::now();
+    while !root.join("state/daemon.json").exists() {
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        assert!(start.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mode = |rel: &str| root.join(rel).metadata().unwrap().permissions().mode() & 0o777;
+    for folder in ["state", "state/sessions"] {
+        assert_eq!(mode(folder), 0o700, "{folder}");
+    }
+    for file in ["state/ouro.db", "state/ouro.db-wal", "state/ouro.db-shm"] {
+        assert_eq!(mode(file), 0o600, "{file}");
+    }
+}
+
 #[test]
 fn status_reads_committed_work_beside_a_writer_without_upgrading_the_store() {
     let dir = tempfile::tempdir().unwrap();

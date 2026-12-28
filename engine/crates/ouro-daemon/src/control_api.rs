@@ -21,7 +21,7 @@ use ouro_core::telemetry::{Level, TelemetryEvent};
 use ouro_core::turn::TurnError;
 use ouro_core::{
     CancelToken, ContentBlock, ModelError, ModelEvent, ModelExecutor, ModelRequest, ModelStream,
-    NotYet, OsRng, Trust, random_hex,
+    NotYet, OsRng, Trust, private_files, random_hex,
 };
 use ouro_mind::LaneName;
 use ouro_sense_host::host::Host;
@@ -126,7 +126,17 @@ impl Startup {
 
     pub fn begin(root: &Path) -> std::io::Result<Self> {
         let state = root.join("state");
-        std::fs::create_dir_all(&state)?;
+        private_files::create_dir(&state)?;
+        // An older daemon, or another program, may have left these open to other accounts. One
+        // that can't be changed doesn't stop the daemon: doctor names it.
+        #[cfg(unix)]
+        {
+            // `state/` may be a link to another disk.
+            let _ = private_files::close_to_others(&state.join("."));
+            for private in ouro_arc::PRIVATE_STATE {
+                let _ = private_files::close_to_others(&root.join(private));
+            }
+        }
         let lock = std::fs::File::options()
             .write(true)
             .create(true)
