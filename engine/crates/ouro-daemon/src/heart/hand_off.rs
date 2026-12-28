@@ -150,6 +150,27 @@ impl HandOff {
         )
     }
 
+    /// The question of the newest news, for a turn that isn't the one asking it: that turn has been
+    /// told, and two would ask the same thing.
+    fn aside(&self, id: &str, question: &str) -> String {
+        format!(
+            "{}\n{question}\n\nThe job: {}\nThat turn asks them, so don't ask them too, unless \
+             they say it never reached them. Once they answer it here, or if you know the answer \
+             for certain, pass it on with `hand_off` {}.",
+            self.aside_head(id),
+            self.job,
+            json!({"id": id, "say": "<the answer, in their words>"})
+        )
+    }
+
+    fn aside_head(&self, id: &str) -> String {
+        format!(
+            "{NEWS_PREFIX} a job you handed off waits for an answer, and another turn of yours has \
+             been told (`{id}`, news {}).",
+            self.news_n
+        )
+    }
+
     /// The turn that was told the newest news by a refusal, when it speaks to the asker's chat.
     fn told_by_refusal(&self) -> Option<&str> {
         let refused = self.refused.as_ref()?;
@@ -1389,18 +1410,41 @@ fn save(arc: &ArcStore, rows: &[&Row], wake: Option<&ScheduledTask>) -> ouro_arc
 }
 
 /// Makes the reminder that tells the asker the job's news, unless a turn of theirs is running,
-/// which reads it itself, or one that was told by a refusal.
+/// which reads it itself, or one that was told by a refusal. While a `say` is under way it waits:
+/// that takes the news over, or is refused by it.
 fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc::Result<()> {
     let (Some(news), Some(task)) = (row.job.news.clone(), &row.task) else {
         return Ok(());
     };
+    if is_held(&row.id) {
+        return Ok(());
+    }
     let trust = resolve_task_trust(&task.body);
     let hears = |session| turn_that_may_hear(arc, session, trust);
-    if hears(&row.job.asker) || row.job.told_by_refusal().is_some_and(hears) {
+    if let Some(refused) = row.job.told_by_refusal() {
+        if hears(refused) {
+            return Ok(());
+        }
+        let woken = woken_in(arc, refused);
+        if woken.as_ref().is_some_and(|task| task.status == "running") {
+            return Ok(());
+        }
+        if sent_since_refused(arc, refused, &row.id, &row.job) {
+            row.job.told();
+            return save(arc, &[row], None);
+        }
+        // It failed. Run again, it would ask what this now tells in its place. One made to tell
+        // something else still has that to tell.
+        let asks = woken.filter(|task| asks_for(task, &row.id));
+        if let Some(task) = asks.filter(|task| task.status == "active") {
+            arc.cancel_scheduled_task(&task.id)?;
+        }
+    }
+    if hears(&row.job.asker) {
         return Ok(());
     }
     let what = match news.kind {
-        Kind::Asks => "A job you handed off asks something",
+        Kind::Asks => ASKS,
         Kind::Quiet => "A job you handed off has gone quiet",
         Kind::Ended => "A job you handed off is over",
     };
@@ -1423,6 +1467,66 @@ fn wake(arc: &ArcStore, row: &mut Row, now_ms: u64, scan: &mut Scan) -> ouro_arc
     save(arc, &[row], Some(&wake))?;
     scan.fired.push(wake.id);
     Ok(())
+}
+
+/// The reminder whose turn runs in `session`.
+fn woken_in(arc: &ArcStore, session: &str) -> Option<ScheduledTask> {
+    let id = job_in(session).filter(|id| id.starts_with("wake-"))?;
+    Some(arc.get_scheduled_task(id).ok()??.body)
+}
+
+/// How the title of a reminder made for a job's question begins.
+const ASKS: &str = "A job you handed off asks something";
+
+/// Whether the reminder `task` was made for a question of job `id`.
+fn asks_for(task: &ScheduledTask, id: &str) -> bool {
+    let n = task
+        .id
+        .strip_prefix("wake-")
+        .and_then(|t| t.strip_prefix(id));
+    let n = n.and_then(|t| t.strip_prefix('-'));
+    n.is_some_and(|n| n.parse::<u64>().is_ok()) && task.title.starts_with(ASKS)
+}
+
+/// Whether the reminder whose turn ran in `session`, made for a question of job `id`, wrote to the
+/// asker's chat after the job's next question had refused it, which one that then failed may have
+/// done. Any other turn may have written about something else, so the question is told again: twice
+/// rather than never.
+fn sent_since_refused(arc: &ArcStore, session: &str, id: &str, job: &HandOff) -> bool {
+    let to = job.answer_to.as_ref();
+    let to = to.and_then(|to| text(to, "sense").zip(text(to, "conversation_id")));
+    let Some((sense, conversation)) =
+        to.filter(|_| woken_in(arc, session).is_some_and(|task| asks_for(&task, id)))
+    else {
+        return false;
+    };
+    let (history, refusal) = (saved_history(arc, session), job.refusal(id));
+    let refused = history.iter().position(|m| {
+        m.content.iter().any(|b| {
+            matches!(b, ContentBlock::ToolResult { content, is_error: true, .. }
+                if content.starts_with(&refusal))
+        })
+    });
+    refused.is_some_and(|at| {
+        let sent = crate::deliveries(&history[at + 1..]);
+        sent.iter().any(|sent| sent.is_to(sense, conversation))
+    })
+}
+
+/// Whether a turn other than one in `session` was told the question of job `id` and asks it, or
+/// has: one that runs, or whose reminder hasn't given up.
+fn another_asks(arc: &ArcStore, session: &str, id: &str, job: &HandOff) -> bool {
+    let refused = job.told_by_refusal().filter(|other| *other != session);
+    if job.news.is_some() {
+        return refused.is_some_and(|other| {
+            turn_that_may_hear(arc, other, Trust::Stranger)
+                || woken_in(arc, other).is_some_and(|task| task.status == "running")
+                || sent_since_refused(arc, other, id, job)
+        });
+    }
+    let woken = woken_in(arc, &format!("scheduled:wake-{id}-{}", job.news_n));
+    let asks = woken.or_else(|| woken_in(arc, refused?));
+    asks.is_none_or(|task| !matches!(task.status.as_str(), "failed" | "cancelled"))
 }
 
 /// Whether the model has answered since `history` showed the text beginning with `head`; `None`
@@ -1497,20 +1601,26 @@ pub(crate) fn news(
             }
         }
     }
-    for (id, job) in asked_here(arc, session, trust) {
-        let head = job.head(&id);
+    for (id, _) in asked_here(arc, session, trust) {
+        let held = is_held(&id);
+        // Read after that, so a `say` that has just been refused shows here.
+        let Some(job) = of(arc, &id) else { continue };
         if answered_news(history, &id, &job).is_some() {
             continue;
         }
-        let said = match (&job.news, &job.question) {
-            (Some(news), _) => job.body(&id, trust, news.kind, &news.text),
-            (None, Some(question)) => {
-                let text = format!("It asked, and still waits for the answer: {question}");
-                job.body(&id, trust, Kind::Asks, &text)
-            }
+        let (kind, text) = match (&job.news, &job.question) {
+            // A `say` is under way, which this may refuse: then that turn is the one to ask.
+            (Some(_), _) if held => continue,
+            (Some(new), _) => (new.kind, new.text.clone()),
+            (None, Some(question)) => (Kind::Asks, format!("It asks: {question}")),
             (None, None) => continue,
         };
-        news.push(format!("{head}\n{said}"));
+        if kind != Kind::Asks || !another_asks(arc, session, &id, &job) {
+            let said = job.body(&id, trust, kind, &text);
+            news.push(format!("{}\n{said}", job.head(&id)));
+        } else if answered(history, &job.aside_head(&id)).is_none() {
+            news.push(job.aside(&id, &text));
+        }
     }
     news
 }

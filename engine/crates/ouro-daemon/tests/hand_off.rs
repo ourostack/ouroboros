@@ -284,6 +284,31 @@ fn a_strand_that_asks_wakes_it_too() {
 }
 
 #[test]
+fn a_question_whose_reminder_gave_up_is_asked_by_the_chats_next_turn() {
+    let w = world(ScriptedModel::new(|_, request| {
+        if newest_prompt(request).contains("A job you handed off") {
+            return Err(ModelError::Invalid("the tram site is down".into()));
+        }
+        Ok(if has_result(request) {
+            say("The table is ready but for the year.")
+        } else {
+            call("ask", "hand_off", json!({"ask": "Which year?"}))
+        })
+    }));
+    w.hand_off(&comparison());
+    w.settle();
+    let told = told_in_chat(&w.daemon, "Which year?");
+    assert!(told.contains("don't ask them too"), "{told}");
+    for _ in 0..3 {
+        w.clock.advance(10 * MINUTE);
+        w.settle();
+    }
+    let told = told_in_chat(&w.daemon, "otherwise ask them");
+    assert!(told.contains("Which year?"), "{told}");
+    assert_eq!(w.sent(), Vec::<String>::new());
+}
+
+#[test]
 fn one_that_goes_quiet_wakes_it() {
     let running = Arc::new(OnceLock::<(Arc<Daemon>, Arc<ManualClock>)>::new());
     let seen = Arc::clone(&running);
@@ -1132,6 +1157,24 @@ fn a_question_nobody_has_heard_is_not_taken_as_answered() {
     kit.sent_only(0);
 }
 
+/// The message about a job's question that the model of a turn in the chat, begun now, reads, or "".
+fn told_in_chat(daemon: &Daemon, question: &str) -> String {
+    let chat = ScriptedModel::new(|_, _| Ok(say("Morning!")));
+    let mut req = TurnRequest::new("cli", "Good morning");
+    req.trust = Trust::Family;
+    let ran = Arc::clone(&chat) as Arc<dyn ModelExecutor>;
+    daemon.run_turn_arc(&req, ran).unwrap();
+    let last = chat.requests().pop().unwrap();
+    let blocks = last.messages.iter().flat_map(|m| &m.content);
+    let mut told = blocks.filter_map(|b| match b {
+        ouro_core::ContentBlock::Text { text, .. } if text.contains(question) => Some(text.clone()),
+        _ => None,
+    });
+    let first = told.next().unwrap_or_default();
+    assert_eq!(told.next(), None);
+    first
+}
+
 /// Runs a turn that tells a job more just as it asks something, and then does what `then` says.
 /// Returns what its model last read, or `None` when the turn failed.
 #[cfg(unix)]
@@ -1201,6 +1244,19 @@ fn a_question_that_refused_a_turn_which_then_failed_still_wakes_the_chat() {
     assert!(failed.is_none(), "{failed:?}");
     assert!(kit.sent(1).contains("Which year?"));
     kit.sent_only(1);
+
+    // What it wrote to the chat before it failed needn't have been the question.
+    let kit = Kit::new();
+    let mut wrote = comparison()["answer_to"].clone();
+    wrote["text"] = json!("One moment.");
+    let failed = refused(&kit, move |step, _| match step {
+        2 => Ok(call("moment", "send_message", wrote.clone())),
+        _ => Err(ModelError::Invalid("the tram site is down".into())),
+    });
+    assert!(failed.is_none(), "{failed:?}");
+    assert_eq!(kit.w.sent(), ["One moment."]);
+    assert!(kit.sent(2).contains("Which year?"));
+    kit.sent_only(2);
 }
 
 #[cfg(unix)]
@@ -1209,7 +1265,8 @@ fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     type Running = (Arc<Daemon>, Arc<ManualClock>, String, PathBuf);
-    for fails in [false, true] {
+    // The step its turn fails at: never, before it has asked, or once it has.
+    for fails_at in [None, Some(1), Some(2)] {
         let running = Arc::new(OnceLock::<Running>::new());
         let (seen, steps) = (Arc::clone(&running), AtomicUsize::new(0));
         let kit = Kit::with(ScriptedModel::new(move |_, request| {
@@ -1220,6 +1277,9 @@ fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
             let (daemon, clock, id, status) = seen.get().unwrap();
             match steps.fetch_add(1, SeqCst) {
                 0 => {
+                    // Whoever writes in the chat meanwhile isn't asked there as well.
+                    let told = told_in_chat(daemon, "Which year?");
+                    assert!(told.contains("don't ask them too"), "{told}");
                     let asks = json!({"state": "asking", "text": "Which line?"});
                     std::fs::write(status, asks.to_string()).unwrap();
                     Ok(call("year", "hand_off", json!({"id": id, "say": "2024"})))
@@ -1230,12 +1290,16 @@ fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
                         let found = scan(daemon, clock.now_ms());
                         assert!(found.fired.is_empty(), "{:?}", found.fired);
                     }
-                    if fails {
+                    let told = told_in_chat(daemon, "Which line?");
+                    assert!(told.contains("don't ask them too"), "{told}");
+                    if fails_at == Some(1) {
                         return Err(ModelError::Invalid("the tram site is down".into()));
                     }
                     Ok(send(&prompt, "Which line?"))
                 }
-                _ if fails => Err(ModelError::Invalid("the tram site is down".into())),
+                // Run again, it would send what it was first woken with.
+                2 if fails_at == Some(1) => Ok(send(&prompt, "Which year?")),
+                2 if fails_at.is_some() => Err(ModelError::Invalid("the tram site is down".into())),
                 _ => Ok(say("Told them.")),
             }
         }));
@@ -1244,6 +1308,7 @@ fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
         let _ = running.set((daemon, clock, id.clone(), kit.file(&id, "status")));
         kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
         assert!(kit.sent(1).contains("Which line?"));
+        kit.w.clock.advance(10 * MINUTE);
         kit.sent_only(1);
         assert!(!kit.file(&id, "said").exists());
     }
@@ -1251,7 +1316,132 @@ fn a_wake_refused_by_the_next_question_tells_it_unless_that_turn_fails() {
 
 #[cfg(unix)]
 #[test]
-fn a_question_the_chat_was_woken_with_meanwhile_is_not_answered_by_another_chat() {
+fn a_question_that_refuses_a_wake_made_for_other_news_costs_neither() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    // Whether the news is of the job that asks, told to go on by the same turn, or of another; and
+    // whether that turn fails before it has told the news, or after.
+    for (same, told_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let asked = Arc::new(OnceLock::<(String, PathBuf)>::new());
+        let (seen, steps) = (Arc::clone(&asked), AtomicUsize::new(0));
+        let kit = Kit::with(ScriptedModel::new(move |_, request| {
+            let texts: Vec<_> = request.messages.iter().map(|m| m.text()).collect();
+            let Some(wake) = texts
+                .iter()
+                .find(|t| t.contains("A job you handed off is over"))
+            else {
+                return replies(&|_, _| Ok(say("Unused.")), request);
+            };
+            let (id, status) = seen.get().unwrap();
+            let mut step = steps.fetch_add(1, SeqCst);
+            if same {
+                let Some(next) = step.checked_sub(1) else {
+                    let input = json!({"id": id, "say": "Add tram C."});
+                    return Ok(call("more", "hand_off", input));
+                };
+                step = next;
+            }
+            match (step, told_first) {
+                (0, _) => {
+                    let asks = json!({"state": "asking", "text": "Which line?"});
+                    std::fs::write(status, asks.to_string()).unwrap();
+                    let input = json!({"id": id, "say": "Use the other table."});
+                    Ok(call("other", "hand_off", input))
+                }
+                (1, true) | (2, false) => Ok(send(wake, "The table is done.")),
+                (1, false) | (2, true) => Err(ModelError::Invalid("the tram site is down".into())),
+                _ => Ok(say("Told them.")),
+            }
+        }));
+        let asks = kit.w.hand_off(&kit.job()).remove(0);
+        let ends = if same {
+            asks.clone()
+        } else {
+            kit.w.hand_off(&kit.job()).remove(0)
+        };
+        asked
+            .set((asks.clone(), kit.file(&asks, "status")))
+            .unwrap();
+        kit.shows(&asks, &json!({"state": "working"}));
+        kit.shows(
+            &ends,
+            &json!({"state": "stopped", "text": "The table is done."}),
+        );
+        kit.sent(2);
+        for told in ["The table is done.", "Which line?"] {
+            let sent = kit.w.sent();
+            assert!(sent.iter().any(|t| t.contains(told)), "{told}: {sent:#?}");
+        }
+        kit.w.clock.advance(10 * MINUTE);
+        kit.sent_only(2);
+        let said = if same { "session-7: Add tram C." } else { "" };
+        assert_eq!(kit.read(&asks, "said"), said);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_question_whose_turn_failed_is_asked_by_the_chats_running_turn_alone() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let asked = Arc::new(OnceLock::<(String, PathBuf)>::new());
+    let (seen, steps) = (Arc::clone(&asked), Arc::new(AtomicUsize::new(0)));
+    let ran = Arc::clone(&steps);
+    let kit = Kit::with(ScriptedModel::new(move |_, request| {
+        let (id, status) = seen.get().unwrap();
+        match ran.fetch_add(1, SeqCst) {
+            0 => {
+                let asks = json!({"state": "asking", "text": "Which line?"});
+                std::fs::write(status, asks.to_string()).unwrap();
+                Ok(call("year", "hand_off", json!({"id": id, "say": "2024"})))
+            }
+            1 => Err(ModelError::Invalid("the tram site is down".into())),
+            _ => Ok(send(&newest_prompt(request), "Which year?")),
+        }
+    }));
+    let id = kit.w.hand_off(&kit.job()).remove(0);
+    asked.set((id.clone(), kit.file(&id, "status"))).unwrap();
+    kit.shows(&id, &json!({"state": "asking", "text": "Which year?"}));
+    // The wake is made, and its turn runs once one in the chat has begun.
+    let mut woken = false;
+    for _ in 0..600 {
+        kit.w.clock.advance(1_000);
+        woken = !scan(&kit.w.daemon, kit.w.clock.now_ms()).fired.is_empty();
+        if woken {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(woken);
+    let inside = open(&kit.w.root, &kit.w.clock, &kit.w.model);
+    let (clock, tried) = (Arc::clone(&kit.w.clock), Arc::clone(&steps));
+    let chat = ScriptedModel::new(move |step, _| {
+        Ok(match step {
+            0 => {
+                for _ in 0..3 {
+                    clock.advance(1_000);
+                    inside.1.tick();
+                }
+                assert_eq!(tried.load(SeqCst), 2);
+                call("look", "list_scheduled_tasks", json!({"id": "none"}))
+            }
+            _ => say("Which line?"),
+        })
+    });
+    let mut req = TurnRequest::new("cli", "Good morning");
+    req.trust = Trust::Family;
+    let ran = Arc::clone(&chat) as Arc<dyn ModelExecutor>;
+    kit.w.daemon.run_turn_arc(&req, ran).unwrap();
+    let last = chat.requests().pop().unwrap();
+    let mut texts = last.messages.iter().map(ouro_core::Message::text);
+    assert!(texts.any(|t| t.contains("Which line?") && t.contains("otherwise ask them")));
+    kit.w.clock.advance(10 * MINUTE);
+    kit.sent_only(0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_question_that_comes_while_another_chat_tells_the_job_more_wakes_its_own_chat_after() {
     let kit = Kit::new();
     let id = kit.w.hand_off(&kit.job()).remove(0);
     kit.set(
@@ -1270,12 +1460,18 @@ fn a_question_the_chat_was_woken_with_meanwhile_is_not_answered_by_another_chat(
     let more = json!({"id": id, "say": "Add tram C"});
     std::thread::scope(|threads| {
         let told = threads.spawn(|| kit.w.tool_in("desk", Trust::Family, "hand_off", &more));
-        let woken = kit.sent(1);
+        while !kit.folder.path().join("second").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        kit.sent_only(0);
+        // Nor is its own chat told, while that turn may be the one to ask.
+        assert_eq!(told_in_chat(&kit.w.daemon, "Which year?"), "");
         std::fs::write(kit.folder.path().join("go"), "").unwrap();
-        assert!(woken.contains("Which year?"), "{woken}");
         let (text, is_error) = told.join().unwrap();
         assert!(is_error && text.contains("It asks: Which year?"), "{text}");
     });
+    assert!(kit.sent(1).contains("Which year?"));
+    kit.sent_only(1);
     assert!(!kit.file(&id, "said").exists());
 }
 
