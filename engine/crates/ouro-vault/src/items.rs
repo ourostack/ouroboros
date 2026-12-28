@@ -133,16 +133,17 @@ impl AgentVault {
         Ok(self.item(&channel_item(sense))?.map(|item| item.password))
     }
 
-    /// Keeps `record` for the channel `sense`, in place of the one before.
-    pub fn save_channel(&self, sense: &str, record: &str) -> Result<(), VaultError> {
-        self.write(
-            &channel_item(sense),
-            "",
-            record,
-            &format!(
-                "This agent's {sense}: its secrets and settings. Saved by the machine that has it, so another one can take it with `ouro-v2 senses --bring`."
-            ),
-        )
+    /// Keeps `record` for the channel `sense`, unless `replaces` refuses the one there now.
+    pub fn save_channel(
+        &self,
+        sense: &str,
+        record: &str,
+        replaces: &dyn Fn(&str) -> bool,
+    ) -> Result<(), VaultError> {
+        let notes = format!(
+            "This agent's {sense}: its secrets and settings. Saved by the machine that has it, so another one can take it with `ouro-v2 senses --bring`."
+        );
+        self.write_over(&channel_item(sense), "", record, &notes, replaces)
     }
 
     /// The seed the vault keeps for the A2A identity `did`. The caller checks that it makes it.
