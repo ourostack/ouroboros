@@ -441,8 +441,9 @@ impl Drop for Started {
 
 #[test]
 fn down_waits_for_a_daemon_that_was_only_just_launched() {
-    let agent = Started::new("elsewhere", &format!("launched-{}", std::process::id()));
-    // Outside `AgentBundles`, so this never touches this computer's own jobs.
+    let agent = Started::new("a", &format!("l{}", std::process::id()));
+    // Outside `AgentBundles`, so this never touches this computer's own jobs. The names are short
+    // because a Mac allows a socket's path only 104 bytes.
     let mut up = agent.run(&["up"]).spawn().unwrap();
     let lock = agent.root.join("state/daemon.launching");
     while !std::fs::File::open(&lock).is_ok_and(|lock| lock.try_lock_shared().is_err()) {
@@ -450,7 +451,8 @@ fn down_waits_for_a_daemon_that_was_only_just_launched() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let down = agent.run(&["down"]).output().unwrap();
-    up.wait().unwrap();
+    let up = up.wait_with_output().unwrap();
+    assert!(up.status.success(), "{up:?}");
     assert!(down.status.success(), "{down:?}");
     let down: Value = serde_json::from_slice(&down.stdout).unwrap();
     assert_eq!(down["data"]["was_running"], true, "{down}");

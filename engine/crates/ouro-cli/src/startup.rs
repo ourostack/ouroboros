@@ -5,6 +5,7 @@ use serde_json::json;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tempfile::NamedTempFile;
 
 pub(crate) fn valid_name(agent: &str) -> bool {
@@ -27,8 +28,14 @@ pub(crate) fn launching(bundle: &Path) -> Option<fs::File> {
         .truncate(false)
         .open(bundle.join(LAUNCHING))
         .ok()?;
-    lock.try_lock().ok()?;
-    Some(lock)
+    // A `down` that only looks holds it for an instant.
+    let taken = (0..3).any(|_| {
+        lock.try_lock().is_ok() || {
+            std::thread::sleep(Duration::from_millis(5));
+            false
+        }
+    });
+    taken.then_some(lock)
 }
 
 pub(crate) fn launch_pending(bundle: &Path) -> bool {
