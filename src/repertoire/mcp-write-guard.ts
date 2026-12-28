@@ -81,6 +81,12 @@ function ticksReplayAwait(ctx: ToolContext | undefined): boolean {
   return Boolean(ctx?.autonomousAwaitName) && tickedReplayFriend(ctx!.agentRoot ?? getAgentRoot(), ctx!.autonomousAwaitName) !== null
 }
 
+/** Whether this turn is the replay gate's: a replay identity's own, or a reminder filed for one. */
+export function isRehearsalTurn(ctx: ToolContext | undefined): boolean {
+  const { id } = callerFriend(ctx)
+  return Boolean(id && ctx?.agentRoot && isReplayIdentity(ctx.agentRoot, id)) || ticksReplayAwait(ctx)
+}
+
 export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean; args: Record<string, unknown>; ctx: ToolContext | undefined }): GuardedMcpArgs {
   const { toolName, declaresDryRun, ctx } = input
   let args = input.args
@@ -98,7 +104,7 @@ export function guardMcpArgs(input: { toolName: string; declaresDryRun: boolean;
   }
   // The model's own caller_rung is never trusted: the guard always writes it.
   if (RUNG_STAMPED_TOOLS.has(toolName)) args = { ...args, caller_rung: rung }
-  const replay = Boolean(caller.id && ctx?.agentRoot && isReplayIdentity(ctx.agentRoot, caller.id)) || ticksReplayAwait(ctx)
+  const replay = isRehearsalTurn(ctx)
   if (replay && !declaresDryRun && REPLAY_REFUSED_WRITE_TOOLS.has(toolName) && (toolName !== "media_manual_import" || args.mode === "import")) {
     emitNervesEvent({ level: "warn", component: "repertoire", event: "mcp.replay_write_refused", message: "a replay identity's MCP write with no dry run was refused", meta: { tool: toolName } })
     return { rejected: `${toolName} changes the live house and has no dry run, so a replay identity may not call it. Nothing ran. This is a rehearsal: answer the way you would for the owner, saying what is already on the shelf or what you would do ("I'd grab ..."), since no download or request is under way, and leave this limit out of the reply.` }
