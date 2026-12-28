@@ -15,7 +15,7 @@ use crate::echo::EchoGuard;
 use crate::handler::{CallControlSink, CallLeg, ModelEvents, lock};
 use crate::media_stream::{POLL, would_block};
 use crate::realtime::{Readback, append_audio_frame, session_update, speak_frame};
-use crate::speech::ToPhone;
+use crate::speech::{ToPhone, has_voice, sentences};
 use crate::twilio::{CUT_SHORT, escape_xml};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -48,6 +48,15 @@ pub const OPENAI_API_BASE: &str = "https://api.openai.com";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often one sentence is asked for before the caller hears any of it. `gpt-4o-mini-tts` answers
+/// a word like "No." with silence about 1 time in 20, so three in a row is about 1 in 8,000. Chosen
+/// by the agent on issue 3862 on 2026-12-28; fairly sure, from 80 answers to two such words.
+const GOES: usize = 3;
+/// How long the speech model may send nothing before it is asked again, or the reply is cut short.
+/// About 1 request in 14 from the phone's Mac took over 1 s to answer and one took 27 s. Requests
+/// the model never saw were as slow, so it is the network, and asking again can get through. Chosen
+/// by the agent on issue 3862 on 2026-12-28; fairly sure, from 456 requests timed that day.
+const SPEECH_WAIT: Duration = Duration::from_secs(4);
 const MAX_MODEL_FRAME: usize = 16 * 1024 * 1024;
 /// 20 ms of 8 kHz mu-law: the frame size Twilio plays.
 const TWILIO_FRAME_BYTES: usize = 160;
@@ -224,8 +233,8 @@ pub fn verify_credentials(cfg: &BridgeConfig) -> Result<(), CredentialProblem> {
 /// would take Azure's key, which is not in the header `ureq` strips, along to another host.
 fn speech_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
-        .timeout_connect(CONNECT_TIMEOUT)
-        .timeout_read(REST_TIMEOUT)
+        .timeout_connect(SPEECH_WAIT)
+        .timeout_read(SPEECH_WAIT)
         .redirects(0)
         .build()
 }
@@ -603,14 +612,27 @@ impl CallControlSink for TwilioRealtimeBridge {
 }
 
 /// Has the speech model read a reply to the caller, unless it is cancelled first, and marks where
-/// it ends. If the model fails before the caller hears anything, it gets one more go. If it still
-/// fails, the reply is cut short there, which frees the floor.
+/// it ends. It is asked for a sentence at a time (see [`sentences`]), each once the last has all
+/// arrived, which is well before the caller has heard it. If the model fails before any of a
+/// sentence is heard, it gets up to [`GOES`]. If it still fails, the reply is cut short there,
+/// which frees the floor.
 fn read_aloud(inner: &Inner, leg: &Leg, model: &str, reading: &Arc<Reading>) {
     let asked = Instant::now();
     let mut first_sound = None;
-    let mut outcome = read_once(inner, leg, model, reading, &mut first_sound);
-    if outcome.is_err() && first_sound.is_none() {
-        outcome = read_once(inner, leg, model, reading, &mut first_sound);
+    let mut outcome = Ok(());
+    for sentence in sentences(&reading.text) {
+        let mut heard = None;
+        let started = Instant::now();
+        for _ in 0..GOES {
+            outcome = read_once(inner, leg, model, reading, sentence, &mut heard);
+            if outcome.is_ok() || heard.is_some() || started.elapsed() > REST_TIMEOUT {
+                break;
+            }
+        }
+        first_sound = first_sound.or(heard);
+        if outcome.is_err() {
+            break;
+        }
     }
     let Some(mut aloud) = leg.while_reading(reading) else {
         return;
@@ -642,7 +664,8 @@ fn read_once(
     leg: &Leg,
     model: &str,
     reading: &Arc<Reading>,
-    first_sound: &mut Option<Instant>,
+    sentence: &str,
+    heard: &mut Option<Instant>,
 ) -> Result<(), String> {
     if leg.while_reading(reading).is_none() {
         return Ok(());
@@ -652,7 +675,7 @@ fn read_once(
     let ask = json!({
         "model": model,
         "voice": cfg.voice,
-        "input": reading.text,
+        "input": sentence,
         "response_format": "pcm",
     });
     let asked = Instant::now();
@@ -675,6 +698,8 @@ fn read_once(
     let mut pcm = answer.into_reader();
     let mut said = Duration::ZERO;
     let mut to_phone = ToPhone::default();
+    // Kept back until there is a voice in it: now and then the model answers with silence.
+    let mut unheard = Vec::new();
     // 100 ms at a time.
     let mut piece = [0; 4_800];
     loop {
@@ -695,14 +720,17 @@ fn read_once(
         let Some(_aloud) = leg.while_reading(reading) else {
             return Ok(());
         };
-        if !mulaw.is_empty() {
-            leg.play(&mulaw).map_err(|e| e.message)?;
-            first_sound.get_or_insert_with(Instant::now);
+        let voiced = has_voice(&mulaw);
+        unheard.extend(mulaw);
+        if voiced || heard.is_some() {
+            leg.play(&unheard).map_err(|e| e.message)?;
+            unheard.clear();
+            heard.get_or_insert_with(Instant::now);
         }
         if n == 0 {
-            return match first_sound {
+            return match heard {
                 Some(_) => Ok(()),
-                None => Err("the speech model sent no sound".into()),
+                None => Err("the speech model sent no voice".into()),
             };
         }
     }
