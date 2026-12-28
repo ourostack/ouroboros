@@ -66,9 +66,9 @@ fn timing_uses_a_throwaway_agent_and_leaves_the_real_one_as_it_was() {
     );
     assert!(files(&real) == before, "it touched the real agent");
     // On a Mac the engine keeps its `timeout` command there, one copy for every agent.
-    let shared = scratch.path().join("ouro-bin");
+    let shared = ["ouro-bin", "ouro-bin/timeout"].map(|name| scratch.path().join(name));
     let mut left: Vec<_> = files(scratch.path()).into_keys().collect();
-    left.retain(|path| !path.starts_with(&shared));
+    left.retain(|path| !(cfg!(target_os = "macos") && shared.contains(path)));
     assert!(left.is_empty(), "left behind: {left:?}");
 }
 
