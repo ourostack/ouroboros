@@ -8,7 +8,7 @@ A="ouro-v2-$V2-$T.tar.gz"
 curl -fsSL --retry 5 -o "dl/$A" "https://github.com/ourostack/ouroboros/releases/download/$V2/$A"
 echo "asset $A $(shasum -a 256 "dl/$A" | cut -c1-64)"
 tar -xzf "dl/$A" -C dl
-find dl -type f \( -name ouro-v2 -o -name 'sense-*' \) -exec cp {} "$B/" \;
+rm -f "$B"/ouro-v2 "$B"/sense-*; find dl -type f \( -name ouro-v2 -o -name 'sense-*' \) -exec cp {} "$B/" \;
 chmod +x "$B"/*
 npm install -g --no-audit --no-fund --loglevel=error "@ouro.bot/cli@$NPM"
 echo "$B" >> "${GITHUB_PATH:-/dev/null}"; export PATH="$B:$PATH"

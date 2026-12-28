@@ -43,7 +43,7 @@ alive() { kill -0 "$(pidof_ $1)" 2>/dev/null && echo "daemon $(pidof_ $1) RUNNIN
 jobs_() { if [ "$(uname)" = Darwin ]; then launchctl list | grep -i ouro; ls "$HOME/Library/LaunchAgents" 2>/dev/null; else systemctl --user list-units --all --no-legend 2>/dev/null | grep -i ouro; ls "$HOME/.config/systemd/user" 2>/dev/null; fi; true; }
 
 pin() { # `ouro up` updates ouro from npm; hold it with ouro's own pin (what `ouro rollback` writes)
-  V=$(node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version"); C="$HOME/.ouro-cli"; mkdir -p "$C/versions/$V" "$C/bin"
+  local C V; V=$(node -p "require('$W/npm/lib/node_modules/@ouro.bot/cli/package.json').version"); C="$HOME/.ouro-cli"; mkdir -p "$C/versions/$V" "$C/bin"
   [ -e "$C/versions/$V/node_modules" ] || ln -s "$W/npm/lib/node_modules" "$C/versions/$V/node_modules"
   ln -sfn "$C/versions/$V" "$C/CurrentVersion"; echo "{\"schemaVersion\":1,\"mode\":\"pinned\",\"targetVersion\":\"$V\",\"pinnedAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}" > "$C/version-intent.json"; }
 hosts() { (cd "$R" && bash t/net.sh "$@"); CA="$(cd "$R/../w/ca" && pwd)"; export CA NODE_EXTRA_CA_CERTS="$CA/ca.pem"; }
