@@ -1675,7 +1675,9 @@ pub fn run_update(
         _ => return Ok(UpdateResult::Check(check_report)),
     };
 
-    if !update_available && opts.requested_version.is_none() {
+    // A check names the newest good release even when it failed here, so the job can say so.
+    let failed = opts.failed.contains(&release.tag_name);
+    if (!update_available || failed) && opts.requested_version.is_none() {
         return Ok(UpdateResult::UpToDate(check_report));
     }
 
@@ -2340,6 +2342,31 @@ mod tests {
         let cleared = [("v2-2.0.7", "", build("v2-2.0.7")), six];
         update_in(dir.path(), None, &github(target, &cleared)).unwrap();
         assert_eq!(tag_in(dir.path()), "v2-2.0.7");
+    }
+
+    #[test]
+    fn a_release_that_failed_here_is_not_installed_when_a_newer_one_is_marked() {
+        use crate::previous::fixture::{build, install};
+        let target = current_target().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        install(dir.path(), "v2-2.0.5");
+        let releases = [
+            ("v2-2.0.7", BAD, build("v2-2.0.7")),
+            ("v2-2.0.6", "", build("v2-2.0.6")),
+        ];
+        let options = UpdateOptions {
+            current_version: "v2-2.0.5".into(),
+            repo: DEFAULT_REPO.into(),
+            requested_version: None,
+            check_only: false,
+            older: false,
+            failed: vec!["v2-2.0.6".into()],
+            install_dir: Some(dir.path().to_owned()),
+            target,
+        };
+        let result = run_update(&options, &github(target, &releases)).unwrap();
+        assert!(matches!(result, UpdateResult::UpToDate(_)), "{result:?}");
+        assert_eq!(tag_in(dir.path()), "v2-2.0.5");
     }
 
     #[test]
