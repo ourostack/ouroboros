@@ -1117,6 +1117,13 @@ fn an_ask_reads_each_card_row_without_ticking_it_or_borrowing_another_rows_watch
         !seen.contains("trips/rest#hire: pending; nobody linked"),
         "{seen}"
     );
+    for (card, status) in [("crew", "processing"), ("rest", "paused")] {
+        let empty = format!("---\nstatus: {status}\n---\n");
+        write(&root, &format!("desk/trips/{card}/task.md"), &empty);
+    }
+    let seen = board();
+    assert!(seen.contains("paused; nobody linked: #1 hire;"), "{seen}");
+    assert!(seen.contains("0 done, paused: #1 hire;"), "{seen}");
 }
 
 /// On 2026-12-27, 13 of one agent's 30 open promises had a part whose wait was already over. Each

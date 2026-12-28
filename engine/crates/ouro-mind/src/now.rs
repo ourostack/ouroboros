@@ -562,22 +562,27 @@ impl NowBoard {
         let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
         for step in &ask.left {
             if step.detail(false).is_none() {
-                groups.entry(&step.by).or_default().push(step.label());
+                // A step on another card goes by that card.
+                let paused = step.row.as_ref().map_or(ask.paused, |row| row.paused);
+                groups
+                    .entry((&step.by, paused))
+                    .or_default()
+                    .push(step.label());
             }
         }
         let mut parts = Vec::new();
         if ask.paused {
             parts.push("paused".into());
         }
-        for (sources, labels) in groups {
+        for ((sources, paused), labels) in groups {
             let who = if !sources.is_empty() {
                 sources
                     .iter()
                     .map(|s| gist(s))
                     .collect::<Vec<_>>()
                     .join(", ")
-            } else if ask.paused {
-                "left".into()
+            } else if paused {
+                if ask.paused { "left" } else { "paused" }.into()
             } else if self.coverage_unknown() {
                 "coverage unknown".into()
             } else {
