@@ -100,6 +100,7 @@ struct Step {
 
 const CHANGED_HERE: &str = "changed here, deleted there";
 const CHANGED_THERE: &str = "deleted here, changed there";
+const SUMMARY: &str = "arc/SUMMARY.md";
 const CHANGED_BOTH: &str = "changed on both sides";
 
 struct Repo<'a> {
@@ -298,7 +299,13 @@ impl Repo<'_> {
         let big = |bytes: u64| bytes > FILE_LIMIT;
         let mut left_out = Vec::from_iter(self.new_limits());
         let unowned = !left_out.is_empty();
-        let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+        let mut add = vec![
+            "add".to_string(),
+            "-A".into(),
+            "--".into(),
+            ".".into(),
+            format!(":(exclude,literal){SUMMARY}"),
+        ];
         for path in self.list(&["ls-files", "-z", "-m", "-o", "--exclude-standard"])? {
             // Listed as a folder: a git repository of its own, of which git would keep a link.
             let nested = path.ends_with('/');
@@ -315,6 +322,7 @@ impl Repo<'_> {
         let before = self.git(&["rev-parse", "--revs-only", &branch])?;
         self.settled()?;
         self.whole(&add.iter().map(String::as_str).collect::<Vec<_>>())?;
+        self.git(&["rm", "--cached", "--ignore-unmatch", "--", SUMMARY])?;
         let mut tree = self.git(&["write-tree"])?;
 
         // What is staged now is what counts: a file can grow, or have been staged before.
@@ -369,6 +377,21 @@ impl Repo<'_> {
                 }
             }
         }
+        // A stale exporter can rewrite a close even without a Git conflict. Never stage a
+        // regression. Compare the immutable blobs, not files being replaced by the daemon.
+        if staged
+            .iter()
+            .any(|(_, _, path)| path.starts_with("arc/obligations/"))
+        {
+            let promises = self.promise_choices(&base, &tree)?;
+            for (_, _, path) in &staged {
+                if promises.get(*path).is_some_and(|(_, from_base)| *from_base)
+                    && !unstage[paths..].contains(path)
+                {
+                    unstage.push(path);
+                }
+            }
+        }
         let unstaged = unstage.len() - paths;
         if self.git(&["write-tree"])? != tree {
             return Err("the staged files changed during sync; check `git status`".into());
@@ -420,6 +443,87 @@ impl Repo<'_> {
         }
         *again -= 1;
         self.commit(again)
+    }
+
+    /// Each changed promise present on both sides: its winning blob and whether it came first.
+    fn promise_choices(
+        &self,
+        first: &str,
+        second: &str,
+    ) -> Result<BTreeMap<String, (String, bool)>, String> {
+        let diff = self.list(&[
+            "diff",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-ext-diff",
+            "--diff-filter=M",
+            first,
+            second,
+            "--",
+            "arc/obligations/",
+        ])?;
+        let mut choices = BTreeMap::new();
+        for [meta, path] in diff.as_chunks::<2>().0 {
+            let fields: Vec<_> = meta.split_whitespace().collect();
+            let [":100644", "100644", a, b, "M"] = fields.as_slice() else {
+                continue;
+            };
+            if !path.ends_with(".json") {
+                continue;
+            }
+            let promise = |id: &str| -> Result<_, String> {
+                let text = self.git(&["cat-file", "blob", id])?;
+                let body = serde_json::from_str(&text)
+                    .map_err(|e| format!("can't read `{path}` as a promise: {e}"))?;
+                ouro_arc::CarriedPromise::from_snapshot(path, body)
+                    .ok_or_else(|| format!("check the id and contents of `{path}` before syncing"))
+            };
+            let from_first = promise(a)?.supersedes(&promise(b)?);
+            choices.insert(
+                path.clone(),
+                (if from_first { *a } else { *b }.to_string(), from_first),
+            );
+        }
+        Ok(choices)
+    }
+
+    /// Never let a text merge invent a third promise. Work beside the checkout so even a
+    /// conflicting summary on an older machine cannot replace our generated file.
+    fn project(
+        &self,
+        ours: &str,
+        theirs: &str,
+        (tree, mut clashes): Merged,
+    ) -> Result<Merged, String> {
+        let choices = self.promise_choices(ours, theirs)?;
+        let summary = self.git(&["ls-tree", &tree, "--", SUMMARY])?;
+        if choices.is_empty() && summary.is_empty() {
+            return Ok((tree, clashes));
+        }
+        let scratch = tempfile::tempdir_in(self.root.join("state")).map_err(|e| e.to_string())?;
+        let index = scratch
+            .path()
+            .canonicalize()
+            .map_err(|e| e.to_string())?
+            .join("index");
+        let run = |args: &[&str], input: Option<&str>| {
+            let mut git = git_in(self.root);
+            git.env("GIT_INDEX_FILE", &index).args(args);
+            run_until(git, input, SHORT, self.stopped)
+        };
+        run(&["read-tree", &tree], None)?;
+        let mut changes = String::new();
+        if !summary.is_empty() {
+            changes.push_str(&format!("0 {}\t{SUMMARY}\0", "0".repeat(tree.len())));
+        }
+        for (path, (id, _)) in &choices {
+            changes.push_str(&format!("100644 {id}\t{path}\0"));
+        }
+        run(&["update-index", "-z", "--index-info"], Some(&changes))?;
+        clashes.retain(|(path, _)| path != SUMMARY && !choices.contains_key(path));
+        Ok((run(&["write-tree"], None)?.trim().to_string(), clashes))
     }
 
     /// The merge of two commits, made beside the files, and every path the two sides clash on.
@@ -712,10 +816,17 @@ impl Repo<'_> {
             return Err("the remote has files under state/, which would replace this machine's own. Remove them there first".into());
         }
         self.ready()?;
-        let to = if self.count(&format!("{theirs}..{ours}"))? == 0 {
+        let forward = self.count(&format!("{theirs}..{ours}"))? == 0;
+        let incoming = self.git(&["rev-parse", &format!("{theirs}^{{tree}}")])?;
+        let merged = if forward {
+            (incoming.clone(), Vec::new())
+        } else {
+            self.settled_tree(ours, theirs)?
+        };
+        let (tree, clashes) = self.project(ours, theirs, merged)?;
+        let to = if forward && tree == incoming {
             theirs.to_string()
         } else {
-            let (tree, clashes) = self.settled_tree(ours, theirs)?;
             if !clashes.is_empty() {
                 let (remote, branch) = (&self.to.remote, &self.to.branch);
                 let each = clashes
@@ -1248,6 +1359,45 @@ mod tests {
 
     struct World {
         dir: tempfile::TempDir,
+    }
+
+    #[test]
+    fn a_stale_export_cannot_undo_a_close_on_the_branch() {
+        let w = World::new();
+        let path = "arc/obligations/one.json";
+        let pending = r#"{"status":"pending","updatedAtMs":1000}"#;
+        let kept = r#"{"status":"kept","updatedAtMs":2000}"#;
+        w.sh(&format!(
+            "cd other && mkdir -p arc/obligations && echo '{pending}' > {path} &&
+            git add arc && git commit -qm base && git push -q &&
+            cd ../twin.ouro && git pull -q origin main &&
+            echo '{{\"status\":\"asked\",\"updatedAtMs\":1500}}' > {path} &&
+            cd ../other && echo '{kept}' > {path} && git commit -qam kept && git push -q"
+        ));
+        assert!(w.sync(), "{:?}", w.line());
+        let show = format!("git -C remote.git show main:{path}");
+        assert_eq!(w.sh(&show), kept);
+        fs::write(w.bundle().join(path), pending).unwrap();
+        fs::write(w.bundle().join("diary.md"), "something else").unwrap();
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh(&show), kept);
+        assert_eq!(
+            w.sh("git -C remote.git show main:diary.md"),
+            "something else"
+        );
+    }
+
+    #[test]
+    fn the_generated_summary_stays_local_even_if_it_was_once_tracked() {
+        let w = World::new();
+        w.sh("cd other && mkdir arc && echo old > arc/SUMMARY.md && git add arc && git commit -qm old && git push -q
+              cd ../twin.ouro && git pull -q origin main && echo here > arc/SUMMARY.md
+              cd ../other && echo there > arc/SUMMARY.md && git commit -qam there && git push -q");
+        assert!(w.sync(), "{:?}", w.line());
+        assert_eq!(w.sh("cat twin.ouro/arc/SUMMARY.md"), "here");
+        assert_eq!(w.sh("git -C remote.git ls-tree main arc/SUMMARY.md"), "");
+        assert!(w.sync());
+        assert_eq!(w.sh("git -C remote.git ls-tree main arc/SUMMARY.md"), "");
     }
 
     impl World {
